@@ -405,7 +405,6 @@ internal class GuideSpotlightFocusState(
     var focusedGapStartSec by mutableStateOf<Long?>(null)
     var focusedGapEndSec by mutableStateOf<Long?>(null)
     var focusedGapState by mutableStateOf(GuideGapState.NONE)
-    var focusedIsChannelColumn by mutableStateOf(false)
 
     // Pointer hover preview overlay metadata (N01): never modifies keyboard focus or tuning.
     var hoverChannelId by mutableStateOf<String?>(null)
@@ -413,7 +412,6 @@ internal class GuideSpotlightFocusState(
     var hoverGapStartSec by mutableStateOf<Long?>(null)
     var hoverGapEndSec by mutableStateOf<Long?>(null)
     var hoverGapState by mutableStateOf(GuideGapState.NONE)
-    var hoverIsChannelColumn by mutableStateOf(false)
 
     // Navigation bookkeeping fields read only in key handlers / vertical jumps (no lazy row recomposition).
     var focusedRowIndex: Int by mutableIntStateOf(0)
@@ -427,7 +425,6 @@ internal class GuideSpotlightFocusState(
             hoverGapStartSec = null
             hoverGapEndSec = null
             hoverGapState = GuideGapState.NONE
-            hoverIsChannelColumn = false
         }
     }
 }

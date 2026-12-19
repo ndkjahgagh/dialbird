@@ -324,6 +324,7 @@
     <string name="err_lan_pin_locked_session">बहुत अधिक गलत PIN प्रयासों के कारण सेटअप सत्र लॉक हो गया है। QR सेटअप पुनः प्रारंभ करें।</string>
     <string name="settings_backup_passphrase_invalid">बैकअप पासफ़्रेज़ गलत है या एन्क्रिप्टेड बैकअप क्षतिग्रस्त है।</string>
     <string name="settings_backup_passphrase_required">एन्क्रिप्टेड क्रेडेंशियल बैकअप के लिए कम से कम %1$d अक्षरों का पासफ़्रेज़ दर्ज करें।</string>
+    <string name="err_uhd_grid_tcl">इस टीवी पर मल्टीव्यू के लिए HD चैनल चुनें। आप यह 4K स्ट्रीम फ़ुल स्क्रीन में देख सकते हैं।</string>
     <string name="err_unsupported_video_track">यह डिवाइस इस चैनल के वीडियो फ़ॉर्मेट को डीकोड नहीं कर सकता।</string>
     <string name="settings_dvr_smb_save_failed">SMB/NAS सेटिंग्स सहेजी नहीं जा सकीं।</string>
     <string name="smb_err_auth_failed">प्रमाणीकरण विफल। उपयोगकर्ता नाम और पासवर्ड जाँचें।</string>

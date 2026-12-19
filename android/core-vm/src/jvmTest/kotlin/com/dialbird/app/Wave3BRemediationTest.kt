@@ -19,6 +19,7 @@ import com.dialbird.app.plex.PlexEndpointRacer
 import com.dialbird.app.plex.PlexExternalSubtitle
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.vm.core.PlexPlatform
+import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -258,7 +259,12 @@ class Wave3BRemediationTest {
             .build()
         withTestStore(secretStore = secretsUnverified, httpClient = IptvHttpClient(flappingClient), autoStartStartupLoads = true) { store, _ ->
             withTimeout(5_000) {
-                store.uiState.first { it.plex.isConfigured && it.plex.homeSessionLocked }
+                // Bootstrap publishes a provisional lock before the first request.
+                // Reconnect only once the offline roster request has actually failed.
+                store.uiState.first {
+                    it.plex.isConfigured && it.plex.homeSessionLocked && !it.plex.homeUsersHydrated &&
+                        it.plex.errorMessage == store.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE)
+                }
             }
             assertTrue(store.uiState.value.plex.homeSessionLocked)
             plexTvOnline.set(true)

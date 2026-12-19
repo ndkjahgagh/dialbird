@@ -14,6 +14,7 @@ import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
+import com.dialbird.app.data.config.SmbDvrSecretStore
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ClassificationMode
@@ -399,6 +400,7 @@ class Wave4AModuleGatingAndRestoreTest {
                 username = "Alex",
                 serverName = "Backup JF",
             )
+            val restoredSmb = SmbDvrConfig(enabled = true, host = "192.168.1.20", share = "dvr")
             val preToggleBackupJson = ConfigBackupCodec.exportJson(
                 sources = listOf(src),
                 secretProvider = exportSecrets,
@@ -412,7 +414,7 @@ class Wave4AModuleGatingAndRestoreTest {
                 ),
                 includeCredentials = true,
                 autoDvrRules = listOf(autoRule),
-                smbDvrConfig = SmbDvrConfig(enabled = true, host = "192.168.1.20", share = "dvr"),
+                smbDvrConfig = restoredSmb,
                 jellyfinConfig = jfCfg,
             )
 
@@ -442,11 +444,17 @@ class Wave4AModuleGatingAndRestoreTest {
                 ),
             )
 
+            // Record the restore write, but never expose a configured NAS to the background
+            // library sync that starts when DVR becomes enabled. SMB bypasses the HTTP fake.
+            val smbWrites = InMemorySecretStore()
+            val offlineSmb = object : SmbDvrSecretStore by smbWrites {
+                override fun getSmbDvrConfig() = SmbDvrConfig()
+            }
             val store = DialbirdStore(
                 parentScope = scope,
                 prefs = prefs,
                 secretStore = targetSecrets,
-                smbSecretStore = targetSecrets,
+                smbSecretStore = offlineSmb,
                 jellyfinSecretStore = targetSecrets,
                 plexSecretStore = targetSecrets,
                 httpClient = IptvHttpClient(okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build()),
@@ -461,6 +469,7 @@ class Wave4AModuleGatingAndRestoreTest {
             try {
                 store.importBackupJson(preToggleBackupJson, allowPlaintextCredentials = true)
                 val st = store.uiState.value
+                assertEquals(restoredSmb, smbWrites.getSmbDvrConfig())
                 assertTrue(st.modulesConfigured)
                 assertTrue(st.enabledModules.iptvLive)
                 assertTrue(st.enabledModules.effectiveDvr)

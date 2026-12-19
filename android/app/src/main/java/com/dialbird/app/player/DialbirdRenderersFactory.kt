@@ -23,6 +23,7 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
@@ -31,6 +32,39 @@ import io.github.peerless2012.ass.media.AssHandler
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+
+/** Classify unknown-rate streams before Media3 drops late frames or we skip a secondary output. */
+internal class MultiViewOutputCadence {
+    private var lastUs = C.TIME_UNSET
+    private var fastIntervals = 0
+    private var confirmedFps = 0f
+
+    fun reset() {
+        lastUs = C.TIME_UNSET
+        fastIntervals = 0
+        confirmedFps = 0f
+    }
+
+    fun sample(timeUs: Long, renderedFps: Float): Float {
+        // Returning false from processOutputBuffer lets Media3 retry the same output.
+        if (timeUs == lastUs) return confirmedFps
+        val previousUs = lastUs
+        lastUs = timeUs
+        val deltaUs = timeUs - previousUs
+        // Allow timestamp rounding at 48 Hz. A slower interval immediately protects
+        // the first frame after a rate change, timestamp discontinuity or flush.
+        if (previousUs == C.TIME_UNSET || timeUs == C.TIME_UNSET || deltaUs !in 4_000L..21_000L) {
+            fastIntervals = 0
+            confirmedFps = 0f
+        } else if (confirmedFps == 0f) {
+            // Rendered cadence can corroborate a fast stream but must never turn off
+            // decimation when the displayed frame rate consequently falls by half.
+            val required = if (renderedFps >= 48f) 6 else 12
+            if (++fastIntervals >= required) confirmedFps = maxOf(48f, 1_000_000f / deltaUs)
+        }
+        return confirmedFps
+    }
+}
 
 /**
  * `P0-09`: Smooth 2:1 odd-frame temporal decimator for unfocused secondary Multi-View tiles
@@ -168,10 +202,10 @@ internal object DialbirdRenderersFactory {
             forceLocalPcmForDsp = routingPlan.forceLocalPcmForCapabilities,
         )
         val baseSelector = when {
-            // Honor an explicit software preference before applying the hardware-only grid
+            // Honor an explicit software preference before applying the hardware-first grid
             // default. A device with a failing hardware decoder needs a usable escape hatch.
             config.videoDecoderMode == VideoDecoderMode.SOFTWARE -> SoftwarePreferringMediaCodecSelector()
-            isMultiView -> HardwareOnlyVideoMediaCodecSelector()
+            isMultiView -> MultiViewVideoMediaCodecSelector()
             else -> MediaCodecSelector.DEFAULT
         }
         val supportsDvDisplay = DeviceMediaCapabilities.supportsDolbyVisionDisplay(context)
@@ -201,13 +235,43 @@ internal object DialbirdRenderersFactory {
                     MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
                 ) {
                     private val secondaryDecimator = SecondaryTileFrameDecimator()
+                    private val outputCadence = MultiViewOutputCadence()
+                    private var previousOutputFormat: Format? = null
+
+                    // Media3 checks format support separately from decoder initialization.
+                    // An adaptive group must skip the UHD variant during track selection too.
+                    override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int {
+                        if (isUnsafeGridFormat(isMultiView, format)) {
+                            return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE)
+                        }
+                        return super.supportsFormat(mediaCodecSelector, format)
+                    }
 
                     override fun getDecoderInfos(
                         mediaCodecSelector: MediaCodecSelector,
                         format: Format,
                         requiresSecureDecoder: Boolean,
                     ): MutableList<androidx.media3.exoplayer.mediacodec.MediaCodecInfo> {
+                        // Reject only the unsafe rendition before codec creation. Media3 can
+                        // still choose an HD track from the same adaptive group.
+                        if (isUnsafeGridFormat(isMultiView, format)) return mutableListOf()
                         val baseInfos = super.getDecoderInfos(mediaCodecSelector, format, requiresSecureDecoder)
+                        // This MediaTek family advertises more AVC instances than it can sustain.
+                        // Reserve the second software decoder for lower-rate streams. Two
+                        // simultaneous 720p60 software decodes starve the lower row on this SoC.
+                        if (shouldShareAvcLoad(
+                                isMultiView, isConstrainedSoc, slotIndex, requiresSecureDecoder,
+                                format.sampleMimeType, format.width, format.height, baseInfos.firstOrNull()?.name,
+                                config.multiViewTileCount, format.frameRate,
+                            ) {
+                                MediaCodecUtil.getCodecProfileAndLevel(format)?.second
+                            }
+                        ) {
+                            val androidAvc = MediaCodecSelector.DEFAULT
+                                .getDecoderInfos(MimeTypes.VIDEO_H264, false, false)
+                                .firstOrNull { it.name == "c2.android.avc.decoder" && it.isFormatSupported(context, format) }
+                            if (androidAvc != null) return (listOf(androidAvc) + baseInfos).toMutableList()
+                        }
                         if (supportsDvDisplay || !format.sampleMimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true)) {
                             return baseInfos
                         }
@@ -315,7 +379,15 @@ internal object DialbirdRenderersFactory {
                         format: Format,
                     ): Boolean {
                         if (codec != null && isMultiView) {
-                            val fps = format.frameRate.takeIf { it > 0f } ?: declaredFpsProvider()
+                            if (format != previousOutputFormat) {
+                                resetOutputCadence()
+                                previousOutputFormat = format
+                            }
+                            val fps = when {
+                                format.frameRate > 0f -> format.frameRate
+                                isDecodeOnlyBuffer || isLastBuffer -> 0f
+                                else -> outputCadence.sample(bufferPresentationTimeUs, declaredFpsProvider())
+                            }
                             if (secondaryDecimator.shouldSkipOutputFrame(
                                     isMultiView = true,
                                     isPrimaryOrFocused = isPrimaryOrFocusedTileProvider(),
@@ -351,18 +423,24 @@ internal object DialbirdRenderersFactory {
                         if (isMultiView) secondaryDecimator.onOutputConsumed()
                     }
 
-                    override fun resetCodecStateForFlush() {
+                    private fun resetOutputCadence() {
                         secondaryDecimator.reset()
+                        outputCadence.reset()
+                        previousOutputFormat = null
+                    }
+
+                    override fun resetCodecStateForFlush() {
+                        resetOutputCadence()
                         super.resetCodecStateForFlush()
                     }
 
                     override fun onPositionReset(positionUs: Long, joining: Boolean, sampleStreamIsResetToKeyFrame: Boolean) {
-                        secondaryDecimator.reset()
+                        resetOutputCadence()
                         super.onPositionReset(positionUs, joining, sampleStreamIsResetToKeyFrame)
                     }
 
                     override fun onReset() {
-                        secondaryDecimator.reset()
+                        resetOutputCadence()
                         super.onReset()
                     }
                 }
@@ -529,7 +607,64 @@ internal object DialbirdRenderersFactory {
         keyOf = { it.name },
     )
 
-    internal class HardwareOnlyVideoMediaCodecSelector : MediaCodecSelector {
+    // The G17 display compositor stopped responding during simultaneous UHD HEVC
+    // and 1080p playback. This restriction is local to that TV and to grid renderers.
+    internal fun isUnsafeGridFormat(
+        grid: Boolean,
+        format: Format,
+        manufacturer: String = Build.MANUFACTURER,
+        device: String = Build.DEVICE,
+    ): Boolean = grid && device.equals("G17", ignoreCase = true) &&
+        manufacturer.equals("TCL", ignoreCase = true) && format.sampleMimeType == MimeTypes.VIDEO_H265 &&
+        (format.width >= 3840 || format.height >= 2160)
+
+    internal fun shouldShareAvcLoad(
+        grid: Boolean,
+        constrained: Boolean,
+        slot: Int,
+        secure: Boolean,
+        mime: String?,
+        width: Int,
+        height: Int,
+        firstDecoder: String?,
+        tileCount: Int,
+        frameRate: Float,
+        avcLevel: () -> Int?,
+    ): Boolean {
+        if (!grid || !constrained || secure || firstDecoder != "c2.mtk.avc.decoder" ||
+            mime != MimeTypes.VIDEO_H264 || width !in 1..1280 || height !in 1..720
+        ) return false
+        if (slot == 3) return true
+        if (slot != 2 || tileCount != 4) return false
+        if (frameRate > 0f) return frameRate <= 30f
+        if (width <= 960 && height <= 540) return true
+        // At 1280x720, AVC Level 3.1 fits 30 pictures/s. Do not assume an unknown
+        // 720p feed is safe for a second software decoder based on dimensions alone.
+        if (width != 1280 || height != 720) return false
+        val level = avcLevel() ?: return false
+        return level in 1..MediaCodecInfo.CodecProfileLevel.AVCLevel31
+    }
+
+    // Goldfish's emulated AVC codec can stall all four tiles after the first frames.
+    // Avoid a watchdog restart when Android's AVC codec is already available. Never
+    // expand a secure or tunneled decoder list or override a real hardware decoder.
+    internal fun <T> multiViewVideoDecoders(
+        infos: List<T>,
+        allowClearAvcFallback: Boolean,
+        name: (T) -> String,
+        isSoftware: (T) -> Boolean,
+    ): List<T> {
+        val hardware = infos.filterNot(isSoftware)
+        if (!allowClearAvcFallback || hardware.any { name(it) != "c2.goldfish.h264.decoder" }) return hardware
+        // Pie can advertise only the Android software AVC decoder. Omitting it leaves Media3
+        // with audio but no selectable video track. Keep the platform's original candidate list.
+        val androidAvc = infos.firstOrNull { name(it) == "c2.android.avc.decoder" }
+            ?: infos.firstOrNull { name(it) == "OMX.google.h264.decoder" }
+            ?: return hardware
+        return listOf(androidAvc) + hardware
+    }
+
+    internal class MultiViewVideoMediaCodecSelector : MediaCodecSelector {
         override fun getDecoderInfos(
             mimeType: String,
             requiresSecureDecoder: Boolean,
@@ -539,9 +674,13 @@ internal object DialbirdRenderersFactory {
                 if (!mimeType.startsWith("video/", ignoreCase = true)) {
                     infos
                 } else {
-                    infos.filterNot { info ->
-                        IptvPlayerPool.isSoftwareCodec(info.name, info.softwareOnly)
-                    }
+                    multiViewVideoDecoders(
+                        infos,
+                        allowClearAvcFallback = mimeType == MimeTypes.VIDEO_H264 &&
+                            !requiresSecureDecoder && !requiresTunnelingDecoder,
+                        name = { it.name },
+                        isSoftware = { IptvPlayerPool.isSoftwareCodec(it.name, it.softwareOnly) },
+                    )
                 }
             }
     }

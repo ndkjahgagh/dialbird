@@ -55,7 +55,6 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalDensity
@@ -82,7 +81,6 @@ import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdCardDivider
 import com.dialbird.app.ui.theme.DialbirdCardSurfaceFocused
 import com.dialbird.app.ui.theme.DialbirdGold
-import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
 import java.time.Instant

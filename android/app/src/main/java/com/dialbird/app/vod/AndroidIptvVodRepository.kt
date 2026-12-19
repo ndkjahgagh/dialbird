@@ -1,7 +1,7 @@
 package com.dialbird.app.vod
 
 import android.content.Context
-import android.net.Uri
+import androidx.core.net.toUri
 import com.dialbird.app.data.ingest.IptvHttpClient
 
 fun IptvVodRepository(
@@ -11,7 +11,7 @@ fun IptvVodRepository(
     val appCtx = appContext.applicationContext ?: appContext
     return IptvVodRepository(
         localStreamOpener = { uriString ->
-            appCtx.contentResolver.openInputStream(Uri.parse(uriString))
+            appCtx.contentResolver.openInputStream(uriString.toUri())
         },
         httpClient = httpClient,
     )

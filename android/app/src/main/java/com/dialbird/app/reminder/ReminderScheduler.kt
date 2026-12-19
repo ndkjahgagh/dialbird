@@ -1,5 +1,7 @@
 package com.dialbird.app.reminder
 
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import com.dialbird.app.data.config.runSuspendCatching
 import android.annotation.SuppressLint
 import android.app.AlarmManager
@@ -97,9 +99,7 @@ object ReminderScheduler {
         runCatching {
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString(PREF_REMINDER_OWNER_PREFIX + reminderId, effectiveProfileId)
-                .apply()
+                .edit { putString(PREF_REMINDER_OWNER_PREFIX + reminderId, effectiveProfileId) }
         }
     }
 
@@ -120,9 +120,7 @@ object ReminderScheduler {
         runCatching {
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .remove(PREF_REMINDER_OWNER_PREFIX + reminderId)
-                .apply()
+                .edit { remove(PREF_REMINDER_OWNER_PREFIX + reminderId) }
         }
     }
 
@@ -130,7 +128,7 @@ object ReminderScheduler {
         runCatching {
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             if (prefs.getBoolean(PREF_EXACT_ALARM_DEGRADED, false) != degraded) {
-                prefs.edit().putBoolean(PREF_EXACT_ALARM_DEGRADED, degraded).apply()
+                prefs.edit { putBoolean(PREF_EXACT_ALARM_DEGRADED, degraded) }
             }
         }
     }
@@ -238,9 +236,7 @@ object ReminderScheduler {
                     key.removePrefix(PREF_REMINDER_OWNER_PREFIX) !in activeIds
             }
             if (staleKeys.isNotEmpty()) {
-                val editor = prefs.edit()
-                staleKeys.forEach(editor::remove)
-                editor.apply()
+                prefs.edit { staleKeys.forEach { key -> remove(key) } }
             }
         }
         for (reminder in upcoming) {
@@ -269,7 +265,7 @@ object ReminderScheduler {
     }
 
     internal fun reminderDataUri(reminderId: String): Uri =
-        Uri.parse(reminderDataUriString(reminderId))
+        reminderDataUriString(reminderId).toUri()
 
     private fun buildAlarmPendingIntent(context: Context, reminder: ReminderEntity): PendingIntent {
         val intent = Intent(context, ReminderAlarmReceiver::class.java)

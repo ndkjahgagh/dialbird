@@ -73,8 +73,10 @@ struct AppleHlsPrefix {
     /// A partial playlist must not be passed directly to the player.
     static func canBuffer(expectedLength: Int64, status: Int, contentRange: String?) -> Bool {
         guard expectedLength <= Int64(maximumPlaylistBytes) else { return false }
-        guard status == 206 else { return true }
+        if status == 200 { return contentRange == nil }
+        guard status == 206 else { return false }
         guard let range = ByteRange(contentRange), range.first == 0, let total = range.total else { return false }
         return total - range.last == 1 && total <= Int64(maximumPlaylistBytes)
+            && (expectedLength == -1 || expectedLength == total)
     }
 }

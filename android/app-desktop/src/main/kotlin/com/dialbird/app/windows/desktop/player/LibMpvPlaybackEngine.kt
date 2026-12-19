@@ -196,12 +196,12 @@ class LibMpvPlaybackEngine(
         }
     }
 
-    fun frameFlow(slotId: Int): StateFlow<SlotRenderFrame?> {
-        val current = frameFlows.getOrPut(slotId) { MutableStateFlow(null) }
-        return frameFlowViews.compute(slotId) { _, existing ->
-            existing?.takeIf { frameFlows[slotId] === current } ?: current.asStateFlow()
-        }!!
-    }
+    // A composed surface can outlive its slot player across backgrounding or a mode change.
+    // Keep the observable per slot for the engine lifetime, but retire each player's frames.
+    fun frameFlow(slotId: Int): StateFlow<SlotRenderFrame?> =
+        frameFlowViews.getOrPut(slotId) {
+            frameFlows.getOrPut(slotId) { MutableStateFlow(null) }.asStateFlow()
+        }
 
     fun nativeWidPreferredFlow(slotId: Int): StateFlow<Boolean> =
         nativeWidPreferredFlowViews.getOrPut(slotId) {
@@ -345,14 +345,7 @@ class LibMpvPlaybackEngine(
     override fun releaseSlot(slotId: Int) {
         slotPlayers.remove(slotId)?.releaseInternal()
         hotplugMonitor.updateActiveSlots(!engineReleased.get() && slotPlayers.isNotEmpty())
-        frameFlowViews.remove(slotId)
-        frameFlows.remove(slotId)?.let { flow ->
-            val leftover = flow.value
-            flow.value = null
-            leftover?.release()
-        }
-        hdrWhiteLevelFlowViews.remove(slotId)
-        hdrWhiteLevelFlows.remove(slotId)
+        hdrWhiteLevelFlows[slotId]?.value = Bt2408WhiteLevelMetadata.SDR_DEFAULT
         displayHdrController.onSlotStoppedOrReleasedAsync(slotId)
         _slots.update { it - slotId }
         listeners.forEach {
@@ -464,15 +457,10 @@ class LibMpvPlaybackEngine(
         ) { (_, player), budgetMs ->
             player.releaseInternal(teardownTimeoutMs = budgetMs)
         }
-        for ((id, _) in removedPlayers) {
-            frameFlowViews.remove(id)
-            frameFlows.remove(id)?.let { flow ->
-                val leftover = flow.value
-                flow.value = null
-                leftover?.release()
-            }
-            hdrWhiteLevelFlowViews.remove(id)
-            hdrWhiteLevelFlows.remove(id)
+        for ((id, player) in removedPlayers) {
+            // A bounded shutdown may return while a native handle is still being released.
+            player.clearPublishedFrames()
+            hdrWhiteLevelFlows[id]?.value = Bt2408WhiteLevelMetadata.SDR_DEFAULT
         }
         _slots.value = emptyMap()
         runCatching { File(paths.cacheDir, cacheSubdirName).deleteRecursively() }
@@ -618,7 +606,7 @@ class LibMpvPlaybackEngine(
             preferGlShared = preferGlShared,
             forceSoftwareRender = forceSoftwareRender,
             sharedGlRegistry = sharedGlRegistry,
-            frameFlows = frameFlows,
+            frameFlow = frameFlows.getOrPut(slotId) { MutableStateFlow(null) },
             isPoolEmpty = { slotPlayers.isEmpty() },
             isReleased = { released.get() },
             isRenderPaused = { renderPaused },
@@ -2587,7 +2575,7 @@ class LibMpvPlaybackEngine(
                 lastObservedHttpError.set(null)
             }
             unregisterAllProxySessions()
-            renderPipeline.clearPublishedFrames(removeFlow = false)
+            clearPublishedFrames()
             withLiveMpv(expectedGen = stopGen) { mpv -> LibMpvNative.command(mpv, "stop") }
             displayHdrController.onSlotStoppedOrReleasedAsync(slotId)
             hdrWhiteLevelFlows[slotId]?.value = Bt2408WhiteLevelMetadata.SDR_DEFAULT
@@ -2857,6 +2845,8 @@ class LibMpvPlaybackEngine(
             }
         }
 
+        fun clearPublishedFrames() = renderPipeline.clearPublishedFrames()
+
         fun releaseInternal(teardownTimeoutMs: Long = 5_000L) {
             synchronized(initLock) {
                 if (!released.compareAndSet(false, true)) return
@@ -2875,7 +2865,7 @@ class LibMpvPlaybackEngine(
                     shutdownRenderExecutorAfter = true,
                     timeoutMs = teardownTimeoutMs,
                 )
-                renderPipeline.clearPublishedFrames(removeFlow = true)
+                clearPublishedFrames()
 
                 // 2. Finalize render executor shutdown only when no render-thread quiesce handoff is still in flight.
                 renderPipeline.finalizeRenderExecutorShutdown(

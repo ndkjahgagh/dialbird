@@ -332,6 +332,7 @@
     <string name="err_lan_pin_locked_session">Setup session locked after too many wrong PIN attempts. Restart QR setup.</string>
     <string name="settings_backup_passphrase_invalid">Incorrect backup passphrase or corrupted encrypted backup.</string>
     <string name="settings_backup_passphrase_required">Enter a passphrase of at least %1$d characters for encrypted credential backups.</string>
+    <string name="err_uhd_grid_tcl">Choose an HD channel for multiview on this TV. You can watch this 4K feed in full screen.</string>
     <string name="err_unsupported_video_track">This device cannot decode the video format for this channel.</string>
     <string name="settings_dvr_smb_save_failed">Could not save SMB/NAS settings.</string>
     <string name="smb_err_auth_failed">Authentication failed. Check username and password.</string>

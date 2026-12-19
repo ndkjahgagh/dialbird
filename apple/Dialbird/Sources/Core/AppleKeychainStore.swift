@@ -35,7 +35,6 @@ final class AppleKeychainStore: NSObject, AppleKeychainStringStore, @unchecked S
     private let service: String
     private let lock = NSLock()
     private var corruptionDetected = false
-    private var lastErrorMessage: String?
 
     init(service: String = "com.dialbird.app.credentials") {
         self.service = service
@@ -71,18 +70,16 @@ final class AppleKeychainStore: NSObject, AppleKeychainStringStore, @unchecked S
             }
             let err = AppleKeychainError.unexpectedStatus(operation: "read", status: status)
             let desc = err.localizedDescription
-            lastErrorMessage = desc
             lock.unlock()
-            Self.logger.error("Keychain read failed for key=\(key, privacy: .public): \(desc, privacy: .public)")
+            Self.logger.error("Keychain read failed for key=\(key, privacy: .private): \(desc, privacy: .public)")
             return .failure(err)
         }
         guard let data = item as? Data, let text = String(data: data, encoding: .utf8) else {
             corruptionDetected = true
             let err = AppleKeychainError.utf8DecodingFailed
             let desc = err.localizedDescription
-            lastErrorMessage = desc
             lock.unlock()
-            Self.logger.error("Keychain UTF-8 decode failed for key=\(key, privacy: .public): \(desc, privacy: .public)")
+            Self.logger.error("Keychain UTF-8 decode failed for key=\(key, privacy: .private): \(desc, privacy: .public)")
             return .failure(err)
         }
         lock.unlock()
@@ -165,22 +162,10 @@ final class AppleKeychainStore: NSObject, AppleKeychainStringStore, @unchecked S
             } else {
                 try deleteValue(forKey: key)
             }
-            lock.lock()
-            lastErrorMessage = nil
-            lock.unlock()
         } catch {
             let desc = error.localizedDescription
-            lock.lock()
-            lastErrorMessage = desc
-            lock.unlock()
-            Self.logger.error("Keychain \(value == nil ? "delete" : "write", privacy: .public) failed for key=\(key, privacy: .public): \(desc, privacy: .public)")
+            Self.logger.error("Keychain \(value == nil ? "delete" : "write", privacy: .public) failed for key=\(key, privacy: .private): \(desc, privacy: .public)")
         }
-    }
-
-    func lastKeychainError() -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        return lastErrorMessage
     }
 
     func allKeys() -> [String] {
@@ -198,7 +183,6 @@ final class AppleKeychainStore: NSObject, AppleKeychainStringStore, @unchecked S
         guard status == errSecSuccess, let rows = result as? [[String: Any]] else {
             let err = AppleKeychainError.unexpectedStatus(operation: "list", status: status)
             let desc = err.localizedDescription
-            lastErrorMessage = desc
             Self.logger.error("Keychain list failed: \(desc, privacy: .public)")
             return []
         }

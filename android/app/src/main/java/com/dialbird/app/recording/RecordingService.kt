@@ -1,5 +1,6 @@
 package com.dialbird.app.recording
 
+import androidx.core.net.toUri
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.vm.ExternalProfilePolicy
@@ -22,7 +23,6 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.player.MultiViewBudgetPolicy
-import com.dialbird.app.recording.LiveCapture
 import kotlinx.coroutines.*
 import java.io.OutputStream
 import java.util.concurrent.ArrayBlockingQueue
@@ -142,7 +142,7 @@ class RecordingService : Service() {
                 0,
                 RecordingScheduler.service(this, RecordingScheduler.STOP, id)
                     .putExtra(EXTRA_NOTIFICATION_STOP, true)
-                    .setData(android.net.Uri.parse("dialbird-recording:$id")),
+                    .setData("dialbird-recording:$id".toUri()),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             builder.addAction(0, localized.getString(R.string.player_stop_recording), stop)
@@ -949,7 +949,7 @@ class RecordingService : Service() {
                                 smbUnreachableAtFinalize = smbCheck is SmbSizeResult.Unreachable
                                 val safProbeAtFinalize: RecordingStorage.SafSizeProbe? = if (!finalSafUri.isNullOrBlank()) {
                                     withContext(Dispatchers.IO) {
-                                        val parsedUri = runCatching { android.net.Uri.parse(finalSafUri) }.getOrNull()
+                                        val parsedUri = runCatching { finalSafUri.toUri() }.getOrNull()
                                         if (parsedUri != null) {
                                             RecordingStorage.probeSafDocumentSize(this@RecordingService, parsedUri)
                                         } else {

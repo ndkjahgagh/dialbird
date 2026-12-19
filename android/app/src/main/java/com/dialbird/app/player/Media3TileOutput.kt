@@ -24,3 +24,15 @@ internal class Media3TileOutput {
 /** A focus/layout update must not undo the adaptive fallback while a crowded grid is dropping frames. */
 internal fun multiViewFrameRateCap(requestedFps: Int, tileCount: Int, dropBursts: Int): Int =
     if (tileCount >= 3 && dropBursts > 0) minOf(30, requestedFps) else requestedFps
+
+/** The largest picture and the audible tile can differ in 1+3, PiP and zoomed layouts. */
+internal fun isMultiViewVideoPrimary(slotIndex: Int, videoFocus: Int?, audioFocus: Int): Boolean =
+    slotIndex == (videoFocus ?: audioFocus)
+
+/** Single-rendition streams can exceed selector caps. Restore their HFR fallback on demotion. */
+internal fun multiViewDropDecimation(
+    isPrimary: Boolean,
+    tileCount: Int,
+    dropBursts: Int,
+    degradedComposition: Boolean,
+): Boolean = !isPrimary && (degradedComposition || (tileCount >= 3 && dropBursts > 0))

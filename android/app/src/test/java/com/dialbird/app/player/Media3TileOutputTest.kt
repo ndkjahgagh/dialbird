@@ -52,6 +52,43 @@ class Media3TileOutputTest {
     }
 
     @Test
+    fun videoPriorityFollowsTheHeroEvenWhenAnotherTileHasAudio() {
+        assertTrue(isMultiViewVideoPrimary(2, 2, 0))
+        assertFalse(isMultiViewVideoPrimary(0, 2, 0))
+        assertTrue(isMultiViewVideoPrimary(0, null, 0))
+        assertFalse(isMultiViewVideoPrimary(2, null, 0))
+    }
+
+    @Test
+    fun restoredDropBurstsResumeHfrDecimationOnlyOnCrowdedSecondaryTiles() {
+        val decimator = SecondaryTileFrameDecimator()
+        fun skip(primary: Boolean, fps: Float = 59.94f): Boolean {
+            val force = multiViewDropDecimation(primary, 4, dropBursts = 2, degradedComposition = false)
+            return decimator.shouldSkipOutputFrame(
+                isMultiView = true,
+                isPrimaryOrFocused = primary,
+                isConstrainedSoc = false,
+                forceDecimation = force,
+                firstFrameRendered = true,
+                isDecodeOnlyBuffer = false,
+                isLastBuffer = false,
+                effectiveFps = fps,
+            ).also { decimator.onOutputConsumed() }
+        }
+        assertFalse(skip(false))
+        assertTrue(skip(false))
+        assertFalse(skip(true))
+        assertFalse(skip(false))
+        assertTrue(skip(false))
+        assertFalse(skip(false, 25f))
+        assertFalse(skip(false, 25f))
+        assertFalse(multiViewDropDecimation(false, 4, 0, false))
+        assertFalse(multiViewDropDecimation(false, 2, 1, false))
+        assertTrue(multiViewDropDecimation(false, 2, 0, true))
+        assertFalse(multiViewDropDecimation(true, 4, 2, true))
+    }
+
+    @Test
     fun successfulWritesAndBatchedAc3HalIntervalsDoNotTriggerPrematureAudioStall() {
         val detector = AudioTrackStallDetector()
         fun write(time: Long, blocked: Boolean, head: Int = 123) = detector.observe(head, true, blocked, time)

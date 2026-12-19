@@ -396,13 +396,6 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         lock.unlock()
     }
 
-    func unregisterTaskPolicy(taskIdentifier: Int) {
-        lock.lock()
-        policyContexts.removeValue(forKey: taskIdentifier)
-        policyHopStates.removeValue(forKey: taskIdentifier)
-        lock.unlock()
-    }
-
     fileprivate func trackStreamState(_ state: StreamTaskState) {
         let stateKey = ObjectIdentifier(state)
         lock.lock()
@@ -1175,6 +1168,20 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         }
 
         if let response = state.bufferedHttpResponse {
+            // A chunked 206 may have no Content-Length. Check the bytes we actually
+            // received before rewriting a manifest, unless URLSession decompressed it.
+            if response.statusCode == 206, state.prefix == nil {
+                let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?
+                    .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                if (encoding.isEmpty || encoding == "identity") && !AppleHlsPrefix.canBuffer(
+                    expectedLength: Int64(state.playlistBuffer.count),
+                    status: response.statusCode,
+                    contentRange: response.value(forHTTPHeaderField: "Content-Range")
+                ) {
+                    Self.sendBadGateway(to: state.connection)
+                    return
+                }
+            }
             // DASH .mpd rewriting path
             if state.manifestKind == .dashExplicit || state.manifestKind == .dashCandidateXml {
                 guard let original = String(data: state.playlistBuffer, encoding: .utf8),

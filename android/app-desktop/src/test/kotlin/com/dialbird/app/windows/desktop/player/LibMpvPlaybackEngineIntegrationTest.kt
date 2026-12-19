@@ -13,6 +13,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -20,6 +22,31 @@ import java.io.File
 import java.nio.file.Files
 
 class LibMpvPlaybackEngineIntegrationTest {
+
+    @Test
+    fun retainedSurfaceObservesReacquiredSlotAfterSingleAndGlobalRelease() {
+        val tempDir = Files.createTempDirectory("dialbird-slot-observer-").toFile()
+        val engine = LibMpvPlaybackEngine(
+            paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories(),
+            audioEndpointMonitor = null,
+        )
+        try {
+            val frames = engine.frameFlow(0)
+            val hdr = engine.hdrWhiteLevelMetadataFlow(0)
+            engine.acquireSlot(0)
+            for (release in listOf({ engine.releaseSlot(0) }, { engine.releaseAll() })) {
+                release()
+                assertNull(frames.value)
+                assertEquals(Bt2408WhiteLevelMetadata.SDR_DEFAULT, hdr.value)
+                engine.acquireSlot(0)
+                assertSame(frames, engine.frameFlow(0))
+                assertSame(hdr, engine.hdrWhiteLevelMetadataFlow(0))
+            }
+        } finally {
+            engine.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
 
     private fun resolveTestMediaFiles(tempDir: File): List<File> {
         val mediaDir = System.getProperty("dialbird.testMedia.dir")?.let(::File)
@@ -101,8 +128,9 @@ class LibMpvPlaybackEngineIntegrationTest {
                 ),
             )
 
+            val retainedSurface = engine.frameFlow(0)
             val firstFrame = withTimeout(15_000L) {
-                engine.frameFlow(0).first { it != null && it.width > 0 && it.height > 0 }
+                retainedSurface.first { it != null && it.width > 0 && it.height > 0 }
             }
             assertNotNull(firstFrame)
             assertTrue("Expected non-zero frame width", firstFrame!!.width >= 320)
@@ -128,6 +156,7 @@ class LibMpvPlaybackEngineIntegrationTest {
             assertEquals(1.5f, diag.playbackSpeed, 0.01f)
             slot0.stop()
             engine.releaseSlot(0)
+            assertNull(retainedSurface.value)
 
             // 2. 2x2 Quad Multi-View across slots 0..3 + audio focus switching
             for (slotId in 0..3) {
@@ -146,8 +175,9 @@ class LibMpvPlaybackEngineIntegrationTest {
             engine.setFocusedAudioSlot(2)
 
             for (slotId in 0..3) {
+                val output = if (slotId == 0) retainedSurface else engine.frameFlow(slotId)
                 val f = withTimeout(20_000L) {
-                    engine.frameFlow(slotId).first { it != null && it.width > 0 && it.height > 0 }
+                    output.first { it != null && it.width > 0 && it.height > 0 }
                 }
                 assertNotNull("Expected rendered frame on Multi-View slot $slotId", f)
                 assertTrue(f!!.width > 0 && f.height > 0)

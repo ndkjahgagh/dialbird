@@ -324,6 +324,7 @@
     <string name="err_lan_pin_locked_session">تم قفل جلسة الإعداد بعد محاولات PIN خاطئة كثيرة. أعد تشغيل إعداد رمز QR.</string>
     <string name="settings_backup_passphrase_invalid">عبارة مرور النسخة الاحتياطية غير صحيحة أو أن النسخة المشفّرة تالفة.</string>
     <string name="settings_backup_passphrase_required">أدخل عبارة مرور من %1$d أحرف على الأقل للنسخ الاحتياطية المشفّرة ببيانات الاعتماد.</string>
+    <string name="err_uhd_grid_tcl">اختر قناة بدقة HD للعرض المتعدد على هذا التلفزيون. يمكنك مشاهدة بث 4K هذا بملء الشاشة.</string>
     <string name="err_unsupported_video_track">لا يمكن لهذا الجهاز فك ترميز تنسيق الفيديو لهذه القناة.</string>
     <string name="settings_dvr_smb_save_failed">تعذر حفظ إعدادات SMB/NAS.</string>
     <string name="smb_err_auth_failed">فشلت المصادقة. تحقق من اسم المستخدم وكلمة المرور.</string>

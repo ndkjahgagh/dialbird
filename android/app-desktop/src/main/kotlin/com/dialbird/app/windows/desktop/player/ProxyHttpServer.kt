@@ -457,7 +457,6 @@ internal class ProxyHttpServer(
                 "Connection: close\r\n\r\n"
             ).toByteArray(StandardCharsets.ISO_8859_1)
 
-        private val CRLF_BYTES = "\r\n".toByteArray(StandardCharsets.ISO_8859_1)
         private val FINAL_CHUNK_BYTES = "0\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1)
 
         internal fun writeHttpHeaders(

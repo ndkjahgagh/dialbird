@@ -631,12 +631,6 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         return backend
     }
 
-    func currentMpvLifecycle() -> AppleMpvLifecycleCoordinator? {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return mpvLifecycle
-    }
-
     func currentAvPlayerRef() -> AVPlayer? {
         stateLock.lock()
         defer { stateLock.unlock() }

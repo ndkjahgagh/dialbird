@@ -143,6 +143,25 @@ final class AppleTransportSafetyTests: XCTestCase {
         XCTAssertEqual(media.bytes.count, AppleHlsPrefix.maximumPrefixBytes)
     }
 
+    func testXtreamTransportStreamAndPlaylistDetection() throws {
+        let ts = try XCTUnwrap(URL(string: "http://media.example/live/demo.ts"))
+        XCTAssertTrue(AppleHlsPrefix.isExplicitMediaType("video/mp2t"))
+        XCTAssertFalse(AppleHlsPrefix.isAdvertised(contentType: "video/mp2t", finalUrl: ts))
+
+        // A null MPEG-TS packet cut across network callbacks must remain ordinary media.
+        let packet = Data([0x47, 0x1F, 0xFF, 0x10]) + Data(repeating: 0xFF, count: 184)
+        var media = AppleHlsPrefix()
+        XCTAssertEqual(media.observe(packet.prefix(1)), .ordinary)
+        XCTAssertEqual(media.observe(packet.dropFirst() + packet + packet), .ordinary)
+        XCTAssertEqual(media.bytes.count, AppleHlsPrefix.maximumPrefixBytes)
+
+        let playlist = try XCTUnwrap(URL(string: "http://media.example/get.php?type=m3u_plus&output=mpegts"))
+        XCTAssertFalse(AppleHlsPrefix.isAdvertised(contentType: "application/octet-stream", finalUrl: playlist))
+        var generic = AppleHlsPrefix()
+        XCTAssertEqual(generic.observe(Data(" \r\n#EXT".utf8)), .needMore)
+        XCTAssertEqual(generic.observe(Data("M3U\r\n".utf8)), .playlist)
+    }
+
     func testProtectedHlsRejectsOversizeAndIncompleteRange() {
         XCTAssertFalse(AppleHlsPrefix.canBuffer(
             expectedLength: Int64(AppleHlsPrefix.maximumPlaylistBytes) + 1,
@@ -154,6 +173,16 @@ final class AppleTransportSafetyTests: XCTestCase {
         XCTAssertTrue(AppleHlsPrefix.canBuffer(expectedLength: 9, status: 206, contentRange: "bytes 0-8/9"))
         var undecidable = AppleHlsPrefix()
         XCTAssertEqual(undecidable.observe(Data(repeating: 0x20, count: 513)), .ambiguous)
+    }
+
+    func testManifestRangeMustAgreeWithTransferLength() {
+        XCTAssertFalse(AppleHlsPrefix.canBuffer(expectedLength: 3, status: 206, contentRange: "bytes 0-8/9"))
+        XCTAssertFalse(AppleHlsPrefix.canBuffer(expectedLength: 10, status: 206, contentRange: "bytes 0-8/9"))
+        XCTAssertFalse(AppleHlsPrefix.canBuffer(expectedLength: 3, status: 200, contentRange: "bytes 0-2/9"))
+        XCTAssertFalse(AppleHlsPrefix.canBuffer(expectedLength: 0, status: 204, contentRange: nil))
+        XCTAssertTrue(AppleHlsPrefix.canBuffer(expectedLength: -1, status: 206, contentRange: "bytes 0-8/9"))
+        XCTAssertTrue(AppleHlsPrefix.canBuffer(expectedLength: 9, status: 206, contentRange: "bytes 0-8/9"))
+        XCTAssertTrue(AppleHlsPrefix.canBuffer(expectedLength: -1, status: 200, contentRange: nil))
     }
 
     func testProtectedGenericHlsSeekReturnsACompleteRewrittenPlaylist() async throws {

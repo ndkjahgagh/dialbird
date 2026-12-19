@@ -22,6 +22,30 @@ private val TRAILING_PAREN_NOTE_RE = Regex("""\s*\([^)]*\)\s*$""")
 private val MULTI_SPACE_RE = Regex("""\s+""")
 private val NUMBERED_LINK_LABEL_RE = Regex("""^link\s*\d+$""")
 private val HEADER_PLACEHOLDER_RE = Regex("""^(?:xtrem[e]?\s*codes?\s*:?|premium\s+urls?)$""", RegexOption.IGNORE_CASE)
+private fun orderLabel(name: String) = """(?:\*\*$name\*\*\\?\*?|$name\*?):"""
+private val INLINE_ORDER_RE = Regex(
+    orderLabel("username") + """ +(\S+) +""" + orderLabel("password") + """ (\S+) +""" +
+        orderLabel("url") + """ +(\S+) +m3u +url: +(\S+)""",
+    RegexOption.IGNORE_CASE,
+)
+
+// Pasting a formatted receipt can put all four fields on one line. Only unwrap a complete,
+// unambiguous order. Never rewrite a password in a standalone label or follow a hidden link.
+private fun splitInlineOrder(line: String): List<String>? {
+    val trimmed = line.trim()
+    if (!trimmed.startsWith("**Username", true) && !trimmed.startsWith("Username", true)) return null
+    val (user, pass, server, playlist) = INLINE_ORDER_RE.matchEntire(trimmed)?.destructured ?: return null
+    return listOf("Username: $user", "Password: $pass", "URL: $server", "M3U URL: $playlist")
+}
+
+private fun visibleOrderAddress(value: String): String? {
+    if (!value.startsWith('[')) return value
+    val separator = value.indexOf("](")
+    if (separator <= 1 || !value.endsWith(')')) return null
+    val visible = value.substring(1, separator)
+    val target = value.substring(separator + 2, value.lastIndex).replace("\\&", "&")
+    return visible.takeIf { it == target }
+}
 
 /** Parse one explicitly pasted order. Conflicting fields fail as a unit, with no partial fill. */
 internal fun parseXtreamSetup(text: String): XtreamSetup? {
@@ -36,9 +60,8 @@ internal fun parseXtreamSetup(text: String): XtreamSetup? {
 
     val logicalLines = ArrayList<String>()
     for (rawLine in text.lineSequence()) {
-        for (segment in rawLine.split(INLINE_SEMICOLON_SPLIT_RE)) {
-            logicalLines += segment
-        }
+        val line = rawLine.trimStart().removePrefix("&#x20;")
+        logicalLines += splitInlineOrder(line) ?: line.split(INLINE_SEMICOLON_SPLIT_RE)
     }
 
     val fields = ArrayList<Pair<String, String>>(logicalLines.size)
@@ -90,7 +113,7 @@ internal fun parseXtreamSetup(text: String): XtreamSetup? {
         ) {
             continue
         }
-        var address = trimmedValue.let {
+        var address = (visibleOrderAddress(trimmedValue) ?: return null).let {
             if (it.startsWith("http\\://", true) || it.startsWith("https\\://", true)) it.replaceFirst("\\://", "://")
             else it
         }

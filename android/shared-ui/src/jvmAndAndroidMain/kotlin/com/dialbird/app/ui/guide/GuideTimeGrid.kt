@@ -58,6 +58,6 @@ internal object GuideTimeGrid {
         if (dayDelta == 0) return windowStepOffset == 0
         val todayDate = Instant.ofEpochSecond(slotFloorSec).atZone(zone).toLocalDate()
         val windowDate = Instant.ofEpochSecond(windowStartSec).atZone(zone).toLocalDate()
-        return windowDate == todayDate.plusDays(dayDelta.toLong())
+        return windowDate.isEqual(todayDate.plusDays(dayDelta.toLong()))
     }
 }

@@ -25,7 +25,6 @@ import com.dialbird.app.data.db.RecentChannelEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.db.VodDownloadEntity
-import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
 import com.dialbird.app.JellyfinTrickplayTileSpec
@@ -43,29 +42,19 @@ import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.data.ingest.IptvHttpSecurity
 import com.dialbird.app.data.config.StreamUrlResolver
-import com.dialbird.app.PlexEndDecision
 import com.dialbird.app.plex.PlexMediaItem
-import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.PlexTrackMatcher
-import com.dialbird.app.plex.seekPreviewPath
-import com.dialbird.app.player.alternateLiveFormat
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.forSource
 import com.dialbird.app.data.ingest.SyncRequests
 import com.dialbird.app.player.SubtitleApplyDecision
 import com.dialbird.app.vod.VodCatalogItem
-import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
 import com.dialbird.app.player.VodTrackMatcher
 import com.dialbird.app.player.VodTrackScope
 import com.dialbird.app.player.BackgroundAudioPolicy
-import com.dialbird.app.data.ingest.DispatcharrFailoverPolicy
-import com.dialbird.app.player.FailoverCircuitBreaker
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.api.PlaybackEngineListener
-import com.dialbird.app.player.PlaybackEventDisposition
-import com.dialbird.app.player.PlaybackRecoveryHint
-import com.dialbird.app.player.PlaybackRecoveryPolicy
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
@@ -81,24 +70,18 @@ import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.vm.ProviderReliability
 import com.dialbird.app.vm.RecordingHandoff
 import com.dialbird.app.vm.StreamOutcome
-import com.dialbird.app.vm.UxPersonalizationAndDiagnosticsController
-import com.dialbird.app.vm.recoverableTileTransport
 import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.aspectLabel
-import com.dialbird.app.vm.core.decoderLabel
 import com.dialbird.app.data.config.runSuspendCatching
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
-import kotlin.math.abs
 
 /**
  * Unified single-player playback lifecycle coordinator owning Live, Catch-Up, Replay, Manual

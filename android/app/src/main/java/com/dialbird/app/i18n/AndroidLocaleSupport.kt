@@ -9,10 +9,12 @@ import android.os.LocaleList
 import androidx.annotation.PluralsRes
 import androidx.annotation.StringRes
 import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.content.edit
 import com.dialbird.app.R
 import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
+import java.lang.ref.WeakReference
 import java.util.Locale
 
 fun DialbirdLocales.activeLocale(context: Context): Locale {
@@ -31,7 +33,7 @@ object AppLocaleContext {
     private data class CachedWrappedContext(
         val localeTag: String,
         val baseConfig: Configuration,
-        val wrappedContext: Context,
+        val wrappedContext: WeakReference<Context>,
     )
 
     @Volatile
@@ -49,9 +51,7 @@ object AppLocaleContext {
         val normalized = DialbirdLocales.normalizeTag(rawTag)
         runCatching {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString(PREF_APP_LANGUAGE_TAG, normalized)
-                .apply()
+                .edit { putString(PREF_APP_LANGUAGE_TAG, normalized) }
         }
         cachedAppWrapped = null
         return normalized
@@ -64,7 +64,7 @@ object AppLocaleContext {
         if (context is Application) {
             val cached = cachedAppWrapped
             if (cached != null && cached.localeTag == localeTag && cached.baseConfig == baseResConfig) {
-                return cached.wrappedContext
+                cached.wrappedContext.get()?.let { return it }
             }
         }
         val config = Configuration(baseResConfig)
@@ -75,7 +75,7 @@ object AppLocaleContext {
             cachedAppWrapped = CachedWrappedContext(
                 localeTag = localeTag,
                 baseConfig = Configuration(baseResConfig),
-                wrappedContext = wrapped,
+                wrappedContext = WeakReference(wrapped),
             )
         }
         return wrapped

@@ -1,8 +1,13 @@
 package com.dialbird.app.player
 
+import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.ParsableByteArray
 import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.extractor.DiscardingTrackOutput
+import androidx.media3.extractor.ForwardingTrackOutput
+import androidx.media3.extractor.TrackOutput
 import com.dialbird.app.data.config.DoviProfile7Mode
 import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
@@ -31,6 +36,255 @@ import org.junit.Test
  * `V-NEW-1`, `V-NEW-2`, `V-NEW-3`, `P0-07`, `P0-08`, `P0-09`, `PL-P1-00a/b/d`, `PL-P1-4`, `PL-P1-12`, `PL-P2-3`.
  */
 class Media3MultiViewRemediationTest {
+    @Test
+    fun onlyExtraSecondaryTilesOnConstrainedDevicesPreferSmallerAdaptiveVariants() {
+        for (tier in DeviceMemoryTier.values()) {
+            assertEquals(tier, tileScalingTier(tier, true, 2, false))
+            assertEquals(tier, tileScalingTier(tier, false, 4, false))
+            assertEquals(tier, tileScalingTier(tier, true, 4, true))
+            for (count in 3..4) {
+                val smaller = tileScalingTier(tier, true, count, false)
+                val cap = MultiViewBudgetPolicy.computeTileVideoCap("2x2", 1, 0, count, smaller)
+                assertEquals(MultiViewTileVideoCap(960, 540, 30, 2_500_000), cap)
+                val off = MultiViewBudgetPolicy.computeTileVideoCap("2x2", 1, 0, count, smaller, false)
+                assertEquals(Int.MAX_VALUE, off.maxHeight)
+            }
+        }
+    }
+
+    private data class Sample(
+        val timeUs: Long,
+        val flags: Int,
+        val size: Int,
+        val offset: Int,
+        val crypto: TrackOutput.CryptoData? = null,
+    )
+
+    private class RecordingOutput(mime: String = MimeTypes.VIDEO_H264) :
+        ForwardingTrackOutput(DiscardingTrackOutput()) {
+        val samples = mutableListOf<Sample>()
+        val reader = AvcAccessUnitOutput(this).apply {
+            format(Format.Builder().setSampleMimeType(mime).build())
+        }
+
+        fun push(bytes: ByteArray) {
+            // PES data commonly starts partway into a packet and ends before the backing array does.
+            val packet = ParsableByteArray(byteArrayOf(0x55) + bytes + byteArrayOf(0x55))
+            packet.position = 1
+            reader.sampleData(packet, bytes.size)
+            assertEquals(1 + bytes.size, packet.position)
+        }
+
+        override fun sampleMetadata(timeUs: Long, flags: Int, size: Int, offset: Int, cryptoData: TrackOutput.CryptoData?) {
+            samples += Sample(timeUs, flags, size, offset, cryptoData)
+        }
+    }
+
+    private val aud = byteArrayOf(0, 0, 1, 9, 0x10)
+    private val idr = byteArrayOf(0, 0, 1, 0x65, 0x42, 0x21)
+    private val slice = byteArrayOf(0, 0, 1, 0x41, 0x35)
+
+    @Test
+    fun avcCoalescesSplitAudAndHeadersWithThePictureKeepingItsTimestampFlagsAndOffset() {
+        val spsPpsSei = byteArrayOf(0, 0, 1, 0x67, 0x64, 0, 0, 1, 0x68, 0x11, 0, 0, 1, 6, 5)
+        for (headers in listOf(aud, aud + spsPpsSei)) {
+            val bytes = headers + idr + aud
+            for (split in 1 until bytes.size) {
+                val sink = RecordingOutput()
+                sink.push(bytes.copyOfRange(0, split))
+                sink.push(bytes.copyOfRange(split, bytes.size))
+                sink.reader.sampleMetadata(10L, 0, headers.size, idr.size + aud.size, null)
+                assertTrue("Unexpected header sample at split $split", sink.samples.isEmpty())
+                sink.reader.sampleMetadata(20L, C.BUFFER_FLAG_KEY_FRAME, idr.size, aud.size, null)
+                assertEquals(
+                    "Split $split of ${bytes.size}",
+                    listOf(Sample(20L, C.BUFFER_FLAG_KEY_FRAME, headers.size + idr.size, aud.size)),
+                    sink.samples,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun avcFourBytePrefixesIncludeTheLeadingZeroOnce() {
+        val delimiter = byteArrayOf(0) + aud
+        val picture = byteArrayOf(0) + slice
+        for (split in listOf(false, true)) {
+            val sink = RecordingOutput()
+            if (split) {
+                // A split prefix can leave the leading zero with the preceding sample.
+                sink.push(delimiter + byteArrayOf(0, 0))
+                sink.push(picture.copyOfRange(2, picture.size))
+            } else {
+                sink.push(delimiter + picture)
+            }
+            val pictureSize = if (split) picture.size - 1 else picture.size
+            val total = delimiter.size + picture.size
+            sink.reader.sampleMetadata(10L, 0, total - pictureSize, pictureSize, null)
+            sink.reader.sampleMetadata(10L, 0, pictureSize, 0, null)
+            assertEquals(listOf(Sample(10L, 0, total, 0)), sink.samples)
+        }
+    }
+
+    @Test
+    fun avcJoinsSeparatelyFlaggedHeadersAndFillerEvenWithoutADelimiter() {
+        val filler = byteArrayOf(0, 0, 1, 12, 0x80.toByte())
+        val sps = byteArrayOf(0, 0, 1, 0x67, 0x64)
+        val sink = RecordingOutput()
+        sink.push(filler + sps + idr)
+        sink.reader.sampleMetadata(8L, 0, filler.size, sps.size + idr.size, null)
+        sink.reader.sampleMetadata(9L, 0, sps.size, idr.size, null)
+        sink.reader.sampleMetadata(10L, C.BUFFER_FLAG_KEY_FRAME, idr.size, 0, null)
+        assertEquals(listOf(Sample(10L, C.BUFFER_FLAG_KEY_FRAME, filler.size + sps.size + idr.size, 0)), sink.samples)
+    }
+
+    @Test
+    fun avcNeverDeduplicatesEqualTimestampPicturesWithoutAudOrUnknownHeaders() {
+        val unknown = aud + byteArrayOf(0, 0, 1, 0x1e, 0x33)
+        for (first in listOf(slice, unknown, aud + slice)) {
+            val sink = RecordingOutput()
+            sink.push(first + idr)
+            sink.reader.sampleMetadata(10L, 0, first.size, idr.size, null)
+            sink.reader.sampleMetadata(10L, C.BUFFER_FLAG_KEY_FRAME, idr.size, 0, null)
+            assertEquals(
+                listOf(Sample(10L, 0, first.size, idr.size), Sample(10L, C.BUFFER_FLAG_KEY_FRAME, idr.size, 0)),
+                sink.samples,
+            )
+        }
+    }
+
+    @Test
+    fun encryptedAndNonAvcSamplesPassThroughUnchanged() {
+        val encrypted = TrackOutput.CryptoData(C.CRYPTO_MODE_AES_CTR, ByteArray(16), 0, 0)
+        val cases = listOf(
+            Triple(MimeTypes.VIDEO_H264, 0, encrypted),
+            Triple(MimeTypes.VIDEO_H264, C.BUFFER_FLAG_ENCRYPTED, null),
+            Triple(MimeTypes.VIDEO_H265, 0, null),
+        )
+        for ((mime, flags, crypto) in cases) {
+            val sink = RecordingOutput(mime)
+            sink.push(aud + slice)
+            sink.reader.sampleMetadata(10L, flags, aud.size, slice.size, crypto)
+            sink.reader.sampleMetadata(10L, flags, slice.size, 0, crypto)
+            assertEquals(
+                listOf(Sample(10L, flags, aud.size, slice.size, crypto), Sample(10L, flags, slice.size, 0, crypto)),
+                sink.samples,
+            )
+        }
+    }
+
+    @Test
+    fun avcSeekClearsPendingHeadersAndRestartsDetection() {
+        val sink = RecordingOutput()
+        sink.push(aud + slice)
+        sink.reader.sampleMetadata(10L, 0, aud.size, slice.size, null)
+        sink.reader.reset()
+        sink.push(ByteArray(aud.size) + slice)
+        sink.reader.sampleMetadata(20L, 0, slice.size, 0, null)
+        sink.push(aud + slice)
+        sink.reader.sampleMetadata(30L, 0, aud.size, slice.size, null)
+        sink.reader.sampleMetadata(30L, 0, slice.size, 0, null)
+        assertEquals(listOf(Sample(20L, 0, slice.size, 0), Sample(30L, 0, aud.size + slice.size, 0)), sink.samples)
+    }
+
+    @Test
+    fun avcNeverExtendsAnOverlappingOrDiscontinuousPicture() {
+        for (size in listOf(slice.size + 1, slice.size - 1)) {
+            val sink = RecordingOutput()
+            sink.push(aud + slice)
+            sink.reader.sampleMetadata(10L, 0, aud.size, slice.size, null)
+            sink.reader.sampleMetadata(20L, 0, size, 0, null)
+            assertEquals(Sample(20L, 0, size, 0), sink.samples.last())
+        }
+    }
+
+    @Test
+    fun shareOnlyLastTwoSmallClearAvcTilesInFullGridOnConstrainedMtk() {
+        fun share(grid: Boolean = true, low: Boolean = true, slot: Int = 3, secure: Boolean = false,
+                  mime: String = "video/avc", width: Int = 1280, height: Int = 720,
+                  name: String? = "c2.mtk.avc.decoder", count: Int = 4, fps: Float = -1f,
+                  level: Int? = android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel31) =
+            DialbirdRenderersFactory.shouldShareAvcLoad(
+                grid, low, slot, secure, mime, width, height, name, count, fps,
+            ) { level }
+        assertTrue(share())
+        assertTrue(share(width = 720, height = 576))
+        for (slot in 0..1) assertFalse(share(slot = slot))
+        assertTrue(share(slot = 2))
+        assertFalse(share(slot = 2, count = 3))
+        assertFalse(share(slot = 2, secure = true))
+        assertFalse(share(secure = true))
+        assertFalse(share(grid = false))
+        assertFalse(share(low = false))
+        assertFalse(share(width = 1920, height = 1080))
+        assertFalse(share(height = -1))
+        assertFalse(share(mime = "video/hevc"))
+        assertFalse(share(name = "c2.android.avc.decoder"))
+        assertFalse(share(name = null))
+    }
+
+    @Test
+    fun tclG17RejectsOnlyUhdHevcInMultiviewBeforeCodecCreation() {
+        fun blocked(
+            width: Int = 3840, height: Int = 2160, mime: String = MimeTypes.VIDEO_H265,
+            grid: Boolean = true, maker: String = "TCL", device: String = "G17",
+        ): Boolean {
+            val fmt = Format.Builder().setSampleMimeType(mime).setWidth(width).setHeight(height).build()
+            return DialbirdRenderersFactory.isUnsafeGridFormat(grid, fmt, maker, device)
+        }
+        assertTrue(blocked())
+        assertTrue(blocked(4096, 1716, maker = "tcl"))
+        assertTrue(blocked(-1, 2160))
+        assertFalse(blocked(1920, 1080))
+        assertFalse(blocked(-1, -1))
+        assertFalse(blocked(grid = false))
+        assertFalse(blocked(device = "G18"))
+        assertFalse(blocked(maker = "Amazon", device = "AFTGAZL"))
+        assertFalse(blocked(mime = MimeTypes.VIDEO_H264))
+    }
+
+    @Test
+    fun secondSoftwareDecoderStaysOffForHighRateAndUnclassified720p() {
+        fun allow(fps: Float, width: Int = 1280, height: Int = 720, level: Int? = null) =
+            DialbirdRenderersFactory.shouldShareAvcLoad(
+                true, true, 2, false, "video/avc", width, height, "c2.mtk.avc.decoder", 4, fps,
+            ) { level }
+        val l31 = android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel31
+        val l32 = android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel32
+        assertTrue(allow(29.97f))
+        assertTrue(allow(30f))
+        assertFalse(allow(59.94f, level = l31))
+        assertFalse(allow(50f, 854, 480))
+        assertTrue(allow(-1f, 854, 480))
+        assertFalse(allow(-1f))
+        assertFalse(allow(-1f, level = l32))
+        assertTrue(allow(-1f, level = l31))
+        assertFalse(allow(-1f, 960, 720, l31))
+        assertFalse(allow(-1f, level = 0))
+    }
+
+    @Test
+    fun multiViewAllowsPlatformSoftwareAvcOnlyForClearStreamsWithoutRealHardware() {
+        val pie = "OMX.google.h264.decoder"
+        val emulator = "c2.goldfish.h264.decoder"
+        val software = "c2.android.avc.decoder"
+        val real = "c2.vendor.avc.decoder"
+        fun select(vararg names: String, allow: Boolean = true) =
+            DialbirdRenderersFactory.multiViewVideoDecoders(
+                names.toList(), allow, name = { it }, isSoftware = { it == software || it == pie },
+            )
+        assertEquals(listOf(software, emulator), select(emulator, software))
+        assertEquals(listOf(emulator), select(emulator, software, allow = false))
+        assertEquals(listOf(emulator), select(emulator))
+        assertEquals(listOf(real), select(software, real))
+        assertEquals(listOf(real, emulator), select(real, emulator, software))
+        assertEquals(listOf(software), select(software))
+        assertEquals(listOf(pie), select(pie))
+        assertEquals(listOf(real), select(pie, real))
+        assertTrue(select(software, allow = false).isEmpty())
+        assertTrue(select(pie, allow = false).isEmpty())
+        assertTrue(select().isEmpty())
+    }
 
     // -------------------------------------------------------------------------
     // V-NEW-1: AndroidDualPlaybackEngine forwards Multi-View onStreamEnded
@@ -368,6 +622,47 @@ class Media3MultiViewRemediationTest {
         assertTrue(isSingleVdecTvCodecList(listOf("c2.mtk.avc.decoder"), totalGiB = 2.29, isTv = true))
         assertFalse(isSingleVdecTvCodecList(listOf("c2.qti.avc.decoder"), totalGiB = 4.0, isTv = true))
         assertFalse(isSingleVdecTvCodecList(listOf("c2.mtk.avc.decoder"), totalGiB = 2.29, isTv = false))
+    }
+
+    @Test
+    fun unknownRateUsesDistinctOutputTimestampsAndIgnoresRenderedRateFeedback() {
+        for (interval in listOf(16_683L, 20_000L, 20_834L)) {
+            val cadence = MultiViewOutputCadence()
+            val decimator = SecondaryTileFrameDecimator()
+            repeat(72) { index ->
+                val pts = index * interval
+                val renderedFps = if (index < 20) 0f else 25f
+                val rate = cadence.sample(pts, renderedFps)
+                repeat(4) { assertEquals(rate, cadence.sample(pts, 60f), 0f) }
+                assertEquals(index >= 12, rate >= 48f)
+                val skip = decimator.shouldSkipOutputFrame(true, false, true, false, true, false, false, rate)
+                assertEquals(index > 12 && index % 2 == 1, skip)
+                decimator.onOutputConsumed()
+            }
+        }
+    }
+
+    @Test
+    fun unknownRateStopsSkippingOnSlowCadenceOrDiscontinuityAndProtectsFocus() {
+        for (interval in listOf(33_333L, 40_000L, 41_708L, 1_000_000L, -20_000L)) {
+            val cadence = MultiViewOutputCadence()
+            val decimator = SecondaryTileFrameDecimator()
+            repeat(6) { assertEquals(0f, cadence.sample(it * 20_000L, 50f), 0f) }
+            val rate = cadence.sample(120_000L, 50f)
+            assertTrue(rate >= 48f)
+            assertFalse(decimator.shouldSkipOutputFrame(true, false, true, false, false, false, false, rate))
+            decimator.onOutputConsumed()
+            assertFalse(decimator.shouldSkipOutputFrame(true, true, true, true, true, false, false, rate))
+            decimator.onOutputConsumed()
+            repeat(20) {
+                assertEquals(0f, cadence.sample(120_000L + (it + 1) * interval, 60f), 0f)
+            }
+        }
+        val cadence = MultiViewOutputCadence()
+        repeat(13) { cadence.sample(it * 16_667L, 0f) }
+        cadence.reset()
+        assertEquals(0f, cadence.sample(13 * 16_667L, 0f), 0f)
+        assertEquals(0f, cadence.sample(C.TIME_UNSET, 0f), 0f)
     }
 
     @Test

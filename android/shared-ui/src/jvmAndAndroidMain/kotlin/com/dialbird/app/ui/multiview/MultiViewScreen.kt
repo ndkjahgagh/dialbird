@@ -180,7 +180,6 @@ fun MultiViewScreen(
     val fold = rememberPlatformFoldingState()?.takeIf { it.isSeparating }
     val budget = state.multiViewBudget
     val mv = state.multiView
-    val modern = true
     val videoPalette = rememberVideoPalette(CinemaGlassDarkPalette)
     val toolbarFill = videoPalette.overlayCard
     val toolbarBorder = videoPalette.overlayBorder

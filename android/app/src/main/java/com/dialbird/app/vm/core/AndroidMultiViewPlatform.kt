@@ -2,6 +2,7 @@ package com.dialbird.app.vm.core
 
 import android.app.Application
 import android.content.SharedPreferences
+import androidx.core.content.edit
 import androidx.lifecycle.SavedStateHandle
 import androidx.media3.common.Player
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
@@ -113,10 +114,10 @@ class AndroidMultiViewPlatform(
     override fun probeRecommendedDecoderCap(): Int = MultiViewBudgetPolicy.probeRecommendedDecoderCap(app)
     override fun hasDecoderCapPref(): Boolean = prefs.contains("mv_decoder_cap")
     override fun putDecoderCap(cap: Int) {
-        prefs.edit().putInt("mv_decoder_cap", cap).apply()
+        prefs.edit { putInt("mv_decoder_cap", cap) }
     }
     override fun putSmartScaling(enabled: Boolean) {
-        prefs.edit().putBoolean("mv_smart_scaling", enabled).apply()
+        prefs.edit { putBoolean("mv_smart_scaling", enabled) }
     }
     override fun readSavedTileIds(): List<String>? =
         savedStateHandle.get<ArrayList<String>>(tileIdsKey)?.toList()?.takeIf { it.isNotEmpty() }

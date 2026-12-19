@@ -6,6 +6,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import androidx.core.graphics.scale
+import androidx.core.net.toUri
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.LanArtworkOriginPolicy
@@ -372,7 +374,7 @@ internal object TvPosterCache {
                     )
                     val w = (decoded.width * scale).toInt().coerceAtLeast(1)
                     val h = (decoded.height * scale).toInt().coerceAtLeast(1)
-                    Bitmap.createScaledBitmap(decoded, w, h, true).also {
+                    decoded.scale(w, h, filter = true).also {
                         if (it !== decoded) decoded.recycle()
                     }
                 } else {
@@ -473,6 +475,6 @@ internal object TvPosterCache {
             httpUrl.queryParameterName(idx).lowercase(Locale.ROOT) in SENSITIVE_QUERY_KEYS
         }
         if (hasSensitiveParam) return fallback
-        return runCatching { Uri.parse(clean) }.getOrDefault(fallback)
+        return runCatching { clean.toUri() }.getOrDefault(fallback)
     }
 }

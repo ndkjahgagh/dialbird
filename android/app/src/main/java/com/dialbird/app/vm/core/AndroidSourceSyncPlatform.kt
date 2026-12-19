@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import androidx.core.content.edit
 import com.dialbird.app.data.config.StartupCacheStats
 import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.StartupCatalogSnapshot
@@ -54,18 +55,18 @@ class AndroidSourceSyncPlatform(private val app: Application) : SourceSyncPlatfo
 
 class SharedPrefsSyncPrefs(private val prefs: SharedPreferences) : SyncPrefs {
     override fun remove(key: String) {
-        prefs.edit().remove(key).apply()
+        prefs.edit { this.remove(key) }
     }
 
     override fun putString(key: String, value: String) {
-        prefs.edit().putString(key, value).apply()
+        prefs.edit { this.putString(key, value) }
     }
 
     override fun putBoolean(key: String, value: Boolean) {
-        prefs.edit().putBoolean(key, value).apply()
+        prefs.edit { this.putBoolean(key, value) }
     }
 
     override fun putInt(key: String, value: Int) {
-        prefs.edit().putInt(key, value).apply()
+        prefs.edit { this.putInt(key, value) }
     }
 }

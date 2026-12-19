@@ -140,10 +140,9 @@ sealed class ConditionalHttpResult {
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 actual class IptvHttpClient private constructor(
     private val baseClientProvider: () -> OkHttpClient,
-    @Suppress("UNUSED_PARAMETER") lazyMarker: Boolean,
 ) {
-    constructor(baseClient: OkHttpClient) : this({ baseClient }, true)
-    actual constructor() : this({ sharedBaseClient }, true)
+    constructor(baseClient: OkHttpClient) : this({ baseClient })
+    actual constructor() : this({ sharedBaseClient })
 
     // P167: Defer OkHttpClient / Windows trust-store initialization off pre-window & Android main thread.
     val client: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {

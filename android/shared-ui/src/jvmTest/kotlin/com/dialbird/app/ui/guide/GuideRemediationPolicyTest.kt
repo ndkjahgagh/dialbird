@@ -213,6 +213,115 @@ class GuideRemediationPolicyTest {
     }
 
     @Test
+    fun groupedCellMovesToLiveChildAtBoundaryWithoutBorrowingItsSiblingsReplayState() {
+        val a = program("A", nowSec, nowSec + 300)
+        val b = program("B", nowSec + 300, nowSec + 600)
+        fun groupAt(offset: Long): TimelineCellSpec {
+            val raw = buildTimelineCells(
+                channel(), listOf(a, b), nowSec, nowSec + 10_800, nowSec + offset,
+                "Live", "No schedule", "Pending",
+            )
+            if (offset >= 300) assertTrue(raw.first().isPastCatchup)
+            return groupShortTimelineCells(raw, nowSec, nowSec + 10_800, 624f).first()
+        }
+        val first = groupAt(299)
+        assertEquals(a, first.program)
+        for (offset in listOf(300L, 420L, 599L)) {
+            val live = groupAt(offset)
+            assertEquals(first.key, live.key)
+            assertEquals(listOf(a, b), live.groupedPrograms)
+            assertEquals("2 · B", live.title)
+            assertEquals(b, live.program)
+            assertTrue(live.isLive)
+            assertFalse(live.isPastCatchup)
+            assertFalse(live.isPastUnplayable)
+        }
+        val archived = groupAt(600)
+        assertFalse(archived.isLive)
+        assertTrue(archived.isPastCatchup)
+    }
+
+    @Test
+    fun groupedRestoreTargetsExactChildWithItsOwnReplayRightsAndFallsBackIfRemoved() {
+        val a = program("A", nowSec, nowSec + 300)
+        val b = program("B", nowSec + 300, nowSec + 600)
+        val c = program("C", nowSec + 600, nowSec + 900)
+        fun restore(start: Long, allowCatchup: Boolean = true): TimelineCellSpec {
+            val raw = buildTimelineCells(
+                channel(), listOf(a, b, c), nowSec, nowSec + 10_800, nowSec + 420,
+                "Live", "No schedule", "Pending", allowCatchup = allowCatchup,
+            )
+            return groupShortTimelineCells(raw, nowSec, nowSec + 10_800, 624f, preferredStartSec = start).first()
+        }
+        val replay = restore(a.startEpochSec)
+        assertEquals(a, replay.program)
+        assertTrue(replay.isPastCatchup)
+        assertFalse(replay.isLive)
+        val locked = restore(a.startEpochSec, allowCatchup = false)
+        assertTrue(locked.isPastUnplayable)
+        assertFalse(locked.isLive)
+        assertFalse(locked.isPastCatchup)
+        val upcoming = restore(c.startEpochSec)
+        assertEquals(c, upcoming.program)
+        assertEquals("3 · C", upcoming.title)
+        assertFalse(upcoming.isLive)
+        assertFalse(upcoming.isPastCatchup)
+        assertFalse(upcoming.isPastUnplayable)
+        assertEquals(b, restore(nowSec - 1).program)
+    }
+
+    @Test
+    fun guideRestoreKeepsOverlapsRewindowsHiddenShowsAndFallsBackForUnreachableTimes() {
+        val floor = 1_800_000L
+        fun restore(start: Long, end: Long? = null) =
+            guideRestoreStep(start, end, slotFloorSec = floor, currentStep = 0, slotCount = 6)
+        assertEquals(0, restore(floor - 300, floor + 1))
+        assertEquals(-1, restore(floor - 300, floor))
+        assertEquals(6, restore(floor + 10_800))
+        val min = floor + MIN_GUIDE_STEP_OFFSET * 1800L
+        val maxEnd = floor + (MAX_GUIDE_STEP_OFFSET + 6) * 1800L
+        assertEquals(MIN_GUIDE_STEP_OFFSET, restore(min - 1, min + 1))
+        assertNull(restore(min - 1, min))
+        assertEquals(MAX_GUIDE_STEP_OFFSET, restore(maxEnd - 1))
+        assertNull(restore(maxEnd))
+    }
+
+    @Test
+    fun partialSchedulesNeverTreatLoadingOrFailedGapsAsLive() {
+        val shows = listOf(
+            program("A", nowSec + 300, nowSec + 600),
+            program("Sliver", nowSec + 900, nowSec + 920),
+            program("B", nowSec + 1200, nowSec + 1500),
+        )
+        for (offset in listOf(120L, 750L, 910L, 1100L, 1800L)) {
+            for (loading in listOf(true, false)) {
+                val cells = buildTimelineCells(
+                    channel(), shows, nowSec, nowSec + 2400, nowSec + offset, "Live", "No schedule", "Pending",
+                    isSliceLoading = loading, isSliceUnavailable = !loading, loadingLabel = "Loading", unavailableLabel = "Failed",
+                )
+                val gap = cells.single { nowSec + offset in it.startSec until it.endSec }
+                assertNull(gap.program)
+                assertEquals(if (loading) GuideGapState.LOADING else GuideGapState.UNAVAILABLE, gap.gapState)
+                assertEquals(if (loading) "Loading" else "Failed", gap.title)
+                assertFalse(gap.isLive)
+                assertFalse(gap.isPastCatchup)
+                assertTrue(cells.zipWithNext().all { (left, right) -> left.endSec == right.startSec })
+            }
+        }
+    }
+
+    @Test
+    fun pastTailIsMissingScheduleInsteadOfPending() {
+        val tail = buildTimelineCells(
+            channel(), listOf(program("A", nowSec - 1200, nowSec - 900)), nowSec - 1200, nowSec,
+            nowSec, "Live", "No schedule", "Pending",
+        ).last()
+        assertEquals("No schedule", tail.title)
+        assertTrue(tail.isPastUnplayable)
+        assertFalse(tail.isLive)
+    }
+
+    @Test
     fun pagingUsesVisibleFullRowsWithOneRowOverlapAndProgressOmitsClippedShows() {
         assertEquals(4, computePageJumpTargetRow(baseRowIdx = 0, direction = 1, visibleFullRows = 5, totalRows = 20))
         assertEquals(7, computePageJumpTargetRow(baseRowIdx = 0, direction = 1, visibleFullRows = 8, totalRows = 20))

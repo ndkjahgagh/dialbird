@@ -34,10 +34,6 @@ enum DialbirdLocales {
         [DialbirdLocaleOption(tag: "", nativeName: systemDefaultLabel)] + supported
     }
 
-    static func pickerItems(systemDefaultLabel: String) -> [(tag: String, label: String)] {
-        options(systemDefaultLabel: systemDefaultLabel).map { ($0.tag, $0.nativeName) }
-    }
-
     static func normalizedTag(_ raw: String) -> String {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "_", with: "-")

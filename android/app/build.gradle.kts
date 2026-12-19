@@ -47,7 +47,7 @@ android {
     defaultConfig {
         applicationId = "com.dialbird.app"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        minSdk = 29
+        minSdk = if (providers.gradleProperty("dialbirdApi28Preview").orNull == "true") 28 else 29
         targetSdk = 36
         versionCode = dialbirdVersionCode
         versionName = dialbirdVersionName
@@ -91,6 +91,9 @@ android {
 
     buildTypes {
         release {
+            if (providers.gradleProperty("dialbirdApi28Preview").orNull == "true") {
+                versionNameSuffix = "-fire-tv-preview.1"
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             ndk {

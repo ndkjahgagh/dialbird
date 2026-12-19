@@ -4,6 +4,8 @@ import android.app.Application
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import com.dialbird.app.data.config.CommercialSkipMode
 import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.SmbDvrConfig
@@ -27,18 +29,18 @@ class AndroidDvrPlatform(
     private val isAppForegroundProvider: () -> Boolean = ::isAppProcessInForeground,
 ) : DvrPlatform {
     override fun putDvrPadding(pre: Int, post: Int) {
-        prefs.edit()
-            .putInt("dvr_pre_padding_min", pre)
-            .putInt("dvr_post_padding_min", post)
-            .apply()
+        prefs.edit {
+            putInt("dvr_pre_padding_min", pre)
+            putInt("dvr_post_padding_min", post)
+        }
     }
 
     override fun putCommercialSkipMode(mode: CommercialSkipMode) {
-        prefs.edit().putString("commercial_skip_mode", mode.name).apply()
+        prefs.edit { putString("commercial_skip_mode", mode.name) }
     }
 
     override fun putCommercialJumpSec(sec: Int) {
-        prefs.edit().putInt("commercial_jump_sec", sec).apply()
+        prefs.edit { putInt("commercial_jump_sec", sec) }
     }
 
     override suspend fun scheduleRecording(item: Recording, prePaddingMinutes: Int, postPaddingMinutes: Int): Recording =
@@ -94,18 +96,18 @@ class AndroidDvrPlatform(
     override fun readConfiguredSafTreeUri(): String? = RecordingStorage.readSafTreeUri(app)?.toString()
 
     override fun isValidContentTreeUri(uriString: String): Boolean {
-        val parsed = runCatching { Uri.parse(uriString.trim()) }.getOrNull() ?: return false
+        val parsed = runCatching { uriString.trim().toUri() }.getOrNull() ?: return false
         return parsed.scheme.equals("content", ignoreCase = true)
     }
 
     override fun isSafTreeWritable(treeUri: String): Boolean =
-        RecordingStorage.isSafTreeWritable(app, Uri.parse(treeUri))
+        RecordingStorage.isSafTreeWritable(app, treeUri.toUri())
 
     override fun persistSafTreeUri(treeUri: String): Boolean =
-        RecordingStorage.persistSafTreeUri(app, Uri.parse(treeUri))
+        RecordingStorage.persistSafTreeUri(app, treeUri.toUri())
 
     override fun saveSafTreeUri(treeUri: String) =
-        RecordingStorage.saveSafTreeUri(app, Uri.parse(treeUri))
+        RecordingStorage.saveSafTreeUri(app, treeUri.toUri())
 
     override fun describeConfiguredTree(): String? = RecordingStorage.describeConfiguredTree(app)
 

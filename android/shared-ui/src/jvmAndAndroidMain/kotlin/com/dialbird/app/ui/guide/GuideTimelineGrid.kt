@@ -29,7 +29,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -123,11 +122,9 @@ import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdCardDivider
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
-import com.dialbird.app.ui.theme.DialbirdDrawerBlack
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
-import com.dialbird.app.ui.theme.DialbirdObsidian
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdTextSubtle
@@ -148,6 +145,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 import java.util.TimeZone
@@ -268,6 +266,24 @@ internal fun guideProgramOverlapsWindow(
     return effectiveEnd > windowStartSec && programStartSec < windowEndSec
 }
 
+/** Null means even the closest allowed window misses the airing. Focus its channel instead. */
+internal fun guideRestoreStep(
+    startSec: Long,
+    endSec: Long?,
+    slotFloorSec: Long,
+    currentStep: Int,
+    slotCount: Int,
+): Int? {
+    fun visible(step: Int): Boolean {
+        val left = slotFloorSec + step * 1800L
+        return guideProgramOverlapsWindow(startSec, endSec, left, left + slotCount * 1800L)
+    }
+    if (visible(currentStep)) return currentStep
+    return ReplayGuideFilterPolicy.computeRestoreStepOffset(
+        startSec, slotFloorSec, MIN_GUIDE_STEP_OFFSET, MAX_GUIDE_STEP_OFFSET,
+    ).takeIf { visible(it) }
+}
+
 /**
  * Computes the next row index for a rapid vertical D-pad step relative to any in-flight
  * [pendingRowFocusIdx], falling back to [currentRowIdx] when no jump is pending.
@@ -344,12 +360,10 @@ internal fun resolvePrioritizedChannelBadge(
 
 private data class GuideHoverCandidate(
     val channelId: String,
-    val rowIndex: Int,
     val programStartSec: Long? = null,
     val gapStartSec: Long? = null,
     val gapEndSec: Long? = null,
     val gapState: GuideGapState = GuideGapState.NONE,
-    val isChannelColumn: Boolean = false,
 )
 
 private const val GUIDE_HOVER_DWELL_MS: Long = 250L
@@ -488,7 +502,7 @@ internal fun VirtualizedTimelineEpgView(
             wasScrolling = scrolling
         }
     }
-    var activeProgramRestoreStart by remember { mutableStateOf<Long?>(null) }
+    val activeProgramRestoreStart = state.lastReturnedProgramStartSec.takeIf { state.pendingDirectoryFocusRestore }
     LaunchedEffect(windowStepOffset) {
         if (spotlightState.anchorTimeEpoch < windowStartSec || spotlightState.anchorTimeEpoch >= windowEndSec) {
             spotlightState.anchorTimeEpoch = windowStartSec + 900L
@@ -526,40 +540,12 @@ internal fun VirtualizedTimelineEpgView(
         spotlightState.hoverGapStartSec = candidate.gapStartSec
         spotlightState.hoverGapEndSec = candidate.gapEndSec
         spotlightState.hoverGapState = candidate.gapState
-        spotlightState.hoverIsChannelColumn = candidate.isChannelColumn
     }
     fun resolveReturnedProgramEndSec(channelId: String?, startSec: Long): Long? {
         if (channelId == null) return null
         return sliceCache.slot(channelId).value?.programs?.firstOrNull { it.startEpochSec == startSec }?.endEpochSec
             ?: state.epgByChannelId[channelId]?.firstOrNull { it.startEpochSec == startSec }?.endEpochSec
             ?: state.replayWindowProgramsByChannelId[channelId]?.firstOrNull { it.startEpochSec == startSec }?.endEpochSec
-    }
-    LaunchedEffect(state.pendingDirectoryFocusRestore, state.returnToDirectoryFocusSeq, state.lastReturnedProgramStartSec) {
-        val retStart = state.lastReturnedProgramStartSec
-        if (state.pendingDirectoryFocusRestore && retStart != null) {
-            activeProgramRestoreStart = retStart
-            val wStart = slotFloorSec + (windowStepOffset * 1800L)
-            val wEnd = wStart + (slotCount * 1800L)
-            val retEnd = resolveReturnedProgramEndSec(state.lastReturnedChannelId, retStart)
-            val overlapsCurrentWindow = guideProgramOverlapsWindow(retStart, retEnd, wStart, wEnd)
-            if (!overlapsCurrentWindow) {
-                windowStepOffset = ReplayGuideFilterPolicy.computeRestoreStepOffset(
-                    programStartSec = retStart,
-                    slotFloorSec = slotFloorSec,
-                    minStep = MIN_GUIDE_STEP_OFFSET,
-                    maxStep = MAX_GUIDE_STEP_OFFSET,
-                )
-            }
-            if (state.lastReturnedChannelId != null) {
-                spotlightState.focusedChannelId = state.lastReturnedChannelId
-            }
-            spotlightState.focusedProgramStart = retStart
-            spotlightState.anchorTimeEpoch = if (overlapsCurrentWindow) {
-                retStart.coerceIn(wStart, (wEnd - 1L).coerceAtLeast(wStart))
-            } else {
-                retStart
-            }
-        }
     }
     val lazySliceSlot: (String) -> MutableState<LoadedGuideSlice?> = remember(sliceCache) {
         { channelId -> sliceCache.slot(channelId) }
@@ -990,19 +976,27 @@ internal fun VirtualizedTimelineEpgView(
         // Virtualized Channel + Program Grid with isolated Now Line overlay
         val headerItemOffset = if (showScrollableSpotlight) 1 else 0
         var activeModalRestore by remember { mutableStateOf<GuideFocusRestoreTarget?>(null) }
-        LaunchedEffect(modalRestoreSeq, modalRestoreTarget) {
+        // The target is set when opening a dialog. Only the dismissal sequence triggers a return.
+        LaunchedEffect(modalRestoreSeq) {
             if (modalRestoreSeq > 0 && modalRestoreTarget != null) {
                 activeModalRestore = modalRestoreTarget
             }
         }
+        // targetChannelId may already have fallen back to the first visible channel. Never
+        // attach a returned airing to that unrelated row when its original channel disappeared.
+        val restoreChannelId = when {
+            activeModalRestore != null -> activeModalRestore?.channelId
+            activeProgramRestoreStart != null -> state.lastReturnedChannelId
+            else -> targetChannelId
+        }
         // P1-G06: Restore exact (channelId, programStartSec / gapStartSec, originType) after player or modal return,
         // consuming only on confirmed focus success or deliberate fallback.
         LaunchedEffect(
-            activeProgramRestoreStart, activeModalRestore,
-            windowStartSec, windowEndSec, targetChannelId, channels.size, sliceCache,
+            activeProgramRestoreStart, state.returnToDirectoryFocusSeq, activeModalRestore,
+            windowStartSec, windowEndSec, restoreChannelId, channelEntriesById, sliceCache,
         ) {
             val modalTarget = activeModalRestore
-            val retChId = modalTarget?.channelId ?: targetChannelId
+            val retChId = restoreChannelId
             val retStart = if (modalTarget != null) modalTarget.programStartSec else activeProgramRestoreStart
             val retGapStart = modalTarget?.gapStartSec
             if (modalTarget == null && activeProgramRestoreStart == null) return@LaunchedEffect
@@ -1015,20 +1009,30 @@ internal fun VirtualizedTimelineEpgView(
                         activeModalRestore = null
                         onModalRestoreConsumed()
                     } else {
-                        activeProgramRestoreStart = null
                         viewModel.consumePendingDirectoryFocusRestore()
                     }
                 }
                 return@LaunchedEffect
             }
-            if (retStart != null) {
-                val retEnd = resolveReturnedProgramEndSec(retChId, retStart)
-                if (!guideProgramOverlapsWindow(retStart, retEnd, windowStartSec, windowEndSec)) return@LaunchedEffect
+            val restoreTime = retStart ?: retGapStart
+            val step = if (restoreTime != null) {
+                val end = retStart?.let { resolveReturnedProgramEndSec(retChId, it) }
+                guideRestoreStep(restoreTime, end, slotFloorSec, windowStepOffset, slotCount)
+            } else windowStepOffset
+            if (step != null && step != windowStepOffset) {
+                windowStepOffset = step
+                return@LaunchedEffect // Restart after the new window is composed.
+            }
+            val channelOnly = step == null || modalTarget?.originType == GuideFocusOriginType.CHANNEL
+            if (!channelOnly && modalTarget == null && retStart != null) {
+                spotlightState.focusedChannelId = retChId
+                spotlightState.focusedProgramStart = retStart
+                spotlightState.anchorTimeEpoch = retStart.coerceIn(windowStartSec, windowEndSec - 1L)
             }
             if (listState.layoutInfo.visibleItemsInfo.none { it.key == retChId }) {
                 listState.scrollToItem(rowIdx + headerItemOffset)
             }
-            if (retChId != null && (retStart != null || retGapStart != null)) {
+            if (!channelOnly && retChId != null && restoreTime != null) {
                 val targetSlot = sliceCache.slot(retChId)
                 val currentSlice = targetSlot.value
                 val alreadyHasTargetProgram = if (retStart != null) {
@@ -1052,14 +1056,14 @@ internal fun VirtualizedTimelineEpgView(
                 }
             }
             withFrameNanos { }
-            var focused = if (modalTarget?.originType == GuideFocusOriginType.CHANNEL) {
+            var focused = if (channelOnly) {
                 runCatching { channelRestoreRequester.requestFocus() }.getOrDefault(false)
             } else {
                 runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false)
             }
             if (!focused) {
                 withFrameNanos { }
-                focused = if (modalTarget?.originType == GuideFocusOriginType.CHANNEL) {
+                focused = if (channelOnly) {
                     runCatching { channelRestoreRequester.requestFocus() }.getOrDefault(false)
                 } else {
                     runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false)
@@ -1074,7 +1078,6 @@ internal fun VirtualizedTimelineEpgView(
                     activeModalRestore = null
                     onModalRestoreConsumed()
                 } else {
-                    activeProgramRestoreStart = null
                     viewModel.consumePendingDirectoryFocusRestore()
                 }
             } else {
@@ -1084,7 +1087,6 @@ internal fun VirtualizedTimelineEpgView(
                         activeModalRestore = null
                         onModalRestoreConsumed()
                     } else {
-                        activeProgramRestoreStart = null
                         viewModel.consumePendingDirectoryFocusRestore()
                     }
                 }
@@ -1366,17 +1368,16 @@ internal fun VirtualizedTimelineEpgView(
                         derivedStateOf { pendingRowFocusIdx == rowIdx }
                     }
                     val rowModalRestore = activeModalRestore?.takeIf { it.channelId == ch.channelId }
-                    val isTargetRow = ch.channelId == (activeModalRestore?.channelId ?: targetChannelId)
+                    val isTargetRow = ch.channelId == restoreChannelId
                     val desiredRestoreStart = when {
                         rowModalRestore != null -> rowModalRestore.programStartSec
-                        isTargetRow && (activeProgramRestoreStart != null || (state.pendingDirectoryFocusRestore && state.lastReturnedProgramStartSec != null)) ->
-                            activeProgramRestoreStart ?: state.lastReturnedProgramStartSec
+                        isTargetRow && activeProgramRestoreStart != null -> activeProgramRestoreStart
                         isTargetRow && state.pendingDirectoryFocusRestore && ch.channelId == spotlightState.focusedChannelId ->
                             spotlightState.focusedProgramStart
                         else -> null
                     }
                     val desiredRestoreGapStart = rowModalRestore?.gapStartSec
-                    val isChannelRestoreRow = isTargetRow && (rowModalRestore?.originType == GuideFocusOriginType.CHANNEL || activeProgramRestoreStart != null || rowModalRestore != null)
+                    val isChannelRestoreRow = isTargetRow && (activeProgramRestoreStart != null || rowModalRestore != null)
                     TimelineChannelRowVirtualized(
                         channel = ch,
                         compactGuide = compactGuide,
@@ -1447,7 +1448,7 @@ internal fun VirtualizedTimelineEpgView(
                             }
                         },
                         onNavigateAboveTopRow = navigateAboveTopRow,
-                        onFocusItem = { prog, cellMidSec, gapStart, gapEnd, gapState, isChannelCol ->
+                        onFocusItem = { prog, cellMidSec, gapStart, gapEnd, gapState ->
                             pendingHover = null
                             spotlightState.clearHover()
                             val sameRow = spotlightState.focusedChannelId == ch.channelId
@@ -1457,20 +1458,17 @@ internal fun VirtualizedTimelineEpgView(
                             spotlightState.focusedGapStartSec = gapStart
                             spotlightState.focusedGapEndSec = gapEnd
                             spotlightState.focusedGapState = gapState
-                            spotlightState.focusedIsChannelColumn = isChannelCol
                             if (!spotlightState.isVerticalJumping && cellMidSec != null && (sameRow || prog != null)) {
                                 spotlightState.anchorTimeEpoch = cellMidSec
                             }
                         },
-                        onHoverEnter = { prog, gapStart, gapEnd, gapState, isChannelCol ->
+                        onHoverEnter = { prog, gapStart, gapEnd, gapState ->
                             pendingHover = GuideHoverCandidate(
                                 channelId = ch.channelId,
-                                rowIndex = rowIdx,
                                 programStartSec = prog?.startEpochSec,
                                 gapStartSec = gapStart,
                                 gapEndSec = gapEnd,
                                 gapState = gapState,
-                                isChannelColumn = isChannelCol,
                             )
                         },
                         onHoverExit = {
@@ -1723,52 +1721,43 @@ fun buildTimelineCells(
     loadingLabel: String = "Loading…",
     unavailableLabel: String = "Schedule unavailable",
 ): List<TimelineCellSpec> = buildList {
-    if (programs.isEmpty()) {
-        val isLive = nowSec in windowStartSec until windowEndSec
-        val (emptyTitle, emptyGapState) = when {
+    fun addGap(key: String, start: Long, end: Long, fallback: String = noScheduleLabel) {
+        val (title, state) = when {
             isSliceLoading -> loadingLabel to GuideGapState.LOADING
             isSliceUnavailable -> unavailableLabel to GuideGapState.UNAVAILABLE
-            isLive -> liveBroadcastFallback to GuideGapState.UNKNOWN
-            else -> noScheduleLabel to GuideGapState.UNKNOWN
+            else -> fallback to GuideGapState.UNKNOWN
         }
         add(
             TimelineCellSpec(
-                key = "empty_${channel.channelId}",
-                startSec = windowStartSec,
-                endSec = windowEndSec,
-                title = emptyTitle,
-                isLive = isLive && !isSliceLoading && !isSliceUnavailable,
+                key = key,
+                startSec = start,
+                endSec = end,
+                title = title,
+                isLive = state == GuideGapState.UNKNOWN && nowSec in start until end,
                 isPastCatchup = false,
-                isPastUnplayable = !isLive && windowEndSec <= nowSec,
+                isPastUnplayable = end <= nowSec,
                 program = null,
-                gapState = emptyGapState,
+                gapState = state,
             ),
         )
+    }
+    if (programs.isEmpty()) {
+        val fallback = if (nowSec in windowStartSec until windowEndSec) liveBroadcastFallback else noScheduleLabel
+        addGap("empty_${channel.channelId}", windowStartSec, windowEndSec, fallback)
     } else {
         var cursorSec = windowStartSec
-        var firstAdded = true
         for (prog in programs) {
             val segStart = maxOf(prog.startEpochSec, cursorSec)
             val segEnd = minOf(prog.endEpochSec, windowEndSec)
             if (segEnd <= segStart) continue
+            val hasGap = segStart - cursorSec >= 60L
+            if (hasGap) {
+                val key = if (isEmpty()) "lead_$segStart" else "gap_before_$segStart"
+                addGap(key, cursorSec, if (segEnd - segStart < 60L) segEnd else segStart)
+            }
             // Drop < 60s sub-minute program edge slivers without erasing preceding schedule gaps.
             if (segEnd - segStart < 60L) {
-                if (segStart - cursorSec >= 60L) {
-                    val gapLive = nowSec in cursorSec until segEnd
-                    add(
-                        TimelineCellSpec(
-                            key = if (firstAdded && cursorSec == windowStartSec) "lead_$segStart" else "gap_before_$segStart",
-                            startSec = cursorSec,
-                            endSec = segEnd,
-                            title = if (isSliceLoading) loadingLabel else noScheduleLabel,
-                            isLive = gapLive,
-                            isPastCatchup = false,
-                            isPastUnplayable = !gapLive && segEnd <= nowSec,
-                            program = null,
-                            gapState = if (isSliceLoading) GuideGapState.LOADING else GuideGapState.UNKNOWN,
-                        ),
-                    )
-                    firstAdded = false
+                if (hasGap) {
                     cursorSec = segEnd
                 } else if (isNotEmpty()) {
                     val last = removeAt(lastIndex)
@@ -1777,23 +1766,6 @@ fun buildTimelineCells(
                 }
                 continue
             }
-            if (segStart - cursorSec >= 60L) {
-                val gapLive = nowSec in cursorSec until segStart
-                add(
-                    TimelineCellSpec(
-                        key = if (firstAdded && cursorSec == windowStartSec) "lead_$segStart" else "gap_before_$segStart",
-                        startSec = cursorSec,
-                        endSec = segStart,
-                        title = if (isSliceLoading) loadingLabel else noScheduleLabel,
-                        isLive = gapLive,
-                        isPastCatchup = false,
-                        isPastUnplayable = !gapLive && segStart <= nowSec,
-                        program = null,
-                        gapState = if (isSliceLoading) GuideGapState.LOADING else GuideGapState.UNKNOWN,
-                    ),
-                )
-            }
-            firstAdded = false
             val actualStart = if (segStart - cursorSec in 1L..59L) cursorSec else segStart
             val isLive = nowSec in prog.startEpochSec until prog.endEpochSec
             val isPast = prog.endEpochSec <= nowSec
@@ -1813,27 +1785,13 @@ fun buildTimelineCells(
             cursorSec = segEnd
         }
         if (windowEndSec - cursorSec >= 60L) {
-            val tailLive = nowSec in cursorSec until windowEndSec
-            val (tailTitle, tailGapState) = when {
-                isSliceLoading -> loadingLabel to GuideGapState.LOADING
-                isSliceUnavailable -> unavailableLabel to GuideGapState.UNAVAILABLE
-                isEmpty() && tailLive -> liveBroadcastFallback to GuideGapState.UNKNOWN
-                isEmpty() -> noScheduleLabel to GuideGapState.UNKNOWN
-                else -> schedulePendingLabel to GuideGapState.UNKNOWN
+            val fallback = when {
+                isEmpty() && nowSec in cursorSec until windowEndSec -> liveBroadcastFallback
+                isNotEmpty() && cursorSec > nowSec -> schedulePendingLabel
+                else -> noScheduleLabel
             }
-            add(
-                TimelineCellSpec(
-                    key = if (isEmpty()) "empty_${channel.channelId}" else "tail_$cursorSec",
-                    startSec = cursorSec,
-                    endSec = windowEndSec,
-                    title = tailTitle,
-                    isLive = tailLive && !isSliceLoading && !isSliceUnavailable,
-                    isPastCatchup = false,
-                    isPastUnplayable = !tailLive && windowEndSec <= nowSec,
-                    program = null,
-                    gapState = tailGapState,
-                ),
-            )
+            val key = if (isEmpty()) "empty_${channel.channelId}" else "tail_$cursorSec"
+            addGap(key, cursorSec, windowEndSec, fallback)
         } else if (isNotEmpty() && cursorSec < windowEndSec) {
             val last = removeAt(lastIndex)
             add(last.copy(endSec = windowEndSec, isPastUnplayable = !last.isLive && !last.isPastCatchup && windowEndSec <= nowSec))
@@ -1851,6 +1809,7 @@ internal fun groupShortTimelineCells(
     windowEndSec: Long,
     timelineWidthDp: Float,
     minCellWidthDp: Float = GUIDE_MIN_TOUCH_CELL_WIDTH_DP,
+    preferredStartSec: Long? = null,
 ): List<TimelineCellSpec> {
     if (cells.size <= 1 || timelineWidthDp <= 0f) return cells
     val spanSec = (windowEndSec - windowStartSec).coerceAtLeast(1L).toDouble()
@@ -1870,18 +1829,19 @@ internal fun groupShortTimelineCells(
                 val first = group.first()
                 val last = group.last()
                 val progs = group.mapNotNull { it.program }
-                val anyLive = group.any { it.isLive }
-                val anyCatchup = group.any { it.isPastCatchup }
+                // The block owns its geometry. All displayed metadata and actions belong to
+                // one airing, including when the user returns from inspecting another child.
+                val selected = preferredStartSec?.let { start ->
+                    group.firstOrNull { it.program?.startEpochSec == start }
+                } ?: group.firstOrNull { it.isLive }
+                    ?: group.firstOrNull { it.isPastCatchup }
+                    ?: first
                 out.add(
-                    TimelineCellSpec(
+                    selected.copy(
                         key = "grp_${first.startSec}_${last.endSec}",
                         startSec = first.startSec,
                         endSec = last.endSec,
-                        title = "${progs.size} · ${first.title}",
-                        isLive = anyLive,
-                        isPastCatchup = anyCatchup,
-                        isPastUnplayable = !anyLive && !anyCatchup && last.isPastUnplayable,
-                        program = first.program,
+                        title = "${progs.size} · ${selected.title}",
                         groupedPrograms = progs,
                     ),
                 )
@@ -1962,8 +1922,8 @@ private fun TimelineChannelRowVirtualized(
     onPageTimeWindow: (Int) -> Unit = {},
     onVerticalStepRow: (Int) -> Boolean = { false },
     onNavigateAboveTopRow: () -> Boolean = { false },
-    onFocusItem: (EpgProgramEntity?, Long?, Long?, Long?, GuideGapState, Boolean) -> Unit,
-    onHoverEnter: (EpgProgramEntity?, Long?, Long?, GuideGapState, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onFocusItem: (EpgProgramEntity?, Long?, Long?, Long?, GuideGapState) -> Unit,
+    onHoverEnter: (EpgProgramEntity?, Long?, Long?, GuideGapState) -> Unit = { _, _, _, _ -> },
     onHoverExit: () -> Unit = {},
     onOpenLive: () -> Unit,
     onInspectGap: (Long, Long, GuideGapState) -> Unit = { _, _, _ -> },
@@ -2021,9 +1981,13 @@ private fun TimelineChannelRowVirtualized(
         }
     }
 
+    // Keep an explicit child selection until focus leaves the group. The parent consumes
+    // restoreStart immediately after requestFocus succeeds.
+    var restoredChildStart by remember(channel.channelId) { mutableStateOf<Long?>(null) }
+    val preferredStart = restoreStart ?: restoredChildStart
     val cells = remember(
         programs, windowStartSec, windowEndSec, bucketToken, channel.channelId, channel.hasCatchup,
-        allowCatchup, isSliceLoading, isSliceUnavailable, timelineWidthDp,
+        allowCatchup, isSliceLoading, isSliceUnavailable, timelineWidthDp, preferredStart,
         liveBroadcastFallback, resolvedNoScheduleLabel, resolvedSchedulePendingLabel, resolvedLoadingLabel, resolvedUnavailableLabel,
     ) {
         val rawCells = buildTimelineCells(
@@ -2046,6 +2010,7 @@ private fun TimelineChannelRowVirtualized(
             windowStartSec = windowStartSec,
             windowEndSec = windowEndSec,
             timelineWidthDp = timelineWidthDp,
+            preferredStartSec = preferredStart,
         )
     }
 
@@ -2109,7 +2074,7 @@ private fun TimelineChannelRowVirtualized(
                                     while (true) {
                                         val ev = awaitPointerEvent()
                                         when (ev.type) {
-                                            PointerEventType.Enter -> currentOnHoverEnter(null, null, null, GuideGapState.NONE, true)
+                                            PointerEventType.Enter -> currentOnHoverEnter(null, null, null, GuideGapState.NONE)
                                             PointerEventType.Exit -> currentOnHoverExit()
                                             else -> Unit
                                         }
@@ -2118,7 +2083,7 @@ private fun TimelineChannelRowVirtualized(
                             }
                         } else Modifier,
                     ),
-                onFocused = { onFocusItem(null, null, null, null, GuideGapState.NONE, true) },
+                onFocused = { onFocusItem(null, null, null, null, GuideGapState.NONE) },
                 onLongClick = { onLongClickChannel(GuideFocusOriginType.CHANNEL, null, null) },
                 longClickLabel = resolvedOptionsLabel,
                 onClick = onOpenLive,
@@ -2247,9 +2212,8 @@ private fun TimelineChannelRowVirtualized(
         LaunchedEffect(cells, transferCellIdx) {
             if (transferCellIdx != null) {
                 withFrameNanos { }
+                // onFocused records the selected child's anchor on success.
                 runCatching { cellReplacementRequester.requestFocus() }
-                lastFocusedCellKey = cells.getOrNull(transferCellIdx)?.key
-                lastFocusedCellMidSec = cells.getOrNull(transferCellIdx)?.let { (it.startSec + it.endSec) / 2L }
             }
         }
         Layout(
@@ -2259,6 +2223,7 @@ private fun TimelineChannelRowVirtualized(
                 .then(if (pan != null) Modifier.horizontalScroll(pan).width(gridWidth) else Modifier)
                 .onFocusChanged { focusState ->
                     if (!focusState.hasFocus) {
+                        restoredChildStart = null
                         val activeKey = lastFocusedCellKey
                         if (activeKey != null && latestCells.any { it.key == activeKey }) {
                             lastFocusedCellKey = null
@@ -2283,20 +2248,28 @@ private fun TimelineChannelRowVirtualized(
                             transferCellIdx == idx -> cellReplacementRequester
                             else -> null
                         }
-                        val cellMidSec = (cell.startSec + cell.endSec) / 2L
+                        val isGroup = cell.groupedPrograms.size > 1
+                        val child = cell.program?.takeIf { isGroup }
+                        val rangeStart = child?.startEpochSec ?: cell.startSec
+                        val rangeEnd = child?.endEpochSec ?: cell.endSec
+                        val cellMidSec = (maxOf(cell.startSec, rangeStart) + minOf(cell.endSec, rangeEnd)) / 2L
                         val isContinuedFromEarlier = cell.program != null && cell.program.startEpochSec < windowStartSec
                         val inspectorFocus = if (cell.program != null) remember { FocusRequester() } else null
-                        val cellTimeRange = remember(cell.startSec, cell.endSec, activeTimeZone, use24HourTime, activeLocale, isRtl) {
+                        val cellTimeRange = remember(rangeStart, rangeEnd, activeTimeZone, use24HourTime, activeLocale, isRtl) {
                             LocaleFormatters.bidiWrap(
-                                "${formatEpochClock(cell.startSec, activeTimeZone, use24HourTime, activeLocale)} – ${formatEpochClock(cell.endSec, activeTimeZone, use24HourTime, activeLocale)}",
+                                "${formatEpochClock(rangeStart, activeTimeZone, use24HourTime, activeLocale)} – ${formatEpochClock(rangeEnd, activeTimeZone, use24HourTime, activeLocale)}",
                                 isRtl,
                             )
                         }
-                        val cellA11yLabel = remember(channel.title, cell.title, cellTimeRange, cell.isLive, cell.isPastCatchup, liveBadgeText, catchupBadgeText, resolvedOptionsLabel) {
+                        val spokenTitle = if (child != null) {
+                            val count = cell.groupedPrograms.size
+                            "${pluralStringResource(Res.plurals.epg_programs, count, count)}, ${child.title}"
+                        } else cell.title
+                        val cellA11yLabel = remember(channel.title, spokenTitle, cellTimeRange, cell.isLive, cell.isPastCatchup, liveBadgeText, catchupBadgeText) {
                             buildString {
                                 append(channel.title)
                                 append(", ")
-                                append(cell.title)
+                                append(spokenTitle)
                                 if (cellTimeRange.isNotEmpty()) append(", ").append(cellTimeRange)
                                 if (cell.isLive) append(", ").append(liveBadgeText)
                                 else if (cell.isPastCatchup) append(", ").append(catchupBadgeText)
@@ -2311,6 +2284,7 @@ private fun TimelineChannelRowVirtualized(
                                 cell.title
                             },
                             a11yDescription = cellA11yLabel,
+                            isGroup = isGroup,
                             cellRequester = requester,
                             isLive = cell.isLive,
                             isPastCatchup = cell.isPastCatchup,
@@ -2323,7 +2297,6 @@ private fun TimelineChannelRowVirtualized(
                             isTallScript = isTallScript,
                             channelOptionsActionLabel = resolvedOptionsLabel,
                             longPressScope = longPressScope,
-                            isFirstInRow = isFirst,
                             isLastInRow = isLast,
                             canStepUp = rowIndex > 0,
                             canStepDown = rowIndex < totalRows - 1,
@@ -2333,19 +2306,20 @@ private fun TimelineChannelRowVirtualized(
                             onVerticalStepRow = onVerticalStepRow,
                             onNavigateAboveTopRow = onNavigateAboveTopRow,
                             onFocused = {
+                                restoredChildStart = child?.startEpochSec?.takeIf { it == preferredStart }
                                 lastFocusedCellKey = cell.key
                                 lastFocusedCellMidSec = cellMidSec
                                 if (cell.program != null) {
-                                    onFocusItem(cell.program, cellMidSec, null, null, GuideGapState.NONE, false)
+                                    onFocusItem(cell.program, cellMidSec, null, null, GuideGapState.NONE)
                                 } else {
-                                    onFocusItem(null, cellMidSec, cell.startSec, cell.endSec, cell.gapState, false)
+                                    onFocusItem(null, cellMidSec, cell.startSec, cell.endSec, cell.gapState)
                                 }
                             },
                             onHoverEnter = {
                                 if (cell.program != null) {
-                                    onHoverEnter(cell.program, null, null, GuideGapState.NONE, false)
+                                    onHoverEnter(cell.program, null, null, GuideGapState.NONE)
                                 } else {
-                                    onHoverEnter(null, cell.startSec, cell.endSec, cell.gapState, false)
+                                    onHoverEnter(null, cell.startSec, cell.endSec, cell.gapState)
                                 }
                             },
                             onHoverExit = onHoverExit,
@@ -2355,7 +2329,7 @@ private fun TimelineChannelRowVirtualized(
                             },
                             onClick = {
                                 when {
-                                    cell.groupedPrograms.size > 1 -> onOpenGroupedPrograms(cell.groupedPrograms)
+                                    isGroup -> onOpenGroupedPrograms(cell.groupedPrograms)
                                     cell.program != null -> {
                                         val req = inspectorFocus ?: FocusRequester()
                                         onOpenProgramDetail(cell.program, req)
@@ -2409,6 +2383,7 @@ private class TimelineCellKeyHoldState {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TimelineProgramCell(
+    isGroup: Boolean,
     title: String,
     a11yDescription: String,
     showTimeLeft: Boolean,
@@ -2425,7 +2400,6 @@ private fun TimelineProgramCell(
     isTallScript: Boolean = false,
     channelOptionsActionLabel: String,
     longPressScope: CoroutineScope,
-    isFirstInRow: Boolean = false,
     isLastInRow: Boolean = false,
     canStepUp: Boolean = false,
     canStepDown: Boolean = false,
@@ -2441,6 +2415,7 @@ private fun TimelineProgramCell(
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
+    var hovered by remember { mutableStateOf(false) }
     val keyHold = remember { TimelineCellKeyHoldState() }
     DisposableEffect(keyHold) {
         onDispose { keyHold.reset() }
@@ -2449,6 +2424,13 @@ private fun TimelineProgramCell(
     val currentOnLongClick by rememberUpdatedState(onLongClick)
     val currentOnHoverEnter by rememberUpdatedState(onHoverEnter)
     val currentOnHoverExit by rememberUpdatedState(onHoverExit)
+    if (isGroup) {
+        // A live boundary can change the active child without a new focus or pointer event.
+        LaunchedEffect(programStartSec) {
+            if (focused) onFocused()
+            if (hovered) currentOnHoverEnter()
+        }
+    }
     val interactionSource = remember { MutableInteractionSource() }
     val indication = LocalIndication.current
     val palette = LocalDialbirdColors.current
@@ -2470,7 +2452,7 @@ private fun TimelineProgramCell(
     val liveTrackColor = palette.cardDivider.copy(alpha = 0.7f)
     val liveNowState = if (isLive && programEndSec > programStartSec) nowSecState else null
     val isClipped = programEndSec > programStartSec && (programStartSec < cellStartSec || programEndSec > cellEndSec)
-    val showCellProgressBar = liveNowState != null && !isClipped
+    val showCellProgressBar = liveNowState != null && !isClipped && !isGroup
     Box(
         modifier = Modifier
             .then(if (cellRequester != null) Modifier.focusRequester(cellRequester) else Modifier)
@@ -2509,7 +2491,7 @@ private fun TimelineProgramCell(
                     if (isLive && !focused) {
                         drawRoundRect(liveRailColor, Offset(railX, 0f), Size(railW, size.height), railCr)
                     }
-                    if (showCellProgressBar && barW > 8f && liveNowState != null) {
+                    if (showCellProgressBar && barW > 8f) {
                         val frac = computeVisibleCellProgressFraction(
                             programStartSec = programStartSec,
                             programEndSec = programEndSec,
@@ -2534,13 +2516,19 @@ private fun TimelineProgramCell(
             }
             .then(
                 if (!isTv) {
-                    Modifier.pointerInput(a11yDescription) {
+                    Modifier.pointerInput(Unit) {
                         awaitPointerEventScope {
                             while (true) {
                                 val ev = awaitPointerEvent()
                                 when (ev.type) {
-                                    PointerEventType.Enter -> currentOnHoverEnter()
-                                    PointerEventType.Exit -> currentOnHoverExit()
+                                    PointerEventType.Enter -> {
+                                        hovered = true
+                                        currentOnHoverEnter()
+                                    }
+                                    PointerEventType.Exit -> {
+                                        hovered = false
+                                        currentOnHoverExit()
+                                    }
                                     else -> Unit
                                 }
                             }

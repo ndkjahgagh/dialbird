@@ -2,7 +2,7 @@ package com.dialbird.app.data.ingest
 
 import android.content.ContentResolver
 import android.content.Context
-import android.net.Uri
+import androidx.core.net.toUri
 import com.dialbird.app.R
 import com.dialbird.app.data.config.AndroidSharedPreferencesStore
 import com.dialbird.app.data.config.SourceSecretProvider
@@ -25,12 +25,12 @@ fun SyncRepository(
     val docOpener = contentResolver?.let { resolver ->
         object : LocalDocumentOpener {
             override fun hasPersistedReadPermission(uriString: String): Boolean {
-                val uri = Uri.parse(uriString)
+                val uri = uriString.toUri()
                 return resolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
             }
 
             override fun openBufferedSource(uriString: String): BufferedSource? =
-                resolver.openInputStream(Uri.parse(uriString))?.source()?.buffer()
+                resolver.openInputStream(uriString.toUri())?.source()?.buffer()
         }
     }
     val extraEpgPrefs = appCtx?.let { ctx ->

@@ -78,6 +78,44 @@ final class AppleAuditRemediationTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testRestoreRequiresAVisibleAiringInTheCurrentWindow() {
+        let geometry = GuideTimelineGeometry()
+        let start = geometry.windowStart(nowSec: 20_000, offsetSteps: -4)
+        XCTAssertEqual(start, 12_600)
+        let early = makeProgram(id: 1, start: start - 120, end: start + 60, title: "Headlines")
+        let hidden = makeProgram(id: 2, start: start + 10, end: start + 20, title: "Overlapped")
+        let next = makeProgram(id: 3, start: start + 60, end: start + 120, title: "Update")
+        func visible(_ program: EpgProgramEntity, at windowStart: Int64) -> EpgProgramEntity? {
+            LiveGuideView.visibleProgram(
+                startSec: program.startEpochSec, programs: [next, early, hidden],
+                windowStart: windowStart, geometry: geometry
+            )
+        }
+        XCTAssertEqual(visible(early, at: start)?.id, 1)
+        XCTAssertNil(visible(hidden, at: start))
+        XCTAssertEqual(visible(next, at: start)?.id, 3)
+        XCTAssertNil(visible(next, at: start + geometry.slotSeconds))
+        XCTAssertNil(LiveGuideView.visibleProgram(
+            startSec: next.startEpochSec, programs: [early], windowStart: start, geometry: geometry
+        ))
+    }
+
+    func testSearchPlaybackSwitchesAtTheAiringEnd() {
+        func state(now: Int64, locked: Bool = false) -> AppleGuideProgramActionEligibility {
+            AppleGuideProgramActionEligibility.evaluate(
+                channelHasCatchup: true, isCatchupAvailableForProgram: true,
+                programStartEpochSec: 100, programEndEpochSec: 200, nowSec: now,
+                dvrAvailable: false, isMutationRestricted: false, replaysLocked: locked
+            )
+        }
+        XCTAssertTrue(state(now: 199).isLive)
+        XCTAssertFalse(state(now: 199).canPlayCatchup)
+        XCTAssertFalse(state(now: 200).isLive)
+        XCTAssertTrue(state(now: 200).canPlayCatchup)
+        XCTAssertFalse(state(now: 200, locked: true).canPlayCatchup)
+    }
+
     func testGuideProgramActionEligibility() {
         let nowSec: Int64 = 1_700_000_000
 
@@ -331,6 +369,41 @@ final class AppleAuditRemediationTests: XCTestCase {
         )
         let expected2000 = try XCTUnwrap(utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 20, minute: 0)))
         XCTAssertEqual(nextBoundary.timeIntervalSince1970, expected2000.timeIntervalSince1970, accuracy: 0.001)
+    }
+
+    func testScheduledThemeAcrossModeEntryAndClockChanges() throws {
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let formatter = ISO8601DateFormatter()
+        func date(_ value: String) throws -> Date { try XCTUnwrap(formatter.date(from: value)) }
+        func dark(_ now: Date, light: Int32) -> Bool {
+            DialbirdTheme.resolveIsDark(
+                mode: .scheduled, systemScheme: .dark, lightStartMin: light, darkStartMin: 1200,
+                now: now, timeZone: zone
+            )
+        }
+        func next(_ now: Date, light: Int32) -> Date? {
+            DialbirdTheme.nextScheduleBoundaryDate(after: now, timeZone: zone, lightStartMin: light, darkStartMin: 1200)
+        }
+        // Switching to Scheduled at 08:00 must use the current instant even if the view appeared at 06:55.
+        XCTAssertTrue(dark(try date("2026-06-01T10:55:00Z"), light: 420))
+        XCTAssertFalse(dark(try date("2026-06-01T12:00:00Z"), light: 420))
+
+        // A missing 02:30 is already past at 03:00.
+        let spring = try date("2026-03-08T07:00:00Z")
+        XCTAssertTrue(dark(spring.addingTimeInterval(-1), light: 150))
+        XCTAssertEqual(next(spring.addingTimeInterval(-1), light: 150), spring)
+        XCTAssertFalse(dark(spring, light: 150))
+
+        // Light at 01:30 EDT, back to Dark at 01:00 EST, Light again at 01:30 EST.
+        let first = try date("2026-11-01T05:30:00Z")
+        let rewind = try date("2026-11-01T06:00:00Z")
+        let second = try date("2026-11-01T06:30:00Z")
+        XCTAssertEqual(next(first.addingTimeInterval(-1), light: 90), first)
+        XCTAssertFalse(dark(first, light: 90))
+        XCTAssertEqual(next(first, light: 90), rewind)
+        XCTAssertTrue(dark(rewind, light: 90))
+        XCTAssertEqual(next(rewind, light: 90), second)
+        XCTAssertFalse(dark(second, light: 90))
     }
 
     private func makeChannel(hasCatchup: Bool, catchupDays: Int32) -> ChannelEntity {

@@ -269,7 +269,7 @@ internal object MpvOptionsBuilder {
         config: PlayerEngineConfig,
     ): DirectAudioProbeResult {
         val btActive = isBluetoothAudioOutputActive(context)
-        if (btActive || config.audioOutputMode == AudioOutputMode.SOFTWARE_PCM || config.stereoDownmix) {
+        if (Build.VERSION.SDK_INT < 29 || btActive || config.audioOutputMode == AudioOutputMode.SOFTWARE_PCM || config.stereoDownmix) {
             return DirectAudioProbeResult(
                 bluetoothAudioActive = btActive,
                 supportsIec192k8ch = false,

@@ -4,11 +4,8 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.media.AudioDeviceCallback
-import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.AudioTrack
-import android.media.MediaCodec
-import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
@@ -22,16 +19,13 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
-import androidx.media3.common.VideoSize
 import androidx.media3.common.text.Cue
-import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSource
@@ -39,27 +33,17 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.SimpleCache
-import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
-import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.LivePlaybackSpeedControl
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.RenderersFactory
 import androidx.media3.exoplayer.SeekParameters
-import androidx.media3.exoplayer.analytics.AnalyticsListener
-import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioCapabilitiesReceiver
 import androidx.media3.exoplayer.audio.AudioSink
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.source.LoadEventInfo
-import androidx.media3.exoplayer.source.MediaLoadData
-import androidx.media3.exoplayer.source.MediaSource
-import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
 import androidx.media3.exoplayer.source.chunk.Chunk
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
-import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.session.MediaSession
 import com.dialbird.app.R
 import com.dialbird.app.data.config.CredentialStore
@@ -67,21 +51,16 @@ import com.dialbird.app.data.config.DoviProfile7Mode
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
-import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.recording.PlexSmbMedia3DataSource
 import com.dialbird.app.recording.PlexSmbProbeResult
 import com.dialbird.app.recording.PlexSmbProber
 import com.dialbird.app.recording.PlexSmbUri
-import com.dialbird.app.recording.SavedRecordingDataSourceFactory
 import com.dialbird.app.recording.SmbLoopbackHttpProxy
 import com.dialbird.app.recording.SmbSessionPool
 import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.tvhome.TvHomeChannelPublisher
-import com.hierynomus.mssmb2.SMBApiException
-import com.hierynomus.smbj.common.SMBRuntimeException
-import com.suyashbelekar.exoplayerhdrutils.exoplayer.source.HdrCompatMediaSourceFactory
 import com.suyashbelekar.exoplayerhdrutils.video.transformers.TransformStrategy
 import io.github.peerless2012.ass.media.AssHandler
 import kotlinx.coroutines.CoroutineScope
@@ -95,11 +74,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
-import java.io.IOException
 import java.lang.ref.WeakReference
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -891,9 +868,9 @@ class IptvPlayerPool(
                 } else {
                     MultiViewTileVideoCap(854, 480, 30, 1_500_000)
                 }
-                for ((idx, slot) in slots) {
+                for (slot in slots.values) {
                     if (slot.released || !slot.isMultiViewMode) continue
-                    val isSecondary = idx != focusedAudioSlot
+                    val isSecondary = !slot.isPrimaryOrFocusedMultiViewTile
                     slot.thermalForceDecimation = isSecondary
                     if (!isSecondary) continue
                     slot.trackSelector.parameters = slot.trackSelector.buildUponParameters()
@@ -1042,7 +1019,8 @@ class IptvPlayerPool(
         gainPercentProvider = gainPercentProvider,
         enableLowLatencyProvider = enableLowLatencyProvider,
         isPrimaryOrFocusedTileProvider = {
-            slots[slotIndex]?.isPrimaryOrFocusedMultiViewTile ?: (slotIndex == focusedAudioSlot)
+            slots[slotIndex]?.isPrimaryOrFocusedMultiViewTile
+                ?: isMultiViewVideoPrimary(slotIndex, lastMultiViewLayoutParams?.focusedSlotIndex, focusedAudioSlot)
         },
         forceTemporalDecimationProvider = { slots[slotIndex]?.forceTemporalDecimation == true },
         firstFrameRenderedProvider = { slots[slotIndex]?.firstFrameRendered == true },
@@ -1688,7 +1666,8 @@ class IptvPlayerPool(
         ).apply {
             lastEngineConfig = config
             lastEnableMediaSession = enableMediaSession
-            isPrimaryOrFocusedMultiViewTile = !isMultiView || slotIndex == focusedAudioSlot
+            isPrimaryOrFocusedMultiViewTile = !isMultiView ||
+                isMultiViewVideoPrimary(slotIndex, lastMultiViewLayoutParams?.focusedSlotIndex, focusedAudioSlot)
             previousVideoGuard?.let { videoOutputGuard = it }
             previousAudioRecovery?.let { audioStallRecovery = it }
             loudnessProcessor = createdLoudnessProcessor
@@ -1824,6 +1803,9 @@ class IptvPlayerPool(
         val effectiveFallbackHttpUrl = fallbackHttpUrl?.trim()?.takeIf { it.isNotEmpty() }
             ?: request.headers[PLEX_SMB_FALLBACK_URL_HEADER]?.trim()?.takeIf { it.isNotEmpty() }
         val isNewChannel = channelId != slot.currentChannelId
+        // A tune clears the old stream's drop history, but the device may still be hot.
+        slot.thermalForceDecimation = slot.isMultiViewMode && !slot.isPrimaryOrFocusedMultiViewTile &&
+            cachedThermalStatus(context) >= PowerManager.THERMAL_STATUS_SEVERE
         if (!isNewChannel && slot.isMultiViewMode) {
             slot.videoOutputGuard = newVideoOutputGuard(isMultiView = true)
             slot.audioStallRecovery = AudioStallRecovery()
@@ -1835,8 +1817,6 @@ class IptvPlayerPool(
             slot.tileLivenessTracker.reset()
             slot.fpsCollapseDetector.reset()
             slot.hlsDiscontinuityStallSeen = false
-            slot.thermalForceDecimation = false
-            slot.dropBurstForceDecimation = false
             slotHdrFallbackAttempted.remove(slot.slotIndex)
             slotHdrForceMode.remove(slot.slotIndex)
             slotStripHdr10Plus.remove(slot.slotIndex)

@@ -11,17 +11,12 @@ final class DialbirdSharedCIContext: @unchecked Sendable {
 
     private init() {}
 
-    static var shared: CIContext {
-        holder.context
-    }
-
     static func createCGImage(_ image: CIImage, from rect: CGRect) -> CGImage? {
         holder.context.createCGImage(image, from: rect)
     }
 }
 
 struct DialbirdTheme {
-    static var sharedCIContext: CIContext { DialbirdSharedCIContext.shared }
     let tokens: DialbirdPaletteTokenSet
     let isTv: Bool
 
@@ -142,21 +137,18 @@ struct DialbirdTheme {
         let lightStart = max(0, min(1439, Int(lightStartMin)))
         let darkStart = max(0, min(1439, Int(darkStartMin)))
         guard lightStart != darkStart else { return nil }
+        // The current offset is valid until the next clock transition. Wake there first
+        // so a missing 02:30 resolves at 03:00 and a repeated 01:30 fires both times.
         var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = timeZone
+        cal.timeZone = TimeZone(secondsFromGMT: timeZone.secondsFromGMT(for: now)) ?? timeZone
+        let midnight = cal.startOfDay(for: now)
         var candidates: [Date] = []
+        if let transition = timeZone.nextDaylightSavingTimeTransition(after: now), transition > now {
+            candidates.append(transition)
+        }
         for minute in [lightStart, darkStart] {
-            var comps = DateComponents()
-            comps.hour = minute / 60
-            comps.minute = minute % 60
-            comps.second = 0
-            if let next = cal.nextDate(
-                after: now,
-                matching: comps,
-                matchingPolicy: .nextTimePreservingSmallerComponents
-            ) {
-                candidates.append(next)
-            }
+            let today = midnight.addingTimeInterval(TimeInterval(minute * 60))
+            candidates.append(today > now ? today : today.addingTimeInterval(86_400))
         }
         return candidates.min()
     }
@@ -770,12 +762,5 @@ struct QualityTagBadge: View {
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .fill(theme.accent.opacity(0.16))
             )
-    }
-}
-
-extension View {
-    /// Respects system Reduce Motion preference (`accessibilityReduceMotion`) for Dialbird UI transitions.
-    func dialbirdMotionAnimation<V: Equatable>(_ animation: Animation?, value: V, reduceMotion: Bool) -> some View {
-        self.animation(reduceMotion ? nil : animation, value: value)
     }
 }

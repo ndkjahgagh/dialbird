@@ -1,7 +1,6 @@
 package com.dialbird.app.vm.ux
 
 import com.dialbird.app.ActivePlaybackTarget
-import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.CaptionStylePrefs
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.StreamUrlResolver

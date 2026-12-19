@@ -13,6 +13,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.extractor.text.CuesWithTiming
 import androidx.media3.extractor.text.SubtitleParser
 import com.dialbird.app.data.config.DoviProfile7Mode
@@ -785,6 +786,124 @@ class Wave5BMedia3AndCapabilitiesTest {
         assertFalse(cappedStdVod.retainBackBufferFromKeyframe)
         assertEquals(500_000L, DynamicAdaptiveLoadControl.VOD_READINESS_FLOOR_US)
         assertTrue(vodPolicy.backBufferDurationUs > 0L)
+    }
+
+    private fun playbackPolicy(
+        profile: LiveBufferProfile = LiveBufferProfile.NORMAL,
+        live: Boolean = true,
+        grid: Boolean = false,
+        progressiveTs: Boolean = true,
+    ) = DynamicAdaptiveLoadControl.computePolicy(
+        isMultiView = grid,
+        multiViewTileCount = if (grid) 4 else 1,
+        isLiveContent = live,
+        liveBufferProfile = profile,
+        effectiveLiveBackBufferMs = 0,
+        forwardCapBytes = 40 * 1024 * 1024,
+        backCapBytes = 32 * 1024 * 1024,
+        isProgressiveTsLive = progressiveTs,
+    )
+
+    @Test
+    fun progressiveUhdWaitsForStartupAndRebufferReserveWithinExistingCaps() {
+        assertTrue(DynamicAdaptiveLoadControl.isUhdVideo(C.TRACK_TYPE_VIDEO, 3840, 1600))
+        assertTrue(DynamicAdaptiveLoadControl.isUhdVideo(C.TRACK_TYPE_VIDEO, 2880, 2160))
+        assertFalse(DynamicAdaptiveLoadControl.isUhdVideo(C.TRACK_TYPE_VIDEO, 1920, 1080))
+        assertFalse(DynamicAdaptiveLoadControl.isUhdVideo(C.TRACK_TYPE_VIDEO, -1, -1))
+        assertFalse(DynamicAdaptiveLoadControl.isUhdVideo(C.TRACK_TYPE_IMAGE, 3840, 2160))
+        for ((profile, startUs) in listOf(
+            LiveBufferProfile.NORMAL to 3_000_000L,
+            LiveBufferProfile.LARGE to 4_000_000L,
+            LiveBufferProfile.EXTRA_LARGE to 5_000_000L,
+        )) {
+            val policy = playbackPolicy(profile)
+            val base = playbackPolicy(profile, progressiveTs = false)
+            assertEquals(base.targetBufferBytes, policy.targetBufferBytes)
+            assertEquals(base.maxBufferUs, policy.maxBufferUs)
+            assertEquals(base.minBufferUs, policy.loadingMinimumUs(uhd = false))
+            val rebufferUs = startUs + 1_500_000L
+            assertTrue(policy.loadingMinimumUs(uhd = true) in rebufferUs..base.maxBufferUs)
+            assertFalse(policy.canStartPlayback(true, false, startUs - 1, C.TIME_UNSET, false))
+            assertTrue(policy.canStartPlayback(true, false, startUs, C.TIME_UNSET, false))
+            assertFalse(policy.canStartPlayback(true, true, rebufferUs - 1, C.TIME_UNSET, false))
+            assertTrue(policy.canStartPlayback(true, true, rebufferUs, C.TIME_UNSET, false))
+            assertTrue(policy.canStartPlayback(false, false, policy.bufferForPlaybackUs, C.TIME_UNSET, false))
+            val hdRebufferUs = policy.bufferForPlaybackAfterRebufferUs
+            assertTrue(policy.canStartPlayback(false, true, hdRebufferUs, C.TIME_UNSET, false))
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @Test
+    fun progressiveUhdReserveExcludesFastZapGridVodOtherProtocolsAndTrimmedPolicies() {
+        val normal = playbackPolicy()
+        fun trimmed(level: Int) = DynamicAdaptiveLoadControl.computeMemoryPressurePolicy(normal, level)
+        assertEquals(450_000L, normal.bufferForPlaybackUs)
+        for (policy in listOf(
+            playbackPolicy(LiveBufferProfile.FAST_ZAP),
+            playbackPolicy(grid = true),
+            playbackPolicy(live = false),
+            playbackPolicy(progressiveTs = false),
+            trimmed(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE),
+            trimmed(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW),
+            trimmed(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL),
+        )) {
+            assertEquals(policy.minBufferUs, policy.loadingMinimumUs(uhd = true))
+            assertTrue(policy.canStartPlayback(true, false, policy.bufferForPlaybackUs, C.TIME_UNSET, false))
+            val rebufferUs = policy.bufferForPlaybackAfterRebufferUs
+            assertTrue(policy.canStartPlayback(true, true, rebufferUs, C.TIME_UNSET, false))
+        }
+    }
+
+    @Test
+    fun progressiveUhdHonorsLiveOffsetAndFullAllocatorEscape() {
+        val policy = playbackPolicy()
+        assertFalse(policy.canStartPlayback(true, false, 999_999L, 2_000_000L, false))
+        assertTrue(policy.canStartPlayback(true, false, 1_000_000L, 2_000_000L, false))
+        assertFalse(policy.canStartPlayback(true, true, 0L, C.TIME_UNSET, true))
+        assertFalse(policy.canStartPlayback(true, true, 400_000L, C.TIME_UNSET, false))
+        assertTrue(policy.canStartPlayback(true, true, 400_000L, C.TIME_UNSET, true))
+        val vod = playbackPolicy(live = false)
+        assertFalse(vod.canStartPlayback(true, true, 499_999L, C.TIME_UNSET, true))
+        assertTrue(vod.canStartPlayback(true, true, 500_000L, C.TIME_UNSET, true))
+    }
+
+    @Test
+    fun progressiveUhdRebufferWaitExpiresOnlyTheExtraReserve() {
+        for ((profile, deadlineMs) in listOf(
+            LiveBufferProfile.NORMAL to 4_500L,
+            LiveBufferProfile.LARGE to 5_500L,
+            LiveBufferProfile.EXTRA_LARGE to 6_500L,
+        )) {
+            val policy = playbackPolicy(profile)
+            val floorUs = profile.rebufferMs * 1_000L
+            val reserveUs = deadlineMs * 1_000L
+            fun resume(bufferedUs: Long, waitedMs: Long) =
+                policy.canStartPlayback(true, true, bufferedUs, C.TIME_UNSET, false, waitedMs)
+
+            assertTrue(resume(reserveUs, 100L))
+            assertFalse(resume(floorUs, deadlineMs - 1L))
+            assertTrue(resume(floorUs, deadlineMs))
+            assertFalse(resume(floorUs - 1L, deadlineMs * 3L))
+            assertFalse(resume(0L, deadlineMs * 3L))
+            assertTrue(policy.canStartPlayback(true, true, 300_000L, C.TIME_UNSET, true, 1L))
+            assertTrue(policy.canStartPlayback(false, true, floorUs, C.TIME_UNSET, false, 1L))
+            assertFalse(policy.canStartPlayback(true, false, 1_000_000L, C.TIME_UNSET, false, deadlineMs * 3L))
+        }
+    }
+
+    @Test
+    fun progressiveUhdRebufferWaitRestartsOnResumeSeekAndNewEpisode() {
+        val wait = DynamicAdaptiveLoadControl.UhdRebufferWait()
+        val period = MediaSource.MediaPeriodId("first")
+        // The first decision may arrive well after the player first entered buffering.
+        assertEquals(0L, wait.elapsedMs(9_000L, period, 120_000L, 1_000L))
+        assertEquals(4_500L, wait.elapsedMs(13_500L, MediaSource.MediaPeriodId("first"), 120_000L, 1_000L))
+        wait.reset()
+        assertEquals(0L, wait.elapsedMs(14_000L, period, 120_000L, 1_000L))
+        assertEquals(0L, wait.elapsedMs(15_000L, period, 120_000L, 14_999L))
+        assertEquals(0L, wait.elapsedMs(16_000L, period, 200_000L, 14_999L))
+        assertEquals(0L, wait.elapsedMs(17_000L, MediaSource.MediaPeriodId("second"), 200_000L, 14_999L))
     }
 
     @Test

@@ -8,7 +8,6 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.provider.OpenableColumns
@@ -34,7 +33,8 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.core.net.toUri
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -136,16 +136,14 @@ actual fun PlatformDialogWindowEffect(
 actual fun rememberPlatformDialogBoundsPx(): Pair<Int, Int> {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
-    val density = LocalDensity.current
-    return remember<Pair<Int, Int>>(context, configuration, density) {
+    val container = LocalWindowInfo.current.containerSize
+    return remember(context, configuration, container) {
         val activity = context.findActivity()
         if (activity != null) {
             val bounds = WindowMetricsCalculator.getOrCreate().computeCurrentWindowMetrics(activity).bounds
             bounds.width() to bounds.height()
         } else {
-            with(density) {
-                configuration.screenWidthDp.dp.roundToPx() to configuration.screenHeightDp.dp.roundToPx()
-            }
+            container.width to container.height
         }
     }
 }
@@ -179,7 +177,10 @@ actual fun rememberEnsureHostFocus(): () -> Unit {
 }
 
 @Composable
-actual fun rememberViewportHeightDp(): Int = LocalConfiguration.current.screenHeightDp
+actual fun rememberViewportHeightDp(): Int {
+    val height = LocalWindowInfo.current.containerSize.height
+    return with(LocalDensity.current) { height.toDp().value.toInt() }
+}
 
 @Composable
 actual fun rememberPlatformFoldingState(): PlatformFoldingState? {
@@ -202,6 +203,7 @@ actual fun rememberPlatformFoldingState(): PlatformFoldingState? {
 
 @Composable
 actual fun rememberAccessibilityRecommendedTimeoutMs(desiredMs: Int): Long {
+    if (Build.VERSION.SDK_INT < 29) return desiredMs.toLong()
     val ctx = LocalContext.current
     val accessibilityManager = remember(ctx) {
         ctx.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
@@ -488,7 +490,7 @@ actual fun rememberPlatformExactAlarmSettingsLauncher(
                     launcher.launch(
                         Intent(
                             Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
-                            Uri.parse("package:${ctx.packageName}"),
+                            "package:${ctx.packageName}".toUri(),
                         ),
                     )
                 }.onFailure { latestUnavailable() }

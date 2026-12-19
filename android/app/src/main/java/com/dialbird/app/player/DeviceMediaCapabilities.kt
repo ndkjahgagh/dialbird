@@ -133,6 +133,11 @@ object DeviceMediaCapabilities {
         return true
     }
 
+    // On Pie reuse the same software codec names used by single-player recovery.
+    internal fun isHardwareCodec(info: MediaCodecInfo): Boolean =
+        if (Build.VERSION.SDK_INT >= 29) info.isHardwareAccelerated
+        else !IptvPlayerPool.isSoftwareCodec(info.name, softwareOnlyFlag = false)
+
     internal fun isVc1MimeType(mimeType: String): Boolean =
         mimeType.equals("video/wvc1", ignoreCase = true) ||
             mimeType.equals("video/vc1", ignoreCase = true) ||
@@ -176,7 +181,7 @@ object DeviceMediaCapabilities {
 
             for (info in getCodecInfos()) {
                 if (!shouldInspectCodecInfo(info)) continue
-                val isHw = info.isHardwareAccelerated
+                val isHw = isHardwareCodec(info)
                 for (rawType in info.supportedTypes) {
                     val type = rawType.lowercase(Locale.US)
                     when {

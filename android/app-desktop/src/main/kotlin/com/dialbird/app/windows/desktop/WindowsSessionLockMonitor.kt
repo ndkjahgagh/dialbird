@@ -476,7 +476,6 @@ internal class WindowsSessionLockMonitor private constructor(
 
         private const val K_CF_STRING_ENCODING_UTF8 = 0x08000100
         private const val CF_NOTIFICATION_DELIVER_IMMEDIATELY = 4L
-        private const val K_CF_RUN_LOOP_RUN_FINISHED = 1
 
         /** True for the session-change notifications after which the person at the PC may no longer be the user. */
         internal fun isSessionLockEvent(message: Int, wParam: Long): Boolean =

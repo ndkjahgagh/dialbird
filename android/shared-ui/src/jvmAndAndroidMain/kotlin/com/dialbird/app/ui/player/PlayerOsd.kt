@@ -505,7 +505,6 @@ internal fun PlayerTopOsdHeader(
     onHeightMeasured: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val modern = true
     Box(
         modifier = modifier
             .onGloballyPositioned { coords ->
@@ -573,13 +572,9 @@ internal fun PlayerTopOsdHeader(
                     }
                     Text(
                         text = sp.title,
-                        modifier = if (modern) Modifier.semantics { heading() } else Modifier,
-                        color = if (modern) LocalDialbirdColors.current.overlayText else PlayerWhite,
-                        fontSize = when {
-                            modern && state.isTvDevice -> 28.sp
-                            state.isTvDevice -> 24.sp
-                            else -> 20.sp
-                        },
+                        modifier = Modifier.semantics { heading() },
+                        color = LocalDialbirdColors.current.overlayText,
+                        fontSize = if (state.isTvDevice) 28.sp else 20.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -679,7 +674,6 @@ internal fun PlayerBottomOsdBar(
 ) {
     val haptics = LocalHapticFeedback.current
     val useCapsule = state.isTvDevice && !sp.isLiveStream
-    val modern = true
     val palette = LocalDialbirdColors.current
     // Live controls stay wide. File and catch-up playback use a centered transport bar.
     Column(
@@ -693,8 +687,8 @@ internal fun PlayerBottomOsdBar(
             .then(
                 if (useCapsule) {
                     Modifier.clip(PlayerCapsuleShape)
-                        .background(if (modern) palette.overlayCard else PlayerSheetBackdrop)
-                        .border(1.dp, if (modern) palette.overlayBorder else PlayerBorderSubtle, PlayerCapsuleShape)
+                        .background(palette.overlayCard)
+                        .border(1.dp, palette.overlayBorder, PlayerCapsuleShape)
                         .padding(10.dp)
                 } else {
                     Modifier

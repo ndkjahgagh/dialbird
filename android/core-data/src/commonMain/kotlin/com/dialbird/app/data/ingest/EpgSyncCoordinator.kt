@@ -8,7 +8,6 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runInWriteTransaction
-import com.dialbird.app.data.db.runWithDeferredFtsRebuild
 import com.dialbird.app.data.db.runWithScopedEpgFtsRefresh
 import com.dialbird.app.data.db.toStaging
 import com.dialbird.app.data.mapping.SmartChannelMapper

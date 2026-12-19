@@ -2,6 +2,7 @@ package com.dialbird.app.vm.core
 
 import android.content.SharedPreferences
 import android.view.KeyEvent
+import androidx.core.content.edit
 import androidx.fragment.app.FragmentActivity
 import com.dialbird.app.cast.CastErrorReason
 import com.dialbird.app.cast.CastMediaPayload
@@ -121,13 +122,16 @@ class SharedPrefsCastPrefs(private val prefs: SharedPreferences) : CastPrefs {
     override fun lastCastSessionId(): String? = prefs.getString(KEY_LAST_CAST_SESSION_ID, null)
     override fun lastCastRefJson(): String? = prefs.getString(KEY_LAST_CAST_REF_JSON, null)
     override fun clearLastCastRef() {
-        prefs.edit().remove(KEY_LAST_CAST_REF_JSON).remove(KEY_LAST_CAST_SESSION_ID).apply()
+        prefs.edit {
+            remove(KEY_LAST_CAST_REF_JSON)
+            remove(KEY_LAST_CAST_SESSION_ID)
+        }
     }
     override fun putLastCastRef(json: String, sessionId: String) {
-        val editor = prefs.edit()
-        editor.putString(KEY_LAST_CAST_REF_JSON, json)
-        editor.putString(KEY_LAST_CAST_SESSION_ID, sessionId)
-        editor.apply()
+        prefs.edit {
+            putString(KEY_LAST_CAST_REF_JSON, json)
+            putString(KEY_LAST_CAST_SESSION_ID, sessionId)
+        }
     }
     override fun isCastWarningAcknowledged(scopeKey: String): Boolean {
         val key = scopePrefKey(scopeKey) ?: return false
@@ -135,7 +139,7 @@ class SharedPrefsCastPrefs(private val prefs: SharedPreferences) : CastPrefs {
     }
     override fun acknowledgeCastWarning(scopeKey: String) {
         val key = scopePrefKey(scopeKey) ?: return
-        prefs.edit().putBoolean(key, true).apply()
+        prefs.edit { putBoolean(key, true) }
     }
 
     companion object {

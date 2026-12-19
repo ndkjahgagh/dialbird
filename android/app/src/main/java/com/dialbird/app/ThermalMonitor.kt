@@ -1,7 +1,9 @@
 package com.dialbird.app
 
 import android.app.Activity
+import android.os.Build
 import android.os.PowerManager
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import com.dialbird.app.player.IptvPlayerPool
 
@@ -12,27 +14,32 @@ import com.dialbird.app.player.IptvPlayerPool
 internal class ThermalMonitor(
     private val activity: Activity,
 ) {
-    private var thermalListenerRegistered = false
-
-    private val thermalStatusListener = PowerManager.OnThermalStatusChangedListener { status ->
-        runCatching { IptvPlayerPool.notifyThermalStatus(status) }
-    }
+    // Keep the API 29 listener type out of fields initialized when the activity starts on Pie.
+    private var removeListener: (() -> Unit)? = null
 
     fun register() {
-        if (thermalListenerRegistered) return
-        runCatching {
-            val pm = activity.getSystemService(PowerManager::class.java) ?: return
-            pm.addThermalStatusListener(ContextCompat.getMainExecutor(activity), thermalStatusListener)
-            thermalListenerRegistered = true
-            IptvPlayerPool.notifyThermalStatus(pm.currentThermalStatus)
+        if (Build.VERSION.SDK_INT < 29 || removeListener != null) return
+        removeListener = runCatching { Api29.register(activity) }.getOrNull()
+    }
+
+    // Isolate the listener class itself. The Pie verifier resolves synthetic lambdas even
+    // when the method containing their creation is guarded by an SDK check.
+    @RequiresApi(29)
+    private object Api29 {
+        fun register(activity: Activity): (() -> Unit)? {
+            val pm = activity.getSystemService(PowerManager::class.java) ?: return null
+            val listener = PowerManager.OnThermalStatusChangedListener { status ->
+                runCatching { IptvPlayerPool.notifyThermalStatus(status) }
+            }
+            pm.addThermalStatusListener(ContextCompat.getMainExecutor(activity), listener)
+            runCatching { IptvPlayerPool.notifyThermalStatus(pm.currentThermalStatus) }
+            return { pm.removeThermalStatusListener(listener) }
         }
     }
 
     fun unregister() {
-        if (!thermalListenerRegistered) return
-        runCatching {
-            activity.getSystemService(PowerManager::class.java)?.removeThermalStatusListener(thermalStatusListener)
-        }
-        thermalListenerRegistered = false
+        val remove = removeListener ?: return
+        removeListener = null
+        runCatching(remove)
     }
 }

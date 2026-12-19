@@ -263,7 +263,7 @@ internal fun ReimaginedHeader(
                     }
                 }
             }
-            if (showCastButton && cast != null && showCast != null) {
+            if (showCastButton) {
                 cast.ToolbarBadge(castState = state.cast, onClick = showCast, modifier = Modifier)
             }
             // VP2-04 / H03 / H06: Hide under parental lock or when tabs compress; open chooser without overriding Auto.

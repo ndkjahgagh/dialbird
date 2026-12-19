@@ -1,5 +1,7 @@
 package com.dialbird.app.recording
 
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import com.dialbird.app.data.config.runSuspendCatching
 import android.app.AlarmManager
 import android.app.NotificationChannel
@@ -127,7 +129,7 @@ object RecordingScheduler {
 
     internal fun recordingDataUri(recordingId: String): Uri {
         val encoded = java.net.URLEncoder.encode(recordingId, "UTF-8").replace("+", "%20")
-        return Uri.parse("dialbird-recording:$encoded")
+        return "dialbird-recording:$encoded".toUri()
     }
 
     internal fun cancelAlarmForRecording(context: Context, recordingId: String) {
@@ -174,7 +176,7 @@ object RecordingScheduler {
         if (entry in cur) return
         while (cur.size >= 4096) cur.remove(cur.first())
         cur.add(entry)
-        prefs.edit().putStringSet(PREF_PENDING_NAS_REMOVALS, LinkedHashSet(cur)).apply()
+        prefs.edit { putStringSet(PREF_PENDING_NAS_REMOVALS, LinkedHashSet(cur)) }
     }
 
     @Synchronized
@@ -191,7 +193,7 @@ object RecordingScheduler {
         val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
         val cur = LinkedHashSet(prefs.getStringSet(PREF_PENDING_NAS_REMOVALS, emptySet()).orEmpty())
         if (cur.remove(entry.encode())) {
-            prefs.edit().putStringSet(PREF_PENDING_NAS_REMOVALS, LinkedHashSet(cur)).apply()
+            prefs.edit { putStringSet(PREF_PENDING_NAS_REMOVALS, LinkedHashSet(cur)) }
         }
     }
 

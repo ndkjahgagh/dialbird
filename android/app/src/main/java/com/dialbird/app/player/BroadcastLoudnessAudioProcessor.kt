@@ -15,7 +15,6 @@ import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.tanh
 
 /** Pure DSP parameters and sample processor for IPTV broadcast loudness leveling (unit-tested on JVM). */
 internal object BroadcastLoudnessDsp {

@@ -73,10 +73,8 @@ import com.dialbird.app.ui.isDpadLeftKey
 import com.dialbird.app.ui.isDpadRightKey
 import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
-import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
-import com.dialbird.app.ui.theme.DialbirdBorderSubtle
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdRose
@@ -94,14 +92,6 @@ private val MvTileShapeHandheld = RoundedCornerShape(6.dp)
 private val MvAudioPillShape = RoundedCornerShape(5.dp)
 private val MvIndexBadgeShape = RoundedCornerShape(4.dp)
 private val MvErrorCardShape = RoundedCornerShape(10.dp)
-private val MvTileBottomScrim = Brush.verticalGradient(
-    listOf(
-        Color.Transparent,
-        CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.53f),
-        CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.95f),
-    ),
-)
-private val MvAudioBadgeFill = CinemaGlassDarkPalette.overlayLogoPlate.copy(alpha = 0.80f)
 private val ModernTileScrim = Brush.verticalGradient(
     listOf(
         Color.Transparent,
@@ -253,31 +243,17 @@ internal fun MultiViewGridTile(
     modifier: Modifier = Modifier,
 ) {
     val isTv = LocalIsTvDevice.current
-    val modern = true
     val palette = LocalDialbirdColors.current
-    val speakerFill = if (modern) palette.accent else MvAudioBadgeFill
-    val speakerInk = if (modern) palette.onAccent else DialbirdAccentText
+    val speakerFill = palette.accent
+    val speakerInk = palette.onAccent
     val motionEnabled = LocalMotionEnabled.current
     var dpadFocused by remember { mutableStateOf(false) }
     var hasEverFocused by remember { mutableStateOf(false) }
     val shape = if (isTv) MvTileShapeTv else MvTileShapeHandheld
     val cornerDp = if (isTv) 0.dp else 6.dp
     // Keep the outer keyboard focus stroke independent of the selected audio source.
-    val borderColor = when {
-        modern && dpadFocused -> Color.White
-        modern -> CinemaGlassDarkPalette.overlayScrimStrong.copy(alpha = 0.80f)
-        dpadFocused -> ClubhouseFocus
-        isAudioPlaying -> DialbirdAccentText
-        isFocusedTile -> Color(0x99FFFFFF)
-        else -> DialbirdBorderSubtle
-    }
-    val borderWidthDp = when {
-        dpadFocused -> 3.dp
-        modern -> 1.dp
-        isAudioPlaying -> 2.5.dp
-        isFocusedTile -> 1.5.dp
-        else -> 1.dp
-    }
+    val borderColor = if (dpadFocused) Color.White else CinemaGlassDarkPalette.overlayScrimStrong.copy(alpha = 0.80f)
+    val borderWidthDp = if (dpadFocused) 3.dp else 1.dp
     val surfaceConfig = resolveTileSurfaceConfig(
         isTv = isTv,
         pipPair = pipPair,
@@ -368,7 +344,7 @@ internal fun MultiViewGridTile(
                 val innerSize = Size((size.width - innerInset * 2f).coerceAtLeast(0f), (size.height - innerInset * 2f).coerceAtLeast(0f))
                 val innerCr = CornerRadius((cornerPx - innerInset).coerceAtLeast(0f))
                 val innerSepColor = Color(0xE6000000)
-                val audioStroke = if (modern && isAudioPlaying) Stroke(width = 2.dp.toPx()) else null
+                val audioStroke = if (isAudioPlaying) Stroke(width = 2.dp.toPx()) else null
                 val audioInset = sw + (if (dpadFocused) innerSw else 0f) + (audioStroke?.width ?: 0f) / 2f
                 val audioOrigin = Offset(audioInset, audioInset)
                 val audioBounds = Size((size.width - 2 * audioInset).coerceAtLeast(0f), (size.height - 2 * audioInset).coerceAtLeast(0f))
@@ -471,7 +447,7 @@ internal fun MultiViewGridTile(
         if (!isZoomedOutHidden && !(isPipSecondary && errorMessage != null)) {
             Row(
                 modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth()
-                    .background(if (modern) ModernTileScrim else MvTileBottomScrim)
+                    .background(ModernTileScrim)
                     .padding(
                         start = 10.dp + overlayStartInset,
                         end = 10.dp + overlayEndInset,
@@ -499,7 +475,7 @@ internal fun MultiViewGridTile(
                         text = "${tileIndex + 1}",
                         color = if (isAudioPlaying) DialbirdAccentText else CinemaGlassDarkPalette.pillTextIdle,
                         style = TabularTextStyle,
-                        fontSize = if (modern && isTv && !isPipSecondary) 12.sp else 10.sp,
+                        fontSize = if (isTv && !isPipSecondary) 12.sp else 10.sp,
                         fontWeight = FontWeight.Bold,
                     )
                 }
@@ -510,7 +486,7 @@ internal fun MultiViewGridTile(
                         isAudioPlaying || isFocusedTile -> palette.overlayText
                         else -> palette.overlayText.copy(alpha = 0.80f)
                     },
-                    fontSize = if (modern && isTv && !isPipSecondary) 15.sp else 13.sp,
+                    fontSize = if (isTv && !isPipSecondary) 15.sp else 13.sp,
                     fontWeight = if (isAudioPlaying || isFocusedTile) FontWeight.Bold else FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -526,7 +502,7 @@ internal fun MultiViewGridTile(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        DialbirdSpeakerGlyph(tint = speakerInk, size = if (modern && isTv) 14.dp else 12.dp)
+                        DialbirdSpeakerGlyph(tint = speakerInk, size = if (isTv) 14.dp else 12.dp)
                         Text(
                             text = stringResource(Res.string.multiview_audio_on),
                             color = speakerInk,

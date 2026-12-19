@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Build
+import androidx.annotation.RequiresApi
 import java.util.Locale
 
 @Volatile
@@ -36,11 +37,8 @@ internal fun isSingleVdecTvCodecList(
 internal fun isConstrainedMultiViewSoc(context: Context): Boolean =
     MultiViewBudgetPolicy.probeRecommendedDecoderCap(context) <= 2
 
-private fun isNonAliasHardwareDecoder(info: MediaCodecInfo): Boolean {
-    if (info.isEncoder) return false
-    if (Build.VERSION.SDK_INT >= 29 && info.isAlias) return false
-    return info.isHardwareAccelerated
-}
+private fun isNonAliasHardwareDecoder(info: MediaCodecInfo): Boolean =
+    DeviceMediaCapabilities.shouldInspectCodecInfo(info) && DeviceMediaCapabilities.isHardwareCodec(info)
 
 private fun probeHardwareDecoderInstances(
     codecs: Array<MediaCodecInfo>,
@@ -59,10 +57,11 @@ private fun probeHardwareDecoderInstances(
         } ?: 0
 }.getOrDefault(0)
 
+@RequiresApi(29)
 internal fun computeThroughputTileCapForPerformancePoints(
     points: List<MediaCodecInfo.VideoCapabilities.PerformancePoint>?,
 ): Int {
-    if (points.isNullOrEmpty() || Build.VERSION.SDK_INT < 29) return 4
+    if (points.isNullOrEmpty()) return 4
     // 4 tiles of 720p60 / mixed 1080p+720p require roughly 4K30-4K60 aggregate macroblock throughput.
     if (points.any { it.covers(MediaCodecInfo.VideoCapabilities.PerformancePoint.UHD_60) }) {
         return 4
@@ -86,6 +85,7 @@ private fun probeHardwareThroughputTileCap(
     codecs: Array<MediaCodecInfo>,
     mimeType: String,
 ): Int = runCatching {
+    // Performance points were added in Q. On Pie the hardware, RAM and Fire TV caps still apply.
     if (Build.VERSION.SDK_INT < 29) return@runCatching 4
     val matching = codecs.filter { info ->
         isNonAliasHardwareDecoder(info) &&

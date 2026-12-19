@@ -101,7 +101,7 @@ internal object ProxyTrustStore {
                 init(ks)
             }
             val baseTm = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull() ?: return null
-            if (hasMacDenies && macPolicy != null) {
+            if (hasMacDenies) {
                 DenyEnforcingX509TrustManager(baseTm, macPolicy)
             } else {
                 baseTm

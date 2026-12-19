@@ -395,8 +395,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 }
             }
             runCatching {
+                val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    else WifiManager.WIFI_MODE_FULL_HIGH_PERF
                 val wifi = wifiLock ?: appContext.getSystemService(WifiManager::class.java)
-                    ?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "Dialbird:MpvWifi")
+                    ?.createWifiLock(mode, "Dialbird:MpvWifi")
                     ?.apply { setReferenceCounted(false) }
                     ?.also { wifiLock = it }
                 if (wifi != null && !wifi.isHeld) {
@@ -2674,7 +2676,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     val inheritedVideoPtsUnsupported: Boolean
                     val inheritedDhdr10PlusUnsupported: Boolean
 
-                    if (canReuse && existingHolder != null) {
+                    if (canReuse) {
                         val removed = synchronized(stateLock) {
                             if (slotHolders[slotId] === existingHolder) slotHolders.remove(slotId) else null
                         }
@@ -3552,9 +3554,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot {
             val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return StreamDiagnosticsSnapshot.EMPTY
             if (holder.isDisposedOrDestroying()) return StreamDiagnosticsSnapshot.EMPTY
-            val thermalStatus = runCatching {
-                appContext.getSystemService(PowerManager::class.java)?.currentThermalStatus ?: 0
-            }.getOrDefault(0)
+            val thermalStatus = IptvPlayerPool.queryThermalStatus(appContext)
             val vCodec = holder.cachedVideoCodec
             val vBitrateKbps = holder.cachedVideoBitrateKbps
             val aCodec = holder.cachedAudioCodec

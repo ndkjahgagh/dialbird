@@ -830,7 +830,12 @@ fun TvGuideScreen(
                         DialbirdActionPill(
                             label = stringResource(if (state.tvGuideGridMode) Res.string.guide_list_view else Res.string.guide_timeline_view),
                             maxLines = 1,
-                            onClick = { viewModel.setTvGuideGridMode(!state.tvGuideGridMode) },
+                            onClick = {
+                                // The Now and Date actions enter or leave the start of this row.
+                                // Re-anchor on the next measure so the focused mode label stays visible.
+                                if (state.isTvDevice) filterBarState.requestScrollToItem(0)
+                                viewModel.setTvGuideGridMode(!state.tvGuideGridMode)
+                            },
                         )
                     }
                     item(key = "act_search") {
@@ -1455,7 +1460,6 @@ fun TvGuideScreen(
                 windowStep.intValue = 0
                 viewModel.focusChannelInGuide(ch.channelId)
             },
-            onSearch = { q -> viewModel.searchGuidePrograms(q) },
             onSelectHit = { hit ->
                 showGuideSearch = false
                 viewModel.clearGuideSearchQuery()

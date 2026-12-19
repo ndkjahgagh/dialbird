@@ -1632,12 +1632,11 @@ internal class BackupRestoreService(
             val preserveExistingMeta = existing != null &&
                 existing.sourceType == sType.name &&
                 (!payload.includesCredentials || s.id in preserveMetaAndValidatorsIds)
-            val sameAllImportFilters = preserveExistingMeta && existing != null &&
+            val preservePlaylistValidators = preserveExistingMeta &&
                 ClassificationMode.fromString(existing.classificationMode) == targetClassification &&
                 existing.includeUnmatchedGroups == targetUnmatched &&
                 existing.includeSportsReplayVod == targetReplays &&
                 SourceGroupFilter.parseAllowedKeys(existing.includedGroupsJson) == SourceGroupFilter.parseAllowedKeys(targetIncludedJson)
-            val preservePlaylistValidators = preserveExistingMeta && sameAllImportFilters
             val knownLimit = if (sType == SourceType.XTREAM && preserveExistingMeta) {
                 existing?.providerConnectionLimit?.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
             } else null

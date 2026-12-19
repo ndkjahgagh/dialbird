@@ -1,11 +1,11 @@
 package com.dialbird.app.cast
 
 import android.content.Context
-import android.net.Uri
 import android.os.Bundle
 import android.view.ContextThemeWrapper
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.fragment.app.FragmentActivity
 import androidx.mediarouter.app.MediaRouteChooserDialog
 import androidx.mediarouter.app.MediaRouteChooserDialogFragment
@@ -617,7 +617,7 @@ class DialbirdCastController(
                 putString(MediaMetadata.KEY_SUBTITLE, payload.subtitle)
             }
             if (payload.artworkUrl.isNotBlank()) {
-                runCatching { addImage(WebImage(Uri.parse(payload.artworkUrl))) }
+                runCatching { addImage(WebImage(payload.artworkUrl.toUri())) }
             }
         }
         val mediaInfo = MediaInfo.Builder(payload.url)

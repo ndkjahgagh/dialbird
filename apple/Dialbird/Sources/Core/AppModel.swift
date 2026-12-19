@@ -2,7 +2,6 @@ import Foundation
 import Network
 import SwiftUI
 import Observation
-import CoreImage
 import UIKit
 import DialbirdCore
 #if os(tvOS)
@@ -129,8 +128,6 @@ final class AppModel {
             smbTargetId: nil
         )
     }
-
-    private static let sharedQrCIContext = CIContext(options: [.useSoftwareRenderer: false])
 
     @ObservationIgnored nonisolated(unsafe) private var stateTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var toastTask: Task<Void, Never>?
@@ -601,10 +598,6 @@ final class AppModel {
 
     // MARK: - Jellyfin MediaSegments
 
-    func activeSkipSegment(positionMs: Int64) -> JellyfinMediaSegment? {
-        container.activeSkipSegment(positionMs: positionMs)
-    }
-
     func skipActiveMediaSegment() {
         container.skipActiveMediaSegment()
     }
@@ -678,26 +671,6 @@ final class AppModel {
 
     func removePlexSmbMapping(_ mappingIdOrPrefix: String) {
         store.removePlexSmbMapping(mappingIdOrPrefix: mappingIdOrPrefix)
-    }
-
-    func updatePlexSmbCredentials(
-        allowSmbDirectPath: Bool,
-        smbHostOverride: String = "",
-        smbUsername: String = "",
-        smbPassword: String = "",
-        keepExistingPassword: Bool = true,
-        smbDomain: String = "",
-        smbAllowUnencryptedSmb2Fallback: Bool = false
-    ) {
-        store.updatePlexSmbCredentials(
-            allowSmbDirectPath: allowSmbDirectPath,
-            smbHostOverride: smbHostOverride,
-            smbUsername: smbUsername,
-            smbPassword: smbPassword,
-            keepExistingPassword: keepExistingPassword,
-            smbDomain: smbDomain,
-            smbAllowUnencryptedSmb2Fallback: smbAllowUnencryptedSmb2Fallback
-        )
     }
 
     func setPlexPreferredPlaybackMode(_ mode: PlexPlaybackMode) {
@@ -804,26 +777,7 @@ final class AppModel {
         )
     }
 
-    func flushPlexOfflineOutbox() async -> Int {
-        await vodDownloadManager.flushPlexOfflineOutboxAndPrune(container: container)
-    }
-
-    func makeQrCodeImage(for urlString: String, dimension: CGFloat = 180) -> UIImage? {
-        guard !urlString.isEmpty,
-              let filter = CIFilter(name: "CIQRCodeGenerator") else {
-            return nil
-        }
-        filter.setValue(Data(urlString.utf8), forKey: "inputMessage")
-        filter.setValue("M", forKey: "inputCorrectionLevel")
-        guard let output = filter.outputImage else { return nil }
-        let scaleX = max(1.0, dimension / max(1.0, output.extent.width))
-        let scaleY = max(1.0, dimension / max(1.0, output.extent.height))
-        let scaled = output.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
-        guard let cgImg = Self.sharedQrCIContext.createCGImage(scaled, from: scaled.extent) else { return nil }
-        return UIImage(cgImage: cgImg)
-    }
-
-    // MARK: - 3.5.4 Parity Helpers (Volume, Provider Health, Channel Grouping, Saved Searches, Plex, Dispatcharr, Multi-View, Settings)
+    // MARK: - Volume, Provider Health, Channel Grouping, Saved Searches, Plex, Dispatcharr & Settings
 
     func setPrimarySlotVolume(_ volume: Float) {
         playbackEngine.setSlotVolume(volume, slotId: 0)
@@ -940,23 +894,6 @@ final class AppModel {
         store.selectPlexSection(sectionKey: route)
     }
 
-    func openPlexCollectionMembers(originSectionKey: String, ratingKey: String) {
-        let cleanRating = ratingKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanRating.isEmpty else { return }
-        let cleanOrigin = originSectionKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let originRoute: String?
-        if PlexCollectionRoute.shared.isIndex(key: cleanOrigin) {
-            originRoute = cleanOrigin
-        } else if !cleanOrigin.isEmpty && cleanOrigin.allSatisfy(\.isNumber) && (Int64(cleanOrigin) ?? 0) > 0 {
-            originRoute = PlexCollectionRoute.shared.index(sectionKey: cleanOrigin)
-        } else {
-            originRoute = nil
-        }
-        if let route = PlexCollectionRoute.shared.members(origin: originRoute, ratingKey: cleanRating) {
-            store.selectPlexSection(sectionKey: route)
-        }
-    }
-
     func buildActivePlexSeekPreview(positionMs: Int64) -> JellyfinTrickplayTileSpec? {
         container.buildActivePlexSeekPreview(positionMs: positionMs)
     }
@@ -977,43 +914,8 @@ final class AppModel {
         container.refreshDispatcharrDvr(silent: silent)
     }
 
-    func nextDispatcharrRefreshDelaySeconds(nowSec: Int64 = Int64(Date().timeIntervalSince1970)) -> Int64? {
-        AppleDispatcharrRefreshSchedule.nextRefreshSeconds(
-            recordings: uiState.dispatcharrRecordings,
-            nowSec: nowSec
-        )
-    }
-
-    func availableMultiViewLayoutPresets() -> [MultiViewLayoutPreset] {
-        store.availableMultiViewLayoutPresets(budget: uiState.multiViewBudget)
-    }
-
-    func setMultiViewLayoutPreset(_ preset: MultiViewLayoutPreset) {
-        container.setMultiViewLayoutPreset(preset: preset)
-    }
-
-    func focusMultiViewTile(_ index: Int) {
-        store.focusMultiViewTile(tileIndex: Int32(index))
-    }
-
-    func focusAndZoomMultiViewTile(_ index: Int, toggleZoom: Bool = true) {
-        store.focusAndZoomTileZeroRebuffer(tileIndex: Int32(index), toggleZoom: toggleZoom)
-    }
-
-    func swapMultiViewFocus(_ targetIndex: Int) {
-        store.swapFocusBetweenTilesZeroRebuffer(targetTileIndex: Int32(targetIndex))
-    }
-
-    func clearMultiViewZoom() {
-        store.clearTileZoomZeroRebuffer()
-    }
-
     func setVideoDecoderMode(_ mode: VideoDecoderMode) {
         container.setVideoDecoderMode(mode: mode)
-    }
-
-    func setChannelDecoderOverride(channelId: String, mode: VideoDecoderMode?) {
-        container.setChannelDecoderOverride(channelId: channelId, mode: mode)
     }
 
     func setAfrMode(_ mode: AfrMode) {
@@ -1133,10 +1035,6 @@ final class AppModel {
         container.enrichVodMetadata(kind: kind, title: title, year: year)
     }
 
-    func enrichVodMetadataNow(kind: VodKind, title: String, year: String = "") async -> VodMetadataCacheEntity? {
-        try? await container.enrichVodMetadataNow(kind: kind, title: title, year: year)
-    }
-
     func filterVodByPerson(_ personName: String) {
         container.filterVodByPerson(personName: personName)
     }
@@ -1161,10 +1059,6 @@ final class AppModel {
 
     func clearUserSyncConfig() {
         userSyncBridge.clearConfig()
-    }
-
-    func testUserSyncConnection() {
-        userSyncBridge.testConnection()
     }
 
     func testUserSyncConnectionNow() async -> Bool {

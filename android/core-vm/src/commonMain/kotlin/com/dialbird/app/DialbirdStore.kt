@@ -13,10 +13,7 @@ import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.FollowedProgrammeRule
 import com.dialbird.app.data.config.InMemoryPreferencesStore
-import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.LiveTimeshiftPolicy
-import com.dialbird.app.data.config.ModuleGatingPolicy
-import com.dialbird.app.data.config.ModuleUpgradeSignals
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ParentalGate
@@ -36,7 +33,6 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.SpeedTestHistoryEntry
 import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.StreamUrlResolver
-import com.dialbird.app.data.config.TmdbConfig
 import com.dialbird.app.data.config.TmdbSecretStore
 import com.dialbird.app.data.config.UserAgentPresets
 import com.dialbird.app.data.config.UserSyncConfig
@@ -45,8 +41,6 @@ import com.dialbird.app.data.config.UserSyncSecretStore
 import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.config.VodWatchlistItem
 import com.dialbird.app.data.config.WebDavSyncTransport
-import com.dialbird.app.data.config.WebSmbSubmission
-import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.DialbirdDatabase
@@ -74,12 +68,10 @@ import com.dialbird.app.data.ingest.XtreamClient
 import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.data.mapping.CountryChannelFilter
 import com.dialbird.app.data.mapping.CountryFilterMode
-import com.dialbird.app.data.mapping.TitleOptimizer
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
-import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
 import com.dialbird.app.player.AbrPolicy
 import com.dialbird.app.player.AfrMode
 import com.dialbird.app.player.AfrScope
@@ -102,8 +94,6 @@ import com.dialbird.app.player.VodTrackMatcher
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
-import com.dialbird.app.player.api.SlotPlaybackStatus
-import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexPlaybackPlan
 import com.dialbird.app.recording.Recording
@@ -128,32 +118,23 @@ import com.dialbird.app.store.StreamFormatHintCache
 import com.dialbird.app.store.SlicedUiStateHolder
 import com.dialbird.app.ui.theme.AppThemeMode
 import com.dialbird.app.vm.DvrController
-import com.dialbird.app.vm.DvrHost
 import com.dialbird.app.vm.IptvVodController
 import com.dialbird.app.vm.JellyfinController
-import com.dialbird.app.vm.JellyfinHost
 import com.dialbird.app.vm.LanOnboardingController
 import com.dialbird.app.vm.MultiViewController
-import com.dialbird.app.vm.MultiViewHost
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.app.vm.ParentalIdleRelockPolicy
 import com.dialbird.app.vm.PeriodicRefreshOutcome
 import com.dialbird.app.vm.PlexController
-import com.dialbird.app.vm.PlexHost
 import com.dialbird.app.vm.ProfileController
-import com.dialbird.app.vm.ProfileHost
 import com.dialbird.app.vm.ProviderDiagnostics
 import com.dialbird.app.vm.ProviderReliability
 import com.dialbird.app.vm.ReminderController
-import com.dialbird.app.vm.ReminderHost
 import com.dialbird.app.vm.SourceSyncController
-import com.dialbird.app.vm.SourceSyncHost
 import com.dialbird.app.vm.SportsController
-import com.dialbird.app.vm.SportsHost
 import com.dialbird.app.vm.ToastController
 import com.dialbird.app.vm.UserSyncController
 import com.dialbird.app.vm.UxPersonalizationAndDiagnosticsController
-import com.dialbird.app.vm.UxPersonalizationHost
 import com.dialbird.app.vm.VodDownloadController
 import com.dialbird.app.vm.core.CastBridge
 import com.dialbird.app.vm.core.CastStoreOps
@@ -172,7 +153,6 @@ import com.dialbird.app.vm.core.JvmReminderAlarms
 import com.dialbird.app.vm.core.JvmSourceSyncPlatform
 import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.app.vm.core.KeyTokenStrings
-import com.dialbird.app.vm.core.LanHost
 import com.dialbird.app.vm.core.LanPlatform
 import com.dialbird.app.vm.core.LazyEspnFetcher
 import com.dialbird.app.vm.core.LazyRoomReminderStore
@@ -225,9 +205,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 
 object DialbirdStoreKeys {

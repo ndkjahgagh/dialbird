@@ -54,10 +54,6 @@ final class AppleUserSyncBridge {
         container?.clearUserSyncConfig()
     }
 
-    func testConnection() {
-        container?.testUserSyncConnection()
-    }
-
     func testConnectionNow() async -> Bool {
         guard let container else { return false }
         do {

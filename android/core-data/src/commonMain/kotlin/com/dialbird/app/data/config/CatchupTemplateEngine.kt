@@ -1,7 +1,6 @@
 package com.dialbird.app.data.config
 
 import com.dialbird.app.data.BoundedLruCache
-import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull

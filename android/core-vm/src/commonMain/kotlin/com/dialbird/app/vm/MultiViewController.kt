@@ -563,17 +563,6 @@ class MultiViewController(
         return accounts
     }
 
-    private fun connectionBudget(
-        enabled: List<PlaylistSourceEntity>,
-        decoderCap: Int,
-        eligibleChannels: List<ChannelEntity>,
-        visibleCount: Int,
-    ): MultiViewBudget {
-        val accounts = connectionBudgetAccounts(enabled)
-            ?: return MultiViewBudgetPolicy.computeBudget(emptyList(), decoderCap)
-        return MultiViewBudgetPolicy.computeBudget(enabled, decoderCap, accounts, eligibleChannels, maxDistinctVisibleChannels = visibleCount)
-    }
-
     fun refreshProfileBudget() {
         val state = ui.value
         enforceMultiViewBudgetOnActiveSlots(MultiViewBudgetPolicy.computeBudget(
@@ -590,7 +579,7 @@ class MultiViewController(
         val curMv = st.multiView
         if (!budget.isMultiViewSupported) {
             originalIdByStandby.clear()
-        retriedChannels.clear()
+            retriedChannels.clear()
             if (curMv.tileChannels.isNotEmpty() || st.activeSection == NavSection.MULTI_VIEW) {
                 releaseMultiViewSlotsOnly()
             }
@@ -631,7 +620,7 @@ class MultiViewController(
         val changedIds = validAssigned.map { it.channelId } != curMv.tileChannels.map { it.channelId }
         if (validAssigned.isEmpty()) {
             originalIdByStandby.clear()
-        retriedChannels.clear()
+            retriedChannels.clear()
             if (st.activeSection == NavSection.MULTI_VIEW) {
                 releaseMultiViewSlotsOnly()
             }

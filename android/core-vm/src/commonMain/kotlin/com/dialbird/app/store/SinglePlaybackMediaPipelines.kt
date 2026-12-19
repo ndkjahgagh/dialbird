@@ -40,7 +40,6 @@ import com.dialbird.app.data.ingest.SyncRequests
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodEpisodeItem
-import com.dialbird.app.vod.VodKind
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.vm.OfflineDownloadPolicy

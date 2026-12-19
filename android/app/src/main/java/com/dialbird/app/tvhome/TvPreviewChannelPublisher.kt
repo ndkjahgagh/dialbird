@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.BitmapFactory
+import androidx.core.content.edit
 import androidx.tvprovider.media.tv.Channel
 import androidx.tvprovider.media.tv.ChannelLogoUtils
 import androidx.tvprovider.media.tv.PreviewProgram
@@ -73,7 +74,7 @@ internal object TvPreviewChannelPublisher {
         prefs: SharedPreferences,
         nowMs: Long = System.currentTimeMillis(),
     ) {
-        prefs.edit().putLong(PREF_LAST_INIT_BROADCAST_MS, nowMs).apply()
+        prefs.edit { putLong(PREF_LAST_INIT_BROADCAST_MS, nowMs) }
     }
 
     /**
@@ -440,7 +441,7 @@ internal object TvPreviewChannelPublisher {
     ) {
         val prefs = context.getSharedPreferences(TvHomeChannelPublisher.PREFS_NAME, Context.MODE_PRIVATE)
         if (expiries.isEmpty()) {
-            prefs.edit().remove(PREF_TV_HOME_LIVE_EXPIRY_MAP).apply()
+            prefs.edit { remove(PREF_TV_HOME_LIVE_EXPIRY_MAP) }
         } else {
             val encoded = TvHomeChannelPublisher.tvHomeJson.encodeToString(
                 kotlinx.serialization.builtins.MapSerializer(
@@ -449,7 +450,7 @@ internal object TvPreviewChannelPublisher {
                 ),
                 expiries,
             )
-            prefs.edit().putString(PREF_TV_HOME_LIVE_EXPIRY_MAP, encoded).apply()
+            prefs.edit { putString(PREF_TV_HOME_LIVE_EXPIRY_MAP, encoded) }
         }
         scheduleNextExpiryAlarm(context, expiries, nowMs)
     }
@@ -492,7 +493,7 @@ internal object TvPreviewChannelPublisher {
         } ?: findExistingChannelId(resolver)
         if (existingId != null) {
             if (prefs.getLong(TvHomeChannelPublisher.PREF_TV_HOME_CHANNEL_ID, -1L) != existingId) {
-                prefs.edit().putLong(TvHomeChannelPublisher.PREF_TV_HOME_CHANNEL_ID, existingId).apply()
+                prefs.edit { putLong(TvHomeChannelPublisher.PREF_TV_HOME_CHANNEL_ID, existingId) }
             }
             if (lastHomeDisplayName != displayName) {
                 val updated = Channel.Builder()
@@ -520,7 +521,7 @@ internal object TvPreviewChannelPublisher {
         val newChannelId = ContentUris.parseId(insertedUri)
         if (newChannelId <= 0L) return null
 
-        prefs.edit().putLong(TvHomeChannelPublisher.PREF_TV_HOME_CHANNEL_ID, newChannelId).apply()
+        prefs.edit { putLong(TvHomeChannelPublisher.PREF_TV_HOME_CHANNEL_ID, newChannelId) }
         lastHomeDisplayName = displayName
         runCatching {
             val logo = BitmapFactory.decodeResource(context.resources, R.drawable.dialbird_mark)

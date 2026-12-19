@@ -176,7 +176,6 @@ internal fun GuideProgramSearchDialog(
     onSearchChannels: suspend (String) -> List<ChannelEntity> = { emptyList() },
     onSelectChannel: (ChannelEntity) -> Unit = {},
     onJumpToGuideChannel: ((ChannelEntity) -> Unit)? = null,
-    onSearch: suspend (String) -> List<EpgSearchResult>,
     onSelectHit: (EpgSearchResult) -> Unit,
     onDismiss: () -> Unit,
 ) {

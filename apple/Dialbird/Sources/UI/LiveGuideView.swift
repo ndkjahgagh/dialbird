@@ -100,6 +100,10 @@ struct GuideTimelineGeometry: Equatable {
         slotSeconds * Int64(slotCount)
     }
 
+    func windowStart(nowSec: Int64, offsetSteps: Int) -> Int64 {
+        (nowSec / slotSeconds + Int64(offsetSteps)) * slotSeconds
+    }
+
     func offsetX(for epochSec: Int64, windowStart: Int64) -> CGFloat {
         CGFloat(epochSec - windowStart) / CGFloat(slotSeconds) * slotWidth
     }
@@ -275,6 +279,7 @@ struct LiveGuideView: View {
     @State private var manuallyStoppedPreviewId: String?
     @State private var lastFocusRestoreKey: AppleGuideProgramFocusKey?
     @State private var lastChannelFocusRestoreId: String?
+    @State private var focusRestoreTask: Task<Void, Never>?
     @FocusState private var focusedChannelId: String?
     @FocusState private var focusedProgramKey: AppleGuideProgramFocusKey?
     @FocusState private var isSearchFieldFocused: Bool
@@ -410,6 +415,7 @@ struct LiveGuideView: View {
                   let ch = displayed.first(where: { $0.channelId == fid }) else {
                 return
             }
+            focusRestoreTask?.cancel()
             lastChannelFocusRestoreId = fid
             lastFocusRestoreKey = nil
             if curSt.isTvDevice || (curSt.previewInGuide && curSt.autoPreviewInGuide) {
@@ -422,6 +428,7 @@ struct LiveGuideView: View {
         }
         .onChange(of: focusedProgramKey) { _, pKey in
             guard let pKey else { return }
+            focusRestoreTask?.cancel()
             lastFocusRestoreKey = pKey
             lastChannelFocusRestoreId = pKey.channelId
             if pKey.channelId != manuallyStoppedPreviewId {
@@ -513,6 +520,13 @@ struct LiveGuideView: View {
             }
         }
         .onChange(of: st.activeProfile.id) { _, _ in
+            focusRestoreTask?.cancel()
+            lastFocusRestoreKey = nil
+            lastChannelFocusRestoreId = nil
+            inspectedChannel = nil
+            inspectedProgram = nil
+            inspectedSearchKey = nil
+            showCompactInspector = false
             activeSavedSearch = nil
             showSavedSearchesSheet = false
             showProviderHealthSheet = false
@@ -520,6 +534,7 @@ struct LiveGuideView: View {
             gridWindowOffsetSteps = 0
         }
         .onDisappear {
+            focusRestoreTask?.cancel()
             model.store.stopGuidePreview()
         }
         .onChange(of: st.directorySearchQuery) { _, storedQuery in
@@ -795,15 +810,8 @@ struct LiveGuideView: View {
     @ViewBuilder
     private func epgTimeGridPane(_ channels: [ChannelEntity], liveNowMatches: [LiveNowSearchHit], programMatches: [EpgSearchResult], state st: MainUiState, selectedId: String?) -> some View {
         let nowSec = Int64(Date().timeIntervalSince1970)
-        let geometry = GuideTimelineGeometry(
-            channelColumnWidth: 210,
-            columnGap: 4,
-            slotSeconds: 1800,
-            slotCount: 6,
-            slotWidth: 170
-        )
-        let baseWindowStart = (nowSec / geometry.slotSeconds) * geometry.slotSeconds
-        let windowStart = baseWindowStart + Int64(gridWindowOffsetSteps) * geometry.slotSeconds
+        let geometry = GuideTimelineGeometry()
+        let windowStart = geometry.windowStart(nowSec: nowSec, offsetSteps: gridWindowOffsetSteps)
         let windowEnd = windowStart + geometry.windowDurationSeconds
         let playheadOffsetX = geometry.clampedOffsetX(for: nowSec, windowStart: windowStart)
         let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
@@ -914,7 +922,7 @@ struct LiveGuideView: View {
                         HStack(spacing: 10) {
                             ForEach(Array(programMatches.enumerated()), id: \.offset) { _, hit in
                                 Button {
-                                    handleProgramMatchTap(hit, nowSec: nowSec)
+                                    handleProgramMatchTap(hit)
                                 } label: {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(hit.program.title)
@@ -1262,7 +1270,7 @@ struct LiveGuideView: View {
                         let isLiveNow = hit.program.startEpochSec <= nowSec && hit.program.endEpochSec > nowSec
                         DialbirdSurfaceCard(isSelected: inspectedChannel?.channelId == hit.channel.channelId && inspectedProgram?.startEpochSec == hit.program.startEpochSec, padding: 10) {
                             Button {
-                                handleProgramMatchTap(hit, nowSec: nowSec)
+                                handleProgramMatchTap(hit)
                             } label: {
                                 HStack(spacing: 12) {
                                     ChannelLogoBadge(logoUrl: hit.channel.logoUrl, title: displayTitle, size: 36)
@@ -1638,19 +1646,6 @@ struct LiveGuideView: View {
                                             )
                                         }
                                         .buttonStyle(.bordered)
-                                    } else if eligibility.canPlayCatchup && eligibility.primaryAction != .playCatchup {
-                                        Button(model.loc("common_catchup")) {
-                                            showCompactInspector = false
-                                            model.store.openCatchupProgram(
-                                                channel: ch,
-                                                program: prog,
-                                                gameId: nil,
-                                                originTeamKey: nil,
-                                                startOver: false,
-                                                overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
-                                            )
-                                        }
-                                        .buttonStyle(.bordered)
                                     }
                                 }
                             }
@@ -1665,7 +1660,10 @@ struct LiveGuideView: View {
                         .foregroundStyle(theme.textMuted)
                     ForEach(Array(progs.prefix(12).enumerated()), id: \.offset) { _, prog in
                         Button {
+                            // The default split-view channel may not have been focused yet.
+                            inspectedChannel = ch
                             inspectedProgram = prog
+                            inspectedSearchKey = nil
                         } label: {
                             HStack {
                                 Text(DialbirdTimeFormatter.formatClockTime(epochSec: prog.startEpochSec, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))
@@ -1911,23 +1909,59 @@ struct LiveGuideView: View {
     }
 
     private func scheduleGuideFocusRestore() {
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            guard !showChannelOptions,
-                  !showCompactInspector,
-                  !model.uiState.singlePlayer.isSinglePlayerOpen else {
+        focusRestoreTask?.cancel()
+        focusRestoreTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: 120_000_000)
+            } catch {
                 return
             }
             let curSt = model.uiState
+            guard !Task.isCancelled, !showChannelOptions, !showCompactInspector,
+                  !showKeypadSheet, !showSavedSearchesSheet, !showProviderHealthSheet,
+                  !isSearchFieldFocused, !curSt.singlePlayer.isSinglePlayerOpen,
+                  lastFilterKey == Self.makeListKey(curSt, query: pendingQuery ?? curSt.directorySearchQuery),
+                  let cid = lastChannelFocusRestoreId ?? inspectedChannel?.channelId,
+                  let channel = cachedChannels.first(where: { $0.channelId == cid }) else { return }
+            let geometry = GuideTimelineGeometry()
+            let start = geometry.windowStart(nowSec: Int64(Date().timeIntervalSince1970), offsetSteps: gridWindowOffsetSteps)
             if isInspectorSplit && curSt.tvGuideGridMode && curSt.activeSection == .tvGuide,
-               let key = lastFocusRestoreKey,
-               cachedChannels.contains(where: { $0.channelId == key.channelId }) {
+               loadedGridWindowKey == "\(start)|\(start + geometry.windowDurationSeconds)|\(curSt.epgRevision)",
+               let key = lastFocusRestoreKey, key.channelId == cid,
+               let program = Self.visibleProgram(
+                   startSec: key.programStartEpochSec,
+                   programs: windowPrograms[cid] ?? curSt.epgByChannelId[cid] ?? [],
+                   windowStart: start, geometry: geometry
+               ) {
+                inspectedSearchKey = nil
+                inspectedChannel = channel
+                inspectedProgram = program
                 focusedProgramKey = key
-            } else if let cid = lastChannelFocusRestoreId ?? inspectedChannel?.channelId,
-                      cachedChannels.contains(where: { $0.channelId == cid }) {
+            } else {
+                if lastFocusRestoreKey != nil {
+                    lastFocusRestoreKey = nil
+                    inspectedProgram = nil
+                }
                 focusedChannelId = cid
             }
         }
+    }
+
+    // An airing hidden by an overlapping programme has no focusable button.
+    static func visibleProgram(
+        startSec: Int64,
+        programs: [EpgProgramEntity],
+        windowStart: Int64,
+        geometry: GuideTimelineGeometry
+    ) -> EpgProgramEntity? {
+        let segments = buildTimelineSegments(
+            programs: programs, windowStart: windowStart,
+            windowEnd: windowStart + geometry.windowDurationSeconds, geometry: geometry
+        )
+        for case let .program(_, program, _) in segments where program.startEpochSec == startSec {
+            return program
+        }
+        return nil
     }
 
     static func buildTimelineSegments(
@@ -2329,22 +2363,32 @@ struct LiveGuideView: View {
                inspectedSearchKey.epgRevision != state.epgRevision) {
             return nil
         }
+        // Selecting a different airing inside a search result's inspector does
+        // not require the new airing's title to match the station search.
+        if inspectedSearchKey == nil, !query.isEmpty, let channel = inspectedChannel, let program = inspectedProgram,
+           let result = eligiblePrograms.first(where: {
+               $0.channel.channelId == channel.channelId && $0.channel.sourceId == channel.sourceId &&
+                   $0.channel.tvgIdLower == channel.tvgIdLower
+           }), state.epgByChannelId[channel.channelId]?.contains(program) == true {
+            return result.channel
+        }
         return Self.resolveInspectedChannel(
             inspectedChannel: inspectedChannel,
             inspectedProgram: inspectedProgram,
             displayed: displayed,
             eligiblePrograms: eligiblePrograms,
-            query: query
+            query: inspectedSearchKey == nil ? "" : query
         )
     }
 
-    private func handleProgramMatchTap(_ displayedHit: EpgSearchResult, nowSec: Int64) {
+    private func handleProgramMatchTap(_ displayedHit: EpgSearchResult) {
         let st = model.uiState
         let query = (pendingQuery ?? st.directorySearchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let snap = programSearchSnapshot,
               snap.key.query == query,
               snap.key.queryRevision == queryRevision,
               snap.key.profileId == st.activeProfile.id,
+              snap.key.rules == st.effectiveParentRules,
               snap.key.epgRevision == st.epgRevision else { return }
         let hits = Self.eligibleProgramResults(snap.hits, state: st)
         guard let hit = hits.first(where: {
@@ -2355,11 +2399,13 @@ struct LiveGuideView: View {
         inspectedChannel = hit.channel
         inspectedProgram = hit.program
         inspectedSearchKey = snap.key
-        let isLiveNow = hit.program.startEpochSec <= nowSec && hit.program.endEpochSec > nowSec
-        let isPastCatchup = hit.program.endEpochSec <= nowSec
-            && StreamUrlResolver.shared.isCatchupAvailable(channel: hit.channel, program: hit.program, nowSec: nowSec)
-            && !(st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays)
-        if isLiveNow && (!isInspectorSplit || wasSame) {
+        // An airing can end while the results are on screen. Decide at tap time.
+        let playback = AppleGuideProgramActionEligibility.evaluate(
+            channel: hit.channel, program: hit.program, nowSec: Int64(Date().timeIntervalSince1970),
+            dvrAvailable: false, isMutationRestricted: st.isMutationRestricted,
+            replaysLocked: st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays
+        )
+        if playback.isLive && (!isInspectorSplit || wasSame) {
             model.store.openChannelInSinglePlayer(
                 channel: hit.channel,
                 feedOptions: [],
@@ -2368,7 +2414,7 @@ struct LiveGuideView: View {
                 originTeamKey: nil,
                 guideProgramStartSec: KotlinLong(value: hit.program.startEpochSec)
             )
-        } else if isPastCatchup && (!isInspectorSplit || wasSame) {
+        } else if playback.canPlayCatchup && (!isInspectorSplit || wasSame) {
             model.store.openCatchupProgram(
                 channel: hit.channel,
                 program: hit.program,

@@ -157,19 +157,30 @@ extension ApplePlayerSlotHandle {
         // User-Agent alone bypass the loopback SOCKS5 proxy).
         let isNetworkUrl = AppleStreamSecurity.isAllowedNetworkMediaURL(url)
         let needsProxy = !isAppOwnedLoopback && isNetworkUrl && AppleOriginBoundAuthProxy.shouldProxy(url: url, headers: headers)
-        let loadUrl: URL
-        var createdRouteId: String? = nil
+        guard needsProxy else {
+            attachAvPlayerItem(loadUrl: url, createdRouteId: nil, config: config, expectedGeneration: expectedGeneration)
+            return
+        }
 
-        if needsProxy {
-            let allowLan = currentAllowPrivateLanSnapshot()
-            guard let registered = AppleOriginBoundAuthProxy.shared.registerRoute(
-                targetUrl: url,
-                headers: headers,
-                allowPrivateLan: allowLan
-            ) else {
-                teardownBackends(syncMain: false)
-                engine?.emitSlotError(
-                    slotId: slotId,
+        // Binding the proxy listener can take seconds. Release the previous stream
+        // before waiting so a single-connection account can tune the new channel.
+        let previousPlayer = currentAvPlayerRef()
+        previousPlayer?.pause()
+        previousPlayer?.replaceCurrentItem(with: nil)
+        let allowLan = currentAllowPrivateLanSnapshot()
+        let configBox = UncheckedSendable(value: config)
+        Task { @MainActor [weak self] in
+            guard self?.isCurrentGeneration(expectedGeneration) == true else { return }
+            let proxy = AppleOriginBoundAuthProxy.shared
+            let registered = await proxy.registerRouteAsync(targetUrl: url, headers: headers, allowPrivateLan: allowLan)
+            guard let self, self.isCurrentGeneration(expectedGeneration) else {
+                proxy.revokeRoute(registered?.routeId)
+                return
+            }
+            guard let registered else {
+                self.teardownBackends(syncMain: false)
+                self.engine?.emitSlotError(
+                    slotId: self.slotId,
                     errorCode: .unavailable,
                     localizedMessage: "Failed to allocate local origin-bound auth proxy",
                     httpStatusCode: nil,
@@ -183,12 +194,17 @@ extension ApplePlayerSlotHandle {
                 )
                 return
             }
-            createdRouteId = registered.routeId
-            loadUrl = registered.proxyUrl
-        } else {
-            loadUrl = url
+            self.attachAvPlayerItem(
+                loadUrl: registered.proxyUrl, createdRouteId: registered.routeId,
+                config: configBox.value, expectedGeneration: expectedGeneration
+            )
         }
+    }
 
+    private func attachAvPlayerItem(
+        loadUrl: URL, createdRouteId: String?, config: SlotPlaybackConfig, expectedGeneration: UInt64
+    ) {
+        dispatchPrecondition(condition: .onQueue(.main))
         stateLock.lock()
         guard openGeneration == expectedGeneration else {
             stateLock.unlock()
@@ -196,6 +212,7 @@ extension ApplePlayerSlotHandle {
             return
         }
         let reusedPlayer = avPlayer
+        let renderView = boundRenderView
         backend = .avPlayer
         activeProxyRouteId = createdRouteId
         let volSnapshot = currentVolume

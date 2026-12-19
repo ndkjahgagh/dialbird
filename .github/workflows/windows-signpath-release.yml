@@ -30,6 +30,8 @@ concurrency:
 jobs:
   build:
     name: Build Unsigned Windows x64 Portable ZIP + MSIX
+    # Preview tags are outside the vX.Y.Z signing policy. Regular CI still tests their main commit.
+    if: ${{ github.event_name != 'release' || !github.event.release.prerelease || !startsWith(github.event.release.tag_name, 'preview-') }}
     runs-on: windows-latest
     timeout-minutes: 45
     permissions:

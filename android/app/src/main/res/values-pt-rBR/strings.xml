@@ -324,6 +324,7 @@
     <string name="err_lan_pin_locked_session">Sessão de configuração bloqueada após muitas tentativas incorretas de PIN. Reinicie a configuração por QR.</string>
     <string name="settings_backup_passphrase_invalid">Frase secreta incorreta ou backup criptografado corrompido.</string>
     <string name="settings_backup_passphrase_required">Digite uma frase secreta de pelo menos %1$d caracteres para backups criptografados com credenciais.</string>
+    <string name="err_uhd_grid_tcl">Escolha um canal HD para a visualização múltipla nesta TV. Você pode assistir a esta transmissão 4K em tela cheia.</string>
     <string name="err_unsupported_video_track">Este dispositivo não consegue decodificar o formato de vídeo deste canal.</string>
     <string name="settings_dvr_smb_save_failed">Não foi possível salvar as configurações SMB/NAS.</string>
     <string name="smb_err_auth_failed">Falha na autenticação. Verifique usuário e senha.</string>

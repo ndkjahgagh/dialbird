@@ -10,12 +10,13 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import androidx.core.os.LocaleListCompat
 import androidx.lifecycle.SavedStateHandle
 import androidx.media3.common.util.UnstableApi
@@ -344,7 +345,7 @@ class AndroidStorePlatformHost(
         CredentialStore.consumeCorruptionRecoveryFlag()
 
     override fun hasPersistedReadUriPermission(uriString: String): Boolean {
-        val parsed = runCatching { Uri.parse(uriString) }.getOrNull() ?: return false
+        val parsed = runCatching { uriString.toUri() }.getOrNull() ?: return false
         return runCatching {
             app.contentResolver.persistedUriPermissions.any { it.uri == parsed && it.isReadPermission }
         }.getOrDefault(false)
@@ -438,13 +439,13 @@ class AndroidStorePlatformHost(
 
     override fun onEnabledAppModulesChanged(modules: EnabledAppModules, schedulePeriodicSync: Boolean) {
         val prefs = app.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
-        prefs.edit()
-            .putBoolean(PeriodicSyncWorker.PREF_MODULE_IPTV_LIVE, modules.iptvLive)
-            .putBoolean(PeriodicSyncWorker.PREF_MODULE_SPORTS, modules.effectiveSports)
-            .putBoolean(PeriodicSyncWorker.PREF_MODULE_DVR, modules.effectiveDvr)
-            .putBoolean(PeriodicSyncWorker.PREF_MODULE_PLEX, modules.plex)
-            .putBoolean(PeriodicSyncWorker.PREF_MODULE_JELLYFIN, modules.jellyfin)
-            .apply()
+        prefs.edit {
+            putBoolean(PeriodicSyncWorker.PREF_MODULE_IPTV_LIVE, modules.iptvLive)
+            putBoolean(PeriodicSyncWorker.PREF_MODULE_SPORTS, modules.effectiveSports)
+            putBoolean(PeriodicSyncWorker.PREF_MODULE_DVR, modules.effectiveDvr)
+            putBoolean(PeriodicSyncWorker.PREF_MODULE_PLEX, modules.plex)
+            putBoolean(PeriodicSyncWorker.PREF_MODULE_JELLYFIN, modules.jellyfin)
+        }
         if (!modules.plex && TvHomeChannelPublisher.isTvHomeSupported(app)) {
             tvHomePublishScope.launch {
                 TvHomeChannelPublisher.clearPlexWatchNext(app)

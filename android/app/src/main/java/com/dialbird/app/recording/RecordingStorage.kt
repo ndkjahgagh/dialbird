@@ -5,6 +5,8 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import com.dialbird.app.data.config.CredentialStore
 import java.io.File
 import java.io.OutputStream
@@ -36,16 +38,16 @@ object RecordingStorage {
                 .getString(PREF_DVR_SAF_TREE_URI, null)
         }.getOrNull()?.trim()
         if (raw.isNullOrEmpty()) return null
-        val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return null
+        val uri = runCatching { raw.toUri() }.getOrNull() ?: return null
         return uri.takeIf { it.scheme.equals("content", ignoreCase = true) }
     }
 
     fun saveSafTreeUri(context: Context, treeUri: Uri?) {
         runCatching {
-            val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-            if (treeUri == null) editor.remove(PREF_DVR_SAF_TREE_URI)
-            else editor.putString(PREF_DVR_SAF_TREE_URI, treeUri.toString())
-            editor.apply()
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
+                if (treeUri == null) remove(PREF_DVR_SAF_TREE_URI)
+                else putString(PREF_DVR_SAF_TREE_URI, treeUri.toString())
+            }
         }
     }
 
@@ -208,7 +210,7 @@ object RecordingStorage {
 
     fun isSafDocumentReadable(context: Context, uriString: String?): Boolean {
         if (uriString.isNullOrBlank()) return false
-        val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return false
+        val uri = runCatching { uriString.toUri() }.getOrNull() ?: return false
         val size = safDocumentByteSize(context, uri) ?: return false
         return size != 0L
     }
@@ -239,7 +241,7 @@ object RecordingStorage {
 
     fun deleteSafDocumentResult(context: Context, uriString: String?): SafDeleteResult {
         if (uriString.isNullOrBlank()) return SafDeleteResult.NotFound
-        val uri = runCatching { Uri.parse(uriString) }.getOrNull()
+        val uri = runCatching { uriString.toUri() }.getOrNull()
             ?: return SafDeleteResult.Failed("invalid_uri")
         val deleteError = try {
             if (DocumentsContract.deleteDocument(context.contentResolver, uri)) {
@@ -316,7 +318,7 @@ fun Recording.bufferedBytes(context: Context): Long {
         }
         val safRaw = safDocumentUri?.takeIf { it.isNotBlank() }
         if (safRaw != null) {
-            val uri = runCatching { Uri.parse(safRaw) }.getOrNull()
+            val uri = runCatching { safRaw.toUri() }.getOrNull()
             val safSize = uri?.let { RecordingStorage.safDocumentByteSize(context, it) }
             if (safSize != null && safSize >= 0L) {
                 return maxOf(safSize, activeBytes)
@@ -354,7 +356,7 @@ fun Recording.hasSavedMedia(context: Context, allowSmbProbe: Boolean = true): Bo
         }
         val safRaw = safDocumentUri?.takeIf { it.isNotBlank() }
         if (safRaw != null) {
-            val uri = runCatching { Uri.parse(safRaw) }.getOrNull()
+            val uri = runCatching { safRaw.toUri() }.getOrNull()
             if (uri != null) {
                 val size = RecordingStorage.safDocumentByteSize(context, uri)
                 if (size != null && (size >= RecordingStorage.MIN_VALID_TS_BYTES || size < 0L)) {
@@ -404,7 +406,7 @@ fun Recording.resolvePlaybackUris(context: Context): List<Uri> {
         if (primaryExternalUri == null) {
             val safRaw = safDocumentUri?.takeIf { it.isNotBlank() }
             if (safRaw != null) {
-                val uri = runCatching { Uri.parse(safRaw) }.getOrNull()
+                val uri = runCatching { safRaw.toUri() }.getOrNull()
                 if (uri != null) {
                     val size = RecordingStorage.safDocumentByteSize(context, uri)
                     if (size != null) {

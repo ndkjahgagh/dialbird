@@ -22,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import com.dialbird.app.data.config.LocalPlaylistReference
@@ -110,7 +111,7 @@ class AndroidPlatformUiBridge(
     // could never be read and must not be accepted as a "local document" (it used to pass unconditionally).
     override fun hasPersistedReadPermission(uriString: String): Boolean {
         if (!isGrantableDocumentReference(uriString)) return false
-        val parsed = runCatching { Uri.parse(uriString.trim()) }.getOrNull() ?: return false
+        val parsed = runCatching { uriString.trim().toUri() }.getOrNull() ?: return false
         return runCatching {
             appContext.contentResolver.persistedUriPermissions.any { it.uri == parsed && it.isReadPermission }
         }.getOrDefault(false)
@@ -118,7 +119,7 @@ class AndroidPlatformUiBridge(
 
     override fun takePersistableReadPermission(uriString: String): Boolean {
         if (!isGrantableDocumentReference(uriString)) return false
-        val parsed = runCatching { Uri.parse(uriString.trim()) }.getOrNull() ?: return false
+        val parsed = runCatching { uriString.trim().toUri() }.getOrNull() ?: return false
         return runCatching {
             appContext.contentResolver.takePersistableUriPermission(parsed, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             true
@@ -141,7 +142,7 @@ class AndroidPlatformUiBridge(
 
     override fun openExternalUrl(url: String): Boolean {
         val validated = validateExternalHttpUrl(url) ?: return false
-        val parsed = runCatching { Uri.parse(validated) }.getOrNull() ?: return false
+        val parsed = runCatching { validated.toUri() }.getOrNull() ?: return false
         val scheme = parsed.scheme?.lowercase(Locale.ROOT)
         if ((scheme != "http" && scheme != "https") || parsed.host.isNullOrBlank()) {
             return false

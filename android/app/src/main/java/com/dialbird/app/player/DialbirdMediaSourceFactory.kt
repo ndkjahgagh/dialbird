@@ -45,7 +45,6 @@ import androidx.media3.extractor.mp3.Mp3Extractor
 import androidx.media3.extractor.ts.AdtsExtractor
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.extractor.ts.TsExtractor
-import com.dialbird.app.data.config.DoviProfile7Mode
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
@@ -58,7 +57,6 @@ import com.dialbird.app.recording.SmbDataSourceFactory
 import com.dialbird.app.recording.SmbSessionPool
 import com.google.common.collect.ImmutableList
 import com.suyashbelekar.exoplayerhdrutils.exoplayer.source.HdrCompatMediaSourceFactory
-import io.github.peerless2012.ass.media.AssHandler
 import io.github.peerless2012.ass.media.kt.withAssMkvSupport
 import io.github.peerless2012.ass.media.parser.AssSubtitleParserFactory
 import kotlinx.serialization.json.addJsonObject
@@ -764,16 +762,18 @@ internal object DialbirdMediaSourceFactory {
                     wrapHdrCompatIfNeeded(progressiveFactory, allowOnLive = true).createMediaSource(mediaItem)
                 }
                 StreamFormat.PROGRESSIVE_TS, StreamFormat.AUTO -> {
+                    val multiViewLive = slot.isMultiViewMode && isLive
                     val tsFactory = ExtractorsFactory {
+                        val ts = TsExtractor(
+                            TsExtractor.MODE_MULTI_PMT,
+                            0,
+                            subtitleParserFactory,
+                            TimestampAdjuster(0L),
+                            DefaultTsPayloadReaderFactory(tsPayloadFlags),
+                            TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES,
+                        )
                         arrayOf(
-                            TsExtractor(
-                                TsExtractor.MODE_MULTI_PMT,
-                                0,
-                                subtitleParserFactory,
-                                TimestampAdjuster(0L),
-                                DefaultTsPayloadReaderFactory(tsPayloadFlags),
-                                TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES,
-                            ),
+                            if (multiViewLive) MultiViewTsExtractor(ts) else ts,
                             // Extensionless Icecast and panel URLs may carry plain audio instead of TS.
                             Mp3Extractor(),
                             AdtsExtractor(),

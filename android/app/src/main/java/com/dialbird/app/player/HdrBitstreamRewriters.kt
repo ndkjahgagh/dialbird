@@ -653,7 +653,7 @@ object HdrBitstreamRewriters {
         format: Format,
         deviceModel: String = Build.MODEL.orEmpty(),
     ) {
-        if (shouldStripHdrStaticInfoForQuirk(deviceModel, format) &&
+        if (Build.VERSION.SDK_INT >= 29 && shouldStripHdrStaticInfoForQuirk(deviceModel, format) &&
             mediaFormat.containsKey(MediaFormat.KEY_HDR_STATIC_INFO)
         ) {
             mediaFormat.removeKey(MediaFormat.KEY_HDR_STATIC_INFO)

@@ -409,7 +409,6 @@ private fun TvFocusableScrubBar(
     onSetFraction: ((Float) -> Unit)?,
 ) {
     var timelineFocused by remember { mutableStateOf(false) }
-    val modern = true
     val focusColor = PlayerFocusRing
     val clamped = fraction.coerceIn(0f, 1f)
     DisposableEffect(Unit) {
@@ -474,7 +473,6 @@ private fun TvFocusableScrubBar(
                 val cy = size.height / 2f
                 val trackTop = cy - trackH / 2f
                 val trackCr = CornerRadius(trackH / 2f, trackH / 2f)
-                val activeFill = if (timelineFocused && !modern) PlayerFocusRing else idleFillColor
                 val thumbHalo = Color(0xCC0A1016)
                 val trackBg = Color(0x48FFFFFF)
                 onDrawBehind {
@@ -484,11 +482,11 @@ private fun TvFocusableScrubBar(
                     drawRoundRect(trackBg, Offset(padX, trackTop), Size(trackW, trackH), trackCr)
                     val filledW = (trackW * clamped).coerceAtLeast(0f)
                     if (filledW > 0f) {
-                        drawRoundRect(activeFill, Offset(padX, trackTop), Size(filledW, trackH), trackCr)
+                        drawRoundRect(idleFillColor, Offset(padX, trackTop), Size(filledW, trackH), trackCr)
                     }
                     val thumbCenter = Offset(padX + filledW, cy)
                     drawCircle(thumbHalo, radius = thumbR + 2.dp.toPx(), center = thumbCenter)
-                    drawCircle(if (timelineFocused) PlayerWhite else activeFill, radius = thumbR, center = thumbCenter)
+                    drawCircle(if (timelineFocused) PlayerWhite else idleFillColor, radius = thumbR, center = thumbCenter)
                 }
             },
     )

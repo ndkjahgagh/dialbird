@@ -28,9 +28,6 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @uncheck
     let downloadsDirectoryURL: URL
 
     private let lock = NSLock()
-    private var activeCount: Int = 0
-    private var activeTitle: String?
-    private var onActiveChangedHandler: ((Int, String?) -> Void)?
     private var maxOfflineStorageBytesProvider: (() -> Int64)?
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "com.dialbird.vod.netmonitor")
@@ -88,24 +85,6 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @uncheck
             .appendingPathComponent("Downloads", isDirectory: true)
     }
 
-    var currentActiveCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return activeCount
-    }
-
-    var currentActiveTitle: String? {
-        lock.lock()
-        defer { lock.unlock() }
-        return activeTitle
-    }
-
-    func setOnActiveChanged(_ handler: ((Int, String?) -> Void)?) {
-        lock.lock()
-        onActiveChangedHandler = handler
-        lock.unlock()
-    }
-
     func setMaxOfflineStorageBytesProvider(_ provider: (() -> Int64)?) {
         lock.lock()
         maxOfflineStorageBytesProvider = provider
@@ -119,15 +98,9 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @uncheck
         return downloadsDirectoryURL.path
     }
 
-    func onDownloadActiveChanged(activeCount: Int32, activeTitle: String?) {
-        let count = max(0, Int(activeCount))
-        lock.lock()
-        self.activeCount = count
-        self.activeTitle = activeTitle
-        let handler = onActiveChangedHandler
-        lock.unlock()
-
+    func onDownloadActiveChanged(activeCount: Int32, activeTitle _: String?) {
         #if !os(tvOS)
+        let count = max(0, Int(activeCount))
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if count > 0 && self.backgroundTaskId == .invalid {
@@ -139,7 +112,6 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @uncheck
             }
         }
         #endif
-        handler?(count, activeTitle)
     }
 
     func deleteLocalFile(path: String) -> Bool {
@@ -178,7 +150,7 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @uncheck
         return Int64(max(0, defaults.integer(forKey: "offline_max_storage_gb"))) * 1_073_741_824
     }
 
-    // MARK: - Plex Offline Downloads (Original, QSV Transcoded, Sidecars, Markers, Smart Next-N & Outbox)
+    // MARK: - Plex Offline Downloads (Original, QSV Transcoded, Sidecars, Markers & Smart Next-N)
 
     struct PlexOfflineMarkerDTO: Codable, Equatable {
         var id: Int64
@@ -208,12 +180,6 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @uncheck
         let cleanExt = containerExt.trimmingCharacters(in: CharacterSet(charactersIn: ". /\\")).lowercased()
         let resolvedExt = (mode == .original && !cleanExt.isEmpty) ? cleanExt : "mp4"
         return "\(cleanId)_\(mode.name.lowercased()).\(resolvedExt)"
-    }
-
-    func resolveSafePlexSidecarURL(downloadId: String, streamId: Int64, ext: String) throws -> URL {
-        let cleanExt = ext.trimmingCharacters(in: CharacterSet(charactersIn: ". /\\")).lowercased()
-        let safeExt = cleanExt.isEmpty ? "srt" : cleanExt
-        return try resolveSafeTargetURL(fileName: "\(downloadId)_sub_\(streamId).\(safeExt)")
     }
 
     func resolveSafePlexMarkersURL(downloadId: String) throws -> URL {
@@ -321,70 +287,6 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @uncheck
             _ = try? savePlexSubtitleSidecarsManifest(downloadId: downloadId, sidecars: sidecars)
         }
         container.store.enqueuePlexDownload(item: item, mode: mode)
-    }
-
-    /// Queues offline resume/watched progress into `plex_offline_progress_outbox` for conflict-safe
-    /// reconciliation on reconnect (never overwriting an already-watched server state).
-    func queueOfflinePlexProgress(
-        container: DialbirdAppleContainer,
-        ratingKey: String,
-        positionMs: Int64,
-        durationMs: Int64,
-        markedWatched: Bool,
-        expectedProfileId: String? = nil,
-        serverMachineIdOverride: String? = nil,
-        userUuidOverride: String? = nil
-    ) async {
-        let state = container.uiState.value
-        let resolvedProfileId = expectedProfileId ?? state.activeProfile.id
-        let resolvedMachineId = serverMachineIdOverride ?? (state.plex.serverMachineId.isEmpty ? nil : state.plex.serverMachineId)
-        let resolvedUserUuid = userUuidOverride ?? (state.plex.activeHomeUserUuid.isEmpty ? nil : state.plex.activeHomeUserUuid)
-        try? await container.store.plexController.queueOfflineProgress(
-            ratingKey: ratingKey,
-            positionMs: positionMs,
-            durationMs: durationMs,
-            markedWatched: markedWatched,
-            expectedProfileId: resolvedProfileId,
-            serverMachineIdOverride: resolvedMachineId,
-            userUuidOverride: resolvedUserUuid
-        )
-    }
-
-    /// Replays pending `plex_offline_progress_outbox` entries via KMP `PlexOfflineOutboxSyncer`
-    /// and prunes watched smart-rule episodes only after server sync is confirmed.
-    @discardableResult
-    func flushPlexOfflineOutboxAndPrune(container: DialbirdAppleContainer) async -> Int {
-        let flushedNum = try? await container.store.plexController.flushOfflineProgressOutbox()
-        let flushed = Int((flushedNum as? NSNumber)?.int32Value ?? 0)
-        let plex = container.uiState.value.plex
-        var watchedKeys = Set<String>()
-        for hub in plex.hubs {
-            for item in hub.items where item.isWatched && !item.ratingKey.isEmpty {
-                watchedKeys.insert(item.ratingKey)
-            }
-        }
-        for item in plex.sectionItems where item.isWatched && !item.ratingKey.isEmpty {
-            watchedKeys.insert(item.ratingKey)
-        }
-        for item in plex.detailChildren where item.isWatched && !item.ratingKey.isEmpty {
-            watchedKeys.insert(item.ratingKey)
-        }
-        for item in plex.searchResults where item.isWatched && !item.ratingKey.isEmpty {
-            watchedKeys.insert(item.ratingKey)
-        }
-        if let detail = plex.detailItem, detail.isWatched, !detail.ratingKey.isEmpty {
-            watchedKeys.insert(detail.ratingKey)
-        }
-        if flushed > 0 || !watchedKeys.isEmpty {
-            _ = try? await container.store.vodDownloadController.pruneWatchedPlexDownloadsIfSynced(
-                profileId: container.activeProfile.id,
-                watchedRatingKeys: watchedKeys,
-                seriesRatingKey: nil,
-                serverMachineId: plex.serverMachineId.isEmpty ? nil : plex.serverMachineId,
-                plexUserUuid: plex.activeHomeUserUuid.isEmpty ? nil : plex.activeHomeUserUuid
-            )
-        }
-        return flushed
     }
 
     // MARK: - Safe File Path Validation

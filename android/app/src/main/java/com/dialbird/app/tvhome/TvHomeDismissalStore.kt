@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import androidx.tvprovider.media.tv.TvContractCompat
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import kotlinx.coroutines.Dispatchers
@@ -236,7 +238,7 @@ internal object TvHomeDismissalStore {
     fun writeDismissedMap(context: Context, prefKey: String, map: Map<String, Long>) {
         val prefs = context.getSharedPreferences(TvHomeChannelPublisher.PREFS_NAME, Context.MODE_PRIVATE)
         if (map.isEmpty()) {
-            prefs.edit().remove(prefKey).apply()
+            prefs.edit { remove(prefKey) }
         } else {
             val encoded = TvHomeChannelPublisher.tvHomeJson.encodeToString(
                 kotlinx.serialization.builtins.MapSerializer(
@@ -245,7 +247,7 @@ internal object TvHomeDismissalStore {
                 ),
                 map,
             )
-            prefs.edit().putString(prefKey, encoded).apply()
+            prefs.edit { putString(prefKey, encoded) }
         }
     }
 
@@ -272,7 +274,7 @@ internal object TvHomeDismissalStore {
             ),
             pruned,
         )
-        prefs.edit().putString(prefKey, encoded).apply()
+        prefs.edit { putString(prefKey, encoded) }
     }
 
     private fun queryProgramRowInfo(
@@ -310,7 +312,7 @@ internal object TvHomeDismissalStore {
             } else {
                 val intentUriStr = if (cursor.isNull(1)) "" else cursor.getString(1).orEmpty().trim()
                 if (intentUriStr.isNotEmpty()) {
-                    TvDeepLinkParser.resolveProviderIdFromIntentUri(Uri.parse(intentUriStr))
+                    TvDeepLinkParser.resolveProviderIdFromIntentUri(intentUriStr.toUri())
                 } else {
                     null
                 }

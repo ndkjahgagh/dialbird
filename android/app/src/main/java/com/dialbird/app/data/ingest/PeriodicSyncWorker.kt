@@ -2,6 +2,7 @@
 
 import android.content.Context
 import android.os.Build
+import androidx.core.content.edit
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -102,18 +103,18 @@ class PeriodicSyncWorker(
         if (shouldDeferBackgroundSync(isPlaybackBusy, hasActiveLocalRecording, deferCount, firstDeferredAtMs, nowMs)) {
             val nextCount = deferCount + 1
             val nextSince = if (firstDeferredAtMs > 0L) firstDeferredAtMs else nowMs
-            prefs.edit()
-                .putInt(PREF_BG_SYNC_DEFER_COUNT, nextCount)
-                .putLong(PREF_BG_SYNC_DEFER_SINCE_MS, nextSince)
-                .apply()
+            prefs.edit {
+                putInt(PREF_BG_SYNC_DEFER_COUNT, nextCount)
+                putLong(PREF_BG_SYNC_DEFER_SINCE_MS, nextSince)
+            }
             enqueueDeferredSync(applicationContext, allowMetered = prefs.getBoolean("sync_on_metered", false))
             return Result.success()
         }
         if (deferCount > 0 || firstDeferredAtMs > 0L) {
-            prefs.edit()
-                .remove(PREF_BG_SYNC_DEFER_COUNT)
-                .remove(PREF_BG_SYNC_DEFER_SINCE_MS)
-                .apply()
+            prefs.edit {
+                remove(PREF_BG_SYNC_DEFER_COUNT)
+                remove(PREF_BG_SYNC_DEFER_SINCE_MS)
+            }
         }
         val creds = CredentialStore.getInstance(applicationContext)
         val plexCfg = runCatching { creds.getPlexConfig() }.getOrDefault(PlexConfig())
@@ -121,7 +122,7 @@ class PeriodicSyncWorker(
         // M190: Clear prior retry checkpoint on a fresh WorkManager run so only retries after a
         // Plex-only failure skip re-running an already-completed IPTV sync pass.
         if (runAttemptCount == 0 && prefs.contains(PREF_IPTV_PASS_OK_AT_MS)) {
-            prefs.edit().remove(PREF_IPTV_PASS_OK_AT_MS).apply()
+            prefs.edit { remove(PREF_IPTV_PASS_OK_AT_MS) }
         }
         val skipIptvOnRetry = shouldSkipIptvPassOnRetry(
             runAttemptCount = runAttemptCount,
@@ -134,7 +135,7 @@ class PeriodicSyncWorker(
             summary = runIptvSyncPass(prefs, db, creds, plexCfg)
             if (isStopped) return Result.retry()
             if (summary.syncedSources > 0 || summary.failedSources == 0) {
-                prefs.edit().putLong(PREF_IPTV_PASS_OK_AT_MS, System.currentTimeMillis()).apply()
+                prefs.edit { putLong(PREF_IPTV_PASS_OK_AT_MS, System.currentTimeMillis()) }
             }
         } else {
             val plexSecretsInit = runCatching {
@@ -169,7 +170,7 @@ class PeriodicSyncWorker(
             runAttemptCount = runAttemptCount,
         )
         if (result == Result.success() && prefs.contains(PREF_IPTV_PASS_OK_AT_MS)) {
-            prefs.edit().remove(PREF_IPTV_PASS_OK_AT_MS).apply()
+            prefs.edit { remove(PREF_IPTV_PASS_OK_AT_MS) }
         }
         return result
     }

@@ -6,11 +6,8 @@ import com.dialbird.app.data.config.LocalPlaylistReference
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
-import com.dialbird.app.data.config.StreamFieldCipher
 import com.dialbird.app.data.config.StreamUrlResolver
-import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelGuideAliasRow
-import com.dialbird.app.data.db.ChannelStagingEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
@@ -19,7 +16,6 @@ import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.db.runWithDeferredFtsRebuild
 import com.dialbird.app.data.db.runWithScopedEpgFtsRefresh
 import com.dialbird.app.data.db.toStaging
-import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.platformIoDispatcher
 import com.dialbird.app.recording.ProviderQuota

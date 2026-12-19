@@ -391,29 +391,6 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
         #endif
     }
 
-    /// Synchronous wrapper resolving a `plexsmb://shareName/relative/path` URI into a localhost `AMSMB2`
-    /// HTTP Range loopback URL with a bounded timeout, returning `nil` if unreachable.
-    func plexStreamingLoopbackUrl(
-        plexSmbUri: String,
-        plexConfig: PlexConfig,
-        activeBaseUrl: String
-    ) -> String? {
-        #if canImport(AMSMB2)
-        let plexConfigBox = UncheckedSendable(value: plexConfig)
-        return runSyncBounded(timeoutSeconds: 3.5, fallback: nil) {
-            await self.plexStreamingLoopbackUrlAsync(
-                plexSmbUri: plexSmbUri,
-                plexConfig: plexConfigBox.value,
-                activeBaseUrl: activeBaseUrl,
-                timeoutSeconds: 2.5
-            )
-        }
-        #else
-        _ = (plexSmbUri, plexConfig, activeBaseUrl)
-        return nil
-        #endif
-    }
-
     /// Tests read-only reachability of a mapped Plex SMB share (used by Settings -> Test Route).
     func testPlexSmbShare(
         plexConfig: PlexConfig,

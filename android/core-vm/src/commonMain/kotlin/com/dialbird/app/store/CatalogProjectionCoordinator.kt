@@ -19,7 +19,6 @@ import com.dialbird.app.data.db.GroupPrefEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.RecentChannelEntity
-import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity

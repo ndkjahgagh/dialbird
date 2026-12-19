@@ -11,6 +11,35 @@ class XtreamSetupParserTest {
     private val link = "https://tv.example.invalid/get.php?username=sample&password=fake"
 
     @Test
+    fun importsInlineMarkdownOnlyWhenTheDisplayedAndLinkedOrdersAgree() {
+        val server = "https://tv.example.invalid"
+        val target = link.replace("&", "\\&")
+        val order = """**Username**\*: sample  **Password**\*: fake   **URL**\*: [$server]($server) M3U URL: [$link]($target)"""
+        val setup = assertNotNull(parseXtreamSetup(order))
+        assertEquals(server, setup.server)
+        assertEquals("sample", setup.username)
+        assertEquals("fake", setup.password)
+        assertNull(parseXtreamSetup(order.replace("($server)", "(https://other.example.invalid)")))
+        assertNull(parseXtreamSetup(order.replace(target, target.replace("fake", "other"))))
+        assertNull(parseXtreamSetup(order.replace("fake   **URL", "other   **URL")))
+        assertNull(parseXtreamSetup(order.replace("[$link]($target)", "[$link](invalid)")))
+        assertNull(parseXtreamSetup(order + "\nUsername: another"))
+    }
+
+    @Test
+    fun checksM3uAfterEncodedSpaceAndKeepsBackup() {
+        val order = """
+            👤 Username: sample\
+            🔑 Password: fake\
+            🌐 URL: https\://tv.example.invalid\
+            &#x20;👉M3U URL: $link\
+            👉Backup dns : http\://backup.example.invalid:80\
+        """.trimIndent()
+        assertEquals("http://backup.example.invalid", assertNotNull(parseXtreamSetup(order)).backup)
+        assertNull(parseXtreamSetup(order.replace("password=fake", "password=conflict")))
+    }
+
+    @Test
     fun handlesDecoratedOrderAndEscapedMarkdown() {
         val order = """
             📺 Order details

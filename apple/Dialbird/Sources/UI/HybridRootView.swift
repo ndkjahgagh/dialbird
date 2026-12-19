@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import DialbirdCore
 
 struct AppleNavItem: Equatable {
@@ -114,10 +115,6 @@ enum AppleNavPolicy {
         let overflow = list.filter { !visibleSet.contains($0.section) }
         return AppleCompactNavLayout(primaryTabs: visibleTabs, overflowItems: overflow, showMoreButton: true)
     }
-
-    static func compactTabItems(for st: MainUiState) -> [AppleNavItem] {
-        compactNavLayout(for: st).primaryTabs
-    }
 }
 
 struct HybridRootView: View {
@@ -127,7 +124,8 @@ struct HybridRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var railCollapsed = false
     @State private var showMoreNavSheet = false
-    @State private var themeScheduleTick = Date()
+    // Invalidate the task on wake without using the old wake time to choose today's palette.
+    @State private var themeScheduleRevision: UInt64 = 0
 
     private func resolvedTimeZone(for st: MainUiState) -> TimeZone {
         DialbirdTimeFormatter.resolvedTimeZone(
@@ -144,7 +142,6 @@ struct HybridRootView: View {
             lightStartMin: st.themeLightStartMin,
             darkStartMin: st.themeDarkStartMin,
             isTv: st.isTvDevice,
-            now: themeScheduleTick,
             timeZone: resolvedTimeZone(for: st)
         )
     }
@@ -164,7 +161,8 @@ struct HybridRootView: View {
     var body: some View {
         let st = model.uiState
         let activeTz = resolvedTimeZone(for: st)
-        let scheduleTaskKey = "\(st.themeMode.name)|\(st.themeLightStartMin)|\(st.themeDarkStartMin)|\(activeTz.identifier)|\(Int64(themeScheduleTick.timeIntervalSince1970))"
+        let renderedAt = Date()
+        let scheduleTaskKey = "\(st.themeMode.name)|\(st.themeLightStartMin)|\(st.themeDarkStartMin)|\(activeTz.identifier)|\(themeScheduleRevision)"
 
         ZStack(alignment: .bottom) {
             theme.canvas.ignoresSafeArea()
@@ -202,28 +200,33 @@ struct HybridRootView: View {
         .preferredColorScheme(st.themeMode == .system ? nil : (theme.isDark ? .dark : .light))
         .task(id: scheduleTaskKey) {
             guard st.themeMode == .scheduled else { return }
-            let now = Date()
             guard let nextBoundary = DialbirdTheme.nextScheduleBoundaryDate(
-                after: now,
+                after: renderedAt,
                 timeZone: activeTz,
                 lightStartMin: st.themeLightStartMin,
                 darkStartMin: st.themeDarkStartMin
             ) else {
                 return
             }
-            let delaySec = max(1.0, min(nextBoundary.timeIntervalSince(now) + 0.25, 86_400.0))
+            let delaySec = max(0, min(nextBoundary.timeIntervalSinceNow + 0.25, 86_400.0))
             do {
                 try await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000.0))
             } catch {
                 return
             }
             guard !Task.isCancelled else { return }
-            themeScheduleTick = Date()
+            themeScheduleRevision &+= 1
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active && model.uiState.themeMode == .scheduled {
-                themeScheduleTick = Date()
+                themeScheduleRevision &+= 1
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
+            if st.themeMode == .scheduled { themeScheduleRevision &+= 1 }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+            if st.themeMode == .scheduled { themeScheduleRevision &+= 1 }
         }
         .sheet(isPresented: Binding(
             get: { st.showProfilePicker },
@@ -611,9 +614,5 @@ struct HybridRootView: View {
 
     private func visibleNavItems(_ st: MainUiState) -> [(section: NavSection, titleKey: String, icon: String)] {
         AppleNavPolicy.visibleSections(for: st).map { ($0.section, $0.titleKey, $0.icon) }
-    }
-
-    private func compactTabItems(_ st: MainUiState) -> [(section: NavSection, titleKey: String, icon: String)] {
-        AppleNavPolicy.compactTabItems(for: st).map { ($0.section, $0.titleKey, $0.icon) }
     }
 }

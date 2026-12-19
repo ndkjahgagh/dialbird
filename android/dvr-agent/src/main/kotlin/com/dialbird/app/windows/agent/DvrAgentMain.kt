@@ -109,7 +109,7 @@ object DvrAgentRunner {
 
         var i = 0
         while (i < args.size) {
-            when (val arg = args[i]) {
+            when (args[i]) {
                 "--probe" -> if (!setMode(AgentCliMode.PROBE)) return null
                 "--version" -> if (!setMode(AgentCliMode.VERSION)) return null
                 "--recover" -> if (!setMode(AgentCliMode.RECOVER)) return null

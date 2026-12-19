@@ -31,9 +31,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 
 data class EspnFetchSnapshot(
@@ -652,135 +650,6 @@ class EspnClient(
         )
     }
 
-    private fun parseSingleEvent(
-        ev: JsonObject,
-        leagueKey: String,
-        leagueLabel: String,
-        myTeams: List<MyTeamConfig>,
-    ): GameEventItem? {
-        val evId = ev.str("id")
-        if (evId.isEmpty()) return null
-        val startTs = parseIsoTimestampSec(ev.str("date"))
-        val comps = ev["competitions"] as? JsonArray
-        val comp = comps?.firstOrNull() as? JsonObject
-        val statusObj = (comp?.get("status") as? JsonObject) ?: (ev["status"] as? JsonObject)
-        val stType = statusObj?.get("type") as? JsonObject
-        val stateName = stType?.str("name")?.ifBlank { "STATUS_SCHEDULED" } ?: "STATUS_SCHEDULED"
-        val shortDetail = stType?.str("shortDetail")?.ifBlank { stType.str("detail") }.orEmpty()
-        val completed = (stType?.get("completed") as? JsonPrimitive)?.booleanOrNull ?: false
-        val period = (statusObj?.get("period") as? JsonPrimitive)?.intOrNull ?: 0
-
-        var homeTeam = TeamCompetitor()
-        var awayTeam = TeamCompetitor()
-        val ranks = mutableListOf<Int>()
-        var isSec = false
-
-        val isNcaaLeague = leagueKey.trim().lowercase() in NCAA_LEAGUES
-        val competitors = comp?.get("competitors") as? JsonArray
-        if (competitors != null) {
-            for (cEl in competitors) {
-                val cObj = cEl as? JsonObject ?: continue
-                val tObj = cObj["team"] as? JsonObject
-                val curRank = ((cObj["curatedRank"] as? JsonObject)?.get("current") as? JsonPrimitive)
-                    ?.intOrNull
-                    ?.takeIf { it in 1..25 }
-                if (curRank != null) ranks.add(curRank)
-                if (isNcaaLeague && tObj?.str("conferenceId") == "8") isSec = true
-
-                val scoreStr = cObj.scoreStr()
-                val info = TeamCompetitor(
-                    espnId = tObj?.str("id").orEmpty(),
-                    name = tObj?.str("displayName")?.ifBlank { tObj.str("shortDisplayName") }
-                        ?.ifBlank { ev.str("name") }.orEmpty(),
-                    shortName = tObj?.str("shortDisplayName")?.ifBlank { tObj.str("name") }.orEmpty(),
-                    abbreviation = tObj?.str("abbreviation").orEmpty().uppercase(),
-                    location = tObj?.str("location").orEmpty(),
-                    nickname = tObj?.str("name")?.ifBlank { tObj.str("nickname") }.orEmpty(),
-                    score = scoreStr,
-                    rank = curRank,
-                )
-                when (cObj.str("homeAway")) {
-                    "away" -> awayTeam = info
-                    "home" -> homeTeam = info
-                    else -> if (homeTeam.name.isEmpty()) homeTeam = info else awayTeam = info
-                }
-            }
-        }
-
-        val bcasts = LinkedHashSet<String>()
-        comp?.str("broadcast")?.split('/', ',')?.forEach { part ->
-            val tok = SportsChannelMatcher.normalizeBroadcastToken(part)
-            if (tok.isNotEmpty()) bcasts.add(tok)
-        }
-        (comp?.get("broadcasts") as? JsonArray)?.forEach { bEl ->
-            val bObj = bEl as? JsonObject ?: return@forEach
-            (bObj["names"] as? JsonArray)?.forEach { nEl ->
-                val tok = SportsChannelMatcher.normalizeBroadcastToken((nEl as? JsonPrimitive)?.contentOrNull.orEmpty())
-                if (tok.isNotEmpty()) bcasts.add(tok)
-            }
-            val mediaShort = (bObj["media"] as? JsonObject)?.str("shortName").orEmpty()
-            val tok = SportsChannelMatcher.normalizeBroadcastToken(mediaShort)
-            if (tok.isNotEmpty()) bcasts.add(tok)
-        }
-        (comp?.get("geoBroadcasts") as? JsonArray)?.forEach { gEl ->
-            val gObj = gEl as? JsonObject ?: return@forEach
-            val mediaShort = (gObj["media"] as? JsonObject)?.str("shortName").orEmpty()
-            val tok = SportsChannelMatcher.normalizeBroadcastToken(mediaShort)
-            if (tok.isNotEmpty()) bcasts.add(tok)
-        }
-
-        val title = ev.str("name").ifBlank { ev.str("shortName") }
-            .ifBlank { "${awayTeam.name} at ${homeTeam.name}".trim() }
-        val shortName = ev.str("shortName").ifBlank { title }
-
-        val matchedTeams = LinkedHashSet<String>()
-        for (mt in myTeams) {
-            for (lg in mt.leagues) {
-                if (lg.leagueKey == leagueKey &&
-                    lg.espnId.isNotBlank() &&
-                    (lg.espnId == homeTeam.espnId || lg.espnId == awayTeam.espnId)
-                ) {
-                    matchedTeams.add(mt.key)
-                    if (lg.leagueKey == "sec") isSec = true
-                }
-            }
-        }
-
-        val stateUp = stateName.uppercase()
-        val detailUp = shortDetail.uppercase()
-        val isPostponedOrCanceled = "POSTPONED" in stateUp || "CANCEL" in stateUp ||
-            "POSTPONED" in detailUp || "CANCEL" in detailUp
-        val isDelayedOrSuspended = "DELAY" in stateUp || "SUSPEND" in stateUp ||
-            "DELAY" in detailUp || "SUSPEND" in detailUp
-        val isLive = !isPostponedOrCanceled && (
-            stateName == "STATUS_IN_PROGRESS" ||
-                "IN_PROGRESS" in stateName ||
-                (!completed && !isDelayedOrSuspended && period > 0 && stateName != "STATUS_SCHEDULED")
-            )
-
-        return GameEventItem(
-            gameId = "${leagueKey}_$evId",
-            espnEventId = evId,
-            league = leagueKey,
-            leagueLabel = leagueLabel,
-            title = title,
-            shortTitle = shortName,
-            startTs = startTs,
-            statusName = stateName,
-            statusDetail = shortDetail,
-            isLive = isLive,
-            isCompleted = completed,
-            period = period,
-            homeTeam = homeTeam,
-            awayTeam = awayTeam,
-            broadcastNetworks = bcasts.toList(),
-            isTop25 = ranks.isNotEmpty(),
-            bestRank = ranks.minOrNull(),
-            isSec = isSec,
-            myTeamKeys = matchedTeams.toList(),
-        )
-    }
-
     private fun parseIsoTimestampSec(raw: String): Long {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return 0L
@@ -951,7 +820,7 @@ class EspnClient(
             if (entriesArr != null && entriesArr.isNotEmpty()) {
                 val rows = entriesArr.mapNotNull { el -> (el as? JsonObject)?.let(::parseStandingRow) }
                 if (rows.isNotEmpty()) {
-                    groups.add(StandingGroup(name = fullName.ifBlank { leagueLabel }, entries = rows))
+                    groups.add(StandingGroup(name = fullName.ifBlank { leagueLabel }, entries = orderStandingRows(rows)))
                 }
             }
             val children = node["children"] as? JsonArray
@@ -971,6 +840,17 @@ class EspnClient(
             groups = groups,
             fetchedAtMs = fetchedAtMs,
         )
+    }
+
+    private fun orderStandingRows(rows: List<TeamStandingRow>): List<TeamStandingRow> {
+        // Seeds can restart in each conference and have gaps within a division.
+        val seeds = rows.mapNotNull { it.seed }.toSet()
+        if (seeds.size == rows.size) return rows.sortedBy { it.seed }
+        if (seeds.isEmpty()) return rows
+
+        // Keep feed order when the ranking is ambiguous. Use row numbers throughout
+        // the group so partial seeds cannot duplicate them. Raw stats remain available.
+        return rows.map { if (it.seed == null) it else it.copy(seed = null) }
     }
 
     private fun parseStandingRow(entryObj: JsonObject): TeamStandingRow? {
@@ -1010,7 +890,7 @@ class EspnClient(
             streak = byName["streak"] ?: byName["strk"].orEmpty(),
             pointsFor = byName["pointsfor"] ?: byName["pf"].orEmpty(),
             pointsAgainst = byName["pointsagainst"] ?: byName["pa"].orEmpty(),
-            seed = (byName["playoffseed"] ?: byName["seed"])?.toIntOrNull(),
+            seed = (byName["playoffseed"] ?: byName["seed"])?.toIntOrNull()?.takeIf { it > 0 },
             stats = cells,
         )
     }

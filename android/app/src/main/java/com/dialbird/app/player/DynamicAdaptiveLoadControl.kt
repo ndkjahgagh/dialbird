@@ -3,6 +3,7 @@ package com.dialbird.app.player
 import android.app.ActivityManager
 import android.content.ComponentCallbacks2
 import android.content.Context
+import android.os.SystemClock
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.Timeline
@@ -47,11 +48,76 @@ class DynamicAdaptiveLoadControl(
         val backBufferDurationUs: Long,
         val retainBackBufferFromKeyframe: Boolean,
         val tier: BufferTier = BufferTier.LIVE,
-    )
+        val progressiveUhdStartUs: Long = 0L,
+    ) {
+        // The loading low water mark must cover the longer rebuffer threshold, even when
+        // track selection changes while Media3 has paused loading.
+        internal fun loadingMinimumUs(uhd: Boolean): Long =
+            if (uhd && progressiveUhdStartUs > 0L) maxOf(minBufferUs, progressiveUhdStartUs + 2_000_000L)
+            else minBufferUs
+
+        internal fun canStartPlayback(
+            uhd: Boolean,
+            rebuffering: Boolean,
+            bufferedPlayoutUs: Long,
+            targetLiveOffsetUs: Long,
+            allocatorFull: Boolean,
+            rebufferWaitMs: Long = 0L,
+        ): Boolean {
+            var requiredUs = if (rebuffering) bufferForPlaybackAfterRebufferUs else bufferForPlaybackUs
+            if (uhd && progressiveUhdStartUs > 0L) {
+                val reserveUs = progressiveUhdStartUs + if (rebuffering) 1_500_000L else 0L
+                // Under sustained undersupply, fetching the extra seconds can take much longer
+                // than playing them. Bound only the extra wait, keeping the profile's normal floor.
+                if (!rebuffering || rebufferWaitMs < reserveUs / 1_000L) {
+                    requiredUs = maxOf(requiredUs, reserveUs)
+                }
+            }
+            if (targetLiveOffsetUs != C.TIME_UNSET) {
+                requiredUs = minOf(targetLiveOffsetUs / 2L, requiredUs)
+            }
+            if (requiredUs <= 0L || bufferedPlayoutUs >= requiredUs) return true
+            // A high bitrate may fill the allocator before reaching the duration target.
+            if (!allocatorFull || bufferedPlayoutUs <= 0L) return false
+            return tier != BufferTier.VOD_HIGH_BITRATE || bufferedPlayoutUs >= VOD_READINESS_FLOOR_US
+        }
+    }
+
+    // Confined to the player's playback thread. The Media3 timestamp identifies the episode,
+    // but the wait starts at our first readiness decision, after the renderers are ready.
+    internal class UhdRebufferWait {
+        private var period: MediaSource.MediaPeriodId? = null
+        private var positionUs = C.TIME_UNSET
+        private var episodeMs = C.TIME_UNSET
+        private var startedMs = C.TIME_UNSET
+
+        fun elapsedMs(
+            nowMs: Long,
+            mediaPeriodId: MediaSource.MediaPeriodId,
+            playbackPositionUs: Long,
+            lastRebufferRealtimeMs: Long,
+        ): Long {
+            if (period != mediaPeriodId || positionUs != playbackPositionUs ||
+                episodeMs != lastRebufferRealtimeMs || nowMs < startedMs
+            ) {
+                period = mediaPeriodId
+                positionUs = playbackPositionUs
+                episodeMs = lastRebufferRealtimeMs
+                startedMs = nowMs
+            }
+            return nowMs - startedMs
+        }
+
+        fun reset() {
+            period = null
+        }
+    }
 
     private class PlayerLoadingState(
         @Volatile var isLoading: Boolean = false,
         @Volatile var selectedBitrateBps: Long = 0L,
+        @Volatile var selectedUhd: Boolean = false,
+        val rebufferWait: UhdRebufferWait = UhdRebufferWait(),
     )
 
     private val stateLock = Any()
@@ -120,9 +186,11 @@ class DynamicAdaptiveLoadControl(
         trackSelections: Array<out ExoTrackSelection?>,
     ) {
         val selectedTracks = ArrayList<Pair<Int, Long>>(trackSelections.size)
+        var selectedUhd = false
         for (sel in trackSelections) {
             if (sel == null) continue
             val fmt = sel.selectedFormat ?: continue
+            if (isUhdVideo(sel.trackGroup.type, fmt.width, fmt.height)) selectedUhd = true
             val bps = when {
                 fmt.bitrate != Format.NO_VALUE && fmt.bitrate > 0 -> fmt.bitrate.toLong()
                 fmt.averageBitrate != Format.NO_VALUE && fmt.averageBitrate > 0 -> fmt.averageBitrate.toLong()
@@ -135,6 +203,7 @@ class DynamicAdaptiveLoadControl(
         synchronized(stateLock) {
             val state = playerStates.getOrPut(parameters.playerId) { PlayerLoadingState() }
             state.selectedBitrateBps = effectiveBps
+            state.selectedUhd = selectedUhd
             updateAllocatorTargetBufferSizeLocked()
         }
     }
@@ -172,7 +241,7 @@ class DynamicAdaptiveLoadControl(
         val totalTargetBytes = totalTargetBufferBytes(policy)
         val allocatedBytes = allocator.totalBytesAllocated.toLong()
         val targetBufferSizeReached = allocatedBytes >= totalTargetBytes
-        var minBufferUs = policy.minBufferUs
+        var minBufferUs = policy.loadingMinimumUs(state.selectedUhd)
         if (parameters.playbackSpeed > 1f) {
             val scaledMinUs = Util.getMediaDurationForPlayoutDuration(minBufferUs, parameters.playbackSpeed)
             minBufferUs = minOf(scaledMinUs, policy.maxBufferUs)
@@ -199,29 +268,33 @@ class DynamicAdaptiveLoadControl(
     }
 
     override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
-        playerStates.computeIfAbsent(parameters.playerId) { PlayerLoadingState() }
+        val state = playerStates.computeIfAbsent(parameters.playerId) { PlayerLoadingState() }
         val policy = activePolicy
-        val bufferedDurationUs = Util.getPlayoutDurationForMediaDuration(
-            parameters.bufferedDurationUs,
-            parameters.playbackSpeed,
-        )
-        var minBufferDurationUs = if (parameters.rebuffering) {
-            policy.bufferForPlaybackAfterRebufferUs
+        val uhd = state.selectedUhd
+        val timedRebuffer = parameters.rebuffering && uhd && policy.progressiveUhdStartUs > 0L
+        val waitedMs = if (timedRebuffer) {
+            state.rebufferWait.elapsedMs(
+                SystemClock.elapsedRealtime(),
+                parameters.mediaPeriodId,
+                parameters.playbackPositionUs,
+                parameters.lastRebufferRealtimeMs,
+            )
         } else {
-            policy.bufferForPlaybackUs
+            0L
         }
-        if (parameters.targetLiveOffsetUs != C.TIME_UNSET) {
-            minBufferDurationUs = minOf(parameters.targetLiveOffsetUs / 2L, minBufferDurationUs)
-        }
-        val allocatorFull = allocator.totalBytesAllocated.toLong() >= totalTargetBufferBytes(policy)
-        if (minBufferDurationUs <= 0L) return true
-        if (bufferedDurationUs >= minBufferDurationUs) return true
-        if (!allocatorFull || bufferedDurationUs <= 0L) return false
-        if (policy.tier == BufferTier.VOD_HIGH_BITRATE) {
-            val readinessFloorUs = minOf(minBufferDurationUs, VOD_READINESS_FLOOR_US)
-            return bufferedDurationUs >= readinessFloorUs
-        }
-        return true
+        val ready = policy.canStartPlayback(
+            uhd = uhd,
+            rebuffering = parameters.rebuffering,
+            bufferedPlayoutUs = Util.getPlayoutDurationForMediaDuration(
+                parameters.bufferedDurationUs,
+                parameters.playbackSpeed,
+            ),
+            targetLiveOffsetUs = parameters.targetLiveOffsetUs,
+            allocatorFull = allocator.totalBytesAllocated.toLong() >= totalTargetBufferBytes(policy),
+            rebufferWaitMs = waitedMs,
+        )
+        if (ready || !timedRebuffer) state.rebufferWait.reset()
+        return ready
     }
 
     override fun shouldContinuePreloading(
@@ -260,6 +333,9 @@ class DynamicAdaptiveLoadControl(
         private const val MIB = 1024 * 1024
         private const val GIB = 1024L * 1024L * 1024L
         private const val EMERGENCY_STARVATION_HEADROOM_BYTES = 8L * MIB
+
+        internal fun isUhdVideo(trackType: Int, width: Int, height: Int): Boolean =
+            trackType == C.TRACK_TYPE_VIDEO && (width >= 3840 || height >= 2160)
 
         /** VOD high-bitrate ring buffer budgets by physical RAM tier (102.8 Mbps 4K remux headroom). */
         const val VOD_RING_BUFFER_LOW_RAM_BYTES: Int = 64 * MIB
@@ -378,6 +454,7 @@ class DynamicAdaptiveLoadControl(
             return when (classifyTrimMemoryLevel(trimLevel)) {
                 MemoryPressureTier.CRITICAL -> {
                     current.copy(
+                        progressiveUhdStartUs = 0L,
                         minBufferUs = minOf(current.minBufferUs, 2_000_000L),
                         maxBufferUs = minOf(current.maxBufferUs, 6_000_000L),
                         targetBufferBytes = minOf(current.targetBufferBytes, maxOf(4 * MIB, current.targetBufferBytes / 3)),
@@ -385,6 +462,7 @@ class DynamicAdaptiveLoadControl(
                 }
                 MemoryPressureTier.LOW_OR_UI_HIDDEN -> {
                     current.copy(
+                        progressiveUhdStartUs = 0L,
                         minBufferUs = minOf(current.minBufferUs, 3_000_000L),
                         maxBufferUs = minOf(current.maxBufferUs, 10_000_000L),
                         targetBufferBytes = minOf(current.targetBufferBytes, maxOf(6 * MIB, current.targetBufferBytes / 2)),
@@ -392,6 +470,7 @@ class DynamicAdaptiveLoadControl(
                 }
                 MemoryPressureTier.MODERATE -> {
                     current.copy(
+                        progressiveUhdStartUs = 0L,
                         maxBufferUs = minOf(current.maxBufferUs, 18_000_000L),
                         targetBufferBytes = minOf(
                             current.targetBufferBytes,
@@ -483,6 +562,14 @@ class DynamicAdaptiveLoadControl(
                         backBufferDurationUs = clampedBackMs * 1_000L,
                         retainBackBufferFromKeyframe = clampedBackMs > 0,
                         tier = BufferTier.LIVE,
+                        // Progressive TS often omits its bitrate. Wait for the selected video
+                        // dimensions before trading a slower UHD tune for more buffered time.
+                        progressiveUhdStartUs = if (!isProgressiveTsLive) 0L else when (liveBufferProfile) {
+                            LiveBufferProfile.FAST_ZAP -> 0L
+                            LiveBufferProfile.NORMAL -> 3_000_000L
+                            LiveBufferProfile.LARGE -> 4_000_000L
+                            LiveBufferProfile.EXTRA_LARGE -> 5_000_000L
+                        },
                     )
                 }
             }

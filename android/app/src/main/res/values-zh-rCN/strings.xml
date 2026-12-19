@@ -324,6 +324,7 @@
     <string name="err_lan_pin_locked_session">PIN 输入错误次数过多，配置会话已锁定。请重新启动二维码配置。</string>
     <string name="settings_backup_passphrase_invalid">备份口令不正确或加密备份已损坏。</string>
     <string name="settings_backup_passphrase_required">请输入至少 %1$d 个字符的口令以加密包含凭据的备份。</string>
+    <string name="err_uhd_grid_tcl">在此电视上使用多画面观看时，请选择高清频道。您可以全屏观看此 4K 直播。</string>
     <string name="err_unsupported_video_track">此设备无法解码该频道的视频格式。</string>
     <string name="settings_dvr_smb_save_failed">无法保存 SMB/NAS 设置。</string>
     <string name="smb_err_auth_failed">身份验证失败。请检查用户名和密码。</string>

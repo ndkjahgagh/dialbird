@@ -7,13 +7,13 @@ import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.ptr.PointerByReference
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorType
 import org.jetbrains.skia.Data
 import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageInfo
 import java.lang.ref.Reference
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -138,7 +138,7 @@ internal class MpvRenderPipeline(
     private val preferGlShared: Boolean,
     private val forceSoftwareRender: Boolean,
     private val sharedGlRegistry: SharedGlContextRegistry,
-    private val frameFlows: ConcurrentHashMap<Int, MutableStateFlow<SlotRenderFrame?>>,
+    private val frameFlow: MutableStateFlow<SlotRenderFrame?>,
     private val isPoolEmpty: () -> Boolean,
     private val isReleased: () -> Boolean,
     private val isRenderPaused: () -> Boolean,
@@ -195,6 +195,7 @@ internal class MpvRenderPipeline(
     private var poolH = 0
     private var poolSeq = 0L
     private val frameRetirementLock = Any()
+    private var publishedFrame: SlotRenderFrame? = null
     private val retiredFrames = ArrayDeque<SlotRenderFrame>(3)
 
     private val glParams = LibMpvNative.RenderParamList(8)
@@ -420,9 +421,8 @@ internal class MpvRenderPipeline(
 
     fun publishRenderFrame(frame: SlotRenderFrame) {
         synchronized(frameRetirementLock) {
-            val flow = frameFlows.getOrPut(slotId) { MutableStateFlow(null) }
-            val prev = flow.value
-            flow.value = frame
+            val prev = frameFlow.getAndUpdate { frame }
+            publishedFrame = frame
             if (prev != null) {
                 retiredFrames.addLast(prev)
                 while (retiredFrames.size > 2) {
@@ -432,14 +432,12 @@ internal class MpvRenderPipeline(
         }
     }
 
-    fun clearPublishedFrames(removeFlow: Boolean) {
+    fun clearPublishedFrames() {
         synchronized(frameRetirementLock) {
-            val flow = if (removeFlow) frameFlows.remove(slotId) else frameFlows[slotId]
-            val active = flow?.value
-            if (flow != null) {
-                flow.value = null
-            }
-            active?.release()
+            // A late teardown must not clear a replacement player's output for the same slot.
+            val active = publishedFrame
+            publishedFrame = null
+            if (active != null && frameFlow.compareAndSet(active, null)) active.release()
             while (retiredFrames.isNotEmpty()) {
                 retiredFrames.removeFirst().release()
             }

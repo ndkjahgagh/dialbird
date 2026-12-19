@@ -573,7 +573,7 @@ class SavedRecordingDataSourceFactory(
             // Detect failover / TS<->HLS / restart rotation into a newer non-empty session-<k>/ directory.
             val grandParent = parent.parentFile
             val isSessionDir = parent.name.startsWith("session-") && grandParent != null
-            val sessionRoot = if (isSessionDir && grandParent != null) grandParent else parent
+            val sessionRoot = if (isSessionDir) grandParent else parent
             val currentSessionIdx = if (isSessionDir) parent.name.removePrefix("session-").toIntOrNull() ?: 0 else 0
             val hasNewerSession = sessionRoot.listFiles().orEmpty().any { dir ->
                 dir.isDirectory && dir.name.startsWith("session-") &&
