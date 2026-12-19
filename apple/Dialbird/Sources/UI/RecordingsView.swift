@@ -1048,8 +1048,35 @@ private struct EditAutoDvrRuleSheet: View {
                 }
 
                 Section {
+                    #if os(tvOS)
+                    HStack {
+                        Text("-\(prePad)m")
+                        Spacer()
+                        Button("-") {
+                            if prePad > 0 { prePad -= 1 }
+                        }
+                        .buttonStyle(.bordered)
+                        Button("+") {
+                            if prePad < 15 { prePad += 1 }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    HStack {
+                        Text("+\(postPad)m")
+                        Spacer()
+                        Button("-") {
+                            postPad = max(0, postPad - 5)
+                        }
+                        .buttonStyle(.bordered)
+                        Button("+") {
+                            postPad = min(120, postPad + 5)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    #else
                     Stepper("-\(prePad)m", value: $prePad, in: 0...15)
                     Stepper("+\(postPad)m", value: $postPad, in: 0...120, step: 5)
+                    #endif
                 }
             }
             .navigationTitle(model.loc("recordings_auto_dvr_edit_title"))
