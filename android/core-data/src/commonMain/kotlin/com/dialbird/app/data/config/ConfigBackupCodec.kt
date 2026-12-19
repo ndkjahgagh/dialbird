@@ -111,6 +111,7 @@ data class BackupChannelPrefEntry(
     val backupChannelId: String? = null,
     val preferredEngine: String = "AUTO",
     val audioGainPercent: Int = 100,
+    val backupChannelIdsJson: String = "[]",
 ) {
     fun toEntity(): ChannelPrefEntity = ChannelPrefEntity(
         channelId = channelId,
@@ -127,6 +128,7 @@ data class BackupChannelPrefEntry(
         preferredEngine = preferredEngine.ifBlank { "AUTO" },
         // Preserve -100 as the explicit 100% per-channel override sentinel (P2-07 / #140).
         audioGainPercent = if (audioGainPercent == -100) -100 else audioGainPercent.coerceIn(100, 200),
+        backupChannelIdsJson = backupChannelIdsJson.trim().ifEmpty { "[]" },
     )
 }
 
@@ -166,7 +168,44 @@ data class BackupAutoDvrRule(
     val postPaddingMinutes: Int = 30,
     val enabled: Boolean = true,
     val createdAtEpochMs: Long = 0L,
+    val newOnly: Boolean = false,
+    val recurrenceRule: String = "",
+    val recurrenceStartMinutes: Int = -1,
+    val recurrenceDurationMinutes: Int = 0,
 )
+
+@Serializable
+data class FavoriteChannelFolder(
+    val id: String,
+    val name: String,
+    val channelIds: List<String> = emptyList(),
+)
+
+@Serializable
+data class VodCollection(
+    val id: String,
+    val name: String,
+    val itemKeys: List<String> = emptyList(),
+)
+
+@Serializable
+data class BackupNetworkRelaySettings(
+    val proxyUrl: String = "",
+    val udpxyBaseUrl: String = "",
+)
+
+class DecryptedBackupSession internal constructor(
+    val plaintextJson: String,
+    internal val salt: ByteArray,
+    internal val iterations: Int,
+    private val keyBytes: ByteArray,
+) {
+    internal fun keyBytesRef(): ByteArray = keyBytes
+
+    fun close() {
+        keyBytes.fill(0)
+    }
+}
 
 @Serializable
 data class BackupMyTeamEntry(
@@ -362,6 +401,9 @@ data class DialbirdBackupPayload(
     val guideSearches: Map<String, List<BackupSavedGuideSearch>> = emptyMap(),
     val scoreAlertsEnabled: Boolean? = null,
     val scoreAlertsSpoilerSafe: Boolean? = null,
+    val favoriteFolders: Map<String, List<FavoriteChannelFolder>> = emptyMap(),
+    val vodCollections: Map<String, List<VodCollection>> = emptyMap(),
+    val networkRelay: BackupNetworkRelaySettings? = null,
 ) {
     /**
      * Resolves profile-scoped favorites when present, preserving non-default profile IDs
@@ -414,15 +456,15 @@ typealias BackupChannelPref = BackupChannelPrefEntry
 expect open class ConfigBackupCodecBase()
 
 object ConfigBackupCodec : ConfigBackupCodecBase() {
-    const val CURRENT_SCHEMA_VERSION = 8
+    const val CURRENT_SCHEMA_VERSION = 9
+    const val DISPATCHARR_SCHEMA_VERSION = 8
     const val PRE_DISPATCHARR_SCHEMA_VERSION = 7
 
-    fun exportSchemaVersion(sourceTypes: Collection<String>): Int =
-        if (sourceTypes.any { SourceType.fromString(it) == SourceType.DISPATCHARR }) {
-            CURRENT_SCHEMA_VERSION
-        } else {
-            PRE_DISPATCHARR_SCHEMA_VERSION
-        }
+    fun exportSchemaVersion(sourceTypes: Collection<String>, usesV9Features: Boolean = false): Int = when {
+        usesV9Features -> CURRENT_SCHEMA_VERSION
+        sourceTypes.any { SourceType.fromString(it) == SourceType.DISPATCHARR } -> DISPATCHARR_SCHEMA_VERSION
+        else -> PRE_DISPATCHARR_SCHEMA_VERSION
+    }
 
     const val GZIP_ENCRYPTED_ENVELOPE_VERSION = 8
     const val ENCRYPTED_ENVELOPE_VERSION = 7
@@ -622,7 +664,64 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
     }
 
     @OptIn(ExperimentalEncodingApi::class)
+    fun encryptCompressedBackupJsonWithKey(
+        plaintextJson: String,
+        session: DecryptedBackupSession,
+        fallbackPassphrase: String,
+    ): String {
+        val payloadBytes = platformGzipCompress(plaintextJson.encodeToByteArray())
+        val keyRef = session.keyBytesRef()
+        // Always upgrade legacy KDF iteration counts to PBKDF2_ITERATIONS with a fresh salt.
+        if (session.iterations != PBKDF2_ITERATIONS || session.salt.size != SALT_BYTES || keyRef.size != 32 || keyRef.all { it == 0.toByte() }) {
+            return encryptBackupBytes(
+                payloadBytes = payloadBytes,
+                passphrase = fallbackPassphrase,
+                envelopeVersion = GZIP_ENCRYPTED_ENVELOPE_VERSION,
+            )
+        }
+        // Always mint a fresh random 12-byte GCM IV so (key, IV) is never reused.
+        val iv = PlatformCrypto.randomBytes(GCM_IV_BYTES)
+        val saltB64 = Base64.Default.encode(session.salt)
+        val ivB64 = Base64.Default.encode(iv)
+        val aad = buildEnvelopeAad(
+            app = "Dialbird",
+            format = ENCRYPTED_FORMAT,
+            envelopeVersion = GZIP_ENCRYPTED_ENVELOPE_VERSION,
+            kdf = PBKDF2_ALGORITHM,
+            iterations = PBKDF2_ITERATIONS,
+            saltB64 = saltB64,
+            ivB64 = ivB64,
+        )
+        val ciphertext = PlatformCrypto.sealAesGcmWithAad(keyRef, iv, payloadBytes, aad)
+        val envelope = json.encodeToString(
+            EncryptedBackupEnvelope(
+                envelopeVersion = GZIP_ENCRYPTED_ENVELOPE_VERSION,
+                saltB64 = saltB64,
+                ivB64 = ivB64,
+                ciphertextB64 = Base64.Default.encode(ciphertext),
+            )
+        )
+        requireBackupEnvelopeSize(envelope)
+        return envelope
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
     fun decryptBackupJson(envelopeJson: String, passphrase: String): String {
+        val session = decryptBackupJsonWithReusableKey(envelopeJson, passphrase)
+        return try {
+            session.plaintextJson
+        } finally {
+            session.close()
+        }
+    }
+
+    /**
+     * P177: Decrypts [envelopeJson] and retains the derived AES-256 key inside the returned
+     * [DecryptedBackupSession] so a single decrypt -> merge -> re-encrypt cycle derives PBKDF2 once.
+     * Callers MUST invoke [DecryptedBackupSession.close] in `finally`.
+     */
+    @OptIn(ExperimentalEncodingApi::class)
+    fun decryptBackupJsonWithReusableKey(envelopeJson: String, passphrase: String): DecryptedBackupSession {
         if (passphrase.isBlank()) throw EncryptedBackupPassphraseRequiredException()
         requireBackupEnvelopeSize(envelopeJson)
         val env = runCatching { json.decodeFromString<EncryptedBackupEnvelope>(envelopeJson) }.getOrNull()
@@ -664,14 +763,14 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                 PlatformCrypto.openAesGcm(keyBytes, iv, ct)
             }
         } catch (_: Exception) {
-            throw InvalidBackupPassphraseException()
-        } finally {
             keyBytes.fill(0)
+            throw InvalidBackupPassphraseException()
         }
-        if (env.envelopeVersion == GZIP_ENCRYPTED_ENVELOPE_VERSION) {
+        val plaintext = if (env.envelopeVersion == GZIP_ENCRYPTED_ENVELOPE_VERSION) {
             val decompressed = try {
                 platformGzipDecompressBounded(plainBytes, MAX_DECOMPRESSED_SYNC_JSON_BYTES)
             } catch (e: okio.IOException) {
+                keyBytes.fill(0)
                 if (e.message?.contains("exceeded", ignoreCase = true) == true) {
                     throw BackupValidationException(
                         BackupValidationError.TOO_LARGE,
@@ -680,12 +779,20 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                 }
                 throw InvalidBackupPassphraseException("Corrupt compressed encrypted backup payload")
             }
-            return decompressed.decodeToString()
+            decompressed.decodeToString()
+        } else {
+            if (plainBytes.size > MAX_BACKUP_BYTES) {
+                keyBytes.fill(0)
+                throw BackupValidationException(BackupValidationError.TOO_LARGE, "Decrypted backup exceeds the 2 MiB size limit")
+            }
+            plainBytes.decodeToString()
         }
-        if (plainBytes.size > MAX_BACKUP_BYTES) {
-            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Decrypted backup exceeds the 2 MiB size limit")
-        }
-        return plainBytes.decodeToString()
+        return DecryptedBackupSession(
+            plaintextJson = plaintext,
+            salt = salt,
+            iterations = env.iterations,
+            keyBytes = keyBytes,
+        )
     }
 
     private fun deriveAesKey(passphrase: String, salt: ByteArray, iterations: Int): ByteArray {
@@ -725,6 +832,9 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         guideSearches: Map<String, List<BackupSavedGuideSearch>> = emptyMap(),
         scoreAlertsEnabled: Boolean? = null,
         scoreAlertsSpoilerSafe: Boolean? = null,
+        favoriteFolders: Map<String, List<FavoriteChannelFolder>> = emptyMap(),
+        vodCollections: Map<String, List<VodCollection>> = emptyMap(),
+        networkRelay: BackupNetworkRelaySettings? = null,
     ): String {
         val plain = exportJson(
             sources = sources,
@@ -754,6 +864,9 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             guideSearches = guideSearches,
             scoreAlertsEnabled = scoreAlertsEnabled,
             scoreAlertsSpoilerSafe = scoreAlertsSpoilerSafe,
+            favoriteFolders = favoriteFolders.filterValues { it.isNotEmpty() },
+            vodCollections = vodCollections.filterValues { it.isNotEmpty() },
+            networkRelay = networkRelay,
         )
         return encryptBackupJson(plain, passphrase)
     }
@@ -786,6 +899,9 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         guideSearches: Map<String, List<BackupSavedGuideSearch>> = emptyMap(),
         scoreAlertsEnabled: Boolean? = null,
         scoreAlertsSpoilerSafe: Boolean? = null,
+        favoriteFolders: Map<String, List<FavoriteChannelFolder>> = emptyMap(),
+        vodCollections: Map<String, List<VodCollection>> = emptyMap(),
+        networkRelay: BackupNetworkRelaySettings? = null,
     ): String {
         val withSmb = when {
             smbDvrConfig != null -> settings.copy(
@@ -882,9 +998,21 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                 syncPassphrase = "",
             )
         }
+        val exportedNetworkRelay = when {
+            networkRelay == null -> null
+            includeCredentials -> networkRelay
+            else -> networkRelay.copy(
+                proxyUrl = sanitizeWebDavBaseUrl(networkRelay.proxyUrl, knownSecrets),
+            ).takeIf { it.proxyUrl.isNotBlank() || it.udpxyBaseUrl.isNotBlank() }
+        }
+        val usesV9Features = favoriteFolders.values.any { it.isNotEmpty() } ||
+            vodCollections.values.any { it.isNotEmpty() } ||
+            exportedNetworkRelay != null ||
+            channelPrefs.any { it.backupChannelIdsJson.isNotBlank() && it.backupChannelIdsJson != "[]" } ||
+            autoDvrRules.any { it.newOnly || it.recurrenceRule.isNotBlank() }
         val payload = DialbirdBackupPayload(
             app = "Dialbird",
-            schemaVersion = exportSchemaVersion(sources.map { it.sourceType }),
+            schemaVersion = exportSchemaVersion(sources.map { it.sourceType }, usesV9Features = usesV9Features),
             exportedAtEpochSec = Clock.System.now().epochSeconds,
             includesCredentials = includeCredentials,
             sources = sources.map { s ->
@@ -936,6 +1064,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                     backupChannelId = it.backupChannelId,
                     preferredEngine = it.preferredEngine,
                     audioGainPercent = it.audioGainPercent,
+                    backupChannelIdsJson = it.backupChannelIdsJson,
                 )
             },
             resetChannelPrefIds = channelPrefs.filter { it.isDefault() }.map { it.channelId },
@@ -991,6 +1120,10 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                     postPaddingMinutes = rule.postPaddingMinutes,
                     enabled = rule.enabled,
                     createdAtEpochMs = rule.createdAtEpochMs,
+                    newOnly = rule.newOnly,
+                    recurrenceRule = rule.recurrenceRule,
+                    recurrenceStartMinutes = rule.recurrenceStartMinutes,
+                    recurrenceDurationMinutes = rule.recurrenceDurationMinutes,
                 )
             },
             profiles = profiles.map { p ->
@@ -1019,6 +1152,9 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             guideSearches = guideSearches.filterValues { it.isNotEmpty() },
             scoreAlertsEnabled = scoreAlertsEnabled,
             scoreAlertsSpoilerSafe = scoreAlertsSpoilerSafe,
+            favoriteFolders = favoriteFolders.filterValues { it.isNotEmpty() },
+            vodCollections = vodCollections.filterValues { it.isNotEmpty() },
+            networkRelay = exportedNetworkRelay,
         )
         val encoded = json.encodeToString(payload)
         if (encoded.encodeToByteArray().size > MAX_BACKUP_BYTES) {
@@ -1160,7 +1296,8 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                     u.webDavUsername.isNotBlank() ||
                     u.webDavPassword.isNotBlank() ||
                     u.syncPassphrase.isNotBlank()
-            } == true
+            } == true ||
+            payload.networkRelay?.proxyUrl?.let { urlMayContainCredentials(it) || '@' in it } == true
 
     private fun sanitizeServerUrlList(urls: List<String>, knownSecrets: Collection<String>): List<String> =
         urls.mapNotNull { raw ->
@@ -1247,7 +1384,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
     fun isAcceptedSchemaVersion(v: Int): Boolean = v in 1..CURRENT_SCHEMA_VERSION
 
     private val sensitiveFieldRegex = Regex(
-        """"(xtreamPassword|xtreamUsername|xtreamBaseUrl|xtreamBackupBaseUrl|xtreamFallbackBaseUrls|portalPassword|portalUser|portalMac|portalUrl|playlistUrl|epgUrl|discoveredEpgUrls|exportHeaderValue|streamStorageKey|smbPassword|smbUsername|jellyfinAccessToken|dispatcharrUrl|dispatcharrApiUsername|dispatcharrApiPassword|dispatcharrApiToken|accountToken|serverAccessToken|homeUserTokens|apiReadAccessToken|webDavUsername|webDavPassword|syncPassphrase|pinHash)"\s*:\s*("[^"]+"|\[[^\]"]*"[^"]+"|\{[^}]*"[^"]+"\s*:\s*"[^"]+")""",
+        """"(xtreamPassword|xtreamUsername|xtreamBaseUrl|xtreamBackupBaseUrl|xtreamFallbackBaseUrls|portalPassword|portalUser|portalMac|portalUrl|playlistUrl|epgUrl|discoveredEpgUrls|exportHeaderValue|streamStorageKey|smbPassword|smbUsername|jellyfinAccessToken|dispatcharrUrl|dispatcharrApiUsername|dispatcharrApiPassword|dispatcharrApiToken|accountToken|serverAccessToken|homeUserTokens|apiReadAccessToken|webDavUsername|webDavPassword|syncPassphrase|pinHash|proxyUrl)"\s*:\s*("[^"]+"|\[[^\]"]*"[^"]+"|\{[^}]*"[^"]+"\s*:\s*"[^"]+")""",
     )
     private val includesCredsRegex = Regex(""""includesCredentials"\s*:\s*true""")
 

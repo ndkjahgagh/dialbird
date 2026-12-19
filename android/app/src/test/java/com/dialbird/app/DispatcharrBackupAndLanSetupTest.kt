@@ -78,7 +78,7 @@ class DispatcharrBackupAndLanSetupTest {
 
     @Test
     fun v8CredentialedBackupRoundTripsDispatcharrSourceAndSecrets() {
-        assertEquals(8, ConfigBackupCodec.CURRENT_SCHEMA_VERSION)
+        assertEquals(9, ConfigBackupCodec.CURRENT_SCHEMA_VERSION)
         val json = export(includeCredentials = true)
         assertTrue(ConfigBackupCodec.containsSensitiveSecrets(json))
 
@@ -158,14 +158,14 @@ class DispatcharrBackupAndLanSetupTest {
         assertEquals("", sec.dispatcharrUrl)
         assertEquals("", sec.dispatcharrProfile)
 
-        for (v in 1..8) assertTrue("schema $v must be accepted", ConfigBackupCodec.isAcceptedSchemaVersion(v))
+        for (v in 1..9) assertTrue("schema $v must be accepted", ConfigBackupCodec.isAcceptedSchemaVersion(v))
         assertFalse(ConfigBackupCodec.isAcceptedSchemaVersion(0))
-        assertFalse(ConfigBackupCodec.isAcceptedSchemaVersion(9))
-        val v9 = """{"app":"Dialbird","schemaVersion":9,"exportedAtEpochSec":1700000000,"includesCredentials":false,
+        assertFalse(ConfigBackupCodec.isAcceptedSchemaVersion(10))
+        val v10 = """{"app":"Dialbird","schemaVersion":10,"exportedAtEpochSec":1700000000,"includesCredentials":false,
             |"sources":[],"favoriteChannelIds":[],"settings":{}}""".trimMargin()
         try {
-            ConfigBackupCodec.decodeJson(v9)
-            fail("schema 9 must be rejected")
+            ConfigBackupCodec.decodeJson(v10)
+            fail("schema 10 must be rejected")
         } catch (_: BackupValidationException) {
         }
     }

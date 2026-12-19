@@ -1287,40 +1287,48 @@ class UserSyncRepository(
                                         SmbTextReadResult.NotFound -> null
                                         SmbTextReadResult.ReadError -> throw IOException("Failed to read SMB sync file")
                                     }
-                                    val remotePayload = remoteEnvelope?.let { env ->
-                                        val plainJson = ConfigBackupCodec.decryptBackupJson(env, config.syncPassphrase)
-                                        syncPayloadJson.decodeFromString<UserSyncPayload>(plainJson)
-                                    }
-                                    hadRemote = remotePayload != null
-                                    val merged = if (remotePayload != null) {
-                                        mergeSyncPayloads(localPayload, remotePayload).copy(
-                                            exportedAtEpochMs = timestamp,
-                                            deviceId = deviceId,
-                                        )
-                                    } else {
-                                        localPayload
-                                    }
-                                    if (protectedLocal && !allowParentalRelaxations) {
-                                        val relaxations = detectIncomingParentalRelaxations(localProfilesSnapshot, merged)
-                                        if (relaxations.isNotEmpty()) {
-                                            pendingConfirmation = UserSyncResult.ParentalConfirmationRequired(
-                                                relaxations = relaxations,
-                                                mergedPayload = merged,
-                                                hadRemoteSnapshot = hadRemote,
-                                                syncedAtEpochMs = timestamp,
-                                            )
-                                            return@withExclusiveIndexLockSession true
+                                    var keySession: com.dialbird.app.data.config.DecryptedBackupSession? = null
+                                    try {
+                                        val remotePayload = remoteEnvelope?.let { env ->
+                                            val sessionDec = ConfigBackupCodec.decryptBackupJsonWithReusableKey(env, config.syncPassphrase)
+                                            keySession = sessionDec
+                                            syncPayloadJson.decodeFromString<UserSyncPayload>(sessionDec.plaintextJson)
                                         }
+                                        hadRemote = remotePayload != null
+                                        val merged = if (remotePayload != null) {
+                                            mergeSyncPayloads(localPayload, remotePayload).copy(
+                                                exportedAtEpochMs = timestamp,
+                                                deviceId = deviceId,
+                                            )
+                                        } else {
+                                            localPayload
+                                        }
+                                        if (protectedLocal && !allowParentalRelaxations) {
+                                            val relaxations = detectIncomingParentalRelaxations(localProfilesSnapshot, merged)
+                                            if (relaxations.isNotEmpty()) {
+                                                pendingConfirmation = UserSyncResult.ParentalConfirmationRequired(
+                                                    relaxations = relaxations,
+                                                    mergedPayload = merged,
+                                                    hadRemoteSnapshot = hadRemote,
+                                                    syncedAtEpochMs = timestamp,
+                                                )
+                                                return@withExclusiveIndexLockSession true
+                                            }
+                                        }
+                                        lastAttemptedPayload = merged
+                                        val encodedMerged = syncPayloadJson.encodeToString(merged)
+                                        val encryptedEnvelope = keySession?.let {
+                                            ConfigBackupCodec.encryptCompressedBackupJsonWithKey(encodedMerged, it, config.syncPassphrase)
+                                        } ?: ConfigBackupCodec.encryptCompressedBackupJson(encodedMerged, config.syncPassphrase)
+                                        ConfigBackupCodec.requireBackupEnvelopeSize(encryptedEnvelope)
+                                        if (!session.writeTextFileAtomic(cleanSyncPath, encryptedEnvelope)) {
+                                            throw IOException("Failed to write encrypted sync file to SMB NAS")
+                                        }
+                                        mergedResult = merged
+                                        true
+                                    } finally {
+                                        keySession?.close()
                                     }
-                                    lastAttemptedPayload = merged
-                                    val encodedMerged = syncPayloadJson.encodeToString(merged)
-                                    val encryptedEnvelope = ConfigBackupCodec.encryptCompressedBackupJson(encodedMerged, config.syncPassphrase)
-                                    ConfigBackupCodec.requireBackupEnvelopeSize(encryptedEnvelope)
-                                    if (!session.writeTextFileAtomic(cleanSyncPath, encryptedEnvelope)) {
-                                        throw IOException("Failed to write encrypted sync file to SMB NAS")
-                                    }
-                                    mergedResult = merged
-                                    true
                                 } catch (t: Throwable) {
                                     lockedFailure = t
                                     false
@@ -1357,35 +1365,45 @@ class UserSyncRepository(
                     remoteLastModified = readRes.lastModified
                     val remoteEnvelope: String? = readRes.text
 
-                    val remotePayload: UserSyncPayload? = remoteEnvelope?.let { env ->
-                        val plainJson = ConfigBackupCodec.decryptBackupJson(env, config.syncPassphrase)
-                        syncPayloadJson.decodeFromString<UserSyncPayload>(plainJson)
-                    }
-
-                    val merged = if (remotePayload != null) {
-                        mergeSyncPayloads(localPayload, remotePayload).copy(
-                            exportedAtEpochMs = timestamp,
-                            deviceId = deviceId,
-                        )
-                    } else {
-                        localPayload
-                    }
-                    if (protectedLocal && !allowParentalRelaxations) {
-                        val relaxations = detectIncomingParentalRelaxations(localProfilesSnapshot, merged)
-                        if (relaxations.isNotEmpty()) {
-                            return@withLock UserSyncResult.ParentalConfirmationRequired(
-                                relaxations = relaxations,
-                                mergedPayload = merged,
-                                hadRemoteSnapshot = remotePayload != null,
-                                syncedAtEpochMs = timestamp,
-                            )
+                    var keySession: com.dialbird.app.data.config.DecryptedBackupSession? = null
+                    var remotePayload: UserSyncPayload? = null
+                    val encryptedEnvelope = try {
+                        remotePayload = remoteEnvelope?.let { env ->
+                            val sessionDec = ConfigBackupCodec.decryptBackupJsonWithReusableKey(env, config.syncPassphrase)
+                            keySession = sessionDec
+                            syncPayloadJson.decodeFromString<UserSyncPayload>(sessionDec.plaintextJson)
                         }
-                    }
-                    lastAttemptedPayload = merged
 
-                    val encodedMerged = syncPayloadJson.encodeToString(merged)
-                    val encryptedEnvelope = ConfigBackupCodec.encryptCompressedBackupJson(encodedMerged, config.syncPassphrase)
+                        val merged = if (remotePayload != null) {
+                            mergeSyncPayloads(localPayload, remotePayload).copy(
+                                exportedAtEpochMs = timestamp,
+                                deviceId = deviceId,
+                            )
+                        } else {
+                            localPayload
+                        }
+                        if (protectedLocal && !allowParentalRelaxations) {
+                            val relaxations = detectIncomingParentalRelaxations(localProfilesSnapshot, merged)
+                            if (relaxations.isNotEmpty()) {
+                                return@withLock UserSyncResult.ParentalConfirmationRequired(
+                                    relaxations = relaxations,
+                                    mergedPayload = merged,
+                                    hadRemoteSnapshot = remotePayload != null,
+                                    syncedAtEpochMs = timestamp,
+                                )
+                            }
+                        }
+                        lastAttemptedPayload = merged
+
+                        val encodedMerged = syncPayloadJson.encodeToString(merged)
+                        keySession?.let {
+                            ConfigBackupCodec.encryptCompressedBackupJsonWithKey(encodedMerged, it, config.syncPassphrase)
+                        } ?: ConfigBackupCodec.encryptCompressedBackupJson(encodedMerged, config.syncPassphrase)
+                    } finally {
+                        keySession?.close()
+                    }
                     ConfigBackupCodec.requireBackupEnvelopeSize(encryptedEnvelope)
+                    val merged = lastAttemptedPayload!!
 
                     try {
                         webDavTransport.writeText(

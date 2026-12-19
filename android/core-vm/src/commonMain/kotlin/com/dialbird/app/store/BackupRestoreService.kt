@@ -1765,6 +1765,10 @@ internal class BackupRestoreService(
                         postPaddingMinutes = DvrPaddingPolicy.clampPost(r.postPaddingMinutes),
                         enabled = r.enabled,
                         createdAtEpochMs = r.createdAtEpochMs.coerceAtLeast(0L),
+                        newOnly = r.newOnly,
+                        recurrenceRule = r.recurrenceRule.trim().uppercase().take(24),
+                        recurrenceStartMinutes = r.recurrenceStartMinutes.coerceIn(-1, 1439),
+                        recurrenceDurationMinutes = r.recurrenceDurationMinutes.coerceIn(0, 480),
                     )
                 },
             )
