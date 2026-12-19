@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [3.6.0] - 2026-12-18 (`versionCode 360`)
+
+Feature, schema, performance, reliability, and roadmap rollout across Android, Android TV, Windows Desktop (MSIX `3.6.0.0`), Linux/macOS Desktop (`3.6.0`), DVR Agent, and Apple (`3.6.0` / `360`).
+
+### Schema & Backup (`Room v16`, `ConfigBackupCodec v9`)
+- **Room `v15` → `v16` (`DialbirdDatabase`, `Entities`, `Daos`, `XmltvStreamParser`, `PureXmltvPullParser`, `AutoDvrRuleEvaluator`):** Exported schema `16.json` with `MIGRATION_15_16`; parses and stores XMLTV `<rating>` (with whitelisted `rating.system`), `<previously-shown>`, `<premiere>`, and `<date>`; adds 3-slot backup channel IDs (`backupChannelIdsJson` / `effectiveBackupChannelIds()`), artwork paths, and Auto-DVR `newOnly` rerun deduplication plus `RECURRING` scheduling (`expandRecurringOccurrencesUtc`); drops redundant `P136` index and adds streamed `searchWinningProgramsLikeStreamed`.
+- **Portable Backup `v8` → `v9` (`ConfigBackupCodec`, `BackupRestoreService`, `UserSyncRepository`):** Exports `v9` only when `v9` fields are used (keeping `v7`/`v8` backwards compatibility) covering 3-slot backup IDs, Auto-DVR `newOnly`/recurring fields, `FavoriteChannelFolder`, `VodCollection`, and redacted `BackupNetworkRelaySettings` (`proxyUrl` flagged in secret scans). Reuses derived PBKDF2-HMAC-SHA256 keys across `SMB_NAS` and `WEBDAV` sync (`P177`) with fresh random 12-byte GCM IVs, legacy iteration upgrades, and explicit key-byte zeroing.
+
+### Added & Wired (`Batch 1A/1B`, `Tier 1 & 2`)
+- **Transport, EPG, Auto-DVR & Playback Controls (`Batch 1B`):** Added frozen EPG horizon handling, `HeadUnsupportedCache`, `StreamFormatHintCache`, Xtream timeshift discovery (`CatchupTemplateEngine`), Auto-DVR rule editing UI (`AutoDvrRulesCard`, `AutoDvrDelegate`), Picture Adjustments including hue across Android libmpv / Desktop libmpv / Compose UI, localized strings across all 7 locales, and `M222`/`L308`/`L345`/`L357`/`M236` enhancements.
+- **3-Slot Backup Recovery, Track Names, Fullscreen & Reduce Motion (`Tier 1 & 2`):** Wired 3-slot backup failover in `SinglePlaybackRecoveryDelegate`, localized ISO 639-2/B track language names in `MpvTrackController`, Desktop `--fullscreen` launch flag (`DesktopMain`, `DesktopMainWindow`), and Apple `dialbirdMotionAnimation` Reduce Motion helper (`Theme.swift`).
+- **Core Engines Ready for Host/UI Wiring:** Added unit-tested engines `MpegTsRingFanOut`, `BackupSuggestionEngine` (Jaccard matching), `ParentalGate.allowsEpgProgramRating`, `RecordingDiskSpacePolicy`, `LiveHandoffStore`, `UdpxyRewritePolicy`, `CommunityPlaylistAdapter`, `SourceFilterDsl`, `DummyEpgGenerator`, `StorageMaintenancePolicy`, and `FuzzyEpgRemapper`.
+
+### Performance, Reliability & Cross-Platform Hardening (`Batch 1A`, `2A`, `2B`)
+- **Batch 1A (`P99`/`P81`/`P154`/`P179`/`P108`/`P157`/`P117`/`P198`/`M77`/`P147`/`L347`/`P164`/`P138`):** Tightened artwork loading, Xtream client parsing, recording/recovery paths, Windows parental store sealing, `ci_guards.py` checks, and doc synchronization.
+- **Batch 2A & 2B (Zero-Migration Perf & Reliability):** Landed cross-module performance and reliability improvements across `core-model`, `core-data`, `core-vm`, `shared-ui`, `app`, `app-desktop`, `dvr-agent`, and `apple` — including `P21`–`P199` / `M205` items, `LanPlaylistEditorHandler` / `lan_editor.html` updates, `LibMpvPlaybackEngine` slot flow view eviction on `releaseSlot`/`releaseAll` (fixing 2×2 Quad Multi-View reuse), `AppleStringsBridge` / `AppleLocalTransportProxy` / `LanDvrCompanionClient` hardening, and Swift compile fixes in `LiveGuideView.swift`.
+
+---
+
 ## [3.5.9] - 2026-12-18 (`versionCode 359`)
 
 Startup cold-load and channel-zapping performance overhaul across Android, Android TV, Windows Desktop (MSIX `3.5.9.0`), Linux/macOS Desktop (`3.5.9`), DVR Agent, and Apple (`3.5.9` / `359`).

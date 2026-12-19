@@ -1,7 +1,7 @@
-# Dialbird Architecture (`v3.5.9`)
+# Dialbird Architecture (`v3.6.0`)
 
 **Dialbird** (`com.dialbird.app`) is a 100% standalone Live TV, EPG, Sports Hub, and DVR application for Android TV, Google TV, Android tablets, phones, and Windows Desktop (`:app-desktop`, `:dvr-agent`), built with Kotlin Multiplatform (`:core-model`, `:core-player-api`, `:core-data`, `:core-vm`, `:shared-ui`) and Apple `DialbirdCore.xcframework` compatibility.
-- Build targets: `minSdk = 29`, `targetSdk = 36`, `versionCode = 359`, `versionName = "3.5.9"`, Windows MSIX `3.5.9.0`, Apple `3.5.9` / `359`, Room schema `v15`.
+- Build targets: `minSdk = 29`, `targetSdk = 36`, `versionCode = 360`, `versionName = "3.6.0"`, Windows MSIX `3.6.0.0`, Apple `3.6.0` / `360`, Room schema `v16`.
 - Everything runs natively on the device, with no central proxy or developer account:
   - playlist ingestion and channel classification;
   - XMLTV EPG parsing and ESPN scoreboard matching;
@@ -14,7 +14,7 @@
 
 ## Logical module & package map
 
-Dialbird `v3.5.9` is organized across eight Gradle modules under `android/` plus `apple/` and `windows/`:
+Dialbird `v3.6.0` is organized across eight Gradle modules under `android/` plus `apple/` and `windows/`:
 
 ```text
 android/
@@ -30,7 +30,7 @@ android/
 ├── core-data/src/
 │   ├── commonMain/kotlin/com/dialbird/app/
 │   │   ├── data/config/{ConfigBackupCodec,LanOnboardingModels,LanPlaylistEditorHandler,LanTvCloneClient,ParentalControls,ParentalGate,PreferencesStore,SecretStores,StartupCatalogCache,StreamUrlResolver,UserSyncModels,UserSyncRepository,WebDavSyncTransport}.kt
-│   │   ├── data/db/{Daos,DialbirdDatabase,Entities,PlatformExpects}.kt  # Room v13 KMP (1..13.json)
+│   │   ├── data/db/{Daos,DialbirdDatabase,Entities,PlatformExpects}.kt  # Room v16 KMP (1..16.json)
 │   │   ├── data/ingest/{Dispatcharr*,GuideHealthStore,HdHomeRun*,IptvHttpClient,LanArtworkOriginPolicy,M3u*,Pure*,StalkerPortal,SyncRepository,SyncRequests,XmltvStreamParser,XtreamClient}.kt
 │   │   ├── data/mapping/{CatalogSortPolicy,CountryChannelFilter,SmartChannelMapper,SportsReplayFilter,TitleOptimizer}.kt
 │   │   ├── data/net/{DialbirdIpUtils,LanHostAddressPolicy,ParsedHttpUrl}.kt
