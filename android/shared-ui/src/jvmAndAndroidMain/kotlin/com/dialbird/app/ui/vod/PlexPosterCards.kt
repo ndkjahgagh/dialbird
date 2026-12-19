@@ -10,7 +10,6 @@ import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexMediaItem
-import com.dialbird.app.ui.theme.LocalReimagined
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
@@ -100,7 +99,7 @@ fun PlexPosterCard(
     landscape: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val wide = landscape && LocalReimagined.current
+    val wide = landscape
     val path = item.shelfArtworkPath(wide)
     val artworkKey = remember(
         plex.artworkScope,

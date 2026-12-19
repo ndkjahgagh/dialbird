@@ -50,7 +50,7 @@ import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.ProvidePlatformBackHost
 import com.dialbird.app.ui.collectAsStateMultiplatform
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.vm.core.EspnFetcher
@@ -164,7 +164,7 @@ class SettingsSearchDialogTest {
 
             setContent {
                 CompositionLocalProvider(LocalIsTvDevice provides false) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             SettingsSearchDialog(
                                 modules = EnabledAppModules(iptvLive = false, plex = true),
@@ -259,7 +259,7 @@ class SettingsSearchDialogTest {
                     LocalInputModeManager provides if (tvMode) keyboardModeManager else touchModeManager,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             Box(Modifier.size(width = 1280.dp, height = 900.dp)) {
                                 SettingsScreen(

@@ -51,7 +51,6 @@ import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.LocalDialbirdColors
-import com.dialbird.app.ui.theme.LocalReimaginedColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalTopNavigation
 import com.dialbird.app.ui.theme.SystemTimeZoneRevision
@@ -212,7 +211,7 @@ internal fun LazyListScope.reimaginedHomeItems(
         val firstRow = first
         first = false
         item(key) {
-            val palette = LocalReimaginedColors.current
+            val palette = LocalDialbirdColors.current
             val nav = LocalTopNavigation.current
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -230,7 +229,7 @@ internal fun LazyListScope.reimaginedHomeItems(
                     ) {
                         Text(
                             stringResource(headingRes), Modifier.weight(1f).semantics { heading() },
-                            color = palette.text, fontSize = headingSize,
+                            color = palette.textPrimary, fontSize = headingSize,
                             fontWeight = FontWeight.Bold,
                         )
                         if (action != null) {
@@ -354,7 +353,7 @@ private fun HomeTile.artwork(
         } else if (channel != null) {
             ChannelBadgeOrLogo(channel, size = if (hero) 96.dp else 50.dp)
         } else if (!hero) {
-            Text(title.take(1), color = LocalReimaginedColors.current.secondary, fontSize = 32.sp, fontWeight = FontWeight.Bold)
+            Text(title.take(1), color = LocalDialbirdColors.current.textMuted, fontSize = 32.sp, fontWeight = FontWeight.Bold)
         }
     }
 }
@@ -371,7 +370,7 @@ private fun HomeFeature(
     details: (() -> Unit)?,
     storeGuide: () -> Unit,
 ) {
-    val c = LocalReimaginedColors.current
+    val palette = LocalDialbirdColors.current
     val program = tile.program(state, now)
     val live = tile.channel != null
     val title = program?.title?.takeIf { it.isNotBlank() } ?: tile.title
@@ -393,7 +392,7 @@ private fun HomeFeature(
         tile.position > 0 -> Res.string.common_resume
         else -> Res.string.common_play
     })
-    BoxWithConstraints(Modifier.fillMaxWidth().background(c.canvas), contentAlignment = Alignment.CenterStart) {
+    BoxWithConstraints(Modifier.fillMaxWidth().background(palette.canvas), contentAlignment = Alignment.CenterStart) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val compact = maxWidth.value < 700 * scale
         val inset = (maxWidth * .028f - 16.dp).coerceIn(5.dp, 46.dp)
@@ -406,7 +405,7 @@ private fun HomeFeature(
         }
         val typeSize = (maxWidth.value * if (tv) .049f else .055f).coerceIn(32f, 92f)
         val synopsisSize = (maxWidth.value * .014f).coerceIn(15f, 23f).sp
-        val scrim = listOf(c.canvas, c.canvas.copy(alpha = .95f), c.canvas.copy(alpha = .76f), Color.Transparent, Color.Transparent)
+        val scrim = listOf(palette.canvas, palette.canvas.copy(alpha = .95f), palette.canvas.copy(alpha = .76f), Color.Transparent, Color.Transparent)
         val media = if (compact) Modifier.fillMaxWidth().height(artHeight).align(Alignment.TopCenter)
             else Modifier.matchParentSize()
         val heroArtWidthDp = (if (compact) maxWidth else maxWidth * .66f).coerceAtLeast(128.dp)
@@ -415,11 +414,11 @@ private fun HomeFeature(
                 state, program, loader, jfLoader, true,
                 targetWidthDp = heroArtWidthDp,
                 modifier = Modifier.align(Alignment.CenterEnd)
-                    .fillMaxHeight().fillMaxWidth(if (compact) 1f else .66f).background(c.card),
+                    .fillMaxHeight().fillMaxWidth(if (compact) 1f else .66f).background(palette.card),
             )
             if (!compact) Box(Modifier.matchParentSize().background(Brush.horizontalGradient(if (rtl) scrim.reversed() else scrim)))
             Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-                0f to Color.Transparent, .65f to Color.Transparent, 1f to c.canvas,
+                0f to Color.Transparent, .65f to Color.Transparent, 1f to palette.canvas,
             )))
         }
         Column(
@@ -429,9 +428,12 @@ private fun HomeFeature(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (live) Text(
-                    stringResource(Res.string.common_live), Modifier.background(Color(0xFFBA1932), RoundedCornerShape(4.dp))
+                    stringResource(Res.string.common_live),
+                    Modifier.background(palette.liveGreen, RoundedCornerShape(4.dp))
                         .padding(horizontal = 7.dp, vertical = 3.dp),
-                    color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                    color = palette.onAccent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
                 )
                 Text(
                     tile.channel?.title?.takeIf { it != title } ?: stringResource(when {
@@ -440,19 +442,19 @@ private fun HomeFeature(
                         tile.jellyfin != null -> Res.string.jellyfin_label
                         else -> Res.string.vod_continue_watching
                     }),
-                    color = c.secondary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+                    color = palette.textMuted, fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
             Text(
-                title, Modifier.semantics { heading() }, color = c.text, fontSize = typeSize.sp,
+                title, Modifier.semantics { heading() }, color = palette.textPrimary, fontSize = typeSize.sp,
                 lineHeight = (typeSize * 1.08f).sp, fontWeight = FontWeight.Bold,
                 maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
-            if (meta.isNotBlank()) Text(meta, color = c.text, fontWeight = FontWeight.SemiBold,
+            if (meta.isNotBlank()) Text(meta, color = palette.textPrimary, fontWeight = FontWeight.SemiBold,
                 fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (synopsis.isNotBlank() && scale < 1.45f) Text(
-                synopsis, color = c.text, fontSize = synopsisSize,
+                synopsis, color = palette.textPrimary, fontSize = synopsisSize,
                 maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
             FlowRow(
@@ -474,24 +476,24 @@ private fun HomeFeature(
 
 @Composable
 private fun HomeButton(text: String, primary: Boolean, modifier: Modifier, onClick: () -> Unit) {
-    val c = LocalReimaginedColors.current
-    val isDark = LocalDialbirdColors.current.isDark
+    val palette = LocalDialbirdColors.current
+    val isDark = palette.isDark
     val shape = RoundedCornerShape(10.dp)
     val innerShape = RoundedCornerShape(7.dp)
     var focused by remember { mutableStateOf(false) }
-    val ink = if (primary) c.onAction else c.text
+    val ink = if (primary) palette.onAccent else palette.textPrimary
     val minHeight = if (LocalIsTvDevice.current) 40.dp else 48.dp
     // VP1-04: Never draw a detached outer focus ring on unfocused buttons (prevents dual-focus illusion).
     Row(
         modifier.heightIn(min = 48.dp).onFocusChanged { focused = it.isFocused }
-            .border(if (focused) 3.dp else 1.dp, if (focused) c.focus else Color.Transparent, shape).padding(4.dp)
+            .border(if (focused) 3.dp else 1.dp, if (focused) palette.focusRing else Color.Transparent, shape).padding(4.dp)
             .clip(innerShape)
-            .background(if (primary) c.action else c.card)
+            .background(if (primary) palette.accent else palette.card)
             .then(
                 if (!primary) {
                     Modifier.border(
                         1.dp,
-                        if (isDark) c.secondary.copy(alpha = 0.28f) else Color(0xFFC8CED6),
+                        if (isDark) palette.textMuted.copy(alpha = 0.28f) else palette.cardDivider,
                         innerShape,
                     )
                 } else {
@@ -525,7 +527,7 @@ private fun HomeMediaCard(
     width: Dp,
     modifier: Modifier,
 ) {
-    val c = LocalReimaginedColors.current
+    val palette = LocalDialbirdColors.current
     var focused by remember { mutableStateOf(false) }
     val program = tile.program(state, now)
     val duration = if (program != null) program.endEpochSec - program.startEpochSec else tile.duration
@@ -539,7 +541,7 @@ private fun HomeMediaCard(
         else -> ""
     }
     val subtitle = listOf(source, tile.subtitle).filter(String::isNotBlank).joinToString(" · ")
-    val isDark = LocalDialbirdColors.current.isDark
+    val isDark = palette.isDark
     val cardShape = RoundedCornerShape(9.dp)
     Column(
         modifier.width(width).onFocusChanged { focused = it.isFocused }
@@ -549,11 +551,11 @@ private fun HomeMediaCard(
         // VP1-04: Transparent unfocused outer moat + crisp inner card border in Light mode.
         Box(
             Modifier.fillMaxWidth().aspectRatio(16f / 9f)
-                .border(if (focused) 3.dp else 1.dp, if (focused) c.focus else Color.Transparent, RoundedCornerShape(12.dp))
+                .border(if (focused) 3.dp else 1.dp, if (focused) palette.focusRing else Color.Transparent, RoundedCornerShape(12.dp))
                 .padding(4.dp)
                 .clip(cardShape)
-                .background(c.card)
-                .then(if (!isDark) Modifier.border(1.dp, Color(0xFFC8CED6), cardShape) else Modifier),
+                .background(palette.card)
+                .then(if (!isDark) Modifier.border(1.dp, palette.cardDivider, cardShape) else Modifier),
         ) {
             tile.artwork(
                 state, program, loader, jfLoader, false,
@@ -571,13 +573,13 @@ private fun HomeMediaCard(
                     color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp,
                 )
                 Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(4.dp).background(Color.Black.copy(alpha = .58f))) {
-                    Box(Modifier.fillMaxHeight().fillMaxWidth(progress).background(if (isDark) c.action else c.focus))
+                    Box(Modifier.fillMaxHeight().fillMaxWidth(progress).background(if (isDark) palette.accent else palette.focusRing))
                 }
             }
         }
-        Text(title, Modifier.padding(horizontal = 4.dp), color = if (focused) c.focus else c.text,
+        Text(title, Modifier.padding(horizontal = 4.dp), color = if (focused) palette.focusRing else palette.textPrimary,
             fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(subtitle, Modifier.padding(horizontal = 4.dp), color = c.secondary,
+        Text(subtitle, Modifier.padding(horizontal = 4.dp), color = palette.textMuted,
             fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

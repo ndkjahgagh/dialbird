@@ -186,9 +186,6 @@
     <string name="nav_reminder_tune_now">Regarder</string>
 
     <!-- Theme Modes -->
-    <string name="theme_clubhouse_light">Clair Clubhouse</string>
-    <string name="theme_dark_oled">Sombre Broadcast (OLED)</string>
-    <string name="theme_dark_charcoal">Sombre Charbon (anti-traînée)</string>
     <string name="theme_follow_system">Suivre le système</string>
     <string name="theme_scheduled">Programmé Clair / Sombre OLED</string>
 
@@ -1850,7 +1847,6 @@
     <string name="nav_sports">Sports</string>
     <string name="home_on_now">En ce moment</string>
     <string name="home_on_now_favorites">En ce moment · Favoris</string>
-    <string name="theme_daylight_tv">Clair</string>
     <string name="sports_add_multiview">Ajouter le flux recommandé au multi-écran</string>
     <string name="sports_multiview_full">Le multi-écran est plein. Retirez une chaîne.</string>
     <string name="common_vs">contre</string>

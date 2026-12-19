@@ -30,13 +30,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -46,7 +44,6 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
-import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.player.VideoAspectMode
@@ -59,17 +56,12 @@ import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
-import com.dialbird.app.ui.theme.DialbirdBorderSubtle
-import com.dialbird.app.ui.theme.DialbirdDrawerBlack
 import com.dialbird.app.ui.theme.DialbirdFavoritePill
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdTextMuted
-import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
-import com.dialbird.app.ui.theme.LocalReimagined
-import com.dialbird.app.ui.theme.LocalReimaginedColors
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.formatEpochClock
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
@@ -154,10 +146,10 @@ private fun GuidePreviewSlotHost(
     )
     val previewHasSlot = canQuerySlot && slotVisual.hasSlot
     val bannerId = bannerChannel?.channelId
-    val design = if (LocalReimagined.current) LocalReimaginedColors.current else null
-    if (previewHasSlot || reservePreviewFrame || (design != null && previewAllowed)) {
-        val previewW = if (design != null) 192.dp else if (isTv) 112.dp else 132.dp
-        val previewH = if (design != null) 108.dp else if (isTv) 63.dp else 74.dp
+    val palette = LocalDialbirdColors.current
+    if (previewHasSlot || reservePreviewFrame || previewAllowed) {
+        val previewW = 192.dp
+        val previewH = 108.dp
         val matchingPreview = previewHasSlot && guidePreviewChannelId == bannerId
         Box(
             modifier = Modifier
@@ -166,8 +158,7 @@ private fun GuidePreviewSlotHost(
                 .clip(GuidePreviewShape)
                 .border(
                     1.5.dp,
-                    if (design != null) design.secondary.copy(alpha = 0.22f)
-                    else if (matchingPreview) DialbirdAccentText else DialbirdBorderSubtle,
+                    palette.textMuted.copy(alpha = 0.22f),
                     GuidePreviewShape,
                 ),
             contentAlignment = Alignment.Center,
@@ -182,10 +173,19 @@ private fun GuidePreviewSlotHost(
             }
             if (!matchingPreview || slotVisual.renderedChannelId != guidePreviewChannelId) {
                 Box(
-                    modifier = Modifier.matchParentSize().background(design?.card ?: DialbirdDrawerBlack),
+                    modifier = Modifier
+                        .matchParentSize()
+                        .background(
+                            Brush.radialGradient(
+                                colors = listOf(
+                                    palette.accent.copy(alpha = if (palette.isDark) 0.16f else 0.12f),
+                                    palette.card,
+                                ),
+                            ),
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (bannerChannel != null) ChannelBadgeOrLogo(channel = bannerChannel, size = if (design != null) 64.dp else 40.dp)
+                    if (bannerChannel != null) ChannelBadgeOrLogo(channel = bannerChannel, size = 64.dp)
                 }
             }
         }
@@ -215,7 +215,6 @@ internal fun GuideSpotlightBanner(
     onToggleFavorite: (ChannelEntity) -> Unit,
 ) {
     val isTv = LocalIsTvDevice.current
-    val design = if (LocalReimagined.current) LocalReimaginedColors.current else null
     val palette = LocalDialbirdColors.current
     val activeLocale = rememberActiveDialbirdLocale()
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -252,7 +251,6 @@ internal fun GuideSpotlightBanner(
                 ?: bannerLazyPrograms?.let { EpgSelectionPolicy.selectCurrentAndNext(it, nowSecState.value).first }
         }
     }
-    val titleFontFamily = if (design != null || isTv || DialbirdLocales.needsSystemFont(activeLocale)) FontFamily.Default else FontFamily.Serif
     val isLiveProg by remember(fProg, nowSecState) {
         derivedStateOf {
             val cur = nowSecState.value
@@ -268,6 +266,13 @@ internal fun GuideSpotlightBanner(
                 StreamUrlResolver.isCatchupAvailable(fCh, prog, cur)
         }
     }
+    val isFutureProg by remember(fProg, nowSecState) {
+        derivedStateOf {
+            val cur = nowSecState.value
+            val prog = fProg
+            prog != null && prog.startEpochSec > cur
+        }
+    }
     val timeRangeText = remember(fProg?.startEpochSec, fProg?.endEpochSec, activeTimeZone, use24HourTime, activeLocale, isRtl) {
         val prog = fProg ?: return@remember ""
         LocaleFormatters.bidiWrap(
@@ -279,23 +284,53 @@ internal fun GuideSpotlightBanner(
     fun Actions() {
         val channel = fCh ?: return
         val program = fProg
+        val primaryAccent = palette.accent
+        val recordProgram = program?.takeIf { onRecordProgram != null && it.endEpochSec > nowSecState.value }
         Row(
-            modifier = if (design != null) Modifier.horizontalScroll(rememberScrollState()) else Modifier,
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            DialbirdActionPill(
-                label = stringResource(Res.string.guide_watch_live),
-                selected = design != null,
-                accentTint = design?.action ?: DialbirdLiveGreen,
-                maxLines = 1,
-            ) { viewModel.openChannelInSinglePlayer(channel, guideProgramStartSec = program?.startEpochSec) }
-            if (design != null && onRecordProgram != null && program != null && program.endEpochSec > nowSecState.value) {
-                DialbirdActionPill(
-                    label = stringResource(if (isLiveProg) Res.string.guide_record_program else Res.string.guide_schedule_recording),
-                    maxLines = 1,
-                    onClick = { onRecordProgram(channel, program) },
-                )
+            when {
+                isPastCatchup && program != null -> {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_play_catchup_replay),
+                        selected = true,
+                        accentTint = primaryAccent,
+                        maxLines = 1,
+                    ) { viewModel.openChannelInSinglePlayer(channel, guideProgramStartSec = program.startEpochSec) }
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_watch_live),
+                        maxLines = 1,
+                    ) { viewModel.openChannelInSinglePlayer(channel, guideProgramStartSec = null) }
+                }
+                isFutureProg && recordProgram != null -> {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_schedule_recording),
+                        selected = true,
+                        accentTint = primaryAccent,
+                        maxLines = 1,
+                    ) { onRecordProgram?.invoke(channel, recordProgram) }
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_watch_live),
+                        maxLines = 1,
+                    ) { viewModel.openChannelInSinglePlayer(channel, guideProgramStartSec = null) }
+                }
+                else -> {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_watch_live),
+                        selected = true,
+                        accentTint = primaryAccent,
+                        maxLines = 1,
+                    ) { viewModel.openChannelInSinglePlayer(channel, guideProgramStartSec = program?.startEpochSec) }
+                    if (recordProgram != null) {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.guide_record_program),
+                            maxLines = 1,
+                            onClick = { onRecordProgram?.invoke(channel, recordProgram) },
+                        )
+                    }
+                }
             }
             DialbirdFavoritePill(
                 isFavorite = channel.channelId in favoriteChannelIds,
@@ -316,42 +351,20 @@ internal fun GuideSpotlightBanner(
             .fillMaxWidth()
             .focusGroup()
             .clip(GuideSpotlightShape)
-            .drawWithCache {
-                if (design != null) return@drawWithCache onDrawBehind { }
-                val sw = 1.dp.toPx()
-                val half = sw / 2f
-                val r = 10.dp.toPx()
-                val cr = CornerRadius(r, r)
-                val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
-                val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
-                val stroke = Stroke(width = sw)
-                val railW = 2.5.dp.toPx()
-                val railX = if (isRtl) size.width - railW else 0f
-                val fill = palette.card
-                val border = palette.cardDivider
-                val rail = palette.accentText.copy(alpha = 0.85f)
-                onDrawBehind {
-                    drawRoundRect(fill, cornerRadius = cr)
-                    drawRect(rail, topLeft = Offset(railX, 0f), size = Size(railW, size.height))
-                    drawRoundRect(border, Offset(half, half), insetSize, insetCr, style = stroke)
-                }
-            }
-            .padding(start = if (design != null) 4.dp else 14.dp, end = 12.dp, top = if (isTv) 6.dp else 10.dp, bottom = if (isTv) 6.dp else 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(if (design != null) 20.dp else 12.dp),
+            .padding(start = 4.dp, end = 12.dp, top = if (isTv) 2.dp else 10.dp, bottom = if (isTv) 2.dp else 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(20.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (!isTv || design != null) {
-            GuidePreviewSlotHost(
-                playbackEngine = viewModel.playbackEngine,
-                previewAllowed = previewAllowed,
-                reservePreviewFrame = reservePreviewFrame,
-                guidePreviewChannelId = guidePreviewChannelId,
-                bannerChannel = fCh,
-                isPhoneCompact = isPhoneCompact,
-                isTv = isTv,
-            )
-        }
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (design != null && isTv) 1.dp else 3.dp)) {
+        GuidePreviewSlotHost(
+            playbackEngine = viewModel.playbackEngine,
+            previewAllowed = previewAllowed,
+            reservePreviewFrame = reservePreviewFrame,
+            guidePreviewChannelId = guidePreviewChannelId,
+            bannerChannel = fCh,
+            isPhoneCompact = isPhoneCompact,
+            isTv = isTv,
+        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (isTv) 1.dp else 3.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (fCh != null) {
                     fCh.channelNumber?.let { num ->
@@ -367,7 +380,7 @@ internal fun GuideSpotlightBanner(
                     Text(
                         text = fCh.title,
                         modifier = Modifier.weight(1f, fill = false),
-                        color = design?.secondary ?: DialbirdAccentText,
+                        color = palette.textMuted,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -381,10 +394,9 @@ internal fun GuideSpotlightBanner(
                 }
             }
             Text(
-                fontFamily = titleFontFamily,
                 text = fProg?.title?.ifBlank { stringResource(Res.string.guide_live_broadcast) } ?: stringResource(Res.string.guide_schedule_unavailable),
-                color = design?.text ?: DialbirdWhite,
-                fontSize = if (design != null && isTv) 21.sp else if (design != null) 24.sp else if (isTv) 16.sp else 18.sp,
+                color = palette.textPrimary,
+                fontSize = if (isTv) 21.sp else 24.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -396,7 +408,7 @@ internal fun GuideSpotlightBanner(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = if (design != null && isTv && prog.subtitle.isNotBlank()) {
+                        text = if (isTv && prog.subtitle.isNotBlank()) {
                             "$timeRangeText  ·  ${prog.subtitle}"
                         } else timeRangeText,
                         modifier = Modifier.weight(1f, fill = false),
@@ -428,8 +440,8 @@ internal fun GuideSpotlightBanner(
                         )
                     }
                 }
-                if (design != null && !isTv && prog.subtitle.isNotBlank()) {
-                    Text(prog.subtitle, color = design.secondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (!isTv && prog.subtitle.isNotBlank()) {
+                    Text(prog.subtitle, color = palette.textMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (!isTv && prog.description.isNotBlank()) {
                     Text(
@@ -452,19 +464,7 @@ internal fun GuideSpotlightBanner(
                     )
                 }
             }
-            if (design != null) Actions()
-        }
-        if (design == null) Actions()
-        if (isTv && design == null) {
-            GuidePreviewSlotHost(
-                playbackEngine = viewModel.playbackEngine,
-                previewAllowed = previewAllowed,
-                reservePreviewFrame = reservePreviewFrame,
-                guidePreviewChannelId = guidePreviewChannelId,
-                bannerChannel = fCh,
-                isPhoneCompact = isPhoneCompact,
-                isTv = true,
-            )
+            Actions()
         }
     }
 }

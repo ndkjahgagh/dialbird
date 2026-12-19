@@ -38,7 +38,7 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.ui.LocalPlatformVideoSurface
 import com.dialbird.app.ui.resetJvmKeyRepeatState
 import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.HybridTvOledPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -254,7 +254,7 @@ class MultiViewScreenRemediationTest {
         val focusRequester = FocusRequester()
 
         setContent {
-            DialbirdAppTheme(palette = HybridTvOledPalette) {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
                 CompositionLocalProvider(
                     LocalIsTvDevice provides true,
                     LocalPlatformVideoSurface provides { slotId, _, useTextureView, isOverlaySurface, _, mod ->

@@ -467,7 +467,7 @@ class CoreModelSecurityAndPolicyRemediationTest {
             PlaylistWriteThrottle.MAX_STALENESS_MS,
             PlaylistWriteThrottle.stalenessBoundMs(Long.MAX_VALUE),
         )
-        assertEquals(AppThemeMode.DARK_CHARCOAL, AppThemeMode.fromPref("  dark_charcoal  ", isTvDefault = false))
+        assertEquals(AppThemeMode.DARK_OLED, AppThemeMode.fromPref("  dark_charcoal  ", isTvDefault = false))
         assertNull(
             GuideAutoPreviewPolicy.dwellTargetChannelId(
                 focusedChannelId = "ch_1",

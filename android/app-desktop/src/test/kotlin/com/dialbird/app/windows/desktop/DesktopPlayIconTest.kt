@@ -32,8 +32,8 @@ class DesktopPlayIconTest {
             assertEquals(0, icon.getRGB(0, 0) ushr 24)
             assertEquals(0, icon.getRGB(44, 24) ushr 24)
             assertEquals(0, icon.getRGB(26, 33) ushr 24)
-            assertEquals(0xFFFFB313.toInt(), icon.getRGB(16, 33))
-            assertEquals(0xFFFFB313.toInt(), icon.getRGB(54, 30))
+            assertEquals(0xFF52D1E8.toInt(), icon.getRGB(16, 33))
+            assertEquals(0xFF52D1E8.toInt(), icon.getRGB(54, 30))
         }
     }
 }

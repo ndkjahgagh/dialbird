@@ -38,7 +38,6 @@ import com.dialbird.app.NavSection
 import com.dialbird.app.ui.theme.AppThemeMode
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalDialbirdSansFontFamily
-import com.dialbird.app.ui.theme.LocalReimaginedColors
 import com.dialbird.app.ui.theme.PlayBird
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
@@ -58,8 +57,8 @@ internal fun ReimaginedHeader(
     hasSources: Boolean,
     compact: Boolean,
 ) {
-    val colors = LocalReimaginedColors.current
-    val dark = LocalDialbirdColors.current.isDark
+    val colors = LocalDialbirdColors.current
+    val dark = colors.isDark
     LaunchedEffect(Unit) {
         // VP2-12: Do not steal TV focus out of Settings when toggling Reimagined <-> Classic live.
         if (state.isTvDevice &&
@@ -84,7 +83,7 @@ internal fun ReimaginedHeader(
             fontSize = if (compact) 20.sp else 24.sp,
             letterSpacing = (-0.5).sp,
             fontWeight = FontWeight.Bold,
-            color = colors.text,
+            color = colors.textPrimary,
             maxLines = 1,
             modifier = Modifier.padding(end = if (compact) 6.dp else 16.dp),
         )
@@ -142,8 +141,8 @@ internal fun ReimaginedHeader(
             }) {
                 Canvas(Modifier.size(22.dp)) {
                     val edge = size.minDimension
-                    drawCircle(colors.text, edge * .31f, Offset(edge * .4f, edge * .4f), style = Stroke(2.dp.toPx()))
-                    drawLine(colors.text, Offset(edge * .63f, edge * .63f),
+                    drawCircle(colors.textPrimary, edge * .31f, Offset(edge * .4f, edge * .4f), style = Stroke(2.dp.toPx()))
+                    drawLine(colors.textPrimary, Offset(edge * .63f, edge * .63f),
                         Offset(edge * .91f, edge * .91f), 2.dp.toPx(), StrokeCap.Round)
                 }
             }
@@ -160,8 +159,8 @@ internal fun ReimaginedHeader(
                 onClick = { store.setThemeMode(if (dark) AppThemeMode.LIGHT else AppThemeMode.DARK_OLED) },
             ) {
                 Canvas(Modifier.size(22.dp)) {
-                    drawCircle(colors.text, size.minDimension * .41f, style = Stroke(1.8.dp.toPx()))
-                    drawArc(colors.text, if (dark) 90f else -90f, 180f, true,
+                    drawCircle(colors.textPrimary, size.minDimension * .41f, style = Stroke(1.8.dp.toPx()))
+                    drawArc(colors.textPrimary, if (dark) 90f else -90f, 180f, true,
                         topLeft = Offset(size.width * .09f, size.height * .09f), size = size * .82f)
                 }
             }
@@ -172,7 +171,7 @@ internal fun ReimaginedHeader(
             modifier = Modifier.focusRequester(requesters.getValue(NavSection.SETTINGS)),
             onClick = { store.selectSection(NavSection.SETTINGS) },
         ) {
-            DialbirdSectionIcon(NavSection.SETTINGS, if (settingsActive) colors.focus else colors.text, 22.dp, active = settingsActive)
+            DialbirdSectionIcon(NavSection.SETTINGS, if (settingsActive) colors.focusRing else colors.textPrimary, 22.dp, active = settingsActive)
         }
         if (state.profiles.size > 1 || state.activeProfile.isKidsProfile) {
             val profileLabel = if (state.activeProfile.isKidsProfile) {
@@ -190,14 +189,14 @@ internal fun ReimaginedHeader(
                     ) {
                         Text(
                             "K",
-                            color = androidx.compose.ui.graphics.Color.White,
+                            color = colors.onAccent,
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp,
                         )
                     }
                 } else {
                     Box(Modifier.size(30.dp).background(colors.card, CircleShape), contentAlignment = Alignment.Center) {
-                        Text(state.activeProfile.name.take(1).uppercase(), color = colors.text, fontWeight = FontWeight.Bold)
+                        Text(state.activeProfile.name.take(1).uppercase(), color = colors.textPrimary, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -206,7 +205,7 @@ internal fun ReimaginedHeader(
         var clockFocused by remember { mutableStateOf(false) }
         val clock = if (hasSources) Modifier
             .onFocusChanged { clockFocused = it.isFocused }
-            .then(if (clockFocused) Modifier.border(2.dp, colors.focus, CircleShape) else Modifier)
+            .then(if (clockFocused) Modifier.border(2.dp, colors.focusRing, CircleShape) else Modifier)
             .clip(CircleShape)
             .clickable(enabled = !state.isSyncing, onClickLabel = sync, role = Role.Button) { store.syncAllSources() }
             .padding(4.dp) else Modifier
@@ -227,7 +226,7 @@ private fun HeaderTab(
     activate: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val colors = LocalReimaginedColors.current
+    val colors = LocalDialbirdColors.current
     val shape = RoundedCornerShape(9.dp)
     Box(
         modifier = Modifier.heightIn(min = if (compact) 42.dp else 48.dp)
@@ -235,20 +234,20 @@ private fun HeaderTab(
             .focusProperties { if (entry != null && entryAttached()) down = entry }
             .onFocusChanged { focused = it.isFocused }
             .clip(shape)
-            .then(if (focused) Modifier.border(2.dp, colors.focus, shape) else Modifier)
+            .then(if (focused) Modifier.border(2.dp, colors.focusRing, shape) else Modifier)
             .selectable(selected, role = Role.Tab, onClick = activate)
             .padding(horizontal = if (compact) 9.dp else 12.dp)
             .drawBehind {
                 if (selected && !focused) {
                     val y = size.height - 3.dp.toPx()
-                    drawLine(colors.focus, Offset(0f, y), Offset(size.width, y), 3.dp.toPx(), StrokeCap.Round)
+                    drawLine(colors.focusRing, Offset(0f, y), Offset(size.width, y), 3.dp.toPx(), StrokeCap.Round)
                 }
             },
         contentAlignment = Alignment.Center,
     ) {
         Text(
             label, maxLines = 1, softWrap = false,
-            color = if (selected || focused) colors.text else colors.secondary,
+            color = if (selected || focused) colors.textPrimary else colors.textMuted,
             fontSize = if (compact) 15.sp else 16.sp,
             fontWeight = FontWeight.SemiBold,
         )
@@ -263,11 +262,11 @@ private fun HeaderButton(
     content: @Composable () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val colors = LocalReimaginedColors.current
+    val colors = LocalDialbirdColors.current
     Box(
         modifier.size(44.dp).onFocusChanged { focused = it.isFocused }
             .clip(CircleShape)
-            .then(if (focused) Modifier.border(2.dp, colors.focus, CircleShape) else Modifier)
+            .then(if (focused) Modifier.border(2.dp, colors.focusRing, CircleShape) else Modifier)
             .semantics { contentDescription = label }
             .clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,

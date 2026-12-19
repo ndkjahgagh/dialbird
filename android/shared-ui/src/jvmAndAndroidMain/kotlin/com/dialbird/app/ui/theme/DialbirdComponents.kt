@@ -21,6 +21,7 @@ import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.State
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -31,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -68,7 +70,7 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 import java.util.TimeZone
 
-// Semantic theme accessors backed by LocalDialbirdColors (Clubhouse Light / Broadcast OLED Dark).
+// Semantic theme accessors backed by LocalDialbirdColors (Cinema Glass Dark / Cinema Glass Light).
 val DialbirdObsidian: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.canvas
 val DialbirdSurfaceDrawer: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.drawer
 val DialbirdDrawerBlack: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.drawer
@@ -92,12 +94,13 @@ val ClubhouseFocus: Color @Composable @androidx.compose.runtime.ReadOnlyComposab
 
 val TabularTextStyle = TextStyle(fontFeatureSettings = "tnum")
 
-val DialbirdShapeTag = RoundedCornerShape(4.dp)
-val DialbirdShapeBadge = RoundedCornerShape(6.dp)
-val DialbirdShapeControl = RoundedCornerShape(8.dp)
+val DialbirdShapeTag = RoundedCornerShape(CinemaTokens.RadiusTag)
+val DialbirdShapeBadge = RoundedCornerShape(CinemaTokens.RadiusBadge)
+val DialbirdShapeGuideCell = RoundedCornerShape(CinemaTokens.RadiusGuideCell)
+val DialbirdShapeControl = RoundedCornerShape(CinemaTokens.RadiusControl)
 val DialbirdShapeCardOuter = RoundedCornerShape(10.5.dp)
-val DialbirdShapeCard = RoundedCornerShape(12.dp)
-val DialbirdShapeDialog = RoundedCornerShape(16.dp)
+val DialbirdShapeCard = RoundedCornerShape(CinemaTokens.RadiusCard)
+val DialbirdShapeDialog = RoundedCornerShape(CinemaTokens.RadiusDialog)
 
 @Composable
 fun rememberMotionEnabled(): Boolean = LocalMotionEnabled.current
@@ -230,7 +233,7 @@ fun buildDialbirdTypography(
     val useSystemFont = DialbirdLocales.needsSystemFont(locale)
     val lang = locale.language.lowercase(Locale.ROOT)
     val isTallScript = lang in TALL_SCRIPT_LANGS
-    val displayFont = if (useSystemFont) FontFamily.Default else FontFamily.Serif
+    val displayFont = if (useSystemFont) FontFamily.Default else plexSansFontFamily
     val uiFont = if (useSystemFont) FontFamily.Default else plexSansFontFamily
     val lineHeightScale = when {
         isTallScript -> 1.15f
@@ -258,6 +261,7 @@ fun buildDialbirdTypography(
 
 /** Exposes the theme's loaded Plex Sans [FontFamily] (or null when a system-font locale is active). */
 internal val LocalDialbirdSansFontFamily = staticCompositionLocalOf<FontFamily?> { null }
+val LocalTopNavigation = compositionLocalOf<FocusRequester?> { null }
 
 @Composable
 fun rememberActiveDialbirdLocale(): Locale = rememberDialbirdLocale()
@@ -277,8 +281,6 @@ fun dialbirdTypographyForLocale(
 fun DialbirdAppTheme(
     palette: DialbirdPalette = LocalDialbirdColors.current,
     locale: Locale = rememberActiveDialbirdLocale(),
-    appearance: AppearancePreferences? = null,
-    lowSmear: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val useSystemFont = DialbirdLocales.needsSystemFont(locale)
@@ -293,18 +295,9 @@ fun DialbirdAppTheme(
     } else {
         LayoutDirection.Ltr
     }
-    val modern = appearance?.enabled == true
-    val panel = appearance?.panelFor(palette.isDark) ?: if (palette.isDark) DisplayPanel.OLED else DisplayPanel.LED
-    val colors = displayColors(palette.isDark, panel, lowSmear)
-    val resolved = remember(palette, colors, modern) {
-        if (modern) palette.reimagined(colors) else palette
-    }
-    val colorScheme = remember(resolved) { dialbirdColorScheme(resolved) }
+    val colorScheme = remember(palette) { dialbirdColorScheme(palette) }
     CompositionLocalProvider(
-        LocalDialbirdColors provides resolved,
-        LocalAppearance provides appearance,
-        LocalReimagined provides modern,
-        LocalReimaginedColors provides colors,
+        LocalDialbirdColors provides palette,
         LocalDialbirdLocale provides locale,
         LocalDialbirdSansFontFamily provides plexSans,
         LocalLayoutDirection provides effectiveLayoutDirection,
@@ -320,7 +313,7 @@ fun DialbirdAppTheme(
 /** Unified Dialbird Switch color tokens shared across Settings, Browse, Source Setup & Parental (UI-P2-09). */
 @Composable
 fun dialbirdSwitchColors(): SwitchColors = SwitchDefaults.colors(
-    checkedThumbColor = if (LocalDialbirdColors.current.isDark) Color(0xFF0A110E) else DialbirdInk,
+    checkedThumbColor = DialbirdInk,
     checkedTrackColor = DialbirdGold,
     checkedBorderColor = DialbirdGold,
     uncheckedThumbColor = DialbirdTextMuted,
@@ -398,7 +391,7 @@ fun rememberEpgNowBucketSecState(summaryEpochSec: Long = 0L): State<Long> {
 fun rememberEpgNowBucketSec(summaryEpochSec: Long = 0L): Long =
     rememberEpgNowBucketSecState(summaryEpochSec).value
 
-private val ChannelLogoPlateColor = Color(0xFF161F1C)
+private val ChannelLogoPlateColor = Color(0xFF101923)
 
 internal fun resolveChannelLogoPlateColor(
     colors: DialbirdPalette,

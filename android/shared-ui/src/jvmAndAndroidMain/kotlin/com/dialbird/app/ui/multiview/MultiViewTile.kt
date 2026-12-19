@@ -81,7 +81,6 @@ import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalMotionEnabled
-import com.dialbird.app.ui.theme.LocalReimagined
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.shared.ui.generated.resources.*
@@ -95,11 +94,11 @@ private val MvAudioPillShape = RoundedCornerShape(5.dp)
 private val MvIndexBadgeShape = RoundedCornerShape(4.dp)
 private val MvErrorCardShape = RoundedCornerShape(10.dp)
 private val MvTileBottomScrim = Brush.verticalGradient(
-    listOf(Color.Transparent, Color(0x88080D0B), Color(0xF2070B09)),
+    listOf(Color.Transparent, Color(0x880A1016), Color(0xF20A1016)),
 )
-private val MvAudioBadgeFill = Color(0xCC181409)
+private val MvAudioBadgeFill = Color(0xCC101923)
 private val ModernTileScrim = Brush.verticalGradient(
-    listOf(Color.Transparent, Color(0xBF070A0F), Color(0xFA070A0F)),
+    listOf(Color.Transparent, Color(0xBF0A1016), Color(0xFA0A1016)),
 )
 
 internal data class TileVideoVisualState(
@@ -245,7 +244,7 @@ internal fun MultiViewGridTile(
     modifier: Modifier = Modifier,
 ) {
     val isTv = LocalIsTvDevice.current
-    val modern = LocalReimagined.current
+    val modern = true
     val palette = LocalDialbirdColors.current
     val speakerFill = if (modern) palette.accent else MvAudioBadgeFill
     val speakerInk = if (modern) palette.onAccent else DialbirdAccentText
@@ -418,7 +417,7 @@ internal fun MultiViewGridTile(
                     .align(Alignment.Center)
                     .padding(if (compactInsetError) 4.dp else 8.dp)
                     .clip(MvErrorCardShape)
-                    .background(Color(0xEB0C1110))
+                    .background(Color(0xEC0A1016))
                     .border(1.dp, DialbirdRose, MvErrorCardShape)
                     .padding(if (compactInsetError) 6.dp else 10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -478,10 +477,10 @@ internal fun MultiViewGridTile(
                 Box(
                     modifier = Modifier
                         .clip(MvIndexBadgeShape)
-                        .background(if (modern) palette.overlayCard else if (pipActive) MvAudioBadgeFill else Color(0xAA0C1110))
+                        .background(if (pipActive) palette.overlayCard else Color(0xAA0A1016))
                         .border(
                             1.dp,
-                            if (isAudioPlaying) DialbirdAccentText.copy(alpha = 0.78f) else Color(0x47A5B2AA),
+                            if (isAudioPlaying) DialbirdAccentText.copy(alpha = 0.78f) else Color(0x665E7790),
                             MvIndexBadgeShape,
                         )
                         .padding(horizontal = 5.dp, vertical = 1.dp),
@@ -489,7 +488,7 @@ internal fun MultiViewGridTile(
                 ) {
                     Text(
                         text = "${tileIndex + 1}",
-                        color = if (isAudioPlaying) DialbirdAccentText else Color(0xFFD5DCD6),
+                        color = if (isAudioPlaying) DialbirdAccentText else Color(0xFFD6E2EE),
                         style = TabularTextStyle,
                         fontSize = if (modern && isTv && !isPipSecondary) 12.sp else 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -499,9 +498,8 @@ internal fun MultiViewGridTile(
                     text = channel.title,
                     modifier = Modifier.weight(1f),
                     color = when {
-                        modern -> palette.overlayText
-                        isAudioPlaying || isFocusedTile -> Color(0xFFEAE7DE)
-                        else -> Color(0xC8E6E3DA)
+                        isAudioPlaying || isFocusedTile -> palette.overlayText
+                        else -> palette.overlayText.copy(alpha = 0.80f)
                     },
                     fontSize = if (modern && isTv && !isPipSecondary) 15.sp else 13.sp,
                     fontWeight = if (isAudioPlaying || isFocusedTile) FontWeight.Bold else FontWeight.SemiBold,

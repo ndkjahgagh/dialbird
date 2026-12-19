@@ -16,7 +16,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.runComposeUiTest
 import com.dialbird.app.plex.PlexHomeUser
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.vod.PlexHomePinDialog
@@ -43,7 +43,7 @@ class PlexPinFocusTest {
     @Composable
     private fun Prompt(tv: Boolean, local: Boolean = false) {
         CompositionLocalProvider(LocalIsTvDevice provides tv) {
-            DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                 ProvidePlatformBackHost {
                     if (local) {
                         ProfilePinPromptDialog(

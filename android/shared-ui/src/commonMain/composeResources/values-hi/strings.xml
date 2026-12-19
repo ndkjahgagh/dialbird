@@ -186,9 +186,6 @@
     <string name="nav_reminder_tune_now">अभी ट्यून करें</string>
 
     <!-- Theme Modes -->
-    <string name="theme_clubhouse_light">क्लबहाउस लाइट</string>
-    <string name="theme_dark_oled">ब्रॉडकास्ट डार्क (OLED)</string>
-    <string name="theme_dark_charcoal">चारकोल डार्क (कम स्मियर)</string>
     <string name="theme_follow_system">सिस्टम के अनुसार</string>
     <string name="theme_scheduled">निर्धारित लाइट / OLED डार्क</string>
 
@@ -1850,7 +1847,6 @@
     <string name="nav_sports">खेल</string>
     <string name="home_on_now">अभी लाइव</string>
     <string name="home_on_now_favorites">अभी लाइव · पसंदीदा</string>
-    <string name="theme_daylight_tv">हल्की थीम</string>
     <string name="sports_add_multiview">सुझाया गया फ़ीड मल्टी-व्यू में जोड़ें</string>
     <string name="sports_multiview_full">मल्टी-व्यू भरा है। पहले कोई चैनल हटाएँ।</string>
     <string name="common_vs">बनाम</string>

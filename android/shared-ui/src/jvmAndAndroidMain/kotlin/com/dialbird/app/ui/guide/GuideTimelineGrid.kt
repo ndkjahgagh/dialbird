@@ -127,8 +127,6 @@ import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalDialbirdColors
-import com.dialbird.app.ui.theme.LocalReimagined
-import com.dialbird.app.ui.theme.LocalReimaginedColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.formatEpochClock
@@ -313,7 +311,7 @@ internal fun VirtualizedTimelineEpgView(
 ) = BoxWithConstraints(Modifier.fillMaxSize()) {
     // Keep time labels readable as the navigation rail and window width change.
     var windowStepOffset by windowStep
-    val design = if (LocalReimagined.current) LocalReimaginedColors.current else null
+    val palette = LocalDialbirdColors.current
     val previewEnabled = state.previewInGuide && !compactGuide
     // D-58: slots align to local :00/:30 in the guide's active zone (not UTC half-hours).
     val guideZoneId = remember(activeTimeZone) { activeTimeZone.toZoneId() }
@@ -516,7 +514,7 @@ internal fun VirtualizedTimelineEpgView(
             }
     }
 
-    val tightTvGrid = design != null && state.isTvDevice
+    val tightTvGrid = state.isTvDevice
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(if (tightTvGrid) 3.dp else 8.dp)) {
         // Spotlight Banner + Preview-in-Guide (slot 0 state isolated inside GuideSpotlightBanner leaf)
         val activePreview = remember(state.guidePreviewChannelId, channelEntriesById) {
@@ -573,7 +571,7 @@ internal fun VirtualizedTimelineEpgView(
         ) || (previewAllowed && state.guidePreviewChannelId != null)
         // Keep the focused program above the list when returning from compact mode.
         // A lazy header would remain above the retained first visible channel.
-        val showPinnedSpotlight = (design != null && !isPhoneCompact && !compactGuide) ||
+        val showPinnedSpotlight = (!isPhoneCompact && !compactGuide) ||
             shouldShowPinnedGuideSpotlight(
                 isPhoneCompact = isPhoneCompact,
                 previewInGuide = previewEnabled,
@@ -702,19 +700,19 @@ internal fun VirtualizedTimelineEpgView(
         }
 
         // Virtualized Time Header Row
-        val headerDividerColor = if (design != null) Color.Transparent else DialbirdCardDivider
-        val headerNowAccent = design?.action ?: DialbirdGold
-        val headerPlayheadColor = design?.focus ?: DialbirdRose
+        val headerDividerColor = Color.Transparent
+        val headerNowAccent = palette.accent
+        val headerPlayheadColor = palette.focusRing
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(GuideTimeHeaderShape)
-                .background(design?.canvas ?: DialbirdDrawerBlack)
+                .background(palette.canvas)
                 .border(1.dp, headerDividerColor, GuideTimeHeaderShape),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
-                modifier = Modifier.width(channelColWidth).padding(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier.width(channelColWidth).padding(horizontal = 12.dp, vertical = if (state.isTvDevice) 4.dp else 8.dp),
             ) {
                 Text(stringResource(Res.string.guide_column_channel), color = DialbirdTextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
@@ -727,12 +725,17 @@ internal fun VirtualizedTimelineEpgView(
                             val curNow = nowSecState.value
                             val frac = ((curNow - windowStartSec).toFloat() / (windowEndSec - windowStartSec).toFloat()).coerceIn(0f, 1f)
                             val tickX = if (isRtl) size.width * (1f - frac) else size.width * frac
-                            val tickH = 5.dp.toPx()
+                            val tickH = 7.dp.toPx()
                             drawLine(
                                 color = headerPlayheadColor,
                                 start = Offset(tickX, size.height - tickH),
                                 end = Offset(tickX, size.height),
-                                strokeWidth = 2.dp.toPx(),
+                                strokeWidth = 2.5.dp.toPx(),
+                            )
+                            drawCircle(
+                                color = headerPlayheadColor,
+                                radius = 3.5.dp.toPx(),
+                                center = Offset(tickX, size.height - tickH),
                             )
                         }
                     },
@@ -752,14 +755,14 @@ internal fun VirtualizedTimelineEpgView(
                                     drawRect(headerNowAccent, Offset(0f, size.height - barH), Size(size.width, barH))
                                 }
                             }
-                            .padding(horizontal = 8.dp, vertical = if (state.isTvDevice) 5.dp else 8.dp),
+                            .padding(horizontal = 8.dp, vertical = if (state.isTvDevice) 3.dp else 8.dp),
                     ) {
                         Text(
                             text = formatEpochClock(slotSec, activeTimeZone, state.use24HourTime, activeLocale),
                             modifier = Modifier.semantics { if (isNowSlot) stateDescription = currentSlotDesc },
-                            color = if (isNowSlot) DialbirdAccentText else DialbirdTextMuted,
+                            color = if (isNowSlot) palette.accentText else palette.textMuted,
                             style = TabularTextStyle,
-                            fontSize = if (design != null) 13.sp else 11.sp,
+                            fontSize = 13.sp,
                             fontWeight = if (isNowSlot) FontWeight.Bold else FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -881,6 +884,44 @@ internal fun VirtualizedTimelineEpgView(
                     }
                 },
         ) {
+            // Isolated Current-Time Playhead Canvas rendered BEHIND opaque program cells
+            // so it guides the eye through row gutters without cutting through program titles.
+            if (slotFloorSec in windowStartSec until windowEndSec) {
+                val colOffset = channelColWidth
+                val nowLineColor = palette.focusRing.copy(alpha = 0.72f)
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val currentNowSec = nowSecState.value
+                    val frac = (currentNowSec - windowStartSec).toFloat() / (windowEndSec - windowStartSec).toFloat()
+                    val colPx = colOffset.toPx()
+                    val timelinePx = if (isPhoneCompact) gridWidth.toPx() else (size.width - colPx).coerceAtLeast(1f)
+                    val panPx = if (isPhoneCompact) pan.value else 0
+                    val x = if (isRtl) {
+                        (size.width - colPx) - timelinePx * frac + panPx
+                    } else {
+                        colPx + timelinePx * frac - panPx
+                    }
+                    val visibleInTimeline = if (isRtl) {
+                        x >= 0f && x <= (size.width - colPx)
+                    } else {
+                        x >= colPx && x <= size.width
+                    }
+                    if (!visibleInTimeline) return@Canvas
+                    val visibleItems = listState.layoutInfo.visibleItemsInfo
+                    val firstChannelRow = visibleItems.firstOrNull { it.key != "guide_spotlight_header" } ?: return@Canvas
+                    val startY = firstChannelRow.offset.toFloat().coerceIn(0f, size.height)
+                    val endY = (visibleItems.lastOrNull()?.let { it.offset + it.size } ?: 0)
+                        .toFloat()
+                        .coerceIn(startY, size.height)
+                    if (endY <= startY) return@Canvas
+                    drawLine(
+                        color = nowLineColor,
+                        start = Offset(x, startY),
+                        end = Offset(x, endY),
+                        strokeWidth = 2.dp.toPx(),
+                    )
+                }
+            }
+
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -1062,48 +1103,6 @@ internal fun VirtualizedTimelineEpgView(
                         onOpenProgramDetail = { prog, focus -> onOpenProgramDetail(ch, prog, focus) },
                         onLongClickChannel = { onChannelLongClick(ch) },
                     )
-                }
-            }
-
-            // Isolated Current-Time Red Line Canvas (no grid recompose on time tick!)
-            if (slotFloorSec in windowStartSec until windowEndSec) {
-                val colOffset = channelColWidth
-                val nowDotColor = design?.focus ?: DialbirdRose
-                val nowLineColor = nowDotColor.copy(alpha = 0.85f)
-                val canvasBg = DialbirdObsidian
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val currentNowSec = nowSecState.value
-                    val frac = (currentNowSec - windowStartSec).toFloat() / (windowEndSec - windowStartSec).toFloat()
-                    val colPx = colOffset.toPx()
-                    val timelinePx = if (isPhoneCompact) gridWidth.toPx() else (size.width - colPx).coerceAtLeast(1f)
-                    val panPx = if (isPhoneCompact) pan.value else 0
-                    val x = if (isRtl) {
-                        (size.width - colPx) - timelinePx * frac + panPx
-                    } else {
-                        colPx + timelinePx * frac - panPx
-                    }
-                    val visibleInTimeline = if (isRtl) {
-                        x >= 0f && x <= (size.width - colPx)
-                    } else {
-                        x >= colPx && x <= size.width
-                    }
-                    if (!visibleInTimeline) return@Canvas
-                    val visibleItems = listState.layoutInfo.visibleItemsInfo
-                    val firstChannelRow = visibleItems.firstOrNull { it.key != "guide_spotlight_header" } ?: return@Canvas
-                    val startY = firstChannelRow.offset.toFloat().coerceIn(0f, size.height)
-                    val endY = (visibleItems.lastOrNull()?.let { it.offset + it.size } ?: 0)
-                        .toFloat()
-                        .coerceIn(startY, size.height)
-                    if (endY <= startY) return@Canvas
-                    drawLine(
-                        color = nowLineColor,
-                        start = Offset(x, startY),
-                        end = Offset(x, endY),
-                        strokeWidth = 1.75.dp.toPx(),
-                    )
-                    val capCenter = Offset(x, (startY + 2.5.dp.toPx()).coerceAtMost(endY))
-                    drawCircle(color = canvasBg, radius = 4.5.dp.toPx(), center = capCenter)
-                    drawCircle(color = nowDotColor, radius = 3.dp.toPx(), center = capCenter)
                 }
             }
         }
@@ -1305,7 +1304,7 @@ private fun TimelineChannelRowVirtualized(
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val isTv = LocalIsTvDevice.current
     val titleLineHeight = if (isTallScript) 18.sp else 16.sp
-    val designedGrid = LocalReimagined.current && pan == null
+    val designedGrid = pan == null
     // UI-P1-07: Scale EPG row height proportionally with fontScale so 1.5x-2.0x text never clips.
     val fontScale = LocalDensity.current.fontScale.coerceIn(1f, 1.55f)
     val rowHeight = if (pan != null) {
@@ -1313,16 +1312,10 @@ private fun TimelineChannelRowVirtualized(
             (titleLineHeight.toDp() * 2 + 14.sp.toDp() + 22.dp).coerceAtLeast(((if (isTallScript) 72 else 66) * fontScale).dp)
         }
     } else {
-        val baseHeight = if (designedGrid && isTv) {
+        val baseHeight = if (isTv) {
             (if (compactGuide) 38 else 40) + (if (isTallScript) 8 else 0)
-        } else if (designedGrid) {
-            (if (compactGuide) 48 else 56) + (if (isTallScript) 8 else 0)
-        } else if (isTv) {
-            if (isTallScript) 58 else 44
-        } else if (isTallScript) {
-            64
         } else {
-            58
+            (if (compactGuide) 48 else 56) + (if (isTallScript) 8 else 0)
         }
         (baseHeight * fontScale).dp
     }
@@ -1459,13 +1452,16 @@ private fun TimelineChannelRowVirtualized(
                                     fontWeight = FontWeight.SemiBold,
                                 )
                             } else if (channel.heightPx > 0) {
-                                Text(
-                                    text = ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier),
-                                    color = DialbirdAccentText,
-                                    style = TabularTextStyle,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
+                                val qualityBadge = ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier)
+                                if (qualityBadge != "HD") {
+                                    Text(
+                                        text = qualityBadge,
+                                        color = DialbirdAccentText,
+                                        style = TabularTextStyle,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
                             }
                             if (channel.hasCatchup) {
                                 Text(stringResource(Res.string.guide_catchup_badge), color = DialbirdLiveGreen, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
@@ -1669,27 +1665,20 @@ private fun TimelineProgramCell(
     val indication = LocalIndication.current
     val palette = LocalDialbirdColors.current
     val isTv = LocalIsTvDevice.current
-    val design = if (LocalReimagined.current) LocalReimaginedColors.current else null
 
     val bg = when {
-        design != null && focused -> design.action.copy(alpha = 0.16f).compositeOver(design.card)
-        design != null && isLive -> design.text.copy(alpha = 0.10f).compositeOver(design.card)
-        design != null -> if (isPastUnplayable) design.card.copy(alpha = 0.62f) else design.card
         focused -> palette.cardFocused
-        isLive -> palette.cardFocused
-        isPastCatchup -> palette.card
-        isPastUnplayable -> palette.card.copy(alpha = 0.62f)
+        isLive -> palette.accent.copy(alpha = if (palette.isDark) 0.11f else 0.08f).compositeOver(palette.card)
+        isPastUnplayable -> palette.card.copy(alpha = 0.62f).compositeOver(palette.canvas)
         else -> palette.card
     }
     val catchupWash = if (!focused && isPastCatchup) palette.liveGreen.copy(alpha = 0.09f) else Color.Transparent
     val borderColor = when {
-        focused -> design?.focus ?: palette.focusRing
-        design != null && !isPastCatchup -> Color.Transparent
-        isLive -> palette.accent.copy(alpha = 0.55f)
-        isPastCatchup -> palette.liveGreen.copy(alpha = 0.40f)
-        else -> palette.cardDivider
+        focused -> palette.focusRing
+        !isPastCatchup -> Color.Transparent
+        else -> palette.liveGreen.copy(alpha = 0.40f)
     }
-    val liveRailColor = design?.action ?: palette.accent
+    val liveRailColor = palette.accent
     val liveTrackColor = palette.cardDivider.copy(alpha = 0.7f)
     val liveNowState = if (isLive && programEndSec > programStartSec) nowSecState else null
     Box(
@@ -1709,7 +1698,7 @@ private fun TimelineProgramCell(
             .drawWithCache {
                 val sw = if (focused) 2.5.dp.toPx() else 1.dp.toPx()
                 val half = sw / 2f
-                val r = 6.dp.toPx()
+                val r = 8.dp.toPx()
                 val cr = CornerRadius(r, r)
                 val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
                 val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
@@ -1829,8 +1818,8 @@ private fun TimelineProgramCell(
             .padding(
                 start = if (isLive) 9.dp else 7.dp,
                 end = 7.dp,
-                top = if (isTv && design != null) 1.dp else if (isTv) 3.dp else 5.dp,
-                bottom = if (isTv && design != null) 2.dp else if (isTv) 4.dp else if (liveNowState != null) 7.dp else 5.dp,
+                top = if (isTv) 1.dp else 5.dp,
+                bottom = if (isTv) 2.dp else if (liveNowState != null) 7.dp else 5.dp,
             ),
         contentAlignment = Alignment.CenterStart,
     ) {
@@ -1845,7 +1834,7 @@ private fun TimelineProgramCell(
                     size = 13.dp,
                 )
             }
-            val remaining = if (showTimeLeft && liveNowState != null) {
+            val remaining = if (focused && showTimeLeft && liveNowState != null) {
                 remember(liveNowState, programEndSec) {
                     derivedStateOf { ((programEndSec - liveNowState.value + 59L) / 60L).coerceAtLeast(0L) }
                 }.value
@@ -1853,22 +1842,17 @@ private fun TimelineProgramCell(
             Column {
                 Text(
                     text = title,
-                    color = when {
-                        design != null -> if (!focused && isPastUnplayable) design.secondary else design.text
-                        focused || isLive -> DialbirdWhite
-                        isPastUnplayable -> DialbirdTextSubtle
-                        else -> DialbirdTextMuted
-                    },
-                    fontSize = if (design != null) 13.sp else 12.sp,
-                    lineHeight = if (isTallScript) 17.sp else if (isTv && design == null) 14.sp else 15.sp,
+                    color = if (!focused && isPastUnplayable) palette.textMuted else palette.textPrimary,
+                    fontSize = 13.sp,
+                    lineHeight = if (isTallScript) 17.sp else 15.sp,
                     fontWeight = if (isLive || focused) FontWeight.Bold else FontWeight.Medium,
-                    maxLines = if (remaining > 0) 1 else 2,
+                    maxLines = if (isTv || remaining > 0) 1 else 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (design != null && remaining > 0L) {
+                if (remaining > 0L) {
                     Text(
                         text = stringResource(Res.string.library_minutes_left, remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()),
-                        color = design.secondary,
+                        color = palette.textMuted,
                         fontSize = 11.sp,
                         lineHeight = 14.sp,
                         maxLines = 1,

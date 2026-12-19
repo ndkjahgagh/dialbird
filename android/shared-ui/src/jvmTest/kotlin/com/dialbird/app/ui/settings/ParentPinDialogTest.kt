@@ -39,7 +39,7 @@ import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.ProvidePlatformBackHost
 import com.dialbird.app.ui.dialbirdRepeatCount
 import com.dialbird.app.ui.resetJvmKeyRepeatState
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.vm.core.EspnFetcher
@@ -99,7 +99,7 @@ class ParentPinDialogTest {
                     LocalIsTvDevice provides true,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             ParentPinDialog(store = store, create = true) { dismissals++ }
                         }
@@ -147,7 +147,7 @@ class ParentPinDialogTest {
                     LocalIsTvDevice provides true,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             ParentPinDialog(store = store, create = true) {}
                         }
@@ -231,7 +231,7 @@ class ParentPinDialogTest {
                     LocalIsTvDevice provides false,
                     LocalDialbirdPlatformUi provides fakeBridge,
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             ParentPinDialog(store = store, create = false) { dismissals++ }
                         }

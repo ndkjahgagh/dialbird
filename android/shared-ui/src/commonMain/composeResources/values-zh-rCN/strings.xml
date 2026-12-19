@@ -163,9 +163,6 @@
     <string name="nav_reminder_tune_now">立即观看</string>
 
     <!-- Theme Modes -->
-    <string name="theme_clubhouse_light">俱乐部浅色</string>
-    <string name="theme_dark_oled">演播纯黑 (OLED)</string>
-    <string name="theme_dark_charcoal">炭灰暗色（低拖影）</string>
     <string name="theme_follow_system">跟随系统</string>
     <string name="theme_scheduled">定时切换浅色 / OLED 纯黑</string>
 
@@ -1823,7 +1820,6 @@
     <string name="nav_sports">体育</string>
     <string name="home_on_now">正在播出</string>
     <string name="home_on_now_favorites">正在播出 · 收藏</string>
-    <string name="theme_daylight_tv">日光浅色</string>
     <string name="sports_add_multiview">将推荐信号添加到多画面</string>
     <string name="sports_multiview_full">多画面已满。请先移除一个频道。</string>
     <string name="common_vs">对</string>

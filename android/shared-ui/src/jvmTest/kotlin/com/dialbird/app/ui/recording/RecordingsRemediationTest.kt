@@ -69,7 +69,7 @@ import com.dialbird.app.ui.SavedRecordingPlaybackState
 import com.dialbird.app.ui.SavedRecordingPlayerFactory
 import com.dialbird.app.ui.resetJvmKeyRepeatState
 import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.HybridTvOledPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.EspnFetcher
@@ -489,7 +489,7 @@ class RecordingsRemediationTest {
                     LocalIsTvDevice provides false,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(900.dp, 700.dp)) {
                             RecordDialog(
                                 channel = ch,
@@ -604,7 +604,7 @@ class RecordingsRemediationTest {
                     LocalDialbirdPlatformUi provides bridge,
                     LocalSavedRecordingPlayerFactory provides factory,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(1280.dp, 720.dp)) {
                             SavedPlayer(
                                 item = rec,
@@ -704,7 +704,7 @@ class RecordingsRemediationTest {
                     LocalSavedRecordingPlayerFactory provides factory,
                     LocalPlatformSavedVideoSurface provides countingSurface,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(1280.dp, 720.dp)) {
                             SavedPlayer(
                                 item = rec,
@@ -805,7 +805,7 @@ class RecordingsRemediationTest {
                     LocalDialbirdPlatformUi provides bridge,
                     LocalSavedRecordingPlayerFactory provides factory,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(1280.dp, 720.dp)) {
                             SavedPlayer(
                                 item = rec,
@@ -899,7 +899,7 @@ class RecordingsRemediationTest {
                     LocalDialbirdPlatformUi provides bridge,
                     LocalSavedRecordingPlayerFactory provides factory,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(1280.dp, 720.dp)) {
                             SavedPlayer(
                                 item = currentItem,
@@ -1000,7 +1000,7 @@ class RecordingsRemediationTest {
                     LocalIsTvDevice provides false,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(900.dp, 700.dp)) {
                             RecordDialog(
                                 channel = ch,

@@ -71,7 +71,7 @@ import com.dialbird.app.ui.isDpadRightKey
 import com.dialbird.app.ui.isDpadUpKey
 import com.dialbird.app.ui.isVolumeKey
 import com.dialbird.app.ui.rememberPlatformFoldingState
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdCardDivider
@@ -85,7 +85,6 @@ import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdShapeControl
 import com.dialbird.app.ui.theme.DialbirdShimmerBox
 import com.dialbird.app.ui.theme.LocalDialbirdColors
-import com.dialbird.app.ui.theme.LocalReimagined
 import com.dialbird.app.ui.player.rememberVideoPalette
 import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
 import com.dialbird.shared.ui.generated.resources.*
@@ -100,13 +99,13 @@ import kotlin.math.roundToInt
 
 private val MvToolbarShapeTv = RoundedCornerShape(12.dp)
 private val MvToolbarGroupShape = RoundedCornerShape(10.dp)
-private val MvHudBackdrop = Color(0xE80A0F0D)
-private val MvHudBorder = Color(0x47A5B2AA)
-private val MvHudDivider = Color(0x38A5B2AA)
+private val MvHudBackdrop = Color(0xEC0A1016)
+private val MvHudBorder = Color(0x665E7790)
+private val MvHudDivider = Color(0x4D5E7790)
 private val MvHudFadeLeft = Brush.horizontalGradient(listOf(MvHudBackdrop, Color.Transparent))
 private val MvHudFadeRight = Brush.horizontalGradient(listOf(Color.Transparent, MvHudBackdrop))
-private val MvNoticeBackdrop = Color(0x24E5A00D)
-private val MvNoticeBorder = Color(0x55E5A00D)
+private val MvNoticeBackdrop = Color(0x24FBBF24)
+private val MvNoticeBorder = Color(0x55FBBF24)
 
 private class MultiViewBookkeepingState(
     var prevHasTiles: Boolean,
@@ -162,10 +161,10 @@ fun MultiViewScreen(
     val fold = rememberPlatformFoldingState()?.takeIf { it.isSeparating }
     val budget = state.multiViewBudget
     val mv = state.multiView
-    val modern = LocalReimagined.current
-    val videoPalette = rememberVideoPalette(BroadcastOledDarkPalette)
-    val toolbarFill = if (modern) videoPalette.overlayCard else MvHudBackdrop
-    val toolbarBorder = if (modern) videoPalette.overlayBorder else MvHudBorder
+    val modern = true
+    val videoPalette = rememberVideoPalette(CinemaGlassDarkPalette)
+    val toolbarFill = videoPalette.overlayCard
+    val toolbarBorder = videoPalette.overlayBorder
     var showChannelPicker by remember { mutableStateOf(false) }
     var showPresetsDialog by remember { mutableStateOf(false) }
     var swapTargetTileIndex by remember { mutableStateOf<Int?>(null) }
@@ -657,8 +656,8 @@ fun MultiViewScreen(
                                             modifier = Modifier
                                                 .selectableGroup()
                                                 .clip(MvToolbarGroupShape)
-                                                .background(if (modern) videoPalette.canvas else Color(0x9E0E1512))
-                                                .border(1.dp, if (modern) videoPalette.cardDivider else Color(0x30A5B2AA), MvToolbarGroupShape)
+                                                .background(videoPalette.canvas)
+                                                .border(1.dp, videoPalette.cardDivider, MvToolbarGroupShape)
                                                 .padding(4.dp),
                                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                                         ) {
@@ -803,7 +802,7 @@ fun MultiViewScreen(
                                 ) {
                                     Text(
                                         text = mv.statusNotice,
-                                        color = Color(0xFFF6DCAD),
+                                        color = Color(0xFFFDE68A),
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     )

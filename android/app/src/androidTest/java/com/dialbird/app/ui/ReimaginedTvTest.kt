@@ -39,14 +39,11 @@ import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.ui.theme.AppThemeMode
-import com.dialbird.app.ui.theme.AppearancePreferences
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
-import com.dialbird.app.ui.theme.ClubhouseLightPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassLightPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.DisplayPanel
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
-import com.dialbird.app.ui.theme.rememberAppearance
 import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
@@ -72,7 +69,6 @@ class ReimaginedTvTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var db: DialbirdDatabase
     private lateinit var store: DialbirdStore
-    private lateinit var appearance: AppearancePreferences
     private var canvas = Color.Unspecified
     private var releases = 0
     private val engine = object : PlaybackEngine {
@@ -156,15 +152,13 @@ class ReimaginedTvTest {
             val input = LocalInputModeManager.current
             LaunchedEffect(input) { input.requestInputMode(InputMode.Keyboard) }
             val state by store.uiState.collectAsState()
-            val options = rememberAppearance(store.prefs, preview = true)
             CompositionLocalProvider(LocalIsTvDevice provides true) {
                 DialbirdAppTheme(
-                    palette = if (state.themeMode == AppThemeMode.LIGHT) ClubhouseLightPalette else BroadcastOledDarkPalette,
+                    palette = if (state.themeMode == AppThemeMode.LIGHT) CinemaGlassLightPalette else CinemaGlassDarkPalette,
                     locale = Locale.ENGLISH,
-                    appearance = options,
                 ) {
                     val colors = LocalDialbirdColors.current
-                    SideEffect { appearance = options; canvas = colors.canvas }
+                    SideEffect { canvas = colors.canvas }
                     androidx.compose.material3.Surface(color = colors.canvas) {
                         DialbirdRootApp(viewModel = store)
                     }
@@ -255,29 +249,16 @@ class ReimaginedTvTest {
     }
 
     @Test
-    fun appearanceSwitchesLightAndClassicWithoutChangingSection() {
+    fun appearanceSwitchesBetweenOledDarkAndLightWithoutChangingSection() {
         assertEquals(Color.Black, canvas)
-        compose.runOnUiThread { appearance.choosePanel(DisplayPanel.LED) }
-        compose.waitForIdle()
-        assertEquals(Color(0xFF10151D), canvas)
         compose.onNode(hasContentDescription("Light")).requestFocus()
         press(KeyEvent.KEYCODE_DPAD_CENTER)
         compose.onNode(hasContentDescription("Dark")).assertIsDisplayed()
         assertEquals(AppThemeMode.LIGHT, store.uiState.value.themeMode)
-        assertEquals(Color(0xFFF4F6F8), canvas)
+        assertEquals(Color(0xFFE2E8EE), canvas)
         capture("light")
         press(KeyEvent.KEYCODE_DPAD_RIGHT)
         compose.onNode(hasContentDescription("Settings")).assertIsFocused()
-        assertEquals(NavSection.HOME, store.uiState.value.activeSection)
-        compose.runOnUiThread { appearance.chooseLayout(false) }
-        compose.waitForIdle()
-        tab("Live TV").assertDoesNotExist()
-        compose.onNode(hasText("Guide") or hasContentDescription("Guide")).assertIsDisplayed()
-        compose.runOnUiThread { appearance.chooseLayout(true) }
-        compose.waitForIdle()
-        tab("Home").assertIsSelected()
-        tab("Live TV").assertIsDisplayed()
-        assertEquals(Color(0xFFF4F6F8), canvas)
         assertEquals(NavSection.HOME, store.uiState.value.activeSection)
     }
 

@@ -397,9 +397,8 @@ fun SportsSubTab.shortLabelRes(): StringResource = when (this) {
 }
 
 fun AppThemeMode.labelRes(): StringResource = when (this) {
-    AppThemeMode.LIGHT -> Res.string.theme_clubhouse_light
-    AppThemeMode.DARK_OLED -> Res.string.theme_dark_oled
-    AppThemeMode.DARK_CHARCOAL -> Res.string.theme_dark_charcoal
+    AppThemeMode.LIGHT -> Res.string.re_ui_light
+    AppThemeMode.DARK_OLED -> Res.string.re_ui_dark
     AppThemeMode.SYSTEM -> Res.string.theme_follow_system
     AppThemeMode.SCHEDULED -> Res.string.theme_scheduled
 }

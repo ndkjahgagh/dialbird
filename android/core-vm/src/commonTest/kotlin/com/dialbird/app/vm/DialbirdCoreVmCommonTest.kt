@@ -31,8 +31,8 @@ class DialbirdCoreVmCommonTest {
         assertFalse(CountryChannelFilter.matches(usChannel, cfg))
         assertTrue(CountryChannelFilter.matches(ukChannel, cfg))
         assertTrue(CountryChannelFilter.matches(untaggedChannel, cfg))
-        assertFalse(DialbirdPaletteTokens.HybridTvDaylight.isDark)
-        assertTrue(DialbirdPaletteTokens.HybridTvOled.isDark)
+        assertFalse(DialbirdPaletteTokens.CinemaGlassLight.isDark)
+        assertTrue(DialbirdPaletteTokens.CinemaGlassDark.isDark)
     }
 
     @Test

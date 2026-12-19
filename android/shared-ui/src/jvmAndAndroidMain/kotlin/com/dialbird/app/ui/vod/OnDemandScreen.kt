@@ -56,8 +56,7 @@ import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdInfoCard
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdWhite
-import com.dialbird.app.ui.theme.LocalReimagined
-import com.dialbird.app.ui.theme.LocalReimaginedColors
+import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.app.vm.core.jellyfinServerHttpOrigin
 import com.dialbird.app.vod.VodKind
@@ -69,7 +68,7 @@ import org.jetbrains.compose.resources.stringResource
 internal val VodBannerShape = RoundedCornerShape(10.dp)
 internal val VodRatingBadgeShape = RoundedCornerShape(6.dp)
 internal val VodHeroPosterShape = RoundedCornerShape(10.dp)
-internal val VodScrimBadgeFill = Color(0xD40A110E)
+internal val VodScrimBadgeFill = Color(0xD40A1016)
 internal val VodScrimRatingGold = Color(0xFFF3C969)
 internal val VodScrimProgressGreen = Color(0xFF4ADE80)
 internal val VodScrimTrack = Color(0x88000000)
@@ -244,7 +243,7 @@ fun OnDemandScreen(
         if (showJellyfin) artworkHost.getOrCreateJellyfinImageLoader(jfOrigin) else null
     }
     val defaultImageLoader = remember(artworkHost) { artworkHost.defaultImageLoader() }
-    val design = if (LocalReimagined.current) LocalReimaginedColors.current else null
+    val palette = LocalDialbirdColors.current
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -264,10 +263,10 @@ fun OnDemandScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (design != null && !isPhoneCompact) {
+            if (!isPhoneCompact) {
                 Text(
                     text = stringResource(Res.string.vod_library_heading),
-                    color = design.text,
+                    color = palette.textPrimary,
                     fontSize = if (state.isTvDevice) 25.sp else 27.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -292,7 +291,7 @@ fun OnDemandScreen(
                             val service = stringResource(Res.string.plex_label)
                             val server = state.plex.serverName.ifBlank { service }
                             DialbirdActionPill(
-                                label = if (design != null && !server.contains(service, true)) "$service · $server" else server,
+                                label = if (!server.contains(service, true)) "$service · $server" else server,
                                 selected = !downloadsTabSelected && !watchlistTabSelected && activeKey == "plex",
                                 accentTint = DialbirdGold,
                                 focusRequester = pillReq,
@@ -316,7 +315,7 @@ fun OnDemandScreen(
                             val service = stringResource(Res.string.jellyfin_label)
                             val server = state.jellyfin.serverName.ifBlank { service }
                             DialbirdActionPill(
-                                label = if (design != null && !server.contains(service, true)) "$service · $server" else server,
+                                label = if (!server.contains(service, true)) "$service · $server" else server,
                                 selected = !downloadsTabSelected && !watchlistTabSelected && activeKey == "jellyfin",
                                 accentTint = DialbirdGold,
                                 focusRequester = pillReq,
@@ -345,6 +344,7 @@ fun OnDemandScreen(
                             onPillFocusChanged = { focused -> if (focused) headerFocusReturn.lastFocusedKey = src.id },
                             modifier = Modifier.focusProperties {
                                 start = if (isFirstSource) (navigationFocusRequester ?: FocusRequester.Cancel) else FocusRequester.Default
+                                if (topNav != null) up = topNav
                                 down = if (hasFocusableBody) bodyEntryRequester else FocusRequester.Default
                             },
                             onClick = {
@@ -368,6 +368,7 @@ fun OnDemandScreen(
                             onPillFocusChanged = { focused -> if (focused) headerFocusReturn.lastFocusedKey = "downloads" },
                             modifier = Modifier.focusProperties {
                                 start = if (totalSources == 0) (navigationFocusRequester ?: FocusRequester.Cancel) else FocusRequester.Default
+                                if (topNav != null) up = topNav
                                 end = if (showWatchlistTab) FocusRequester.Default else refreshRequester
                                 down = if (hasFocusableBody) bodyEntryRequester else FocusRequester.Default
                             },
@@ -388,6 +389,7 @@ fun OnDemandScreen(
                                 focusRequester = pillReq,
                                 onPillFocusChanged = { focused -> if (focused) headerFocusReturn.lastFocusedKey = "watchlist" },
                                 modifier = Modifier.focusProperties {
+                                    if (topNav != null) up = topNav
                                     end = refreshRequester
                                     down = if (hasFocusableBody) bodyEntryRequester else FocusRequester.Default
                                 },

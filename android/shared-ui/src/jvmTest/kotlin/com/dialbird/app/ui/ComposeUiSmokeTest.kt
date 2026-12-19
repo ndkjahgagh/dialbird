@@ -17,7 +17,7 @@ import com.dialbird.app.NavSection
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.HybridTvOledPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.channels
@@ -125,7 +125,7 @@ class ComposeUiSmokeTest {
                     LocalIsTvDevice provides false,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                             WatchNowHomeScreen(
                                 state = st,
@@ -141,7 +141,7 @@ class ComposeUiSmokeTest {
                 onAllNodesWithText("Example News HD", substring = true)
                     .fetchSemanticsNodes().isNotEmpty()
             }
-            onNodeWithText("Example News HD", substring = true).assertIsDisplayed()
+            onAllNodesWithText("Example News HD", substring = true)[0].assertIsDisplayed()
 
             createdStore.selectSection(NavSection.TV_GUIDE)
             setContent {
@@ -150,7 +150,7 @@ class ComposeUiSmokeTest {
                     LocalIsTvDevice provides false,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                             DialbirdRootApp(viewModel = createdStore)
                         }

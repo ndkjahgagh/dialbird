@@ -394,7 +394,7 @@ internal fun SelectableChoiceTile(
         selected -> accentColor
         else -> palette.cardDivider
     }
-    val checkFg = if (accentColor.luminance() > 0.177f) Color(0xFF0A110E) else palette.onAccent
+    val checkFg = if (accentColor.luminance() > 0.177f) Color(0xFF061820) else palette.onAccent
     val interactionSource = remember { MutableInteractionSource() }
     val indication = LocalIndication.current
     Row(

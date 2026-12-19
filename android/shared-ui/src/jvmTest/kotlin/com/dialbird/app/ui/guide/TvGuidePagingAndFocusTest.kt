@@ -50,7 +50,7 @@ import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.collectAsStateMultiplatform
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.vm.core.EspnFetcher
@@ -339,7 +339,7 @@ class TvGuidePagingAndFocusTest {
                     LocalIsTvDevice provides false,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                             TvGuideScreen(
                                 state = st,
@@ -521,7 +521,7 @@ class TvGuidePagingAndFocusTest {
         // Restricted Kids / parental profile: Record, Follow, and Reminder actions must NOT be exposed.
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProgramDetailDialog(
                         channel = channel,
                         program = futureProgram,
@@ -569,7 +569,7 @@ class TvGuidePagingAndFocusTest {
 
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProgramDetailDialog(
                         channel = channel,
                         program = futureProgram,

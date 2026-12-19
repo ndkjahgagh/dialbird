@@ -200,9 +200,6 @@
     <string name="nav_reminder_tune_now">Tune Now</string>
 
     <!-- Theme Modes -->
-    <string name="theme_clubhouse_light">Clubhouse Light</string>
-    <string name="theme_dark_oled">Broadcast Dark (OLED)</string>
-    <string name="theme_dark_charcoal">Charcoal Dark (Low-Smear)</string>
     <string name="theme_follow_system">Follow System</string>
     <string name="theme_scheduled">Scheduled Light / OLED Dark</string>
 
@@ -1864,7 +1861,6 @@
     <string name="nav_sports">Sports</string>
     <string name="home_on_now">On Now</string>
     <string name="home_on_now_favorites">On Now · Favorites</string>
-    <string name="theme_daylight_tv">Daylight Light</string>
     <string name="sports_add_multiview">Add recommended feed to Multi-View</string>
     <string name="sports_multiview_full">Multi-View is full. Remove a channel first.</string>
     <string name="common_vs">vs.</string>

@@ -13,8 +13,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
@@ -48,7 +50,7 @@ import com.dialbird.app.player.PlaybackErrorCode
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
@@ -93,7 +95,10 @@ class OnDemandTvFocusTest {
     }
 
     private fun onRailNode(label: String) =
-        compose.onNode(hasText(label) or hasContentDescription(label))
+        compose.onNode(
+            (hasText(label) or hasContentDescription(label)) and
+                SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab),
+        )
 
     // Episode titles and their action pills are siblings. Verify the action under the
     // expected heading, even when other episodes have identically labelled controls.
@@ -155,7 +160,7 @@ class OnDemandTvFocusTest {
                 vm.finishOnboarding()
             }
             CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
                     DialbirdRootApp(viewModel = vm)
                 }
             }
@@ -233,25 +238,25 @@ class OnDemandTvFocusTest {
     @Test
     fun tabSelectOnDemandKeepsTabFocusAndEntersJellyfinShelvesCleanly() {
         val vm = mountTvRoot(initialSection = NavSection.TV_GUIDE)
-        onRailNode("Guide").requestFocus()
+        onRailNode("Live TV").requestFocus()
         compose.waitForIdle()
-        assertEquals("Guide", focusedText())
+        assertEquals("Live TV", focusedText())
 
-        // Traverse vertical TV navigation rail down until Movies & Shows tab is focused, then select it with DPAD_CENTER.
-        var reachedMoviesShows = false
-        for (step in 1..8) {
-            if (pressKey(KeyEvent.KEYCODE_DPAD_DOWN) == "Movies & Shows") {
-                reachedMoviesShows = true
+        // Traverse horizontal TV top navigation bar right until Library tab is focused, then select it with DPAD_CENTER.
+        var reachedLibrary = false
+        for (step in 1..6) {
+            if (pressKey(KeyEvent.KEYCODE_DPAD_RIGHT) == "Library") {
+                reachedLibrary = true
                 break
             }
         }
-        assertTrue("Expected to reach Movies & Shows tab via DPAD_DOWN", reachedMoviesShows)
+        assertTrue("Expected to reach Library tab via DPAD_RIGHT", reachedLibrary)
         val afterSelect = pressKey(KeyEvent.KEYCODE_DPAD_CENTER)
         assertEquals(NavSection.VOD_LIBRARY, vm.uiState.value.activeSection)
-        assertEquals("Selecting Movies & Shows tab must keep focus on Movies & Shows tab", "Movies & Shows", afterSelect)
+        assertEquals("Selecting Library tab must keep focus on Library tab", "Library", afterSelect)
 
-        // Enter content right: Movies & Shows -> Home Jellyfin -> Home -> Search -> Resume Movie -> NextUp Movie -> Latest Movie
-        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        // Enter content down: Library -> Home Jellyfin -> Home -> Search -> Resume Movie -> NextUp Movie -> Latest Movie
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertTrue("Expected Search bar focus, got: ${focusedText()}", pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
 
@@ -281,7 +286,7 @@ class OnDemandTvFocusTest {
         assertNull("Expected JellyfinDetailDialog to dismiss on BACK", vm.uiState.value.jellyfin.selectedDetailItem)
         assertEquals("Expected focus to restore to the selected Latest card", latestCard, restored)
 
-        // Navigate UP through Home Jellyfin and LEFT back to Movies & Shows tab cleanly.
+        // Navigate UP through Home Jellyfin and back to Library top tab cleanly; LEFT stays clamped.
         val up1 = pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 200L)
         assertTrue("UP#1 must move directly into NextUp shelf, got: $up1", up1.contains("NextUp Movie"))
         val up2 = pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 200L)
@@ -292,19 +297,19 @@ class OnDemandTvFocusTest {
         assertTrue("UP#4 must move into folder view row, got: $up4", up4 in setOf("Home", "Movies", "TV Shows", "Documentaries") || up4.startsWith("Quality:"))
         val up5 = pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 200L)
         assertEquals("UP#5 must move to Home Jellyfin", "Home Jellyfin", up5)
-        val leftFromSource = pressKey(KeyEvent.KEYCODE_DPAD_LEFT, settleMs = 200L)
-        assertEquals("LEFT from Home Jellyfin must return to Movies & Shows rail", "Movies & Shows", leftFromSource)
-        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT, settleMs = 200L))
-        assertEquals("LEFT from Home Jellyfin must return to Movies & Shows rail", "Movies & Shows", pressKey(KeyEvent.KEYCODE_DPAD_LEFT, settleMs = 200L))
+        assertEquals("LEFT from Home Jellyfin must stay clamped", "Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_LEFT, settleMs = 200L))
+        assertEquals("UP from Home Jellyfin must return to Library tab", "Library", pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 200L))
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 200L))
+        assertEquals("UP from Home Jellyfin must return to Library tab", "Library", pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 200L))
     }
 
     @Test
     fun jellyfinBrowseGridDpadNavigationAndSelectionNeverSlingsFocus() {
         val vm = mountTvRoot(initialSection = NavSection.VOD_LIBRARY, selectedViewId = "v_movies")
-        onRailNode("Movies & Shows").requestFocus()
+        onRailNode("Library").requestFocus()
         compose.waitForIdle()
 
-        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         val viewRowFocus = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
         assertTrue("Expected folder view row focus, got: $viewRowFocus", viewRowFocus in setOf("Home", "Movies", "TV Shows", "Documentaries") || viewRowFocus.startsWith("Quality:"))
         assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
@@ -336,23 +341,24 @@ class OnDemandTvFocusTest {
     @Test
     fun multiSourceOnDemandHeaderAndBodyFocusTraversal() {
         mountTvRoot(initialSection = NavSection.VOD_LIBRARY, withXtreamSource = true)
-        onRailNode("Movies & Shows").requestFocus()
+        onRailNode("Library").requestFocus()
         compose.waitForIdle()
 
-        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
-        assertEquals("Movies & Shows", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
-        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        assertEquals("Library", pressKey(KeyEvent.KEYCODE_DPAD_UP))
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
         val poster = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
         assertTrue("Expected Resume poster in multi-source mode, got: $poster", poster.contains("Resume Movie"))
 
-        // Traverse UP back through search -> views -> source switcher -> LEFT to Movies & Shows tab.
+        // Traverse UP back through search -> views -> source switcher -> Library top tab.
         assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_UP).contains("Search titles"))
         val backView = pressKey(KeyEvent.KEYCODE_DPAD_UP)
         assertTrue("Expected view row pill on UP, got: $backView", backView in setOf("Home", "Movies", "TV Shows", "Documentaries") || backView.startsWith("Quality:"))
         assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_UP))
-        assertEquals("Movies & Shows", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        assertEquals("Library", pressKey(KeyEvent.KEYCODE_DPAD_UP))
     }
 
     @Test
@@ -403,9 +409,9 @@ class OnDemandTvFocusTest {
                 serverUrl = "http://127.0.0.1:${server.localPort}",
                 imageTag = "imgtag1",
             )
-            onRailNode("Movies & Shows").requestFocus()
+            onRailNode("Library").requestFocus()
             compose.waitForIdle()
-            assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+            assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
             assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
             assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
             val poster = pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 300L)
@@ -429,7 +435,7 @@ class OnDemandTvFocusTest {
             val inputMode = LocalInputModeManager.current
             LaunchedEffect(inputMode) { inputMode.requestInputMode(InputMode.Keyboard) }
             CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(24.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             for (i in 1..3) {
@@ -489,17 +495,17 @@ class OnDemandTvFocusTest {
         }
         compose.waitForIdle()
 
-        // Header Refresh RIGHT stays on Refresh; LEFT returns across Downloads -> Home Jellyfin -> Movies & Shows rail.
+        // Header Refresh RIGHT stays on Refresh; LEFT returns across Downloads -> Home Jellyfin (clamped at start).
         compose.onNodeWithText("Refresh").requestFocus()
         compose.waitForIdle()
         assertEquals("Refresh", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
         assertEquals("Downloads", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
         assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
-        assertEquals("Movies & Shows", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
-        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        assertEquals("Library", pressKey(KeyEvent.KEYCODE_DPAD_UP))
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
-        assertEquals("Movies & Shows", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
-        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_UP))
         assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertEquals("Movies", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
         val quality = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
@@ -522,9 +528,9 @@ class OnDemandTvFocusTest {
             setUiState(vm) { cur -> cur.copy(jellyfin = cur.jellyfin.copy(selectedViewId = "v_movies")) }
         }
         compose.waitForIdle()
-        onRailNode("Movies & Shows").requestFocus()
+        onRailNode("Library").requestFocus()
         compose.waitForIdle()
-        pressKey(KeyEvent.KEYCODE_DPAD_RIGHT) // Home Jellyfin source row
+        pressKey(KeyEvent.KEYCODE_DPAD_DOWN) // Home Jellyfin source row
         pressKey(KeyEvent.KEYCODE_DPAD_DOWN) // view row
         assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
         val g1 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
@@ -642,9 +648,9 @@ class OnDemandTvFocusTest {
             }
         }
         compose.waitForIdle()
-        onRailNode("Movies & Shows").requestFocus()
+        onRailNode("Library").requestFocus()
         compose.waitForIdle()
-        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
 
         var reachedLib8 = false
@@ -705,12 +711,13 @@ class OnDemandTvFocusTest {
             }
         }
         compose.waitForIdle()
-        onRailNode("Movies & Shows").requestFocus()
+        onRailNode("Library").requestFocus()
         compose.waitForIdle()
 
-        assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
-        assertEquals("Movies & Shows", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
-        assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
+        assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        assertEquals("Library", pressKey(KeyEvent.KEYCODE_DPAD_UP))
+        assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertEquals("Movies", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertEquals("Series", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
         assertTrue("Series->RIGHT must focus Search titles… on single-row TV header, got: ${focusedText()}", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT).contains("Search titles"))
@@ -720,10 +727,9 @@ class OnDemandTvFocusTest {
         assertEquals("Refresh", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
         assertEquals("Downloads", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
         assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
-        assertEquals("Movies & Shows", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
 
         // Movies -> DOWN lands directly on the category row (Action) since Search shares the TV header row (AND-04).
-        assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
         assertEquals("Movies", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertEquals("Action", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertEquals("Drama", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
@@ -780,12 +786,11 @@ class OnDemandTvFocusTest {
             }
         }
         compose.waitForIdle()
-        onRailNode("Guide").requestFocus()
+        onRailNode("Live TV").requestFocus()
         compose.waitForIdle()
-        pressKey(KeyEvent.KEYCODE_DPAD_RIGHT, settleMs = 200L)
-        // Step down into TimelineProgramCell row 1
+        // Step down through filter bar / spotlight into TimelineProgramCell row 1
         var reachedRow1 = false
-        for (i in 1..6) {
+        for (i in 1..8) {
             if (pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 220L).contains("Channel 1")) {
                 reachedRow1 = true
                 break
@@ -832,12 +837,11 @@ class OnDemandTvFocusTest {
             }
         }
         compose.waitForIdle()
-        onRailNode("Guide").requestFocus()
+        onRailNode("Live TV").requestFocus()
         compose.waitForIdle()
-        pressKey(KeyEvent.KEYCODE_DPAD_RIGHT, settleMs = 200L)
 
         var reachedRow1 = false
-        for (i in 1..6) {
+        for (i in 1..8) {
             if (pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 150L).contains("Auto Channel 1")) {
                 reachedRow1 = true
                 break

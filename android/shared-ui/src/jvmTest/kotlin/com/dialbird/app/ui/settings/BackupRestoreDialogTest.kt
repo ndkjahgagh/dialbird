@@ -18,7 +18,7 @@ import com.dialbird.app.ui.DocumentSaveOutcome
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.ProvidePlatformBackHost
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
@@ -58,7 +58,7 @@ class BackupRestoreDialogTest {
                     LocalIsTvDevice provides false,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             BackupRestoreDialog(
                                 onExportBackup = { _, _ -> sanitizedBackupJson },
@@ -104,7 +104,7 @@ class BackupRestoreDialogTest {
                     LocalIsTvDevice provides false,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             BackupRestoreDialog(
                                 onExportBackup = { _, _ -> sanitizedBackupJson },
@@ -182,7 +182,7 @@ class BackupRestoreDialogTest {
                     LocalIsTvDevice provides false,
                     LocalDialbirdPlatformUi provides fakeBridge,
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             BackupRestoreDialog(
                                 onExportBackup = { includeCreds, _ ->

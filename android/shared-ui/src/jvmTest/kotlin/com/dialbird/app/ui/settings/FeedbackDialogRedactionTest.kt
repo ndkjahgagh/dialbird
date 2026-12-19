@@ -16,7 +16,7 @@ import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.ProvidePlatformBackHost
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
@@ -132,7 +132,7 @@ class FeedbackDialogRedactionTest {
                     LocalIsTvDevice provides false,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             FeedbackDialogContent(
                                 onDismiss = {},

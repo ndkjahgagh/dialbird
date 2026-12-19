@@ -26,7 +26,7 @@ private object PlayGeometry {
 
 @Composable
 internal fun PlayBird(modifier: Modifier, description: String? = null) {
-    val tint = LocalReimaginedColors.current.brand
+    val tint = LocalDialbirdColors.current.accent
     Canvas(if (description == null) modifier else modifier.semantics { contentDescription = description }) {
         scale(size.minDimension / 112f, pivot = Offset.Zero) {
             drawPath(PlayGeometry.body, tint)

@@ -58,11 +58,9 @@ import com.dialbird.app.ui.player.PlayerSkipSegmentOverlay
 import com.dialbird.app.ui.player.resolveRecoveryReasonRes
 import com.dialbird.app.ui.player.resolveStatsSubtitleRendererLabel
 import com.dialbird.app.ui.settings.UserSyncSettingsCard
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
-import com.dialbird.app.ui.theme.CharcoalDarkPalette
-import com.dialbird.app.ui.theme.ClubhouseLightPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassLightPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.HybridTvOledPalette
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.resolveChannelLogoPlateColor
 import com.dialbird.shared.ui.generated.resources.Res
@@ -174,21 +172,15 @@ class SharedUiRemediationTest {
 
     @Test
     fun channelLogoPlateColorAdaptsToLightThemeAndDarkOverlays() {
-        val lightPlate = resolveChannelLogoPlateColor(ClubhouseLightPalette, onVideoOverlay = false)
-        assertEquals(ClubhouseLightPalette.pillIdle, lightPlate)
+        val lightPlate = resolveChannelLogoPlateColor(CinemaGlassLightPalette, onVideoOverlay = false)
+        assertEquals(CinemaGlassLightPalette.pillIdle, lightPlate)
         assertNotEquals(Color(0xFF161F1C), lightPlate)
 
-        val oledPlate = resolveChannelLogoPlateColor(BroadcastOledDarkPalette, onVideoOverlay = false)
-        assertEquals(BroadcastOledDarkPalette.pillIdle, oledPlate)
+        val darkPlate = resolveChannelLogoPlateColor(CinemaGlassDarkPalette, onVideoOverlay = false)
+        assertEquals(CinemaGlassDarkPalette.pillIdle, darkPlate)
 
-        val charcoalPlate = resolveChannelLogoPlateColor(CharcoalDarkPalette, onVideoOverlay = false)
-        assertEquals(CharcoalDarkPalette.pillIdle, charcoalPlate)
-
-        val tvOledPlate = resolveChannelLogoPlateColor(HybridTvOledPalette, onVideoOverlay = false)
-        assertEquals(HybridTvOledPalette.pillIdle, tvOledPlate)
-
-        val overlayPlate = resolveChannelLogoPlateColor(ClubhouseLightPalette, onVideoOverlay = true)
-        assertEquals(Color(0xFF161F1C), overlayPlate)
+        val overlayPlate = resolveChannelLogoPlateColor(CinemaGlassLightPalette, onVideoOverlay = true)
+        assertEquals(Color(0xFF101923), overlayPlate)
     }
 
     @Test
@@ -264,7 +256,7 @@ class SharedUiRemediationTest {
         val offlineLabel = runBlocking { getString(Res.string.common_offline) }
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = ClubhouseLightPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassLightPalette, locale = Locale.ENGLISH) {
                     Box(Modifier.size(width = 500.dp, height = 160.dp)) {
                         ChannelGuideRow(
                             channel = ch,
@@ -404,7 +396,7 @@ class SharedUiRemediationTest {
         var singleDismissed = false
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProvidePlatformBackHost {
                         ProfilePickerDialog(
                             state = MainUiState(
@@ -439,7 +431,7 @@ class SharedUiRemediationTest {
         var switchCalls = 0
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProvidePlatformBackHost {
                         ProfilePickerDialog(
                             state = MainUiState(
@@ -479,7 +471,7 @@ class SharedUiRemediationTest {
         var skipClicks = 0
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     Box(Modifier.size(640.dp, 360.dp)) {
                         PlayerSkipSegmentOverlay(
                             segment = activeSegment,
@@ -525,7 +517,7 @@ class SharedUiRemediationTest {
         val fixedNowSec = 1_700_000_000L
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProvidePlatformBackHost {
                         GoBackToCatchupDialog(
                             channelTitle = "News HD",
@@ -565,7 +557,7 @@ class SharedUiRemediationTest {
         var syncClicks = 0
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProvidePlatformBackHost {
                         Box(Modifier.size(960.dp, 900.dp).verticalScroll(rememberScrollState())) {
                             UserSyncSettingsCard(
@@ -616,7 +608,7 @@ class SharedUiRemediationTest {
 
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProvidePlatformBackHost {
                         Box(Modifier.size(960.dp, 900.dp).verticalScroll(rememberScrollState())) {
                             UserSyncSettingsCard(
@@ -670,7 +662,7 @@ class SharedUiRemediationTest {
         var resolvedOff = ""
         var resolvedLibass = ""
         setContent {
-            DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                 resolvedOff = resolveStatsSubtitleRendererLabel(
                     engineBackend = "libmpv",
                     subtitleTracks = listOf(
@@ -713,7 +705,7 @@ class SharedUiRemediationTest {
     @Test
     fun profileAvatarBadgePreservesFullAstralEmojiGrapheme() = runComposeUiTest {
         setContent {
-            DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                 ProfileAvatarBadge(name = "👶 Kids", avatarColorHex = "#38BDF8")
             }
         }

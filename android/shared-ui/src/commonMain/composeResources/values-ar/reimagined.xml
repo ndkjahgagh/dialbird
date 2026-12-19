@@ -1,8 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="re_ui_layout">الواجهة</string>
-    <string name="re_ui_classic">كلاسيكي</string>
-    <string name="re_ui_display">نوع الشاشة</string>
     <string name="re_ui_light">فاتح</string>
     <string name="re_ui_dark">داكن</string>
     <string name="re_ui_live_tv">بث مباشر</string>

@@ -101,7 +101,7 @@ import androidx.compose.ui.semantics.liveRegion
 import com.dialbird.app.ui.DialbirdPauseGlyph
 import com.dialbird.app.ui.DialbirdPlayGlyph
 import com.dialbird.app.ui.extractBadgeCode
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalMotionEnabled
@@ -286,7 +286,7 @@ fun DialbirdCastButton(
         else -> stringResource(R.string.cast_btn_connect)
     }
 
-    val effectivePalette = if (onVideo && !palette.isDark) BroadcastOledDarkPalette else palette
+    val effectivePalette = if (onVideo && !palette.isDark) CinemaGlassDarkPalette else palette
     val bg = when {
         connected -> effectivePalette.accent
         focused -> if (onVideo) effectivePalette.overlayCardFocused else palette.cardFocused
@@ -302,7 +302,7 @@ fun DialbirdCastButton(
         else -> DialbirdBorderSubtle
     }
     val tint = when {
-        connected -> if (effectivePalette.isDark) Color(0xFF0A110E) else effectivePalette.onAccent
+        connected -> effectivePalette.onAccent
         onVideo -> effectivePalette.overlayText
         else -> DialbirdWhite
     }
@@ -436,7 +436,7 @@ fun CastMiniControllerBar(
             }
             if (castState.activeTitle.isNotBlank()) {
                 if (compactIcons) {
-                    val fg = if (palette.isDark) Color(0xFF0A110E) else palette.onAccent
+                    val fg = palette.onAccent
                     var playPauseFocused by remember { mutableStateOf(false) }
                     Box(
                         modifier = Modifier
@@ -568,10 +568,9 @@ fun CastRemotePlayerOverlay(
     val volumeSliderDesc = stringResource(R.string.cast_tv_volume, displayedVolumePercent)
     val collapseSwipeDesc = stringResource(R.string.a11y_swipe_down_collapse)
 
-    // UI-P0-11: Explicitly bind BroadcastOledDarkPalette for the full-screen dark-room Cast remote
-    // so Clubhouse Light Mode never mixes light-theme tokens with the dark backdrop (fixing 1.01:1 / 1.59:1 failures).
+    // Bind CinemaGlassDarkPalette for the full-screen dark-room Cast remote
     CompositionLocalProvider(
-        LocalDialbirdColors provides BroadcastOledDarkPalette,
+        LocalDialbirdColors provides CinemaGlassDarkPalette,
         LocalVideoOverlaySurface provides false,
     ) {
         val scrollState = rememberScrollState()
@@ -612,7 +611,7 @@ fun CastRemotePlayerOverlay(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFF060908))
+                .background(Color.Black)
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .nestedScroll(collapseNestedScroll)
                 // Fallback drag detector when content does not overflow verticalScroll.
@@ -1030,7 +1029,7 @@ private fun CastHeroArtwork(
         modifier = Modifier
             .size(size)
             .clip(CastArtworkShape)
-            .background(Color(0xFF141D1A))
+            .background(Color(0xFF101923))
             .border(1.dp, DialbirdCardDivider, CastArtworkShape),
         contentAlignment = Alignment.Center,
     ) {

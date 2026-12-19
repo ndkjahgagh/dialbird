@@ -76,7 +76,7 @@ import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.ProvidePlatformBackHost
 import com.dialbird.app.ui.rememberSaveableTvFocusRestoreScope
 import com.dialbird.app.ui.resetJvmKeyRepeatState
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.vm.core.EspnFetcher
@@ -301,7 +301,7 @@ class OnDemandAndPlexRemediationTest {
                     LocalPlatformArtworkHost provides host,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                                 JellyfinLibraryBody(
@@ -357,7 +357,7 @@ class OnDemandAndPlexRemediationTest {
                     LocalPlatformArtworkHost provides host,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                                 JellyfinLibraryBody(
@@ -419,7 +419,7 @@ class OnDemandAndPlexRemediationTest {
                     LocalPlatformArtworkHost provides host,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                                 JellyfinLibraryBody(
@@ -483,7 +483,7 @@ class OnDemandAndPlexRemediationTest {
                     LocalPlatformArtworkHost provides host,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                                 IptvVodLibraryBody(
@@ -540,7 +540,7 @@ class OnDemandAndPlexRemediationTest {
                     LocalPlatformArtworkHost provides host,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             Box(Modifier.size(width = 480.dp, height = 640.dp)) {
                                 PlexLibraryBody(
@@ -612,7 +612,7 @@ class OnDemandAndPlexRemediationTest {
                     LocalPlatformArtworkHost provides host,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(width = 800.dp, height = 720.dp)) {
                             VodDownloadsBody(
                                 downloads = listOf(completed, paused, downloading),
@@ -682,7 +682,7 @@ class OnDemandAndPlexRemediationTest {
                     LocalIsTvDevice provides true,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.FRENCH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.FRENCH) {
                         ProvidePlatformBackHost {
                             PlexSubtitleDialogCore(
                                 title = "Find subtitles",
@@ -798,7 +798,7 @@ class OnDemandAndPlexRemediationTest {
                     LocalPlatformArtworkHost provides host,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             PlexDetailDialog(
                                 viewModel = store,
@@ -874,7 +874,7 @@ class OnDemandAndPlexRemediationTest {
                 LocalPlatformArtworkHost provides host,
                 LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
             ) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     Row(Modifier.size(width = 240.dp, height = 160.dp)) {
                         VodPosterArtwork(
                             title = "Plex Movie",
@@ -938,7 +938,7 @@ class OnDemandAndPlexRemediationTest {
                     LocalPlatformArtworkHost provides host,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             Box(Modifier.size(width = 800.dp, height = 600.dp)) {
                                 VodDownloadsBody(
@@ -1007,7 +1007,7 @@ class OnDemandAndPlexRemediationTest {
                     LocalPlatformArtworkHost provides host,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             JellyfinDetailDialog(
                                 item = jfSeries,
@@ -1083,7 +1083,7 @@ class OnDemandAndPlexRemediationTest {
                     LocalPlatformArtworkHost provides host,
                     LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             IptvVodDetailDialog(
                                 detail = vodDetail,

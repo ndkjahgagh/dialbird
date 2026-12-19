@@ -19,7 +19,7 @@ import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.plex.PlexHomeUser
 import com.dialbird.app.ui.ProvidePlatformBackHost
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.*
@@ -51,7 +51,7 @@ class PlexLibraryProfileTest {
         var state by mutableStateOf(MainUiState(plex = initial, isTvDevice = true))
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProvidePlatformBackHost {
                         PlexLibraryProfileAction(
                             profiles = plexLibraryProfiles(state),

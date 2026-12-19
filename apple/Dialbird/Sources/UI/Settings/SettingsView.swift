@@ -692,17 +692,30 @@ struct SettingsView: View {
                     .disabled(st.isMutationRestricted)
                 }
 
-                // Appearance, Language & Theme Schedule
+                // Appearance, Language & Theme Schedule (Cinema Glass Light / Dark + Auto/Scheduled)
                 settingsCard(model.loc("settings_theme_mode")) {
                     Picker(model.loc("settings_theme_mode"), selection: Binding(
-                        get: { st.themeMode },
+                        get: { theme.isDark ? AppThemeMode.darkOled : AppThemeMode.light },
                         set: { model.setThemeMode($0) }
                     )) {
-                        Text(model.loc("theme_clubhouse_light")).tag(AppThemeMode.light)
                         Text(model.loc("theme_dark_oled")).tag(AppThemeMode.darkOled)
-                        Text(model.loc("theme_dark_charcoal")).tag(AppThemeMode.darkCharcoal)
-                        Text(model.loc("theme_scheduled")).tag(AppThemeMode.scheduled)
+                        Text(model.loc("theme_clubhouse_light")).tag(AppThemeMode.light)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Picker(model.loc("common_auto"), selection: Binding(
+                        get: {
+                            switch st.themeMode {
+                            case .system: return AppThemeMode.system
+                            case .scheduled: return AppThemeMode.scheduled
+                            default: return theme.isDark ? AppThemeMode.darkOled : AppThemeMode.light
+                            }
+                        },
+                        set: { model.setThemeMode($0) }
+                    )) {
+                        Text(model.loc("common_off")).tag(theme.isDark ? AppThemeMode.darkOled : AppThemeMode.light)
                         Text(model.loc("theme_follow_system")).tag(AppThemeMode.system)
+                        Text(model.loc("theme_scheduled")).tag(AppThemeMode.scheduled)
                     }
                     .pickerStyle(.segmented)
 

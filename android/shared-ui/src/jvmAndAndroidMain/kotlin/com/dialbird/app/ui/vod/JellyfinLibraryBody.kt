@@ -68,8 +68,7 @@ import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.vod.VodKind
 import com.dialbird.app.vod.VodMetadataEnricher
 import com.dialbird.shared.ui.generated.resources.*
-import com.dialbird.app.ui.theme.LocalReimagined
-import com.dialbird.app.ui.theme.LocalReimaginedColors
+import com.dialbird.app.ui.theme.LocalDialbirdColors
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 
@@ -629,19 +628,19 @@ private fun JellyfinShelfRow(
     onClickItem: (JellyfinItem) -> Unit,
 ) {
     val uniqueItems = remember(items) { items.distinctBy { it.id } }
-    val design = if (LocalReimagined.current) LocalReimaginedColors.current else null
-    val wide = design != null && shelfKeyPrefix == "jf_resume"
+    val palette = LocalDialbirdColors.current
+    val wide = shelfKeyPrefix == "jf_resume"
     val cardWidth = when {
         wide -> if (isPhoneCompact) 196.dp else 224.dp
-        isTvDevice -> if (design != null) 144.dp else 114.dp
+        isTvDevice -> 144.dp
         isPhoneCompact -> 108.dp
         else -> 132.dp
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
             text = title,
-            color = design?.text ?: DialbirdWhite,
-            fontSize = if (design != null) 20.sp else 15.sp,
+            color = palette.textPrimary,
+            fontSize = 20.sp,
             fontWeight = FontWeight.Bold,
             modifier = Modifier.semantics { heading() },
         )
@@ -713,7 +712,7 @@ fun JellyfinPosterCard(
     landscape: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val wide = landscape && LocalReimagined.current
+    val wide = landscape
     val imageWidth = if (wide) 448 else 280
     // VP2-01: Landscape resume cards should request Backdrop artwork rather than cropping 2:3 Primary posters.
     val useBackdrop = wide && item.backdropImageTag.isNotBlank()

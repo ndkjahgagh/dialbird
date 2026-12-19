@@ -435,18 +435,9 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                 LocalMotionEnabled provides motionEnabledState.value,
                 com.dialbird.app.ui.theme.LocalCanForceOrientation provides canForceOrientation,
             ) {
-                val appearance = com.dialbird.app.ui.theme.rememberAppearance(
-                    viewModel.store.prefs,
-                    // VP3-01: Default to Dialbird Reimagined cleanly without hardcoded package suffix checks.
-                    preview = true,
-                )
-                DialbirdAppTheme(
-                    palette = activePalette,
-                    appearance = appearance,
-                    lowSmear = themeMode == com.dialbird.app.ui.theme.AppThemeMode.DARK_CHARCOAL,
-                ) {
+                DialbirdAppTheme(palette = activePalette) {
                     val resolvedCanvas = com.dialbird.app.ui.theme.LocalDialbirdColors.current.canvas
-                    // VP2-03: Sync Android window background to resolved Reimagined canvas (OLED/LED Dark/Light).
+                    // Sync Android window background to resolved Cinema Glass canvas.
                     LaunchedEffect(resolvedCanvas, useDarkSystemBars, isSinglePlayerOpen, isTvImmersiveMultiView) {
                         val bgArgb = if (isSinglePlayerOpen || isTvImmersiveMultiView) {
                             android.graphics.Color.BLACK

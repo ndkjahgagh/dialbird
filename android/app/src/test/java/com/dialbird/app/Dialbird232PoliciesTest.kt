@@ -9,9 +9,8 @@ import com.dialbird.app.data.mapping.SportsReplayFilter
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import com.dialbird.app.ui.theme.AppThemeMode
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
-import com.dialbird.app.ui.theme.CharcoalDarkPalette
-import com.dialbird.app.ui.theme.ClubhouseLightPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassLightPalette
 import com.dialbird.app.ui.theme.formatMinuteOfDay
 import com.dialbird.app.ui.theme.resolveDialbirdPalette
 import com.dialbird.app.ui.theme.resolveIsDarkTheme
@@ -37,9 +36,11 @@ class Dialbird232PoliciesTest {
     }
 
     @Test
-    fun appThemeDefaultsPreferOledDarkOnTvAndSystemOnMobile() {
-        assertEquals(AppThemeMode.DARK_OLED, AppThemeMode.fromPref(null, isTvDefault = true))
+    fun appThemeDefaultsPreferSystemAcrossAllPlatformsAndMigrateCharcoal() {
+        assertEquals(AppThemeMode.SYSTEM, AppThemeMode.fromPref(null, isTvDefault = true))
         assertEquals(AppThemeMode.SYSTEM, AppThemeMode.fromPref(null, isTvDefault = false))
+        assertEquals(AppThemeMode.DARK_OLED, AppThemeMode.fromPref("DARK_CHARCOAL", isTvDefault = true))
+        assertEquals(AppThemeMode.DARK_OLED, AppThemeMode.fromPref("dark_charcoal", isTvDefault = false))
         assertEquals(AppThemeMode.LIGHT, AppThemeMode.fromPref("LIGHT", isTvDefault = true))
         assertEquals(AppThemeMode.SCHEDULED, AppThemeMode.fromPref("scheduled", isTvDefault = false))
     }
@@ -205,12 +206,10 @@ class Dialbird232PoliciesTest {
             return (l1 + 0.05f) / (l2 + 0.05f)
         }
         val allPalettes = listOf(
-            ClubhouseLightPalette,
-            BroadcastOledDarkPalette,
-            CharcoalDarkPalette,
+            CinemaGlassLightPalette,
+            CinemaGlassDarkPalette,
             resolveDialbirdPalette(AppThemeMode.LIGHT, false, epochAt(12, 0, TimeZone.getTimeZone("UTC")), TimeZone.getTimeZone("UTC"), isTv = true),
             resolveDialbirdPalette(AppThemeMode.DARK_OLED, true, epochAt(12, 0, TimeZone.getTimeZone("UTC")), TimeZone.getTimeZone("UTC"), isTv = true),
-            resolveDialbirdPalette(AppThemeMode.DARK_CHARCOAL, true, epochAt(12, 0, TimeZone.getTimeZone("UTC")), TimeZone.getTimeZone("UTC"), isTv = true),
         )
         for (palette in allPalettes) {
             assertTrue("Primary text contrast", contrastRatio(palette.textPrimary, palette.card) >= 7.0f)
@@ -218,14 +217,13 @@ class Dialbird232PoliciesTest {
             assertTrue("Error text contrast", contrastRatio(palette.error, palette.card) >= 4.5f)
             assertTrue("Accent text contrast on focused card", contrastRatio(palette.accentText, palette.cardFocused) >= 4.5f)
             for (fill in listOf(palette.accent, palette.liveGreen, palette.error)) {
-                val fg = if (fill.luminance() > 0.177f) Color(0xFF0A110E) else palette.onAccent
+                val fg = if (fill.luminance() > 0.177f) Color(0xFF061820) else palette.onAccent
                 assertTrue("Selected pill contrast for $fill", contrastRatio(fg, fill) >= 4.5f)
             }
         }
         val tz = TimeZone.getTimeZone("UTC")
-        assertEquals(CharcoalDarkPalette, resolveDialbirdPalette(AppThemeMode.DARK_CHARCOAL, false, epochAt(12, 0, tz), tz))
-        assertEquals(BroadcastOledDarkPalette, resolveDialbirdPalette(AppThemeMode.DARK_OLED, false, epochAt(12, 0, tz), tz))
-        assertEquals(ClubhouseLightPalette, resolveDialbirdPalette(AppThemeMode.LIGHT, true, epochAt(12, 0, tz), tz))
+        assertEquals(CinemaGlassDarkPalette, resolveDialbirdPalette(AppThemeMode.DARK_OLED, false, epochAt(12, 0, tz), tz))
+        assertEquals(CinemaGlassLightPalette, resolveDialbirdPalette(AppThemeMode.LIGHT, true, epochAt(12, 0, tz), tz))
     }
 
     @Test

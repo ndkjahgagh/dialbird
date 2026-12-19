@@ -70,8 +70,6 @@ import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
-import com.dialbird.app.ui.theme.LocalReimagined
-import com.dialbird.app.ui.theme.LocalReimaginedColors
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.pluralStringResource
@@ -481,8 +479,7 @@ internal fun VodPosterCardBase(
 ) {
     val isTv = LocalIsTvDevice.current
     val palette = LocalDialbirdColors.current
-    val design = if (LocalReimagined.current) LocalReimaginedColors.current else null
-    val wide = design != null && landscape
+    val wide = landscape
     DialbirdDoubleRingCard(
         modifier = modifier,
         onLongClick = onToggleWatchlist,
@@ -568,7 +565,7 @@ internal fun VodPosterCardBase(
                                     drawRect(VodScrimTrack)
                                     val w = (size.width * progressFraction.coerceIn(0f, 1f)).coerceAtLeast(0f)
                                     if (w > 0f) {
-                                        drawRect(design?.action ?: if (isTv) palette.accent else VodScrimProgressGreen, size = Size(w, size.height))
+                                        drawRect(palette.accent, size = Size(w, size.height))
                                     }
                                 },
                         )
@@ -584,9 +581,9 @@ internal fun VodPosterCardBase(
             ) {
                 Text(
                     text = title,
-                    color = design?.text ?: DialbirdWhite,
-                    fontSize = if (design != null) 14.sp else if (isTv) 13.sp else 12.sp,
-                    lineHeight = if (design != null) 18.sp else 16.sp,
+                    color = palette.textPrimary,
+                    fontSize = 14.sp,
+                    lineHeight = 18.sp,
                     fontWeight = FontWeight.SemiBold,
                     minLines = if (isTv && !wide) 2 else 1,
                     maxLines = if (isTv && !wide) 2 else 1,
@@ -596,9 +593,9 @@ internal fun VodPosterCardBase(
                     text = if (isTv && rating.isNotBlank()) {
                         listOfNotNull(subtitle.takeIf { it.isNotBlank() }, "★ $rating").joinToString(" · ")
                     } else subtitle.ifBlank { " " },
-                    color = design?.secondary ?: DialbirdTextMuted,
-                    fontSize = if (design != null) 12.sp else 10.sp,
-                    lineHeight = if (design != null) 15.sp else 13.sp,
+                    color = palette.textMuted,
+                    fontSize = 12.sp,
+                    lineHeight = 15.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )

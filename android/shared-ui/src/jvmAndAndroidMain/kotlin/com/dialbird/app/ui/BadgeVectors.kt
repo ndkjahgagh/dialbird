@@ -98,7 +98,7 @@ fun LocalVectorBadge(
     val cleanCode = remember(code) { extractBadgeCode(code, maxGraphemes = 4, fallback = "TV") }
     val bgColor = remember(primaryHex, cleanCode) { parseHexColor(primaryHex) ?: defaultNetworkColor(cleanCode) }
     val explicitRing = remember(accentHex) { parseHexColor(accentHex) }
-    val textColor = if (bgColor.luminance() > 0.35f) Color(0xFF0A110E) else Color.White
+    val textColor = if (bgColor.luminance() > 0.35f) Color(0xFF061820) else Color.White
     val density = LocalDensity.current
     // Size typography proportionally to the fixed badge box so 1.5x-2.0x fontScale never clips it.
     // Dp.toSp() already divides by fontScale, preserving exact dp height inside the badge.

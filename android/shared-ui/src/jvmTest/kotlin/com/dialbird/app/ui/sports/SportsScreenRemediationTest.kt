@@ -24,7 +24,7 @@ import com.dialbird.app.sports.PlayerBoxScoreLine
 import com.dialbird.app.sports.TeamBoxScoreSection
 import com.dialbird.app.sports.TeamBoxScoreStat
 import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.HybridTvOledPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -94,7 +94,7 @@ class SportsScreenRemediationTest {
     @Test
     fun standingsInfoCardsAreTvFocusable() = runComposeUiTest {
         setContent {
-            DialbirdAppTheme(palette = HybridTvOledPalette) {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
                 CompositionLocalProvider(LocalIsTvDevice provides true) {
                     Box(Modifier.size(600.dp, 400.dp)) {
                         FocusableSportsInfoCard(modifier = Modifier.testTag("division_card")) {
@@ -151,7 +151,7 @@ class SportsScreenRemediationTest {
             isCompleted = true,
         )
         setContent {
-            DialbirdAppTheme(palette = HybridTvOledPalette) {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
                 CompositionLocalProvider(LocalIsTvDevice provides true) {
                     BoxScoreDialog(
                         game = game,

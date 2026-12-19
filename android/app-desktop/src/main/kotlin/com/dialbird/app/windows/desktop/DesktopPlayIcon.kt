@@ -31,7 +31,7 @@ internal object DesktopPlayIcon {
             graphics.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
             graphics.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
             graphics.scale(size / 112.0, size / 112.0)
-            graphics.color = Color(0xFFB313)
+            graphics.color = Color(0x52D1E8)
             graphics.fill(Path2D.Double(Path2D.WIND_EVEN_ODD).apply {
                 moveTo(48.0, 26.2)
                 curveTo(74.0, 26.2, 86.0, 27.1, 88.5, 43.6)

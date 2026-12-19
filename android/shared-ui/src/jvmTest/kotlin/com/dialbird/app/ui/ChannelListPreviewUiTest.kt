@@ -28,7 +28,7 @@ import com.dialbird.app.ui.browse.AllChannelsScreen
 import com.dialbird.app.ui.browse.FavoritesScreen
 import com.dialbird.app.ui.guide.TvGuideScreen
 import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.HybridTvOledPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -78,7 +78,7 @@ class ChannelListPreviewUiTest {
                     LocalIsTvDevice provides false,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                             AllChannelsScreen(state = st, viewModel = store)
                         }
@@ -135,7 +135,7 @@ class ChannelListPreviewUiTest {
                     LocalIsTvDevice provides false,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                             FavoritesScreen(state = st, viewModel = store)
                         }
@@ -177,7 +177,7 @@ class ChannelListPreviewUiTest {
                     LocalIsTvDevice provides true,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                             TvGuideScreen(state = st, viewModel = store)
                         }
@@ -226,7 +226,7 @@ class ChannelListPreviewUiTest {
                     LocalIsTvDevice provides true,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                             AllChannelsScreen(state = st, viewModel = store)
                         }
@@ -277,7 +277,7 @@ class ChannelListPreviewUiTest {
                     LocalIsTvDevice provides true,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                             if (!st.singlePlayer.isSinglePlayerOpen) {
                                 AllChannelsScreen(state = st, viewModel = store)
@@ -328,7 +328,7 @@ class ChannelListPreviewUiTest {
                     LocalIsTvDevice provides true,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                             AllChannelsScreen(state = st, viewModel = store)
                         }
@@ -381,7 +381,7 @@ class ChannelListPreviewUiTest {
                     LocalIsTvDevice provides true,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                             TvGuideScreen(state = st, viewModel = store)
                         }

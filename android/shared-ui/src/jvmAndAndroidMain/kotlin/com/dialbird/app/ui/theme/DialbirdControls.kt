@@ -185,10 +185,10 @@ fun DialbirdTopUtilityRow(
     val enabledSources = state.sources.count { it.enabled }
     val error = state.sources.any { it.enabled && it.lastSyncError.isNotBlank() }
     val activeLocale = rememberActiveDialbirdLocale()
-    val sectionTitleFont = when {
-        DialbirdLocales.needsSystemFont(activeLocale) -> FontFamily.Default
-        LocalReimagined.current -> LocalDialbirdSansFontFamily.current
-        else -> FontFamily.Serif
+    val sectionTitleFont = if (DialbirdLocales.needsSystemFont(activeLocale)) {
+        FontFamily.Default
+    } else {
+        LocalDialbirdSansFontFamily.current
     }
     val sectionTitleRes = DialbirdNavPolicy.navLabelRes(effectiveSection, state.enabledModules)
     Row(
@@ -196,7 +196,7 @@ fun DialbirdTopUtilityRow(
         horizontalArrangement = Arrangement.spacedBy(if (isPhoneCompact || compactLandscape) 8.dp else 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (LocalReimagined.current && !compactLandscape && isPhoneCompact) PlayBird(Modifier.size(29.dp))
+        if (!compactLandscape && isPhoneCompact) PlayBird(Modifier.size(29.dp))
         if (showMenuButton) DialbirdActionPill(stringResource(Res.string.common_menu), maxLines = 1, onClick = onToggleMenu)
         if (compactLandscape) {
             // UI-P1-02: Slim single-line utility bar in short landscape windows keeping title, status, Sync, and Cast.
@@ -325,7 +325,7 @@ private fun Modifier.controlSurface(
     val half = sw / 2f
     val origin = Offset(half, half)
     val bounds = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
-    val baseRadiusPx = 8.dp.toPx()
+    val baseRadiusPx = CinemaTokens.RadiusControl.toPx()
     val radius = CornerRadius((baseRadiusPx - half).coerceAtLeast(0f))
     val gapStrokeWidth = 1.dp.toPx()
     val gapInset = sw + gapStrokeWidth / 2f
@@ -364,7 +364,7 @@ fun DialbirdActionPill(
     var isFocused by remember { mutableStateOf(false) }
     val palette = LocalDialbirdColors.current
     val onDarkVideo = LocalVideoOverlaySurface.current
-    val effectivePalette = if (onDarkVideo && !palette.isDark) BroadcastOledDarkPalette else palette
+    val effectivePalette = if (onDarkVideo && !palette.isDark) CinemaGlassDarkPalette else palette
     val resolvedAccentTint = if (onDarkVideo && !palette.isDark && accentTint != null) {
         when (accentTint) {
             palette.accent -> effectivePalette.accent
@@ -401,7 +401,11 @@ fun DialbirdActionPill(
         else -> if (onDarkVideo) effectivePalette.overlayBorder else palette.borderSubtle
     }
     // VP1-02 / UX-01: Dark semantic fills (luminance <= 0.177f) require white ink for WCAG AA contrast.
-    val selectedFg = if (accent.luminance() > 0.177f) Color(0xFF0A110E) else Color.White
+    val selectedFg = if (accent.luminance() > 0.177f) {
+        if (accent == effectivePalette.accent && effectivePalette.onAccent.luminance() <= 0.177f) effectivePalette.onAccent else Color(0xFF061820)
+    } else {
+        Color.White
+    }
     val textColor = when {
         !enabled -> if (onDarkVideo) effectivePalette.overlayTextMuted.copy(alpha = 0.72f) else palette.textSubtle
         selected -> selectedFg
@@ -567,7 +571,7 @@ fun DialbirdDoubleRingCard(
             }
         }
     }
-    val effectivePalette = if (onDarkVideo && !palette.isDark) BroadcastOledDarkPalette else palette
+    val effectivePalette = if (onDarkVideo && !palette.isDark) CinemaGlassDarkPalette else palette
     val cardBg = if (onDarkVideo) {
         if (focused) effectivePalette.overlayCardFocused else effectivePalette.overlayCard
     } else {
@@ -786,7 +790,7 @@ fun DialbirdFavoritePill(
     var focused by remember { mutableStateOf(false) }
     val palette = LocalDialbirdColors.current
     val onDarkVideo = LocalVideoOverlaySurface.current
-    val effectivePalette = if (onDarkVideo && !palette.isDark) BroadcastOledDarkPalette else palette
+    val effectivePalette = if (onDarkVideo && !palette.isDark) CinemaGlassDarkPalette else palette
     val starAccent = if (onDarkVideo) Color(0xFFF3C969) else palette.accentText
     val fill = when {
         focused -> if (onDarkVideo) effectivePalette.overlayCardFocused else palette.cardFocused

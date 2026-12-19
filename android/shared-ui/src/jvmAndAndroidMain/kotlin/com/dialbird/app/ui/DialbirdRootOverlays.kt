@@ -48,7 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.ReminderBannerState
 import com.dialbird.app.ToastState
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
@@ -257,7 +257,7 @@ internal fun DialbirdToastOverlay(
     val msg = toast.message
     val action = toast.action
     val palette = LocalDialbirdColors.current
-    val effectivePalette = if (onVideo && !palette.isDark) BroadcastOledDarkPalette else palette
+    val effectivePalette = if (onVideo && !palette.isDark) CinemaGlassDarkPalette else palette
     val effectiveBottomBar = showPhoneBottomBarGlobal && !onVideo
     val toastDensity = LocalDensity.current
     val toastIme = WindowInsets.ime

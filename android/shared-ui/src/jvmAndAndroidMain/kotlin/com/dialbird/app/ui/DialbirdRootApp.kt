@@ -51,7 +51,6 @@ import com.dialbird.app.ui.player.PlayerScreen
 import com.dialbird.app.ui.settings.SettingsScreen
 import com.dialbird.app.ui.sports.SportsScreen
 import com.dialbird.app.ui.theme.DialbirdTopUtilityRow
-import com.dialbird.app.ui.theme.LocalReimagined
 import com.dialbird.app.ui.theme.LocalTopNavigation
 import com.dialbird.app.ui.theme.SystemTimeZoneRevision
 import com.dialbird.app.ui.theme.resolveDisplayTimeZone
@@ -70,14 +69,12 @@ fun DialbirdRootApp(
     val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId, SystemTimeZoneRevision.current) {
         resolveDisplayTimeZone(state.useDeviceLocalTimezone, state.manualTimezoneId)
     }
-    val modern = LocalReimagined.current
     val handheldSections = remember(
-        modern,
         state.enabledModules,
         state.multiViewBudget.isMultiViewSupported,
         state.showOnDemandTab,
     ) {
-        DialbirdNavPolicy.handheldSectionsFor(state, reimagined = modern)
+        DialbirdNavPolicy.handheldSectionsFor(state, reimagined = true)
     }
 
     val tvSections = remember(
@@ -283,7 +280,7 @@ fun DialbirdRootApp(
                 val isPhoneCompact = !state.isTvDevice && (maxWidth < 600.dp || shortWindow)
                 // UI-P1-04: Medium tablets (600-839dp) get a permanent compact 84dp rail; expanded (>=840dp) get a 188dp rail.
                 val isMediumTablet = !state.isTvDevice && !isPhoneCompact && maxWidth < 840.dp
-                val wideHeader = modern && !isPhoneCompact && !isTvImmersiveMultiView &&
+                val wideHeader = !isPhoneCompact && !isTvImmersiveMultiView &&
                     (state.isTvDevice || maxWidth >= 1100.dp)
                 val showRail = !state.isTvDevice && !isPhoneCompact && !wideHeader
                 val railCompact = isMediumTablet
@@ -579,7 +576,7 @@ private fun SectionContentHost(
 ) {
     when (activeSection) {
         NavSection.HOME -> {
-            val scroll = if (state.isTvDevice && LocalReimagined.current && !state.simpleTvMode) {
+            val scroll = if (state.isTvDevice && !state.simpleTvMode) {
                 HomeScrollSpec
             } else LocalBringIntoViewSpec.current
             CompositionLocalProvider(LocalBringIntoViewSpec provides scroll) {

@@ -53,7 +53,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
-import com.dialbird.app.ui.theme.LocalReimagined
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -263,7 +262,7 @@ internal fun PlayerTimelineSection(
                         Box(
                             modifier = Modifier
                                 .clip(PlayerScrubBadgeShape)
-                                .background(Color(0xE00A110E))
+                                .background(Color(0xE00A1016))
                                 .border(1.dp, playerControlAccent, PlayerScrubBadgeShape)
                                 .padding(horizontal = 10.dp, vertical = 3.dp),
                         ) {
@@ -360,7 +359,7 @@ internal fun PlayerTimelineSection(
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 TvFocusableScrubBar(
                     fraction = liveEdgeFraction,
-                    idleFillColor = if (LocalReimagined.current) playerControlAccent else PlayerLiveGreen,
+                    idleFillColor = playerControlAccent,
                     timelineA11y = timelineA11y,
                     tvTimelineFocusRequester = tvTimelineFocusRequester,
                     playPauseFocusRequester = playPauseFocusRequester,
@@ -410,8 +409,8 @@ private fun TvFocusableScrubBar(
     onSetFraction: ((Float) -> Unit)?,
 ) {
     var timelineFocused by remember { mutableStateOf(false) }
-    val modern = LocalReimagined.current
-    val focusColor = if (modern) Color.White else PlayerFocusRing
+    val modern = true
+    val focusColor = PlayerFocusRing
     val clamped = fraction.coerceIn(0f, 1f)
     DisposableEffect(Unit) {
         onDispose { onFocusLost() }
@@ -476,7 +475,7 @@ private fun TvFocusableScrubBar(
                 val trackTop = cy - trackH / 2f
                 val trackCr = CornerRadius(trackH / 2f, trackH / 2f)
                 val activeFill = if (timelineFocused && !modern) PlayerFocusRing else idleFillColor
-                val thumbHalo = Color(0xCC070B09)
+                val thumbHalo = Color(0xCC0A1016)
                 val trackBg = Color(0x48FFFFFF)
                 onDrawBehind {
                     if (timelineFocused) {

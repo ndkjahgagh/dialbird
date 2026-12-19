@@ -42,7 +42,7 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.ui.browse.filterDirectoryChannels
 import com.dialbird.app.ui.onboarding.SelectableChoiceTile
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
 import com.dialbird.app.ui.theme.DialbirdTopUtilityRow
@@ -261,7 +261,7 @@ class PlatformShellRemediationTest {
         var childClicks = 0
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     val childFocus = remember { FocusRequester() }
                     DialbirdDoubleRingCard(onClick = { cardClicks++ }) {
                         Column {
@@ -301,7 +301,7 @@ class PlatformShellRemediationTest {
 
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProvidePlatformBackHost {
                         Box(Modifier.size(width = 900.dp, height = 600.dp)) {
                             DialbirdTopUtilityRow(
@@ -346,7 +346,7 @@ class PlatformShellRemediationTest {
         var toggleCount by mutableIntStateOf(0)
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     val focus = remember { FocusRequester() }
                     Box(Modifier.size(400.dp, 120.dp)) {
                         SelectableChoiceTile(

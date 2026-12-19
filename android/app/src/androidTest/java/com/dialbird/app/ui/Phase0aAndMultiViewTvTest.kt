@@ -53,7 +53,7 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.player.PlaybackErrorCode
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import kotlinx.coroutines.flow.update
@@ -114,7 +114,7 @@ class Phase0aTvComposeTest {
                 vm.finishOnboarding()
             }
             CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
                     DialbirdRootApp(viewModel = vm)
                 }
             }

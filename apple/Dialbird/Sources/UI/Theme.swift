@@ -89,17 +89,11 @@ struct DialbirdTheme {
         isTv: Bool
     ) -> DialbirdTheme {
         let resolvedDark: Bool
-        let charcoal: Bool
         switch mode {
         case .light:
             resolvedDark = false
-            charcoal = false
         case .darkOled:
             resolvedDark = true
-            charcoal = false
-        case .darkCharcoal:
-            resolvedDark = true
-            charcoal = true
         case .scheduled:
             let comps = Calendar.current.dateComponents([.hour, .minute], from: Date())
             let nowMin = Int32((comps.hour ?? 12) * 60 + (comps.minute ?? 0))
@@ -110,21 +104,12 @@ struct DialbirdTheme {
                 isDaytime = nowMin >= lightStartMin || nowMin < darkStartMin
             }
             resolvedDark = !isDaytime
-            charcoal = false
         default:
             resolvedDark = (systemScheme == .dark)
-            charcoal = false
         }
 
         let palette = DialbirdPaletteTokens.shared
-        let tokens: DialbirdPaletteTokenSet
-        if !resolvedDark {
-            tokens = isTv ? palette.HybridTvDaylight : palette.ClubhouseLight
-        } else if charcoal {
-            tokens = isTv ? palette.HybridTvCharcoal : palette.CharcoalDark
-        } else {
-            tokens = isTv ? palette.HybridTvOled : palette.BroadcastOledDark
-        }
+        let tokens: DialbirdPaletteTokenSet = resolvedDark ? palette.CinemaGlassDark : palette.CinemaGlassLight
         return DialbirdTheme(tokens: tokens, isTv: isTv)
     }
 
@@ -175,7 +160,7 @@ struct DialbirdTheme {
 }
 
 private struct DialbirdThemeEnvironmentKey: EnvironmentKey {
-    static let defaultValue = DialbirdTheme(tokens: DialbirdPaletteTokens.shared.BroadcastOledDark, isTv: false)
+    static let defaultValue = DialbirdTheme(tokens: DialbirdPaletteTokens.shared.CinemaGlassDark, isTv: false)
 }
 
 extension EnvironmentValues {

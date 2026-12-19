@@ -98,8 +98,6 @@ import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalDialbirdColors
-import com.dialbird.app.ui.theme.LocalReimagined
-import com.dialbird.app.ui.theme.LocalReimaginedColors
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.ui.theme.rememberEpgNowBucketSecState
@@ -361,9 +359,7 @@ fun TvGuideScreen(
     isPhoneCompact: Boolean = false,
 ) {
     val haptic = LocalHapticFeedback.current
-    val redesigned = LocalReimagined.current
-    val guideColors = if (redesigned) LocalReimaginedColors.current else null
-    val canChooseDensity = redesigned && state.tvGuideGridMode && !isPhoneCompact
+    val canChooseDensity = state.tvGuideGridMode && !isPhoneCompact
     var compactSelected by rememberSaveable(state.activeProfile.id) { mutableStateOf(false) }
     val compactGuide = canChooseDensity && compactSelected
     val isCompactKeyboardOpen = rememberIsCompactKeyboardOpen(isPhoneCompact)
@@ -698,21 +694,21 @@ fun TvGuideScreen(
                 useTextureView = false,
                 modifier = Modifier.matchParentSize(),
             )
-            Box(Modifier.matchParentSize().background(Color(0xC8070B09)))
+            Box(Modifier.matchParentSize().background(Color(0xC80A1016)))
         } else if (hasLiveTvBacking) {
-            Box(Modifier.matchParentSize().background(Color(0xB8070B09)))
+            Box(Modifier.matchParentSize().background(Color(0xB80A1016)))
         }
         Column(modifier = Modifier.fillMaxSize()) {
             // UI-P1-19 & UI-P2-06: selectableGroup() + stable item keys on filter bar + Desktop mouse-wheel scroll & edge fades.
             val filterBarState = rememberLazyListState()
             val filterScrollScope = rememberCoroutineScope()
-            val filterFadeBg = guideColors?.canvas ?: LocalDialbirdColors.current.canvas
+            val palette = LocalDialbirdColors.current
+            val filterFadeBg = palette.canvas
             val filterIsRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(GuideBarShape)
-                    .then(if (redesigned) Modifier else Modifier.border(1.dp, DialbirdCardDivider, GuideBarShape)),
+                    .clip(GuideBarShape),
             ) {
                 LazyRow(
                     state = filterBarState,
@@ -774,7 +770,6 @@ fun TvGuideScreen(
                     item(key = "act_view_mode") {
                         DialbirdActionPill(
                             label = stringResource(if (state.tvGuideGridMode) Res.string.guide_list_view else Res.string.guide_timeline_view),
-                            accentTint = DialbirdGold,
                             maxLines = 1,
                             onClick = { viewModel.setTvGuideGridMode(!state.tvGuideGridMode) },
                         )
@@ -783,7 +778,6 @@ fun TvGuideScreen(
                         DialbirdActionPill(
                             label = stringResource(Res.string.common_search),
                             selected = showGuideSearch,
-                            accentTint = DialbirdGold,
                             focusRequester = searchBtnFocusRequester,
                             maxLines = 1,
                             onClick = {
@@ -814,7 +808,6 @@ fun TvGuideScreen(
                             selected = showFavoritesOnly,
                             selectable = true,
                             role = Role.Checkbox,
-                            accentTint = DialbirdGold,
                             focusRequester = favFilterFocusRequester,
                             maxLines = 1,
                             onClick = { viewModel.setTvGuideFavoritesOnly(!showFavoritesOnly) },
@@ -827,7 +820,6 @@ fun TvGuideScreen(
                                 selected = showReplaysOnly,
                                 selectable = true,
                                 role = Role.Checkbox,
-                                accentTint = DialbirdGold,
                                 maxLines = 1,
                                 onClick = { viewModel.setTvGuideReplaysOnly(!showReplaysOnly) },
                             )
@@ -968,7 +960,7 @@ fun TvGuideScreen(
                     isPhoneCompact = isPhoneCompact,
                     previewVisible = previewVisible,
                     compactGuide = compactGuide,
-                    onRecordProgram = if (redesigned && state.enabledModules.effectiveDvr && !state.isMutationRestricted) {
+                    onRecordProgram = if (state.enabledModules.effectiveDvr && !state.isMutationRestricted) {
                         { channel, program -> recordingTarget = channel to program }
                     } else null,
                     listState = listState,

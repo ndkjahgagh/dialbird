@@ -69,8 +69,8 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import com.dialbird.app.ui.theme.CinemaTokens
 import com.dialbird.app.ui.theme.LocalDialbirdColors
-import com.dialbird.app.ui.theme.LocalReimagined
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -454,7 +454,7 @@ internal fun PlayerRadioStationOverlay(
             .distinctUntilChanged()
     }.collectAsState(initial = false)
     if (!showRadio) return
-    Box(Modifier.fillMaxSize().background(Color(0xFF071511)), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().background(Color(0xFF0A1016)), contentAlignment = Alignment.Center) {
         Row(
             Modifier.widthIn(max = 480.dp).padding(24.dp),
             horizontalArrangement = Arrangement.spacedBy(20.dp),
@@ -499,7 +499,7 @@ internal fun PlayerTopOsdHeader(
     onHeightMeasured: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val modern = LocalReimagined.current
+    val modern = true
     Box(
         modifier = modifier
             .onGloballyPositioned { coords ->
@@ -673,7 +673,7 @@ internal fun PlayerBottomOsdBar(
 ) {
     val haptics = LocalHapticFeedback.current
     val useCapsule = state.isTvDevice && !sp.isLiveStream
-    val modern = LocalReimagined.current
+    val modern = true
     val palette = LocalDialbirdColors.current
     // Live controls stay wide. File and catch-up playback use a centered transport bar.
     Column(
@@ -1175,10 +1175,9 @@ internal fun PlayPausePill(
 ) {
     var focused by remember { mutableStateOf(false) }
     val armed = remember { BooleanArray(1) }
-    val modern = LocalReimagined.current
-    val ink = if (modern) LocalDialbirdColors.current.onAccent else PlayerInk
-    val fill = if (focused) Color(0xFFFFD875) else playerControlAccent
-    val outline = if (!focused) playerControlAccent else if (modern) Color.White else PlayerFocusRing
+    val ink = PlayerInk
+    val fill = if (focused) PlayerFocusRing else playerControlAccent
+    val outline = if (!focused) playerControlAccent else PlayerWhite
     Row(
         modifier = Modifier
             .focusRequester(focusRequester)
@@ -1191,15 +1190,15 @@ internal fun PlayPausePill(
                 val half = sw / 2f
                 val origin = Offset(half, half)
                 val bounds = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
-                val radiusPx = 8.dp.toPx()
+                val radiusPx = CinemaTokens.RadiusControl.toPx()
                 val cr = CornerRadius((radiusPx - half).coerceAtLeast(0f))
-                val gapSw = if (modern) 2.dp.toPx() else 1.dp.toPx()
+                val gapSw = 2.dp.toPx()
                 val gapInset = sw + gapSw / 2f
                 val gapOrigin = Offset(gapInset, gapInset)
                 val gapBounds = Size((size.width - gapInset * 2f).coerceAtLeast(0f), (size.height - gapInset * 2f).coerceAtLeast(0f))
                 val gapCr = CornerRadius((radiusPx - gapInset).coerceAtLeast(0f))
                 val gapStroke = Stroke(width = gapSw)
-                val gapColor = Color(0xE60A110E)
+                val gapColor = Color(0xEC0A1016)
                 onDrawBehind {
                     drawRoundRect(fill, origin, bounds, cr)
                     if (focused) {
@@ -1239,10 +1238,10 @@ internal fun PlayPausePill(
     ) {
         if (isPaused) {
             DialbirdPlayGlyph(tint = ink, size = 14.dp)
-            Text(stringResource(Res.string.common_play), color = ink, fontSize = if (modern) 14.sp else 13.sp, fontWeight = FontWeight.Bold)
+            Text(stringResource(Res.string.common_play), color = ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
         } else {
             DialbirdPauseGlyph(tint = ink, size = 14.dp)
-            Text(stringResource(Res.string.common_pause), color = ink, fontSize = if (modern) 14.sp else 13.sp, fontWeight = FontWeight.Bold)
+            Text(stringResource(Res.string.common_pause), color = ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
         }
     }
 }

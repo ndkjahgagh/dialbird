@@ -83,7 +83,7 @@ private val SETTINGS_CAPTION_COLOR_OPTIONS = listOf(
 )
 private val SettingsCaptionPreviewChipShape = RoundedCornerShape(4.dp)
 private val SettingsCinemaPreviewBrush = Brush.verticalGradient(
-    listOf(Color(0xFF14211D), Color(0xFF0A120F), Color(0xFF070B09)),
+    listOf(Color(0xFF162635), Color(0xFF0C1219), Color(0xFF000000)),
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -680,7 +680,7 @@ internal fun CaptionStyleDialog(
                                     .size(12.dp)
                                     .clip(CircleShape)
                                     .background(swatchColor)
-                                    .border(1.dp, Color(0x880A110E), CircleShape),
+                                    .border(1.dp, Color(0x880A1016), CircleShape),
                             )
                         },
                     ) {

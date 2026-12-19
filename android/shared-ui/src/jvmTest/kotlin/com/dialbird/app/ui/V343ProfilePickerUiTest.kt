@@ -18,7 +18,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runComposeUiTest
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.db.UserProfileEntity
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.vm.ProfileController
@@ -58,7 +58,7 @@ class V343ProfilePickerUiTest {
         var dismissed = false
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProvidePlatformBackHost {
                         ProfilePickerDialog(
                             state = MainUiState(
@@ -90,7 +90,7 @@ class V343ProfilePickerUiTest {
         val calls = mutableListOf<Triple<String, String?, String?>>()
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProvidePlatformBackHost {
                         ProfilePickerDialog(
                             state = MainUiState(
@@ -138,7 +138,7 @@ class V343ProfilePickerUiTest {
         var finished = false
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProvidePlatformBackHost {
                         ProfileSwitchPinFlow(
                             state = kidsState,
@@ -191,7 +191,7 @@ class V343ProfilePickerUiTest {
     fun unverifiedStepOneRestartCarriesTheError() = runComposeUiTest {
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProvidePlatformBackHost {
                         ProfileSwitchPinFlow(
                             state = kidsState,
@@ -223,7 +223,7 @@ class V343ProfilePickerUiTest {
         val calls = mutableListOf<Triple<String, String?, String?>>()
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides true) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProvidePlatformBackHost {
                         ProfileSwitchPinFlow(
                             state = kidsState,
@@ -259,7 +259,7 @@ class V343ProfilePickerUiTest {
         var calls = 0
         setContent {
             CompositionLocalProvider(LocalIsTvDevice provides false) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     ProvidePlatformBackHost {
                         ProfilePinPromptDialog(
                             title = "PIN",

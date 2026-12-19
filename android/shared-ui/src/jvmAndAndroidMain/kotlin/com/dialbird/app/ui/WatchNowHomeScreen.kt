@@ -73,7 +73,6 @@ import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.LocalDialbirdColors
-import com.dialbird.app.ui.theme.LocalReimagined
 import com.dialbird.app.ui.theme.rememberEpgNowBucketSecState
 import com.dialbird.app.ui.vod.JellyfinPosterCard
 import com.dialbird.app.ui.vod.PlexPosterCard
@@ -323,7 +322,7 @@ fun WatchNowHomeScreen(
         }
     }
 
-    val reimagined = LocalReimagined.current && !state.simpleTvMode
+    val reimagined = !state.simpleTvMode
     val owner = listOf(state.activeProfile.id, state.plex.serverMachineId, state.plex.activeHomeUserUuid,
         state.jellyfin.serverUrl.hashCode(), state.jellyfin.username.hashCode())
     var lastFocusedKey by rememberSaveable(owner, reimagined) { mutableStateOf<String?>(null) }

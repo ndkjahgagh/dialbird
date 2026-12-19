@@ -1035,11 +1035,6 @@ internal fun ApplicationScope.DesktopApplicationHost(
             }
         }
 
-        val desktopAppearance = com.dialbird.app.ui.theme.rememberAppearance(
-            store.prefs,
-            preview = System.getProperty("dialbird.reimagined")?.toBooleanStrictOrNull() ?: true,
-        )
-        val desktopLowSmear = uiState.themeMode == com.dialbird.app.ui.theme.AppThemeMode.DARK_CHARCOAL
         CompositionLocalProvider(
             LocalDesktopPrimaryWindow provides window,
             LocalDialbirdPlatformUi provides uiBridge,
@@ -1060,8 +1055,6 @@ internal fun ApplicationScope.DesktopApplicationHost(
                 DialbirdAppTheme(
                     palette = activePalette,
                     locale = activeLocale,
-                    appearance = desktopAppearance,
-                    lowSmear = desktopLowSmear,
                 ) {
                     val rootBg = if (uiState.singlePlayer.isSinglePlayerOpen) Color.Black else com.dialbird.app.ui.theme.LocalDialbirdColors.current.canvas
                     val wheelVolumeEligible = uiState.singlePlayer.isSinglePlayerOpen ||
@@ -1125,10 +1118,6 @@ internal fun ApplicationScope.DesktopApplicationHost(
         }
     }
 
-    val popOutAppearance = com.dialbird.app.ui.theme.rememberAppearance(
-        store.prefs,
-        preview = System.getProperty("dialbird.reimagined")?.toBooleanStrictOrNull() ?: true,
-    )
     DesktopPopOutWindows(
         uiState = uiState,
         playbackSlots = playbackSlots,
@@ -1138,8 +1127,6 @@ internal fun ApplicationScope.DesktopApplicationHost(
         uiBridge = uiBridge,
         activePalette = activePalette,
         activeLocale = activeLocale,
-        appearance = popOutAppearance,
-        lowSmear = uiState.themeMode == com.dialbird.app.ui.theme.AppThemeMode.DARK_CHARCOAL,
         activeDesktopStrings = activeDesktopStrings,
         desktopWindowIcon = desktopWindowIcon,
         popOutMultiViewWorkspace = popOutMultiViewWorkspace,

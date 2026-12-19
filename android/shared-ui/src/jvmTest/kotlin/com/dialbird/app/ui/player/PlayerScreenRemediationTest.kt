@@ -69,9 +69,8 @@ import com.dialbird.app.ui.ProvidePlatformBackHost
 import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.dialbirdPlatformBackDispatch
 import com.dialbird.app.ui.resetJvmKeyRepeatState
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.HybridTvOledPalette
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.vm.core.JvmStorePlatformHost
@@ -377,7 +376,7 @@ class PlayerScreenRemediationTest {
                     LocalIsTvDevice provides true,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
                                 PlayerScreen(viewModel = fixture.store, state = tvVodState)
@@ -439,7 +438,7 @@ class PlayerScreenRemediationTest {
                     LocalIsTvDevice provides true,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
                                 PlayerScreen(viewModel = fixture.store, state = tvVodState)
@@ -504,7 +503,7 @@ class PlayerScreenRemediationTest {
                     LocalIsTvDevice provides true,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
                                 PlayerScreen(viewModel = fixture.store, state = st.copy(isTvDevice = true))
@@ -567,7 +566,7 @@ class PlayerScreenRemediationTest {
                     LocalIsTvDevice provides true,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
                                 PlayerScreen(viewModel = fixture.store, state = st.copy(isTvDevice = true))
@@ -653,7 +652,7 @@ class PlayerScreenRemediationTest {
                     LocalIsTvDevice provides true,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
                                 PlayerScreen(viewModel = fixture.store, state = st.copy(isTvDevice = true))
@@ -843,7 +842,7 @@ class PlayerScreenRemediationTest {
                     LocalIsTvDevice provides true,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
                             Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
                                 PlayerScreen(viewModel = fixture.store, state = testState)
@@ -991,7 +990,7 @@ class PlayerScreenRemediationTest {
                 globalOffsetMs = globalOffset,
                 selectedScope = scope,
             )
-            DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+            DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                 ProvidePlatformBackHost {
                     TrackSelectionDialog(
                         findSubtitles = {},

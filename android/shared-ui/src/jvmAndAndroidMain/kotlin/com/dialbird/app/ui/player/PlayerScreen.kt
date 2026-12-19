@@ -145,19 +145,13 @@ import com.dialbird.app.ui.rememberPlatformFoldingState
 import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.settings.FeedbackDialog
 import com.dialbird.app.ui.sports.BroadcastPickerDialog
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.ExternalPlayerWarningDialog
-import com.dialbird.app.ui.theme.HybridTvOledPalette
 import com.dialbird.app.ui.theme.HybridTvPlaybackCapsuleRadius
 import com.dialbird.app.ui.theme.LocalCanForceOrientation
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.DialbirdPalette
-import com.dialbird.app.ui.theme.DisplayPanel
-import com.dialbird.app.ui.theme.LocalAppearance
-import com.dialbird.app.ui.theme.LocalReimagined
-import com.dialbird.app.ui.theme.displayColors
-import com.dialbird.app.ui.theme.reimagined
 import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
@@ -200,27 +194,23 @@ import java.util.TimeZone
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-// UI-P2-03: Softened ITU-R BT.2408 HDR-safe graphics white (> 13:1 on dark scrims without HDR clipping).
-internal val PlayerWhite = Color(0xFFE6E3DA)
-internal val PlayerInk = Color(0xFF101815)
-internal val PlayerTextMuted = Color(0xFFE2E7DD)
-internal val PlayerTextSubtle = Color(0xFFCED6C9)
-internal val PlayerAccent = Color(0xFF8ADDFC)
-internal val PlayerFocusRing = Color(0xFFB1E9FC)
-internal val PlayerLiveGreen = Color(0xFF91D7A1)
-internal val PlayerRose = Color(0xFFFF9D8D)
-internal val PlayerBorderSubtle = Color(0x7790A18D)
-internal val PlayerSheetBackdrop = Color(0xF20D1724)
-// The video overlay stays dark even when the surrounding library uses the daytime palette.
+// Cinema Glass dark-only video overlay tokens (remain dark even when the app uses Light mode).
+internal val PlayerWhite = Color(0xFFE7EFF7)
+internal val PlayerInk = Color(0xFF061820)
+internal val PlayerTextMuted = Color(0xFF94A8BE)
+internal val PlayerTextSubtle = Color(0xFF7E95AE)
+internal val PlayerAccent = Color(0xFF52D1E8)
+internal val PlayerFocusRing = Color(0xFF7CE0F4)
+internal val PlayerLiveGreen = Color(0xFF4ADE80)
+internal val PlayerRose = Color(0xFFF87171)
+internal val PlayerBorderSubtle = Color(0xFF5E7790)
+internal val PlayerSheetBackdrop = Color(0xEC0A1016)
+// The video overlay stays dark (Cinema Glass Dark) even when the surrounding library uses Light mode.
 @Composable
-internal fun rememberVideoPalette(base: DialbirdPalette): DialbirdPalette {
-    if (!LocalReimagined.current) return base
-    val panel = LocalAppearance.current?.panelFor(dark = true) ?: DisplayPanel.OLED
-    return remember(base, panel) { base.reimagined(displayColors(dark = true, panel = panel, lowSmear = false)) }
-}
+internal fun rememberVideoPalette(base: DialbirdPalette): DialbirdPalette = CinemaGlassDarkPalette
 
 internal val playerControlAccent: Color
-    @Composable get() = if (LocalReimagined.current) LocalDialbirdColors.current.accent else PlayerAccent
+    @Composable get() = CinemaGlassDarkPalette.accent
 
 private val ModernOsdScrim = Brush.verticalGradient(
     0f to Color(0xF5080B10),
@@ -231,15 +221,15 @@ private val ModernOsdScrim = Brush.verticalGradient(
     1f to Color(0xFA080B10),
 )
 internal val PlayerOsdScrimBrush = Brush.verticalGradient(
-    0f to Color(0xF0070B09),
-    0.24f to Color(0xCE070B09),
+    0f to Color(0xF00A1016),
+    0.24f to Color(0xCE0A1016),
     0.42f to Color.Transparent,
     0.62f to Color.Transparent,
-    0.84f to Color(0xD4070B09),
-    1f to Color(0xF5070B09),
+    0.84f to Color(0xD40A1016),
+    1f to Color(0xF50A1016),
 )
-internal val PlayerOsdFadeLeft = Brush.horizontalGradient(listOf(Color(0xDE070B09), Color.Transparent))
-internal val PlayerOsdFadeRight = Brush.horizontalGradient(listOf(Color.Transparent, Color(0xDE070B09)))
+internal val PlayerOsdFadeLeft = Brush.horizontalGradient(listOf(Color(0xDE0A1016), Color.Transparent))
+internal val PlayerOsdFadeRight = Brush.horizontalGradient(listOf(Color.Transparent, Color(0xDE0A1016)))
 internal val PlayerClockPillShape = RoundedCornerShape(8.dp)
 internal val PlayerHudCardShape = RoundedCornerShape(10.dp)
 internal val PlayerRecoveryCardShape = RoundedCornerShape(14.dp)
@@ -247,7 +237,7 @@ internal val PlayerScrubBadgeShape = RoundedCornerShape(6.dp)
 internal val PlayerDrawerShape = RoundedCornerShape(16.dp)
 internal val PlayerCapsuleShape = RoundedCornerShape(HybridTvPlaybackCapsuleRadius)
 internal val PlayerRecentSheetShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
-internal val PlayerDividerHairline = Color(0x3DA5B2AA)
+internal val PlayerDividerHairline = Color(0x475E7790)
 
 @Stable
 internal class PlayerProgressState {
@@ -326,7 +316,7 @@ fun PlayerScreen(
     onRotatePlayback: () -> Unit = {},
     onVideoBoundsChange: (VideoBoundsPx?) -> Unit = {},
 ) {
-    val playbackPalette = rememberVideoPalette(if (state.isTvDevice) HybridTvOledPalette else BroadcastOledDarkPalette)
+    val playbackPalette = rememberVideoPalette(CinemaGlassDarkPalette)
     CompositionLocalProvider(
         LocalDialbirdColors provides playbackPalette,
         LocalVideoOverlaySurface provides true,
@@ -2351,7 +2341,7 @@ internal fun PlaybackFrame(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFF06080A))
+                .background(Color.Black)
                 .then(modifier),
             content = content,
         )
@@ -2429,7 +2419,7 @@ internal fun PlaybackFrame(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .background(Color(0xFF070B09))
+                        .background(Color(0xFF0A1016))
                         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)),
                     content = content,
                 )
@@ -2437,7 +2427,7 @@ internal fun PlaybackFrame(
         } else {
             movableVideoSurface()
             if (showScrims) {
-                Box(Modifier.matchParentSize().background(if (LocalReimagined.current) ModernOsdScrim else PlayerOsdScrimBrush))
+                Box(Modifier.matchParentSize().background(ModernOsdScrim))
             }
             val safeControls = when {
                 state.isInPictureInPictureMode -> Modifier

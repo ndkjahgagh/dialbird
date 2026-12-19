@@ -29,7 +29,6 @@ import com.dialbird.app.data.config.CommercialSkipPolicy
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.i18n.DialbirdLocales
-import com.dialbird.app.i18n.labelRes
 import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.ProfileAvatarBadge
 import com.dialbird.app.ui.TvFocusRestoreScope
@@ -43,10 +42,7 @@ import com.dialbird.app.ui.settings.SettingsCardId
 import com.dialbird.app.ui.settings.SettingsInsetShape
 import com.dialbird.app.ui.settings.settingTargetAnchor
 import com.dialbird.app.ui.theme.AppThemeMode
-import com.dialbird.app.ui.theme.DisplayPanel
-import com.dialbird.app.ui.theme.LocalAppearance
 import com.dialbird.app.ui.theme.LocalDialbirdColors
-import com.dialbird.app.ui.theme.LocalReimagined
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
@@ -104,65 +100,54 @@ internal fun AppearanceSettingsCard(
                 )
             }
         }
-        val modern = LocalReimagined.current
-        LocalAppearance.current?.let { appearance ->
-            OptionChipGroup(title = stringResource(Res.string.re_ui_layout)) {
-                DialbirdActionPill(
-                    label = "Reimagined",
-                    selected = modern,
-                    selectable = true,
-                    accentTint = DialbirdGold,
-                    onClick = { appearance.chooseLayout(true) },
-                )
-                DialbirdActionPill(
-                    label = stringResource(Res.string.re_ui_classic),
-                    selected = !modern,
-                    selectable = true,
-                    accentTint = DialbirdGold,
-                    onClick = { appearance.chooseLayout(false) },
-                )
-            }
-            if (modern && state.themeMode != AppThemeMode.DARK_CHARCOAL) {
-                OptionChipGroup(title = stringResource(Res.string.re_ui_display)) {
-                    val autoResolved = appearance.panelFor(LocalDialbirdColors.current.isDark)
-                    DialbirdActionPill(
-                        label = "Auto (${autoResolved.name})",
-                        selected = appearance.panel == null,
-                        selectable = true,
-                        accentTint = DialbirdGold,
-                        onClick = { appearance.choosePanel(null) },
-                    )
-                    DisplayPanel.entries.forEach { panel ->
-                        DialbirdActionPill(
-                            label = panel.name,
-                            selected = appearance.panel == panel,
-                            selectable = true,
-                            accentTint = DialbirdGold,
-                            onClick = { appearance.choosePanel(panel) },
-                        )
-                    }
-                }
-            }
-        }
+        val palette = LocalDialbirdColors.current
+        val isAutoMode = state.themeMode == AppThemeMode.SYSTEM || state.themeMode == AppThemeMode.SCHEDULED
         OptionChipGroup(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Theme],
             modifier = Modifier.settingTargetAnchor(SettingTarget.Theme),
             title = stringResource(Res.string.settings_theme_mode),
         ) {
-            AppThemeMode.entries.forEach { mode ->
-                DialbirdActionPill(
-                    label = stringResource(when {
-                        modern && mode == AppThemeMode.LIGHT -> Res.string.re_ui_light
-                        modern && mode == AppThemeMode.DARK_OLED -> Res.string.re_ui_dark
-                        state.isTvDevice && mode == AppThemeMode.LIGHT -> Res.string.theme_daylight_tv
-                        else -> mode.labelRes()
-                    }),
-                    selected = state.themeMode == mode,
-                    accentTint = DialbirdGold,
-                    selectable = true,
-                    onClick = { viewModel.setThemeMode(mode) },
-                )
-            }
+            DialbirdActionPill(
+                label = stringResource(Res.string.re_ui_dark),
+                selected = !isAutoMode && palette.isDark,
+                accentTint = DialbirdGold,
+                selectable = true,
+                onClick = { viewModel.setThemeMode(AppThemeMode.DARK_OLED) },
+            )
+            DialbirdActionPill(
+                label = stringResource(Res.string.re_ui_light),
+                selected = !isAutoMode && !palette.isDark,
+                accentTint = DialbirdGold,
+                selectable = true,
+                onClick = { viewModel.setThemeMode(AppThemeMode.LIGHT) },
+            )
+        }
+        OptionChipGroup(
+            title = stringResource(Res.string.common_auto),
+        ) {
+            DialbirdActionPill(
+                label = stringResource(Res.string.common_off),
+                selected = !isAutoMode,
+                accentTint = DialbirdGold,
+                selectable = true,
+                onClick = {
+                    viewModel.setThemeMode(if (palette.isDark) AppThemeMode.DARK_OLED else AppThemeMode.LIGHT)
+                },
+            )
+            DialbirdActionPill(
+                label = stringResource(Res.string.theme_follow_system),
+                selected = state.themeMode == AppThemeMode.SYSTEM,
+                accentTint = DialbirdGold,
+                selectable = true,
+                onClick = { viewModel.setThemeMode(AppThemeMode.SYSTEM) },
+            )
+            DialbirdActionPill(
+                label = stringResource(Res.string.theme_scheduled),
+                selected = state.themeMode == AppThemeMode.SCHEDULED,
+                accentTint = DialbirdGold,
+                selectable = true,
+                onClick = { viewModel.setThemeMode(AppThemeMode.SCHEDULED) },
+            )
         }
         if (state.themeMode == AppThemeMode.SCHEDULED) {
             OptionChipGroup(

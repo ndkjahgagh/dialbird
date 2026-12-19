@@ -7,7 +7,7 @@
   </p>
   <p>
     <a href="https://github.com/ndkjahgagh/dialbird/releases/latest">
-      <img src="https://img.shields.io/github/v/release/ndkjahgagh/dialbird?display_name=tag&style=flat-square&color=f59e0b" alt="Latest Release" />
+      <img src="https://img.shields.io/github/v/release/ndkjahgagh/dialbird?display_name=tag&style=flat-square&color=52d1e8" alt="Latest Release" />
     </a>
     <a href="https://github.com/ndkjahgagh/dialbird/actions/workflows/android.yml">
       <img src="https://img.shields.io/github/actions/workflow/status/ndkjahgagh/dialbird/android.yml?branch=main&style=flat-square&label=Android%20%26%20Desktop%20CI" alt="Android & Desktop CI" />
@@ -49,14 +49,14 @@ All screenshots below were captured in **Built-In Demo Mode** (zero external acc
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/screenshots/home-dark.png" alt="Broadcast Dark OLED Home Screen" /><br />
-      <strong>Broadcast Dark (OLED) Home</strong><br />
-      <sub>True-black <code>#000000</code> canvas, live channel rails, quick guide &amp; sports access</sub>
+      <img src="docs/screenshots/home-dark.png" alt="Cinema Glass OLED Dark Home Screen" /><br />
+      <strong>Cinema Glass — OLED Dark</strong><br />
+      <sub>True-black <code>#000000</code> canvas, Arctic Teal accents, IBM Plex Sans &amp; live channel rails</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/screenshots/home-light.png" alt="Clubhouse Light Theme Home Screen" /><br />
-      <strong>Clubhouse Light Theme</strong><br />
-      <sub>5 adaptive OLED &amp; daylight themes engineered to WCAG AA contrast targets</sub>
+      <img src="docs/screenshots/home-light.png" alt="Cinema Glass OLED Light Home Screen" /><br />
+      <strong>Cinema Glass — OLED Light</strong><br />
+      <sub>Cool mist <code>#E2E8EE</code> surface, high-contrast Arctic Teal &amp; WCAG AA contrast targets</sub>
     </td>
   </tr>
   <tr>
@@ -116,7 +116,7 @@ Pre-built signed Android APKs and verified Windows & Linux Desktop packages are 
 | **Playback Engine:** Hardware/Software Decode, HDR Detection, AFR, Live Timeshift, Audio Boost (`100–200%`) | Media3 + LGPL `libmpv` | LGPL `libmpv` (native + GL) | AVPlayer + LGPL `libmpv` |
 | **Multi-View:** `2-Split`, `2x2`, `1+3`, Picture-in-Picture (PiP), Presets & Budget Policy | Full | Full | Full |
 | **DVR & Storage:** Scheduled/Auto-DVR, Commercial Skip (SCTE-35), Chase-Play, Shared SMB2/3 NAS Index | Local / SAF / SMB NAS | Local / SMB NAS + Background DVR Agent | SMB NAS + LAN DVR Companion |
-| **Personalization:** 7 Languages (incl. Arabic RTL), 5 OLED/Light Themes, Household Profiles & Parental PIN | Full | Full (DPAPI / Keychain) | Full (Keychain) |
+| **Personalization:** 7 Languages (incl. Arabic RTL), Cinema Glass (OLED Dark / Light + Auto), Household Profiles & Parental PIN | Full | Full (DPAPI / Keychain) | Full (Keychain) |
 | **Zero-Friction Setup:** Built-in Demo Mode, Encrypted LAN QR Editor & TV-to-TV Quick Clone | Full | Full | Full |
 
 ---
@@ -135,8 +135,8 @@ Pre-built signed Android APKs and verified Windows & Linux Desktop packages are 
 - **Unified 7 Languages & Full Arabic RTL**
   - Complete native localization in **English (`en`)**, **Español (`es`)**, **Français (`fr`)**, **Português (Brasil) (`pt-BR`)**, **简体中文 (`zh-CN`)**, **हिन्दी (`hi`)**, and **العربية (`ar`)** (full RTL layout mirroring + Western `0–9` numerals).
   - Switch instantly from Onboarding Step 1, Settings → Appearance, or Android 13+ per-app language settings — including a 7-language LAN QR setup web UI.
-- **5 Adaptive OLED & Daylight Themes**
-  - **Broadcast Dark (OLED)** (`#000000` true-black canvas with warm off-white anti-halation typography), **Charcoal Dark (Low-Smear)**, **Clubhouse Light**, **Follow System**, and **Scheduled Light / OLED Dark**.
+- **Cinema Glass Design System (OLED Dark &amp; Light)**
+  - Unified Arctic Teal + IBM Plex Sans interface with **OLED Dark** (`#000000` true-black canvas), **OLED Light** (`#E2E8EE` cool mist canvas), **Follow System** (default on new installs), and **Scheduled Light / Dark** switching, plus dark-only video playback overlays in both modes.
   - Engineered to WCAG AA text contrast and `>= 3.0:1` non-text contrast targets.
 - **First-Run Personalization, LAN QR Setup & TV-to-TV Quick Clone**
   - Guided onboarding across **49 US DMAs in 6 regions**, **13 sports leagues**, and **166 ESPN-backed teams** (starting with **0 pre-enabled teams**).

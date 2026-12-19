@@ -90,9 +90,8 @@ import com.dialbird.app.ui.theme.DialbirdShapeCard
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
-import com.dialbird.app.ui.theme.LocalReimagined
-import com.dialbird.app.ui.theme.LocalReimaginedColors
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.launch
@@ -158,7 +157,7 @@ fun PlexQuickSignInCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFF0A110E))
+                    .background(Color(0xFF0A1016))
                     .border(1.dp, DialbirdGold.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
                     .padding(16.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -238,7 +237,7 @@ fun PlexQuickSignInCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
-                    .background(Color(0xFF0A110E))
+                    .background(Color(0xFF0A1016))
                     .border(1.dp, DialbirdBorderSubtle, RoundedCornerShape(10.dp))
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -894,14 +893,13 @@ private fun PlexHubRow(
     onItemClick: (PlexMediaItem) -> Unit,
 ) {
     val hubKey = hub.shelfKey()
-    val design = if (LocalReimagined.current) LocalReimaginedColors.current else null
-    val landscape = design != null && hub.hubIdentifier == PLEX_CONTINUE_WATCHING_HUB_ID
+    val palette = LocalDialbirdColors.current
+    val landscape = hub.hubIdentifier == PLEX_CONTINUE_WATCHING_HUB_ID
     val tv = LocalIsTvDevice.current
     val cardWidth = when {
         landscape -> if (tv) 224.dp else 212.dp
-        design != null -> if (tv) 144.dp else 136.dp
         tv -> 144.dp
-        else -> 124.dp
+        else -> 136.dp
     }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
@@ -910,8 +908,8 @@ private fun PlexHubRow(
                 PLEX_WATCH_HISTORY_HUB_ID -> stringResource(Res.string.plex_watch_history)
                 else -> hub.title
             },
-            color = design?.text ?: DialbirdWhite,
-            fontSize = if (design != null) 20.sp else 16.sp,
+            color = palette.textPrimary,
+            fontSize = 20.sp,
             fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(horizontal = 4.dp).semantics { heading() },
         )

@@ -74,25 +74,16 @@ private fun DialbirdPaletteTokenSet.toComposePalette(): DialbirdPalette = Dialbi
     overlayBorder = Color(overlayBorder),
 )
 
-val ClubhouseLightPalette = DialbirdPaletteTokens.ClubhouseLight.toComposePalette()
+/** Canonical Cinema Glass OLED dark palette (#000000 canvas, Arctic Teal accent). */
+val CinemaGlassDarkPalette = DialbirdPaletteTokens.CinemaGlassDark.toComposePalette()
 
-/** True-black OLED palette: #000000 canvas turns OLED pixels off; warm off-white prevents halation. */
-val BroadcastOledDarkPalette = DialbirdPaletteTokens.BroadcastOledDark.toComposePalette()
-
-/** Low-smear dark palette (#0B0E0D canvas) for OLED panels that show dark-to-black scroll smearing. */
-val CharcoalDarkPalette = DialbirdPaletteTokens.CharcoalDark.toComposePalette()
-
-/** TV screens share layout and contrast roles across the daytime and OLED palettes. */
-val HybridTvOledPalette = DialbirdPaletteTokens.HybridTvOled.toComposePalette()
+/** Canonical Cinema Glass OLED light palette (#E2E8EE glare-tamed mist canvas, Arctic Teal accent). */
+val CinemaGlassLightPalette = DialbirdPaletteTokens.CinemaGlassLight.toComposePalette()
 
 val HybridTvPlaybackCapsuleWidth = 640.dp
 val HybridTvPlaybackCapsuleRadius = 22.dp
 
-private val HybridTvCharcoalPalette = DialbirdPaletteTokens.HybridTvCharcoal.toComposePalette()
-
-private val HybridTvDaylightPalette = DialbirdPaletteTokens.HybridTvDaylight.toComposePalette()
-
-val LocalDialbirdColors = compositionLocalOf { ClubhouseLightPalette }
+val LocalDialbirdColors = compositionLocalOf { CinemaGlassDarkPalette }
 
 /** True inside dark video playback overlays (Mini-Guide, Recents, Track Selection, Multi-View). */
 val LocalVideoOverlaySurface = compositionLocalOf { false }
@@ -113,14 +104,14 @@ val LocalCanForceOrientation = staticCompositionLocalOf { true }
 val LocalDialbirdLocale = staticCompositionLocalOf<Locale?> { null }
 
 fun dialbirdColorScheme(palette: DialbirdPalette): ColorScheme = if (palette.isDark) {
-    val computedOnPrimary = if (palette.accent.luminance() > 0.177f) Color(0xFF0A110E) else palette.onAccent
+    val computedOnPrimary = if (palette.accent.luminance() > 0.177f) palette.onAccent.takeIf { contrastFor(it, palette.accent) >= 4.5f } ?: Color(0xFF061820) else palette.onAccent
     darkColorScheme(
         primary = palette.accent,
         onPrimary = computedOnPrimary,
         primaryContainer = palette.cardFocused,
         onPrimaryContainer = palette.textPrimary,
         secondary = palette.liveGreen,
-        onSecondary = Color(0xFF07160F),
+        onSecondary = if (palette.liveGreen.luminance() > 0.177f) Color(0xFF061820) else Color.White,
         background = palette.canvas,
         onBackground = palette.textPrimary,
         surface = palette.card,
@@ -136,7 +127,7 @@ fun dialbirdColorScheme(palette: DialbirdPalette): ColorScheme = if (palette.isD
         outline = palette.fieldOutline,
         outlineVariant = palette.cardDivider,
         error = palette.error,
-        onError = Color(0xFF1A0706),
+        onError = if (palette.error.luminance() > 0.177f) Color(0xFF1A0706) else Color.White,
     )
 } else {
     lightColorScheme(
@@ -145,7 +136,7 @@ fun dialbirdColorScheme(palette: DialbirdPalette): ColorScheme = if (palette.isD
         primaryContainer = palette.cardFocused,
         onPrimaryContainer = palette.textPrimary,
         secondary = palette.liveGreen,
-        onSecondary = if (palette.liveGreen.luminance() > 0.177f) Color(0xFF0A110E) else Color.White,
+        onSecondary = if (palette.liveGreen.luminance() > 0.177f) Color(0xFF061820) else Color.White,
         background = palette.canvas,
         onBackground = palette.textPrimary,
         surface = palette.card,
@@ -161,7 +152,7 @@ fun dialbirdColorScheme(palette: DialbirdPalette): ColorScheme = if (palette.isD
         outline = palette.fieldOutline,
         outlineVariant = palette.cardDivider,
         error = palette.error,
-        onError = if (palette.error.luminance() > 0.177f) Color(0xFF0A110E) else Color.White,
+        onError = if (palette.error.luminance() > 0.177f) Color(0xFF061820) else Color.White,
     )
 }
 
@@ -179,7 +170,7 @@ fun resolveIsDarkTheme(
     darkStartMin: Int = 20 * 60,
 ): Boolean = when (mode) {
     AppThemeMode.LIGHT -> false
-    AppThemeMode.DARK_OLED, AppThemeMode.DARK_CHARCOAL -> true
+    AppThemeMode.DARK_OLED -> true
     AppThemeMode.SYSTEM -> systemDark
     AppThemeMode.SCHEDULED -> {
         val cal = Calendar.getInstance(timeZone).apply { timeInMillis = nowMs }
@@ -195,6 +186,13 @@ fun resolveIsDarkTheme(
     }
 }
 
+private fun contrastFor(a: Color, b: Color): Float {
+    val high = maxOf(a.luminance(), b.luminance())
+    val low = minOf(a.luminance(), b.luminance())
+    return (high + 0.05f) / (low + 0.05f)
+}
+
+@Suppress("DEPRECATION", "UNUSED_PARAMETER")
 fun resolveDialbirdPalette(
     mode: AppThemeMode,
     systemDark: Boolean,
@@ -204,16 +202,8 @@ fun resolveDialbirdPalette(
     darkStartMin: Int = 20 * 60,
     isTv: Boolean = false,
 ): DialbirdPalette {
-    if (mode == AppThemeMode.DARK_CHARCOAL) {
-        return if (isTv) HybridTvCharcoalPalette else CharcoalDarkPalette
-    }
     val dark = resolveIsDarkTheme(mode, systemDark, nowMs, timeZone, lightStartMin, darkStartMin)
-    return when {
-        isTv && dark -> HybridTvOledPalette
-        isTv -> HybridTvDaylightPalette
-        dark -> BroadcastOledDarkPalette
-        else -> ClubhouseLightPalette
-    }
+    return if (dark) CinemaGlassDarkPalette else CinemaGlassLightPalette
 }
 
 fun formatMinuteOfDay(

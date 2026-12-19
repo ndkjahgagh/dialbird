@@ -48,17 +48,17 @@ import kotlin.test.assertTrue
 class CoreModelCommonTest {
 
     @Test
-    fun paletteTokensExposeExpectedOledAndDaylightColors() {
-        assertFalse(DialbirdPaletteTokens.ClubhouseLight.isDark)
-        assertTrue(DialbirdPaletteTokens.BroadcastOledDark.isDark)
-        assertEquals(0xFF000000L, DialbirdPaletteTokens.BroadcastOledDark.canvas)
-        assertEquals(0xFF0B0E0DL, DialbirdPaletteTokens.CharcoalDark.canvas)
-        assertTrue(DialbirdPaletteTokens.HybridTvOled.isDark)
-        assertEquals(0xFF000000L, DialbirdPaletteTokens.HybridTvOled.canvas)
-        assertEquals(0xFF0A1018L, DialbirdPaletteTokens.HybridTvCharcoal.canvas)
-        assertFalse(DialbirdPaletteTokens.HybridTvDaylight.isDark)
-        assertEquals(0xFFEFF4FAL, DialbirdPaletteTokens.HybridTvDaylight.canvas)
-        assertEquals(0xFFFFFFFFL, DialbirdPaletteTokens.HybridTvDaylight.onAccent)
+    fun paletteTokensExposeExpectedCinemaGlassColors() {
+        assertFalse(DialbirdPaletteTokens.CinemaGlassLight.isDark)
+        assertTrue(DialbirdPaletteTokens.CinemaGlassDark.isDark)
+        assertEquals(0xFF000000L, DialbirdPaletteTokens.CinemaGlassDark.canvas)
+        assertEquals(0xFF52D1E8L, DialbirdPaletteTokens.CinemaGlassDark.accent)
+        assertEquals(0xFF5E7790L, DialbirdPaletteTokens.CinemaGlassDark.fieldOutline)
+        assertEquals(0xFFE2E8EEL, DialbirdPaletteTokens.CinemaGlassLight.canvas)
+        assertEquals(0xFF0B6285L, DialbirdPaletteTokens.CinemaGlassLight.accent)
+        assertEquals(0xFFF5F8FAL, DialbirdPaletteTokens.CinemaGlassLight.onAccent)
+        assertEquals(0xFF5B7188L, DialbirdPaletteTokens.CinemaGlassLight.fieldOutline)
+        assertEquals(DialbirdPaletteTokens.CinemaGlassDark.overlayCard, DialbirdPaletteTokens.CinemaGlassLight.overlayCard)
     }
 
     @Test
@@ -95,8 +95,9 @@ class CoreModelCommonTest {
     fun pureEnumsAndPoliciesWorkInCommonMain() {
         assertEquals(9, NavSection.entries.size)
         assertEquals(3, SportsSubTab.entries.size)
-        assertEquals(AppThemeMode.DARK_OLED, AppThemeMode.fromPref(null, isTvDefault = true))
+        assertEquals(AppThemeMode.SYSTEM, AppThemeMode.fromPref(null, isTvDefault = true))
         assertEquals(AppThemeMode.SYSTEM, AppThemeMode.fromPref("invalid", isTvDefault = false))
+        assertEquals(AppThemeMode.DARK_OLED, AppThemeMode.fromPref("DARK_CHARCOAL", isTvDefault = false))
         assertEquals(AppThemeMode.SCHEDULED, AppThemeMode.fromPref("scheduled", isTvDefault = true))
 
         assertEquals(UserAgentPresets.TIVIMATE, UserAgentPresets.matchingPreset("TiviMate/4.7.0")?.userAgent)

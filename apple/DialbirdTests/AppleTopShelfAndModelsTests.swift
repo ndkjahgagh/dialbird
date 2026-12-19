@@ -35,10 +35,11 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
 
     func testPaletteTokensAndUserAgentPresets() throws {
         let tokens = DialbirdPaletteTokens.shared
-        XCTAssertFalse(tokens.HybridTvDaylight.isDark)
-        XCTAssertTrue(tokens.HybridTvOled.isDark)
-        XCTAssertFalse(tokens.ClubhouseLight.isDark)
-        XCTAssertTrue(tokens.BroadcastOledDark.isDark)
+        XCTAssertFalse(tokens.CinemaGlassLight.isDark)
+        XCTAssertTrue(tokens.CinemaGlassDark.isDark)
+        XCTAssertEqual(tokens.CinemaGlassDark.canvas, 0xFF000000)
+        XCTAssertEqual(tokens.CinemaGlassLight.canvas, 0xFFE2E8EE)
+        XCTAssertEqual(tokens.CinemaGlassLight.overlayCard, tokens.CinemaGlassDark.overlayCard)
 
         let themeLight = DialbirdTheme.resolve(
             mode: .light,

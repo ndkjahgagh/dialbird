@@ -28,9 +28,8 @@ import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexMediaVersion
 import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.HybridTvOledPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.LocalIsTvDevice
-import com.dialbird.app.ui.theme.LocalReimagined
 import com.dialbird.app.ui.vod.PlexHomeShelf
 import com.dialbird.app.ui.vod.PlexShelfKind
 import org.junit.Assert.assertEquals
@@ -94,9 +93,8 @@ class WatchNowHomeAccessTest {
                 enabledModules = allModules.copy(plex = false, jellyfin = false),
             )
             setContent {
-                DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                     CompositionLocalProvider(
-                        LocalReimagined provides true,
                         LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
                     ) {
                         Box(Modifier.size(380.dp, 700.dp)) {
@@ -370,7 +368,7 @@ class WatchNowHomeAccessTest {
                     LocalIsTvDevice provides false,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                             WatchNowHomeScreen(
                                 state = lockedPlexState,
@@ -382,7 +380,7 @@ class WatchNowHomeAccessTest {
                 }
             }
             waitForIdle()
-            onNodeWithText("Home Live Channel", substring = true).assertIsDisplayed()
+            onAllNodesWithText("Home Live Channel", substring = true)[0].assertIsDisplayed()
             assertEquals(
                 "Locked Plex Home watchlist item must not render on Watch Now Home",
                 0,

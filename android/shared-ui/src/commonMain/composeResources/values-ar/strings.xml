@@ -278,9 +278,6 @@
     <string name="nav_reminder_tune_now">الانتقال الآن</string>
 
     <!-- Theme Modes -->
-    <string name="theme_clubhouse_light">فاتح Clubhouse</string>
-    <string name="theme_dark_oled">داكن للبث (OLED)</string>
-    <string name="theme_dark_charcoal">داكن فحمي (ضبابية منخفضة)</string>
     <string name="theme_follow_system">حسب النظام</string>
     <string name="theme_scheduled">مجدول (فاتح / داكن OLED)</string>
 
@@ -1958,7 +1955,6 @@
     <string name="nav_sports">الرياضة</string>
     <string name="home_on_now">يُعرض الآن</string>
     <string name="home_on_now_favorites">يُعرض الآن · المفضلة</string>
-    <string name="theme_daylight_tv">الوضع الفاتح</string>
     <string name="sports_add_multiview">إضافة البث الموصى به إلى العرض المتعدد</string>
     <string name="sports_multiview_full">العرض المتعدد ممتلئ. أزل قناة أولًا.</string>
     <string name="common_vs">ضد</string>

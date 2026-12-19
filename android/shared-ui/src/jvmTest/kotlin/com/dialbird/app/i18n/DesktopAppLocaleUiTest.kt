@@ -11,7 +11,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.LayoutDirection
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.channels
@@ -45,7 +45,7 @@ class DesktopAppLocaleUiTest {
         setContent {
             val resolvedLocale = DesktopAppLocale.resolve(languageTag.value)
             ProvideAppResourceLocale(resolvedLocale) {
-                DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = resolvedLocale) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = resolvedLocale) {
                     observedLayoutDirection = LocalLayoutDirection.current
                     Column {
                         Text(stringResource(Res.string.nav_tv_guide))

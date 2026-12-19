@@ -283,7 +283,7 @@ internal fun SavedPlayer(
             .distinctUntilChanged()
     }
     val prefs by prefsFlow.collectAsStateMultiplatform(initial = initialPrefs)
-    val playbackPalette = rememberVideoPalette(if (prefs.isTvDevice) HybridTvOledPalette else BroadcastOledDarkPalette)
+    val playbackPalette = rememberVideoPalette(CinemaGlassDarkPalette)
     val urisState by produceState<List<String>?>(
         initialValue = overrideUris,
         key1 = item.id,

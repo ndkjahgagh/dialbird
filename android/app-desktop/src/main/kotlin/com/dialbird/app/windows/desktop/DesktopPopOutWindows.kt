@@ -299,8 +299,6 @@ internal fun DesktopPopOutWindows(
     uiBridge: WindowsPlatformUiBridge,
     activePalette: DialbirdPalette,
     activeLocale: Locale,
-    appearance: com.dialbird.app.ui.theme.AppearancePreferences? = null,
-    lowSmear: Boolean = false,
     activeDesktopStrings: DesktopUiStrings,
     desktopWindowIcon: Image,
     popOutMultiViewWorkspace: Boolean,
@@ -341,7 +339,7 @@ internal fun DesktopPopOutWindows(
             )
             CompositionLocalProvider(LocalDialbirdLocale provides activeLocale) {
                 ProvideAppResourceLocale(activeLocale) {
-                    DialbirdAppTheme(palette = activePalette, locale = activeLocale, appearance = appearance, lowSmear = lowSmear) {
+                    DialbirdAppTheme(palette = activePalette, locale = activeLocale) {
                         PopOutMultiViewWorkspaceContent(
                             tileChannels = mv.tileChannels,
                             focusedTileIndex = mv.focusedTileIndex,
@@ -391,7 +389,7 @@ internal fun DesktopPopOutWindows(
                     )
                     CompositionLocalProvider(LocalDialbirdLocale provides activeLocale) {
                         ProvideAppResourceLocale(activeLocale) {
-                            DialbirdAppTheme(palette = activePalette, locale = activeLocale, appearance = appearance, lowSmear = lowSmear) {
+                            DialbirdAppTheme(palette = activePalette, locale = activeLocale) {
                                 PopOutMultiViewTileContent(
                                     tileIndex = tileIdx,
                                     channel = channel,
@@ -549,8 +547,8 @@ internal fun DesktopVolumeOsdPill(
         modifier = modifier
             .width(164.dp)
             .clip(shape)
-            .background(Color(0xDE0A110E))
-            .border(1.dp, Color(0x55DCAF4A), shape)
+            .background(Color(0xE00A1016))
+            .border(1.dp, Color(0x6652D1E8), shape)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -616,8 +614,8 @@ internal fun DesktopMultiViewPopOutBar(
     Row(
         modifier = modifier
             .clip(shape)
-            .background(Color(0xD80A110E))
-            .border(1.dp, Color(0x47A5B2AA), shape)
+            .background(Color(0xDE0A1016))
+            .border(1.dp, Color(0x4D5E7790), shape)
             .padding(horizontal = 8.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -642,8 +640,8 @@ internal fun DesktopPopOutButton(
     onClick: () -> Unit,
 ) {
     val pillShape = RoundedCornerShape(7.dp)
-    val borderColor = if (active) DialbirdGold else Color(0x47A5B2AA)
-    val fillColor = if (active) Color(0x33DCAF4A) else Color(0xAA131C18)
+    val borderColor = if (active) DialbirdGold else Color(0x4D5E7790)
+    val fillColor = if (active) Color(0x3352D1E8) else Color(0xAA101923)
     Box(
         modifier = Modifier
             .clip(pillShape)
@@ -671,8 +669,8 @@ internal fun DesktopPoppedOutSlotPlaceholder(
 ) {
     Box(
         modifier = modifier
-            .background(Color(0xFF0A110E))
-            .border(1.dp, Color(0x47DCAF4A), RoundedCornerShape(6.dp)),
+            .background(Color(0xFF0A1016))
+            .border(1.dp, Color(0x5552D1E8), RoundedCornerShape(6.dp)),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -829,7 +827,7 @@ private fun PopOutMultiViewTileSurface(
     val borderColor = when {
         isAudio -> DialbirdGold
         isFocused -> DialbirdLiveGreen
-        else -> Color(0x33A5B2AA)
+        else -> Color(0x335E7790)
     }
     val showPicture = slotState != null &&
         slotState.firstFrameRendered &&
@@ -868,7 +866,7 @@ private fun PopOutMultiViewTileSurface(
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .fillMaxWidth()
-                .background(Color(0xB8070B09))
+                .background(Color(0xC40A1016))
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
@@ -884,7 +882,7 @@ private fun PopOutMultiViewTileSurface(
             )
             Text(
                 text = if (isAudio) desktopStrings.audioActive else desktopStrings.clickForAudio,
-                color = if (isAudio) DialbirdGold else Color(0xFFA5B2AA),
+                color = if (isAudio) DialbirdGold else Color(0xFF94A8BE),
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
             )

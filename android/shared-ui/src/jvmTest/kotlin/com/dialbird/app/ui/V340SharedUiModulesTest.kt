@@ -54,7 +54,7 @@ import com.dialbird.app.ui.guide.TvGuideScreen
 import com.dialbird.app.ui.onboarding.OnboardingStepKind
 import com.dialbird.app.ui.onboarding.resolveOnboardingSteps
 import com.dialbird.app.ui.settings.SettingsScreen
-import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.vod.PlexQuickSignInCard
@@ -337,7 +337,7 @@ class V340SharedUiModulesTest {
             val getPinLabel = runBlocking { getString(Res.string.plex_get_pin_btn) }
             setContent {
                 CompositionLocalProvider(LocalIsTvDevice provides false) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(720.dp, 540.dp)) {
                             PlexQuickSignInCard(
                                 plex = PlexUiState(
@@ -487,7 +487,7 @@ class V340SharedUiModulesTest {
                     LocalIsTvDevice provides false,
                     LocalDialbirdPlatformUi provides bridge,
                 ) {
-                    DialbirdAppTheme(palette = BroadcastOledDarkPalette, locale = Locale.ENGLISH) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         if (!showSettings) {
                             Box(Modifier.size(width = 720.dp, height = 840.dp)) {
                                 TvGuideScreen(
