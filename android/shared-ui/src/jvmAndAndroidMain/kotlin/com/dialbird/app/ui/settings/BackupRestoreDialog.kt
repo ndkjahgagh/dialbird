@@ -82,6 +82,9 @@ internal fun BackupRestoreDialog(
         onImportBackup = { raw, passphrase ->
             viewModel.importBackupJson(raw, passphrase = passphrase)
         },
+        onImportDecodedBackup = { decoded ->
+            viewModel.importDecodedBackup(decoded)
+        },
         onDismiss = onDismiss,
     )
 }
@@ -98,6 +101,7 @@ internal fun BackupRestoreDialog(
     rememberOpenLauncher: @Composable (Int, (DocumentOpenResult) -> Unit) -> (Array<String>) -> Unit = { maxBytes, onResult ->
         rememberPlatformOpenTextDocumentResultLauncher(maxBytes, onResult)
     },
+    onImportDecodedBackup: (suspend (com.dialbird.app.data.config.DialbirdBackupPayload) -> String)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val platformUi = LocalDialbirdPlatformUi.current
@@ -108,6 +112,7 @@ internal fun BackupRestoreDialog(
     var confirmShareWithCreds by remember { mutableStateOf(false) }
     var confirmCopyWithCreds by remember { mutableStateOf(false) }
     var preview by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var previewDecoded by remember { mutableStateOf<Triple<String, String?, com.dialbird.app.data.config.DialbirdBackupPayload>?>(null) }
     var restoring by remember { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
     var previewing by remember { mutableStateOf(false) }
@@ -148,6 +153,7 @@ internal fun BackupRestoreDialog(
                     jsonText = content
                     includesCreds = false
                     preview = null
+                    previewDecoded = null
                     confirmShareWithCreds = false
                     confirmCopyWithCreds = false
                     confirmSaveWithCreds = false
@@ -293,6 +299,7 @@ internal fun BackupRestoreDialog(
                                             else -> ""
                                         }
                                         preview = payload to (baseSummary + smbNote)
+                                        previewDecoded = Triple(payload, pass, decoded)
                                     }
                                     .onFailure { err ->
                                         statusText = when (err) {
@@ -475,12 +482,22 @@ internal fun BackupRestoreDialog(
             cancelLabel = stringResource(Res.string.common_cancel),
             destructive = false,
             onConfirm = {
+                val cachedDecoded = previewDecoded
                 preview = null
+                previewDecoded = null
                 restoring = true
                 val pass = backupPassphrase.trim().takeIf { it.isNotEmpty() }
                 scope.launch {
                     try {
-                        statusText = onImportBackup(raw, pass)
+                        statusText = if (onImportDecodedBackup != null &&
+                            cachedDecoded != null &&
+                            cachedDecoded.first == raw &&
+                            cachedDecoded.second == pass
+                        ) {
+                            onImportDecodedBackup(cachedDecoded.third)
+                        } else {
+                            onImportBackup(raw, pass)
+                        }
                     } catch (c: CancellationException) {
                         throw c
                     } catch (failure: LocalizedBackupRestoreException) {
@@ -492,7 +509,10 @@ internal fun BackupRestoreDialog(
                     }
                 }
             },
-            onDismiss = { preview = null },
+            onDismiss = {
+                preview = null
+                previewDecoded = null
+            },
         )
     }
 }

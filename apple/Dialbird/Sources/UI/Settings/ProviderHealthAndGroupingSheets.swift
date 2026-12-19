@@ -242,6 +242,25 @@ struct ChannelGroupingSheet: View {
     @State private var selectedPrimaryId: String? = nil
     @State private var pendingChoice: AppleChannelGroupingChoice? = nil
     @State private var pendingResetChannelId: String? = nil
+    @State private var cachedEligibleChannels: [ChannelEntity] = []
+    @State private var cachedEligibilityKey: GroupingEligibilityKey? = nil
+
+    private struct GroupingEligibilityKey: Equatable {
+        let catalogRevision: Int64
+        let channelCount: Int
+        let sourceSignature: [String]
+        let grouping: ChannelGrouping
+    }
+
+    private func recomputeEligibleChannels(_ st: MainUiState, key: GroupingEligibilityKey) {
+        let grouping = st.channelGrouping
+        let eligibleSources = ChannelGrouping.Companion.shared.eligibleSources(sources: st.sources)
+        cachedEligibleChannels = st.allEnabledChannels.filter { ch in
+            grouping.isManaged(id: ch.channelId)
+                || ChannelGrouping.Companion.shared.eligible(row: ch, sources: eligibleSources)
+        }
+        cachedEligibilityKey = key
+    }
 
     private func providerDisplayName(sourceId: String, sourcesById: [String: String]) -> String {
         let name = sourcesById[sourceId]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -252,25 +271,24 @@ struct ChannelGroupingSheet: View {
         let st = model.uiState
         let restricted = st.isMutationRestricted
         let grouping = st.channelGrouping
-        let eligibleSources = ChannelGrouping.Companion.shared.eligibleSources(sources: st.sources)
+        let eligibilityKey = GroupingEligibilityKey(
+            catalogRevision: st.catalogRevision,
+            channelCount: st.allEnabledChannels.count,
+            sourceSignature: st.sources.map { "\($0.id)|\($0.enabled)|\($0.sourceType)" },
+            grouping: grouping
+        )
         let sourceNameById = Dictionary(
             st.sources.map { ($0.id, $0.name) },
             uniquingKeysWith: { first, _ in first }
         )
-        let eligibleChannels = st.allEnabledChannels.filter { ch in
-            grouping.isManaged(id: ch.channelId)
-                || ChannelGrouping.Companion.shared.eligible(row: ch, sources: eligibleSources)
-        }
-        let filteredPrimaries: [ChannelEntity] = {
-            let q = channelQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let base = q.isEmpty
-                ? eligibleChannels
-                : eligibleChannels.filter {
-                    $0.title.lowercased().contains(q)
-                        || $0.bucket.lowercased().contains(q)
-                }
-            return Array(base.prefix(80))
-        }()
+        let eligibleChannels = cachedEligibleChannels
+        let q = channelQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filteredPrimaries: [ChannelEntity] = q.isEmpty
+            ? Array(eligibleChannels.prefix(80))
+            : Array(eligibleChannels.lazy.filter {
+                $0.title.localizedCaseInsensitiveContains(q)
+                    || $0.bucket.localizedCaseInsensitiveContains(q)
+            }.prefix(80))
         let activePrimary = selectedPrimaryId.flatMap { pid in
             eligibleChannels.first(where: { $0.channelId == pid })
         }
@@ -431,6 +449,14 @@ struct ChannelGroupingSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(model.loc("common_done")) { dismiss() }
                 }
+            }
+            .onAppear {
+                if cachedEligibilityKey != eligibilityKey {
+                    recomputeEligibleChannels(st, key: eligibilityKey)
+                }
+            }
+            .onChange(of: eligibilityKey) { _, newKey in
+                recomputeEligibleChannels(model.uiState, key: newKey)
             }
         }
     }

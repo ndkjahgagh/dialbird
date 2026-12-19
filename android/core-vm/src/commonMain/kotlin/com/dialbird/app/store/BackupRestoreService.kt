@@ -450,14 +450,37 @@ internal class BackupRestoreService(
         rawJson: String,
         passphrase: String? = null,
         allowPlaintextCredentials: Boolean = false,
+    ): String = importBackupInternal(
+        rawJson = rawJson,
+        decodedOverride = null,
+        passphrase = passphrase,
+        allowPlaintextCredentials = allowPlaintextCredentials,
+    )
+
+    /** P188: Restores a pre-decoded backup payload from Preview without re-running PBKDF2 / JSON parsing. */
+    suspend fun importDecodedBackup(
+        decoded: com.dialbird.app.data.config.DialbirdBackupPayload,
+        allowPlaintextCredentials: Boolean = false,
+    ): String = importBackupInternal(
+        rawJson = null,
+        decodedOverride = decoded,
+        passphrase = null,
+        allowPlaintextCredentials = allowPlaintextCredentials,
+    )
+
+    private suspend fun importBackupInternal(
+        rawJson: String?,
+        decodedOverride: com.dialbird.app.data.config.DialbirdBackupPayload?,
+        passphrase: String?,
+        allowPlaintextCredentials: Boolean,
     ): String {
         if (store.uiStateHolder.value.isMutationRestricted) {
             failBackupValidation(store.str(VmStringKey.PARENTAL_UNLOCK_BEFORE_EXPORT))
         }
         val payload = withContext(store.defaultDispatcher) {
-            val decoded = try {
+            val decoded = decodedOverride ?: try {
                 ConfigBackupCodec.decodeJson(
-                    rawJson = rawJson,
+                    rawJson = rawJson.orEmpty(),
                     passphrase = passphrase,
                     allowPlaintextCredentials = allowPlaintextCredentials,
                 )

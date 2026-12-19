@@ -394,7 +394,10 @@ class AndroidStorePlatformHost(
             },
         )
 
-    override fun onEnabledAppModulesChanged(modules: EnabledAppModules) {
+    override fun onEnabledAppModulesChanged(modules: EnabledAppModules) =
+        onEnabledAppModulesChanged(modules, schedulePeriodicSync = true)
+
+    override fun onEnabledAppModulesChanged(modules: EnabledAppModules, schedulePeriodicSync: Boolean) {
         val prefs = app.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
         prefs.edit()
             .putBoolean(PeriodicSyncWorker.PREF_MODULE_IPTV_LIVE, modules.iptvLive)
@@ -415,6 +418,7 @@ class AndroidStorePlatformHost(
                 TvHomeChannelPublisher.publishWatchNext(app, emptyList())
             }
         }
+        if (!schedulePeriodicSync) return
         val needsPeriodicWork = modules.iptvLive || modules.plex
         if (!needsPeriodicWork) {
             PeriodicSyncWorker.cancel(app)

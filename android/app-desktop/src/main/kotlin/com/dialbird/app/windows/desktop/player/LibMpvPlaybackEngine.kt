@@ -1026,7 +1026,9 @@ class LibMpvPlaybackEngine(
                         sampleRadio(mpv, openGeneration.get())
                         sampleVideoOutput(mpv, nowMs)
                     }
-                    val ev = api.mpv_wait_event(mpv, 0.25) ?: continue
+                    // P150: Wait up to the next 1 s sampling deadline (4 Hz -> ~1 Hz idle) while mpv_wakeup wakes teardown instantly.
+                    val waitSec = (nextSampleMs - (System.nanoTime() / 1_000_000L)).coerceIn(50L, 1_000L) / 1000.0
+                    val ev = api.mpv_wait_event(mpv, waitSec) ?: continue
                     if (released.get() || stopFlag.get() || mpvPtr !== mpv) break
                     val eid = ev.event_id
                     if (eid == LibMpvNative.MPV_EVENT_NONE) continue

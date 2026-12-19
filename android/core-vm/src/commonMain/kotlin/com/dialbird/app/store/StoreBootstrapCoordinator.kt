@@ -629,7 +629,8 @@ internal fun DialbirdStore.bootstrap_startBackgroundInitialization(skipCustomSee
             multiView.startDecoderCapProbe()
             catalogProjection.launchStartupCatalogCacheLoad()
         }
-        storePlatform.onEnabledAppModulesChanged(effectiveModules)
+        // P69: Defer initial PeriodicSyncWorker.schedule/cancel to the single cold-start call below.
+        storePlatform.onEnabledAppModulesChanged(effectiveModules, schedulePeriodicSync = false)
 
         // P1-20: Open the deferred foreground-start gate ONLY AFTER profile initialization,
         // Room observers, and startup module resolution have all completed.

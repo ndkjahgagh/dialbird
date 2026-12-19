@@ -354,6 +354,7 @@ internal class CompanionStreamHandler(
         private val URI_ATTR_RE = Regex("""URI="([^"]*)"""", RegexOption.IGNORE_CASE)
         private val DRIVE_PREFIX_RE = Regex("""^[A-Za-z]:.*""")
         private val PLAIN_FILENAME_RE = Regex("""^[A-Za-z0-9_-]+\.[A-Za-z0-9]+$""")
+        private val SAFE_RELATIVE_MEDIA_PATH_RE = Regex("""^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*$""")
 
         val ALLOWED_HLS_MEDIA_EXTENSIONS: Set<String> = setOf(
             "m3u8",
@@ -435,16 +436,23 @@ internal class CompanionStreamHandler(
             val cleanQueryless = rawRelativeUri.trim().substringBefore('?').substringBefore('#')
             if (cleanQueryless.isEmpty()) return null
             if (cleanQueryless.any { it.code < 0x20 || it == '\u007F' }) return null
-            // P23: Fast path for plain segment names during playlist rewriting — serving still canonicalizes strictly.
+            // P23: Fast path for plain filenames and safe slash-separated relative paths during playlist
+            // rewriting (no '%', no '\\', no '.'/'..', no drive prefix) — serving still canonicalizes strictly.
             if (allowPlainFilenameFastPath &&
-                currentDirRel.isBlank() &&
                 '%' !in cleanQueryless &&
-                PLAIN_FILENAME_RE.matches(cleanQueryless)
+                '\\' !in cleanQueryless &&
+                !cleanQueryless.startsWith("/") &&
+                !DRIVE_PREFIX_RE.matches(cleanQueryless) &&
+                (currentDirRel.isBlank() || SAFE_RELATIVE_MEDIA_PATH_RE.matches(currentDirRel)) &&
+                (PLAIN_FILENAME_RE.matches(cleanQueryless) || SAFE_RELATIVE_MEDIA_PATH_RE.matches(cleanQueryless))
             ) {
-                val dot = cleanQueryless.lastIndexOf('.')
-                val ext = if (dot > 0) cleanQueryless.substring(dot + 1).lowercase(Locale.ROOT) else ""
+                val combinedRel = if (currentDirRel.isBlank()) cleanQueryless else "$currentDirRel/$cleanQueryless"
+                val dot = combinedRel.lastIndexOf('.')
+                val ext = if (dot > combinedRel.lastIndexOf('/')) {
+                    combinedRel.substring(dot + 1).lowercase(Locale.ROOT)
+                } else ""
                 if (ext in ALLOWED_HLS_MEDIA_EXTENSIONS) {
-                    return File(baseCanonical, cleanQueryless) to cleanQueryless
+                    return File(baseCanonical, combinedRel) to combinedRel
                 }
                 return null
             }

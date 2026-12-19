@@ -31,9 +31,13 @@ internal object DesktopOsDarkModeMonitor {
 
     /** Session-scoped cache of executables confirmed missing via ENOENT so missing tools are not re-forked. */
     private val missingExecutables: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** P186: Backoff deadlines for Linux theme probes that exited non-zero or returned unsupported values. */
+    private val linuxProbeBackoffUntilMs: ConcurrentHashMap<List<String>, Long> = ConcurrentHashMap()
+    private const val LINUX_UNSUPPORTED_BACKOFF_MS = 10L * 60_000L
 
     internal fun clearMissingExecutablesCacheForTest() {
         missingExecutables.clear()
+        linuxProbeBackoffUntilMs.clear()
     }
 
     internal fun pollIntervalMs(os: DesktopOs = detectDesktopOs()): Long = when (os) {
@@ -96,17 +100,19 @@ internal object DesktopOsDarkModeMonitor {
         "AppleInterfaceStyle",
     )
 
+    private val defaultCommandRunner: (List<String>, Long) -> CommandResult? = ::runBoundedCommand
+
     fun isSystemDarkMode(): Boolean = isSystemDarkMode(os = detectDesktopOs())
 
     internal fun isSystemDarkMode(
         os: DesktopOs,
-        commandRunner: (List<String>, Long) -> CommandResult? = ::runBoundedCommand,
+        commandRunner: (List<String>, Long) -> CommandResult? = defaultCommandRunner,
         windowsRegistryReader: () -> Int? = ::readWindowsAppsUseLightTheme,
         env: Map<String, String> = System.getenv(),
         timeoutMs: Long = DEFAULT_COMMAND_TIMEOUT_MS,
     ): Boolean = when (os) {
         DesktopOs.WINDOWS -> windowsRegistryReader()?.let { it == 0 } ?: true
-        DesktopOs.LINUX -> detectLinuxDarkMode(commandRunner, env, timeoutMs)
+        DesktopOs.LINUX -> detectLinuxDarkMode(commandRunner, env, timeoutMs, useBackoff = commandRunner === defaultCommandRunner)
         DesktopOs.MACOS -> detectMacOsDarkMode(commandRunner, timeoutMs)
     }
 
@@ -114,19 +120,28 @@ internal object DesktopOsDarkModeMonitor {
         commandRunner: (List<String>, Long) -> CommandResult?,
         env: Map<String, String>,
         timeoutMs: Long,
+        useBackoff: Boolean = false,
     ): Boolean {
-        val portal = commandRunner(XDG_PORTAL_COLOR_SCHEME_CMD, timeoutMs)
-        if (portal != null && portal.exitCode == 0) {
-            parseXdgPortalColorScheme(portal.stdout)?.let { return it }
+        val nowMs = System.nanoTime() / 1_000_000L
+        fun runProbe(cmd: List<String>, parse: (String) -> Boolean?): Boolean? {
+            if (useBackoff) {
+                val backoffUntil = linuxProbeBackoffUntilMs[cmd] ?: 0L
+                if (nowMs < backoffUntil) return null
+            }
+            val res = commandRunner(cmd, timeoutMs)
+            val parsed = if (res != null && res.exitCode == 0) parse(res.stdout) else null
+            if (useBackoff) {
+                if (parsed != null) {
+                    linuxProbeBackoffUntilMs.remove(cmd)
+                } else {
+                    linuxProbeBackoffUntilMs[cmd] = nowMs + LINUX_UNSUPPORTED_BACKOFF_MS
+                }
+            }
+            return parsed
         }
-        val gsettingsScheme = commandRunner(GSETTINGS_COLOR_SCHEME_CMD, timeoutMs)
-        if (gsettingsScheme != null && gsettingsScheme.exitCode == 0) {
-            parseGsettingsColorScheme(gsettingsScheme.stdout)?.let { return it }
-        }
-        val gsettingsTheme = commandRunner(GSETTINGS_GTK_THEME_CMD, timeoutMs)
-        if (gsettingsTheme != null && gsettingsTheme.exitCode == 0) {
-            parseGtkThemeName(gsettingsTheme.stdout)?.let { return it }
-        }
+        runProbe(XDG_PORTAL_COLOR_SCHEME_CMD, ::parseXdgPortalColorScheme)?.let { return it }
+        runProbe(GSETTINGS_COLOR_SCHEME_CMD, ::parseGsettingsColorScheme)?.let { return it }
+        runProbe(GSETTINGS_GTK_THEME_CMD, ::parseGtkThemeName)?.let { return it }
         env["GTK_THEME"]?.let { parseGtkThemeName(it) }?.let { return it }
         return true
     }

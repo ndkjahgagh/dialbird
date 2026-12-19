@@ -2223,7 +2223,7 @@ private fun PlayerProgressPollerLeaf(
             positiveSubtitleDelayActive
         ) && (!sp.isLiveStream || liveTimeshiftSec > 0 || sp.isPaused)
 
-    LaunchedEffect(
+    val pollKey = remember(
         playerPoolRevision,
         sp.activeChannelId,
         sp.activeEpisodeId,
@@ -2234,11 +2234,24 @@ private fun PlayerProgressPollerLeaf(
         sp.supportsSkipSegments,
         needsProgressPolling,
     ) {
+        listOf(
+            playerPoolRevision,
+            sp.activeChannelId,
+            sp.activeEpisodeId,
+            sp.isLiveStream,
+            sp.isPaused,
+            liveTimeshiftSec,
+            jellyfinSkipMode,
+            sp.supportsSkipSegments,
+            needsProgressPolling,
+        )
+    }
+    com.dialbird.app.ui.PlatformRepeatWhileStarted(key1 = pollKey) {
         if (!needsProgressPolling) {
             if (sp.isLiveStream && liveTimeshiftSec == 0 && !sp.isPaused) {
                 progressState.liveBehindMs = 0L
             }
-            return@LaunchedEffect
+            return@PlatformRepeatWhileStarted
         }
         var lastPosMs = -1L
         var lastWallMs = 0L

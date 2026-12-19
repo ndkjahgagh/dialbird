@@ -413,7 +413,8 @@ struct OnDemandView: View {
 
     @ViewBuilder
     private func iptvVodContent(_ vod: IptvVodUiState, state st: MainUiState) -> some View {
-        let displayItems = st.personFilterQuery.isEmpty ? vod.items : model.filteredIptvVodItems()
+        let hasPersonFilter = !st.personFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let displayItems = hasPersonFilter ? model.filteredIptvVodItems() : vod.items
         VStack(spacing: 10) {
             HStack(spacing: 10) {
                 Picker("", selection: Binding(
@@ -536,10 +537,11 @@ struct OnDemandView: View {
                 // H32: Show browseItems whenever a library is selected OR a search query is active.
                 let showBrowse = jf.selectedViewId != nil ||
                     !jf.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let hasPersonFilter = !st.personFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 let rawItems: [JellyfinItem] = {
                     if !showBrowse {
-                        let base = deduplicateJellyfinItems(jf.resumeItems + jf.nextUpItems + jf.latestItems)
-                        if st.personFilterQuery.isEmpty { return base }
+                        let base = deduplicateJellyfinItemLists([jf.resumeItems, jf.nextUpItems, jf.latestItems])
+                        if !hasPersonFilter { return base }
                         return base.filter { item in
                             let kind: VodKind = (item.type.caseInsensitiveCompare("Series") == .orderedSame || item.type.caseInsensitiveCompare("Episode") == .orderedSame) ? .series : .movie
                             let title = item.seriesName.isEmpty ? item.name : item.seriesName
@@ -547,7 +549,7 @@ struct OnDemandView: View {
                             return model.store.vodMatchesPersonFilter(kind: kind, title: title, year: year, castCsv: "", directorCsv: "")
                         }
                     }
-                    return deduplicateJellyfinItems(st.personFilterQuery.isEmpty ? jf.browseItems : model.filteredJellyfinBrowseItems())
+                    return deduplicateJellyfinItems(hasPersonFilter ? model.filteredJellyfinBrowseItems() : jf.browseItems)
                 }()
                 let items = rawItems
                 if items.isEmpty && (jf.isLoadingHome || jf.isLoadingItems) {
@@ -632,7 +634,22 @@ struct OnDemandView: View {
         return ""
     }
 
+    private func deduplicateJellyfinItemLists(_ lists: [[JellyfinItem]]) -> [JellyfinItem] {
+        let total = lists.reduce(0) { $0 + $1.count }
+        var seen = Set<String>()
+        seen.reserveCapacity(total)
+        var out: [JellyfinItem] = []
+        out.reserveCapacity(total)
+        for list in lists {
+            for item in list where seen.insert(item.id).inserted {
+                out.append(item)
+            }
+        }
+        return out
+    }
+
     private func lookupTmdbMetadata(kind: VodKind, title: String, year: String, state st: MainUiState) -> VodMetadataCacheEntity? {
+        guard !st.tmdbMetadataByKey.isEmpty else { return nil }
         let exactKey = VodMetadataEnricher.Companion.shared.buildCacheKey(kind: kind, title: title, year: year, language: "")
         if let hit = st.tmdbMetadataByKey[exactKey] { return hit }
         let noYearKey = VodMetadataEnricher.Companion.shared.buildCacheKey(kind: kind, title: title, year: "", language: "")

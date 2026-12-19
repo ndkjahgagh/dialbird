@@ -1768,6 +1768,12 @@ class DialbirdStore(
         allowPlaintextCredentials: Boolean = false,
     ): String = backupRestore.importBackupJson(rawJson, passphrase, allowPlaintextCredentials)
 
+    @Throws(Exception::class)
+    suspend fun importDecodedBackup(
+        decoded: com.dialbird.app.data.config.DialbirdBackupPayload,
+        allowPlaintextCredentials: Boolean = false,
+    ): String = backupRestore.importDecodedBackup(decoded, allowPlaintextCredentials)
+
     // ==================== TOASTS & HOST LIFECYCLE ====================
 
     fun setToastDismissPaused(paused: Boolean) = toasts.setToastDismissPaused(paused)

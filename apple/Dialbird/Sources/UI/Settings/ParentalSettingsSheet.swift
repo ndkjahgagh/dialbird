@@ -141,10 +141,12 @@ struct ParentalSheet: View {
                     if !st.allEnabledChannels.isEmpty {
                         Section(model.loc("nav_all_channels")) {
                             TextField(model.loc("parental_filter_list"), text: $filterText)
-                            let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                            let list = q.isEmpty ? Array(st.allEnabledChannels.prefix(60)) : Array(st.allEnabledChannels.filter {
-                                $0.title.lowercased().contains(q) || $0.bucket.lowercased().contains(q)
-                            }.prefix(60))
+                            let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let list: [ChannelEntity] = q.isEmpty
+                                ? Array(st.allEnabledChannels.prefix(60))
+                                : Array(st.allEnabledChannels.lazy.filter {
+                                    $0.title.localizedCaseInsensitiveContains(q) || $0.bucket.localizedCaseInsensitiveContains(q)
+                                }.prefix(60))
                             ForEach(list, id: \.channelId) { ch in
                                 let locked = p.channels.contains(ch.channelId)
                                 Button {

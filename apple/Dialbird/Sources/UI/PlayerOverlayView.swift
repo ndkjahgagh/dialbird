@@ -30,6 +30,9 @@ struct PlayerOverlayView: View {
     @State private var autoSkippedUndoPosMs: Int64?
     @State private var autoSkipBannerTask: Task<Void, Never>?
     @State private var autoSkippedLocalIds: Set<String> = []
+    @State private var cachedActiveChannel: ChannelEntity?
+    @State private var cachedActiveChannelId: String = ""
+    @State private var cachedActiveChannelCatalogRev: Int64 = -1
     @State private var gestureHudText: String?
     @State private var gestureHudTask: Task<Void, Never>?
     @State private var osdAutoHideTask: Task<Void, Never>?
@@ -348,6 +351,7 @@ struct PlayerOverlayView: View {
             catchupDiagnosticsSheet(st.catchupDiagnostics)
         }
         .onAppear {
+            refreshActiveChannelCache(for: sp, state: st)
             model.playbackEngine.setSubUseMargins(st.subUseMargins)
             refreshFormatTelemetry(showFormatBadges: st.showFormatBadges)
             startPositionPolling()
@@ -355,6 +359,10 @@ struct PlayerOverlayView: View {
         }
         .onChange(of: sp.activeChannelId) { _, _ in
             autoSkippedLocalIds.removeAll()
+            refreshActiveChannelCache(for: model.uiState.singlePlayer, state: model.uiState)
+        }
+        .onChange(of: st.catalogRevision) { _, _ in
+            refreshActiveChannelCache(for: model.uiState.singlePlayer, state: model.uiState)
         }
         .onChange(of: sp.title) { _, _ in
             autoSkippedLocalIds.removeAll()
@@ -1516,8 +1524,28 @@ struct PlayerOverlayView: View {
         }
     }
 
+    private func refreshActiveChannelCache(for sp: ActivePlaybackState, state st: MainUiState) {
+        let id = sp.activeChannelId
+        guard !id.isEmpty else {
+            cachedActiveChannel = nil
+            cachedActiveChannelId = ""
+            cachedActiveChannelCatalogRev = st.catalogRevision
+            return
+        }
+        if cachedActiveChannelId == id && cachedActiveChannelCatalogRev == st.catalogRevision {
+            return
+        }
+        cachedActiveChannel = st.allEnabledChannels.first { $0.channelId == id }
+            ?? st.visibleChannels.first { $0.channelId == id }
+        cachedActiveChannelId = id
+        cachedActiveChannelCatalogRev = st.catalogRevision
+    }
+
     private func activeChannel(for sp: ActivePlaybackState, state st: MainUiState) -> ChannelEntity? {
         guard !sp.activeChannelId.isEmpty else { return nil }
+        if cachedActiveChannelId == sp.activeChannelId && cachedActiveChannelCatalogRev == st.catalogRevision {
+            return cachedActiveChannel
+        }
         return st.allEnabledChannels.first { $0.channelId == sp.activeChannelId }
             ?? st.visibleChannels.first { $0.channelId == sp.activeChannelId }
     }

@@ -14,10 +14,13 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
 
     private let lock = NSLock()
     private let rootBundle: Bundle
+    private let usingLoctableOverride: Bool
+    private var localeChangeObserver: NSObjectProtocol?
     private var activeLanguageTag: String = ""
     private var activeBundle: Bundle
     private var activeLocale: Locale = .autoupdatingCurrent
     private var loctableLoaded = false
+    private var loctableGeneration: UInt64 = 0
     private var cachedLoctable: [String: [String: Any]]?
     private var cachedLoctableKeys: Set<String> = []
     private var cachedLocaleKeysTag: String?
@@ -29,12 +32,37 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
     init(bundle: Bundle = .main, loctableOverride: [String: [String: Any]]? = nil) {
         self.rootBundle = bundle
         self.activeBundle = bundle
+        self.usingLoctableOverride = (loctableOverride != nil)
         if let loctableOverride {
             self.cachedLoctable = loctableOverride
             self.cachedLoctableKeys = Set(loctableOverride.keys)
             self.loctableLoaded = true
         }
         super.init()
+        self.localeChangeObserver = NotificationCenter.default.addObserver(
+            forName: NSLocale.currentLocaleDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            self.cachedLocaleKeysTag = nil
+            self.cachedLocaleKeysPreferred = []
+            self.cachedResolvedLocaleKeys = []
+            if !self.usingLoctableOverride {
+                self.loctableGeneration &+= 1
+                self.loctableLoaded = false
+                self.cachedLoctable = nil
+                self.cachedLoctableKeys = []
+            }
+            self.lock.unlock()
+        }
+    }
+
+    deinit {
+        if let observer = localeChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     var currentLanguageTag: String {
@@ -54,6 +82,12 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
         cachedLocaleKeysTag = nil
         cachedLocaleKeysPreferred = []
         cachedResolvedLocaleKeys = []
+        if !usingLoctableOverride {
+            loctableGeneration &+= 1
+            loctableLoaded = false
+            cachedLoctable = nil
+            cachedLoctableKeys = []
+        }
         if normalized.isEmpty {
             activeLocale = .autoupdatingCurrent
             activeBundle = rootBundle
@@ -80,8 +114,7 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
         let (bundle, langTag, locale) = currentSnapshot()
 
         // 1. Primary path: compiled Localizable.loctable (from Localizable.xcstrings) with exact runtime locale.
-        if let loctable = loadLoctable() {
-            let localeKeys = resolvedLocaleKeys(for: langTag, loctable: loctable)
+        if let (loctable, localeKeys) = loadLoctableSnapshot(for: langTag) {
             for locKey in localeKeys {
                 if let raw = loctable[locKey]?[resourceKey] as? String {
                     return dialbirdFormatString(raw, args: args)
@@ -150,56 +183,89 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
         return (activeBundle, activeLanguageTag, activeLocale)
     }
 
-    private func loadLoctable() -> [String: [String: Any]]? {
+    private func loadLoctableSnapshot(for languageTag: String) -> ([String: [String: Any]], [String])? {
         lock.lock()
         if loctableLoaded {
             let cached = cachedLoctable
+            let cachedTagMatch = (cachedLocaleKeysTag == languageTag)
+            let cachedKeys = cachedResolvedLocaleKeys
+            let available = cachedLoctableKeys
             lock.unlock()
-            return cached
+            guard let cached else { return nil }
+            if cachedTagMatch && !cachedKeys.isEmpty {
+                return (cached, cachedKeys)
+            }
+            let resolved = resolvedLocaleKeys(for: languageTag, availableKeys: available)
+            return (cached, resolved)
         }
+        let expectedGen = loctableGeneration
         lock.unlock()
 
+        let preferred = languageTag.isEmpty ? Locale.preferredLanguages : []
         var loaded: [String: [String: Any]]? = nil
-        if let url = rootBundle.url(forResource: "Localizable", withExtension: "loctable"),
-           let data = try? Data(contentsOf: url),
-           let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
-            var parsed: [String: [String: Any]] = [:]
-            for (locKey, value) in plist {
-                if let table = value as? [String: Any] {
-                    parsed[locKey] = table
+        var loadedAvailable: Set<String> = []
+        var loadedResolved: [String] = []
+        autoreleasepool {
+            if let url = rootBundle.url(forResource: "Localizable", withExtension: "loctable"),
+               let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+               let plist = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? NSDictionary {
+                var available = Set<String>()
+                for rawKey in plist.allKeys {
+                    if let key = rawKey as? String, plist.object(forKey: key) is NSDictionary {
+                        available.insert(key)
+                    }
+                }
+                let resolved = Self.resolveLocaleKeys(
+                    languageTag: languageTag,
+                    availableKeys: available,
+                    preferredLanguages: preferred
+                )
+                // P168: Bridge only the resolved locale tables instead of copying all 18 locales into Swift.
+                var parsed: [String: [String: Any]] = [:]
+                for locKey in resolved {
+                    if let table = plist.object(forKey: locKey) as? [String: Any] {
+                        parsed[locKey] = table
+                    }
+                }
+                if !parsed.isEmpty {
+                    loaded = parsed
+                    loadedAvailable = available
+                    loadedResolved = resolved
                 }
             }
-            if !parsed.isEmpty {
-                loaded = parsed
-            }
         }
 
         lock.lock()
-        if !loctableLoaded {
+        if loctableGeneration == expectedGen && !loctableLoaded {
             cachedLoctable = loaded
-            cachedLoctableKeys = loaded.map { Set($0.keys) } ?? []
-            cachedLocaleKeysTag = nil
-            cachedLocaleKeysPreferred = []
-            cachedResolvedLocaleKeys = []
+            cachedLoctableKeys = loadedAvailable
+            cachedLocaleKeysTag = languageTag
+            cachedLocaleKeysPreferred = preferred
+            cachedResolvedLocaleKeys = loadedResolved
             loctableLoaded = true
         }
-        let result = cachedLoctable
         lock.unlock()
-        return result
+        guard let loaded else { return nil }
+        return (loaded, loadedResolved)
     }
 
-    private func resolvedLocaleKeys(for languageTag: String, loctable: [String: [String: Any]]) -> [String] {
-        let preferred = languageTag.isEmpty ? Locale.preferredLanguages : []
+    private func resolvedLocaleKeys(for languageTag: String, availableKeys: Set<String>) -> [String] {
+        // P145: Check tag cache BEFORE touching Locale.preferredLanguages on every lookup.
         lock.lock()
-        if cachedLocaleKeysTag == languageTag && cachedLocaleKeysPreferred == preferred {
+        if cachedLocaleKeysTag == languageTag && !cachedResolvedLocaleKeys.isEmpty {
             let result = cachedResolvedLocaleKeys
             lock.unlock()
             return result
         }
-        let available = cachedLoctableKeys.isEmpty ? Set(loctable.keys) : cachedLoctableKeys
+        let available = cachedLoctableKeys.isEmpty ? availableKeys : cachedLoctableKeys
         lock.unlock()
 
-        let resolved = Self.resolveLocaleKeys(languageTag: languageTag, availableKeys: available)
+        let preferred = languageTag.isEmpty ? Locale.preferredLanguages : []
+        let resolved = Self.resolveLocaleKeys(
+            languageTag: languageTag,
+            availableKeys: available,
+            preferredLanguages: preferred
+        )
 
         lock.lock()
         if cachedLoctableKeys.isEmpty {
@@ -233,7 +299,11 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
         return loaded
     }
 
-    static func resolveLocaleKeys(languageTag: String, availableKeys: Set<String>) -> [String] {
+    static func resolveLocaleKeys(
+        languageTag: String,
+        availableKeys: Set<String>,
+        preferredLanguages: [String]? = nil
+    ) -> [String] {
         guard !availableKeys.isEmpty else { return [] }
         let availableList = Array(availableKeys)
         var ordered: [String] = []
@@ -264,7 +334,7 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
                 matchCaseInsensitive(base)
             }
         } else {
-            let prefs = Locale.preferredLanguages
+            let prefs = preferredLanguages ?? Locale.preferredLanguages
             for pref in Bundle.preferredLocalizations(from: availableList, forPreferences: prefs) {
                 appendUnique(pref)
             }
@@ -341,8 +411,7 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
         locale: Locale
     ) -> String {
         // 1. Primary path: compiled Localizable.loctable from Localizable.xcstrings.
-        if let loctable = loadLoctable() {
-            let localeKeys = resolvedLocaleKeys(for: languageTag, loctable: loctable)
+        if let (loctable, localeKeys) = loadLoctableSnapshot(for: languageTag) {
             for locKey in localeKeys {
                 guard let value = loctable[locKey]?[resourceKey] else { continue }
                 let effectiveTag = languageTag.isEmpty ? locKey : languageTag

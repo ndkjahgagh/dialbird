@@ -196,6 +196,7 @@ class WindowsTaskScheduler(
             wakeToRun = wakeToRun,
             executionTimeLimit = recordingExecutionTimeLimit(boundaryMs, endEpochMs),
             deleteExpiredAfter = "PT0S",
+            priority = RECORDING_TASK_PRIORITY,
         ).map { taskName }
     }
 
@@ -300,7 +301,9 @@ class WindowsTaskScheduler(
         wakeToRun: Boolean,
         executionTimeLimit: String = UNLIMITED_EXECUTION_TIME,
         deleteExpiredAfter: String? = null,
+        priority: Int = DEFAULT_TASK_PRIORITY,
     ): String {
+        val clampedPriority = priority.coerceIn(0, 10)
         val deleteTag = deleteExpiredAfter?.let {
             "\n    <DeleteExpiredTaskAfter>${xmlEscape(it)}</DeleteExpiredTaskAfter>"
         }.orEmpty()
@@ -335,7 +338,7 @@ class WindowsTaskScheduler(
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>${if (wakeToRun) "true" else "false"}</WakeToRun>
     <ExecutionTimeLimit>${xmlEscape(executionTimeLimit)}</ExecutionTimeLimit>$deleteTag
-    <Priority>7</Priority>
+    <Priority>$clampedPriority</Priority>
   </Settings>
   <Actions Context="Author">
     <Exec>
@@ -355,6 +358,7 @@ class WindowsTaskScheduler(
         wakeToRun: Boolean,
         executionTimeLimit: String,
         deleteExpiredAfter: String? = null,
+        priority: Int = DEFAULT_TASK_PRIORITY,
     ): Result<Unit> {
         validateTaskName(taskName)
         paths.ensureDirectories()
@@ -365,6 +369,7 @@ class WindowsTaskScheduler(
             wakeToRun = wakeToRun,
             executionTimeLimit = executionTimeLimit,
             deleteExpiredAfter = deleteExpiredAfter,
+            priority = priority,
         )
         // Secure random temp file (`VP2-OPS-10`) rather than predictable System.nanoTime().
         val xmlFile = Files.createTempFile(paths.dvrLogsDir.toPath(), "task-", ".xml").toFile()
@@ -408,6 +413,9 @@ class WindowsTaskScheduler(
 
         /** Task Scheduler `PT0S`: no run-time limit (the agent ends each capture at the recording's endMs). */
         const val UNLIMITED_EXECUTION_TIME = "PT0S"
+        const val DEFAULT_TASK_PRIORITY = 7
+        /** P111: Normal scheduling priority so active DVR captures are not starved behind foreground load. */
+        const val RECORDING_TASK_PRIORITY = 5
         private const val MIN_EXECUTION_MARGIN_MIN = 60L
         private const val MAX_EXECUTION_WINDOW_MS = 7L * 24L * 60L * 60L * 1_000L
         private const val EXPIRED_TASK_GRACE_MS = 10L * 60L * 1_000L

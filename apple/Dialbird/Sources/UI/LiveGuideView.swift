@@ -60,7 +60,7 @@ private struct AppleGuideProgramSearchTaskKey: Equatable {
     let rulesRestricted: Bool
     let rulesLockReplays: Bool
     let epgRevision: Int64
-    let listKey: AppleGuideChannelListKey
+    let listKey: String
 }
 
 private enum AppleGuideTimelineSegment: Identifiable {
@@ -132,7 +132,7 @@ struct LiveGuideView: View {
         let query = pendingQuery ?? st.directorySearchQuery
         let filterKey = Self.makeListKey(st, query: query)
         // P34: Exclude debounced ftsSearchChannelIds and catalogRevision so EPG search runs once per settled query.
-        let searchScopeKey = (st.activeSection == .favorites || st.favoritesOnly)
+        let searchScopeKey = (st.activeSection == .favorites || st.tvGuideFavoritesOnly)
             ? "fav:\(st.favoriteChannelIds.sorted().joined(separator: ","))"
             : "all"
         let searchTaskKey = AppleGuideProgramSearchTaskKey(
@@ -1701,13 +1701,11 @@ struct LiveGuideView: View {
                 }
             }
             if hasQuery {
-                let customTitle = pref?.customTitle?.lowercased() ?? ""
-                let customGroup = pref?.customGroup?.lowercased() ?? ""
-                let matched = ch.title.lowercased().contains(lowerQuery)
+                let matched = (ftsIds?.contains(ch.channelId) ?? false)
+                    || ch.title.lowercased().contains(lowerQuery)
                     || ch.bucket.lowercased().contains(lowerQuery)
-                    || customTitle.contains(lowerQuery)
-                    || customGroup.contains(lowerQuery)
-                    || (ftsIds?.contains(ch.channelId) ?? false)
+                    || (pref?.customTitle?.lowercased().contains(lowerQuery) ?? false)
+                    || (pref?.customGroup?.lowercased().contains(lowerQuery) ?? false)
                 if !matched {
                     continue
                 }
@@ -1719,18 +1717,28 @@ struct LiveGuideView: View {
 
     static func eligibleLiveNowResults(_ rawResults: [LiveNowSearchHit], state st: MainUiState) -> [LiveNowSearchHit] {
         guard !rawResults.isEmpty else { return [] }
-        let visibleById = Dictionary(st.visibleChannels.map { ($0.channelId, $0) }, uniquingKeysWith: { first, _ in first })
+        let wantedIds = Set(rawResults.map { $0.channel.channelId })
+        var visibleById: [String: ChannelEntity] = [:]
+        visibleById.reserveCapacity(wantedIds.count)
+        for ch in st.visibleChannels {
+            if wantedIds.contains(ch.channelId), visibleById[ch.channelId] == nil {
+                visibleById[ch.channelId] = ch
+                if visibleById.count == wantedIds.count { break }
+            }
+        }
+        let favs: Set<String> = (st.activeSection == .favorites || st.tvGuideFavoritesOnly) ? st.favoriteChannelIds : []
+        let prefs: [String: ChannelPrefEntity] = st.selectedBucket != nil ? st.channelPrefs : [:]
         return rawResults.compactMap { hit in
             guard let ch = visibleById[hit.channel.channelId],
                   ch.sourceId == hit.channel.sourceId,
                   isChannelEligibleForGuideFilters(
                       ch,
                       activeSection: st.activeSection,
-                      favoriteChannelIds: st.favoriteChannelIds,
+                      favoriteChannelIds: favs,
                       tvGuideFavoritesOnly: st.tvGuideFavoritesOnly,
                       tvGuideReplaysOnly: st.tvGuideReplaysOnly,
                       selectedBucket: st.selectedBucket,
-                      channelPrefs: st.channelPrefs
+                      channelPrefs: prefs
                   ) else {
                 return nil
             }
@@ -1768,7 +1776,17 @@ struct LiveGuideView: View {
         channelPrefs: [String: ChannelPrefEntity]
     ) -> [EpgSearchResult] {
         guard !rawResults.isEmpty else { return [] }
-        let visibleById = Dictionary(visibleChannels.map { ($0.channelId, $0) }, uniquingKeysWith: { first, _ in first })
+        let wantedIds = Set(rawResults.map { $0.channel.channelId })
+        var visibleById: [String: ChannelEntity] = [:]
+        visibleById.reserveCapacity(wantedIds.count)
+        for ch in visibleChannels {
+            if wantedIds.contains(ch.channelId), visibleById[ch.channelId] == nil {
+                visibleById[ch.channelId] = ch
+                if visibleById.count == wantedIds.count { break }
+            }
+        }
+        let favs: Set<String> = (activeSection == .favorites || tvGuideFavoritesOnly) ? favoriteChannelIds : []
+        let prefs: [String: ChannelPrefEntity] = selectedBucket != nil ? channelPrefs : [:]
         return rawResults.compactMap { hit in
             guard let ch = visibleById[hit.channel.channelId],
                   ch.sourceId == hit.channel.sourceId,
@@ -1776,11 +1794,11 @@ struct LiveGuideView: View {
                   isChannelEligibleForGuideFilters(
                       ch,
                       activeSection: activeSection,
-                      favoriteChannelIds: favoriteChannelIds,
+                      favoriteChannelIds: favs,
                       tvGuideFavoritesOnly: tvGuideFavoritesOnly,
                       tvGuideReplaysOnly: tvGuideReplaysOnly,
                       selectedBucket: selectedBucket,
-                      channelPrefs: channelPrefs
+                      channelPrefs: prefs
                   ) else { return nil }
             return EpgSearchResult(channel: ch, program: hit.program)
         }

@@ -182,7 +182,7 @@ object ModuleGatingPolicy {
         prefs: PreferencesStore,
         modules: EnabledAppModules,
         configured: Boolean = true,
-        commit: Boolean = true,
+        commit: Boolean = false,
     ) {
         val normalized = modules.ensureValidSelection()
         val encoded = json.encodeToString(normalized)
@@ -423,7 +423,7 @@ object UxPreferencesStore {
         prefs: PreferencesStore,
         settings: SyncedUxSettings,
         updatedAtMs: Long = settings.updatedAtEpochMs.takeIf { it > 0L } ?: Clock.System.now().toEpochMilliseconds(),
-        commit: Boolean = true,
+        commit: Boolean = false,
     ): SyncedUxSettings = synchronized(lock) {
         val norm = settings.normalized().copy(updatedAtEpochMs = updatedAtMs)
         prefs.edit(commit = commit) {
@@ -461,7 +461,7 @@ object UxPreferencesStore {
     private fun replaceVodWatchlistAllLocked(
         prefs: PreferencesStore,
         items: List<VodWatchlistItem>,
-        commit: Boolean = true,
+        commit: Boolean = false,
     ) {
         val active = items.filterNot { it.deleted }
             .sortedByDescending { it.addedAtEpochMs }
@@ -496,7 +496,7 @@ object UxPreferencesStore {
         prefs: PreferencesStore,
         item: VodWatchlistItem,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
-        commit: Boolean = true,
+        commit: Boolean = false,
     ): List<VodWatchlistItem> = synchronized(lock) {
         val decoded = tryDecodeVodWatchlistLocked(prefs) ?: return emptyList()
         val scopedProfile = item.profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
@@ -519,7 +519,7 @@ object UxPreferencesStore {
         profileId: String,
         itemKey: String,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
-        commit: Boolean = true,
+        commit: Boolean = false,
     ): List<VodWatchlistItem> = synchronized(lock) {
         val decoded = tryDecodeVodWatchlistLocked(prefs) ?: return emptyList()
         val scopedProfile = profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
@@ -765,7 +765,7 @@ object UxPreferencesStore {
             .sortedByDescending { it.testedAtEpochMs }
             .take(maxEntries.coerceAtLeast(1))
         val encoded = json.encodeToString(trimmed)
-        prefs.edit(commit = true) {
+        prefs.edit(commit = false) {
             putString(UxPreferenceKeys.KEY_SPEED_TEST_HISTORY_JSON, encoded)
         }
     }
@@ -795,7 +795,7 @@ object UxPreferencesStore {
     }
 
     fun clearSpeedTestHistory(prefs: PreferencesStore) = synchronized(lock) {
-        prefs.edit(commit = true) {
+        prefs.edit(commit = false) {
             remove(UxPreferenceKeys.KEY_SPEED_TEST_HISTORY_JSON)
         }
         Unit

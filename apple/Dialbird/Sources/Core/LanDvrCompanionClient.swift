@@ -207,13 +207,69 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
     /// `NSError.userInfo` key carrying the companion's machine-readable error `code`, when it sent one.
     static let errorCodeUserInfoKey = "LanCompanionErrorCode"
     private static let scheduleRequestDeadline: TimeInterval = 10
+    private static let maxCachedApiSessions = 8
+
+    private struct ApiSessionKey: Hashable {
+        let host: String
+        let port: Int
+        let pinHex: String
+        let resourceTimeoutMs: Int?
+    }
 
     private let keychain: AppleKeychainStore
     private let lock = NSLock()
     private var pairedServer: CompanionServerRecord?
     private var loopbackProxy: CompanionLoopbackStreamProxy?
+    private var apiSessions: [ApiSessionKey: URLSession] = [:]
     private var mutationRestrictedProvider: (() -> Bool)?
     private var onPairingChanged: (() -> Void)?
+
+    deinit {
+        invalidateApiSessions()
+    }
+
+    private func invalidateApiSessions() {
+        lock.lock()
+        let sessions = Array(apiSessions.values)
+        apiSessions.removeAll()
+        lock.unlock()
+        sessions.forEach { $0.invalidateAndCancel() }
+    }
+
+    private func pooledApiSession(for server: CompanionServerRecord, resourceTimeout: TimeInterval?) -> URLSession {
+        let key = ApiSessionKey(
+            host: server.host.lowercased(),
+            port: server.port,
+            pinHex: server.serverFingerprint.lowercased(),
+            resourceTimeoutMs: resourceTimeout.map { Int(($0 * 1000.0).rounded()) }
+        )
+        lock.lock()
+        if let existing = apiSessions[key] {
+            lock.unlock()
+            return existing
+        }
+        var evicted: URLSession?
+        if apiSessions.count >= Self.maxCachedApiSessions, let firstKey = apiSessions.keys.first {
+            evicted = apiSessions.removeValue(forKey: firstKey)
+        }
+        let delegate = CompanionPinnedSessionDelegate(
+            expectedFingerprintHex: server.serverFingerprint,
+            allowTrustOnFirstUseProbe: false
+        )
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        configuration.urlCredentialStorage = nil
+        configuration.httpAdditionalHeaders = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if let resourceTimeout { configuration.timeoutIntervalForResource = resourceTimeout }
+        let created = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        apiSessions[key] = created
+        lock.unlock()
+        evicted?.invalidateAndCancel()
+        return created
+    }
 
     init(keychain: AppleKeychainStore) {
         self.keychain = keychain
@@ -267,6 +323,7 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         let notify = onPairingChanged
         lock.unlock()
         proxy?.stop()
+        invalidateApiSessions()
         notify?()
     }
 
@@ -367,6 +424,7 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         pairedServer = record
         let notify = onPairingChanged
         lock.unlock()
+        invalidateApiSessions()
         notify?()
         return record
     }
@@ -638,14 +696,7 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
               let url = URL(string: "https://\(urlHost):\(server.port)\(path)") else {
             throw NSError(domain: "LanCompanion", code: -2)
         }
-        let delegate = CompanionPinnedSessionDelegate(
-            expectedFingerprintHex: server.serverFingerprint,
-            allowTrustOnFirstUseProbe: false
-        )
-        let configuration = URLSessionConfiguration.ephemeral
-        if let resourceTimeout { configuration.timeoutIntervalForResource = resourceTimeout }
-        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
+        let session = pooledApiSession(for: server, resourceTimeout: resourceTimeout)
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.httpMethod = method
         req.setValue("Bearer \(server.bearerToken)", forHTTPHeaderField: "Authorization")

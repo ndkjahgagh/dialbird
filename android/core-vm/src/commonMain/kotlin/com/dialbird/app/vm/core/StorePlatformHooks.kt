@@ -253,6 +253,10 @@ interface StorePlatformHost {
         SportsConfigLoader(prefs = prefs, seedVersion = DialbirdBuildConstants.VERSION_CODE)
 
     fun onEnabledAppModulesChanged(modules: EnabledAppModules) {}
+    /** P69: Allows cold-start bootstrap to persist module prefs/TV Home cleanup without duplicate PeriodicSyncWorker scheduling. */
+    fun onEnabledAppModulesChanged(modules: EnabledAppModules, schedulePeriodicSync: Boolean) {
+        onEnabledAppModulesChanged(modules)
+    }
 
     /** Flushes any asynchronous local preference/stats persistence before store teardown. */
     fun flushPlatformStores() {}

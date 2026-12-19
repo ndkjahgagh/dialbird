@@ -458,6 +458,11 @@ internal class DesktopAppServices(
             val initialNativeHdrSurface = Platform.isWindows() &&
                 prefs.getBoolean(DesktopTrayManager.PREF_NATIVE_HDR_SURFACE, false)
             val playbackEngine = DesktopPlaybackEngine(rawPlaybackEngine)
+            // P163: Persist LGPL DFA audit stamp in cacheDir (SHA-256 tamper verification still runs every launch).
+            if (System.getProperty("dialbird.lgpl.auditCacheFile").isNullOrBlank()) {
+                val stampFile = desktopPaths.cacheDir.resolve("lgpl_audit_v1.stamp")
+                System.setProperty("dialbird.lgpl.auditCacheFile", stampFile.absolutePath)
+            }
             val httpClient = IptvHttpClient()
 
             val languageTagState = mutableStateOf(prefs.getString(WindowsLocaleHost.PREF_APP_LANGUAGE).orEmpty())

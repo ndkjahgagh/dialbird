@@ -1286,8 +1286,9 @@ final class AppModel {
                 }
                 let favOrdered = state.favoriteOrderIds.compactMap { matchedById[$0] }
                 let channelsForShelf = favOrdered.isEmpty ? Array(state.visibleChannels.prefix(8)) : Array(favOrdered.prefix(8))
+                let epgByChannel: [String: [EpgProgramEntity]] = channelsForShelf.isEmpty ? [:] : state.epgByChannelId
                 favEntries = channelsForShelf.map { ch in
-                    let curProg = state.epgByChannelId[ch.channelId]?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+                    let curProg = epgByChannel[ch.channelId]?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
                     let safeLogo = TopShelfImageUrlValidator.validatedHttpImageUrl(ch.logoUrl)?.absoluteString
                     return TopShelfChannelEntry(
                         channelId: ch.channelId,

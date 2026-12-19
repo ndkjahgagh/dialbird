@@ -423,7 +423,9 @@ fun TvGuideScreen(
     val nowSecState = rememberEpgNowBucketSecState(state.epgSummaryEpochSec)
     val allChannels = state.visibleChannels
     // UI-PB-P2-1: Offload O(20k) playlist/channel filtering & replay-window EPG merging off the main thread.
-    val replayNowSec = if (showReplaysOnly) (nowSecState.value / 300L) * 300L else 0L
+    val replayNowSec by remember(nowSecState, showReplaysOnly) {
+        androidx.compose.runtime.derivedStateOf { if (showReplaysOnly) (nowSecState.value / 300L) * 300L else 0L }
+    }
     val replayEpgInput = if (showReplaysOnly) state.epgByChannelId else null
     val replayWindowInput = if (showReplaysOnly) state.replayWindowProgramsByChannelId else null
     // Opt #7: Split base channel projection (time/EPG-independent) from replay-only filtering.

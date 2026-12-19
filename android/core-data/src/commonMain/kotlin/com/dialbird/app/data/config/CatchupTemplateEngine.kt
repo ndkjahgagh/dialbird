@@ -30,8 +30,8 @@ object CatchupTemplateEngine {
 
     private val CATCHUP_ID_PLACEHOLDER_RE = Regex("""\$?\{catchup-id(?::[^}]*)?\}""", RegexOption.IGNORE_CASE)
 
-    private const val MAX_IDS_PER_FEED_BUCKET = 60_000
-    private const val MAX_FEED_BUCKETS = 64
+    private const val MAX_IDS_PER_FEED_BUCKET = 30_000
+    private const val MAX_FEED_BUCKETS = 16
 
     const val PREF_XTREAM_TIMESHIFT_FORMATS_JSON = "xtream_timeshift_formats_json"
     const val DEFAULT_XTREAM_TIMESHIFT_FORMAT = "yyyy-MM-dd:HH-mm"

@@ -217,6 +217,15 @@ class PlexSmartDownloadManager(
                     if ((existing != null && existing.status in ACTIVE_OR_DONE_STATUSES) || isUserPaused) {
                         return@withClaim
                     }
+                    // P184: Re-check offline progress outbox under syncMutex so concurrent watched-prunes win.
+                    if (serverMachineId.isNotBlank()) {
+                        val watchedConcurrently = syncMutex.withLock {
+                            outboxDao.getByKey(rule.profileId, ruleUserUuid, serverMachineId, ep.ratingKey)
+                                ?.takeIf { it.syncedAtEpochMs == null }
+                                ?.markedWatched == true
+                        }
+                        if (watchedConcurrently) return@withClaim
+                    }
 
                     // M84: Skip multi-part split Plex items rather than downloading only part 1.
                     if ((fullEp.primaryMedia?.parts?.size ?: 0) > 1) return@withClaim

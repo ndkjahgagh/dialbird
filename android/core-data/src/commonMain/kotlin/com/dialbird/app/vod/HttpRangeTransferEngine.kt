@@ -501,6 +501,7 @@ internal class HttpRangeTransferEngine(
                                         var bytesSinceFreeSpaceCheck = 0L
                                         var bytesSinceLoopMetrics = 0L
                                         var readsSinceMetrics = 0
+                                        var cachedOtherUsedBytes = if (maxStorageBytes > 0L) currentOtherUsedBytes() else 0L
                                         var firstChunkWritten = false
 
                                         try {
@@ -524,12 +525,17 @@ internal class HttpRangeTransferEngine(
                                                     break
                                                 }
                                                 if (read > 0L) {
-                                                    if (maxStorageBytes > 0L &&
-                                                        currentOtherUsedBytes() + currentDownloaded + read > maxStorageBytes
-                                                    ) {
-                                                        scratch.clear()
-                                                        quotaExceededDuringWrite = true
-                                                        break
+                                                    if (maxStorageBytes > 0L) {
+                                                        var otherUsed = cachedOtherUsedBytes
+                                                        if (otherUsed + currentDownloaded + read > maxStorageBytes) {
+                                                            otherUsed = currentOtherUsedBytes()
+                                                            cachedOtherUsedBytes = otherUsed
+                                                        }
+                                                        if (otherUsed + currentDownloaded + read > maxStorageBytes) {
+                                                            scratch.clear()
+                                                            quotaExceededDuringWrite = true
+                                                            break
+                                                        }
                                                     }
                                                     if (entry.itemKind == VodDownloadManager.CATCHUP) {
                                                         CatchupTransfer.checkBytes(scratch, currentDownloaded, read, expectedChunkEndBytes)
@@ -555,6 +561,9 @@ internal class HttpRangeTransferEngine(
                                                         firstChunkWritten = true
                                                         bytesSinceLoopMetrics = 0L
                                                         readsSinceMetrics = 0
+                                                        if (maxStorageBytes > 0L) {
+                                                            cachedOtherUsedBytes = currentOtherUsedBytes()
+                                                        }
                                                         ConcurrentDownloadCoordinator.updateActiveQuotaBytes(dirKey, transferKey, currentDownloaded)
                                                         val tNow = nowMs()
                                                         val elapsedReportMs = tNow - lastReportMs

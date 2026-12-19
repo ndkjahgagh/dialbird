@@ -344,6 +344,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         weak var task: URLSessionDataTask?
         var prefix = AppleHlsPrefix()
         var advertisedPlaylist = false
+        var matchesExactValidators = false
 
         init(streamSession: URLSession, response: HTTPURLResponse, task: URLSessionDataTask,
              disposition: @escaping (URLSession.ResponseDisposition) -> Void) {
@@ -355,6 +356,17 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         }
     }
 
+    private struct OrdinaryProbeKey: Hashable {
+        let routeId: String
+        let url: URL
+        let etag: String?
+        let lastModified: String?
+        let totalLength: Int64?
+        let contentEncoding: String
+    }
+
+    private static let ordinaryProbeCacheTtl: TimeInterval = 60
+    private static let maxOrdinaryProbeCacheEntries = 64
     private static let rangeProbeDeadline: TimeInterval = 5
     private static let maxRedirects = 10
     private let lock = NSLock()
@@ -363,6 +375,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
     private var streamStates: [ObjectIdentifier: StreamTaskState] = [:]
     private var probeStates: [ObjectIdentifier: StreamTaskState] = [:]
     private var activeStreamsByRoute: [String: [ObjectIdentifier: StreamTaskState]] = [:]
+    private var ordinaryProbeCache: [OrdinaryProbeKey: TimeInterval] = [:]
     private var defaultPolicy: RedirectPolicyContext?
     fileprivate weak var ownerProxy: AppleOriginBoundAuthProxy?
 
@@ -473,6 +486,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         lock.lock()
         let tracked = activeStreamsByRoute.removeValue(forKey: routeId).map { Array($0.values) } ?? []
         let active = streamStates.values.filter { $0.routeId == routeId }
+        ordinaryProbeCache = ordinaryProbeCache.filter { $0.key.routeId != routeId }
         lock.unlock()
         var seen = Set<ObjectIdentifier>()
         for state in tracked + active {
@@ -590,6 +604,13 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
             probe.advertisedPlaylist = AppleHlsPrefix.isAdvertised(
                 contentType: prefixResponse.value(forHTTPHeaderField: "Content-Type") ?? "", finalUrl: finalUrl
             )
+            let origEtag = probe.response.value(forHTTPHeaderField: "ETag")
+            let probeEtag = prefixResponse.value(forHTTPHeaderField: "ETag")
+            let origLm = probe.response.value(forHTTPHeaderField: "Last-Modified")
+            let probeLm = prefixResponse.value(forHTTPHeaderField: "Last-Modified")
+            probe.matchesExactValidators = (origEtag != nil || origLm != nil) &&
+                origEtag == probeEtag &&
+                origLm == probeLm
             completionHandler(.allow)
             return
         }
@@ -709,6 +730,21 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
             } else if httpResp.statusCode == 206 && !Self.canBufferPlaylist(httpResp) &&
                 Self.needsByteZeroRangeProbe(httpResp) {
                 if !AppleHlsPrefix.isExplicitMediaType(contentType) {
+                    if let cacheKey = Self.makeOrdinaryProbeKey(routeId: state.routeId, response: httpResp) {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        lock.lock()
+                        let hitExpiry = ordinaryProbeCache[cacheKey]
+                        if let hitExpiry, hitExpiry <= now {
+                            ordinaryProbeCache.removeValue(forKey: cacheKey)
+                        }
+                        lock.unlock()
+                        if let hitExpiry, hitExpiry > now {
+                            state.headersSent = true
+                            send(Self.buildHttpResponseHeaderBlock(from: httpResp), state: state, task: dataTask)
+                            completionHandler(.allow)
+                            return
+                        }
+                    }
                     startRangeProbe(session, task: dataTask, state: state, response: httpResp,
                                     disposition: completionHandler)
                     return
@@ -976,6 +1012,22 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         return probe
     }
 
+    private static func makeOrdinaryProbeKey(routeId: String, response: HTTPURLResponse) -> OrdinaryProbeKey? {
+        guard !routeId.isEmpty, let url = response.url else { return nil }
+        let etag = response.value(forHTTPHeaderField: "ETag")
+        let lastModified = response.value(forHTTPHeaderField: "Last-Modified")
+        guard etag != nil || lastModified != nil else { return nil }
+        let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity"
+        return OrdinaryProbeKey(
+            routeId: routeId,
+            url: url,
+            etag: etag,
+            lastModified: lastModified,
+            totalLength: byteRange(response)?.total,
+            contentEncoding: encoding
+        )
+    }
+
     private func finishRangeProbe(task: URLSessionTask, kind: AppleHlsPrefix.Kind) {
         let probeKey = ObjectIdentifier(task)
         lock.lock()
@@ -984,6 +1036,16 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
             return
         }
         let originalTask = state.task
+        if kind == .ordinary && probe.matchesExactValidators,
+           let cacheKey = Self.makeOrdinaryProbeKey(routeId: state.routeId, response: probe.response) {
+            let now = ProcessInfo.processInfo.systemUptime
+            ordinaryProbeCache = ordinaryProbeCache.filter { $0.value > now }
+            if ordinaryProbeCache.count >= Self.maxOrdinaryProbeCacheEntries,
+               let oldest = ordinaryProbeCache.min(by: { $0.value < $1.value })?.key {
+                ordinaryProbeCache.removeValue(forKey: oldest)
+            }
+            ordinaryProbeCache[cacheKey] = now + Self.ordinaryProbeCacheTtl
+        }
         lock.unlock()
 
         task.cancel()
@@ -2265,7 +2327,12 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
             pinnedRoute.close()
             return nil
         }
-        let hopSession = URLSession(configuration: hopCfg, delegate: delegate, delegateQueue: delegateQueue)
+        // P143: Give each pooled origin its own serial OperationQueue so different origins do not head-of-line block.
+        let hopQueue = OperationQueue()
+        hopQueue.name = "com.dialbird.auth.proxy.session.\(origin.host)"
+        hopQueue.maxConcurrentOperationCount = 1
+        hopQueue.qualityOfService = .userInitiated
+        let hopSession = URLSession(configuration: hopCfg, delegate: delegate, delegateQueue: hopQueue)
         let createdNow = ProcessInfo.processInfo.systemUptime
         let newEntry = PooledPinnedSessionEntry(
             key: key,

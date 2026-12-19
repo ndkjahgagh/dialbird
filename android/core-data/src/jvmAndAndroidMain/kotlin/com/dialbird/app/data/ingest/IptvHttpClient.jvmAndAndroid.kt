@@ -138,17 +138,22 @@ sealed class ConditionalHttpResult {
 }
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-actual class IptvHttpClient(
-    baseClient: OkHttpClient,
+actual class IptvHttpClient private constructor(
+    private val baseClientProvider: () -> OkHttpClient,
+    @Suppress("UNUSED_PARAMETER") lazyMarker: Boolean,
 ) {
-    actual constructor() : this(sharedBaseClient)
+    constructor(baseClient: OkHttpClient) : this({ baseClient }, true)
+    actual constructor() : this({ sharedBaseClient }, true)
 
-    val client: OkHttpClient = baseClient.newBuilder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(240, TimeUnit.SECONDS)
-        .build()
+    // P167: Defer OkHttpClient / Windows trust-store initialization off pre-window & Android main thread.
+    val client: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        baseClientProvider().newBuilder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(240, TimeUnit.SECONDS)
+            .build()
+    }
 
     actual suspend fun openStreamBufferedAsync(
         url: String,

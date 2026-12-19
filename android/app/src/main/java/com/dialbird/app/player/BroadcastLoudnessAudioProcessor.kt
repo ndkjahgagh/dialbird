@@ -180,6 +180,19 @@ internal object BroadcastLoudnessDsp {
     }
 
     /** Hot-path per-frame processor with zero allocations or `pow`/`exp`/`log10` calls; returns linear total gain. */
+    private inline fun fastSoftLimit(x: Float, ceiling: Float, invCeiling: Float): Float {
+        val u = x * invCeiling
+        val limitedNorm = when {
+            u >= 3.0f -> 1.0f
+            u <= -3.0f -> -1.0f
+            else -> {
+                val u2 = u * u
+                u * (27.0f + u2) / (27.0f + 9.0f * u2)
+            }
+        }
+        return (ceiling * limitedNorm).coerceIn(-1.0f, 1.0f)
+    }
+
     internal fun processFrameCompiled(
         samples: FloatArray,
         channelCount: Int,
@@ -204,7 +217,7 @@ internal object BroadcastLoudnessDsp {
         }
         val totalGain = params.makeupLinear * compGain * cfg.userGainLinear
         val ceiling = cfg.ceilingLinear
-        val invCeiling = cfg.invCeiling
+        val invCeiling = cfg.invCeiling.toFloat()
         val lpAlpha = cfg.lpAlpha
         val speechLift = params.speechLiftGain
         val lpPrev = state.lpPrev
@@ -217,9 +230,8 @@ internal object BroadcastLoudnessDsp {
                 x += (x - low) * speechLift
             }
             val boosted = x * totalGain
-            // Soft tanh limiter prevents harsh digital clipping on sudden commercials or explosions.
-            val limited = ceiling * tanh(boosted.toDouble() * invCeiling).toFloat()
-            samples[c] = limited.coerceIn(-1.0f, 1.0f)
+            // Padé soft limiter approximates tanh() cleanly with zero per-sample libm calls.
+            samples[c] = fastSoftLimit(boosted, ceiling, invCeiling)
         }
         return totalGain
     }
@@ -246,7 +258,7 @@ internal object BroadcastLoudnessDsp {
         val compressionActive = cfg.compressionActive
         val userGainLinear = cfg.userGainLinear
         val ceiling = cfg.ceilingLinear
-        val invCeiling = cfg.invCeiling
+        val invCeiling = cfg.invCeiling.toFloat()
         val attackCoeff = cfg.attackCoeff
         val oneMinusAttack = cfg.oneMinusAttackCoeff
         val releaseCoeff = cfg.releaseCoeff
@@ -288,8 +300,7 @@ internal object BroadcastLoudnessDsp {
                     val low = prev + lpAlpha * (x - prev)
                     lpPrev[c] = low
                     x += (x - low) * speechLift
-                    val limited = (ceiling * tanh((x * totalGain).toDouble() * invCeiling).toFloat())
-                        .coerceIn(-1.0f, 1.0f)
+                    val limited = fastSoftLimit(x * totalGain, ceiling, invCeiling)
                     samples[base + c] = (limited * PCM16_MAX_SCALE).roundToInt()
                         .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                         .toShort()
@@ -297,8 +308,7 @@ internal object BroadcastLoudnessDsp {
             } else {
                 for (c in 0 until ch) {
                     val x = samples[base + c].toFloat() / INV_PCM16_SCALE
-                    val limited = (ceiling * tanh((x * totalGain).toDouble() * invCeiling).toFloat())
-                        .coerceIn(-1.0f, 1.0f)
+                    val limited = fastSoftLimit(x * totalGain, ceiling, invCeiling)
                     samples[base + c] = (limited * PCM16_MAX_SCALE).roundToInt()
                         .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                         .toShort()
@@ -329,7 +339,7 @@ internal object BroadcastLoudnessDsp {
         val compressionActive = cfg.compressionActive
         val userGainLinear = cfg.userGainLinear
         val ceiling = cfg.ceilingLinear
-        val invCeiling = cfg.invCeiling
+        val invCeiling = cfg.invCeiling.toFloat()
         val attackCoeff = cfg.attackCoeff
         val oneMinusAttack = cfg.oneMinusAttackCoeff
         val releaseCoeff = cfg.releaseCoeff
@@ -371,14 +381,12 @@ internal object BroadcastLoudnessDsp {
                     val low = prev + lpAlpha * (x - prev)
                     lpPrev[c] = low
                     x += (x - low) * speechLift
-                    samples[base + c] = (ceiling * tanh((x * totalGain).toDouble() * invCeiling).toFloat())
-                        .coerceIn(-1.0f, 1.0f)
+                    samples[base + c] = fastSoftLimit(x * totalGain, ceiling, invCeiling)
                 }
             } else {
                 for (c in 0 until ch) {
                     val x = samples[base + c]
-                    samples[base + c] = (ceiling * tanh((x * totalGain).toDouble() * invCeiling).toFloat())
-                        .coerceIn(-1.0f, 1.0f)
+                    samples[base + c] = fastSoftLimit(x * totalGain, ceiling, invCeiling)
                 }
             }
             base += ch
