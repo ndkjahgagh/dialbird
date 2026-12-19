@@ -507,6 +507,9 @@ enum AppleNetworkAddressPolicy {
     /// public IPs, and public DNS domains; allows RFC1918/CGNAT/ULA/mDNS/single-label LAN hostnames
     /// (and optionally loopback when `allowLoopback == true`).
     static func validatedLanHostForUrl(_ rawHost: String, allowLoopback: Bool = true) -> String? {
+        if rawHost.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F || CharacterSet.controlCharacters.contains($0) }) {
+            return nil
+        }
         let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !hasControlOrInjectionChars(trimmed) else { return nil }
         let clean = stripBrackets(trimmed)

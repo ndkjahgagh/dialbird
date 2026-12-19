@@ -211,7 +211,7 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             channel: ch,
             source: src,
             secrets: secrets,
-            startEpochSec: nowSec - 3600,
+            startEpochSec: nowSec - 7200,
             durationMinutes: 90,
             globalDefaultUserAgent: StreamUrlResolver.shared.DEFAULT_USER_AGENT,
             nowEpochSec: nowSec,
@@ -301,7 +301,8 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertEqual(playbackState.activeSkipSegment(positionMs: 10_000)?.id, "seg-intro")
         XCTAssertEqual(playbackState.activeSkipSegment(positionMs: 44_999)?.type, .intro)
         XCTAssertNil(playbackState.activeSkipSegment(positionMs: 45_000))
-        XCTAssertNil(playbackState.activeSkipSegment(positionMs: 55_000))
+        XCTAssertEqual(playbackState.activeSkipSegment(positionMs: 55_000)?.id, "seg-ad")
+        XCTAssertEqual(playbackState.activeSkipSegment(positionMs: 55_000)?.type, .commercial)
         XCTAssertEqual(playbackState.activeSkipSegment(positionMs: 120_000)?.type, .outro)
         XCTAssertNil(playbackState.activeSkipSegment(positionMs: 150_000))
     }

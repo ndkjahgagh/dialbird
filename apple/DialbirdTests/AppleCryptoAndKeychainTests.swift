@@ -382,7 +382,8 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
         let decoded = try XCTUnwrap(ApplePlexSecretStore.decodePlexConfig(encoded))
         XCTAssertTrue(decoded.homeSessionLocked)
         XCTAssertEqual(decoded.effectiveTokenForUser(userUuid: nil, strict: true), "")
-        XCTAssertEqual(decoded.effectiveTokenForUser(userUuid: "owner-uuid", strict: true), "tok-owner")
+        // Locked Plex Home sessions fail closed even for the owner UUID until unlocked.
+        XCTAssertEqual(decoded.effectiveTokenForUser(userUuid: "owner-uuid", strict: true), "")
 
         // Legacy serialized PlexConfig JSON without homeSessionLocked defaults safely to false.
         let legacyEncoded = encoded.replacingOccurrences(of: "\"homeSessionLocked\":true,", with: "")

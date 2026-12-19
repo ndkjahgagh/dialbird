@@ -125,11 +125,11 @@ enum AppleStreamSecurity {
     }
 
     static func isAllowedPlaybackURLString(_ raw: String) -> Bool {
+        if raw.unicodeScalars.contains(where: { $0.value == 0x0D || $0.value == 0x0A || $0.value == 0x00 }) {
+            return false
+        }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              !trimmed.contains("\r"),
-              !trimmed.contains("\n"),
-              !trimmed.contains("\0"),
               let url = URL(string: trimmed) else {
             return false
         }
@@ -138,9 +138,7 @@ enum AppleStreamSecurity {
 
     static func isAllowedPlaybackURL(_ url: URL) -> Bool {
         let raw = url.absoluteString
-        guard !raw.contains("\r"),
-              !raw.contains("\n"),
-              !raw.contains("\0"),
+        guard !raw.unicodeScalars.contains(where: { $0.value == 0x0D || $0.value == 0x0A || $0.value == 0x00 }),
               let scheme = url.scheme?.lowercased(),
               !scheme.isEmpty else {
             return false
@@ -1486,7 +1484,7 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         guard let origin = AppleStreamSecurity.NormalizedOrigin(url: targetUrl) else { return nil }
         ensureStarted()
 
-        let deadline = Date().addingTimeInterval(1.0)
+        let deadline = Date().addingTimeInterval(5.0)
         condition.lock()
         while port == 0 && listener != nil {
             if !condition.wait(until: deadline) {
