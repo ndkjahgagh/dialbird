@@ -175,47 +175,62 @@ jobs:
         working-directory: apple
         run: xcodegen generate
 
-      - name: Discover Available iOS and tvOS Simulators
+      - name: Discover available iPhone, iPad and Apple TV simulators
         id: sims
         run: |
           python3 -B - <<'PY'
-          import json, os, subprocess, sys
+          import json, os, re, subprocess
           raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"])
           devices = json.loads(raw).get("devices", {})
-          ios_id = ""
-          tvos_id = ""
-          for runtime, items in sorted(devices.items(), reverse=True):
-              for dev in items:
-                  if not dev.get("isAvailable", False):
+          runtimes = sorted(devices, key=lambda r: tuple(map(int, re.findall(r"\d+", r))), reverse=True)
+
+          def select(platform, model):
+              for runtime in runtimes:
+                  if f".{platform}-" not in runtime:
                       continue
-                  name = dev.get("name", "")
-                  if "iOS" in runtime and "iPhone" in name and not ios_id:
-                      ios_id = dev["udid"]
-                  if "tvOS" in runtime and "Apple TV" in name and not tvos_id:
-                      tvos_id = dev["udid"]
-          print(f"picked ios={ios_id} tvos={tvos_id}")
-          if not ios_id or not tvos_id:
-              sys.exit("Missing iOS or tvOS simulator runtime on runner")
+                  for dev in devices[runtime]:
+                      if dev.get("isAvailable") and dev["name"].startswith(model):
+                          print(f"Selected {dev['name']} on {runtime}")
+                          return dev["udid"]
+              raise SystemExit(f"Missing available {model} simulator on {platform}")
+
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"ios_id={ios_id}\n")
-              f.write(f"tvos_id={tvos_id}\n")
+              print("ios_id=" + select("iOS", "iPhone"), file=f)
+              print("ipad_id=" + select("iOS", "iPad"), file=f)
+              print("tvos_id=" + select("tvOS", "Apple TV"), file=f)
           PY
 
-      - name: Build and Test Dialbird-iOS on Simulator
+      - name: Build and Test Dialbird-iOS on iPhone Simulator
         working-directory: apple
         run: |
           xcodebuild test \
             -project Dialbird.xcodeproj \
             -scheme Dialbird-iOS \
             -sdk iphonesimulator \
-            -destination "platform=iOS Simulator,id=${{ steps.sims.outputs.ios_id }}" \
+            -destination "platform=iOS Simulator,id=${{ steps.sims.outputs.ios_id }},arch=arm64" \
             -resultBundlePath build/Dialbird-iOS.xcresult \
             CODE_SIGNING_ALLOWED=YES \
             CODE_SIGNING_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO \
             DIALBIRD_IOS_ENTITLEMENTS=Dialbird/Dialbird-NoMulticast.entitlements
 
+      - name: Build and Test Dialbird-iOS on iPad Simulator
+        if: ${{ !cancelled() && steps.sims.outcome == 'success' }}
+        working-directory: apple
+        run: |
+          xcodebuild test \
+            -project Dialbird.xcodeproj \
+            -scheme Dialbird-iOS \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=${{ steps.sims.outputs.ipad_id }},arch=arm64" \
+            -resultBundlePath build/Dialbird-iPad.xcresult \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            DIALBIRD_IOS_ENTITLEMENTS=Dialbird/Dialbird-NoMulticast.entitlements
+
       - name: Build and Test Dialbird-tvOS (with Top Shelf) on Simulator
+        if: ${{ !cancelled() && steps.sims.outcome == 'success' }}
         working-directory: apple
         run: |
           xcodebuild test \
@@ -229,6 +244,22 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             DIALBIRD_TVOS_ENTITLEMENTS=Dialbird/DialbirdTV-NoMulticast.entitlements
 
+      - name: Require tests on all three simulator families
+        working-directory: apple
+        run: |
+          python3 -B - <<'PY'
+          import json, subprocess
+          for target in ("iOS", "iPad", "tvOS"):
+              path = f"build/Dialbird-{target}.xcresult"
+              summary = json.loads(subprocess.check_output([
+                  "xcrun", "xcresulttool", "get", "test-results", "summary", "--path", path
+              ]))
+              passed, failed = summary["passedTests"], summary["failedTests"]
+              print(f"{target}: {passed} passed, {failed} failed, {summary['skippedTests']} skipped")
+              if passed < 1 or failed:
+                  raise SystemExit(f"Expected a passing test suite for {target}")
+          PY
+
       - name: Upload Xcode Test Results
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -236,6 +267,7 @@ jobs:
           name: apple-ci-test-results
           path: |
             apple/build/Dialbird-iOS.xcresult
+            apple/build/Dialbird-iPad.xcresult
             apple/build/Dialbird-tvOS.xcresult
           if-no-files-found: ignore
 
