@@ -87,6 +87,7 @@ import com.dialbird.app.vm.core.SmbDvrSecretStore
 import com.dialbird.app.vm.core.SourceSyncPlatform
 import com.dialbird.app.vm.core.StorePlatformHost
 import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.vm.core.VmAtomicBoolean
 import com.dialbird.app.vm.core.VmAtomicReference
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vm.core.platformOsBootCount
@@ -97,12 +98,12 @@ import com.dialbird.app.vod.VodKind
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -1634,7 +1635,10 @@ class DialbirdAppleContainer(
     vodDownloadPlatformHost: VodDownloadPlatformHost? = null,
     reminderDelegate: AppleReminderDelegate? = null,
 ) {
-    val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val scopeJob = SupervisorJob()
+    private val disposing = VmAtomicBoolean()
+    private val databaseClosed = CompletableDeferred<Unit>()
+    val scope: CoroutineScope = CoroutineScope(scopeJob + Dispatchers.Main)
     val prefs: PreferencesStore = AppleUserDefaultsPreferencesStore(suiteName = preferencesSuiteName)
     private val parentalPrefs: PreferencesStore = AppleUserDefaultsPreferencesStore(
         suiteName = preferencesSuiteName,
@@ -2000,10 +2004,30 @@ class DialbirdAppleContainer(
     fun onPictureInPictureStoppedWhileBackgrounded() = store.onPictureInPictureStoppedWhileBackgrounded()
 
     fun dispose() {
-        periodicSyncScheduler.stop()
-        store.onCleared()
-        storeRef.set(null)
-        scope.cancel()
-        runCatching { db.close() }
+        if (!disposing.compareAndSet(false, true)) return
+        try {
+            periodicSyncScheduler.stop()
+            store.onCleared()
+        } finally {
+            storeRef.set(null)
+            // Cancellation alone can leave a Room statement executing on an IO worker.
+            // Wait for all children without blocking Main, which some of them need to finish.
+            scopeJob.invokeOnCompletion {
+                try {
+                    db.close()
+                    databaseClosed.complete(Unit)
+                } catch (failure: Throwable) {
+                    databaseClosed.completeExceptionally(failure)
+                }
+            }
+            scopeJob.cancel()
+        }
+    }
+
+    /** For callers that need to remove or reopen the database immediately after shutdown. */
+    @Throws(Exception::class)
+    suspend fun disposeAndJoin() {
+        withContext(Dispatchers.Main.immediate) { dispose() }
+        databaseClosed.await()
     }
 }

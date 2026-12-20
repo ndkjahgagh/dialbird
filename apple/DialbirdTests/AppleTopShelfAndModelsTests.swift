@@ -65,7 +65,8 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
         }
     }
 
-    func testContainerAndCountryExcludeModeLifecycle() throws {
+    @MainActor
+    func testContainerAndCountryExcludeModeLifecycle() async throws {
         let tmpDb = FileManager.default.temporaryDirectory
             .appendingPathComponent("dialbird_test_\(UUID().uuidString).db")
             .path
@@ -96,8 +97,6 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             vodDownloadPlatformHost: nil,
             reminderDelegate: nil
         )
-        defer { container.dispose() }
-
         container.store.setCountryFilterMode(mode: .excludeSelected)
         container.store.toggleAllowedCountry(code: "UK")
 
@@ -105,11 +104,13 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
         XCTAssertTrue(slot.ownsCapacityLease())
         XCTAssertGreaterThanOrEqual(engine.recommendedMaxMultiViewSlots(), 2)
         engine.releaseSlot(slotId: 0)
+        // A second request must join the original shutdown, even during profile bootstrap.
+        container.dispose()
+        try await container.disposeAndJoin()
     }
 
     /// C08: Kotlin exceptions from @Throws suspend APIs must surface as Swift errors (not abort the process).
     @MainActor
-
     func testRestoreBadBackupJsonThrowsSwiftErrorInsteadOfTerminating() async throws {
         let tmpDb = FileManager.default.temporaryDirectory
             .appendingPathComponent("dialbird_test_\(UUID().uuidString).db")
@@ -138,8 +139,6 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             vodDownloadPlatformHost: nil,
             reminderDelegate: nil
         )
-        defer { container.dispose() }
-
         var restoreError: Error?
         do {
             _ = try await container.store.importBackupJson(
@@ -159,6 +158,7 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             exportError = error
         }
         XCTAssertNotNil(exportError)
+        try await container.disposeAndJoin()
     }
 
     func testKidsProfileIsolationAndPinGate() throws {

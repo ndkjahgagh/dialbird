@@ -683,8 +683,22 @@ final class AppleSmbAndDvrTests: XCTestCase {
 
         let client = LanDvrCompanionClient(keychain: keychain)
         defer { client.revokeLoopbackStreams() }
-        let firstLoopUrl = try XCTUnwrap(client.playbackLoopbackUrl(recordingId: "rec-42", partIndex: 0))
-        XCTAssertTrue(RecordingsView.isCompanionLoopbackUrl(firstLoopUrl))
+        func registeredPartZero() throws -> URL {
+            // Each call waits up to one second on the listener's readiness condition.
+            // A loaded simulator may need more than one interval to bind a fresh port.
+            var raw: String?
+            for _ in 0..<5 {
+                raw = client.playbackLoopbackUrl(recordingId: "rec-42", partIndex: 0)
+                if raw != nil { break }
+            }
+            let text = try XCTUnwrap(raw, "Companion loopback listener did not become ready")
+            let url = try XCTUnwrap(URL(string: text))
+            XCTAssertTrue(RecordingsView.isCompanionLoopbackUrl(text))
+            XCTAssertTrue(url.path.hasSuffix("/rec-42/0/stream.ts"))
+            XCTAssertTrue(client.isRegisteredLoopbackUrl(url))
+            return url
+        }
+        let firstLoopUrl = try registeredPartZero()
 
         var replayLocked = false
         let bridge = AppleDvrBridge(
@@ -716,15 +730,28 @@ final class AppleSmbAndDvrTests: XCTestCase {
             smbTargetId: nil
         )
         XCTAssertTrue(bridge.isChasePlayReady(item: activeCompanionRec))
-        XCTAssertFalse(bridge.resolvePlaybackUris(item: activeCompanionRec).isEmpty)
+        // Use explicit part metadata so this test never probes the dummy LAN server.
+        let parts = bridge.resolvePlaybackUris(item: activeCompanionRec, knownPartCount: 2)
+        XCTAssertEqual(parts.count, 2)
+        XCTAssertEqual(parts.first, firstLoopUrl.absoluteString)
+        let partOneText = try XCTUnwrap(parts.last)
+        let partOne = try XCTUnwrap(URL(string: partOneText))
+        XCTAssertTrue(partOne.path.hasSuffix("/rec-42/1/stream.ts"))
+        XCTAssertTrue(client.isRegisteredLoopbackUrl(partOne))
 
         replayLocked = true
         XCTAssertFalse(bridge.isChasePlayReady(item: activeCompanionRec))
-        XCTAssertTrue(bridge.resolvePlaybackUris(item: activeCompanionRec).isEmpty)
+        XCTAssertTrue(bridge.resolvePlaybackUris(item: activeCompanionRec, knownPartCount: 2).isEmpty)
 
         client.revokeLoopbackStreams()
-        let secondLoopUrl = try XCTUnwrap(client.playbackLoopbackUrl(recordingId: "rec-42", partIndex: 0))
+        XCTAssertFalse(client.isRegisteredLoopbackUrl(firstLoopUrl))
+        XCTAssertFalse(client.isRegisteredLoopbackUrl(partOne))
+        let secondLoopUrl = try registeredPartZero()
         XCTAssertNotEqual(firstLoopUrl, secondLoopUrl)
+        // A change of port alone must not satisfy revocation.
+        XCTAssertNotEqual(firstLoopUrl.path, secondLoopUrl.path)
+        XCTAssertFalse(client.isRegisteredLoopbackUrl(firstLoopUrl))
+        XCTAssertFalse(client.isRegisteredLoopbackUrl(partOne))
     }
 
     func testAppleDvrBridgeCompanionDeletePropagationAndPlayableStatusGating() throws {
