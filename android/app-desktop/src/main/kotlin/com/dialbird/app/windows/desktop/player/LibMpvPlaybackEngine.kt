@@ -649,8 +649,6 @@ class LibMpvPlaybackEngine(
             if (frame.outputOwner === videoOutputOwner) lastDrawnFrame = frame.frameNumber
         }
 
-        private fun slotDiskCacheDir(): File = File(File(paths.cacheDir, cacheSubdirName), "slot-$slotId")
-
         private fun shouldUseNativeWid(
             isMultiView: Boolean = currentConfig.isMultiView,
             wid: Long = attachedNativeWid,
@@ -1393,12 +1391,6 @@ class LibMpvPlaybackEngine(
                     }
                 }
                 "track-list/count" -> refreshTracksFromMpv(mpv)
-                "sub-text" -> if (prop.format == LibMpvNative.MPV_FORMAT_STRING) {
-                    if (slots.value[slotId]?.cues?.isNotEmpty() == true) {
-                        updateSlotState(slotId) { st -> st.copy(cues = emptyList()) }
-                        dispatchListeners { it.onCuesChanged(slotId, emptyList()) }
-                    }
-                }
             }
         }
 
@@ -2154,9 +2146,8 @@ class LibMpvPlaybackEngine(
                         }
                         api.mpv_set_property_string(mpv, "demuxer-lavf-o", effectiveDemuxerLavfOpts)
                         applyDecoderModeLocked(mpv, config.videoDecoderOverride ?: config.engineConfig.videoDecoderMode)
-                        applyEngineConfigLocked(mpv, config.engineConfig, config.isLive)
+                        applyEngineConfigLocked(mpv, config.engineConfig, config.isLive, config.loudnessMode)
                         applyAspectModeLocked(mpv, latestAspectMode)
-                        applyLoudnessModeLocked(mpv, config.loudnessMode)
                         applyAudioDelayLocked(mpv, config.engineConfig.audioSyncOffsetMs.toLong())
                         LibMpvNative.setDoubleProp(mpv, "sub-delay", globalCaptionOffsetMs / 1000.0)
                         LibMpvNative.setDoubleProp(mpv, "speed", currentSpeed.toDouble())
@@ -2215,7 +2206,11 @@ class LibMpvPlaybackEngine(
             LibMpvNative.api.mpv_set_property_string(mpv, "hwdec", hw)
         }
 
-        private fun applyDesktopAudioOptionsLocked(mpv: Pointer, config: PlayerEngineConfig) {
+        private fun applyDesktopAudioOptionsLocked(
+            mpv: Pointer,
+            config: PlayerEngineConfig,
+            mode: BroadcastLoudnessMode = loudnessMode,
+        ) {
             val api = LibMpvNative.api
             val matrix = MpvAudioMatrix.effectiveAudioMatrixConfig(audioMatrixOverrides, config, wasapiFallbackStep.get())
             buildDesktopAudioOptions(matrix).forEach { (key, value) ->
@@ -2223,7 +2218,7 @@ class LibMpvPlaybackEngine(
                 val effectiveVal = if (currentConfig.isMultiView && key == "audio-exclusive") "no" else value
                 api.mpv_set_property_string(mpv, key, effectiveVal)
             }
-            applyAudioFiltersLocked(mpv, loudnessMode)
+            applyAudioFiltersLocked(mpv, mode)
         }
 
         private fun applyAudioFiltersLocked(mpv: Pointer, mode: BroadcastLoudnessMode) {
@@ -2301,36 +2296,33 @@ class LibMpvPlaybackEngine(
             }
         }
 
-        private fun applyEngineConfigLocked(mpv: Pointer, config: PlayerEngineConfig, isLive: Boolean) {
+        private fun applyEngineConfigLocked(
+            mpv: Pointer,
+            config: PlayerEngineConfig,
+            isLive: Boolean,
+            mode: BroadcastLoudnessMode,
+        ) {
             val api = LibMpvNative.api
             val cacheOpts = buildDesktopCacheOptions(
-                cacheRootDir = slotDiskCacheDir(),
                 config = config,
                 isLive = isLive,
                 bypassVodDiskCache = currentConfig.bypassVodDiskCache,
             )
-            if (cacheOpts["cache-on-disk"] == "yes") {
-                slotDiskCacheDir().mkdirs()
-            }
             cacheOpts.forEach { (key, value) -> api.mpv_set_property_string(mpv, key, value) }
 
             if (desktopOsProvider() == DesktopOs.WINDOWS) {
-                applyDesktopAudioOptionsLocked(mpv, config)
+                applyDesktopAudioOptionsLocked(mpv, config, mode)
             } else {
                 MpvAudioMatrix.PLEX_STABILITY_OPTIONS.forEach { (key, value) ->
                     api.mpv_set_property_string(mpv, key, value)
                 }
                 val channels = if (config.stereoDownmix) "stereo" else "7.1,5.1,stereo"
                 api.mpv_set_property_string(mpv, "audio-channels", channels)
-                applyAudioFiltersLocked(mpv, loudnessMode)
+                applyAudioFiltersLocked(mpv, mode)
             }
 
             applyVideoFilterAndHdrLocked(mpv, config)
             applyPictureSettingsLocked(mpv, enhancementConfig.pictureSettings)
-        }
-
-        private fun applyLoudnessModeLocked(mpv: Pointer, mode: BroadcastLoudnessMode) {
-            applyAudioFiltersLocked(mpv, mode)
         }
 
         private fun applyAudioDelayLocked(mpv: Pointer, delayMs: Long) {
@@ -2492,10 +2484,9 @@ class LibMpvPlaybackEngine(
                 )
             }
             withLiveMpv { mpv ->
-                applyEngineConfigLocked(mpv, config, currentConfig.isLive)
+                applyEngineConfigLocked(mpv, config, currentConfig.isLive, config.broadcastLoudnessMode)
                 applyAspectModeLocked(mpv, aspectMode)
                 applyDecoderModeLocked(mpv, decoderOverride ?: currentConfig.videoDecoderOverride ?: config.videoDecoderMode)
-                applyLoudnessModeLocked(mpv, config.broadcastLoudnessMode)
                 applyAudioDelayLocked(mpv, config.audioSyncOffsetMs.toLong())
                 syncEffectiveAudioMuteLocked(mpv)
             }
@@ -2620,7 +2611,7 @@ class LibMpvPlaybackEngine(
         }
 
         override fun setLoudnessMode(mode: BroadcastLoudnessMode) {
-            withLiveMpv { mpv -> applyLoudnessModeLocked(mpv, mode) }
+            withLiveMpv { mpv -> applyAudioFiltersLocked(mpv, mode) }
         }
 
         override fun setAudioGainPercent(percent: Int) {
@@ -2871,9 +2862,6 @@ class LibMpvPlaybackEngine(
                 renderPipeline.finalizeRenderExecutorShutdown(
                     awaitTimeoutMs = minOf(1_000L, teardownTimeoutMs.coerceAtLeast(100L)),
                 )
-
-                // 3. Clean up any disk-backed demuxer cache files for this slot.
-                runCatching { slotDiskCacheDir().deleteRecursively() }
             }
         }
     }
@@ -3022,11 +3010,10 @@ class LibMpvPlaybackEngine(
         ): String = MpvHdrMetadataExtractor.buildDesktopVideoFilterChain(d3d11VsrEnabled, useD3d11Api, deinterlaceActive)
 
         fun buildDesktopCacheOptions(
-            cacheRootDir: File,
             config: PlayerEngineConfig,
             isLive: Boolean,
             bypassVodDiskCache: Boolean,
-        ): Map<String, String> = MpvSlotSecurity.buildDesktopCacheOptions(cacheRootDir, config, isLive, bypassVodDiskCache)
+        ): Map<String, String> = MpvSlotSecurity.buildDesktopCacheOptions(config, isLive, bypassVodDiskCache)
 
         fun buildDesktopVideoHdrOptions(config: PlayerEngineConfig): Map<String, String> =
             MpvHdrMetadataExtractor.buildDesktopVideoHdrOptions(config)

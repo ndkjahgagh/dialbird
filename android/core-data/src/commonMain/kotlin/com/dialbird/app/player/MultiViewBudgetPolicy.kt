@@ -119,6 +119,7 @@ object MultiViewBudgetPolicy {
         maxTiles: Int,
         accountBySource: Map<String, String> = emptyMap(),
         reservedByAccount: Map<String, Int> = emptyMap(),
+        peerAllowed: (ChannelEntity) -> Boolean = { true },
     ): List<ChannelEntity> {
         if (requestedChannels.isEmpty() || maxTiles <= 0) return emptyList()
         fun account(sourceId: String): String = accountBySource[sourceId] ?: sourceId
@@ -160,12 +161,16 @@ object MultiViewBudgetPolicy {
                 reserve(req.sourceId)
                 continue
             }
+            // Consult the fallback policy only for matching peers. In the common case
+            // the requested feeds fit and we never scan the rest of the playlist.
+            if (totalUsed >= deviceLimit) break
+            if (req.canonicalKey.isEmpty() && req.secondaryNetworkKey.isEmpty()) continue
             val peer = allEnabledChannels.firstOrNull { cand ->
-                cand.channelId !in usedChannelIds &&
+                ((req.canonicalKey.isNotEmpty() && cand.canonicalKey == req.canonicalKey) ||
+                    (req.secondaryNetworkKey.isNotEmpty() && cand.secondaryNetworkKey == req.secondaryNetworkKey)) &&
+                    cand.channelId !in usedChannelIds &&
                     (cand.canonicalKey.isEmpty() || cand.canonicalKey !in usedCanonicalKeys) &&
-                    hasRoom(cand.sourceId) &&
-                    ((req.canonicalKey.isNotEmpty() && cand.canonicalKey == req.canonicalKey) ||
-                        (req.secondaryNetworkKey.isNotEmpty() && cand.secondaryNetworkKey == req.secondaryNetworkKey))
+                    hasRoom(cand.sourceId) && peerAllowed(cand)
             }
             if (peer != null && usedChannelIds.add(peer.channelId)) {
                 if (peer.canonicalKey.isNotEmpty()) usedCanonicalKeys.add(peer.canonicalKey)
@@ -235,10 +240,13 @@ object MultiViewBudgetPolicy {
             { it.channelNumber ?: Int.MAX_VALUE },
             { it.title },
         )
-        val hdPeersByCanonical = eligiblePeers
-            .filter { it.canonicalKey.isNotEmpty() && it.heightPx in 1..1080 }
-            .groupBy { it.canonicalKey }
-            .mapValues { (_, list) -> list.sortedWith(hdPeerComparator) }
+        val allPeersOrdered = eligiblePeers.sortedWith(hdPeerComparator)
+        val bestHdByCanonical = HashMap<String, ChannelEntity>()
+        for (peer in allPeersOrdered) {
+            if (peer.canonicalKey.isNotEmpty() && peer.heightPx in 1..1080) {
+                bestHdByCanonical.getOrPut(peer.canonicalKey) { peer }
+            }
+        }
 
         val rankedBase = eligibleVisible
             .sortedWith(
@@ -256,13 +264,12 @@ object MultiViewBudgetPolicy {
         for (ch in rankedBase) {
             if (ch.canonicalKey.isNotEmpty() && !seenCanonicalKeys.add(ch.canonicalKey)) continue
             val preferred = if (ch.heightPx > 1080 && ch.canonicalKey.isNotEmpty()) {
-                hdPeersByCanonical[ch.canonicalKey]?.firstOrNull() ?: ch
+                bestHdByCanonical[ch.canonicalKey] ?: ch
             } else {
                 ch
             }
             pool.add(preferred)
         }
-        val allPeersOrdered = eligiblePeers.sortedWith(hdPeerComparator)
         return assignChannelsRespectingSourceLimits(
             requestedChannels = pool,
             allEnabledChannels = allPeersOrdered,

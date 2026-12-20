@@ -182,12 +182,9 @@ struct MultiViewView: View {
                 Group {
                     if preset == .pip && count >= 2 {
                         let secondaryIdx = (primaryIdx == 0) ? 1 : 0
-                        let maxPipW = max(120, geo.size.width * 0.40)
-                        let minPipW = min(120, maxPipW)
-                        let pipW = min(maxPipW, max(minPipW, geo.size.width * (isPortrait ? 0.38 : 0.30)))
+                        let pipW = max(120, geo.size.width * (isPortrait ? 0.38 : 0.30))
                         let maxPipH = max(72, geo.size.height * 0.40)
-                        let minPipH = min(72, maxPipH)
-                        let pipH = min(maxPipH, max(minPipH, pipW * 9.0 / 16.0))
+                        let pipH = min(maxPipH, max(72, pipW * 9.0 / 16.0))
                         ZStack(alignment: .bottomTrailing) {
                             tileCard(
                                 index: primaryIdx,
@@ -486,6 +483,19 @@ struct MultiViewView: View {
         )
     }
 
+    static func swapPickerChannels(_ channels: [ChannelEntity], query: String) -> [ChannelEntity] {
+        let limit = 120
+        guard !query.isEmpty else { return Array(channels.prefix(limit)) }
+        var matches: [ChannelEntity] = []
+        matches.reserveCapacity(min(limit, channels.count))
+        for channel in channels where channel.title.localizedCaseInsensitiveContains(query)
+            || channel.bucket.localizedCaseInsensitiveContains(query) {
+            matches.append(channel)
+            if matches.count == limit { break }
+        }
+        return matches
+    }
+
     private func recomputeSwapPickerLists(_ st: MainUiState) {
         let q = swapSearch.trimmingCharacters(in: .whitespacesAndNewlines)
         let sportsAllowed = st.enabledModules.effectiveSports && !st.effectiveParentRules.restricted
@@ -497,11 +507,7 @@ struct MultiViewView: View {
             cachedSwapChannels = []
         } else {
             cachedSwapMatches = []
-            cachedSwapChannels = q.isEmpty
-                ? st.visibleChannels
-                : st.visibleChannels.filter {
-                    $0.title.localizedCaseInsensitiveContains(q) || $0.bucket.localizedCaseInsensitiveContains(q)
-                }
+            cachedSwapChannels = Self.swapPickerChannels(st.visibleChannels, query: q)
         }
     }
 
@@ -564,7 +570,7 @@ struct MultiViewView: View {
                         }
                     }
                 } else {
-                    List(filtered.prefix(120), id: \.channelId) { ch in
+                    List(filtered, id: \.channelId) { ch in
                         Button {
                             if let tileIdx = swapTileIndex {
                                 _ = model.store.assignChannelToTile(slotIndex: tileIdx, channel: ch)

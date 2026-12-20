@@ -584,9 +584,14 @@ internal class SinglePlaybackCoordinator(
         }
 
         override fun onPlaybackStatusChanged(slotId: Int, status: SlotPlaybackStatus) {
-            if (status == SlotPlaybackStatus.BUFFERING) {
-                store.playbackEngine.slots.value[slotId]?.let { slot ->
-                    store.jobs.launchTracked(store.parentScope, store.mainImmediate) { observeLiveSlot(slot, null) }
+            store.playbackEngine.slots.value[slotId]?.let { slot ->
+                if (slot.isMultiView || status == SlotPlaybackStatus.BUFFERING) {
+                    store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
+                        if (slot.isMultiView && isCurrentSlot(slot)) {
+                            store.multiView.onTilePlaybackStatusChanged(slotId, status)
+                        }
+                        if (status == SlotPlaybackStatus.BUFFERING) observeLiveSlot(slot, null)
+                    }
                 }
             }
             if (slotId != 0 && status == SlotPlaybackStatus.READY && store.uiStateHolder.value.playerEngineUnavailable) {

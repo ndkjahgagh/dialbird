@@ -20,6 +20,8 @@ import java.io.File
 import java.net.InetAddress
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -336,6 +338,23 @@ class MpvSecurityAndTlsTest {
     }
 
     // ---------------------------------------------------------------- VP1-DSK-15: Parallel releaseAll
+
+    @Test
+    fun singleSlotShutdownReturnsAtDeadlineWhileNativeTeardownIsStillBlocked() {
+        val allowFinish = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        try {
+            val done = MpvParallelShutdown.releaseAllBounded(listOf(0), globalDeadlineMs = 100L) { _, _ ->
+                allowFinish.await(5, TimeUnit.SECONDS)
+                finished.countDown()
+            }
+            assertFalse(done)
+            assertEquals(1L, finished.count)
+        } finally {
+            allowFinish.countDown()
+        }
+        assertTrue(finished.await(5, TimeUnit.SECONDS))
+    }
 
     @Test
     fun parallelShutdownTearsDownFourSlowSlotsConcurrentlyWithinBoundedDeadline() {

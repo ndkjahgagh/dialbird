@@ -1206,23 +1206,6 @@ internal object LibMpvNative {
             return mem
         }
 
-        fun addLong(type: Int, value: Long): Memory {
-            val mem = Memory(8)
-            mem.setLong(0, value)
-            refs.add(mem)
-            addPointer(type, mem)
-            return mem
-        }
-
-        fun addIntPair(type: Int, a: Int, b: Int): Memory {
-            val mem = Memory(8)
-            mem.setInt(0, a)
-            mem.setInt(4, b)
-            refs.add(mem)
-            addPointer(type, mem)
-            return mem
-        }
-
         fun finish() {
             addPointer(MPV_RENDER_PARAM_INVALID, null)
         }

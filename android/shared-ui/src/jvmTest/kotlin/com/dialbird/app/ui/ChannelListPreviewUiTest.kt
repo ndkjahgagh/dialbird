@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -41,6 +42,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalTestApi::class)
 class ChannelListPreviewUiTest {
@@ -98,6 +100,50 @@ class ChannelListPreviewUiTest {
             store.selectSection(NavSection.FAVORITES)
             waitUntil(timeoutMillis = 5_000) { search.target == null }
             runOnIdle { assertFalse(search.handleKeyEvent(ctrlF)) }
+        }
+    }
+
+    @Test
+    fun allChannelsReusesFilteredResultsUntilSearchChanges() = runComposeUiTest {
+        val channels = listOf(
+            ChannelEntity(channelId = "ch-1", sourceId = "src-ui", streamRef = "https://example.invalid/1.ts", title = "Alpha Sports", visibility = "visible"),
+            ChannelEntity(channelId = "ch-2", sourceId = "src-ui", streamRef = "https://example.invalid/2.ts", title = "Bravo News", visibility = "visible"),
+        )
+        val lookups = AtomicInteger()
+        val matches = object : Set<String> by setOf("ch-1") {
+            override fun contains(element: String): Boolean {
+                lookups.incrementAndGet()
+                return element == "ch-1"
+            }
+        }
+        withChannelListUiEnv(channels) { store, _ ->
+            val input = mutableStateOf(
+                store.uiState.value.copy(
+                    visibleChannels = channels, directorySearchQuery = "Alpha", ftsSearchChannelIds = matches,
+                ),
+            )
+            setContent {
+                val bridge = remember { object : PlatformUiBridge {} }
+                CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides bridge) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.requiredSize(1000.dp, 720.dp)) {
+                            AllChannelsScreen(state = input.value, viewModel = store)
+                        }
+                    }
+                }
+            }
+            onNode(hasText("Alpha Sports") and hasClickAction()).assertIsDisplayed()
+            val before = runOnIdle { lookups.get() }
+            assertTrue(before > 0)
+            runOnIdle { input.value = input.value.copy(use24HourTime = !input.value.use24HourTime) }
+            runOnIdle {
+                assertEquals("Changing clock format must not rescan the playlist", before, lookups.get())
+                input.value = input.value.copy(directorySearchQuery = "Bravo", ftsSearchChannelIds = setOf("ch-2"))
+            }
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodes(hasText("Bravo News") and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
+            }
+            onNode(hasText("Alpha Sports") and hasClickAction()).assertDoesNotExist()
         }
     }
 

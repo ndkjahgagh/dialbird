@@ -405,13 +405,6 @@ final class ApplePlexSecretStore: NSObject, PlexSecretStore, @unchecked Sendable
         lastErrorMessage = nil
     }
 
-    func invalidateCache() {
-        lock.lock()
-        cachedConfig = nil
-        hasLoadedCache = false
-        lock.unlock()
-    }
-
     static func emptyConfig() -> PlexConfig {
         PlexConfig(
             enabled: false,

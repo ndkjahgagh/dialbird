@@ -220,14 +220,6 @@ private val ModernOsdScrim = Brush.verticalGradient(
     .83f to CinemaGlassDarkPalette.overlayScrimStrong.copy(alpha = 0.87f),
     1f to CinemaGlassDarkPalette.overlayScrimStrong.copy(alpha = 0.98f),
 )
-internal val PlayerOsdScrimBrush = Brush.verticalGradient(
-    0f to CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.94f),
-    0.24f to CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.81f),
-    0.42f to Color.Transparent,
-    0.62f to Color.Transparent,
-    0.84f to CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.83f),
-    1f to CinemaGlassDarkPalette.overlayScrimStrong,
-)
 internal val PlayerOsdFadeLeft = Brush.horizontalGradient(listOf(CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.87f), Color.Transparent))
 internal val PlayerOsdFadeRight = Brush.horizontalGradient(listOf(Color.Transparent, CinemaGlassDarkPalette.overlayScrim.copy(alpha = 0.87f)))
 internal val PlayerClockPillShape = RoundedCornerShape(8.dp)

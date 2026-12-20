@@ -227,7 +227,6 @@ class OriginBoundPlaybackProxy(
 
     internal val activeWorkerCount: Int get() = httpServer.activeWorkerCount
     internal val maxWorkerThreads: Int get() = httpServer.maxWorkerThreads
-    internal val derivedClientCount: Int get() = derivedClients.size
     internal val activeClientSocketCount: Int get() = httpServer.activeClientSocketCount
     val boundPort: Int get() = httpServer.boundPort
 

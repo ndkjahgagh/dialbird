@@ -660,15 +660,6 @@ internal class ProxyManifestRewriter(
             return DASH_MPD_ROOT_RE.containsMatchIn(sample)
         }
 
-        internal fun bodyStartsWithExtM3u(resp: Response): Boolean {
-            val peeked = try {
-                resp.peekBody(HLS_SNIFF_BYTES).bytes()
-            } catch (_: IOException) {
-                return false
-            }
-            return looksLikeHlsPlaylistText(peeked.toString(StandardCharsets.UTF_8))
-        }
-
         internal fun extractDashFetchTail(target: String): String? {
             val raw = target.trimStart('/')
             var slashes = 0

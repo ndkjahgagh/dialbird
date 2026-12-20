@@ -114,7 +114,6 @@ class IptvPlayerPool(
 
     internal interface SlotEventObserver {
         fun onSlotUpdated(slotIndex: Int) = Unit
-        fun onSlotCuesChanged(slotIndex: Int, cues: List<Cue>) = Unit
         fun onSlotError(slotIndex: Int, errorCode: PlaybackErrorCode, message: String?) = Unit
         fun onSlotRemoved(slotIndex: Int) = Unit
     }
@@ -2475,8 +2474,6 @@ class IptvPlayerPool(
         const val BLACK_SCREEN_WATCHDOG_MS: Long = 4_500L
         internal const val MULTI_VIEW_STALL_TIMEOUT_MS: Long = 3_500L
         const val MAT_FRAME_BYTES: Int = DialbirdAudioSinkWrapper.MAT_FRAME_BYTES
-        const val RECORDING_HANDOFF = "Watching paused for recording. You can watch again when a connection is free."
-        const val RECORDING_HANDOFF_CODE = "RECORDING_HANDOFF"
         const val SESSION_COMMAND_STOP = "com.dialbird.app.session.STOP"
         const val MAX_LIVE_BACK_BUFFER_MS = 120_000
         const val MIN_PLAYBACK_SPEED = 0.5f

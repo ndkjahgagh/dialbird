@@ -274,6 +274,7 @@ struct LiveGuideView: View {
     @State private var pendingGroupingReset = false
     @State private var gridWindowOffsetSteps = 0
     @State private var cachedChannels: [ChannelEntity] = []
+    @State private var channelListRevision: UInt64 = 0
     @State private var hasComputedChannels = false
     @State private var lastFilterKey: AppleGuideChannelListKey?
     @State private var manuallyStoppedPreviewId: String?
@@ -582,6 +583,8 @@ struct LiveGuideView: View {
             if !Task.isCancelled {
                 cachedChannels = computedBox.value
                 lastFilterKey = filterKey
+                // Filters can replace every channel without changing the row count.
+                channelListRevision &+= 1
                 hasComputedChannels = true
             }
         }
@@ -961,14 +964,13 @@ struct LiveGuideView: View {
                         ForEach(Array(channels.enumerated()), id: \.element.channelId) { rowIdx, ch in
                             let progs = (windowPrograms[ch.channelId] ?? epgByChannel[ch.channelId] ?? [])
                                 .filter { $0.endEpochSec > windowStart && $0.startEpochSec < windowEnd }
-                                .sorted { $0.startEpochSec < $1.startEpochSec }
                             let isSelected = (ch.channelId == selectedId)
                             let isFav = favoriteIds.contains(ch.channelId)
 
                             HStack(spacing: geometry.columnGap) {
                                 HStack(spacing: 8) {
                                     Button {
-                                        let cur = progs.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+                                        let cur = Self.currentGridProgram(in: progs, at: nowSec)
                                         activateChannelRow(ch, currentProgram: cur, isSelected: isSelected, state: st)
                                     } label: {
                                         HStack(spacing: 8) {
@@ -1161,7 +1163,7 @@ struct LiveGuideView: View {
                 .padding(14)
             }
             }
-            .task(id: "\(windowStart)|\(windowEnd)|\(st.epgRevision)|\(channels.count)|\(gridAnchorIndex / 32)") {
+            .task(id: "\(windowStart)|\(windowEnd)|\(st.epgRevision)|\(channelListRevision)|\(gridAnchorIndex / 32)") {
                 let winKey = "\(windowStart)|\(windowEnd)|\(st.epgRevision)"
                 if loadedGridWindowKey != winKey {
                     loadedGridWindowKey = winKey
@@ -1947,6 +1949,13 @@ struct LiveGuideView: View {
         }
     }
 
+    // Match the timeline's ordering on activation without sorting the entire row a second time.
+    static func currentGridProgram(in programs: [EpgProgramEntity], at nowSec: Int64) -> EpgProgramEntity? {
+        programs.lazy
+            .filter { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+            .min { $0.startEpochSec < $1.startEpochSec }
+    }
+
     // An airing hidden by an overlapping programme has no focusable button.
     static func visibleProgram(
         startSec: Int64,
@@ -2127,15 +2136,16 @@ struct LiveGuideView: View {
     }
 
     static func eligibleProgramResults(_ rawResults: [EpgSearchResult], state st: MainUiState) -> [EpgSearchResult] {
-        eligibleProgramResults(
+        guard !rawResults.isEmpty else { return [] }
+        return eligibleProgramResults(
             rawResults,
             visibleChannels: st.visibleChannels,
             activeSection: st.activeSection,
-            favoriteChannelIds: st.favoriteChannelIds,
+            favoriteChannelIds: (st.activeSection == .favorites || st.tvGuideFavoritesOnly) ? st.favoriteChannelIds : [],
             tvGuideFavoritesOnly: st.tvGuideFavoritesOnly,
             tvGuideReplaysOnly: st.tvGuideReplaysOnly,
             selectedBucket: st.selectedBucket,
-            channelPrefs: st.channelPrefs
+            channelPrefs: st.selectedBucket != nil ? st.channelPrefs : [:]
         )
     }
 

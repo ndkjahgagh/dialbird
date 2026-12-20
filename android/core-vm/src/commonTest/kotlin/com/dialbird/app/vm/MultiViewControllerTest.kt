@@ -372,6 +372,37 @@ class MultiViewControllerTest {
     }
 
     @Test
+    fun rebufferAcrossDeadlineRestoresRetryOnlyAfterNewHealthyInterval() = runTest(dispatcher) {
+        for (healthyMs in listOf(7_999L, 8_000L)) {
+            val e = recoveryEnv()
+            e.host.mirrorCount = 3
+            e.failSecondTile()
+            advanceTimeBy(350)
+            runCurrent()
+            val slot = e.tiles.slots.getValue(1)
+            e.c.onTileFirstFrame(1)
+            advanceTimeBy(7_900)
+            slot.status = SlotPlaybackStatus.BUFFERING
+            e.c.onTilePlaybackStatusChanged(1, slot.status)
+            advanceTimeBy(200)
+            slot.status = SlotPlaybackStatus.READY
+            e.c.onTilePlaybackStatusChanged(1, slot.status)
+            advanceTimeBy(healthyMs)
+            runCurrent()
+            e.failSecondTile()
+            advanceTimeBy(350)
+            runCurrent()
+            if (healthyMs == 8_000L) {
+                assertEquals("play1:a:https://mirror.invalid/2.ts", e.tiles.calls.last())
+            } else {
+                assertEquals("b", e.ui.value.multiView.tileChannels[1].channelId)
+            }
+            assertEquals(1L, e.tiles.slots.getValue(0).prepGen)
+            e.c.onCleared()
+        }
+    }
+
+    @Test
     fun layoutChangeKeepsPendingMirrorDeadlineAndNeverRestartsTheFailedOriginal() = runTest(dispatcher) {
         val e = recoveryEnv()
         e.host.mirrorCount = 3

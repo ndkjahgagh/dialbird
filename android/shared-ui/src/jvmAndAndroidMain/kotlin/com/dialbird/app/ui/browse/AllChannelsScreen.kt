@@ -26,7 +26,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -89,6 +88,17 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
 import java.util.TimeZone
 
+private fun DirectoryFilterKey.filteredChannels(): List<ChannelEntity> = filterDirectoryChannels(
+    baseChannels = baseChannels,
+    query = query,
+    ftsSearchChannelIds = ftsSearchChannelIds,
+    favoriteIds = favoriteIds,
+    favoritesOnly = favoritesOnly,
+    channelPrefs = channelPrefs,
+    unhealthyChannelIds = unhealthyChannelIds,
+    showUnhealthyFeeds = showUnhealthyFeeds,
+)
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun AllChannelsScreen(
@@ -128,10 +138,6 @@ fun AllChannelsScreen(
         if (rId != null && state.visibleChannels.none { it.channelId == rId }) recordingEpgHit = null
     }
 
-    val trimmedQuery = state.directorySearchQuery.trim()
-    val needsUnhealthyFilter = !state.showUnhealthyFeeds && state.unhealthyChannelIds.isNotEmpty()
-    val noFilterNeeded = trimmedQuery.isEmpty() && !state.directoryFavoritesOnly && !needsUnhealthyFilter
-    val canFilterInitialSync = noFilterNeeded || state.visibleChannels.size <= 5_000
     val filterKey = remember(
         state.visibleChannels,
         state.directorySearchQuery,
@@ -153,54 +159,27 @@ fun AllChannelsScreen(
             showUnhealthyFeeds = state.showUnhealthyFeeds,
         )
     }
-    val filterState by produceState<Pair<List<ChannelEntity>, DirectoryFilterKey?>>(
-        initialValue = if (canFilterInitialSync) {
-            val initialList = if (noFilterNeeded) {
-                state.visibleChannels
-            } else {
-                filterDirectoryChannels(
-                    baseChannels = state.visibleChannels,
-                    query = state.directorySearchQuery,
-                    ftsSearchChannelIds = state.ftsSearchChannelIds,
-                    favoriteIds = state.favoriteChannelIds,
-                    favoritesOnly = state.directoryFavoritesOnly,
-                    channelPrefs = state.channelPrefs,
-                    unhealthyChannelIds = state.unhealthyChannelIds,
-                    showUnhealthyFeeds = state.showUnhealthyFeeds,
-                )
-            }
-            initialList to filterKey
+    val noFilterNeeded = filterKey.query.isBlank() && !filterKey.favoritesOnly &&
+        (filterKey.showUnhealthyFeeds || filterKey.unhealthyChannelIds.isEmpty())
+    // Seed small directories once. Replacing the state also releases the previous result and its key.
+    var filterState by remember(state.activeProfile.id) {
+        mutableStateOf<Pair<List<ChannelEntity>, DirectoryFilterKey?>>(
+            when {
+                noFilterNeeded -> filterKey.baseChannels to filterKey
+                filterKey.baseChannels.size <= 5_000 -> filterKey.filteredChannels() to filterKey
+                else -> emptyList<ChannelEntity>() to null
+            },
+        )
+    }
+    LaunchedEffect(state.activeProfile.id, filterKey) {
+        if (filterState.second == filterKey) return@LaunchedEffect
+        val result = if (noFilterNeeded) {
+            filterKey.baseChannels
         } else {
-            emptyList<ChannelEntity>() to null
-        },
-        filterKey,
-    ) {
-        val q = filterKey.query.trim()
-        val ftsSet = filterKey.ftsSearchChannelIds
-        val hideUnhealthy = !filterKey.showUnhealthyFeeds && filterKey.unhealthyChannelIds.isNotEmpty()
-        if (q.isEmpty() && !filterKey.favoritesOnly && !hideUnhealthy) {
-            value = filterKey.baseChannels to filterKey
-            return@produceState
+            if (filterKey.query.isNotBlank()) delay(90L)
+            withContext(Dispatchers.Default) { filterKey.filteredChannels() }
         }
-        if (value.second == filterKey) {
-            return@produceState
-        }
-        if (q.isNotEmpty()) {
-            delay(90L)
-        }
-        val result = withContext(Dispatchers.Default) {
-            filterDirectoryChannels(
-                baseChannels = filterKey.baseChannels,
-                query = filterKey.query,
-                ftsSearchChannelIds = ftsSet,
-                favoriteIds = filterKey.favoriteIds,
-                favoritesOnly = filterKey.favoritesOnly,
-                channelPrefs = filterKey.channelPrefs,
-                unhealthyChannelIds = filterKey.unhealthyChannelIds,
-                showUnhealthyFeeds = filterKey.showUnhealthyFeeds,
-            )
-        }
-        value = result to filterKey
+        filterState = result to filterKey
     }
     val filtered = filterState.first
     val isFilteringInFlight = filterState.second != filterKey

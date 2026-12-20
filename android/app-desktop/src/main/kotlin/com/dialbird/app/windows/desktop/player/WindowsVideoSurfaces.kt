@@ -9,11 +9,13 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.SwingPanel
 import androidx.compose.ui.graphics.Color
@@ -57,8 +59,11 @@ fun WindowsLiveVideoSurface(
     preferNativeWid: Boolean = false,
     suppressNativeOverlay: Boolean = false,
 ) {
-    val slotMap by engine.slots.collectAsState()
-    val isMultiView = slotMap[slotId]?.isMultiView == true
+    // A sibling's track, buffering or format changes do not change this surface's backend.
+    val slots = engine.slots.collectAsState()
+    val isMultiView by remember(slots, slotId) {
+        derivedStateOf(structuralEqualityPolicy()) { slots.value[slotId]?.isMultiView == true }
+    }
     // Multiple pop-outs may observe one player. Only the foreground surface can arm recovery.
     var hasVisibleArea by remember(engine, slotId) { mutableStateOf(false) }
     val focused = LocalWindowInfo.current.isWindowFocused && hasVisibleArea

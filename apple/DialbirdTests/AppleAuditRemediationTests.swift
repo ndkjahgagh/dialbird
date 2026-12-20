@@ -55,6 +55,11 @@ final class AppleAuditRemediationTests: XCTestCase {
         let overlappingProg = makeProgram(id: 2, start: windowStart + 100, end: windowStart + 1800, title: "News")
         let lateProg = makeProgram(id: 3, start: windowStart + 3600, end: windowEnd, title: "Match")
 
+        let row = [lateProg, overlappingProg, shortProg]
+        XCTAssertEqual(LiveGuideView.currentGridProgram(in: row, at: windowStart + 115)?.id, 1)
+        XCTAssertEqual(LiveGuideView.currentGridProgram(in: row, at: windowStart + 125)?.id, 2)
+        XCTAssertNil(LiveGuideView.currentGridProgram(in: row, at: windowStart + 1800))
+
         let segments = LiveGuideView.buildTimelineSegments(
             programs: [lateProg, shortProg, overlappingProg],
             windowStart: windowStart,

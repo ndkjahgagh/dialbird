@@ -72,7 +72,6 @@ internal val VodRatingBadgeShape = RoundedCornerShape(6.dp)
 internal val VodHeroPosterShape = RoundedCornerShape(10.dp)
 internal val VodScrimBadgeFill = CinemaGlassDarkPalette.overlayScrim
 internal val VodScrimRatingGold = Color(0xFFF3C969)
-internal val VodScrimProgressGreen = Color(0xFF4ADE80)
 internal val VodScrimTrack = CinemaGlassDarkPalette.overlayCard
 
 internal class RowFocusReturnTarget {

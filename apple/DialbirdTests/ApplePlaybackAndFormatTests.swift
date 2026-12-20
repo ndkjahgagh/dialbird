@@ -1,4 +1,8 @@
 import XCTest
+import AVFoundation
+import CoreMedia
+import Metal
+import QuartzCore
 import Security
 import DialbirdCore
 @testable import Dialbird
@@ -12,6 +16,102 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         ApplePinnedHttpBridge.shared.register(provider: ApplePinnedHttpProvider.shared)
     }
 
+    func testForwardBufferExcludesElapsedTimeAndSeekGaps() {
+        func seconds(_ value: Int64) -> CMTime {
+            CMTime(value: value, timescale: 1)
+        }
+        let ranges = [
+            NSValue(timeRange: CMTimeRange(start: seconds(0), duration: seconds(10))),
+            NSValue(timeRange: CMTimeRange(start: seconds(50), duration: seconds(14)))
+        ]
+        func ahead(_ position: CMTime) -> Int64 {
+            ApplePlayerSlotHandle.avBufferAheadMs(position: position, loadedRanges: ranges)
+        }
+        XCTAssertEqual(ahead(seconds(60)), 4_000)
+        XCTAssertEqual(ahead(seconds(50)), 14_000)
+        XCTAssertEqual(ahead(seconds(30)), 0)
+        XCTAssertEqual(ahead(seconds(64)), 0)
+        XCTAssertEqual(ahead(.invalid), 0)
+    }
+
+    @MainActor
+    func testAudioDiagnosticsUseMeasuredChannelsAndSampleRate() throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        slot.backend = .avPlayer
+        var metrics = AppleFormatBadgeTelemetry()
+        metrics.audioChannels = 1
+        metrics.audioSampleRateHz = 44_100
+        engine.updateFormatTelemetry(slotId: 0, metrics, bumpRevision: false)
+        let mono = slot.snapshotDiagnostics()
+        XCTAssertEqual(mono.audioChannels, 1)
+        XCTAssertEqual(mono.audioSampleRateHz, 44_100)
+
+        metrics.audioChannels = 6
+        metrics.audioSampleRateHz = 96_000
+        engine.updateFormatTelemetry(slotId: 0, metrics, bumpRevision: false)
+        let surround = slot.snapshotDiagnostics()
+        XCTAssertEqual(surround.audioChannels, 6)
+        XCTAssertEqual(surround.audioSampleRateHz, 96_000)
+    }
+
+    @MainActor
+    func testRebufferCountRequiresPlaybackAndIgnoresSeeksPausesAndOldEvents() throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        let generation = slot.currentOpenGeneration()
+        func start() {
+            slot.observeBufferState(generation: generation, playing: true, buffering: false, playbackStarted: true)
+        }
+        func waitForCache() {
+            slot.observeBufferState(generation: generation, playing: false, buffering: true)
+        }
+        // Initial property notifications can precede the first rendered frame.
+        slot.observeBufferState(generation: generation, playing: true, buffering: false)
+        waitForCache()
+        XCTAssertEqual(slot.snapshotDiagnostics().rebufferCount, 0)
+
+        start()
+        waitForCache()
+        waitForCache()
+        XCTAssertEqual(slot.snapshotDiagnostics().rebufferCount, 1)
+        slot.observeBufferState(generation: generation, playing: true, buffering: false)
+        waitForCache()
+        XCTAssertEqual(slot.snapshotDiagnostics().rebufferCount, 2)
+
+        start()
+        slot.observeBufferState(generation: generation, playing: false, buffering: false)
+        waitForCache()
+        start()
+        slot.beginSeek(generation: generation)
+        waitForCache()
+        XCTAssertEqual(slot.snapshotDiagnostics().rebufferCount, 2)
+        start()
+        waitForCache()
+        XCTAssertEqual(slot.snapshotDiagnostics().rebufferCount, 3)
+
+        slot.stop()
+        XCTAssertEqual(slot.snapshotDiagnostics().rebufferCount, 0)
+        start()
+        waitForCache()
+        XCTAssertEqual(slot.snapshotDiagnostics().rebufferCount, 0)
+    }
+
+    @MainActor
+    func testRebindingAnSdrSurfacePreservesItsMetalFormat() throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        let view = engine.slotRenderViewOnMain(forSlotId: 0)
+        slot.backend = .mpv
+        slot.boundRenderView = view
+        view.configureMetalLayerForHdr(enabled: false)
+        let sdrFormat = view.metalLayer.pixelFormat
+        slot.bindRenderView(view, aspectMode: .fit)
+        XCTAssertEqual(view.metalLayer.pixelFormat, sdrFormat)
+    }
 
     func testMpvLogHttpDiagnosticsExtraction() throws {
         let p456 = ApplePlayerSlotHandle.extractMpvHttpDiagnostics(from: "[ffmpeg] HTTP error 456 ")

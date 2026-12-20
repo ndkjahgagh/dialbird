@@ -39,8 +39,6 @@ object CinemaTokens {
 
     // Motion durations (ms)
     const val FOCUS_TRANSITION_MS = 120
-    const val SCREEN_TRANSITION_MS = 180
-    const val ARTWORK_TRANSITION_MS = 200
     const val SHIMMER_CYCLE_MS = 1250
     const val LONG_PRESS_MS = 560L
 }

@@ -67,7 +67,6 @@ internal object MpvHdrMetadataExtractor {
         "width" to LibMpvNative.MPV_FORMAT_INT64,
         "height" to LibMpvNative.MPV_FORMAT_INT64,
         "estimated-vf-fps" to LibMpvNative.MPV_FORMAT_DOUBLE,
-        "sub-text" to LibMpvNative.MPV_FORMAT_STRING,
         "track-list/count" to LibMpvNative.MPV_FORMAT_INT64,
         "video-params/colormatrix" to LibMpvNative.MPV_FORMAT_STRING,
         "video-params/primaries" to LibMpvNative.MPV_FORMAT_STRING,

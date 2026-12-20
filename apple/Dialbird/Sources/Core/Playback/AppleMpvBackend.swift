@@ -994,6 +994,10 @@ extension ApplePlayerSlotHandle {
                     }
                 case MPV_EVENT_START_FILE:
                     _ = coordinator.handleStartFile()
+                case MPV_EVENT_SEEK:
+                    if let gen = coordinator.acceptedOpenGenerationValue() {
+                        self.beginSeek(generation: gen)
+                    }
                 case MPV_EVENT_LOG_MESSAGE:
                     guard let eventOpenGen = coordinator.acceptedOpenGenerationValue(),
                           self.isCurrentGeneration(eventOpenGen) else { break }
@@ -1034,6 +1038,12 @@ extension ApplePlayerSlotHandle {
                     self.mpvPaused = paused
                     let buffering = self.mpvBuffering
                     self.mpvStateLock.unlock()
+                    if id == MPV_EVENT_PLAYBACK_RESTART {
+                        self.observeBufferState(
+                            generation: eventOpenGen, playing: !paused && !buffering,
+                            buffering: false, playbackStarted: true
+                        )
+                    }
                     self.stateLock.lock()
                     let urlSnapshot = self.currentUrl
                     self.stateLock.unlock()
@@ -1103,7 +1113,7 @@ extension ApplePlayerSlotHandle {
                     guard shouldContinue(),
                           let eventOpenGen = coordinator.acceptedOpenGenerationValue(),
                           self.isCurrentGeneration(eventOpenGen) else { break }
-                    self.handleMpvPropertyEvent(mpv, event: event)
+                    self.handleMpvPropertyEvent(mpv, event: event, generation: eventOpenGen)
                 case MPV_EVENT_SHUTDOWN:
                     return
                 default:
@@ -1163,7 +1173,7 @@ extension ApplePlayerSlotHandle {
         }
     }
 
-    private func handleMpvPropertyEvent(_ mpv: OpaquePointer, event: UnsafePointer<mpv_event>) {
+    private func handleMpvPropertyEvent(_ mpv: OpaquePointer, event: UnsafePointer<mpv_event>, generation: UInt64) {
         guard let prop = event.pointee.data?.assumingMemoryBound(to: mpv_event_property.self).pointee,
               let namePtr = prop.name else { return }
         let name = String(cString: namePtr)
@@ -1174,6 +1184,7 @@ extension ApplePlayerSlotHandle {
             mpvPaused = paused
             let buffering = mpvBuffering
             mpvStateLock.unlock()
+            observeBufferState(generation: generation, playing: !paused && !buffering, buffering: false)
             engine?.updateSlotPlayWhenReady(slotId: slotId, playWhenReady: !paused, isPlaying: !paused && !buffering)
             updateNowPlayingInfo(isPlaying: !paused)
         case "paused-for-cache":
@@ -1182,6 +1193,7 @@ extension ApplePlayerSlotHandle {
             mpvBuffering = buffering
             let paused = mpvPaused
             mpvStateLock.unlock()
+            observeBufferState(generation: generation, playing: !paused && !buffering, buffering: buffering && !paused)
             engine?.updateSlotPlaybackStatus(
                 slotId: slotId,
                 status: buffering ? .buffering : .ready,

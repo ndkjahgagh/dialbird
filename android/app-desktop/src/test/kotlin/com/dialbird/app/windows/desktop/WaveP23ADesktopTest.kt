@@ -9,6 +9,7 @@ import com.dialbird.app.data.ingest.PublicDohResolver
 import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.player.BroadcastLoudnessMode
+import com.dialbird.app.player.LiveBufferProfile
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.sports.EspnFetchSnapshot
@@ -37,39 +38,52 @@ class WaveP23ADesktopTest {
 
     @Test
     fun m201AndM202_desktopCacheOptionsUseBoundedRamInsteadOfAppendOnlyDisk() {
-        val tmp = Files.createTempDirectory("dialbird-p23a-cache-").toFile()
-        try {
-            val ts30 = MpvSlotSecurity.buildDesktopCacheOptions(
-                cacheRootDir = tmp,
-                config = PlayerEngineConfig(liveTimeshiftSec = 30),
+        val ts30 = MpvSlotSecurity.buildDesktopCacheOptions(
+            config = PlayerEngineConfig(liveTimeshiftSec = 30),
+            isLive = true,
+            bypassVodDiskCache = false,
+        )
+        assertEquals("no", ts30["cache-on-disk"])
+        assertEquals("30", ts30["cache-secs"])
+        assertEquals("67108864", ts30["demuxer-max-back-bytes"])
+
+        val ts120 = MpvSlotSecurity.buildDesktopCacheOptions(
+            config = PlayerEngineConfig(liveTimeshiftSec = 120),
+            isLive = true,
+            bypassVodDiskCache = false,
+        )
+        assertEquals("no", ts120["cache-on-disk"])
+        assertEquals("120", ts120["cache-secs"])
+        assertEquals("201326592", ts120["demuxer-max-back-bytes"])
+
+        val vod = MpvSlotSecurity.buildDesktopCacheOptions(
+            config = PlayerEngineConfig(),
+            isLive = false,
+            bypassVodDiskCache = false,
+        )
+        assertEquals("no", vod["cache-on-disk"])
+        assertEquals("30", vod["cache-secs"])
+        assertNull(vod["demuxer-cache-dir"])
+    }
+
+    @Test
+    fun switchingReusedMpvHandleToLiveResetsBothCacheDurations() {
+        val previous = MpvSlotSecurity.buildDesktopCacheOptions(
+            config = PlayerEngineConfig(liveTimeshiftSec = 120),
+            isLive = true,
+            bypassVodDiskCache = false,
+        )
+        for (profile in LiveBufferProfile.entries) {
+            val live = MpvSlotSecurity.buildDesktopCacheOptions(
+                config = PlayerEngineConfig(liveTimeshiftSec = 0, liveBufferProfile = profile),
                 isLive = true,
                 bypassVodDiskCache = false,
             )
-            assertEquals("no", ts30["cache-on-disk"])
-            assertEquals("30", ts30["cache-secs"])
-            assertEquals("67108864", ts30["demuxer-max-back-bytes"])
-
-            val ts120 = MpvSlotSecurity.buildDesktopCacheOptions(
-                cacheRootDir = tmp,
-                config = PlayerEngineConfig(liveTimeshiftSec = 120),
-                isLive = true,
-                bypassVodDiskCache = false,
-            )
-            assertEquals("no", ts120["cache-on-disk"])
-            assertEquals("120", ts120["cache-secs"])
-            assertEquals("201326592", ts120["demuxer-max-back-bytes"])
-
-            val vod = MpvSlotSecurity.buildDesktopCacheOptions(
-                cacheRootDir = tmp,
-                config = PlayerEngineConfig(),
-                isLive = false,
-                bypassVodDiskCache = false,
-            )
-            assertEquals("no", vod["cache-on-disk"])
-            assertEquals("30", vod["cache-secs"])
-            assertNull(vod["demuxer-cache-dir"])
-        } finally {
-            tmp.deleteRecursively()
+            val applied = previous + live
+            val seconds = (profile.maxMs / 1000).toString()
+            assertEquals(seconds, applied["cache-secs"])
+            assertEquals(seconds, applied["demuxer-readahead-secs"])
+            assertEquals(profile.targetBytes.toString(), applied["demuxer-max-bytes"])
         }
     }
 

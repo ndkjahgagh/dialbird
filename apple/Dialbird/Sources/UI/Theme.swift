@@ -80,10 +80,6 @@ struct DialbirdTheme {
         isDark ? self : DialbirdTheme(tokens: DialbirdPaletteTokens.shared.CinemaGlassDark, isTv: isTv)
     }
 
-    static func darkOverlay(isTv: Bool) -> DialbirdTheme {
-        DialbirdTheme(tokens: DialbirdPaletteTokens.shared.CinemaGlassDark, isTv: isTv)
-    }
-
     static func resolveIsDark(
         mode: AppThemeMode,
         systemScheme: ColorScheme,

@@ -102,10 +102,6 @@ internal class LocalhostSmbRangeProxy(
         return true
     }
 
-    fun clearReadFailures() {
-        failedPartKeys.clear()
-    }
-
     fun registerTarget(recordingId: String, relativePath: String): String {
         if (closed.get()) return ""
         val digest = MessageDigest.getInstance("SHA-256")

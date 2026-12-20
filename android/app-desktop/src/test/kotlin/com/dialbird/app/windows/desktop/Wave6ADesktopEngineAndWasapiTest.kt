@@ -260,41 +260,33 @@ class Wave6ADesktopEngineAndWasapiTest {
         assertEquals("yes", hdrOpts["target-colorspace-hint"])
         assertEquals("bwdif=mode=send_field:deint=interlaced,d3d11vpp", hdrOpts["vf"])
 
-        // Disk cache options
-        val tempRoot = Files.createTempDirectory("dialbird-cache-opts-").toFile()
-        try {
-            val timeshiftOpts = LibMpvPlaybackEngine.buildDesktopCacheOptions(
-                cacheRootDir = tempRoot,
-                config = PlayerEngineConfig(liveTimeshiftSec = 120),
-                isLive = true,
-                bypassVodDiskCache = false,
-            )
-            assertEquals("no", timeshiftOpts["cache-on-disk"])
-            assertNull(timeshiftOpts["demuxer-cache-dir"])
-            assertEquals("120", timeshiftOpts["cache-secs"])
-            assertEquals("201326592", timeshiftOpts["demuxer-max-back-bytes"])
+        // The desktop demuxer uses bounded memory for all playback modes.
+        val timeshiftOpts = LibMpvPlaybackEngine.buildDesktopCacheOptions(
+            config = PlayerEngineConfig(liveTimeshiftSec = 120),
+            isLive = true,
+            bypassVodDiskCache = false,
+        )
+        assertEquals("no", timeshiftOpts["cache-on-disk"])
+        assertNull(timeshiftOpts["demuxer-cache-dir"])
+        assertEquals("120", timeshiftOpts["cache-secs"])
+        assertEquals("201326592", timeshiftOpts["demuxer-max-back-bytes"])
 
-            val vodOpts = LibMpvPlaybackEngine.buildDesktopCacheOptions(
-                cacheRootDir = tempRoot,
-                config = PlayerEngineConfig(),
-                isLive = false,
-                bypassVodDiskCache = false,
-            )
-            assertEquals("no", vodOpts["cache-on-disk"])
-            assertNull(vodOpts["demuxer-cache-dir"])
-            assertEquals("30", vodOpts["cache-secs"])
+        val vodOpts = LibMpvPlaybackEngine.buildDesktopCacheOptions(
+            config = PlayerEngineConfig(),
+            isLive = false,
+            bypassVodDiskCache = false,
+        )
+        assertEquals("no", vodOpts["cache-on-disk"])
+        assertNull(vodOpts["demuxer-cache-dir"])
+        assertEquals("30", vodOpts["cache-secs"])
 
-            val liveRamOpts = LibMpvPlaybackEngine.buildDesktopCacheOptions(
-                cacheRootDir = tempRoot,
-                config = PlayerEngineConfig(liveTimeshiftSec = 0),
-                isLive = true,
-                bypassVodDiskCache = false,
-            )
-            assertEquals("no", liveRamOpts["cache-on-disk"])
-            assertNull(liveRamOpts["demuxer-cache-dir"])
-        } finally {
-            tempRoot.deleteRecursively()
-        }
+        val liveRamOpts = LibMpvPlaybackEngine.buildDesktopCacheOptions(
+            config = PlayerEngineConfig(liveTimeshiftSec = 0),
+            isLive = true,
+            bypassVodDiskCache = false,
+        )
+        assertEquals("no", liveRamOpts["cache-on-disk"])
+        assertNull(liveRamOpts["demuxer-cache-dir"])
 
         // Picture controls clamping
         val pic = DesktopPictureSettings(

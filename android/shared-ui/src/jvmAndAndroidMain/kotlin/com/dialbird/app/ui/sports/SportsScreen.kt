@@ -77,11 +77,6 @@ internal val SportsTeamDialogCardShape = RoundedCornerShape(10.dp)
 private val SPORTS_TABS_ALL = SportsSubTab.entries
 private val SPORTS_TABS_NO_REPLAYS = SportsSubTab.entries.filter { it != SportsSubTab.REPLAYS }
 
-internal data class SportsFilteredChannelsAndEvents(
-    val availableChannels: Map<String, ChannelEntity>,
-    val providerEvents: List<GameEventItem>,
-)
-
 @Composable
 internal fun primaryActionDisplayLabel(kind: PrimaryActionKind): String =
     stringResource(DialbirdStringMappers.primaryActionLabelRes(kind))

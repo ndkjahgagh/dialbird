@@ -451,8 +451,12 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
             managed.renderedChannel.value = managed.currentChannelId
             allowAudio()
             player.setSeekParameters(if (managed.isLiveStream) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
-            if (managed.currentStreamUrl.isNotBlank()) onFirstVideoFrame?.invoke(slotIndex, managed.currentStreamUrl)
+            // Publish the direct-pool slot once before first-frame listeners inspect it.
+            val generation = managed.prepGen
             notifySlotUpdated(slotIndex)
+            if (slots[slotIndex] === managed && managed.prepGen == generation && managed.currentStreamUrl.isNotBlank()) {
+                onFirstVideoFrame?.invoke(slotIndex, managed.currentStreamUrl)
+            }
         }
 
         override fun onPlaybackStateChanged(eventTime: AnalyticsListener.EventTime, state: Int) {
@@ -639,7 +643,6 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                 )
             }
             onCuesChanged?.invoke(slotIndex, nativeCues)
-            slotEventObservers.forEach { it.onSlotCuesChanged(slotIndex, nativeCues) }
         }
 
         override fun onPlayerError(error: PlaybackException) {

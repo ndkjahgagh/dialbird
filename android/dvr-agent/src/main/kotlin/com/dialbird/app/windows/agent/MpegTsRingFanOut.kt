@@ -1,7 +1,6 @@
 package com.dialbird.app.windows.agent
 
 import java.util.ArrayDeque
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
@@ -109,7 +108,8 @@ class MpegTsRingFanOut(
                     queuedBytes = 0
                     notEmpty.signalAll()
                 }
-                fanOut.subscribers.remove(id)
+                // Never acquire the ring lock while holding the queue lock.
+                fanOut.ringLock.withLock { fanOut.subscribers.remove(this) }
             }
         }
     }
@@ -118,84 +118,79 @@ class MpegTsRingFanOut(
     private val ring = ByteArray(ringCapacityBytes)
     private var ringWritePos = 0
     private var ringSize = 0
-    private val closed = AtomicBoolean(false)
-    private val subscribers = ConcurrentHashMap<String, Subscriber>()
-    private val leases = ConcurrentHashMap.newKeySet<LeaseKey>()
-    private val subscriberSeq = AtomicLong(0L)
+    private var closed = false
+    private val subscribers = mutableSetOf<Subscriber>()
+    private val leases = mutableSetOf<LeaseKey>()
+    private var subscriberSeq = 0L
 
     fun acquireLease(owner: String, slotId: String): LeaseKey {
         val key = LeaseKey(streamKey = streamKey, owner = owner.trim(), slotId = slotId.trim())
-        leases.add(key)
+        ringLock.withLock { if (!closed) leases.add(key) }
         return key
     }
 
-    fun releaseLease(key: LeaseKey): Boolean = leases.remove(key)
+    fun releaseLease(key: LeaseKey): Boolean = ringLock.withLock { leases.remove(key) }
 
-    fun activeLeaseCount(): Int = leases.size
+    fun activeLeaseCount(): Int = ringLock.withLock { leases.size }
 
-    fun subscriberCount(): Int = subscribers.size
+    fun subscriberCount(): Int = ringLock.withLock { subscribers.size }
 
     fun write(data: ByteArray, offset: Int = 0, length: Int = data.size - offset) {
-        if (closed.get() || length <= 0) return
-        val copy = data.copyOfRange(offset, offset + length)
+        if (length <= 0) return
         ringLock.withLock {
-            if (copy.size >= ringCapacityBytes) {
-                val start = copy.size - ringCapacityBytes
-                System.arraycopy(copy, start, ring, 0, ringCapacityBytes)
+            if (closed) return
+            require(offset >= 0 && offset <= data.size - length) { "Invalid TS chunk range" }
+            if (length >= ringCapacityBytes) {
+                val start = offset + length - ringCapacityBytes
+                System.arraycopy(data, start, ring, 0, ringCapacityBytes)
                 ringWritePos = 0
                 ringSize = ringCapacityBytes
             } else {
-                val first = minOf(copy.size, ringCapacityBytes - ringWritePos)
-                System.arraycopy(copy, 0, ring, ringWritePos, first)
-                val rem = copy.size - first
+                val first = minOf(length, ringCapacityBytes - ringWritePos)
+                System.arraycopy(data, offset, ring, ringWritePos, first)
+                val rem = length - first
                 if (rem > 0) {
-                    System.arraycopy(copy, first, ring, 0, rem)
+                    System.arraycopy(data, offset + first, ring, 0, rem)
                 }
-                ringWritePos = (ringWritePos + copy.size) % ringCapacityBytes
-                ringSize = minOf(ringCapacityBytes, ringSize + copy.size)
+                ringWritePos = (ringWritePos + length) % ringCapacityBytes
+                ringSize = minOf(ringCapacityBytes, ringSize + length)
             }
-        }
-        for (sub in subscribers.values) {
-            sub.offer(copy)
+            // Snapshot and registration share this lock with dispatch. A joining reader
+            // gets each packet from the history or the live queue exactly once. offer
+            // only appends to a bounded queue and never waits for downstream I/O.
+            if (subscribers.isNotEmpty()) {
+                val chunk = data.copyOfRange(offset, offset + length)
+                for (sub in subscribers) sub.offer(chunk)
+            }
         }
     }
 
-    fun subscribe(includePrime: Boolean = true): Subscriber {
+    fun subscribe(includePrime: Boolean = true): Subscriber = ringLock.withLock {
         val primed = if (includePrime && primeBytes > 0) {
-            snapshotTail(primeBytes)
+            snapshotTailLocked(primeBytes)
         } else {
             emptyList()
         }
-        val id = "sub-${subscriberSeq.incrementAndGet()}"
+        val id = "sub-${++subscriberSeq}"
         val sub = Subscriber(
             fanOut = this,
             id = id,
             maxQueueBytes = maxSubscriberQueueBytes,
             initialChunks = primed,
         )
-        if (closed.get()) {
-            sub.signalEnd()
-            return sub
-        }
-        subscribers[id] = sub
-        if (closed.get()) {
-            subscribers.remove(id)
-            sub.signalEnd()
-        }
-        return sub
+        if (closed) sub.signalEnd() else subscribers.add(sub)
+        sub
     }
 
-    fun close() {
-        if (!closed.compareAndSet(false, true)) return
+    fun close() = ringLock.withLock {
+        if (closed) return@withLock
+        closed = true
         leases.clear()
-        val active = subscribers.values.toList()
+        subscribers.forEach { it.signalEnd() }
         subscribers.clear()
-        for (sub in active) {
-            sub.signalEnd()
-        }
     }
 
-    private fun snapshotTail(requestedBytes: Int): List<ByteArray> = ringLock.withLock {
+    private fun snapshotTailLocked(requestedBytes: Int): List<ByteArray> {
         if (ringSize == 0) return emptyList()
         val rawWant = minOf(ringSize, requestedBytes)
         val aligned = (rawWant / TS_PACKET_BYTES) * TS_PACKET_BYTES
@@ -208,7 +203,7 @@ class MpegTsRingFanOut(
         if (rem > 0) {
             System.arraycopy(ring, 0, out, first, rem)
         }
-        listOf(out)
+        return listOf(out)
     }
 
     companion object {

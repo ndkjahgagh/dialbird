@@ -1664,7 +1664,8 @@ class DialbirdStore(
         val allows = parentalSession.compileChannelPredicate(state.parent, state.channelPrefs, state.activeProfile, state.sources)
         val assigned = MultiViewBudgetPolicy.assignChannelsRespectingSourceLimits(
             requestedChannels = requested,
-            allEnabledChannels = state.allEnabledChannels.filter { it.channelId !in state.unhealthyChannelIds && allows(it) },
+            allEnabledChannels = state.allEnabledChannels,
+            peerAllowed = { it.channelId !in state.unhealthyChannelIds && allows(it) },
             sourcesById = state.sources.filter { it.enabled }.associateBy { it.id },
             maxTiles = maxTiles,
             accountBySource = state.multiViewBudget.accountBySource,

@@ -3,6 +3,22 @@ import DialbirdCore
 @testable import Dialbird
 
 final class AppleGuideSearchTests: XCTestCase {
+    @MainActor
+    func testMultiViewPickerLimitsMatchesAfterFiltering() {
+        let channels = (0..<130).map { index in
+            channel(streamRef: String(index), title: index < 5 ? "Sports" : "News")
+        }
+        let all = MultiViewView.swapPickerChannels(channels, query: "")
+        XCTAssertEqual(all.count, 120)
+        XCTAssertEqual(all.last?.streamRef, "119")
+        let news = MultiViewView.swapPickerChannels(channels, query: "news")
+        XCTAssertEqual(news.count, 120)
+        XCTAssertEqual(news.first?.streamRef, "5")
+        XCTAssertEqual(news.last?.streamRef, "124")
+        XCTAssertEqual(MultiViewView.swapPickerChannels(channels, query: "General").count, 120)
+        XCTAssertTrue(MultiViewView.swapPickerChannels(channels, query: "missing").isEmpty)
+    }
+
     func testPublishedProgramHitsRequireCurrentQueryProfileGuideAndChannelSnapshot() {
         let original = channel(streamRef: "old")
         let hit = searchResult(channel: original)
@@ -85,10 +101,10 @@ final class AppleGuideSearchTests: XCTestCase {
         )
     }
 
-    private func channel(sourceId: String = "source", streamRef: String) -> ChannelEntity {
+    private func channel(sourceId: String = "source", streamRef: String, title: String = "News") -> ChannelEntity {
         ChannelEntity(
             channelId: "channel", sourceId: sourceId, streamRef: streamRef, tvgId: "news", tvgIdLower: "news",
-            tvgName: "News", title: "News", rawGroup: "General", bucket: "General", visibility: "visible",
+            tvgName: "News", title: title, rawGroup: "General", bucket: "General", visibility: "visible",
             channelNumber: nil, logoUrl: "", callSign: "", network: "", canonicalKey: "", secondaryNetworkKey: "",
             fpsTier: 1, heightPx: 720, hasCatchup: false, catchupType: "", catchupDays: 0, catchupSource: "",
             streamUserAgent: "", streamReferer: "", normBlob: "", paddedBlob: " ", sortOrder: 0,

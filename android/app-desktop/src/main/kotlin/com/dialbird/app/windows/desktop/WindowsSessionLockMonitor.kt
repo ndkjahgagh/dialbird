@@ -4,7 +4,6 @@ import com.sun.jna.Callback
 import com.sun.jna.Library
 import com.sun.jna.Memory
 import com.sun.jna.Native
-import com.sun.jna.NativeLibrary
 import com.sun.jna.NativeLong
 import com.sun.jna.Platform
 import com.sun.jna.Pointer
@@ -30,7 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - **Linux:** long-lived D-Bus monitor watching `org.freedesktop.login1.Session` (`Lock`/`Unlock`/`LockedHint`)
  *   and session `ScreenSaver` (`ActiveChanged`) with `stderr` discarded and bounded shutdown.
  * - **macOS:** native CoreFoundation `CFNotificationCenterGetDistributedCenter()` observer for
- *   `com.apple.screenIsLocked` and `com.apple.screenIsUnlocked` on a dedicated `CFRunLoop` thread (zero subprocesses).
+ *   `com.apple.screenIsLocked` and `com.apple.screenIsUnlocked` on the main AppKit/AWT run loop.
  *
  * Callbacks run on the monitor thread; callers touching UI state should dispatch to the Swing EDT.
  */
@@ -352,30 +351,12 @@ internal class WindowsSessionLockMonitor private constructor(
         fun CFNotificationCenterRemoveEveryObserver(center: Pointer, observer: Pointer)
         fun CFStringCreateWithCString(alloc: Pointer?, cStr: String, encoding: Int): Pointer?
         fun CFStringGetCString(theString: Pointer, buffer: ByteArray, bufferSize: NativeLong, encoding: Int): Boolean
-        fun CFRetain(cf: Pointer): Pointer?
         fun CFRelease(cf: Pointer)
-        fun CFRunLoopGetCurrent(): Pointer?
-        fun CFRunLoopRun()
-        fun CFRunLoopRunInMode(mode: Pointer, seconds: Double, returnAfterSourceHandled: Byte): Int
-        fun CFRunLoopStop(rl: Pointer)
 
         companion object {
             val INSTANCE: CoreFoundation? by lazy {
                 if (!Platform.isMac()) null
                 else runCatching { Native.load("CoreFoundation", CoreFoundation::class.java) as CoreFoundation }.getOrNull()
-            }
-
-            /**
-             * Dereferences Apple's exported `extern const CFRunLoopMode kCFRunLoopDefaultMode` global
-             * pointer symbol from `CoreFoundation.framework` (immortal constant; do not `CFRelease`).
-             */
-            val DEFAULT_RUN_LOOP_MODE: Pointer? by lazy {
-                if (!Platform.isMac()) null
-                else runCatching {
-                    NativeLibrary.getInstance("CoreFoundation")
-                        .getGlobalVariableAddress("kCFRunLoopDefaultMode")
-                        ?.getPointer(0)
-                }.getOrNull()
             }
         }
     }

@@ -3,11 +3,19 @@ package com.dialbird.app.windows.desktop.player
 import com.dialbird.app.player.api.ExternalSubtitleConfig
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 class MpvSubtitleSelectionTest {
     private val tile = SlotPlaybackConfig(isLive = true, isMultiView = true)
+
+    @Test
+    fun nativeSubtitleRenderingObservesTrackChangesWithoutStreamingDuplicateText() {
+        val observed = LibMpvPlaybackEngine.OBSERVED_MPV_PROPERTIES.toMap()
+        assertEquals(LibMpvNative.MPV_FORMAT_INT64, observed["track-list/count"])
+        assertFalse("sub-text" in observed)
+    }
 
     @Test
     fun onlyFreshLiveTilesSuppressAutomaticEmbeddedCaptions() {

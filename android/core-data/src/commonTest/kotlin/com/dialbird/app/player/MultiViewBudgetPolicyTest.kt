@@ -90,6 +90,31 @@ class MultiViewBudgetPolicyTest {
     }
 
     @Test
+    fun onlyChecksPermissionsForMatchingFallbacksWhenAFeedNeedsOne() {
+        val sources = listOf(src("a"), src("b")).associateBy { it.id }
+        val requested = ch("requested", "a", canonicalKey = "espn")
+        val unrelated = ch("other", "b", canonicalKey = "news")
+        val blocked = ch("blocked", "b", canonicalKey = "espn")
+        val allowed = ch("allowed", "b", canonicalKey = "espn")
+        val checked = mutableListOf<String>()
+        fun assign(reserved: Int) = MultiViewBudgetPolicy.assignChannelsRespectingSourceLimits(
+            requestedChannels = listOf(requested),
+            allEnabledChannels = listOf(unrelated, blocked, allowed),
+            sourcesById = sources,
+            maxTiles = 1,
+            reservedByAccount = mapOf("a" to reserved),
+            peerAllowed = {
+                checked += it.channelId
+                it != blocked
+            },
+        )
+        assertEquals(listOf(requested), assign(0))
+        assertTrue(checked.isEmpty())
+        assertEquals(listOf(allowed), assign(1))
+        assertEquals(listOf("blocked", "allowed"), checked)
+    }
+
+    @Test
     fun assignChannelsNormalizesReservedAccountsAndBlocksDuplicatePeerFallback() {
         val s1 = src("src_1", maxConn = 1)
         val s2 = src("src_2", maxConn = 2)

@@ -155,10 +155,7 @@ internal object MpvParallelShutdown {
     ): Boolean {
         if (items.isEmpty()) return true
         val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(globalDeadlineMs.coerceAtLeast(100L))
-        if (items.size == 1) {
-            runCatching { releaseAction(items[0], globalDeadlineMs.coerceAtLeast(100L)) }
-            return true
-        }
+        // A single native teardown can also stall. Keep it off the caller's thread.
         val latch = CountDownLatch(items.size)
         for ((idx, item) in items.withIndex()) {
             Thread(
@@ -767,7 +764,6 @@ internal object MpvSlotSecurity {
         !st.isConnecting && (st.status == SlotPlaybackStatus.BUFFERING || st.status == SlotPlaybackStatus.READY)
 
     fun buildDesktopCacheOptions(
-        cacheRootDir: File,
         config: PlayerEngineConfig,
         isLive: Boolean,
         bypassVodDiskCache: Boolean,
@@ -794,7 +790,10 @@ internal object MpvSlotSecurity {
             opts["demuxer-max-bytes"] = config.liveBufferProfile.targetBytes.toString()
             val backBytes = (config.liveBackBufferMs.coerceAtLeast(0) * 1024L).coerceAtMost(64L * 1024L * 1024L)
             opts["demuxer-max-back-bytes"] = backBytes.toString()
-            opts["demuxer-readahead-secs"] = (config.liveBufferProfile.maxMs / 1000).coerceAtLeast(4).toString()
+            // A reused mpv handle retains the previous VOD or timeshift duration until explicitly reset.
+            val liveSeconds = (config.liveBufferProfile.maxMs / 1000).coerceAtLeast(4).toString()
+            opts["cache-secs"] = liveSeconds
+            opts["demuxer-readahead-secs"] = liveSeconds
         }
         return opts
     }

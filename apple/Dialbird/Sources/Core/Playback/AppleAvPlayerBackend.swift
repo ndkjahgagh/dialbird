@@ -263,11 +263,18 @@ extension ApplePlayerSlotHandle {
                 )
             }
         }
-        let newRateObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+        let newRateObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, change in
+            let observedStatus = change.newValue
             Self.runOnMainAsync {
                 guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
-                let playing = player.timeControlStatus == .playing
-                let buffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                // A short stall can end before this callback reaches the main queue.
+                let status = observedStatus ?? player.timeControlStatus
+                let playing = status == .playing
+                let buffering = status == .waitingToPlayAtSpecifiedRate
+                self.observeBufferState(
+                    generation: expectedGeneration, playing: playing,
+                    buffering: buffering, playbackStarted: playing
+                )
                 self.stateLock.lock()
                 let urlSnapshot = self.currentUrl
                 self.stateLock.unlock()

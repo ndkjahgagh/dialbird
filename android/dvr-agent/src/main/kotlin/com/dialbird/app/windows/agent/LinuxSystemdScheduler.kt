@@ -475,13 +475,7 @@ class LinuxSystemdScheduler(
         private val VALID_UNIT_NAME_RE = Regex("^[A-Za-z0-9_-]{1,128}$")
         private val WHITESPACE_RE = Regex("\\s+")
         private val ON_CALENDAR_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss 'UTC'")
-        private const val DVR_UNIT_PREFIX = "dialbird-dvr-DVR_"
         private val ACTIVE_SYSTEMD_STATES = setOf("active", "activating", "reloading")
-
-        internal fun extractRecordingIdFromTimerName(unitName: String): String? {
-            if (!unitName.endsWith(".timer")) return null
-            return extractRecordingIdFromUnitName(unitName)
-        }
 
         internal fun extractScopedRecordingIdFromUnitName(
             unitName: String,
@@ -499,9 +493,6 @@ class LinuxSystemdScheduler(
             if (candidateId.startsWith("Test_", ignoreCase = true)) return null
             return candidateId.takeIf { WindowsTaskScheduler.isValidRecordingId(it) }
         }
-
-        internal fun extractRecordingIdFromUnitName(unitName: String): String? =
-            extractScopedRecordingIdFromUnitName(unitName, DVR_UNIT_PREFIX, RECOVERY_UNIT_NAME)
 
         fun resolveDefaultUnitDir(
             homeDir: File = File(System.getProperty("user.home")),

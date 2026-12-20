@@ -139,14 +139,6 @@ class AndroidMedia3PlaybackEngine(
             refreshSlotState(slotIndex)
         }
 
-        override fun onSlotCuesChanged(slotIndex: Int, cues: List<Cue>) {
-            val mapped = cues.map(::toTextCue)
-            _slots.update { cur ->
-                val prev = cur[slotIndex] ?: PlayerSlotState(slotId = slotIndex)
-                cur + (slotIndex to prev.copy(cues = mapped))
-            }
-        }
-
         override fun onSlotError(slotIndex: Int, errorCode: PlaybackErrorCode, message: String?) {
             val existing = _slots.value[slotIndex] ?: buildStateFromPool(slotIndex) ?: PlayerSlotState(slotId = slotIndex)
             _slots.update { cur ->
@@ -186,7 +178,6 @@ class AndroidMedia3PlaybackEngine(
             listeners.forEach { it.onVideoFormatChanged(slotIdx, w, h, fps, fpsFloat, dar, hdrFmt) }
         }
         pool.onFirstVideoFrame = { slotIdx, url ->
-            refreshSlotState(slotIdx)
             listeners.forEach { it.onFirstVideoFrame(slotIdx, url) }
         }
         pool.onVideoStall = { index, channelId ->
@@ -209,6 +200,11 @@ class AndroidMedia3PlaybackEngine(
         pool.onCuesChanged = { slotIdx, cues ->
             val mapped = cues.map(::toTextCue)
             listeners.forEach { it.onCuesChanged(slotIdx, mapped) }
+            _slots.update { cur ->
+                val prev = cur[slotIdx]
+                if (prev?.cues == mapped) return@update cur
+                cur + (slotIdx to (prev ?: PlayerSlotState(slotId = slotIdx)).copy(cues = mapped))
+            }
         }
         pool.onSeekableChanged = { slotIdx, isSeekable ->
             refreshSlotState(slotIdx)
