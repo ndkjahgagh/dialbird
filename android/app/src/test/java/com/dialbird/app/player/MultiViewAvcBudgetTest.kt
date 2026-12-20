@@ -6,10 +6,86 @@ import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MultiViewAvcBudgetTest {
+    @Test
+    fun g17BalancesBoundedHdAndSdButReservesOnlyOneHeavySoftwareDecoder() {
+        val level31 = android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel31
+        val sd = MultiViewAvcBudget.load(854, 480, 25f) { null }
+        val hd = MultiViewAvcBudget.load(1280, 720, -1f) { level31 }
+        val unknown = MultiViewAvcBudget.load(1280, 720, -1f) { null }
+        val highRate = MultiViewAvcBudget.load(1280, 720, 59.94f) { null }
+        for (focus in 0..3) {
+            for (order in listOf(0..3, 3 downTo 0)) {
+                for (load in listOf(sd, hd, unknown, highRate)) {
+                    val budget = MultiViewAvcBudget(tclG17 = true)
+                    val chosen = order.associateWith { budget.select(Any(), 4, it == focus, load) }
+                    assertEquals(Order.HARDWARE, chosen[focus])
+                    val expected = if (load == Load.HEAVY) 1 else 2
+                    assertEquals(expected, chosen.values.count { it == Order.SOFTWARE_FIRST })
+                    assertEquals(4 - expected, chosen.values.count { it == Order.HARDWARE })
+                }
+            }
+        }
+    }
+
+    @Test
+    fun g17MixesSmallAndMediumWithNoHeavyPeerOrThirdReservation() {
+        for (first in Load.values()) {
+            for (second in Load.values()) {
+                val budget = MultiViewAvcBudget(tclG17 = true)
+                val owner = Any()
+                budget.initialized(owner, first)
+                val peer = Any()
+                val pair = first != Load.HEAVY && second != Load.HEAVY
+                assertEquals(
+                    if (pair) Order.SOFTWARE_FIRST else Order.HARDWARE,
+                    budget.select(peer, 4, false, second),
+                )
+                if (pair) {
+                    assertEquals(Order.HARDWARE, budget.select(Any(), 4, false, Load.SMALL))
+                    budget.release(owner)
+                    assertEquals(Order.SOFTWARE_FIRST, budget.select(Any(), 4, false, first))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun g17KeepsFocusedAndSmallerLayoutsOnHardwareAndHonorsWatchdogBudget() {
+        assertTrue(MultiViewAvcBudget.isTclG17("tcl", "g17"))
+        assertFalse(MultiViewAvcBudget.isTclG17("TCL", "G18"))
+        assertFalse(MultiViewAvcBudget.isTclG17("Other", "G17"))
+        val budget = MultiViewAvcBudget(tclG17 = true)
+        for (load in Load.values()) {
+            assertEquals(Order.HARDWARE, budget.select(Any(), 2, false, load))
+            assertEquals(Order.HARDWARE, budget.select(Any(), 3, false, load))
+            assertEquals(Order.HARDWARE, budget.select(Any(), 4, true, load))
+        }
+        val owner = Any()
+        assertEquals(Order.SOFTWARE_FIRST, budget.select(owner, 4, false, Load.HEAVY))
+        assertEquals(Order.HARDWARE, budget.select(Any(), 4, false, Load.HEAVY, retry = true))
+        assertEquals(Order.HARDWARE, budget.select(Any(), 4, false, Load.MEDIUM, retry = true))
+        budget.initialized(owner, null)
+        assertEquals(Order.SOFTWARE_FIRST, budget.select(Any(), 4, false, Load.MEDIUM))
+    }
+
+    @Test
+    fun adaptive480pAppliesOnlyToSmartScaledG17SecondariesInFourWayLayouts() {
+        val base = MultiViewTileVideoCap(960, 540, 30, 2_500_000)
+        val small = MultiViewTileVideoCap(640, 360, 24, 800_000)
+        assertEquals(MultiViewTileVideoCap(854, 480, 30, 2_500_000), adaptiveGridCap(base, true, 4, false, true))
+        assertEquals(small, adaptiveGridCap(small, true, 4, false, true))
+        assertEquals(base, adaptiveGridCap(base, true, 4, true, true))
+        assertEquals(base, adaptiveGridCap(base, true, 2, false, true))
+        assertEquals(base, adaptiveGridCap(base, true, 3, false, true))
+        assertEquals(base, adaptiveGridCap(base, true, 4, false, false))
+        assertEquals(base, adaptiveGridCap(base, false, 4, false, true))
+    }
+
     @Test
     fun fourWaySelectionDependsOnTheStreamAndFocusInsteadOfTileNumber() {
         val hd = MultiViewAvcBudget.load(1280, 720, 25f) { null }

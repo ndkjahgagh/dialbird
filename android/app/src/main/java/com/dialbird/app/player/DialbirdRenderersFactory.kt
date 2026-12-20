@@ -176,6 +176,7 @@ internal object DialbirdRenderersFactory {
         broadcastLoudnessModeProvider: () -> BroadcastLoudnessMode,
         gainPercentProvider: () -> Int,
         enableLowLatencyProvider: () -> Boolean,
+        singleLiveTsProvider: () -> Boolean,
         isPrimaryOrFocusedTileProvider: () -> Boolean,
         forceTemporalDecimationProvider: () -> Boolean,
         firstFrameRenderedProvider: () -> Boolean,
@@ -423,6 +424,18 @@ internal object DialbirdRenderersFactory {
                         codecOperatingRate: Float,
                     ): MediaCodecAdapter.Configuration {
                         val cfg = super.getMediaCodecConfiguration(codecInfo, format, crypto, codecOperatingRate)
+                        if (!isMultiView && crypto == null && needsUhdOperatingRate(
+                                singleLiveTsProvider(), codecInfo.name, format.sampleMimeType,
+                                format.width, format.height, format.frameRate,
+                                cfg.mediaFormat.containsKey(MediaFormat.KEY_OPERATING_RATE),
+                            ) && runCatching {
+                                codecInfo.capabilities?.videoCapabilities?.areSizeAndRateSupported(
+                                    format.width, format.height, 60.0,
+                                ) == true
+                            }.getOrDefault(false)
+                        ) {
+                            cfg.mediaFormat.setFloat(MediaFormat.KEY_OPERATING_RATE, 60f)
+                        }
                         if (Build.VERSION.SDK_INT >= 30 &&
                             enableLowLatencyProvider() &&
                             codecInfo.capabilities?.isFeatureSupported(

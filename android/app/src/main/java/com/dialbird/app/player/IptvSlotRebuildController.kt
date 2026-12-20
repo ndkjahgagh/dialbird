@@ -389,6 +389,23 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                     renegotiateSlotInPlaceForAudioChange(slotIndex, managed.lastEngineConfig)
                 } else {
                     val curParams = managed.trackSelector.parameters
+                    val video = player.videoFormat
+                    if (managed.isLiveStream && DynamicAdaptiveLoadControl.isUhdVideo(
+                            C.TRACK_TYPE_VIDEO, video?.width ?: managed.videoWidth, video?.height ?: managed.videoHeight,
+                        )
+                    ) {
+                        // A selector limit cannot reduce a fixed TS decoder's input rate. Only
+                        // switch when the selected group actually offers a supported alternative.
+                        val lowerRate = curParams.overrides.keys.none { it.type == C.TRACK_TYPE_VIDEO } &&
+                            player.currentTracks.groups.any { group ->
+                                group.type == C.TRACK_TYPE_VIDEO && group.isSelected &&
+                                    (0 until group.length).any { i ->
+                                        group.isTrackSupported(i) && group.getTrackFormat(i).frameRate.let { it > 0f && it <= 30f }
+                                    }
+                            }
+                        if (!managed.uhdFrameRateRecovery.shouldLimit(nowMs, curParams.maxVideoFrameRate, lowerRate)) return
+                        managed.fpsCollapseDetector.reset()
+                    }
                     if (curParams.maxVideoFrameRate > 30) {
                         managed.trackSelector.parameters = curParams.buildUpon()
                             .setMaxVideoFrameRate(30)
@@ -815,6 +832,23 @@ internal fun tileScalingTier(
     tier: DeviceMemoryTier, constrained: Boolean, tileCount: Int, focused: Boolean,
 ): DeviceMemoryTier = if (constrained && tileCount >= 3 && !focused) DeviceMemoryTier.LOW else tier
 
+// Four simultaneous 480p feeds sustained playback on the G17. Prefer that rendition when
+// available. Fixed feeds can still exceed these limits via setExceedVideoConstraintsIfNecessary.
+internal fun adaptiveGridCap(
+    base: MultiViewTileVideoCap,
+    smartScaling: Boolean,
+    tileCount: Int,
+    focused: Boolean,
+    tclG17: Boolean,
+): MultiViewTileVideoCap {
+    if (!smartScaling || !tclG17 || tileCount != 4 || focused) return base
+    return base.copy(
+        maxWidth = minOf(base.maxWidth, 854),
+        maxHeight = minOf(base.maxHeight, 480),
+        maxFrameRate = minOf(base.maxFrameRate, 30),
+    )
+}
+
 internal fun IptvPlayerPool.ext_updateMultiViewTileVideoCaps(
     layout: String,
     focusedSlotIndex: Int,
@@ -854,13 +888,16 @@ internal fun IptvPlayerPool.ext_updateMultiViewTileVideoCaps(
         slot.loadControl.updatePolicy(updatedPolicy)
         slot.lastEngineConfig = slot.lastEngineConfig.copy(multiViewTileCount = tileCount.coerceIn(2, 4))
 
-        val baseCap = MultiViewBudgetPolicy.computeTileVideoCap(
+        val layoutCap = MultiViewBudgetPolicy.computeTileVideoCap(
             layout = layout,
             tileIndex = idx,
             focusedTileIndex = focusedSlotIndex,
             tileCount = tileCount,
             memoryTier = tileScalingTier(tier, constrained, tileCount, isPrimaryOrFocused),
             smartScalingEnabled = smartScalingEnabled,
+        )
+        val baseCap = adaptiveGridCap(
+            layoutCap, smartScalingEnabled, tileCount, isPrimaryOrFocused, MultiViewAvcBudget.isTclG17(),
         )
         val cap = if (slot.thermalForceDecimation) {
             val maxW = if (thermal >= PowerManager.THERMAL_STATUS_CRITICAL) 640 else 854

@@ -428,6 +428,7 @@ class IptvPlayerPool(
         internal var loudnessProcessor: BroadcastLoudnessAudioProcessor? = null
         internal var assHandler: AssHandler? = null
         internal val hfrDropBurstDetector = HfrDropBurstDetector()
+        internal val uhdFrameRateRecovery = UhdFrameRateRecovery()
         internal val seekCoalescer = SeekCoalescer()
         internal val audioTrackStallDetector = AudioTrackStallDetector()
         internal var audioStallRecovery = AudioStallRecovery()
@@ -624,6 +625,14 @@ class IptvPlayerPool(
         slot.player.playWhenReady = false
         slot.player.stop()
         if (clearItems) slot.player.clearMediaItems()
+        if (!slot.isMultiViewMode) {
+            slot.uhdFrameRateRecovery.reset(
+                slot.trackSelector.parameters.maxVideoFrameRate, slot.currentResolutionTier?.maxFps,
+            )?.let { limit ->
+                slot.trackSelector.parameters = slot.trackSelector.buildUponParameters()
+                    .setMaxVideoFrameRate(limit).build()
+            }
+        }
         StreamCapacity.device.release(slot)
         if (slots.values.none { it !== slot && it.player.playbackState != Player.STATE_IDLE }) {
             playbackCookieJar.clear()
@@ -997,6 +1006,7 @@ class IptvPlayerPool(
         syncOffsetRef: AtomicLong = audioSyncOffsetUs,
         gainPercentProvider: () -> Int = { config.clampedAudioGainPercent },
         enableLowLatencyProvider: () -> Boolean = { false },
+        singleLiveTsProvider: () -> Boolean = { false },
         stallDetector: AudioTrackStallDetector = AudioTrackStallDetector(),
         trackedAudioTrackRef: AtomicReference<AudioTrack?> = AtomicReference(),
         onLoudnessProcessorCreated: (BroadcastLoudnessAudioProcessor) -> Unit = {},
@@ -1026,6 +1036,7 @@ class IptvPlayerPool(
         broadcastLoudnessModeProvider = { broadcastLoudnessModeRef.get() },
         gainPercentProvider = gainPercentProvider,
         enableLowLatencyProvider = enableLowLatencyProvider,
+        singleLiveTsProvider = singleLiveTsProvider,
         isPrimaryOrFocusedTileProvider = {
             slots[slotIndex]?.isPrimaryOrFocusedMultiViewTile
                 ?: isMultiViewVideoPrimary(slotIndex, lastMultiViewLayoutParams?.focusedSlotIndex, focusedAudioSlot)
@@ -1551,6 +1562,11 @@ class IptvPlayerPool(
                 val cur = slots[slotIndex]
                 cur != null && cur.isLiveStream && !cur.isMultiViewMode &&
                     cur.lastEngineConfig.liveBufferProfile == LiveBufferProfile.FAST_ZAP
+            },
+            singleLiveTsProvider = {
+                val cur = slots[slotIndex]
+                cur != null && cur.trackedAudio === trackedAudio && cur.isLiveStream &&
+                    !cur.isMultiViewMode && cur.currentFormat == StreamFormat.PROGRESSIVE_TS
             },
             stallDetector = stallDetector,
             trackedAudioTrackRef = trackedAudio,

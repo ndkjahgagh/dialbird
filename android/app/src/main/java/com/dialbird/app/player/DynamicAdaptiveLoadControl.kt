@@ -52,8 +52,11 @@ class DynamicAdaptiveLoadControl(
     ) {
         // The loading low water mark must cover the longer rebuffer threshold, even when
         // track selection changes while Media3 has paused loading.
-        internal fun loadingMinimumUs(uhd: Boolean): Long =
-            if (uhd && progressiveUhdStartUs > 0L) maxOf(minBufferUs, progressiveUhdStartUs + 2_000_000L)
+        private fun recoveryReserveUs(repeated: Boolean): Long =
+            minOf(maxBufferUs, progressiveUhdStartUs + if (repeated) 4_500_000L else 1_500_000L)
+
+        internal fun loadingMinimumUs(uhd: Boolean, repeatedRebuffer: Boolean = false): Long =
+            if (uhd && progressiveUhdStartUs > 0L) maxOf(minBufferUs, recoveryReserveUs(repeatedRebuffer) + 500_000L)
             else minBufferUs
 
         internal fun canStartPlayback(
@@ -63,10 +66,11 @@ class DynamicAdaptiveLoadControl(
             targetLiveOffsetUs: Long,
             allocatorFull: Boolean,
             reserveWaitMs: Long = 0L,
+            repeatedRebuffer: Boolean = false,
         ): Boolean {
             var requiredUs = if (rebuffering) bufferForPlaybackAfterRebufferUs else bufferForPlaybackUs
             if (uhd && progressiveUhdStartUs > 0L) {
-                val reserveUs = progressiveUhdStartUs + if (rebuffering) 1_500_000L else 0L
+                val reserveUs = if (rebuffering) recoveryReserveUs(repeatedRebuffer) else progressiveUhdStartUs
                 // Give the stream one reserve's worth of wall time to fill it. At the
                 // deadline only the extra UHD wait expires, on both tune and recovery.
                 if (reserveWaitMs < reserveUs / 1_000L) {
@@ -100,6 +104,11 @@ class DynamicAdaptiveLoadControl(
         private var recovering = false
         private var episodeMs = C.TIME_UNSET
         private var startedMs = C.TIME_UNSET
+        private var resumedPeriod: MediaSource.MediaPeriodId? = null
+        private var resumedAtMs = C.TIME_UNSET
+        private var resumedPositionUs = C.TIME_UNSET
+        var repeatedRebuffer = false
+            private set
 
         fun elapsedMs(
             nowMs: Long,
@@ -112,6 +121,12 @@ class DynamicAdaptiveLoadControl(
             if (period != mediaPeriodId || positionUs != playbackPositionUs ||
                 recovering != rebuffering || episodeMs != episode || nowMs < startedMs
             ) {
+                // Slow initial delivery can exhaust the first reserve again within seconds.
+                // Extend only a fresh stall after a completed recovery on the same timeline.
+                repeatedRebuffer = rebuffering && mediaPeriodId == resumedPeriod &&
+                    episode > resumedAtMs && episode <= nowMs && episode - resumedAtMs <= 30_000L &&
+                    playbackPositionUs >= resumedPositionUs && playbackPositionUs - resumedPositionUs <= 30_000_000L
+                if (!repeatedRebuffer) resumedPeriod = null
                 period = mediaPeriodId
                 positionUs = playbackPositionUs
                 recovering = rebuffering
@@ -123,6 +138,16 @@ class DynamicAdaptiveLoadControl(
 
         fun reset() {
             period = null
+            resumedPeriod = null
+            repeatedRebuffer = false
+        }
+
+        fun resumed(nowMs: Long) {
+            resumedPeriod = if (recovering) period else null
+            resumedAtMs = nowMs
+            resumedPositionUs = positionUs
+            period = null
+            repeatedRebuffer = false
         }
     }
 
@@ -253,7 +278,7 @@ class DynamicAdaptiveLoadControl(
         val totalTargetBytes = totalTargetBufferBytes(policy)
         val allocatedBytes = allocator.totalBytesAllocated.toLong()
         val targetBufferSizeReached = allocatedBytes >= totalTargetBytes
-        var minBufferUs = policy.loadingMinimumUs(state.uhdReserve.selectedFormat != null)
+        var minBufferUs = policy.loadingMinimumUs(state.uhdReserve.selectedFormat != null, state.uhdReserve.repeatedRebuffer)
         if (parameters.playbackSpeed > 1f) {
             val scaledMinUs = Util.getMediaDurationForPlayoutDuration(minBufferUs, parameters.playbackSpeed)
             minBufferUs = minOf(scaledMinUs, policy.maxBufferUs)
@@ -284,9 +309,10 @@ class DynamicAdaptiveLoadControl(
         val policy = activePolicy
         val uhd = state.uhdReserve.selectedFormat != null
         val timedReserve = uhd && policy.progressiveUhdStartUs > 0L
+        val nowMs = if (timedReserve) SystemClock.elapsedRealtime() else 0L
         val waitedMs = if (timedReserve) {
             state.uhdReserve.elapsedMs(
-                SystemClock.elapsedRealtime(),
+                nowMs,
                 parameters.mediaPeriodId,
                 parameters.playbackPositionUs,
                 parameters.rebuffering,
@@ -305,8 +331,9 @@ class DynamicAdaptiveLoadControl(
             targetLiveOffsetUs = parameters.targetLiveOffsetUs,
             allocatorFull = allocator.totalBytesAllocated.toLong() >= totalTargetBufferBytes(policy),
             reserveWaitMs = waitedMs,
+            repeatedRebuffer = state.uhdReserve.repeatedRebuffer,
         )
-        if (ready || !timedReserve) state.uhdReserve.reset()
+        if (!timedReserve) state.uhdReserve.reset() else if (ready) state.uhdReserve.resumed(nowMs)
         return ready
     }
 

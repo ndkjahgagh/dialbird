@@ -518,7 +518,9 @@ internal object SlotWatchdogController {
                     renderedCount = rendered,
                     declaredFps = declaredFps,
                     eligible = eligible && slot.firstFrameRendered,
-                    droppedCount = if (slot.isMultiViewMode) counters?.droppedBufferCount?.toLong() ?: 0L else 0L,
+                    droppedCount = if (slot.isMultiViewMode || slot.uhdFrameRateRecovery.limited) {
+                        counters?.droppedBufferCount?.toLong() ?: 0L
+                    } else 0L,
                 )
                 if (fpsMeasurement.measuredFps > 0f) {
                     slot.measuredPresentedFpsFloat = fpsMeasurement.measuredFps
@@ -549,6 +551,15 @@ internal object SlotWatchdogController {
                             degradedComposition = false,
                         )
                         if (liftCap) onRestoreFrameRateCap()
+                    } else if (slot.uhdFrameRateRecovery.limited) {
+                        val params = slot.trackSelector.parameters
+                        slot.uhdFrameRateRecovery.retry(
+                            nowMs, fpsMeasurement.canRetryFullRate, params.maxVideoFrameRate,
+                            slot.currentResolutionTier?.maxFps,
+                        )?.let { limit ->
+                            slot.hfrDropBurstDetector.reset()
+                            slot.trackSelector.parameters = params.buildUpon().setMaxVideoFrameRate(limit).build()
+                        }
                     }
                 }
 

@@ -1,6 +1,7 @@
 package com.dialbird.app.player
 
 import android.media.MediaCodecInfo
+import android.os.Build
 import androidx.media3.common.MimeTypes
 
 /**
@@ -8,7 +9,7 @@ import androidx.media3.common.MimeTypes
  * immediately, before MediaCodec creation completes. A renderer owns its own token so delayed
  * teardown of one player cannot release a replacement player's reservation for the same tile.
  */
-internal class MultiViewAvcBudget {
+internal class MultiViewAvcBudget(private val tclG17: Boolean = isTclG17()) {
     enum class Order { HARDWARE, SOFTWARE_FIRST, HARDWARE_FIRST }
     enum class Load { SMALL, MEDIUM, HEAVY }
 
@@ -17,13 +18,17 @@ internal class MultiViewAvcBudget {
     @Synchronized
     fun select(owner: Any, tileCount: Int, focused: Boolean, load: Load, retry: Boolean = false): Order {
         software.remove(owner)
+        val peer = software.values.singleOrNull()
         val order = when {
             !retry && (focused || tileCount != 4) -> Order.HARDWARE
-            load == Load.SMALL && software.values.singleOrNull() == Load.SMALL -> Order.SOFTWARE_FIRST
+            load == Load.SMALL && peer == Load.SMALL -> Order.SOFTWARE_FIRST
+            // A third active MTK AVC decoder can fail mid-playback on the G17. Pair two
+            // modest clear AVC feeds, but keep any high-rate or uncertain HD feed alone.
+            tclG17 && !retry && peer != null && peer != Load.HEAVY && load != Load.HEAVY -> Order.SOFTWARE_FIRST
             software.isNotEmpty() -> Order.HARDWARE
-            // The first eligible background tile reserves a fallback even if the focused
-            // tile opens last. Successful hardware initialization returns it to the pool.
-            load == Load.HEAVY && !retry -> Order.HARDWARE_FIRST
+            // G17 hardware often initializes successfully, then loses frames with all four
+            // decoders active. Prefer one eligible software decoder even on an all-HFR grid.
+            load == Load.HEAVY && !retry && !tclG17 -> Order.HARDWARE_FIRST
             else -> Order.SOFTWARE_FIRST
         }
         if (order != Order.HARDWARE) software[owner] = load
@@ -41,6 +46,9 @@ internal class MultiViewAvcBudget {
     }
 
     companion object {
+        fun isTclG17(manufacturer: String? = Build.MANUFACTURER, device: String? = Build.DEVICE): Boolean =
+            manufacturer.equals("TCL", ignoreCase = true) && device.equals("G17", ignoreCase = true)
+
         fun eligible(
             grid: Boolean, constrained: Boolean, secure: Boolean, mime: String?,
             width: Int, height: Int, firstDecoder: String?,
