@@ -737,7 +737,14 @@ class AndroidMedia3PlaybackEngine(
         override fun setVolume(volume: Float) {
             val clamped = volume.coerceIn(0f, 1f)
             runOnMain {
-                pool.getSlot(slotId)?.player?.volume = clamped
+                val slot = pool.getSlot(slotId)?.takeUnless { it.released } ?: return@runOnMain
+                val target = if (slot.isMultiViewMode) {
+                    slot.gridAudio.requestedVolume = clamped
+                    slot.gridAudio.volume(audible = slotId == pool.focusedAudioSlot, confirmed = slot.audioConfirmed)
+                } else {
+                    clamped
+                }
+                if (slot.player.volume != target) slot.player.volume = target
             }
         }
 

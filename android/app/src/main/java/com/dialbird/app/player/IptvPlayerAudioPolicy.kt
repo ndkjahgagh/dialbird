@@ -226,9 +226,12 @@ internal fun IptvPlayerPool.ext_refreshAudioOffloadForAllSlots() {
             config = slot.lastEngineConfig,
             bitstreamPassthroughActive = slot.bitstreamPassthroughActive,
         )
-        slot.trackSelector.parameters = slot.trackSelector.buildUponParameters()
-            .setAudioOffloadPreferences(prefs)
-            .build()
+        val builder = slot.trackSelector.buildUponParameters().setAudioOffloadPreferences(prefs)
+        if (slot.isMultiViewMode) {
+            val disabled = gridAudioSelectorChange(slot, slot.player.currentTracks)
+            if (disabled != null) builder.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, disabled)
+        }
+        slot.trackSelector.parameters = builder.build()
     }
 }
 

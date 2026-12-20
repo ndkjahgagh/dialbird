@@ -416,6 +416,7 @@ class IptvPlayerPool(
         val renderedChannel = androidx.compose.runtime.mutableStateOf<String?>(null)
         val displayAspectRatioState = androidx.compose.runtime.mutableFloatStateOf(16f / 9f)
         internal var audioConfirmed = false
+        internal val gridAudio = MultiViewAudioPolicy()
         internal var hasReachedReady = false
         internal var mediaBytes = AtomicLong()
         @Volatile internal var emptyHttpResponse = false
@@ -1705,8 +1706,8 @@ class IptvPlayerPool(
 
         attachSlotListeners(slotIndex, managed, player)
 
-        // PL-P1-12: Mute unfocused Multi-View tiles via volume = 0f & handleAudioFocus = false
-        // without disabling C.TRACK_TYPE_AUDIO (avoiding AudioTrack/DefaultMediaClock teardown on focus swap).
+        // Mute before preparation. Once tracks are known, only four-way video grids also
+        // suspend decoding of the secondary audio tracks. Radio needs its audio clock.
         if (isMultiView && slotIndex != focusedAudioSlot) {
             player.volume = 0f
         }
@@ -2331,25 +2332,53 @@ class IptvPlayerPool(
     ) =
         ext_updateMultiViewTileVideoCaps(layout, focusedSlotIndex, tileCount, smartScalingEnabled)
 
+    internal fun gridAudioSelectorChange(slot: ManagedSlot, tracks: Tracks): Boolean? {
+        if (!slot.isMultiViewMode || slot.released || slots[slot.slotIndex] !== slot) return null
+        val layout = lastMultiViewLayoutParams
+        return slot.gridAudio.selectorChange(
+            layout = layout?.layout,
+            count = layout?.tileCount ?: 0,
+            audible = slot.slotIndex == focusedAudioSlot,
+            backgroundAudioOnly = isBackgroundAudioOnly,
+            videoSelected = tracks.isTypeSelected(C.TRACK_TYPE_VIDEO),
+            hasAudio = tracks.containsType(C.TRACK_TYPE_AUDIO),
+            audioDisabled = C.TRACK_TYPE_AUDIO in slot.trackSelector.parameters.disabledTrackTypes,
+        )
+    }
+
+    internal fun refreshGridAudio(slot: ManagedSlot, tracks: Tracks) {
+        val disabled = gridAudioSelectorChange(slot, tracks) ?: return
+        slot.trackSelector.parameters = slot.trackSelector.buildUponParameters()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, disabled)
+            .build()
+    }
+
     fun setFocusedAudioSlot(focusedSlotIndex: Int) {
+        val previous = focusedAudioSlot
         focusedAudioSlot = focusedSlotIndex
         // Relinquish the previous focus owner before asking the newly audible player for focus.
         for ((idx, slot) in slots) {
-            if (idx == focusedSlotIndex || slot.released) continue
+            if (idx == focusedSlotIndex || slot.released || (slot.isMultiViewMode && idx != previous)) continue
             val attrs = buildSlotAudioAttributes(
                 passthroughActive = slot.bitstreamPassthroughActive,
                 stereoDownmix = !slot.isMultiViewMode && slot.lastEngineConfig.stereoDownmix && !slot.activeSpatializerSkipDownmix,
             )
             slot.player.volume = 0f
             slot.player.setAudioAttributes(attrs, false)
+            if (slot.isMultiViewMode) refreshGridAudio(slot, slot.player.currentTracks)
         }
         slots[focusedSlotIndex]?.takeUnless { it.released }?.let { slot ->
-            val attrs = buildSlotAudioAttributes(
-                passthroughActive = slot.bitstreamPassthroughActive,
-                stereoDownmix = !slot.isMultiViewMode && slot.lastEngineConfig.stereoDownmix && !slot.activeSpatializerSkipDownmix,
-            )
-            slot.player.setAudioAttributes(attrs, true)
-            slot.player.volume = if (slot.audioConfirmed) 1f else 0f
+            if (slot.isMultiViewMode) refreshGridAudio(slot, slot.player.currentTracks)
+            if (previous != focusedSlotIndex || !slot.isMultiViewMode) {
+                val attrs = buildSlotAudioAttributes(
+                    passthroughActive = slot.bitstreamPassthroughActive,
+                    stereoDownmix = !slot.isMultiViewMode && slot.lastEngineConfig.stereoDownmix &&
+                        !slot.activeSpatializerSkipDownmix,
+                )
+                slot.player.setAudioAttributes(attrs, true)
+            }
+            val volume = slot.gridAudio.volume(audible = true, confirmed = slot.audioConfirmed)
+            if (slot.player.volume != volume) slot.player.volume = volume
             // M166: If a Multi-View tile was paused by a transient audio-focus/noisy event, resume it.
             if (slot.isMultiViewMode && slot.player.playbackState == Player.STATE_READY && !slot.player.playWhenReady) {
                 slot.player.play()
@@ -2415,7 +2444,8 @@ class IptvPlayerPool(
             }
         } else {
             val group = slot.player.currentTracks.groups.getOrNull(option.groupIndex) ?: return
-            paramsBuilder.setTrackTypeDisabled(trackType, false)
+            // Keep the chosen language override ready for the next audio focus handoff.
+            paramsBuilder.setTrackTypeDisabled(trackType, trackType == C.TRACK_TYPE_AUDIO && slot.gridAudio.suppressed)
             paramsBuilder.addOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(option.trackIndex)))
         }
         if (trackType == C.TRACK_TYPE_TEXT) slot.subtitlesDisabled = option == null

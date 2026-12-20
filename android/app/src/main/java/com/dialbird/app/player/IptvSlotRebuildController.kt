@@ -121,6 +121,7 @@ internal fun IptvPlayerPool.ext_rebuildAndReplay(
             config = updatedConfig,
             isLiveContent = isLive,
         )
+        if (isMultiView) rebuilt.gridAudio.requestedVolume = slot.gridAudio.requestedVolume
         rebuilt.automaticSoftwareRetry = automaticSoftwareRetry && updatedConfig.videoDecoderMode == VideoDecoderMode.SOFTWARE
         applyTrackSelectionSnapshot(rebuilt, savedTrackSnapshot)
         applyLiveSettings(slotIndex, updatedConfig, savedAspect)
@@ -280,7 +281,7 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
 
     fun allowAudio() {
         managed.audioConfirmed = true
-        player.volume = if (focusedAudioSlot == slotIndex) 1f else 0f
+        player.volume = managed.gridAudio.volume(audible = focusedAudioSlot == slotIndex, confirmed = true)
         applyLoudnessEnhancerForSlot(managed, player.audioSessionId)
     }
 
@@ -592,6 +593,7 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
             if (maybeRouteIncompatibleFormatToMpv(tracks) || slots[slotIndex] !== managed || managed.released) return
             // M269: Re-select saved live/VOD caption & audio tracks after structural rebuild.
             maybeRestorePendingTrackHints(managed, tracks)
+            if (managed.isMultiViewMode) refreshGridAudio(managed, tracks)
             checkStation(managed)
             onTracksChanged?.invoke(slotIndex)
         }
@@ -921,25 +923,22 @@ internal fun IptvPlayerPool.ext_updateMultiViewTileVideoCaps(
             dropBursts = slot.hfrDropBurstCount,
         )
         val curParams = slot.trackSelector.parameters
-        if (curParams.maxVideoWidth != effectiveMaxW ||
+        val audioDisabled = gridAudioSelectorChange(slot, slot.player.currentTracks)
+        val videoChanged = curParams.maxVideoWidth != effectiveMaxW ||
             curParams.maxVideoHeight != effectiveMaxH ||
             curParams.maxVideoFrameRate != effectiveMaxFps ||
             curParams.maxVideoBitrate != cap.maxBitrateBps
-        ) {
-            slot.trackSelector.parameters = curParams.buildUpon()
-                .setMaxVideoSize(effectiveMaxW, effectiveMaxH)
-                .setMaxVideoFrameRate(effectiveMaxFps)
-                .setMaxVideoBitrate(cap.maxBitrateBps)
-                .setExceedVideoConstraintsIfNecessary(true)
-                .setForceHighestSupportedBitrate(false)
-                .build()
+        if (audioDisabled != null || videoChanged) {
+            val builder = curParams.buildUpon()
+            if (videoChanged) {
+                builder.setMaxVideoSize(effectiveMaxW, effectiveMaxH)
+                    .setMaxVideoFrameRate(effectiveMaxFps)
+                    .setMaxVideoBitrate(cap.maxBitrateBps)
+                    .setExceedVideoConstraintsIfNecessary(true)
+                    .setForceHighestSupportedBitrate(false)
+            }
+            if (audioDisabled != null) builder.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, audioDisabled)
+            slot.trackSelector.parameters = builder.build()
         }
     }
 }
-
-/**
- * `PL-P1-12`: Switches Multi-View audio focus cleanly via volume mute (`0f` / `1f`) and
- * audio-focus relinquishment WITHOUT disabling/re-enabling `C.TRACK_TYPE_AUDIO` (preventing
- * `AudioTrack` teardown, `ExoPlayerImplInternal` track reselection, and `DefaultMediaClock`
- * thrash on every D-pad focus swap).
- */
