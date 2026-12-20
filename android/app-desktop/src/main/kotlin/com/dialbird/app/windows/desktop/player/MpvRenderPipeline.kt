@@ -16,9 +16,9 @@ import org.jetbrains.skia.ImageInfo
 import java.lang.ref.Reference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -128,6 +128,44 @@ internal class SharedGlContextRegistry {
     }
 }
 
+/** One deferred drain per slot. The render thread may need to defer again after a cap change. */
+internal class MultiViewPacingTick(
+    private val renderSignal: AtomicBoolean,
+    private val drain: () -> Unit,
+    private val schedule: (Runnable, Long) -> Future<*>,
+) {
+    private var pending: Future<*>? = null
+    private var owner = 0L
+
+    @Synchronized
+    fun arm(delayNs: Long) {
+        if (pending != null || !renderSignal.get()) return
+        val id = ++owner
+        val tick = Runnable {
+            synchronized(this) {
+                // cancel(false) can race a task that has started but has not claimed the tick.
+                if (pending == null || id != owner) return@Runnable
+                pending = null
+            }
+            // Release ownership before draining. The running future is not done until we return.
+            drain()
+        }
+        try {
+            pending = schedule(tick, delayNs)
+        } catch (_: RejectedExecutionException) {
+            renderSignal.set(false)
+        }
+    }
+
+    @Synchronized
+    fun clear() {
+        val previous = pending
+        pending = null
+        renderSignal.set(false)
+        previous?.cancel(false)
+    }
+}
+
 /**
  * Owns one slot's offscreen `mpv_render_context`, dedicated single-thread OpenGL/SW render
  * executor, quad-buffered Skia raster pool, Multi-View readback pacing, and strict render-thread
@@ -184,8 +222,9 @@ internal class MpvRenderPipeline(
         }
     }
 
-    private val pacingLock = Any()
-    private var pacingFuture: ScheduledFuture<*>? = null
+    private val pacingTick = MultiViewPacingTick(renderSignal, ::drainRenderSignal) { tick, delayNs ->
+        renderThreadExecutor.schedule(tick, delayNs, TimeUnit.NANOSECONDS)
+    }
     private val lastMultiViewRenderNs = AtomicLong(0L)
 
     // Quad-buffered native raster pool so Skiko GPU upload never races PBO/SW write.
@@ -215,9 +254,8 @@ internal class MpvRenderPipeline(
 
     fun resetRenderFlags() {
         forceRedrawPending = false
-        renderSignal.set(false)
         lastMultiViewRenderNs.set(0L)
-        cancelPendingPacingTick()
+        pacingTick.clear()
     }
 
     fun requestInitialFrameDrain() {
@@ -236,13 +274,6 @@ internal class MpvRenderPipeline(
             if (!submitToRenderThread(::drainRenderSignal)) {
                 renderSignal.set(false)
             }
-        }
-    }
-
-    private fun cancelPendingPacingTick() {
-        synchronized(pacingLock) {
-            pacingFuture?.cancel(false)
-            pacingFuture = null
         }
     }
 
@@ -454,7 +485,7 @@ internal class MpvRenderPipeline(
 
     private fun drainRenderSignal() {
         if (isReleased() || isRenderPaused() || isWidMode()) {
-            renderSignal.set(false)
+            pacingTick.clear()
             forceRedrawPending = false
             return
         }
@@ -462,36 +493,22 @@ internal class MpvRenderPipeline(
         val paused = isPausedState()
         val multiView = isMultiView()
         val nowNs = System.nanoTime()
+        val lastRenderNs = lastMultiViewRenderNs.get()
+        val intervalNs = multiViewMinFrameIntervalNs()
         val delayNs = multiViewPacingDelayNs(
             isMultiView = multiView,
             forceRedraw = forceRedraw,
             isPaused = paused,
             nowNs = nowNs,
-            lastRenderNs = lastMultiViewRenderNs.get(),
-            minIntervalNs = multiViewMinFrameIntervalNs(),
+            lastRenderNs = lastRenderNs,
+            minIntervalNs = intervalNs,
         )
         if (delayNs > 0L) {
-            synchronized(pacingLock) {
-                val existing = pacingFuture
-                if (existing == null || existing.isDone || existing.isCancelled) {
-                    if (!isReleased() && !renderThreadExecutor.isShutdown) {
-                        pacingFuture = runCatching {
-                            renderThreadExecutor.schedule(
-                                {
-                                    renderSignal.set(true)
-                                    drainRenderSignal()
-                                },
-                                delayNs,
-                                TimeUnit.NANOSECONDS,
-                            )
-                        }.getOrNull()
-                    }
-                }
-            }
+            pacingTick.arm(delayNs)
             return
         }
 
-        renderSignal.set(false)
+        pacingTick.clear()
         forceRedrawPending = false
         val gen = currentOpenGeneration()
         val owner = currentVideoOutputOwner()
@@ -548,8 +565,9 @@ internal class MpvRenderPipeline(
             }
             if (mpvRendered && !isReleased()) {
                 api.mpv_render_context_report_swap(rCtx)
-                if (multiView) {
-                    lastMultiViewRenderNs.set(nowNs)
+                if (multiView && gen == currentOpenGeneration()) {
+                    val anchorNs = multiViewPacingAnchorNs(nowNs, lastRenderNs, intervalNs, forceRedraw, paused)
+                    lastMultiViewRenderNs.compareAndSet(lastRenderNs, anchorNs)
                 }
             }
             if (ok && !isReleased()) {
@@ -602,7 +620,7 @@ internal class MpvRenderPipeline(
     }
 
     internal fun quiesceRenderContextLocked() {
-        cancelPendingPacingTick()
+        pacingTick.clear()
         synchronized(renderCtxLock) {
             clearRasterPool()
             val rPtr = renderCtxPtr
@@ -642,9 +660,8 @@ internal class MpvRenderPipeline(
         timeoutMs: Long,
         shutdownExecutorAfter: Boolean,
     ): RenderQuiesceResult {
-        renderSignal.set(false)
         forceRedrawPending = false
-        cancelPendingPacingTick()
+        pacingTick.clear()
 
         if (Thread.currentThread().id == renderThreadId) {
             quiesceRenderContextLocked()
@@ -738,6 +755,20 @@ internal class MpvRenderPipeline(
         internal const val MULTI_VIEW_MAX_READBACK_W = 960
         internal const val MULTI_VIEW_MAX_READBACK_H = 540
         internal const val MULTI_VIEW_MIN_FRAME_INTERVAL_NS = 33_333_333L
+
+        /** Absorb timer jitter without accumulating drift or attempting to catch up after a stall. */
+        internal fun multiViewPacingAnchorNs(
+            nowNs: Long,
+            lastRenderNs: Long,
+            minIntervalNs: Long,
+            forceRedraw: Boolean,
+            isPaused: Boolean,
+        ): Long {
+            if (forceRedraw || isPaused || lastRenderNs == 0L || minIntervalNs <= 0L) return nowNs
+            val deadlineNs = lastRenderNs + minIntervalNs
+            val lateNs = nowNs - deadlineNs
+            return if (lateNs in 0L..(minIntervalNs / 10L)) deadlineNs else nowNs
+        }
 
         internal fun multiViewPacingDelayNs(
             isMultiView: Boolean,

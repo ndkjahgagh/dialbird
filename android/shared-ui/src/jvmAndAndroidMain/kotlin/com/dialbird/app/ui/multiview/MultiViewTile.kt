@@ -44,9 +44,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -64,6 +66,7 @@ import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.ui.DialbirdSpeakerGlyph
+import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.PlatformVideoSurface
 import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.dialbirdRepeatCount
@@ -280,33 +283,38 @@ internal fun MultiViewGridTile(
     }
     val interactionSource = remember { MutableInteractionSource() }
     val indication = LocalIndication.current
+    val desktop = PlatformSystemInfo.sdkInt == 0 && !isTv
     val interactiveMod = if (errorMessage != null || isZoomedOutHidden) {
         Modifier
     } else {
-        Modifier
-            .focusRequester(tileFocusRequester)
-            .onKeyEvent { ev ->
-                if (ev.type == KeyEventType.KeyDown &&
-                    ev.dialbirdRepeatCount == 0 &&
-                    isConfirmKey(ev.key)
-                ) {
-                    // Pressing OK on an already-focused tile promotes it to fullscreen (U-M2)
+        val handleConfirm: (KeyEvent) -> Boolean = { ev ->
+            if (!isConfirmKey(ev.key)) {
+                false
+            } else {
+                val repeats = ev.dialbirdRepeatCount
+                if (ev.type == KeyEventType.KeyDown && repeats == 0) {
                     if (isFocusedTile) onPromoteFullscreen() else onFocusTile()
                     true
                 } else {
-                    false
+                    desktop
                 }
             }
+        }
+        // On desktop, handle Enter before clickable translates it into a tile click.
+        val keyInput = if (desktop) Modifier.onPreviewKeyEvent(handleConfirm) else Modifier.onKeyEvent(handleConfirm)
+        Modifier
+            .focusRequester(tileFocusRequester)
+            .then(keyInput)
             .clickable(
                 interactionSource = interactionSource,
                 indication = indication,
             ) {
-                if (!isTv && showHudInlineFullscreen) {
+                // Desktop can focus on mouse-down and reveal the toolbar before mouse-up.
+                // A tile click always selects audio there. Fullscreen has its own controls.
+                if (desktop || (!isTv && showHudInlineFullscreen) || !isFocusedTile) {
                     onFocusTile()
-                } else if (isFocusedTile) {
-                    onPromoteFullscreen()
                 } else {
-                    onFocusTile()
+                    onPromoteFullscreen()
                 }
             }
     }
@@ -377,8 +385,10 @@ internal fun MultiViewGridTile(
                 }
             }
             .onFocusChanged {
+                // Moving into the inline Fullscreen button must not reveal the HUD and hide that button.
+                val inlineButtonFocused = desktop && errorMessage == null && it.hasFocus && !it.isFocused
                 dpadFocused = it.hasFocus
-                if (it.hasFocus) {
+                if (it.hasFocus && !inlineButtonFocused) {
                     if (!hasEverFocused) hasEverFocused = true
                     onFocusTile()
                 }

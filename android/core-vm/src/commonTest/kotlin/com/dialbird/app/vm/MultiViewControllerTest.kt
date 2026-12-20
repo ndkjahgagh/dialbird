@@ -339,6 +339,39 @@ class MultiViewControllerTest {
     }
 
     @Test
+    fun retrySpanningEightSecondBoundaryCannotRestoreItsOwnBudget() = runTest(dispatcher) {
+        val e = recoveryEnv()
+        e.host.mirrorCount = 3
+        e.c.onTileFirstFrame(1)
+        advanceTimeBy(7_800)
+        e.failSecondTile()
+        // The old first-frame timer would fire 150 ms before the delayed mirror starts.
+        advanceTimeBy(350)
+        runCurrent()
+        assertEquals("play1:a:https://mirror.invalid/1.ts", e.tiles.calls.last())
+        e.failSecondTile()
+        assertEquals("b", e.ui.value.multiView.tileChannels[1].channelId)
+        assertEquals(1L, e.tiles.slots.getValue(0).prepGen)
+    }
+
+    @Test
+    fun healthyMirrorRestoresRetryBudgetAfterEightSeconds() = runTest(dispatcher) {
+        val e = recoveryEnv()
+        e.host.mirrorCount = 3
+        e.failSecondTile()
+        advanceTimeBy(350)
+        runCurrent()
+        e.c.onTileFirstFrame(1)
+        advanceTimeBy(8_000)
+        runCurrent()
+        e.failSecondTile()
+        advanceTimeBy(350)
+        runCurrent()
+        assertEquals("play1:a:https://mirror.invalid/2.ts", e.tiles.calls.last())
+        assertEquals("a", e.ui.value.multiView.tileChannels[1].channelId)
+    }
+
+    @Test
     fun layoutChangeKeepsPendingMirrorDeadlineAndNeverRestartsTheFailedOriginal() = runTest(dispatcher) {
         val e = recoveryEnv()
         e.host.mirrorCount = 3

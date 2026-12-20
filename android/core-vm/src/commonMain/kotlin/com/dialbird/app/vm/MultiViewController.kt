@@ -339,6 +339,7 @@ class MultiViewController(
                 if (tileSustainedPlayResetMs > 0L) delay(tileSustainedPlayResetMs)
                 val curSlot = playerPool.getSlot(slotIdx)
                 if (curSlot != null && curSlot.isMultiViewMode &&
+                    curSlot.status == SlotPlaybackStatus.READY && slotIdx !in multiViewRecoveryJobs &&
                     curSlot.prepGen == expectedGen &&
                     curSlot.currentChannelId == expectedChId
                 ) {
@@ -359,6 +360,9 @@ class MultiViewController(
         expectedChannelId: String,
         recover: (TileSlot) -> Unit,
     ) {
+        // The failed preparation still owns this slot until the retry delay elapses.
+        // Its first-frame timer must not restore the retry budget during that delay.
+        tileSustainedPlayJobs.remove(slotIndex)?.cancel()
         multiViewRecoveryJobs.remove(slotIndex)?.cancel()
         // Register before starting because a zero-delay recovery can run immediately on Main.
         val job = scope.launch(start = CoroutineStart.LAZY) {

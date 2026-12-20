@@ -67,6 +67,7 @@ import com.dialbird.app.data.db.MultiViewPresetEntity
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.ui.PlayQualityPolicies
 import com.dialbird.app.ui.PlatformBackHandler
+import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.isBackOrEscapeKey
 import com.dialbird.app.ui.isDpadDownKey
 import com.dialbird.app.ui.isDpadLeftKey
@@ -75,6 +76,7 @@ import com.dialbird.app.ui.isDpadUpKey
 import com.dialbird.app.ui.isVolumeKey
 import com.dialbird.app.ui.rememberAccessibilityRecommendedTimeoutMs
 import com.dialbird.app.ui.rememberPlatformFoldingState
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.CinemaTokens
 import com.dialbird.app.ui.theme.DialbirdAccentText
@@ -310,6 +312,11 @@ fun MultiViewScreen(
         when {
             showControlsHud && toolbarHasFocus -> {
                 mvFlags.suppressHudOnNextTileFocus = true
+                // Keep Escape routed to this screen when the focused desktop toolbar disappears.
+                if (!state.isTvDevice && PlatformSystemInfo.sdkInt == 0) {
+                    val visibleTile = mv.zoomedTileIndex ?: mv.focusedTileIndex
+                    tileFocus.getOrNull(visibleTile)?.requestFocusSafely()
+                }
                 showControlsHud = false
                 restoreTileFocus = true
             }
@@ -618,6 +625,7 @@ fun MultiViewScreen(
                         val toolbarScroll = rememberScrollState()
                         val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
                         val firstControlIsPreset = availablePresets.size > 1
+                        val compactDesktop = PlatformSystemInfo.sdkInt == 0 && !state.isTvDevice && maxWidth < 960.dp
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -689,8 +697,11 @@ fun MultiViewScreen(
                                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                                         ) {
                                             availablePresets.forEachIndexed { idx, preset ->
+                                                val fullLabel = friendlyMultiViewPresetLabel(preset)
+                                                val shortPip = compactDesktop && preset == MultiViewLayoutPreset.PIP
                                                 DialbirdActionPill(
-                                                    label = friendlyMultiViewPresetLabel(preset),
+                                                    label = if (shortPip) stringResource(Res.string.player_pip) else fullLabel,
+                                                    contentDescription = if (shortPip) fullLabel else null,
                                                     selected = mv.layoutPreset == preset,
                                                     selectable = true,
                                                     focusRequester = if (idx == 0) toolbarFocus else null,

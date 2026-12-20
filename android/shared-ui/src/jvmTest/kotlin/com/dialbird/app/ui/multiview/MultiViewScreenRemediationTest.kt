@@ -16,14 +16,19 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.MultiViewLayoutPreset
+import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.player.BroadcastLoudnessMode
@@ -35,11 +40,13 @@ import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.ui.DialbirdRootApp
 import com.dialbird.app.ui.LocalPlatformVideoSurface
 import com.dialbird.app.ui.resetJvmKeyRepeatState
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.withTestDialbirdStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -94,6 +101,48 @@ class MultiViewScreenRemediationTest {
         rawGroup = "Sports",
         bucket = "Sports",
     )
+
+    @Test
+    fun desktopEscapeReturnsFocusFromZoomToolbarThenRestoresFourTileRail() = runComposeUiTest {
+        val channels = (1..4).map { testChannel("ch-$it", "Station $it").copy(visibility = "visible") }
+        withTestDialbirdStore(
+            channels = channels,
+            sourceId = "src-1",
+            isTvDevice = false,
+            initialSection = NavSection.MULTI_VIEW,
+            startForeground = true,
+            markFirstFrameRendered = true,
+            maxMultiViewSlots = 4,
+        ) { store, _ ->
+            store.setMultiViewLayoutPreset(MultiViewLayoutPreset.FOCUS_1_PLUS_3)
+            store.assignMultiViewChannels(channels)
+            waitUntil(timeoutMillis = 5_000) { store.uiState.value.multiView.tileChannels.size == 4 }
+            setContent {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
+                    CompositionLocalProvider(LocalIsTvDevice provides false) {
+                        Box(Modifier.size(1280.dp, 720.dp)) { DialbirdRootApp(viewModel = store) }
+                    }
+                }
+            }
+            val third = onNodeWithContentDescription("Tile 3, Station 3")
+            third.performClick()
+            waitUntil(timeoutMillis = 5_000) { store.uiState.value.multiView.focusedTileIndex == 2 }
+            val zoom = onNodeWithText("Zoom Tile")
+            zoom.requestFocus()
+            zoom.performClick()
+            waitUntil(timeoutMillis = 5_000) { store.uiState.value.multiView.zoomedTileIndex == 2 }
+            zoom.assertIsFocused().performKeyInput { pressKey(Key.Escape) }
+            waitForIdle()
+            zoom.assertDoesNotExist()
+            assertEquals(2, store.uiState.value.multiView.zoomedTileIndex)
+            // No click or explicit focus request between Escape presses.
+            third.assertIsFocused().performKeyInput { pressKey(Key.Escape) }
+            waitUntil(timeoutMillis = 5_000) { store.uiState.value.multiView.zoomedTileIndex == null }
+            assertEquals(MultiViewLayoutPreset.FOCUS_1_PLUS_3, store.uiState.value.multiView.layoutPreset)
+            assertEquals(2, store.uiState.value.multiView.audioPlayingTileIndex)
+            onNodeWithContentDescription("Tile 4, Station 4").assertIsDisplayed()
+        }
+    }
 
     @Test
     fun tvPipSurfaceContractUsesSurfaceViewAndOverlayOnlyOnInset() {

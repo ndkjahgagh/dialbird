@@ -2,6 +2,7 @@ package com.dialbird.app.windows.desktop
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
@@ -44,7 +45,9 @@ import com.dialbird.app.i18n.DesktopAppLocale
 import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.recording.Recording
+import com.dialbird.app.ui.DesktopDirectorySearch
 import com.dialbird.app.ui.DialbirdRootApp
+import com.dialbird.app.ui.LocalDesktopDirectorySearch
 import com.dialbird.app.ui.LocalDesktopMuteToggle
 import com.dialbird.app.ui.LocalDesktopPrimaryWindow
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
@@ -808,6 +811,7 @@ internal fun ApplicationScope.DesktopApplicationHost(
         { systemMediaControls.isBackendAttached && latestMediaSessionActive }
     }
 
+    val directorySearch = remember { DesktopDirectorySearch() }
     Window(
         onCloseRequest = {
             if (trayManager.resolveCloseBehavior() == DesktopTrayManager.CloseBehavior.HIDE_TO_TRAY) {
@@ -820,7 +824,7 @@ internal fun ApplicationScope.DesktopApplicationHost(
         state = windowState,
         title = "Dialbird",
         onPreviewKeyEvent = { ev ->
-            if (fullscreenState.handleKeyEvent(ev)) {
+            if (fullscreenState.handleKeyEvent(ev) || directorySearch.handleKeyEvent(ev)) {
                 true
             } else {
                 when {
@@ -1064,6 +1068,7 @@ internal fun ApplicationScope.DesktopApplicationHost(
             LocalSavedRecordingPlayerFactory provides services.savedPlayerFactory,
             LocalLaunchDvrFolderPicker provides folderPickerLauncher,
             LocalToggleFullscreen provides fullscreenState::toggleFullscreen,
+            LocalDesktopDirectorySearch provides directorySearch,
             LocalDesktopMuteToggle provides ::toggleActiveSlotMute,
             LocalPlatformExtraOssComponents provides WindowsPlatformUiBridge.DESKTOP_EXTRA_OSS_COMPONENTS,
             LocalIsTvDevice provides false,
@@ -1091,7 +1096,25 @@ internal fun ApplicationScope.DesktopApplicationHost(
                                 )?.also(::showVolumeOsd)
                             },
                     ) {
-                        DialbirdRootApp(viewModel = store)
+                        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.End) {
+                            Box(Modifier.weight(1f)) {
+                                DialbirdRootApp(viewModel = store)
+                            }
+                            // Measure the bar below the video so it can't cover tile names or the audio badge.
+                            if (isMultiViewGridVisible) {
+                                val focusedIdx = uiState.multiView.focusedTileIndex
+                                    .coerceIn(0, uiState.multiView.tileChannels.lastIndex)
+                                DesktopMultiViewPopOutBar(
+                                    focusedTileIndex = focusedIdx,
+                                    isTilePoppedOut = focusedIdx in poppedOutTileIndices,
+                                    isWorkspacePoppedOut = popOutMultiViewWorkspace,
+                                    desktopStrings = activeDesktopStrings,
+                                    onTogglePopOutTile = { togglePopOutTile(focusedIdx) },
+                                    onTogglePopOutWorkspace = { togglePopOutMultiViewWorkspace() },
+                                    modifier = Modifier.padding(end = 16.dp, bottom = 8.dp),
+                                )
+                            }
+                        }
 
                         if (uiState.playerEngineUnavailable) {
                             val engineUnavailableText = remember(activeLocale) {
@@ -1102,25 +1125,6 @@ internal fun ApplicationScope.DesktopApplicationHost(
                                 modifier = Modifier
                                     .align(Alignment.TopCenter)
                                     .padding(top = 12.dp, start = 16.dp, end = 16.dp),
-                            )
-                        }
-
-                        if (uiState.activeSection == NavSection.MULTI_VIEW &&
-                            uiState.multiView.tileChannels.isNotEmpty() &&
-                            !uiState.singlePlayer.isSinglePlayerOpen
-                        ) {
-                            val focusedIdx = uiState.multiView.focusedTileIndex
-                                .coerceIn(0, uiState.multiView.tileChannels.lastIndex)
-                            DesktopMultiViewPopOutBar(
-                                focusedTileIndex = focusedIdx,
-                                isTilePoppedOut = focusedIdx in poppedOutTileIndices,
-                                isWorkspacePoppedOut = popOutMultiViewWorkspace,
-                                desktopStrings = activeDesktopStrings,
-                                onTogglePopOutTile = { togglePopOutTile(focusedIdx) },
-                                onTogglePopOutWorkspace = { togglePopOutMultiViewWorkspace() },
-                                modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .padding(16.dp),
                             )
                         }
 

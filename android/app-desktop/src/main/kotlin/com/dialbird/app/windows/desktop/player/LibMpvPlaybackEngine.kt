@@ -2174,7 +2174,7 @@ class LibMpvPlaybackEngine(
                         // M112 / M177 / P26: Restore saved track IDs on internal reopen; otherwise reset aid/vid to auto
                         // (or vid=no when hidden to tray for background audio-only) so prior selections never bleed across zaps.
                         val targetAid = internalReopenState?.aid ?: "auto"
-                        val targetSid = internalReopenState?.sid ?: config.mpvSubtitleSelection ?: "auto"
+                        val targetSid = subtitleSelectionForOpen(config, internalReopenState?.sid)
                         val isBgAudioHide = renderPaused && backgroundAudioOnly && slots.value[slotId]?.isRadio != true
                         val targetVid = when {
                             isBgAudioHide -> {
@@ -2187,7 +2187,7 @@ class LibMpvPlaybackEngine(
                         }
                         api.mpv_set_property_string(mpv, "aid", targetAid)
                         api.mpv_set_property_string(mpv, "vid", targetVid)
-                        if (internalReopenState?.sid != null || config.mpvSubtitleSelection != null) {
+                        if (targetSid != null) {
                             api.mpv_set_property_string(mpv, "sid", targetSid)
                         }
                         LibMpvNative.command(mpv, "loadfile", effectiveLoadUrl, "replace")
@@ -3057,6 +3057,15 @@ class LibMpvPlaybackEngine(
             val sid: String?,
             val vid: String?,
         )
+
+        internal fun subtitleSelectionForOpen(config: SlotPlaybackConfig, reopenedSid: String?): String? {
+            // Internal reopens restore the user's current track, including Off.
+            if (reopenedSid != null) return reopenedSid
+            val selection = config.mpvSubtitleSelection
+            // Live tiles have no caption picker. Avoid automatic embedded captions on a fresh tune.
+            val liveTile = config.isLive && config.isMultiView && !config.isVodReplay
+            return if (liveTile && selection == "auto" && config.externalSubtitles.isEmpty()) "no" else selection
+        }
 
         /** M266: Maps [CaptionStylePrefs] + BT.2408 HDR dimming factor to live `libmpv` subtitle properties. */
         internal fun buildMpvCaptionStyleOptions(

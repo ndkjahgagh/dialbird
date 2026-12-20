@@ -32,6 +32,7 @@ import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.JellyfinTrickplayTileSpec
 import com.dialbird.app.MainUiState
+import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.CaptionStylePrefs
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.InMemoryPreferencesStore
@@ -128,7 +129,7 @@ class PlayerScreenRemediationTest {
         resetJvmKeyRepeatState()
     }
 
-    private class RecordingPlaybackEngine : PlaybackEngine {
+    private class RecordingPlaybackEngine(private val maxSlots: Int) : PlaybackEngine {
         private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
         private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
         override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
@@ -216,7 +217,7 @@ class PlayerScreenRemediationTest {
         }
 
         override fun supportsSoftwareVideoDecoder(): Boolean = true
-        override fun recommendedMaxMultiViewSlots(): Int = 2
+        override fun recommendedMaxMultiViewSlots(): Int = maxSlots
         override fun addListener(listener: PlaybackEngineListener) {
             listeners.addIfAbsent(listener)
         }
@@ -235,7 +236,7 @@ class PlayerScreenRemediationTest {
         override fun close() = closeBlock()
     }
 
-    private fun createStoreFixture(): PlayerStoreFixture {
+    private fun createStoreFixture(channelCount: Int = 2): PlayerStoreFixture {
         val originalLocale = Locale.getDefault()
         Locale.setDefault(Locale.ENGLISH)
         val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-player-test-main") }
@@ -244,24 +245,17 @@ class PlayerScreenRemediationTest {
         val tempDir: File = Files.createTempDirectory("dialbird-player-remediation-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
         val parentScope = CoroutineScope(SupervisorJob() + mainDispatcher)
-        val channels = listOf(
+        val titles = listOf("News One HD", "Sports Two HD", "Sports Three HD", "News Four HD")
+        val channels = titles.take(channelCount).mapIndexed { index, title ->
             ChannelEntity(
-                channelId = "ch-1",
+                channelId = "ch-${index + 1}",
                 sourceId = "src-1",
-                streamRef = "https://example.invalid/live/1.m3u8",
-                title = "News One HD",
-                bucket = "News",
+                streamRef = "https://example.invalid/live/${index + 1}.m3u8",
+                title = title,
+                bucket = title.substringBefore(' '),
                 visibility = "visible",
-            ),
-            ChannelEntity(
-                channelId = "ch-2",
-                sourceId = "src-1",
-                streamRef = "https://example.invalid/live/2.m3u8",
-                title = "Sports Two HD",
-                bucket = "Sports",
-                visibility = "visible",
-            ),
-        )
+            )
+        }
         runBlocking {
             db.playlistSourceDao().upsert(
                 PlaylistSourceEntity(
@@ -269,7 +263,7 @@ class PlayerScreenRemediationTest {
                     name = "Test Source",
                     sourceType = SourceType.M3U_PLAYLIST.name,
                     classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
-                    maxConnections = 2,
+                    maxConnections = channels.size,
                     enabled = true,
                 ),
             )
@@ -278,7 +272,7 @@ class PlayerScreenRemediationTest {
         val prefs = InMemoryPreferencesStore().apply {
             edit(commit = true) { putBoolean("onboarding_completed", true) }
         }
-        val engine = RecordingPlaybackEngine()
+        val engine = RecordingPlaybackEngine(channels.size)
         val noOpEspn = EspnFetcher { _, _, _, _, _ ->
             EspnFetchSnapshot(
                 scoreboardEventsByLeague = emptyMap(),
@@ -301,7 +295,7 @@ class PlayerScreenRemediationTest {
         )
         runBlocking {
             withTimeout(10_000L) {
-                store.uiState.first { st -> st.visibleChannels.size >= 2 }
+                store.uiState.first { st -> st.visibleChannels.size >= channels.size }
             }
         }
         store.onForegroundStart()
@@ -317,6 +311,62 @@ class PlayerScreenRemediationTest {
             mainExecutor.shutdownNow()
             tempDir.deleteRecursively()
             Locale.setDefault(originalLocale)
+        }
+    }
+
+    @Test
+    fun escapeAfterPromotionHidesControlsThenRestoresFourWayLineup() = runComposeUiTest {
+        createStoreFixture(channelCount = 4).use { fixture ->
+            val store = fixture.store
+            val promotedIndex = 2
+            runBlocking {
+                withTimeout(5_000L) {
+                    store.uiState.first { it.multiViewBudget.maxConcurrentTiles >= 4 }
+                    store.selectSection(NavSection.MULTI_VIEW)
+                    store.setMultiViewLayout("2x2")
+                    store.assignMultiViewChannels(fixture.channels)
+                    store.promoteMultiViewTileToFullscreen(promotedIndex)
+                    store.uiState.first { it.singlePlayer.isSinglePlayerOpen && it.canReturnToMultiView }
+                }
+            }
+            val pauseLabel = runBlocking { getString(Res.string.common_pause) }
+            setContent {
+                val state by store.uiState.collectAsStateMultiplatform()
+                val bridge = remember { object : PlatformUiBridge {} }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalDialbirdPlatformUi provides bridge,
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                                if (state.singlePlayer.isSinglePlayerOpen) {
+                                    PlayerScreen(viewModel = store, state = state)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            waitForIdle()
+            mainClock.advanceTimeBy(100L)
+            onNodeWithText(pauseLabel).assertIsDisplayed().performKeyInput { pressKey(Key.Escape) }
+            mainClock.advanceTimeBy(120L)
+            waitForIdle()
+            assertTrue(store.uiState.value.singlePlayer.isSinglePlayerOpen)
+            assertTrue(onAllNodesWithText(pauseLabel).fetchSemanticsNodes().isEmpty())
+
+            onAllNodes(isRoot())[0].performKeyInput { pressKey(Key.Escape) }
+            waitForIdle()
+            val restored = store.uiState.value
+            assertFalse(restored.singlePlayer.isSinglePlayerOpen)
+            assertFalse(restored.canReturnToMultiView)
+            assertEquals(NavSection.MULTI_VIEW, restored.activeSection)
+            assertEquals("2x2", restored.multiView.layout)
+            assertEquals(fixture.channels.map { it.channelId }, restored.multiView.tileChannels.map { it.channelId })
+            assertEquals(promotedIndex, restored.multiView.focusedTileIndex)
+            assertEquals(promotedIndex, restored.multiView.audioPlayingTileIndex)
         }
     }
 

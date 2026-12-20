@@ -886,6 +886,7 @@ fun PlayerScreen(
                 sp.upNextCountdownSec > 0 -> viewModel.cancelUpNextCountdown()
                 !isCasting && showOsd -> showOsd = false
                 state.activeReminderBanner != null -> viewModel.dismissReminderBanner()
+                state.canReturnToMultiView -> viewModel.returnToMultiView()
                 else -> viewModel.closeSinglePlayer(resumeGuidePreview = true)
             }
         }

@@ -53,6 +53,7 @@ import java.util.concurrent.Executors
 /** Shared stub [PlaybackEngine] for JVM Compose UI tests (P3-09). */
 internal class RecordingStubPlaybackEngine(
     private val markFirstFrameRendered: Boolean = false,
+    private val maxMultiViewSlots: Int = 2,
 ) : PlaybackEngine {
     val openedChannelIds = CopyOnWriteArrayList<String>()
     private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
@@ -96,7 +97,7 @@ internal class RecordingStubPlaybackEngine(
     }
 
     override fun supportsSoftwareVideoDecoder(): Boolean = false
-    override fun recommendedMaxMultiViewSlots(): Int = 2
+    override fun recommendedMaxMultiViewSlots(): Int = maxMultiViewSlots
     override fun addListener(listener: PlaybackEngineListener) {
         listeners.addIfAbsent(listener)
     }
@@ -117,6 +118,7 @@ internal fun withTestDialbirdStore(
     initialSection: NavSection? = null,
     startForeground: Boolean = false,
     markFirstFrameRendered: Boolean = false,
+    maxMultiViewSlots: Int = 2,
     threadName: String = "dialbird-test-main",
     tempDirPrefix: String = "dialbird-ui-test-",
     seedDb: (suspend (DialbirdDatabase) -> Unit)? = null,
@@ -143,7 +145,7 @@ internal fun withTestDialbirdStore(
                     name = sourceName,
                     sourceType = SourceType.M3U_PLAYLIST.name,
                     classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
-                    maxConnections = 2,
+                    maxConnections = maxMultiViewSlots,
                     enabled = true,
                 ),
             )
@@ -165,7 +167,7 @@ internal fun withTestDialbirdStore(
             edit(commit = true) { putBoolean("onboarding_completed", true) }
             configurePrefs(this)
         }
-        val engine = RecordingStubPlaybackEngine(markFirstFrameRendered = markFirstFrameRendered)
+        val engine = RecordingStubPlaybackEngine(markFirstFrameRendered, maxMultiViewSlots)
         val noOpEspn = EspnFetcher { _, _, _, _, _ ->
             EspnFetchSnapshot(
                 scoreboardEventsByLeague = emptyMap(),

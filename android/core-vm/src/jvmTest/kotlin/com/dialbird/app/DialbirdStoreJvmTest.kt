@@ -116,7 +116,15 @@ class DialbirdStoreJvmTest {
         override fun mediaBytesRead(slotId: Int, prepGen: Long): Long? =
             bytes.takeIf { _slots.value[slotId]?.prepGen == prepGen }
 
-        fun emitEnd(slotId: Int) = listeners.forEach { it.onStreamEnded(slotId) }
+        fun emitEnd(slotId: Int) {
+            _slots.update { slots ->
+                slots + (slotId to slots.getValue(slotId).copy(status = SlotPlaybackStatus.ENDED, isPlaying = false))
+            }
+            listeners.forEach {
+                it.onPlaybackStatusChanged(slotId, SlotPlaybackStatus.ENDED)
+                it.onStreamEnded(slotId)
+            }
+        }
 
         fun confirmRadio(slotId: Int) {
             _slots.update { it + (slotId to it.getValue(slotId).copy(isRadio = true)) }
@@ -127,6 +135,10 @@ class DialbirdStoreJvmTest {
         }
 
         fun emitPicture(slotId: Int, url: String) {
+            _slots.update { slots ->
+                val slot = slots.getValue(slotId)
+                if (slot.currentStreamUrl == url) slots + (slotId to slot.copy(firstFrameRendered = true)) else slots
+            }
             listeners.forEach { it.onFirstVideoFrame(slotId, url) }
         }
 
@@ -720,6 +732,47 @@ class DialbirdStoreJvmTest {
             assertEquals(layout.audioPlayingTileIndex, failed.audioPlayingTileIndex)
             assertEquals(layout.focusedTileIndex, failed.focusedTileIndex)
             assertEquals(3, engine.openedCalls.size)
+        }
+    }
+
+    @Test
+    fun cleanEofAfterPictureReloadsOnlyTheEndedTileInFourWayMultiview() {
+        val channels = (1..4).map {
+            ChannelEntity(channelId = "ch-$it", sourceId = "src-1",
+                streamRef = "https://example.invalid/$it.ts", title = "Ch $it")
+        }
+        withStoreTestEnv(channels = channels) { store, engine, _, _, _ ->
+            withContext(Dispatchers.Main) {
+                store.setMultiViewDecoderCap(4)
+                store.selectSection(NavSection.MULTI_VIEW)
+                store.setMultiViewLayout("2x2")
+                store.assignMultiViewChannels(channels)
+            }
+            val before = withTimeout(10_000) {
+                engine.slots.first { it.size == 4 && it.values.all { slot -> slot.isPlaying } }
+            }
+            val lineup = store.uiState.value.multiView
+            val index = 2
+            val target = before.getValue(index)
+            withContext(Dispatchers.Main) {
+                engine.emitPicture(index, target.currentStreamUrl)
+                engine.emitEnd(index)
+            }
+            val after = withTimeout(5_000) {
+                engine.slots.first { slots ->
+                    slots[index]?.let { it.isPlaying && it.prepGen != target.prepGen } == true
+                }
+            }
+            assertEquals(before - index, after - index)
+            assertEquals(target.currentStreamUrl, after.getValue(index).currentStreamUrl)
+            assertEquals(target.channelId, after.getValue(index).channelId)
+            assertEquals(5, engine.openedCalls.size)
+            assertEquals(index, engine.openedCalls.last().slotId)
+            val current = store.uiState.value.multiView
+            assertTrue(current.tileErrors.isEmpty())
+            assertEquals(lineup.tileChannels, current.tileChannels)
+            assertEquals(lineup.focusedTileIndex, current.focusedTileIndex)
+            assertEquals(lineup.audioPlayingTileIndex, current.audioPlayingTileIndex)
         }
     }
 

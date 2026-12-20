@@ -1,16 +1,21 @@
 package com.dialbird.app.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isFocusable
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -60,6 +65,41 @@ class ChannelListPreviewUiTest {
         tempDirPrefix = "dialbird-ch-preview-ui-",
         block = block,
     )
+
+    @Test
+    @OptIn(InternalComposeUiApi::class)
+    fun desktopCtrlFFocusesAllChannelsFromRailAndReleasesOnNavigation() = runComposeUiTest {
+        val search = DesktopDirectorySearch()
+        val ctrlF = KeyEvent(key = Key.F, type = KeyEventType.KeyDown, isCtrlPressed = true)
+        val channel = ChannelEntity(
+            channelId = "ch-1", sourceId = "src-ui", streamRef = "https://example.invalid/1.ts",
+            title = "Alpha Sports HD", visibility = "visible",
+        )
+        withChannelListUiEnv(channels = listOf(channel)) { store, _ ->
+            setContent {
+                CompositionLocalProvider(LocalDesktopDirectorySearch provides search, LocalIsTvDevice provides false) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.requiredSize(width = 1000.dp, height = 720.dp)) {
+                            DialbirdRootApp(viewModel = store)
+                        }
+                    }
+                }
+            }
+            waitUntil(timeoutMillis = 5_000) { onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty() }
+            val rail = onNode(hasText("All Channels") and isFocusable())
+            rail.requestFocus()
+            rail.assertIsFocused()
+            runOnIdle {
+                assertFalse(search.handleKeyEvent(KeyEvent(key = Key.F, type = KeyEventType.KeyDown)))
+                assertFalse(search.handleKeyEvent(KeyEvent(key = Key.F, type = KeyEventType.KeyUp, isCtrlPressed = true)))
+                assertTrue(search.handleKeyEvent(ctrlF))
+            }
+            onNode(hasSetTextAction()).assertIsFocused()
+            store.selectSection(NavSection.FAVORITES)
+            waitUntil(timeoutMillis = 5_000) { search.target == null }
+            runOnIdle { assertFalse(search.handleKeyEvent(ctrlF)) }
+        }
+    }
 
     @Test
     fun allChannelsFirstClickPreviewsAndSecondClickOpensFullscreen() = runComposeUiTest {

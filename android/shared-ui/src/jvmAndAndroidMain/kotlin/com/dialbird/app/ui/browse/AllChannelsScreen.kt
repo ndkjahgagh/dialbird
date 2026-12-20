@@ -21,6 +21,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -35,10 +36,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -54,6 +52,7 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.player.VerifiedStreamStatsFormatter
+import com.dialbird.app.ui.LocalDesktopDirectorySearch
 import com.dialbird.app.ui.LocalIsVoiceSearchAvailable
 import com.dialbird.app.ui.LocalLaunchVoiceSearch
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
@@ -62,7 +61,7 @@ import com.dialbird.app.ui.guide.GuideAutoPreviewPolicy
 import com.dialbird.app.ui.guide.ProgramDetailDialog
 import com.dialbird.app.ui.guide.RestoreChannelFocusEffect
 import com.dialbird.app.ui.guide.restoreChannelOrFallbackFocus
-import com.dialbird.app.ui.isFKey
+import com.dialbird.app.ui.isDirectoryFindShortcut
 import com.dialbird.app.ui.rememberPlatformNotificationPermissionRequester
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.requestFocusSafely
@@ -253,6 +252,17 @@ fun AllChannelsScreen(
     )
 
     val searchFocus = remember { FocusRequester() }
+    val desktopSearch = LocalDesktopDirectorySearch.current
+    val searchAvailable = !showGroupsDialog && contextChannel == null && selectedEpgHit == null &&
+        recordingEpgHit == null && !state.isProfilePickerVisible && !state.isProfileSelectionRequired
+    if (desktopSearch != null && searchAvailable) {
+        DisposableEffect(desktopSearch, searchFocus) {
+            desktopSearch.target = searchFocus
+            onDispose {
+                if (desktopSearch.target === searchFocus) desktopSearch.target = null
+            }
+        }
+    }
 
     // UI-SH-P1-07: Restore TV focus to the specific scrolled row or EPG hit that opened the modal, with visible fallback.
     RestoreFocusOnOverlayDismiss(
@@ -275,7 +285,7 @@ fun AllChannelsScreen(
         Column(
             modifier = Modifier.fillMaxSize().onPreviewKeyEvent {
                 // UI-P1-10: Ctrl+F focuses search AND enters TV Edit Mode directly.
-                if (it.type == KeyEventType.KeyDown && it.isCtrlPressed && it.isFKey()) {
+                if (desktopSearch == null && searchAvailable && it.isDirectoryFindShortcut()) {
                     searchFocus.requestFocusSafely()
                     searchEditTrigger++
                     true

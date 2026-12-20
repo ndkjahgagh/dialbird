@@ -59,10 +59,11 @@ import com.dialbird.app.i18n.ProvideAppResourceLocale
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
-import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdPalette
+import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalDialbirdLocale
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.app.windows.desktop.player.WindowsLiveVideoSurface
@@ -80,6 +81,13 @@ import java.awt.event.AWTEventListener
 import java.awt.event.WindowStateListener
 import java.util.Locale
 import javax.swing.SwingUtilities
+
+// These controls sit on dark video overlays even when the main window uses the light theme.
+private val videoAccent: Color
+    @Composable get() {
+        val palette = LocalDialbirdColors.current
+        return if (palette.isDark) palette.accent else CinemaGlassDarkPalette.accent
+    }
 
 internal fun adjustVolumeFromWheelDelta(
     scrollDeltaY: Float,
@@ -569,7 +577,7 @@ internal fun DesktopVolumeOsdPill(
                 modifier = Modifier
                     .fillMaxWidth(clamped / 100f)
                     .fillMaxHeight()
-                    .background(DialbirdGold),
+                    .background(videoAccent),
             )
         }
     }
@@ -640,7 +648,7 @@ internal fun DesktopPopOutButton(
     onClick: () -> Unit,
 ) {
     val pillShape = RoundedCornerShape(7.dp)
-    val borderColor = if (active) DialbirdGold else Color(0x4D5E7790)
+    val borderColor = if (active) videoAccent else Color(0x4D5E7790)
     val fillColor = if (active) Color(0x3352D1E8) else Color(0xAA101923)
     Box(
         modifier = Modifier
@@ -652,7 +660,7 @@ internal fun DesktopPopOutButton(
     ) {
         Text(
             text = label,
-            color = if (active) DialbirdGold else Color.White,
+            color = if (active) videoAccent else Color.White,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
@@ -680,7 +688,7 @@ internal fun DesktopPoppedOutSlotPlaceholder(
         ) {
             Text(
                 text = desktopStrings.tilePoppedOutFmt(slotId + 1),
-                color = DialbirdGold,
+                color = videoAccent,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -825,7 +833,7 @@ private fun PopOutMultiViewTileSurface(
     modifier: Modifier = Modifier,
 ) {
     val borderColor = when {
-        isAudio -> DialbirdGold
+        isAudio -> videoAccent
         isFocused -> DialbirdLiveGreen
         else -> Color(0x335E7790)
     }
@@ -866,7 +874,7 @@ private fun PopOutMultiViewTileSurface(
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .fillMaxWidth()
-                .background(Color(0xC40A1016))
+                .background(Color(0xE60A1016))
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
@@ -882,7 +890,7 @@ private fun PopOutMultiViewTileSurface(
             )
             Text(
                 text = if (isAudio) desktopStrings.audioActive else desktopStrings.clickForAudio,
-                color = if (isAudio) DialbirdGold else Color(0xFF94A8BE),
+                color = if (isAudio) videoAccent else Color(0xFF94A8BE),
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
             )
