@@ -13,7 +13,13 @@ import com.dialbird.app.recording.PlexSmbUri
 import com.dialbird.app.recording.SmbLoopbackHttpProxy
 import com.dialbird.app.recording.SmbReadSession
 import com.hierynomus.smbj.common.SMBRuntimeException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -27,6 +33,7 @@ import java.net.URL
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 @UnstableApi
@@ -108,6 +115,72 @@ class Wave4DSmbProviderTest {
             uriHostOverride = "8.8.8.8",
         )
         assertNull(blockedWan)
+    }
+
+    @Test
+    fun plexSmbProber_publishesSuccessOnlyAfterClosingSession() = runBlocking {
+        val closing = CountDownLatch(1)
+        val allowClose = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val session = object : SmbReadSession by InMemorySmbReadSession(byteArrayOf(1)) {
+            override fun close() {
+                calls.incrementAndGet()
+                closing.countDown()
+                allowClose.await(5, TimeUnit.SECONDS)
+            }
+        }
+        val result = async(Dispatchers.Default) {
+            PlexSmbProber.probeOffMain(
+                uriString = "plexsmb://Media4K/Movies/film.mkv",
+                plexConfigProvider = {
+                    PlexConfig(enabled = true, smbHostOverride = "192.168.1.50", smbUsername = "u", smbPassword = "p")
+                },
+                sessionOpener = { _, _ -> session },
+            )
+        }
+        try {
+            assertTrue("Probe never reached close", closing.await(3, TimeUnit.SECONDS))
+            assertNull("Probe completed while close was blocked", withTimeoutOrNull(200) { result.await() })
+        } finally {
+            allowClose.countDown()
+        }
+        assertEquals(PlexSmbProbeResult.Reachable(fileLengthBytes = 1, verifiedBytes = 1), result.await())
+        assertEquals(1, calls.get())
+    }
+
+    @Test
+    fun plexSmbProber_closesLateSessionOnceAfterCancellation() = runBlocking {
+        val opening = CountDownLatch(1)
+        val allowOpen = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val duplicate = CountDownLatch(1)
+        val session = object : SmbReadSession by InMemorySmbReadSession(byteArrayOf(1)) {
+            override fun close() {
+                if (closed.count == 0L) duplicate.countDown()
+                closed.countDown()
+            }
+        }
+        val job = launch(Dispatchers.Default) {
+            PlexSmbProber.probeOffMain(
+                uriString = "plexsmb://Media4K/Movies/film.mkv",
+                plexConfigProvider = {
+                    PlexConfig(enabled = true, smbHostOverride = "192.168.1.50", smbUsername = "u", smbPassword = "p")
+                },
+                sessionOpener = { _, _ ->
+                    opening.countDown()
+                    allowOpen.await(5, TimeUnit.SECONDS)
+                    session
+                },
+            )
+        }
+        try {
+            assertTrue("Probe never reached open", opening.await(3, TimeUnit.SECONDS))
+            job.cancelAndJoin()
+        } finally {
+            allowOpen.countDown()
+        }
+        assertTrue("Late session leaked", closed.await(3, TimeUnit.SECONDS))
+        assertFalse("Late session closed twice", duplicate.await(200, TimeUnit.MILLISECONDS))
     }
 
     @Test

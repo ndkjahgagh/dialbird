@@ -101,45 +101,41 @@ object PlexSmbProber {
             val timedOutOrCancelled = AtomicBoolean(false)
             val future = CompletableFuture<PlexSmbProbeResult>()
 
+            // The worker and cancellation handler can race to release a pooled handle.
+            fun closeSession() {
+                val session = sessionRef.getAndSet(null) ?: return
+                runCatching { session.close() }
+            }
+
             try {
                 probeExecutor.execute {
                     if (timedOutOrCancelled.get()) {
                         future.complete(PlexSmbProbeResult.Unreachable("SMB probe cancelled", "CANCELLED"))
                         return@execute
                     }
-                    var session: SmbReadSession? = null
-                    try {
-                        session = sessionOpener(targetCfg, parsed.relativePath)
+                    val result = try {
+                        val session = sessionOpener(targetCfg, parsed.relativePath)
                         sessionRef.set(session)
-                        if (timedOutOrCancelled.get()) {
-                            runCatching { session.close() }
-                            future.complete(PlexSmbProbeResult.Unreachable("SMB probe timed out", "TIMED_OUT"))
-                            return@execute
-                        }
+                        if (timedOutOrCancelled.get()) return@execute
                         val len = session.fileLength
-                        var verified = 0
-                        if (verifyReadByte && len != 0L) {
-                            val oneByte = ByteArray(1)
-                            val n = session.readAt(0L, oneByte, 0, 1)
-                            if (n < 0) {
-                                future.complete(PlexSmbProbeResult.Unreachable("SMB file unreadable", "UNREADABLE"))
-                                return@execute
-                            }
-                            verified = n
+                        val verified = if (verifyReadByte && len != 0L) {
+                            session.readAt(0L, ByteArray(1), 0, 1)
+                        } else 0
+                        if (verified < 0) {
+                            PlexSmbProbeResult.Unreachable("SMB file unreadable", "UNREADABLE")
+                        } else {
+                            PlexSmbProbeResult.Reachable(fileLengthBytes = len, verifiedBytes = verified)
                         }
-                        future.complete(PlexSmbProbeResult.Reachable(fileLengthBytes = len, verifiedBytes = verified))
                     } catch (t: Throwable) {
-                        future.complete(
-                            PlexSmbProbeResult.Unreachable(
-                                reason = t.message ?: "SMB probe failed",
-                                errorCode = if (t is SecurityException) "AUTH_FAILED" else "IO_ERROR",
-                                cause = t,
-                            ),
+                        PlexSmbProbeResult.Unreachable(
+                            reason = t.message ?: "SMB probe failed",
+                            errorCode = if (t is SecurityException) "AUTH_FAILED" else "IO_ERROR",
+                            cause = t,
                         )
                     } finally {
-                        runCatching { session?.close() }
-                        sessionRef.set(null)
+                        closeSession()
                     }
+                    future.complete(result)
                 }
             } catch (_: RejectedExecutionException) {
                 return@withContext PlexSmbProbeResult.Unreachable(
@@ -152,7 +148,7 @@ object PlexSmbProber {
                 suspendCancellableCoroutine<PlexSmbProbeResult> { cont ->
                     cont.invokeOnCancellation {
                         timedOutOrCancelled.set(true)
-                        runCatching { sessionRef.getAndSet(null)?.close() }
+                        closeSession()
                         future.cancel(true)
                     }
                     future.whenComplete { res, err ->
@@ -176,7 +172,7 @@ object PlexSmbProber {
             }
             if (result == null) {
                 timedOutOrCancelled.set(true)
-                runCatching { sessionRef.getAndSet(null)?.close() }
+                closeSession()
                 future.cancel(true)
                 return@withContext PlexSmbProbeResult.Unreachable(
                     reason = "SMB probe timed out after ${boundedTimeoutMs}ms",
