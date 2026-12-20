@@ -347,15 +347,22 @@ final class AppleTransportSafetyTests: XCTestCase {
         try await requestProtected(path, rangeHeader: AppleRangeOriginFixture.seekHeader)
     }
 
+    // Keep the listener alive across range probes as the player does. Each request
+    // still owns a separate route and the fixture disallows caching its responses.
+    private static let rangeProxy: AppleOriginBoundAuthProxy = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [AppleRangeOriginFixture.self]
+        return AppleOriginBoundAuthProxy(configuration: configuration)
+    }()
+
     private func requestProtected(_ path: String, rangeHeader: String?) async throws -> (Data, HTTPURLResponse, URL) {
-        let originConfiguration = URLSessionConfiguration.ephemeral
-        originConfiguration.protocolClasses = [AppleRangeOriginFixture.self]
-        let proxy = AppleOriginBoundAuthProxy(configuration: originConfiguration)
+        let proxy = Self.rangeProxy
         let target = try XCTUnwrap(URL(string: "https://d47-origin.invalid/protected/\(path)?clip=fixture"))
-        let route = try XCTUnwrap(proxy.registerRoute(
+        let registration = await proxy.registerRouteAsync(
             targetUrl: target,
             headers: ["Authorization": AppleRangeOriginFixture.authorization]
-        ))
+        )
+        let route = try XCTUnwrap(registration, "Failed to register fixture route for \(path)")
         defer { proxy.revokeRoute(route.routeId) }
 
         let player = URLSession(configuration: .ephemeral)
