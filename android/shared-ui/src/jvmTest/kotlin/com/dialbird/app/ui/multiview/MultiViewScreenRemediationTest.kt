@@ -47,9 +47,13 @@ import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.withTestDialbirdStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -109,14 +113,20 @@ class MultiViewScreenRemediationTest {
             channels = channels,
             sourceId = "src-1",
             isTvDevice = false,
-            initialSection = NavSection.MULTI_VIEW,
             startForeground = true,
             markFirstFrameRendered = true,
             maxMultiViewSlots = 4,
         ) { store, _ ->
-            store.setMultiViewLayoutPreset(MultiViewLayoutPreset.FOCUS_1_PLUS_3)
-            store.assignMultiViewChannels(channels)
-            waitUntil(timeoutMillis = 5_000) { store.uiState.value.multiView.tileChannels.size == 4 }
+            runBlocking(Dispatchers.Main) {
+                withTimeout(5_000L) {
+                    // Source connection limits can arrive after the channel catalog.
+                    store.uiState.first { it.multiViewBudget.maxConcurrentTiles >= channels.size }
+                    store.selectSection(NavSection.MULTI_VIEW)
+                    store.setMultiViewLayoutPreset(MultiViewLayoutPreset.FOCUS_1_PLUS_3)
+                    store.assignMultiViewChannels(channels)
+                    store.uiState.first { it.multiView.tileChannels.size == channels.size }
+                }
+            }
             setContent {
                 DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
                     CompositionLocalProvider(LocalIsTvDevice provides false) {
