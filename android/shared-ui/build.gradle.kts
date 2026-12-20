@@ -1,10 +1,10 @@
-import org.jetbrains.compose.ExperimentalComposeLibrary
 import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
-    alias(libs.plugins.android.library)
+    alias(libs.plugins.android.multiplatform)
+    alias(libs.plugins.android.lint)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.compose.multiplatform)
     alias(libs.plugins.kotlin.serialization)
@@ -15,7 +15,7 @@ kotlin {
     applyDefaultHierarchyTemplate {
         common {
             group("jvmAndAndroid") {
-                withAndroidTarget()
+                withCompilations { it.target.name == "android" }
                 withJvm()
             }
         }
@@ -23,7 +23,14 @@ kotlin {
 
     jvmToolchain(17)
 
-    androidTarget {
+    android {
+        namespace = "com.dialbird.shared.ui"
+        compileSdk {
+            version = release(37) { minorApiLevel = 2 }
+        }
+        withHostTest {}
+        minSdk = if (providers.gradleProperty("dialbirdApi28Preview").orNull == "true") 28 else 29
+        androidResources.enable = true
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_17)
         }
@@ -41,15 +48,15 @@ kotlin {
             api(project(":core-player-api"))
             api(project(":core-data"))
             api(project(":core-vm"))
-            implementation(compose.runtime)
-            implementation(compose.runtimeSaveable)
-            implementation(compose.foundation)
-            implementation(compose.material3)
-            implementation(compose.ui)
-            api(compose.components.resources)
+            implementation(libs.cmp.runtime)
+            implementation(libs.cmp.runtime.saveable)
+            implementation(libs.cmp.foundation)
+            implementation(libs.cmp.material3)
+            implementation(libs.cmp.ui)
+            api(libs.cmp.components.resources)
             api(libs.coil3.compose)
         }
-        val jvmAndAndroidMain by getting {
+        getByName("jvmAndAndroidMain") {
             dependencies {
                 api(libs.coil3.network.okhttp)
                 implementation(libs.kotlinx.coroutines.core)
@@ -67,7 +74,7 @@ kotlin {
             implementation(libs.kotlinx.coroutines.android)
         }
         jvmMain.dependencies {
-            implementation(compose.desktop.currentOs)
+            implementation(libs.cmp.material)
         }
         commonTest.dependencies {
             implementation(kotlin("test"))
@@ -76,9 +83,7 @@ kotlin {
             implementation(libs.junit)
             implementation(libs.kotlinx.coroutines.test)
             implementation(libs.androidx.sqlite.bundled)
-            implementation(compose.desktop.currentOs)
-            @OptIn(ExperimentalComposeLibrary::class)
-            implementation(compose.uiTest)
+            implementation(libs.cmp.ui.test)
         }
     }
 }
@@ -91,18 +96,4 @@ compose.resources {
 
 composeCompiler {
     stabilityConfigurationFiles.add(rootProject.layout.projectDirectory.file("app/compose_stability.conf"))
-}
-
-android {
-    namespace = "com.dialbird.shared.ui"
-    compileSdk = 36
-
-    defaultConfig {
-        minSdk = if (providers.gradleProperty("dialbirdApi28Preview").orNull == "true") 28 else 29
-    }
-
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
 }

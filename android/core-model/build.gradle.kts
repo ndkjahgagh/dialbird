@@ -3,7 +3,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
-    alias(libs.plugins.android.library)
+    alias(libs.plugins.android.multiplatform)
     alias(libs.plugins.kotlin.serialization)
 }
 
@@ -49,7 +49,7 @@ abstract class GenerateDialbirdBuildConstants : DefaultTask() {
 val dialbirdVersionName: Provider<String> = providers.gradleProperty("dialbirdVersionName")
 val dialbirdVersionCode: Provider<Int> = providers.gradleProperty("dialbirdVersionCode").map { it.trim().toInt() }
 
-val generateDialbirdBuildConstants by tasks.registering(GenerateDialbirdBuildConstants::class) {
+val generateDialbirdBuildConstants = tasks.register<GenerateDialbirdBuildConstants>("generateDialbirdBuildConstants") {
     versionName.set(dialbirdVersionName)
     versionCode.set(dialbirdVersionCode)
     outputDir.set(layout.buildDirectory.dir("generated/dialbirdBuildConstants/commonMain/kotlin"))
@@ -60,7 +60,7 @@ kotlin {
     applyDefaultHierarchyTemplate {
         common {
             group("jvmAndAndroid") {
-                withAndroidTarget()
+                withCompilations { it.target.name == "android" }
                 withJvm()
             }
         }
@@ -68,7 +68,13 @@ kotlin {
 
     jvmToolchain(17)
 
-    androidTarget {
+    android {
+        namespace = "com.dialbird.core.model"
+        compileSdk {
+            version = release(37) { minorApiLevel = 2 }
+        }
+        withHostTest {}
+        minSdk = if (providers.gradleProperty("dialbirdApi28Preview").orNull == "true") 28 else 29
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_17)
         }
@@ -103,19 +109,5 @@ kotlin {
         jvmTest.dependencies {
             implementation(libs.junit)
         }
-    }
-}
-
-android {
-    namespace = "com.dialbird.core.model"
-    compileSdk = 36
-
-    defaultConfig {
-        minSdk = if (providers.gradleProperty("dialbirdApi28Preview").orNull == "true") 28 else 29
-    }
-
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
     }
 }

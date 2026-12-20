@@ -371,7 +371,7 @@ class AssOverlayController {
 
     /** M165: Clears a previously drawn ASS frame when subtitles are disabled while paused. */
     fun clearIfStale() = synchronized(lock) {
-        if (released || !hasDrawnFrame) return
+        if (released || !hasDrawnFrame) return@synchronized
         if (assTrack == null && boundAssHandler?.track == null) {
             surfaceView?.holder?.takeIf { it.surface?.isValid == true }?.let { clearCanvasLocked(it) }
             hasDrawnFrame = false

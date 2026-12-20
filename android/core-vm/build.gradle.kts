@@ -4,7 +4,8 @@ import org.jetbrains.kotlin.gradle.plugin.mpp.apple.XCFramework
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
-    alias(libs.plugins.android.library)
+    alias(libs.plugins.android.multiplatform)
+    alias(libs.plugins.android.lint)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.skie)
 }
@@ -14,7 +15,7 @@ kotlin {
     applyDefaultHierarchyTemplate {
         common {
             group("jvmAndAndroid") {
-                withAndroidTarget()
+                withCompilations { it.target.name == "android" }
                 withJvm()
             }
         }
@@ -22,7 +23,13 @@ kotlin {
 
     jvmToolchain(17)
 
-    androidTarget {
+    android {
+        namespace = "com.dialbird.core.vm"
+        compileSdk {
+            version = release(37) { minorApiLevel = 2 }
+        }
+        withHostTest {}
+        minSdk = if (providers.gradleProperty("dialbirdApi28Preview").orNull == "true") 28 else 29
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_17)
         }
@@ -45,9 +52,9 @@ kotlin {
             baseName = "DialbirdCore"
             isStatic = false
             xcf.add(this)
-            export(project(":core-model"))
-            export(project(":core-player-api"))
-            export(project(":core-data"))
+            export(project.dependencies.project(":core-model"))
+            export(project.dependencies.project(":core-player-api"))
+            export(project.dependencies.project(":core-data"))
         }
     }
 
@@ -62,7 +69,7 @@ kotlin {
             implementation(libs.okio)
             implementation(libs.kotlinx.atomicfu)
         }
-        val jvmAndAndroidMain by getting {
+        getByName("jvmAndAndroidMain") {
             dependencies {
                 api(libs.okhttp)
             }
@@ -76,20 +83,6 @@ kotlin {
             implementation(libs.kotlinx.coroutines.test)
             implementation(libs.androidx.sqlite.bundled)
         }
-    }
-}
-
-android {
-    namespace = "com.dialbird.core.vm"
-    compileSdk = 36
-
-    defaultConfig {
-        minSdk = if (providers.gradleProperty("dialbirdApi28Preview").orNull == "true") 28 else 29
-    }
-
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
     }
 }
 

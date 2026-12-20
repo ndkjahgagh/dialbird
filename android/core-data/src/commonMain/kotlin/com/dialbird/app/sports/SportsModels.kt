@@ -3,9 +3,9 @@
 import com.dialbird.app.data.platformCurrentTimeZoneId
 import com.dialbird.app.data.platformDefaultLocaleTag
 import com.dialbird.app.data.platformFormatSportsDateTime
-import kotlinx.datetime.Clock
+import kotlin.time.Clock
 import kotlinx.datetime.DateTimeUnit
-import kotlinx.datetime.Instant
+import kotlin.time.Instant
 import kotlinx.datetime.TimeZone as KtxTimeZone
 import kotlinx.datetime.atStartOfDayIn
 import kotlinx.datetime.plus

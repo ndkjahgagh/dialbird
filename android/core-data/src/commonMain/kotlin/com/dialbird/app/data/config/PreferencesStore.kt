@@ -3,7 +3,7 @@ package com.dialbird.app.data.config
 import com.dialbird.app.data.db.UserProfileEntity
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
-import kotlinx.datetime.Clock
+import kotlin.time.Clock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 

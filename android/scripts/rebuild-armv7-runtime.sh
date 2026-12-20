@@ -25,7 +25,7 @@ checkout() {
 }
 checkout peerless2012/libass-android 504f64a325059ab5188c4c9d0eddc99c9356a23a subtitles
 git -C subtitles submodule update --init --recursive --depth 1
-checkout suyash192/ExoplayerHdrUtils fa119aa4a9ad915c4489339ce946828a0601ec68 hdr
+checkout suyash192/ExoplayerHdrUtils a791274f137b301fd9c0b7eb47d4fd18dbacbe30 hdr
 checkout kunai974/libmpv-android-lgpl a6bce1d7038a3f0cb58c64f784234c70a632d582 player
 checkout mpv-player/mpv 41f6a645068483470267271e1d09966ca3b9f413 mpv
 checkout FFmpeg/FFmpeg bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa ffmpeg

@@ -4,7 +4,7 @@ import com.dialbird.app.data.BoundedLruCache
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
-import kotlinx.datetime.Clock
+import kotlin.time.Clock
 
 /**
  * Bounded, TTL-scoped negative cache remembering `(sourceId, origin)` pairs that rejected HTTP

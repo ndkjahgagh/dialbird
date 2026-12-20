@@ -14,7 +14,7 @@ import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodCategory
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
-import kotlinx.datetime.Clock
+import kotlin.time.Clock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -243,7 +243,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                     if (sb.length + runLen > MAX_LINE_CHARS) {
                         throw IOException("Playlist line exceeds $MAX_LINE_CHARS characters")
                     }
-                    for (i in 0 until runLen) sb.append(buf[start + i].toChar())
+                    for (i in 0 until runLen) sb.append(buf[start + i].toInt().toChar())
                 }
                 if (pos >= limit) continue
                 val b0 = buf[pos].toInt() and 0xFF

@@ -7,7 +7,7 @@ Dialbird's unified Apple Multiplatform app (**iPhone, iPad, and Apple TV + Top S
 ## 1. Automated Verification Without Any Secrets
 [`.github/workflows/apple-ci.yml`](../.github/workflows/apple-ci.yml) runs `apple-core-and-xcode-test` automatically on `main`, `v*` tags, Apple/KMP PRs, and manual `workflow_dispatch` (with `release_testflight = false`) on `macos-15`:
 - Runs Kotlin Multiplatform common + Apple simulator unit tests (`:core-model:allTests`, `:core-player-api:allTests`, `:core-data:iosSimulatorArm64Test`, `:core-data:tvosSimulatorArm64Test`, `:core-vm:iosSimulatorArm64Test`, `:core-vm:tvosSimulatorArm64Test`).
-- Assembles `DialbirdCore.xcframework` via Gradle + Touchlab SKIE (`iosArm64`, `iosSimulatorArm64`, `tvosArm64`, `tvosSimulatorArm64`).
+- Links `iosSimulatorArm64` and `tvosSimulatorArm64` with Gradle and Touchlab SKIE, then assembles the debug `DialbirdCore.xcframework` with Xcode. The release framework also includes `iosArm64` and `tvosArm64` for physical devices.
 - Generates `Dialbird.xcodeproj` from [project.yml](../apple/project.yml) via `XcodeGen`, fetching `MPVKit` and `AMSMB2`.
 - Compiles and runs `Dialbird-iOS` (`DialbirdTests`) and `Dialbird-tvOS` (`DialbirdTVTests`, embedding `DialbirdTopShelf`) on iOS and tvOS Simulators.
 

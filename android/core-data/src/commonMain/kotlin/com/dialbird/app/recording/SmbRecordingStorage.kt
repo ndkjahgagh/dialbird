@@ -5,7 +5,7 @@ import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.platformNormalizeNfkd
-import kotlinx.datetime.Clock
+import kotlin.time.Clock
 import okio.IOException
 
 class StorageSinkException(

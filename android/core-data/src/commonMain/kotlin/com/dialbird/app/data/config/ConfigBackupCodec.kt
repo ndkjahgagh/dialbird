@@ -18,7 +18,7 @@ import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.recording.Recording
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
-import kotlinx.datetime.Clock
+import kotlin.time.Clock
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable

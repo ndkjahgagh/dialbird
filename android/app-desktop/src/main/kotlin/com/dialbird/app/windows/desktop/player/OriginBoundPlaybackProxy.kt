@@ -938,7 +938,7 @@ class OriginBoundPlaybackProxy(
         val declaredHls = ProxyManifestRewriter.isHlsPlaylistResponse(current, contentType)
         val explicitDash = !declaredHls && ProxyManifestRewriter.isExplicitDashManifest(current, contentType)
         val candidateXml = !declaredHls && !explicitDash && ProxyManifestRewriter.isCandidateXmlForDash(contentType)
-        val contentLenHint = finalResp.body?.contentLength() ?: -1L
+        val contentLenHint = finalResp.body.contentLength()
         val primaryGet = primaryKey != null && method == "GET"
         val checkEmpty = primaryGet && finalResp.code == 200 && session.mediaBytes.get() == 0L
         if (primaryGet) session.emptyHttpResponse = checkEmpty && contentLenHint == 0L
@@ -1124,7 +1124,7 @@ class OriginBoundPlaybackProxy(
         }
 
         val len = when {
-            method != "HEAD" -> finalResp.body?.contentLength() ?: -1L
+            method != "HEAD" -> finalResp.body.contentLength()
             looksLikeHls || explicitDash -> -1L
             else -> finalResp.header("Content-Length")?.toLongOrNull() ?: -1L
         }
@@ -1163,30 +1163,25 @@ class OriginBoundPlaybackProxy(
         }
         var bytesWritten = 0L
         var cleanEof = false
-        val bodyStream = finalResp.body?.byteStream()
-        if (bodyStream == null) {
-            cleanEof = true
-        } else {
-            bodyStream.use { stream ->
-                val buf = ByteArray(64 * 1024)
-                while (!closed.get()) {
-                    val n = stream.read(buf)
-                    if (n <= 0) {
-                        if (checkEmpty && contentLenHint < 0L && session.mediaBytes.get() == 0L) {
-                            session.emptyHttpResponse = true
-                        }
-                        cleanEof = true
-                        break
+        finalResp.body.byteStream().use { stream ->
+            val buf = ByteArray(64 * 1024)
+            while (!closed.get()) {
+                val n = stream.read(buf)
+                if (n <= 0) {
+                    if (checkEmpty && contentLenHint < 0L && session.mediaBytes.get() == 0L) {
+                        session.emptyHttpResponse = true
                     }
-                    session.mediaBytes.addAndGet(n.toLong())
-                    bytesWritten += n.toLong()
-                    if (useChunked) {
-                        ProxyHttpServer.writeChunk(output, buf, 0, n)
-                    } else {
-                        output.write(buf, 0, n)
-                    }
-                    output.flush()
+                    cleanEof = true
+                    break
                 }
+                session.mediaBytes.addAndGet(n.toLong())
+                bytesWritten += n.toLong()
+                if (useChunked) {
+                    ProxyHttpServer.writeChunk(output, buf, 0, n)
+                } else {
+                    output.write(buf, 0, n)
+                }
+                output.flush()
             }
         }
         if (useChunked) {
@@ -1219,9 +1214,9 @@ class OriginBoundPlaybackProxy(
     }
 
     private fun readBoundedBytes(resp: Response, maxBytes: Int): ByteArray? {
-        val len = resp.body?.contentLength() ?: -1L
+        val len = resp.body.contentLength()
         if (len > maxBytes) return null
-        val stream = resp.body?.byteStream() ?: return ByteArray(0)
+        val stream = resp.body.byteStream()
         val baos = ByteArrayOutputStream()
         val buf = ByteArray(16 * 1024)
         var total = 0
@@ -1292,7 +1287,7 @@ class OriginBoundPlaybackProxy(
             nanoTime: () -> Long = System::nanoTime,
         ): Boolean {
             if (resp.request.method.equals("HEAD", ignoreCase = true)) return true
-            val body = resp.body ?: return true
+            val body = resp.body
             if (maxBytes < 0 || timeoutMs <= 0L) return false
             val declaredLength = body.contentLength()
             if (declaredLength == 0L) return true

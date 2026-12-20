@@ -7,9 +7,10 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.player.VerifiedStreamStats
-import kotlinx.datetime.Clock
-import kotlinx.datetime.Instant
+import kotlin.time.Clock
+import kotlin.time.Instant
 import kotlinx.datetime.TimeZone
+import kotlinx.datetime.number
 import kotlinx.datetime.toLocalDateTime
 import kotlin.concurrent.Volatile
 
@@ -701,9 +702,9 @@ class SportsChannelMatcher(
 
     private fun buildDateRegexes(date: kotlinx.datetime.LocalDate): List<Regex> {
         val yr = date.year
-        val mo = date.monthNumber
+        val mo = date.month.number
         val moIdx = mo - 1
-        val dy = date.dayOfMonth
+        val dy = date.day
         val iso = "${yr.toString().padStart(4, '0')}-${mo.toString().padStart(2, '0')}-${dy.toString().padStart(2, '0')}"
         val monthShort = MONTH_ABBREVS_LOWER[moIdx.coerceIn(0, 11)]
         return listOf(

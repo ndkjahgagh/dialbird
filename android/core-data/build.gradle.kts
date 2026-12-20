@@ -3,7 +3,8 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
-    alias(libs.plugins.android.library)
+    alias(libs.plugins.android.multiplatform)
+    alias(libs.plugins.android.lint)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
     alias(libs.plugins.androidx.room)
@@ -18,7 +19,7 @@ kotlin {
     applyDefaultHierarchyTemplate {
         common {
             group("jvmAndAndroid") {
-                withAndroidTarget()
+                withCompilations { it.target.name == "android" }
                 withJvm()
             }
         }
@@ -26,7 +27,13 @@ kotlin {
 
     jvmToolchain(17)
 
-    androidTarget {
+    android {
+        namespace = "com.dialbird.core.data"
+        compileSdk {
+            version = release(37) { minorApiLevel = 2 }
+        }
+        withHostTest {}
+        minSdk = if (providers.gradleProperty("dialbirdApi28Preview").orNull == "true") 28 else 29
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_17)
         }
@@ -55,7 +62,7 @@ kotlin {
             implementation(libs.okio)
             implementation(libs.kotlinx.atomicfu)
         }
-        val jvmAndAndroidMain by getting {
+        getByName("jvmAndAndroidMain") {
             dependencies {
                 api(libs.okhttp)
                 implementation(libs.smbj)
@@ -95,29 +102,14 @@ kotlin {
     }
 }
 
-android {
-    namespace = "com.dialbird.core.data"
-    compileSdk = 36
-
-    defaultConfig {
-        minSdk = if (providers.gradleProperty("dialbirdApi28Preview").orNull == "true") 28 else 29
-    }
-
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
-}
-
 dependencies {
     constraints {
         for (configName in listOf(
-            "implementation",
             "jvmAndAndroidMainImplementation",
             "androidMainImplementation",
             "jvmMainImplementation",
         )) {
-            add(configName, "org.bouncycastle:bcprov-jdk18on:1.80") {
+            add(configName, libs.bouncycastle.provider.get()) {
                 because("G-L2: pin current BouncyCastle JCA provider for SMBJ")
             }
         }

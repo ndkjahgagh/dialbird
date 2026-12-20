@@ -7,9 +7,10 @@ import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.datetime.FixedOffsetTimeZone
-import kotlinx.datetime.Instant
+import kotlin.time.Instant
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.UtcOffset
+import kotlinx.datetime.number
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -378,8 +379,8 @@ object CatchupTemplateEngine {
         val dt = Instant.fromEpochSeconds(epochSec).toLocalDateTime(tz)
         val yyyy = dt.year.toString().padStart(4, '0')
         val yy = yyyy.takeLast(2)
-        val mm = dt.monthNumber.toString().padStart(2, '0')
-        val dd = dt.dayOfMonth.toString().padStart(2, '0')
+        val mm = dt.month.number.toString().padStart(2, '0')
+        val dd = dt.day.toString().padStart(2, '0')
         val hh = dt.hour.toString().padStart(2, '0')
         val min = dt.minute.toString().padStart(2, '0')
         val ss = dt.second.toString().padStart(2, '0')
@@ -427,8 +428,8 @@ object CatchupTemplateEngine {
     internal fun formatInZone(epochSec: Long, pattern: String, tz: TimeZone): String {
         val dt = Instant.fromEpochSeconds(epochSec).toLocalDateTime(tz)
         val yyyy = dt.year.toString().padStart(4, '0')
-        val mm = dt.monthNumber.toString().padStart(2, '0')
-        val dd = dt.dayOfMonth.toString().padStart(2, '0')
+        val mm = dt.month.number.toString().padStart(2, '0')
+        val dd = dt.day.toString().padStart(2, '0')
         val hh = dt.hour.toString().padStart(2, '0')
         val min = dt.minute.toString().padStart(2, '0')
         val ss = dt.second.toString().padStart(2, '0')

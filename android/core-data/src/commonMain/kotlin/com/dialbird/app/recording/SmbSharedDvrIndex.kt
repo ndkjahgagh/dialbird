@@ -4,7 +4,7 @@ import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.platformDeviceLabel
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
-import kotlinx.datetime.Clock
+import kotlin.time.Clock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json

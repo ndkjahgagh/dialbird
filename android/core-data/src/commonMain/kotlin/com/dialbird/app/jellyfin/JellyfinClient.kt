@@ -1667,11 +1667,11 @@ class JellyfinClient(
                 genres = genres,
                 lastPlayedEpochMs = userData?.str("LastPlayedDate")
                     ?.takeIf(String::isNotBlank)
-                    ?.let { runCatching { kotlinx.datetime.Instant.parse(it).toEpochMilliseconds() }.getOrDefault(0L) }
+                    ?.let { runCatching { kotlin.time.Instant.parse(it).toEpochMilliseconds() }.getOrDefault(0L) }
                     ?: 0L,
                 dateCreatedEpochMs = obj.str("DateCreated")
                     .takeIf(String::isNotBlank)
-                    ?.let { runCatching { kotlinx.datetime.Instant.parse(it).toEpochMilliseconds() }.getOrDefault(0L) }
+                    ?.let { runCatching { kotlin.time.Instant.parse(it).toEpochMilliseconds() }.getOrDefault(0L) }
                     ?: 0L,
             )
         }

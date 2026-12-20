@@ -7,7 +7,7 @@ import com.dialbird.app.data.ingest.DispatcharrRecordingStatus
 import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import com.dialbird.app.recording.Recording
 import kotlinx.datetime.DayOfWeek
-import kotlinx.datetime.Instant
+import kotlin.time.Instant
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.Serializable

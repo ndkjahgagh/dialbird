@@ -11,10 +11,12 @@ import org.jetbrains.compose.resources.LanguageQualifier
 import org.jetbrains.compose.resources.PluralStringResource
 import org.jetbrains.compose.resources.RegionQualifier
 import org.jetbrains.compose.resources.ResourceEnvironment
+import org.jetbrains.compose.resources.ScriptQualifier
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.ThemeQualifier
 import org.jetbrains.compose.resources.getPluralString
 import org.jetbrains.compose.resources.getString
+import org.jetbrains.compose.resources.getSystemResourceEnvironment
 import java.lang.reflect.Constructor
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -451,6 +453,7 @@ class ComposeResourceStrings(
             runCatching {
                 ResourceEnvironment::class.java.getDeclaredConstructor(
                     LanguageQualifier::class.java,
+                    ScriptQualifier::class.java,
                     RegionQualifier::class.java,
                     ThemeQualifier::class.java,
                     DensityQualifier::class.java,
@@ -458,38 +461,21 @@ class ComposeResourceStrings(
             }.getOrNull()
         }
 
-        private val systemEnvMethod by lazy {
-            runCatching {
-                Class.forName("org.jetbrains.compose.resources.ResourceEnvironmentKt")
-                    .getMethod("getSystemResourceEnvironment")
-            }.getOrNull()
-        }
-
+        // Mirror Compose's desktop ResourceEnvironment for both UI and background strings.
         @OptIn(InternalResourceApi::class)
         internal fun newEnvironmentOrNull(
-            language: LanguageQualifier,
-            region: RegionQualifier,
+            locale: Locale,
             theme: ThemeQualifier,
             density: DensityQualifier,
         ): ResourceEnvironment? = runCatching {
-            resourceEnvCtor?.newInstance(language, region, theme, density)
+            resourceEnvCtor?.newInstance(
+                LanguageQualifier(locale.language),
+                ScriptQualifier(locale.script),
+                RegionQualifier(locale.country),
+                theme,
+                density,
+            )
         }.getOrNull()
-
-        @OptIn(InternalResourceApi::class)
-        internal fun fallbackSystemEnvironmentOrNull(): ResourceEnvironment? = runCatching {
-            systemEnvMethod?.invoke(null) as? ResourceEnvironment
-        }.getOrNull()
-
-        @OptIn(InternalResourceApi::class)
-        internal fun newEnvironment(
-            language: LanguageQualifier,
-            region: RegionQualifier,
-            theme: ThemeQualifier,
-            density: DensityQualifier,
-        ): ResourceEnvironment =
-            newEnvironmentOrNull(language, region, theme, density)
-                ?: fallbackSystemEnvironmentOrNull()
-                ?: throw IllegalStateException("Unable to construct Compose ResourceEnvironment")
 
         @OptIn(InternalResourceApi::class)
         internal fun environmentOrNullForTag(normalizedTag: String): ResourceEnvironment? {
@@ -497,11 +483,10 @@ class ComposeResourceStrings(
             envCache[tag]?.let { return it }
             val targetLocale = DialbirdLocales.resolveLocaleForTag(tag)
             val created = newEnvironmentOrNull(
-                LanguageQualifier(targetLocale.language),
-                RegionQualifier(targetLocale.country),
+                targetLocale,
                 ThemeQualifier.DARK,
                 DensityQualifier.MDPI,
-            ) ?: return fallbackSystemEnvironmentOrNull()
+            ) ?: return runCatching { getSystemResourceEnvironment() }.getOrNull()
             return envCache.putIfAbsent(tag, created) ?: created
         }
 

@@ -1,13 +1,14 @@
 package com.dialbird.app.data.config
 
-import kotlinx.datetime.Clock
+import kotlin.time.Clock
 import kotlinx.datetime.DateTimeUnit
-import kotlinx.datetime.Instant
+import kotlin.time.Instant
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.plus
 import kotlinx.datetime.toInstant
+import kotlinx.datetime.number
 import kotlinx.datetime.toLocalDateTime
 
 object SourceExpiryPolicy {
@@ -53,15 +54,15 @@ object SourceExpiryPolicy {
         timeZone: TimeZone = TimeZone.currentSystemDefault(),
     ): Long? {
         val date = parseIsoDate(raw) ?: return null
-        return LocalDateTime(date.year, date.monthNumber, date.dayOfMonth, 23, 59, 59)
+        return LocalDateTime(date.year, date.month, date.day, 23, 59, 59)
             .toInstant(timeZone)
             .epochSeconds
     }
 
     fun formatLocalDateIso(date: LocalDate): String {
         val y = date.year.toString().padStart(4, '0')
-        val m = date.monthNumber.toString().padStart(2, '0')
-        val d = date.dayOfMonth.toString().padStart(2, '0')
+        val m = date.month.number.toString().padStart(2, '0')
+        val d = date.day.toString().padStart(2, '0')
         return "$y-$m-$d"
     }
 

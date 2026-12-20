@@ -455,6 +455,15 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertEqual(handheldProfile.options["demuxer-mkv-probe-start-time"], "no")
         XCTAssertEqual(handheldProfile.options["tls-verify"], "yes")
         XCTAssertEqual(handheldProfile.options["stream-lavf-o"], "verifyhost=192-168-1-20.xyz.plex.direct")
+        XCTAssertFalse(handheldProfile.applyStartupOptions(omitStreamLavfO: false) { key, _ in
+            key == "tls-verify" ? -1 : 0
+        })
+        var applied: [String: String] = [:]
+        XCTAssertTrue(handheldProfile.applyStartupOptions(omitStreamLavfO: true) { key, value in
+            XCTAssertNil(applied.updateValue(value, forKey: key))
+            return 0
+        })
+        XCTAssertEqual(applied, handheldProfile.options.filter { $0.key != "stream-lavf-o" })
         XCTAssertNil(handheldProfile.options["avfoundation-spatialize"])
         XCTAssertEqual(handheldProfile.options["sub-color"], "0.70/0.70/0.70/1.00")
         XCTAssertEqual(handheldProfile.options["start"], "12.500")

@@ -37,7 +37,7 @@ class BuildHygieneTest {
         val props = File(androidDir, "gradle/wrapper/gradle-wrapper.properties")
         assertTrue("gradle-wrapper.properties missing", props.isFile)
         val text = props.readText()
-        assertTrue(text.contains("gradle-8.11.1-bin.zip"))
+        assertTrue(text.contains("gradle-9.9.4-bin.zip"))
         assertTrue("Gradle wrapper must use https://", Regex("""(?m)^distributionUrl=https\\?://""").containsMatchIn(text))
         assertTrue(Regex("""(?m)^distributionSha256Sum=[0-9a-f]{64}\s*$""").containsMatchIn(text))
         assertTrue(File(androidDir, "gradle/wrapper/gradle-wrapper.jar").isFile)

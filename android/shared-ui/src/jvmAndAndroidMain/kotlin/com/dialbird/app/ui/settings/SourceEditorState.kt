@@ -245,7 +245,7 @@ internal fun SourceExpirySection(
     val palette = LocalDialbirdColors.current
     val activeKotlinZone = remember(activeZoneId) { activeZoneId.toKotlinTimeZone() }
     val todayLocal = remember(activeKotlinZone) {
-        kotlinx.datetime.Instant.fromEpochMilliseconds(System.currentTimeMillis())
+        kotlin.time.Instant.fromEpochMilliseconds(System.currentTimeMillis())
             .toLocalDateTime(activeKotlinZone).date
     }
     SourceFormSection {

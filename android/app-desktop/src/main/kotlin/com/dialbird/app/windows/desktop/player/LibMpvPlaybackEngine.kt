@@ -1487,8 +1487,6 @@ class LibMpvPlaybackEngine(
             if (snapChanged) {
                 displayVideoW = snap.displayWidth
                 displayVideoH = snap.displayHeight
-                nativeVideoW = snap.width
-                nativeVideoH = snap.height
                 updateSlotState(slotId) { st ->
                     st.copy(
                         videoWidth = snap.width,
@@ -1502,6 +1500,10 @@ class LibMpvPlaybackEngine(
                         isImaxEnhanced = classified.isImaxEnhanced,
                     )
                 }
+                // Positive native dimensions let the renderer announce the first frame.
+                // Publish the slot's format before making that signal visible to it.
+                nativeVideoW = snap.width
+                nativeVideoH = snap.height
             }
 
             if (bt2408Changed) {

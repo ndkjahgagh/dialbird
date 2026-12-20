@@ -17,14 +17,14 @@ required to relink against modified versions of the LGPL components.
 
 GNU Lesser General Public License v3.0
 --------------------------------------
-MPVKit 1.1.0-n9.0.2 and FFmpeg n9.0.2 in the LGPL build.
+MPVKit 1.1.1 and FFmpeg n9.1 in the LGPL build.
 GnuTLS 3.8.11 and its included libunistring routines, Nettle and Hogweed 3.10,
 and GMP 6.2.1.
 See LGPL-3.0.txt and LGPL-3.0-GPL-reference.txt.
 
 GNU Lesser General Public License v2.1 (or later where offered)
 ---------------------------------------------------------------
-libmpv 0.41.0, libplacebo 7.360.1, libbluray 1.4.0 (including libudfread),
+libmpv 0.42.0, libplacebo 7.387.0, libbluray 1.4.0 (including libudfread),
 FriBidi 1.0.16, uchardet 0.0.8, and the libtasn1 routines included by GnuTLS.
 AMSMB2 4.0.3 is shipped as a dynamically linked framework and includes
 libsmb2 at revision aff9fa6ba9f41cfd3c15d184554601ec3f6d8d03. The linked

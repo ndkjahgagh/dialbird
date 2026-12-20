@@ -1715,7 +1715,7 @@ fun SourceEditorDialog(
         val minDate = kotlinx.datetime.LocalDate(SourceExpiryPolicy.MIN_YEAR, 1, 1)
         val maxDate = kotlinx.datetime.LocalDate(SourceExpiryPolicy.MAX_YEAR, 12, 31)
         val todaySeed = remember(activeKotlinZone) {
-            kotlinx.datetime.Instant.fromEpochMilliseconds(System.currentTimeMillis()).toLocalDateTime(activeKotlinZone).date
+            kotlin.time.Instant.fromEpochMilliseconds(System.currentTimeMillis()).toLocalDateTime(activeKotlinZone).date
         }
         val rawSeed = SourceExpiryPolicy.parseIsoDate(manualExpiryDate) ?: todaySeed
         val seed = when {

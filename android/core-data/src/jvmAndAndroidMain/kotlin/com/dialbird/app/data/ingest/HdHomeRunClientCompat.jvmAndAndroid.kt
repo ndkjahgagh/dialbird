@@ -124,7 +124,7 @@ fun HdHomeRunClient(baseClient: OkHttpClient): HdHomeRunClient {
                 if (!resp.isSuccessful) {
                     throw IOException("HDHomeRun returned HTTP ${resp.code}")
                 }
-                val src = resp.body?.source() ?: throw IOException("Empty HDHomeRun response")
+                val src = resp.body.source()
                 if (src.request(HdHomeRunClient.MAX_JSON_BYTES + 1L)) {
                     throw IOException("HDHomeRun response exceeded size limit")
                 }

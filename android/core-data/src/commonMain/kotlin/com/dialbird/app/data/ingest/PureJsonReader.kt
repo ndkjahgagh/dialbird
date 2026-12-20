@@ -424,7 +424,7 @@ internal class PureJsonReader(
                 val runLen = pos - start
                 if (truncateAt >= 0) {
                     val take = minOf(runLen, truncateAt - sb.length)
-                    for (i in 0 until take) sb.append(buf[start + i].toChar())
+                    for (i in 0 until take) sb.append(buf[start + i].toInt().toChar())
                     if (sb.length >= truncateAt) {
                         skipQuotedValue(quote)
                         return sb.toString()
@@ -433,7 +433,7 @@ internal class PureJsonReader(
                     if (sb.length + runLen > maxStringChars) {
                         throw IOException("JSON string exceeds $maxStringChars character limit")
                     }
-                    for (i in 0 until runLen) sb.append(buf[start + i].toChar())
+                    for (i in 0 until runLen) sb.append(buf[start + i].toInt().toChar())
                 }
             }
             if (pos >= limit) continue
@@ -524,7 +524,7 @@ internal class PureJsonReader(
                 val runLen = pos - start
                 if (truncateAt >= 0) {
                     val take = minOf(runLen, truncateAt - sb.length)
-                    for (i in 0 until take) sb.append(buf[start + i].toChar())
+                    for (i in 0 until take) sb.append(buf[start + i].toInt().toChar())
                     if (sb.length >= truncateAt) {
                         skipUnquotedValue()
                         return sb.toString()
@@ -533,7 +533,7 @@ internal class PureJsonReader(
                     if (sb.length + runLen > maxStringChars) {
                         throw IOException("JSON string exceeds $maxStringChars character limit")
                     }
-                    for (i in 0 until runLen) sb.append(buf[start + i].toChar())
+                    for (i in 0 until runLen) sb.append(buf[start + i].toInt().toChar())
                 }
             }
             if (pos >= limit) continue

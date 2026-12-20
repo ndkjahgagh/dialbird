@@ -10,8 +10,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalDensity
 import org.jetbrains.compose.resources.DensityQualifier
 import org.jetbrains.compose.resources.InternalResourceApi
-import org.jetbrains.compose.resources.LanguageQualifier
-import org.jetbrains.compose.resources.RegionQualifier
 import org.jetbrains.compose.resources.ResourceEnvironment
 import org.jetbrains.compose.resources.ThemeQualifier
 import java.lang.reflect.Proxy
@@ -100,7 +98,7 @@ object DesktopAppLocale {
  * `pluralStringResource()` beneath it resolve in the in-app language regardless of the JVM default.
  * The subtree is keyed on the locale so text cached in `remember {}` blocks is rebuilt too.
  *
- * Compose Multiplatform 1.8 keeps `LocalComposeEnvironment` / `ComposeEnvironment` Kotlin-internal, so the
+ * Compose Multiplatform keeps `LocalComposeEnvironment` / `ComposeEnvironment` Kotlin-internal, so the
  * override is installed reflectively. If a future CMP release renames them, the subtree still re-keys and
  * resolves through the JVM default locale, which [DesktopAppLocale.apply] keeps in sync with the selection.
  */
@@ -112,8 +110,7 @@ fun ProvideAppResourceLocale(locale: Locale, content: @Composable () -> Unit) {
         val density = LocalDensity.current.density
         val override = remember(locale, dark, density) {
             ComposeResourceStrings.newEnvironmentOrNull(
-                language = LanguageQualifier(locale.language),
-                region = RegionQualifier(locale.country),
+                locale = locale,
                 theme = ThemeQualifier.selectByValue(dark),
                 density = DensityQualifier.selectByDensity(density),
             )?.let { env ->

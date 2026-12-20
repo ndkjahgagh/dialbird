@@ -4,7 +4,7 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.platformElapsedRealtimeMs
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
-import kotlinx.datetime.Clock
+import kotlin.time.Clock
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 

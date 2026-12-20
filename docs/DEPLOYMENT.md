@@ -10,11 +10,11 @@
 ## 1. Local Windows Toolchain Prerequisites
 
 - **JDK**: Eclipse Temurin JDK 17 (`%LOCALAPPDATA%\Android\Tools\jdk17` or any JDK 17 via `JAVA_HOME`).
-- **Gradle**: use the checked-in **Gradle wrapper** (`android/gradlew`, `android/gradlew.bat`). It is pinned to Gradle `8.11.1` with a verified `distributionSha256Sum`, so no separate Gradle install is needed.
-  - `build-local.ps1` falls back to `%LOCALAPPDATA%\Android\Tools\gradle-8.11.1` or a `gradle` on `PATH` only if the wrapper is missing.
+- **Gradle**: use the checked-in **Gradle wrapper** (`android/gradlew`, `android/gradlew.bat`). It is pinned to Gradle `9.9.4` with a verified `distributionSha256Sum`, so no separate Gradle install is needed.
+  - `build-local.ps1` falls back to `%LOCALAPPDATA%\Android\Tools\gradle-9.9.4` or a `gradle` on `PATH` only if the wrapper is missing.
 - **Android SDK (`%LOCALAPPDATA%\Android\Sdk`)**:
-  - `platforms;android-36`
-  - `build-tools;35.0.0` (or newer)
+  - `platforms;android-37.2`
+  - `build-tools;37.0.0` for both the Gradle build and local artifact verification
   - `platform-tools` (`adb.exe`)
   - `cmdline-tools;latest` (`apkanalyzer.bat`)
   - `ndk;30.0.16248370` (side-by-side NDK used by `build-local.ps1` for `llvm-strip`/`llvm-objcopy`/`llvm-readelf` verification of ARMv7 symbol tables and GNU build IDs)
@@ -63,10 +63,10 @@ powershell -ExecutionPolicy Bypass -File .\android\build-local.ps1 -SkipTests
 ```
 
 What [`android/build-local.ps1`](../android/build-local.ps1) does:
-1. **[1/4] Toolchain check.** Resolves JDK 17, Android SDK 36, the build-tools and the Gradle wrapper.
+1. **[1/4] Toolchain check.** Resolves JDK 17, Android SDK 37.2, the build-tools and the Gradle wrapper.
 2. **[2/4] Gradle.** Runs from the comma-free `subst` drive (`--no-daemon --max-workers=2`):
    - all 8 module unit test suites (`:core-model:jvmTest`, `:core-player-api:jvmTest`, `:core-data:jvmTest`, `:core-vm:jvmTest`, `:shared-ui:jvmTest`, `:dvr-agent:test`, `:app-desktop:test`, `:app:testReleaseUnitTest`) — skipped with `-SkipTests`;
-   - all 4 module lint suites (`:core-data:lintDebug`, `:core-vm:lintDebug`, `:shared-ui:lintDebug`, `:app:lintRelease`), with strict errors on `MissingTranslation`, `ExtraTranslation`, `StringFormatMatches`, `StringFormatCount` and `RtlHardcoded`;
+   - all 4 module lint suites (`:core-data:lint`, `:core-vm:lint`, `:shared-ui:lint`, `:app:lintRelease`), with strict errors on `MissingTranslation`, `ExtraTranslation`, `StringFormatMatches`, `StringFormatCount` and `RtlHardcoded`;
    - `assembleRelease`, which builds an R8-minified universal APK for `arm64-v8a` + `armeabi-v7a`;
    - `bundleRelease`, which builds the signed App Bundle with `SYMBOL_TABLE` native debug symbols and `enableSplit = false` for all 7 unified locales (`en`, `es`, `fr`, `pt-BR`, `zh-CN`, `hi`, `ar`).
 3. **[3/4] Binary and signing gates:**
@@ -124,8 +124,8 @@ python windows/scripts/verify_windows_lgpl_release.py --verify-materials windows
 ### Continuous Integration
 
 [`.github/workflows/android.yml`](../.github/workflows/android.yml) runs on every push, pull request, and manual dispatch.
-- The `build` job uses Ubuntu, Temurin JDK 17 and SDK 36, and `gradle/actions/setup-gradle` (pinned by commit SHA, which also validates `gradle-wrapper.jar`).
-- It runs the fail-closed credential leak guard and LGPL compliance & 7-locale parity guard (`GPL-3.0.txt` absence, LGPL-2.1/LGPL-3.0/`LGPL-3.0-GPL-reference.txt` license assets, AAR/JNI `.so` 8-marker zero-GPL/nonfree scan, zero `jniLibs/x86`), followed by all 8 module unit test suites (`:core-model:jvmTest`, `:core-player-api:jvmTest`, `:core-data:jvmTest`, `:core-vm:jvmTest`, `:shared-ui:jvmTest`, `:dvr-agent:test`, `:app-desktop:test`, `:app:testReleaseUnitTest`), 4 module lints (`:core-data:lintDebug`, `:core-vm:lintDebug`, `:shared-ui:lintDebug`, `:app:lintRelease`), `:app:assembleDebug`, `:app:compileDebugAndroidTestKotlin`, and `:app:minifyReleaseWithR8`.
+- The `build` job uses Ubuntu, Temurin JDK 17, SDK 37.2 and `gradle/actions/setup-gradle` (pinned by commit SHA, which also validates `gradle-wrapper.jar`).
+- It runs the fail-closed credential leak guard and LGPL compliance & 7-locale parity guard (`GPL-3.0.txt` absence, LGPL-2.1/LGPL-3.0/`LGPL-3.0-GPL-reference.txt` license assets, AAR/JNI `.so` 8-marker zero-GPL/nonfree scan, zero `jniLibs/x86`), followed by all 8 module unit test suites (`:core-model:jvmTest`, `:core-player-api:jvmTest`, `:core-data:jvmTest`, `:core-vm:jvmTest`, `:shared-ui:jvmTest`, `:dvr-agent:test`, `:app-desktop:test`, `:app:testReleaseUnitTest`), 4 module lints (`:core-data:lint`, `:core-vm:lint`, `:shared-ui:lint`, `:app:lintRelease`), `:app:assembleDebug`, `:app:compileDebugAndroidTestKotlin`, and `:app:minifyReleaseWithR8`.
 - The `windows-desktop-test` job runs `:core-data:jvmTest`, `:core-vm:jvmTest`, `:dvr-agent:test`, and `:app-desktop:test` on `windows-latest`.
 - No signing secrets are required.
 - Test and lint reports are uploaded as an artifact when a job fails.

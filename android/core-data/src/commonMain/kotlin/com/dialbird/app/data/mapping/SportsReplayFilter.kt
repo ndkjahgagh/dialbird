@@ -2,7 +2,7 @@
 
 import com.dialbird.app.data.UnicodeTextUtils
 import com.dialbird.app.data.db.SportsReplayEntity
-import kotlinx.datetime.Instant
+import kotlin.time.Instant
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 

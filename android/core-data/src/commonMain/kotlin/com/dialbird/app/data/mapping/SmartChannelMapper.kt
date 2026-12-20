@@ -14,8 +14,8 @@ import com.dialbird.app.data.config.StoredStreamHeaders
 import com.dialbird.app.data.UnicodeTextUtils
 import com.dialbird.app.data.platformNormalizeNfc
 import com.dialbird.app.data.platformNormalizeNfkd
-import kotlinx.datetime.Clock
-import kotlinx.datetime.Instant
+import kotlin.time.Clock
+import kotlin.time.Instant
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.daysUntil

@@ -10,7 +10,7 @@ options:
 packages:
   MPVKit:
     url: https://github.com/mpvkit/MPVKit.git
-    exactVersion: "1.1.0-n9.0.2"
+    exactVersion: "1.1.1"
   AMSMB2:
     url: https://github.com/amosavian/AMSMB2.git
     exactVersion: "4.0.3"

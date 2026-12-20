@@ -271,12 +271,12 @@ actual open class LanTvCloneClientBase actual constructor() {
                 )
             }
             resp.use { r ->
-                val bodyBytes = r.body?.source()?.use { src ->
+                val bodyBytes = r.body.source().use { src ->
                     if (src.request(LanTvCloneClient.MAX_RESPONSE_BYTES.toLong() + 1L)) {
                         throw CloneClientException(CloneClientErrorCode.RESPONSE_TOO_LARGE, message = "Backup response exceeded 2 MiB limit")
                     }
                     src.readByteArray()
-                } ?: throw CloneClientException(CloneClientErrorCode.EMPTY_RESPONSE, message = "Empty response from source TV")
+                }
                 val bodyText = String(bodyBytes, Charsets.UTF_8)
                 val parsed = runCatching { LanTvCloneClient.json.decodeFromString<CloneExportResponse>(bodyText) }.getOrNull()
                 if (!r.isSuccessful || parsed == null || !parsed.ok || parsed.backupJson.isBlank()) {

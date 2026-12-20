@@ -1,3 +1,4 @@
+import com.android.build.api.variant.HostTestBuilder
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -7,7 +8,6 @@ import java.util.zip.ZipFile
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
 }
@@ -40,8 +40,10 @@ val dialbirdVersionCode: Int = providers.gradleProperty("dialbirdVersionCode").g
 
 android {
     namespace = "com.dialbird.app"
-    compileSdk = 36
-    buildToolsVersion = "35.0.0"
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
+    buildToolsVersion = "37.0.0"
     ndkVersion = "30.0.16248370"
 
     defaultConfig {
@@ -151,10 +153,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
         buildConfig = true
@@ -203,21 +201,9 @@ android {
     }
 
     sourceSets {
-        getByName("androidTest").assets.srcDirs("../core-data/schemas")
+        getByName("androidTest").assets.directories.add("../core-data/schemas")
         if (customSeedFilePath.isNotEmpty()) {
-            getByName("main").assets.srcDir(customSeedAssetsDir)
-        }
-    }
-
-    if (customSeedFilePath.isNotEmpty() && allowCustomSeedApk) {
-        applicationVariants.configureEach {
-            outputs.configureEach {
-                val apkOut = this as? com.android.build.gradle.api.ApkVariantOutput ?: return@configureEach
-                val current = apkOut.outputFileName.orEmpty()
-                if (current.startsWith("app-")) {
-                    apkOut.outputFileName = "app-custom-seed-" + current.removePrefix("app-")
-                }
-            }
+            getByName("main").assets.directories.add(customSeedAssetsDir.get().asFile.absolutePath)
         }
     }
 }
@@ -236,7 +222,7 @@ dependencies {
     implementation(project(":core-vm"))
     implementation(project(":shared-ui"))
     constraints {
-        implementation("org.bouncycastle:bcprov-jdk18on:1.80") {
+        implementation(libs.bouncycastle.provider) {
             because("G-L2: pin current BouncyCastle JCA provider for SMBJ")
         }
     }
@@ -285,8 +271,8 @@ dependencies {
 
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
-    androidTestImplementation("androidx.test:runner:1.6.2")
-    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.junit)
     androidTestImplementation(libs.androidx.room.testing)
     debugImplementation("androidx.compose.ui:ui-test-manifest")
     testImplementation(libs.junit)
@@ -490,6 +476,21 @@ fun isCandidateShippingTask(taskName: String): Boolean =
         !taskName.contains("AndroidTest")
 
 androidComponents {
+    // AGP only enables unit tests for the instrumented build type by default.
+    beforeVariants(selector().withBuildType("release")) { variant ->
+        variant.hostTests.getValue(HostTestBuilder.UNIT_TEST_TYPE).enable = true
+    }
+    if (customSeedFilePath.isNotEmpty() && allowCustomSeedApk) {
+        onVariants { variant ->
+            variant.outputs.forEach { output ->
+                val current = output.outputFileName.get()
+                if (current.startsWith("app-")) {
+                    output.outputFileName.set("app-custom-seed-" + current.removePrefix("app-"))
+                }
+            }
+        }
+    }
+
     onVariants(selector().withBuildType("release")) { variant ->
         val capName = variant.name.replaceFirstChar { it.uppercase() }
         tasks.matching { task ->

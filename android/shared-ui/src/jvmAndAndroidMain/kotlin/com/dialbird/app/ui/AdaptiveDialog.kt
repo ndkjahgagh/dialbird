@@ -123,6 +123,11 @@ fun AdaptiveDialog(
 
     Dialog(onDismissRequest = onDismissRequest, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         ProvidePlatformBackHost {
+            // Desktop scenes can receive Escape without a window navigation dispatcher.
+            // Register dismissal first so nested back handlers still take precedence.
+            if (PlatformSystemInfo.sdkInt == 0) {
+                PlatformBackHandler(onBack = onDismissRequest)
+            }
             PlatformDialogDecorEffect()
             val panelWidth = (width - horizontalMargin).coerceIn(1.dp, maxWidth)
             val panelHeight = (height - verticalMargin).coerceAtLeast(1.dp)
@@ -741,18 +746,18 @@ fun DialbirdTimePickerDialog(
                     colors = TimePickerDefaults.colors(
                         clockDialColor = DialbirdCardSurfaceFocused,
                         clockDialSelectedContentColor = palette.onAccent,
-                        clockDialUnselectedContentColor = palette.textPrimary,
+                        clockDialContentColor = palette.textPrimary,
                         selectorColor = palette.accent,
                         containerColor = palette.card,
                         periodSelectorBorderColor = palette.borderSubtle,
                         periodSelectorSelectedContainerColor = palette.accent,
-                        periodSelectorUnselectedContainerColor = palette.pillIdle,
+                        periodSelectorContainerColor = palette.pillIdle,
                         periodSelectorSelectedContentColor = palette.onAccent,
-                        periodSelectorUnselectedContentColor = palette.textMuted,
+                        periodSelectorContentColor = palette.textMuted,
                         timeSelectorSelectedContainerColor = palette.cardFocused,
-                        timeSelectorUnselectedContainerColor = palette.pillIdle,
+                        timeSelectorContainerColor = palette.pillIdle,
                         timeSelectorSelectedContentColor = palette.accentText,
-                        timeSelectorUnselectedContentColor = palette.textPrimary,
+                        timeSelectorContentColor = palette.textPrimary,
                     ),
                 )
             }

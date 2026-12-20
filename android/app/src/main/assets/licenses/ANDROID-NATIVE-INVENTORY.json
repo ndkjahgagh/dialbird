@@ -66,8 +66,8 @@
       "upstream": "https://github.com/peerless2012/libass-android"
     },
     "exoplayerhdrutils": {
-      "version": "0.3.0",
-      "revision": "fa119aa4a9ad915c4489339ce946828a0601ec68",
+      "version": "0.4.1",
+      "revision": "a791274f137b301fd9c0b7eb47d4fd18dbacbe30",
       "license": "MIT",
       "upstream": "https://github.com/suyash192/ExoplayerHdrUtils"
     }

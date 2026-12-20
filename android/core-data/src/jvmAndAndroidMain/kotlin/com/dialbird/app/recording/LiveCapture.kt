@@ -346,7 +346,7 @@ class LiveCapture(
                 var lastFailureWasLocalOutage = false
                 try {
                     val entry = fetch(origin) { response ->
-                        val body = response.body ?: throw CaptureError(msg(CaptureMessageKey.NO_MEDIA, "The channel sent no media."), RecordingDetailCodes.STREAM_ERROR)
+                        val body = response.body
                         val head = body.source().peek().use { peek ->
                             peek.request(7L)
                             val avail = minOf(7L, peek.buffer.size)
@@ -960,7 +960,7 @@ class LiveCapture(
         }
 
     private fun parsePlaylist(response: Response): HlsPlaylist {
-        val source = response.body?.source() ?: throw CaptureError(msg(CaptureMessageKey.EMPTY_PLAYLIST, "Empty playlist."), RecordingDetailCodes.STREAM_ERROR)
+        val source = response.body.source()
         if (source.request(4L * 1024 * 1024 + 1)) throw CaptureError(msg(CaptureMessageKey.PLAYLIST_TOO_LARGE, "The HLS playlist is too large."), RecordingDetailCodes.STREAM_ERROR)
         val text = source.readByteArray().toString(Charsets.UTF_8)
         return try {
@@ -1099,7 +1099,7 @@ class LiveCapture(
         val length = byteRangeLength
         val range = if (length == -1L) null else "bytes=$byteRangeOffset-${byteRangeOffset + length - 1}"
         fetch(url, range) { response ->
-            val body = response.body ?: throw CaptureError(msg(CaptureMessageKey.EMPTY_SEGMENT, "Empty media segment."), RecordingDetailCodes.STREAM_ERROR)
+            val body = response.body
             val expected = if (range != null) length else body.contentLength()
             val input = body.byteStream()
 
@@ -1288,7 +1288,7 @@ class LiveCapture(
         val tmp = File(activeDir, "segment.tmp")
         try {
             val expected = fetch(url, range) { response ->
-                val body = response.body ?: throw CaptureError(msg(CaptureMessageKey.EMPTY_SEGMENT, "Empty media segment."), RecordingDetailCodes.STREAM_ERROR)
+                val body = response.body
                 BufferedOutputStream(tmp.outputStream(), STREAM_BUFFER_BYTES).use {
                     copy(body.byteStream(), it, checkInternalSpace = true, reportProgress = false, feedScte35 = false)
                 }

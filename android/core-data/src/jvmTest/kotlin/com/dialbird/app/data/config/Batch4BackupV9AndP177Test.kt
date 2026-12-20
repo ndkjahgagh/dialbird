@@ -15,6 +15,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 
 class Batch4BackupV9AndP177Test {
     private object EmptySecretProvider : SourceSecretProvider {
@@ -132,5 +133,32 @@ class Batch4BackupV9AndP177Test {
         assertEquals(3, occurrences.size)
         assertTrue(occurrences.all { (s, e) -> e - s == 3600L })
         assertTrue(occurrences[1].first - occurrences[0].first > 86_400L, "Saturday and Sunday must be skipped")
+    }
+
+    @Test
+    fun recurringWallClockKeepsPreTransitionOffsetForGapsAndOverlaps() {
+        val zone = TimeZone.of("America/New_York")
+        fun startAt(midnight: String, minutes: Int): Long {
+            val rule = AutoDvrRuleEntity(
+                id = "dst",
+                label = "Daily show",
+                ruleType = AutoDvrRuleTypes.RECURRING,
+                matchQuery = "Show",
+                channelId = "ch1",
+                recurrenceRule = "DAILY",
+                recurrenceStartMinutes = minutes,
+                recurrenceDurationMinutes = 60,
+            )
+            return AutoDvrRuleEvaluator.expandRecurringOccurrencesUtc(
+                rule = rule,
+                nowSec = Instant.parse(midnight).epochSeconds,
+                horizonDays = 0,
+                timeZone = zone,
+            ).single().first
+        }
+
+        // Spring shifts a missing 02:30 to 03:30 EDT. Fall chooses the first 01:30.
+        assertEquals(Instant.parse("2026-03-08T07:30:00Z").epochSeconds, startAt("2026-03-08T05:00:00Z", 150))
+        assertEquals(Instant.parse("2026-11-01T05:30:00Z").epochSeconds, startAt("2026-11-01T04:00:00Z", 90))
     }
 }

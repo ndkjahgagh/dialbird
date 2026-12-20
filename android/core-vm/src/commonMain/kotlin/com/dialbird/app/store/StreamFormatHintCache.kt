@@ -3,7 +3,7 @@ package com.dialbird.app.store
 import com.dialbird.app.player.StreamFormat
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
-import kotlinx.datetime.Clock
+import kotlin.time.Clock
 
 internal data class StreamFormatHint(
     val sourceId: String,

@@ -239,7 +239,7 @@ internal object TvPosterCache {
                     val data = runCatching {
                         response.use { resp ->
                             if (!resp.isSuccessful) return@use null
-                            val src = resp.body?.source() ?: return@use null
+                            val src = resp.body.source()
                             if (src.request(MAX_POSTER_DOWNLOAD_BYTES + 1L)) return@use null
                             src.readByteArray()
                         }
@@ -343,7 +343,7 @@ internal object TvPosterCache {
             val req = buildPosterRequest(urlStr, candidate.lanPin)
             posterHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
-                val src = resp.body?.source() ?: return@use null
+                val src = resp.body.source()
                 if (src.request(MAX_POSTER_DOWNLOAD_BYTES + 1L)) return@use null
                 src.readByteArray()
             }

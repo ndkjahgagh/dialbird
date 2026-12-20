@@ -1,46 +1,66 @@
 [versions]
-agp = "8.10.1"
-kotlin = "2.2.0"
-ksp = "2.2.0-2.0.2"
-composeMultiplatform = "1.8.2"
-composeBom = "2025.12.01"
-activityCompose = "1.11.0"
-lifecycle = "2.9.4"
-appcompat = "1.7.1"
+agp = "9.5.3"
+kotlin = "2.5.0"
+ksp = "2.3.16"
+composeMultiplatform = "1.13.0"
+# 1.13.0 parks the UI thread awaiting its own unconfined resource load during
+# lazy settings navigation. Recheck SettingsSearchDialogTest before updating.
+composeResources = "1.12.2"
+composeBom = "2026.12.00"
+activityCompose = "1.13.1"
+lifecycle = "2.11.1"
+appcompat = "1.8.0"
 tvprovider = "1.1.0"
-biometric = "1.1.0"
-playServicesCastFramework = "22.2.0"
-mediarouter = "1.8.1"
+biometric = "1.4.0"
+playServicesCastFramework = "23.0.0"
+mediarouter = "1.9.1"
 media3 = "1.11.1"
-exoplayerHdrUtils = "0.3.0"
+exoplayerHdrUtils = "0.4.1"
 libassAndroid = "0.5.1"
-okhttp = "4.12.0"
-ktor = "3.1.3"
-serializationJson = "1.8.1"
-coroutines = "1.10.2"
-kotlinxDatetime = "0.6.2"
-okio = "3.10.2"
-atomicfu = "0.27.0"
-skie = "0.10.16"
+okhttp = "5.5.1"
+ktor = "3.6.3"
+serializationJson = "1.13.0"
+coroutines = "1.11.0"
+# 0.9.0 calls ZoneRulesProvider.getVersions in JvmTimeZone.toString.
+# Android's public API lacks that class and release R8 rejects the call.
+kotlinxDatetime = "0.8.0"
+okio = "3.18.2"
+atomicfu = "0.33.0"
+skie = "0.10.17"
 # 1.1.0 is the final stable security-crypto; EncryptedSharedPreferences is deprecated upstream.
 # Storage migration is tracked separately - do not bump past this or migrate here.
 securityCrypto = "1.1.0"
-coreKtx = "1.17.0"
+coreKtx = "1.20.0"
 androidxWindow = "1.5.1"
 profileinstaller = "1.4.1"
 room = "2.8.5"
-sqlite = "2.6.2"
-work = "2.10.5"
-coil3 = "3.2.0"
-zxing = "3.5.3"
-smbj = "0.13.0"
-slf4j = "2.0.16"
-tukaaniXz = "1.10"
-jna = "5.17.0"
+sqlite = "2.7.1"
+work = "2.12.0"
+coil3 = "3.7.0"
+zxing = "3.6.0"
+smbj = "0.15.0"
+slf4j = "2.0.20"
+tukaaniXz = "1.13"
+jna = "5.19.1"
 junit = "4.13.2"
 archCoreTesting = "2.2.0"
+bouncyCastle = "1.87"
+testRunner = "1.7.0"
+testJunit = "1.3.0"
 
 [libraries]
+cmp-runtime = { module = "androidx.compose.runtime:runtime", version.ref = "composeMultiplatform" }
+cmp-runtime-saveable = { module = "androidx.compose.runtime:runtime-saveable", version.ref = "composeMultiplatform" }
+cmp-foundation = { module = "org.jetbrains.compose.foundation:foundation", version.ref = "composeMultiplatform" }
+cmp-material = { module = "org.jetbrains.compose.material:material", version.ref = "composeMultiplatform" }
+cmp-material3 = { module = "org.jetbrains.compose.material3:material3", version.ref = "composeMultiplatform" }
+cmp-ui = { module = "org.jetbrains.compose.ui:ui", version.ref = "composeMultiplatform" }
+cmp-ui-test = { module = "org.jetbrains.compose.ui:ui-test", version.ref = "composeMultiplatform" }
+cmp-components-resources = { module = "org.jetbrains.compose.components:components-resources", version.ref = "composeResources" }
+bouncycastle-provider = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bouncyCastle" }
+androidx-test-runner = { module = "androidx.test:runner", version.ref = "testRunner" }
+androidx-test-junit = { module = "androidx.test.ext:junit", version.ref = "testJunit" }
+
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 androidx-window = { group = "androidx.window", name = "window", version.ref = "androidxWindow" }
 androidx-profileinstaller = { group = "androidx.profileinstaller", name = "profileinstaller", version.ref = "profileinstaller" }
@@ -102,9 +122,9 @@ kotlinx-coroutines-swing = { group = "org.jetbrains.kotlinx", name = "kotlinx-co
 androidx-arch-core-testing = { group = "androidx.arch.core", name = "core-testing", version.ref = "archCoreTesting" }
 
 [plugins]
+android-lint = { id = "com.android.lint", version.ref = "agp" }
 android-application = { id = "com.android.application", version.ref = "agp" }
-android-library = { id = "com.android.library", version.ref = "agp" }
-kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+android-multiplatform = { id = "com.android.kotlin.multiplatform.library", version.ref = "agp" }
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
 kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

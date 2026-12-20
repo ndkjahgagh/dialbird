@@ -2,7 +2,7 @@ package com.dialbird.app.sports
 
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
-import kotlinx.datetime.Clock
+import kotlin.time.Clock
 
 data class LiveScoreAlert(
     val gameId: String,

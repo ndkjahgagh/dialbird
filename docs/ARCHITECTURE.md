@@ -164,12 +164,12 @@ In 3.1.0 `MainViewModel` was split into plain-Kotlin **domain controllers**; in 
 
 ## Build, Tooling & CI
 
-- **Gradle wrapper.** `android/gradlew` and `gradlew.bat` are pinned to Gradle `8.11.1`, with `distributionSha256Sum`. Use JDK 17.
+- **Gradle wrapper.** `android/gradlew` and `gradlew.bat` are pinned to Gradle `9.9.4`, with `distributionSha256Sum`. Use JDK 17.
 - **Comma paths on Windows.** KSP breaks when the project path contains commas.
   - `android/build-local.ps1` maps a free `subst` drive and runs the wrapper from it.
   - For manual runs, map a drive yourself, for example `subst W: "<repo root>"`, then run `cd /w/android && ./gradlew --no-daemon <tasks>` (Git Bash) or `W:\android\gradlew.bat` (cmd / PowerShell).
 - **CI.** `.github/workflows/android.yml` runs on every push, pull request and manual dispatch:
-  - `build` job (`ubuntu-latest`, JDK 17, SDK 36, SHA-pinned actions): fail-closed credential leak guard, LGPL compliance & 7-locale parity guard (`LGPL-2.1`/`LGPL-3.0`/`LGPL-3.0-GPL-reference.txt`, zero `GPL-3.0.txt`, 8-marker zero-GPL/nonfree binary scan across AAR/JNI `.so`s, zero `jniLibs/x86`), `:core-model:jvmTest :core-player-api:jvmTest :core-data:jvmTest :core-vm:jvmTest :shared-ui:jvmTest :dvr-agent:test :app-desktop:test :app:testReleaseUnitTest`, `:core-data:lintDebug :core-vm:lintDebug :shared-ui:lintDebug :app:lintRelease`, `:app:assembleDebug`, `:app:compileDebugAndroidTestKotlin`, and `:app:minifyReleaseWithR8`.
+  - `build` job (`ubuntu-latest`, JDK 17, SDK 37.2, SHA-pinned actions): fail-closed credential leak guard, LGPL compliance & 7-locale parity guard (`LGPL-2.1`/`LGPL-3.0`/`LGPL-3.0-GPL-reference.txt`, zero `GPL-3.0.txt`, 8-marker zero-GPL/nonfree binary scan across AAR/JNI `.so`s, zero `jniLibs/x86`), `:core-model:jvmTest :core-player-api:jvmTest :core-data:jvmTest :core-vm:jvmTest :shared-ui:jvmTest :dvr-agent:test :app-desktop:test :app:testReleaseUnitTest`, `:core-data:lint :core-vm:lint :shared-ui:lint :app:lintRelease`, `:app:assembleDebug`, `:app:compileDebugAndroidTestKotlin`, and `:app:minifyReleaseWithR8`.
   - `windows-desktop-test` job (`windows-latest`, JDK 17): `:core-data:jvmTest :core-vm:jvmTest :dvr-agent:test :app-desktop:test`.
   - `.gitlab-ci.yml` mirrors credential, LGPL/7-locale parity, Gradle verification, and Apple static verification (18 catalog locales, 6-file license closure, XML entity & untranslated-prose guards, plus optional self-hosted macOS simulator runs).
   - No signing secrets are needed. The release keystore gate covers only the tasks that package or sign a shippable APK/AAB (`assembleRelease`, `bundleRelease`, `packageRelease*`, `sign*Release*`).

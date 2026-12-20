@@ -80,8 +80,7 @@ internal fun drainSmallRedirectBodyAndClose(
     timeoutMs: Long = REDIRECT_DRAIN_TIMEOUT_MS,
 ) {
     val body = response.body
-    if (body == null ||
-        maxBytes <= 0L ||
+    if (maxBytes <= 0L ||
         timeoutMs <= 0L ||
         response.header("Connection").equals("close", ignoreCase = true)
     ) {
@@ -315,10 +314,7 @@ actual class IptvHttpClient private constructor(
             registerWithSyncRequests = spec.registerWithSyncRequests,
         ) { resp ->
             val rawBody = resp.body
-            val bytes = if (rawBody == null) {
-                ByteArray(0)
-            } else {
-                val src = rawBody.source()
+            val bytes = rawBody.source().let { src ->
                 val contentLength = rawBody.contentLength()
                 val limit = spec.maxResponseBytes.coerceAtLeast(0L)
                 val initialCap = if (contentLength in 1..limit) contentLength.toInt().coerceAtMost(1_048_576) else 16_384
@@ -341,7 +337,7 @@ actual class IptvHttpClient private constructor(
                 finalUrl = resp.request.url.toString(),
                 bodyBytes = bytes,
                 headers = resp.headers.toMultimap(),
-                contentType = resp.body?.contentType()?.toString() ?: resp.header("Content-Type"),
+                contentType = rawBody.contentType()?.toString() ?: resp.header("Content-Type"),
             )
         }
     }
@@ -352,21 +348,6 @@ actual class IptvHttpClient private constructor(
         val call = buildRawCall(spec)
         val (resp, cancelHook) = awaitEnqueuedResponse(call, syncReqs)
         val wrapped = wrapUnregisterOnClose(resp, call, syncReqs, cancelHook)
-        val body = wrapped.body
-        if (body == null) {
-            return HttpBufferedResponse(
-                source = okio.Buffer(),
-                code = wrapped.code,
-                finalUrl = wrapped.request.url.toString(),
-                contentType = wrapped.header("Content-Type"),
-                charsetName = extractCharsetNameFromContentType(wrapped.header("Content-Type")),
-                contentLength = 0L,
-                closeAction = { runCatching { wrapped.close() } },
-                contentRangeHeader = wrapped.header("Content-Range"),
-                etagHeader = wrapped.header("ETag"),
-                lastModifiedHeader = wrapped.header("Last-Modified"),
-            )
-        }
         return toBufferedResponse(wrapped)
     }
 
@@ -454,7 +435,7 @@ actual class IptvHttpClient private constructor(
     }
 
     private fun readResponseTextBounded(resp: Response, maxBytes: Int): String {
-        val body = resp.body ?: throw IOException("Empty response body")
+        val body = resp.body
         val source = body.source()
         val limit = maxBytes.toLong().coerceAtLeast(0L)
         val contentLength = body.contentLength()
@@ -475,10 +456,7 @@ actual class IptvHttpClient private constructor(
     }
 
     private fun toBufferedResponse(resp: Response): HttpBufferedResponse {
-        val body = resp.body ?: run {
-            resp.close()
-            throw IOException("Empty response body")
-        }
+        val body = resp.body
         val contentType = body.contentType()?.toString() ?: resp.header("Content-Type")
         val charsetName = body.contentType()?.charset(null)?.name()
             ?: extractCharsetNameFromContentType(contentType)
@@ -574,10 +552,7 @@ actual class IptvHttpClient private constructor(
         syncReqs: SyncRequests?,
         cancelHook: SyncCancelHandle,
     ): Response {
-        val body = resp.body ?: run {
-            if (syncReqs != null) syncReqs.unregisterCancel(cancelHook) else SyncRequests.unregister(call)
-            return resp
-        }
+        val body = resp.body
         val done = AtomicBoolean(false)
         val unregister = {
             if (done.compareAndSet(false, true)) {
@@ -785,7 +760,7 @@ actual class IptvHttpClient private constructor(
                 } else {
                     dohBootstrapClient.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) return@use DohRecordResult(emptyList(), false)
-                        val bodySource = resp.body?.source() ?: return@use DohRecordResult(emptyList(), false)
+                        val bodySource = resp.body.source()
                         if (bodySource.request(65_537L)) return@use DohRecordResult(emptyList(), false)
                         val body = bodySource.readByteArray()
                         val negative = PublicDohPolicy.isNegativeReply(provider, body)
@@ -1363,7 +1338,7 @@ actual class IptvHttpClient private constructor(
         private fun validateJellyfinArtworkResponse(resp: Response): Response {
             if (!resp.isSuccessful) return resp
             val body = resp.body
-            if (body == null || body.contentLength() == 0L) {
+            if (body.contentLength() == 0L) {
                 resp.close()
                 throw NonImageArtworkResponseException("empty")
             }

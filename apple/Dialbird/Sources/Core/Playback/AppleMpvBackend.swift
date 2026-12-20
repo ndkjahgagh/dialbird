@@ -636,14 +636,9 @@ extension ApplePlayerSlotHandle {
                 Self.mpvLogger.error("mpv_set_option(wid) failed (\(widRc)): \(errMsg, privacy: .public)")
             }
         }
-        for (optKey, optVal) in profile.options {
-            if needsAuthProxy && optKey == "stream-lavf-o" {
-                continue
-            }
-            setMpvOption(mpv, optKey, optVal)
+        let tlsVerificationEnabled = profile.applyStartupOptions(omitStreamLavfO: needsAuthProxy) { key, value in
+            setMpvOption(mpv, key, value)
         }
-        setMpvOption(mpv, "load-unsafe-playlists", "no")
-        setMpvOption(mpv, "input-default-bindings", "no")
         if let sidSelection = config.mpvSubtitleSelection {
             setMpvOption(mpv, "sid", sidSelection)
         }
@@ -657,20 +652,20 @@ extension ApplePlayerSlotHandle {
         // Warn level captures HTTP errors and failures without verbose info/per-frame log storms (matches Desktop/Android).
         mpv_request_log_messages(mpv, "warn")
 
-        guard mpv_initialize(mpv) >= 0 else {
+        guard tlsVerificationEnabled, mpv_initialize(mpv) >= 0 else {
             mpv_terminate_destroy(mpv)
             AppleOriginBoundAuthProxy.shared.revokeRoute(createdRouteId)
             engine?.emitSlotError(
                 slotId: slotId,
-                errorCode: .codecExhausted,
-                localizedMessage: "libmpv initialization failed",
+                errorCode: tlsVerificationEnabled ? .codecExhausted : .unavailable,
+                localizedMessage: tlsVerificationEnabled ? "libmpv initialization failed" : "Cannot enable TLS verification",
                 httpStatusCode: nil,
-                transportErrorMessage: nil,
+                transportErrorMessage: tlsVerificationEnabled ? nil : "TLS verification unavailable",
                 isBehindLiveWindow: false,
                 isUnrecognizedFormat: false,
                 isAudioDecoderError: false,
-                isDecoderFailure: true,
-                isCodecResourceExhausted: true,
+                isDecoderFailure: tlsVerificationEnabled,
+                isCodecResourceExhausted: tlsVerificationEnabled,
                 retryAfterHeader: nil
             )
             return

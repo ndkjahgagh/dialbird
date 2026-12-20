@@ -267,7 +267,7 @@ class UserSyncAndEpgRemediationTest {
                     ),
                 ),
             )
-            val nowSec = kotlinx.datetime.Clock.System.now().epochSeconds
+            val nowSec = kotlin.time.Clock.System.now().epochSeconds
             fun fmtXmltv(sec: Long): String {
                 val z = java.time.Instant.ofEpochSecond(sec).atZone(java.time.ZoneOffset.UTC)
                 return "%04d%02d%02d%02d%02d%02d +0000".format(z.year, z.monthValue, z.dayOfMonth, z.hour, z.minute, z.second)

@@ -18,7 +18,7 @@ import com.dialbird.app.data.net.urlEncodeFormUtf8
 import com.dialbird.app.player.DrmPlaybackConfig
 import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CancellationException
-import kotlinx.datetime.Clock
+import kotlin.time.Clock
 import kotlinx.datetime.TimeZone
 import kotlinx.serialization.Serializable
 

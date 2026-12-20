@@ -2,14 +2,20 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
-    alias(libs.plugins.android.library)
+    alias(libs.plugins.android.multiplatform)
     alias(libs.plugins.kotlin.serialization)
 }
 
 kotlin {
     jvmToolchain(17)
 
-    androidTarget {
+    android {
+        namespace = "com.dialbird.core.player.api"
+        compileSdk {
+            version = release(37) { minorApiLevel = 2 }
+        }
+        withHostTest {}
+        minSdk = if (providers.gradleProperty("dialbirdApi28Preview").orNull == "true") 28 else 29
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_17)
         }
@@ -41,19 +47,5 @@ kotlin {
         jvmTest.dependencies {
             implementation(libs.junit)
         }
-    }
-}
-
-android {
-    namespace = "com.dialbird.core.player.api"
-    compileSdk = 36
-
-    defaultConfig {
-        minSdk = if (providers.gradleProperty("dialbirdApi28Preview").orNull == "true") 28 else 29
-    }
-
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
     }
 }

@@ -9,7 +9,7 @@ import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.sports.GameEventItem
 import kotlinx.datetime.DateTimeUnit
-import kotlinx.datetime.Instant
+import kotlin.time.Instant
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.isoDayNumber
@@ -863,7 +863,7 @@ object AutoDvrRuleEvaluator {
         upcomingPrograms: List<EpgProgramEntity>,
         channels: List<ChannelEntity>,
         existingRecordings: List<Recording>,
-        nowSec: Long = kotlinx.datetime.Clock.System.now().toEpochMilliseconds() / 1000L,
+        nowSec: Long = kotlin.time.Clock.System.now().toEpochMilliseconds() / 1000L,
         maxPerRule: Int = 5,
         matchedGames: List<GameEventItem> = emptyList(),
         channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
@@ -1052,12 +1052,13 @@ object AutoDvrRuleEvaluator {
                 }
                 raw.startsWith("MONTHLY:") -> {
                     val targetDom = raw.removePrefix("MONTHLY:").toIntOrNull()
-                    targetDom != null && day.dayOfMonth == targetDom
+                    targetDom != null && day.day == targetDom
                 }
                 else -> false
             }
             if (!matches) continue
-            val startInstant = LocalDateTime(day.year, day.monthNumber, day.dayOfMonth, hour, minute, 0, 0).toInstant(timeZone)
+            val startInstant = LocalDateTime(day.year, day.month, day.day, hour, minute)
+                .toInstant(timeZone)
             val startSec = startInstant.epochSeconds
             val endSec = startSec + durMin * 60L
             if (endSec > nowSec + MIN_FUTURE_END_LEAD_SEC) {

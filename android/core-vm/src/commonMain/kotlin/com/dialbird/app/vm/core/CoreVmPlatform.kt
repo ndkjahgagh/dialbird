@@ -4,7 +4,7 @@ import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.datetime.Clock
+import kotlin.time.Clock
 import kotlin.time.TimeSource
 
 internal expect val vmIoDispatcher: CoroutineDispatcher

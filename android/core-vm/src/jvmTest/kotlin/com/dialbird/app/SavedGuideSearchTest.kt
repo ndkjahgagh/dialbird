@@ -7,7 +7,7 @@ import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.ingest.DispatcharrRecordingStatus
 import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import com.dialbird.app.recording.Recording
-import kotlinx.datetime.Instant
+import kotlin.time.Instant
 import kotlinx.datetime.TimeZone
 import org.junit.Assert.*
 import org.junit.Test

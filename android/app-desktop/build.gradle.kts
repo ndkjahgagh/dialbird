@@ -19,6 +19,13 @@ kotlin {
     jvmToolchain(17)
 }
 
+// Compose 1.13's JetBrains runtime forwarding JARs contain only metadata, but
+// have the same filenames as the AndroidX implementations in jpackage's flat input.
+configurations.implementation {
+    exclude(group = "org.jetbrains.compose.runtime", module = "runtime")
+    exclude(group = "org.jetbrains.compose.runtime", module = "runtime-saveable")
+}
+
 dependencies {
     implementation(project(":core-model"))
     implementation(project(":core-player-api"))
@@ -27,12 +34,13 @@ dependencies {
     implementation(project(":shared-ui"))
     implementation(project(":dvr-agent"))
 
-    implementation(compose.desktop.currentOs)
-    implementation(compose.runtime)
-    implementation(compose.foundation)
-    implementation(compose.material3)
-    implementation(compose.ui)
-    implementation(compose.components.resources)
+    implementation(libs.cmp.material)
+    implementation(libs.cmp.runtime)
+    implementation(libs.cmp.runtime.saveable)
+    implementation(libs.cmp.foundation)
+    implementation(libs.cmp.material3)
+    implementation(libs.cmp.ui)
+    implementation(libs.cmp.components.resources)
 
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.coroutines.swing)
@@ -353,7 +361,7 @@ tasks.named<ProcessResources>("processResources") {
     }
 }
 
-val verifyDesktopBundledAssets by tasks.registering {
+val verifyDesktopBundledAssets = tasks.register("verifyDesktopBundledAssets") {
     group = "verification"
     description = "Verifies the desktop jar contains dialbird/default_sports_config.json and dialbird/lan_editor.html."
     val jarTask = tasks.named<Jar>("jar")
@@ -869,7 +877,7 @@ fun resolveNativeDependencyClosure(
     return result.values.toList()
 }
 
-val verifyDesktopLicenses by tasks.registering {
+val verifyDesktopLicenses = tasks.register("verifyDesktopLicenses") {
     group = "verification"
     description = "Verifies all 7 required desktop open-source license and inventory files exist and GPL-3.0.txt is absent."
     doLast {
@@ -905,7 +913,7 @@ val verifyDesktopLicenses by tasks.registering {
     }
 }
 
-val verifyLgplMpvPreflight by tasks.registering {
+val verifyLgplMpvPreflight = tasks.register("verifyLgplMpvPreflight") {
     group = "verification"
     description = "Verifies LGPL libmpv discovery and absence of GPL markers for the host desktop OS."
     dependsOn(verifyDesktopLicenses)
@@ -1153,7 +1161,7 @@ fun verifyAndWriteLinuxSourceOfferIfProvided(offerOutFile: File) {
     )
 }
 
-val stagePackagedMpvResources by tasks.registering(Sync::class) {
+val stagePackagedMpvResources = tasks.register<Sync>("stagePackagedMpvResources") {
     dependsOn(verifyLgplMpvPreflight, verifyDesktopLicenses)
     inputs.property("packageVersion", desktopPackageVersion)
     inputs.property("linuxReleaseChannelUrl", linuxReleaseChannelUrl)
@@ -1212,7 +1220,7 @@ val stagePackagedMpvResources by tasks.registering(Sync::class) {
     }
 }
 
-val stagePackagedLicenseResources by tasks.registering(Sync::class) {
+val stagePackagedLicenseResources = tasks.register<Sync>("stagePackagedLicenseResources") {
     dependsOn(verifyDesktopLicenses)
     inputs.property("linuxReleaseChannelUrl", linuxReleaseChannelUrl)
     into(layout.buildDirectory.dir("desktop-app-resources/common/licenses"))
@@ -1244,7 +1252,7 @@ val stagePackagedLicenseResources by tasks.registering(Sync::class) {
     }
 }
 
-val stageDesktopJpackageInput by tasks.registering(Sync::class) {
+val stageDesktopJpackageInput = tasks.register<Sync>("stageDesktopJpackageInput") {
     dependsOn(tasks.named("jar"), ":dvr-agent:jar", verifyLgplMpvPreflight, verifyDesktopLicenses, verifyDesktopBundledAssets)
     inputs.property("packageVersion", desktopPackageVersion)
     inputs.property("linuxReleaseChannelUrl", linuxReleaseChannelUrl)

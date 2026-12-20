@@ -1159,7 +1159,7 @@ class VodDownloadController(
                                     totalBytes = existing.totalBytes,
                                     status = VodDownloadEntity.STATUS_FAILED,
                                     errorDetail = msg,
-                                    updatedAtEpochMs = kotlinx.datetime.Clock.System.now().toEpochMilliseconds(),
+                                    updatedAtEpochMs = kotlin.time.Clock.System.now().toEpochMilliseconds(),
                                 )
                             }
                             existing.copy(status = VodDownloadEntity.STATUS_FAILED, errorDetail = msg)

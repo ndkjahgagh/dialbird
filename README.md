@@ -204,7 +204,7 @@ Start a recording four ways: **Record** in the live player, schedule from the TV
 
 Dialbird `v3.6.2` builds as `com.dialbird.app` with `versionCode = 362`, `minSdk = 29`, `targetSdk = 36`, and Room schema `v16` (Windows Desktop MSIX `3.6.2.0`, Linux/macOS Desktop `3.6.2`, Apple `3.6.2` / `362`).
 
-- **Toolchain:** Checked-in Gradle wrapper (`8.11.1`, JDK 17), Python 3, Android SDK 36 + build-tools + cmdline-tools, and NDK `30.0.16248370`.
+- **Toolchain:** Checked-in Gradle wrapper (`9.9.4`, JDK 17), Python 3, Android SDK 37.2 + build-tools + cmdline-tools, and NDK `30.0.16248370`.
 - **Android Local Build:** [`android/build-local.ps1`](android/build-local.ps1) builds, tests, lints, R8-minifies, and verifies signed APKs/AAB locally on Windows.
 - **Fire OS 7 preview** — From `android/`, run `./gradlew -PdialbirdApi28Preview=true -PdialbirdAbiSplits=true :app:assembleRelease` with the release keystore configured. Use the `armeabi-v7a` APK for the third-generation Cube. Regular builds retain the API 29 minimum.
 - **Windows Desktop Packaging:** [`windows/scripts/build-msix.ps1`](windows/scripts/build-msix.ps1) builds portable ZIPs and/or signed MSIX packages (supporting `.pfx`, Windows Certificate Store / USB HSM `-CertThumbprint`, and Microsoft Azure Artifact Signing with RFC 3161 SHA-256 timestamping), bundling `DialbirdDesktop.exe`, `dialbird-dvr-agent.exe`, a trimmed JDK 17 `jlink` runtime (`jdk.charsets`, `jdk.localedata`, `jdk.crypto.mscapi`, `jdk.accessibility`), LGPL `libmpv-2.dll`, and LGPL notices.

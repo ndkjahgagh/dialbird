@@ -38,18 +38,18 @@ $JdkHome = if ($env:JAVA_HOME -and (Test-Path "$($env:JAVA_HOME)\bin\java.exe"))
 } else {
     Join-Path $ToolsRoot "jdk17"
 }
-# Prefer the checked-in Gradle wrapper (pinned to 8.11.1 with a verified distribution checksum);
-# fall back to the locally installed Gradle 8.11.1, then to any gradle on PATH.
+# Prefer the checked-in Gradle wrapper (pinned to 9.9.4 with a verified distribution checksum);
+# fall back to the locally installed Gradle 9.9.4, then to any gradle on PATH.
 $UseWrapper = Test-Path (Join-Path $AndroidDir "gradlew.bat")
-$GradleBat = Join-Path $ToolsRoot "gradle-8.11.1\bin\gradle.bat"
+$GradleBat = Join-Path $ToolsRoot "gradle-9.9.4\bin\gradle.bat"
 if ($UseWrapper) {
     $GradleBat = Join-Path $AndroidDir "gradlew.bat"
 } elseif (-not (Test-Path $GradleBat)) {
     $GradleCmd = Get-Command gradle -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($GradleCmd) { $GradleBat = $GradleCmd.Source } else { throw "Neither gradlew.bat nor Gradle 8.11.1 found (looked for $GradleBat)" }
+    if ($GradleCmd) { $GradleBat = $GradleCmd.Source } else { throw "Neither gradlew.bat nor Gradle 9.9.4 found (looked for $GradleBat)" }
 }
 if (-not (Test-Path "$JdkHome\bin\java.exe")) { throw "JDK 17 not found at $JdkHome" }
-if (-not (Test-Path "$SdkRoot\platforms\android-36")) { throw "Android SDK 36 not found at $SdkRoot" }
+if (-not (Test-Path "$SdkRoot\platforms\android-37.2")) { throw "Android SDK 37.2 not found at $SdkRoot" }
 
 $LocalPropsPath = Join-Path $AndroidDir "local.properties"
 $LocalKeystoreProps = $null
@@ -74,15 +74,8 @@ if (-not (Test-Path $KeystoreProps)) {
 $ExpectedSignerSha256 = "bbb92e22c1e0532226ea4c56d18393571fe75d483e302727e054d3f1f6abd6fa"
 if ($env:EXPECTED_SIGNER_SHA256) { $ExpectedSignerSha256 = $env:EXPECTED_SIGNER_SHA256.ToLowerInvariant() }
 
-$BuildToolsRoot = Join-Path $SdkRoot "build-tools"
-$BuildToolsVersionDir = Get-ChildItem -Path $BuildToolsRoot -Directory -ErrorAction SilentlyContinue |
-    Sort-Object {
-        $v = $null
-        if ([Version]::TryParse($_.Name, [ref]$v)) { $v } else { [Version]::new(0, 0) }
-    } -Descending |
-    Select-Object -First 1
-$BuildToolsDir = if ($BuildToolsVersionDir) { $BuildToolsVersionDir.FullName } else { Join-Path $BuildToolsRoot "35.0.0" }
-if (-not (Test-Path $BuildToolsDir)) { throw "Android SDK build-tools not found under $BuildToolsRoot" }
+$BuildToolsDir = Join-Path $SdkRoot "build-tools\37.0.0"
+if (-not (Test-Path -LiteralPath $BuildToolsDir -PathType Container)) { throw "Android SDK build-tools 37.0.0 missing at $BuildToolsDir" }
 
 $env:JAVA_HOME = $JdkHome
 $env:ANDROID_HOME = $SdkRoot
@@ -139,9 +132,9 @@ if (-not $SkipTests) {
     )
 }
 $GradleTasks += @(
-    ":core-data:lintDebug",
-    ":core-vm:lintDebug",
-    ":shared-ui:lintDebug",
+    ":core-data:lint",
+    ":core-vm:lint",
+    ":shared-ui:lint",
     ":app:lintRelease",
     ":app:assembleRelease",
     ":app:bundleRelease"
@@ -207,10 +200,13 @@ foreach ($staleDir in @(
             Remove-Item -Force
     }
 }
-$GradleTasks += @(
+# Personal Gradle properties must not turn standard releases into Fire previews or seeded builds.
+$StandardReleaseFlags = @(
+    "-PdialbirdApi28Preview=false",
     "-PdialbirdCustomSeedFile=",
     "-PdialbirdAllowCustomSeedApk=false"
 )
+$GradleTasks += $StandardReleaseFlags + @("-PdialbirdAbiSplits=false")
 
 Write-Host "[2/4] Running Gradle ($($GradleTasks -join ' '))..."
 Invoke-GradleInSubst -Tasks $GradleTasks -FailureLabel "Gradle build failed"
@@ -585,7 +581,7 @@ try {
     if (Test-Path -LiteralPath $releaseApkDir) {
         Get-ChildItem -LiteralPath $releaseApkDir -Filter "*-release.apk" -File -ErrorAction SilentlyContinue | Remove-Item -Force
     }
-    Invoke-GradleInSubst -Tasks @(":app:assembleRelease", "-PdialbirdAbiSplits=true", "-PdialbirdCustomSeedFile=", "-PdialbirdAllowCustomSeedApk=false") -FailureLabel "Per-ABI split assembleRelease failed"
+    Invoke-GradleInSubst -Tasks (@(":app:assembleRelease", "-PdialbirdAbiSplits=true") + $StandardReleaseFlags) -FailureLabel "Per-ABI split assembleRelease failed"
 
     foreach ($abi in @("arm64-v8a", "armeabi-v7a")) {
         $splitApk = Get-ChildItem $releaseApkDir -Filter "*$abi*-release.apk" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1

@@ -664,7 +664,7 @@ internal object MpvStreamSecurity {
         timeoutMs: Long = REDIRECT_DRAIN_TIMEOUT_MS,
     ): Boolean {
         if (maxBytes <= 0L || timeoutMs <= 0L) return false
-        val body = response.body ?: return true
+        val body = response.body
         val isHeadResponse = response.request.method.equals("HEAD", ignoreCase = true)
         val contentLength = body.contentLength()
         if (contentLength == 0L) return true

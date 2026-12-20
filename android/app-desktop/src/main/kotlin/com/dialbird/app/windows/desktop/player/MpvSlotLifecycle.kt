@@ -702,7 +702,7 @@ internal object MpvSlotSecurity {
         return runCatching {
             client.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
-                val body = resp.body ?: return@use null
+                val body = resp.body
                 val src = body.source()
                 if (src.request(64L * 1024L + 1L)) return@use null
                 val text = src.readUtf8()

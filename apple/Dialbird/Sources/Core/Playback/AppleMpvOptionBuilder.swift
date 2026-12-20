@@ -20,6 +20,17 @@ struct AppleMpvOptionProfile: Equatable {
     let preservesHdmiMultichannel: Bool
     let avoidsPlexDtsXFlacTrap: Bool
     let plexDirectVerifyHost: String?
+
+    func applyStartupOptions(omitStreamLavfO: Bool, setOption: (String, String) -> Int32) -> Bool {
+        // MPVKit 1.1.1 defaults to no certificate checks. Reject a player that
+        // cannot enable verification, even when the initial URL is HTTP.
+        guard options["tls-verify"] == "yes", setOption("tls-verify", "yes") >= 0 else { return false }
+        for (key, value) in options where key != "tls-verify" {
+            if omitStreamLavfO && key == "stream-lavf-o" { continue }
+            _ = setOption(key, value)
+        }
+        return true
+    }
 }
 
 enum AppleMpvOptionBuilder {

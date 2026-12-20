@@ -4,7 +4,7 @@ import com.dialbird.app.data.SynchronizedHashMap
 import com.dialbird.app.data.db.ChannelEntity
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
-import kotlinx.datetime.Clock
+import kotlin.time.Clock
 
 class FeedHealthStore {
     private class HealthRecord(

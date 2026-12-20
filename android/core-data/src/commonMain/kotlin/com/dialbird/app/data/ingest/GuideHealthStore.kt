@@ -8,7 +8,7 @@ import kotlinx.serialization.json.Json
 import com.dialbird.app.data.platformFileSystem
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
-import kotlinx.datetime.Clock
+import kotlin.time.Clock
 import okio.FileSystem
 import okio.Path
 import okio.Path.Companion.toPath

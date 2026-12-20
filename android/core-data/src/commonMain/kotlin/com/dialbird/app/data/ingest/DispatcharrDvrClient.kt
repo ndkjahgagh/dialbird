@@ -6,12 +6,13 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
-import kotlinx.datetime.Clock
-import kotlinx.datetime.Instant
+import kotlin.time.Clock
+import kotlin.time.Instant
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.UtcOffset
 import kotlinx.datetime.toInstant
+import kotlinx.datetime.number
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -257,8 +258,8 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         fun formatIsoUtc(epochSec: Long): String {
             val dt = Instant.fromEpochSeconds(epochSec).toLocalDateTime(TimeZone.UTC)
             val y = dt.year.toString().padStart(4, '0')
-            val mo = dt.monthNumber.toString().padStart(2, '0')
-            val d = dt.dayOfMonth.toString().padStart(2, '0')
+            val mo = dt.month.number.toString().padStart(2, '0')
+            val d = dt.day.toString().padStart(2, '0')
             val h = dt.hour.toString().padStart(2, '0')
             val mi = dt.minute.toString().padStart(2, '0')
             val s = dt.second.toString().padStart(2, '0')
@@ -378,7 +379,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         forceRefresh: Boolean = false,
         onTokenRefreshed: suspend (String) -> Unit = {},
     ): List<DispatcharrServerChannel> {
-        val nowMs = kotlinx.datetime.Clock.System.now().toEpochMilliseconds()
+        val nowMs = Clock.System.now().toEpochMilliseconds()
         val cacheKey = DispatcharrUrls.channelsApiUrl(cfg)
         if (!forceRefresh) {
             val hit = kotlinx.atomicfu.locks.synchronized(channelCacheLock) {

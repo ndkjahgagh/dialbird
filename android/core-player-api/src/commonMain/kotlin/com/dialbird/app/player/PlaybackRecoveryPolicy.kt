@@ -1,8 +1,9 @@
 package com.dialbird.app.player
 
-import kotlinx.datetime.Clock
-import kotlinx.datetime.Instant
+import kotlin.time.Clock
+import kotlin.time.Instant
 import kotlinx.datetime.TimeZone
+import kotlinx.datetime.number
 import kotlinx.datetime.toLocalDateTime
 import kotlin.math.roundToInt
 
@@ -132,7 +133,7 @@ object PlaybackDiagnosticsClipboardFormatter {
 
     private fun formatUtcStamp(epochMs: Long): String {
         val dt = Instant.fromEpochMilliseconds(epochMs).toLocalDateTime(TimeZone.UTC)
-        return "${dt.year.toString().padStart(4, '0')}-${pad2(dt.monthNumber)}-${pad2(dt.dayOfMonth)} " +
+        return "${dt.year.toString().padStart(4, '0')}-${pad2(dt.month.number)}-${pad2(dt.day)} " +
             "${pad2(dt.hour)}:${pad2(dt.minute)}:${pad2(dt.second)} UTC"
     }
 
