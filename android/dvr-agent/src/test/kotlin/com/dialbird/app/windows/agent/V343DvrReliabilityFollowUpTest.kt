@@ -11,6 +11,8 @@ import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDetailCodes
+import com.sun.net.httpserver.HttpHandler
+import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -33,7 +35,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.net.InetAddress
-import java.net.ServerSocket
+import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.security.cert.X509Certificate
 import java.sql.SQLException
@@ -182,27 +184,26 @@ class V343DvrReliabilityFollowUpTest {
         }
     }
 
-    /** Loopback source answering every connection with [respond]; LiveCapture reconnects after each one. */
-    private suspend fun <T> withScriptedSource(respond: (java.io.OutputStream) -> Unit, block: suspend (port: Int) -> T): T {
-        val server = ServerSocket(0, 8, InetAddress.getLoopbackAddress())
-        val acceptThread = Thread {
-            while (!server.isClosed) {
-                val sock = runCatching { server.accept() }.getOrNull() ?: break
-                Thread { sock.use { client -> runCatching { respond(client.getOutputStream()) } } }
-                    .apply { isDaemon = true; start() }
+    /** Consume each HTTP request before replying so a short stream ends with EOF even on macOS. */
+    private suspend fun <T> withScriptedSource(respond: HttpHandler, block: suspend (port: Int) -> T): T {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/live.ts") { exchange ->
+            exchange.use {
+                it.responseHeaders.set("Connection", "close")
+                respond.handle(it)
             }
-        }.apply { isDaemon = true; start() }
+        }
+        server.start()
         try {
-            return block(server.localPort)
+            return block(server.address.port)
         } finally {
-            runCatching { server.close() }
-            acceptThread.join(1_000L)
+            server.stop(0)
         }
     }
 
     private suspend fun captureAgainst(
         prefix: String,
-        respond: (java.io.OutputStream) -> Unit,
+        respond: HttpHandler,
         windowMs: Long,
     ): Pair<Recording, WindowsDvrExecutor.ExecutionResult> {
         val tempDir = Files.createTempDirectory(prefix).toFile()
@@ -237,10 +238,7 @@ class V343DvrReliabilityFollowUpTest {
     fun providerCaptureFailuresStoreDetailCodesInsteadOfEnglishDiagnostics() = runBlocking {
         val (saved, result) = captureAgainst(
             prefix = "dialbird-d45-http403-",
-            respond = { out ->
-                out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                out.flush()
-            },
+            respond = { it.sendResponseHeaders(403, -1) },
             windowMs = 4_000L,
         )
         assertEquals(Recording.FAILED, saved.status)
@@ -255,16 +253,17 @@ class V343DvrReliabilityFollowUpTest {
         val packet = ByteArray(188) { i -> if (i == 0) 0x47 else (i and 0x7F).toByte() }
         val (saved, result) = captureAgainst(
             prefix = "dialbird-d45-partial-",
-            respond = { out ->
-                // Every connection delivers a little media and then drops: "part of the live stream was unavailable".
-                out.write("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                repeat(40) { out.write(packet) }
-                out.flush()
+            respond = { exchange ->
+                // Each response ends well before the recording window, forcing LiveCapture to reconnect.
+                val packets = 40
+                exchange.responseHeaders.set("Content-Type", "video/mp2t")
+                exchange.sendResponseHeaders(200, packet.size.toLong() * packets)
+                exchange.responseBody.use { out -> repeat(packets) { out.write(packet) } }
             },
             windowMs = 3_000L,
         )
         assertEquals(result.detail, Recording.PARTIAL, saved.status)
-        assertEquals(RecordingDetailCodes.PARTIAL, saved.detailCode)
+        assertEquals(result.detail, RecordingDetailCodes.PARTIAL, saved.detailCode)
         assertEquals("the UI localizes PARTIAL instead of 'Part of the live stream was unavailable.'", "", saved.detail)
         assertTrue(result.success)
     }
