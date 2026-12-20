@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- Compose Desktop 1.13 implements the public Density font conversions
+         through FontScalingLinear. JVM lint resolves these inherited members
+         to the restricted implementation interface instead of Density. -->
+    <issue id="RestrictedApi">
+        <ignore regexp="^FontScalingLinear\.(getFontScale|toDp-GaN1DYA|toSp-0xMU5do) can only be called from within the same library group \(referenced groupId=.*org\.jetbrains\.compose\.ui" />
+    </issue>
+</lint>

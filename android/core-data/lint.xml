@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- JVM lint treats KSP output as application source. Room generates these
+         implementations against its own restricted adapters and DB utilities. -->
+    <issue id="RestrictedApi">
+        <ignore path="build/generated/ksp/jvm/jvmMain/kotlin/com/dialbird/app/data/db/*_Impl.kt" />
+        <ignore path="build/generated/ksp/jvm/jvmMain/kotlin/com/dialbird/app/recording/*Dao_Impl.kt" />
+    </issue>
+</lint>

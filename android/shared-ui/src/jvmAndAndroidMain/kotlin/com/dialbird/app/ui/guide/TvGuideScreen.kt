@@ -118,7 +118,6 @@ import com.dialbird.app.ui.theme.rememberShimmerProgress
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -573,19 +572,13 @@ fun TvGuideScreen(
     val dateJumpFocus = remember { FocusRequester() }
     val windowStep = rememberSaveable { mutableIntStateOf(0) }
     val canQueryPreviewSlot = previewVisible && !state.singlePlayer.isSinglePlayerOpen && state.guidePreviewChannelId != null
-    val playingPreviewChannelId by remember(viewModel.playbackEngine, canQueryPreviewSlot, state.guidePreviewChannelId) {
-        if (canQueryPreviewSlot) {
+    val playingPreviewChannelId = if (canQueryPreviewSlot) {
+        remember(viewModel.playbackEngine) {
             viewModel.playbackEngine.slots
                 .map { slots -> mapGuidePreviewSlotVisualState(slots[0]).renderedChannelId }
                 .distinctUntilChanged()
-        } else {
-            flowOf(null)
-        }
-    }.collectAsStateMultiplatform(
-        initial = if (canQueryPreviewSlot) {
-            mapGuidePreviewSlotVisualState(viewModel.playbackEngine.slots.value[0]).renderedChannelId
-        } else null,
-    )
+        }.collectAsStateMultiplatform(initial = null).value
+    } else null
     val currentlyPlayingChannelId = when {
         state.singlePlayer.isSinglePlayerOpen && state.singlePlayer.activeChannelId.isNotBlank() -> state.singlePlayer.activeChannelId
         playingPreviewChannelId != null -> playingPreviewChannelId

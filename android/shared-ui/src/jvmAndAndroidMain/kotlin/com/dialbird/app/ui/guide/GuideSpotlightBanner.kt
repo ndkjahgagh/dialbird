@@ -85,7 +85,6 @@ import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import org.jetbrains.compose.resources.stringResource
 import java.util.TimeZone
@@ -479,21 +478,15 @@ private fun GuidePreviewSlotHost(
 ) {
     if (isPhoneCompact) return
     val canQuerySlot = previewAllowed && guidePreviewChannelId != null
-    val slotVisual by remember(playbackEngine, canQuerySlot) {
-        if (canQuerySlot) {
+    val slotVisual = if (canQuerySlot) {
+        remember(playbackEngine) {
             playbackEngine.slots
                 .map { mapGuidePreviewSlotVisualState(it[0]) }
                 .distinctUntilChanged()
-        } else {
-            flowOf(GuidePreviewSlotVisualState())
-        }
-    }.collectAsStateMultiplatform(
-        initial = if (canQuerySlot) {
-            mapGuidePreviewSlotVisualState(playbackEngine.slots.value[0])
-        } else {
-            GuidePreviewSlotVisualState()
-        },
-    )
+        }.collectAsStateMultiplatform(initial = GuidePreviewSlotVisualState()).value
+    } else {
+        GuidePreviewSlotVisualState()
+    }
     val bannerId = bannerChannel?.channelId
     val activeTargetId = when {
         previewAllowed && guidePreviewChannelId != null && guidePreviewChannelId == bannerId -> guidePreviewChannelId
