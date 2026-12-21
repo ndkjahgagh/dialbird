@@ -236,6 +236,22 @@ class VodDownloadControllerRemediationTest {
             assertEquals("TV Shows", origRow.subtitle, "ORIGINAL Plex download must store inherited section title")
             assertEquals("TV-MA", OfflineDownloadMetadataCodec.decode(origRow.markersJson).contentRating)
 
+            // A second quality for the same episode must not discard the playable original.
+            val originalFile = java.io.File(origRow.localPath)
+            originalFile.writeText("retained-original")
+            db.vodDownloadDao().upsert(origRow.copy(status = VodDownloadEntity.STATUS_COMPLETED))
+            val lowerQualityId = controller.enqueuePlexDownload(
+                item = episode, mode = PlexDownloadMode.TRANSCODED_720P_4M, serverMachineId = "srv-1",
+                plexConfig = plexCfg, plexBaseUrl = "https://plex.example.invalid:32400",
+            )
+            assertTrue(lowerQualityId.isNotBlank() && lowerQualityId != origId)
+            controller.activeJobForTest(lowerQualityId)?.join()
+            val changed = requireNotNull(db.vodDownloadDao().getById(lowerQualityId))
+            assertTrue(changed.streamRef.isEmpty())
+            assertEquals(PlexDownloadMode.TRANSCODED_720P_4M.name, changed.downloadMode)
+            assertEquals(VodDownloadEntity.STATUS_COMPLETED, db.vodDownloadDao().getById(origId)?.status)
+            assertEquals("retained-original", originalFile.readText())
+
             // 2. Transcoded mode must pass effectiveSection & effectiveRating to PlexTranscodeDownloader.enqueue.
             val ep2 = episode.copy(ratingKey = "ep-102", key = "/library/metadata/ep-102", index = 2)
             val txId = controller.enqueuePlexDownload(
