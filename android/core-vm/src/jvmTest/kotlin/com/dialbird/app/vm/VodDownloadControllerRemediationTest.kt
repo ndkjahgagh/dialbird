@@ -1,5 +1,7 @@
 package com.dialbird.app.vm
 
+import androidx.room.Room
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.MainUiState
@@ -18,6 +20,7 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.data.ingest.HttpBufferedResponse
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexMediaItem
@@ -31,6 +34,7 @@ import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
+import com.dialbird.app.vod.VodDownloadManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,11 +43,15 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
@@ -382,6 +390,86 @@ class VodDownloadControllerRemediationTest {
             withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
             runCatching { db.close() }
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resumeWhileCancelledTransferIsFinishingCompletes() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val dir = Files.createTempDirectory("dialbird-pause-resume-").toFile()
+        val db = Room.inMemoryDatabaseBuilder<DialbirdDatabase>()
+            .setDriver(BundledSQLiteDriver())
+            .setQueryCoroutineContext(dispatcher)
+            .build()
+        val finishCleanup = CompletableDeferred<Unit>()
+        val finishStream = CompletableDeferred<Unit>()
+        try {
+            var opens = 0
+            val ui = FakeUi(MainUiState())
+            val manager = VodDownloadManager(
+                dao = db.vodDownloadDao(),
+                downloadsDir = dir.absolutePath.toPath(),
+                ioDispatcher = dispatcher,
+                minHostRequestIntervalMs = 0L,
+                usableSpaceBytesProvider = { -1L },
+                streamOpener = { url, _, _, _ ->
+                    if (++opens == 1) awaitCancellation()
+                    finishStream.await()
+                    HttpBufferedResponse(okio.Buffer().writeUtf8("DATA"), code = 200, finalUrl = url, contentLength = 4L)
+                },
+            )
+            val controller = VodDownloadController(
+                parent = scope,
+                ui = ui,
+                dbProvider = { db },
+                secretStore = InMemorySecretStore(),
+                httpClient = IptvHttpClient(),
+                toasts = ToastController(scope, mainImmediate = dispatcher),
+                playback = FakePlaybackHost(),
+                openOfflineFile = {},
+                ioDispatcher = dispatcher,
+                mainImmediate = dispatcher,
+                managerOverride = manager,
+            )
+            val id = controller.enqueueVodDownload(
+                sourceId = "pause-resume", itemKind = "iptv_movie", itemId = "movie",
+                title = "Movie", streamRef = "https://example.com/movie.mp4",
+            )
+            testScheduler.runCurrent()
+            assertEquals(1, opens)
+
+            // Keep cancelAndJoin pending after the transfer has published PAUSED.
+            val firstJob = assertNotNull(controller.activeJobForTest(id))
+            CoroutineScope(firstJob + dispatcher).launch {
+                try {
+                    awaitCancellation()
+                } finally {
+                    withContext(NonCancellable) { finishCleanup.await() }
+                }
+            }
+            testScheduler.runCurrent()
+            controller.pauseVodDownload(id)
+            testScheduler.runCurrent()
+            assertEquals(VodDownloadEntity.STATUS_PAUSED, ui.value.vodDownloads.single().status)
+            assertFalse(firstJob.isCompleted)
+
+            // Resume immediately. A late pause must never cancel the second stream.
+            controller.resumeVodDownload(id)
+            testScheduler.runCurrent()
+            finishCleanup.complete(Unit)
+            testScheduler.runCurrent()
+            finishStream.complete(Unit)
+            testScheduler.runCurrent()
+            assertEquals(2, opens)
+            assertEquals(VodDownloadEntity.STATUS_COMPLETED, db.vodDownloadDao().getById(id)?.status)
+            assertEquals(VodDownloadEntity.STATUS_COMPLETED, ui.value.vodDownloads.single().status)
+        } finally {
+            finishCleanup.complete(Unit)
+            finishStream.complete(Unit)
+            scope.coroutineContext[Job]?.cancelAndJoin()
+            db.close()
+            dir.deleteRecursively()
         }
     }
 

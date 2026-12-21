@@ -42,6 +42,7 @@ import com.dialbird.app.vod.VodEpisodeItem
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -86,6 +87,7 @@ class VodDownloadController(
 ) : DomainController(parent) {
     private val db: DialbirdDatabase get() = dbProvider()
     private val activeJobs = SynchronizedVmMap<String, Job>()
+    private val pendingControls = SynchronizedVmMap<String, CompletableDeferred<Unit>>()
     private val activeSmartTransferIds = SynchronizedVmMap<String, String>()
     private val activeSmartEvalTokens = SynchronizedVmMap<Long, Boolean>()
     private val nextSmartEvalToken = VmAtomicLong(0L)
@@ -997,6 +999,21 @@ class VodDownloadController(
         }
     }
 
+    // Cancellation can publish PAUSED before manager.pause finishes. Order commands at
+    // submission so that a late pause cannot cancel a newly resumed transfer. Only the
+    // command waits here. Transfers run independently and can still be interrupted.
+    private fun launchDownloadControl(cleanId: String, command: suspend () -> Unit) {
+        val done = CompletableDeferred<Unit>()
+        val previous = pendingControls.replace(cleanId, done)
+        scope.launch {
+            previous?.await()
+            command()
+        }.invokeOnCompletion {
+            pendingControls.remove(cleanId, done)
+            done.complete(Unit)
+        }
+    }
+
     fun pauseVodDownload(downloadId: String, userInitiated: Boolean = true) {
         val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(downloadId) }.getOrNull() ?: return
         val initiatingProfile = ui.value.activeProfile.id
@@ -1007,7 +1024,7 @@ class VodDownloadController(
         }
         val manager = getOrCreateManager()
         val transcoder = getOrCreateTranscodeDownloader()
-        scope.launch {
+        launchDownloadControl(cleanId) {
             val mutated = withContext(ioDispatcher) {
                 val existing = db.vodDownloadDao().getById(cleanId) ?: return@withContext false
                 if (existing.profileId != initiatingProfile || !OfflineDownloadPolicy.canDeleteOrPause(existing, ui.value)) {
@@ -1032,7 +1049,7 @@ class VodDownloadController(
             }
             if (!mutated) {
                 toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
-                return@launch
+                return@launchDownloadControl
             }
             refreshDownloadsSnapshotForProfile(ui.value.activeProfile.id)
             notifyActiveDownloads(null)
@@ -1057,11 +1074,11 @@ class VodDownloadController(
         }
         val manager = getOrCreateManager() ?: return
         val profileId = st.activeProfile.id
-        scope.launch {
-            val existing = withContext(ioDispatcher) { db.vodDownloadDao().getById(cleanId) } ?: return@launch
+        launchDownloadControl(cleanId) {
+            val existing = withContext(ioDispatcher) { db.vodDownloadDao().getById(cleanId) } ?: return@launchDownloadControl
             if (existing.profileId != profileId || !OfflineDownloadPolicy.canMutate(existing, ui.value)) {
                 toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
-                return@launch
+                return@launchDownloadControl
             }
             startDownloadJob(cleanId) {
                 if (!OfflineDownloadPolicy.canMutate(existing, ui.value)) return@startDownloadJob
@@ -1235,7 +1252,7 @@ class VodDownloadController(
         val manager = getOrCreateManager()
         val transcoder = getOrCreateTranscodeDownloader()
         val profileId = ui.value.activeProfile.id
-        scope.launch {
+        launchDownloadControl(cleanId) {
             val mutated = withContext(ioDispatcher) {
                 val entry = db.vodDownloadDao().getById(cleanId) ?: return@withContext false
                 if (entry.profileId != profileId || !OfflineDownloadPolicy.canDeleteOrPause(entry, ui.value)) {
@@ -1267,7 +1284,7 @@ class VodDownloadController(
             }
             if (!mutated) {
                 toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
-                return@launch
+                return@launchDownloadControl
             }
             refreshDownloadsSnapshotForProfile(profileId)
             notifyActiveDownloads(null)
