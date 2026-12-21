@@ -806,8 +806,13 @@ internal fun PlexLibraryBody(
             }
         }
 
-        // Search Bar
+        val openSearch = LocalLibrarySearch.current?.pending == true
+        LaunchedEffect(openSearch) {
+            if (openSearch) showLocalDownloads = false
+        }
         if (!showLocalDownloads) {
+            val searchField = remember { FocusRequester() }
+            FocusLibrarySearch(searchField)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -832,7 +837,7 @@ internal fun PlexLibraryBody(
                             fontSize = 13.sp,
                         )
                     },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).focusRequester(searchField),
                 )
                 DialbirdActionPill(
                     label = stringResource(Res.string.plex_search_btn),

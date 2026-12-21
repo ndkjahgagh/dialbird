@@ -112,6 +112,7 @@ internal fun IptvVodLibraryBody(
     val fallbackKindRequester = remember { FocusRequester() }
     val resolvedKindRequester = entryFocusRequester ?: fallbackKindRequester
     val searchFieldFocusRequester = remember { FocusRequester() }
+    FocusLibrarySearch(searchFieldFocusRequester)
     val categoryRowFocusRequester = remember { FocusRequester() }
     val gridEntryFocusRequester = remember { FocusRequester() }
     val showClearPill = searchDraft.isNotBlank() || vod.searchQuery.isNotBlank()

@@ -139,6 +139,7 @@ internal fun JellyfinLibraryBody(
     val fallbackViewRowRequester = remember { FocusRequester() }
     val resolvedViewRowRequester = entryFocusRequester ?: fallbackViewRowRequester
     val searchFieldFocusRequester = remember { FocusRequester() }
+    FocusLibrarySearch(searchFieldFocusRequester)
     val bodyContentEntryRequester = remember { FocusRequester() }
     val uniqueViews = remember(jf.views) { jf.views.distinctBy { it.id } }
     val activeViewIndex = remember(jf.selectedViewId, uniqueViews) {

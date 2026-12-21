@@ -162,6 +162,25 @@ fun OnDemandScreen(
         showJellyfin -> "jellyfin"
         else -> vodSources.firstOrNull()?.id.orEmpty()
     }
+    val librarySearch = LocalLibrarySearch.current
+    val canSearch = when (activeKey) {
+        "plex" -> showPlex && state.plex.isConfigured && !plexLibraryProfiles(state).requiresChoice
+        "jellyfin" -> showJellyfin
+        else -> activeKey.isNotEmpty() && state.iptvVodEnabled
+    }
+    DisposableEffect(librarySearch, activeKey, canSearch) {
+        if (librarySearch != null && canSearch) {
+            librarySearch.open = {
+                downloadsTabSelected = false
+                watchlistTabSelected = false
+                librarySearch.pending = true
+            }
+        }
+        onDispose {
+            librarySearch?.open = null
+            librarySearch?.pending = false
+        }
+    }
     val bodyEntryRequester = remember { FocusRequester() }
     val sourceHeaderFocusRequester = remember { FocusRequester() }
     val refreshFocusRequester = remember { FocusRequester() }
@@ -811,5 +830,25 @@ internal fun VodPersonFilterBanner(
             accentTint = DialbirdGold,
             onClick = onClear,
         )
+    }
+}
+
+internal class LibrarySearchTarget {
+    var open by mutableStateOf<(() -> Unit)?>(null)
+    var pending by mutableStateOf(false)
+}
+
+internal val LocalLibrarySearch = androidx.compose.runtime.staticCompositionLocalOf<LibrarySearchTarget?> { null }
+
+@Composable
+internal fun FocusLibrarySearch(field: FocusRequester) {
+    val target = LocalLibrarySearch.current ?: return
+    LaunchedEffect(target, field, target.pending) {
+        if (target.pending) {
+            // Downloads can remove the field altogether. Wait until its replacement is attached.
+            withFrameNanos { }
+            field.requestFocus()
+            target.pending = false
+        }
     }
 }

@@ -111,6 +111,7 @@ internal fun ReimaginedHeader(
     requesters: Map<NavSection, FocusRequester>,
     entry: FocusRequester?,
     entryAttached: () -> Boolean = { true },
+    searchLibrary: (() -> Unit)? = null,
     activeTimeZone: TimeZone,
     hasSyncError: Boolean,
     hasSources: Boolean,
@@ -236,22 +237,18 @@ internal fun ReimaginedHeader(
                 }
             }
             val hasSearchTarget = selected != NavSection.TV_GUIDE && (
-                state.enabledModules.iptvLive ||
-                    state.enabledModules.iptvVod ||
-                    state.enabledModules.plex ||
-                    state.enabledModules.jellyfin
+                (selected == NavSection.VOD_LIBRARY && searchLibrary != null) ||
+                    (selected != NavSection.VOD_LIBRARY && state.enabledModules.iptvLive)
                 )
             if (hasSearchTarget) {
                 HeaderButton(stringResource(Res.string.common_search), onClick = {
                     when {
+                        selected == NavSection.VOD_LIBRARY -> searchLibrary?.invoke()
                         state.enabledModules.iptvLive && !state.effectiveParentRules.restricted -> {
                             store.openGuideSearchModal()
                         }
                         state.enabledModules.iptvLive -> {
                             store.selectSection(NavSection.ALL_CHANNELS)
-                        }
-                        else -> {
-                            store.selectSection(NavSection.VOD_LIBRARY)
                         }
                     }
                 }) {
@@ -442,6 +439,7 @@ private fun HeaderTab(
     requester: FocusRequester,
     entry: FocusRequester?,
     entryAttached: () -> Boolean = { true },
+    searchLibrary: (() -> Unit)? = null,
     compact: Boolean,
     modifier: Modifier = Modifier,
     activate: () -> Unit,

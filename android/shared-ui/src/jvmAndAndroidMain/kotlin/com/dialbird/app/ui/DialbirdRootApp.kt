@@ -54,6 +54,8 @@ import com.dialbird.app.ui.settings.SettingsScreen
 import com.dialbird.app.ui.sports.SportsScreen
 import com.dialbird.app.ui.theme.DialbirdTopUtilityRow
 import com.dialbird.app.ui.theme.LocalTopNavigation
+import com.dialbird.app.ui.vod.LibrarySearchTarget
+import com.dialbird.app.ui.vod.LocalLibrarySearch
 import com.dialbird.app.ui.theme.SystemTimeZoneRevision
 import com.dialbird.app.ui.theme.resolveDisplayTimeZone
 import com.dialbird.shared.ui.generated.resources.*
@@ -145,6 +147,7 @@ fun DialbirdRootApp(
         }
     }
     val activeContentEntry = sectionEntryRequesters.getValue(effectiveSection)
+    val librarySearch = remember(effectiveSection, state.activeProfile.id) { LibrarySearchTarget() }
     // M259: Track whether homeEntryRequester has an attached node so header/rail fall back to geometric search when scrolled out.
     val homeEntryAttached = remember { mutableStateOf(false) }
     val activeTabRequester = sectionRequesters.getValue(effectiveSection)
@@ -366,6 +369,7 @@ fun DialbirdRootApp(
                                         selected = effectiveSection,
                                         requesters = sectionRequesters,
                                         entry = activeContentEntry,
+                                        searchLibrary = librarySearch.open,
                                         entryAttached = { effectiveSection != NavSection.HOME || homeEntryAttached.value },
                                         activeTimeZone = activeTimeZone,
                                         hasSyncError = hasSyncError,
@@ -400,7 +404,10 @@ fun DialbirdRootApp(
                                         .onFocusChanged { homeContentHasFocus = effectiveSection == NavSection.HOME && it.hasFocus },
                                 ) {
                                     val navigation = if (showTvRail || wideHeader) activeTabRequester else null
-                                    CompositionLocalProvider(LocalTopNavigation provides if (wideHeader) navigation else null) {
+                                    CompositionLocalProvider(
+                                        LocalTopNavigation provides if (wideHeader) navigation else null,
+                                        LocalLibrarySearch provides if (wideHeader) librarySearch else null,
+                                    ) {
                                         sectionStates.SaveableStateProvider("${state.activeProfile.id}:${effectiveSection.name}") {
                                             SectionContentHost(
                                                 state = state,
