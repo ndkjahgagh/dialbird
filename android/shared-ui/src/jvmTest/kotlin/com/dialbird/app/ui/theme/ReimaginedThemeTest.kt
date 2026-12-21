@@ -11,6 +11,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReimaginedThemeTest {
+    @Test
+    fun browseBackspaceDeletesWholeClustersAndRespectsTheCursor() {
+        fun delete(text: String, start: Int, end: Int = start) = browseBackspace(
+            androidx.compose.ui.text.input.TextFieldValue(text, androidx.compose.ui.text.TextRange(start, end))
+        ).text
+        assertEquals("A", delete("A\ud83d\ude00", 3))
+        assertEquals("AB", delete("Ae\u0301B", 3))
+        assertEquals("AB", delete("A\ud83d\ude00B", 2, 3))
+        assertEquals("A", delete("A", 0))
+    }
+
     private fun contrast(a: Color, b: Color): Float {
         val high = maxOf(a.luminance(), b.luminance())
         val low = minOf(a.luminance(), b.luminance())

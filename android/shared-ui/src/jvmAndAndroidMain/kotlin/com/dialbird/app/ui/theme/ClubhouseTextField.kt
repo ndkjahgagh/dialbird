@@ -336,9 +336,9 @@ fun ClubhouseTextField(
                                 editing = true
                                 keyState.imeRequestedThisEdit = true
                                 if (displayedValue.text.isNotEmpty()) {
-                                    val trimmed = displayedValue.text.dropLast(1)
-                                    textFieldValue = TextFieldValue(trimmed, TextRange(trimmed.length))
-                                    onValueChange(trimmed)
+                                    val next = browseBackspace(displayedValue)
+                                    textFieldValue = next
+                                    if (next.text != displayedValue.text) onValueChange(next.text)
                                 }
                                 true
                             } else {
@@ -579,4 +579,24 @@ private fun TvFieldModeBadge(editing: Boolean) {
             maxLines = 1,
         )
     }
+}
+
+// JVM and Android ICU both support extended grapheme clusters. Use the entire
+// cluster when an external selection accidentally lands within a surrogate pair.
+private val grapheme by lazy { Regex("\\X") }
+
+internal fun browseBackspace(value: TextFieldValue): TextFieldValue {
+    val selection = value.selection
+    if (selection.max == 0) return value
+    val first = if (selection.collapsed) selection.min - 1 else selection.min
+    var start = first
+    var end = selection.max
+    for (match in grapheme.findAll(value.text)) {
+        if (first in match.range) start = match.range.first
+        if (selection.max - 1 in match.range) {
+            end = match.range.last + 1
+            break
+        }
+    }
+    return TextFieldValue(value.text.removeRange(start, end), TextRange(start))
 }
