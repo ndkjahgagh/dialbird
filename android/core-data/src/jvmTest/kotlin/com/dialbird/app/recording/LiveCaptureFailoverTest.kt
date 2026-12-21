@@ -88,6 +88,91 @@ class LiveCaptureFailoverTest {
     }
 
     @Test
+    fun completedPlaylistIsFetchedOnceEvenWhenSegmentUrlsRotate() {
+        for (rotate in listOf(false, true)) {
+            val clock = VirtualClock()
+            val dir = scratch.newFolder()
+            val ts = ByteArray(188 * 3) { if (it % 188 == 0) 0x47 else 0x22 }
+            var manifests = 0
+            var segments = 0
+            val capture = clock.attach(
+                LiveCapture(
+                    dir = dir,
+                    request = request("primary", "guide.m3u8"),
+                    endMs = clock.wallMs + 60_000L,
+                    client = fakeClient { _, path ->
+                        if (path == "/guide.m3u8") {
+                            manifests++
+                            val revision = if (rotate) manifests else 1
+                            200 to """
+                                #EXTM3U
+                                #EXT-X-TARGETDURATION:2
+                                #EXT-X-MEDIA-SEQUENCE:40
+                                #EXTINF:2,
+                                clip.ts?v=$revision
+                                #EXT-X-ENDLIST
+                            """.trimIndent().encodeToByteArray()
+                        } else {
+                            segments++
+                            200 to ts
+                        }
+                    },
+                ),
+            )
+            capture.run()
+            assertEquals(1, manifests)
+            assertEquals(1, segments)
+            assertTrue(dir.walk().single { it.extension == "ts" }.readBytes().contentEquals(ts))
+            assertEquals("#EXT-X-ENDLIST", dir.resolve("index.m3u8").readLines().last())
+        }
+    }
+
+    @Test
+    fun signedPlaylistRetryResumesAtFailedSequenceAndKeepsTheOriginalPrefix() {
+        val clock = VirtualClock()
+        val dir = scratch.newFolder()
+        var manifests = 0
+        var firstRequests = 0
+        val first = ByteArray(188 * 3) { if (it % 188 == 0) 0x47 else 0x11 }
+        val last = ByteArray(188 * 3) { if (it % 188 == 0) 0x47 else 0x33 }
+        val capture = clock.attach(
+            LiveCapture(
+                dir = dir,
+                request = request("primary", "guide.m3u8"),
+                endMs = clock.wallMs + 60_000L,
+                client = fakeClient { _, path ->
+                    when (path) {
+                        "/guide.m3u8" -> {
+                            manifests++
+                            200 to """
+                                #EXTM3U
+                                #EXT-X-TARGETDURATION:2
+                                #EXT-X-MEDIA-SEQUENCE:40
+                                #EXTINF:2,
+                                first.ts?v=$manifests
+                                #EXTINF:2,
+                                last.ts?v=$manifests
+                                #EXT-X-ENDLIST
+                            """.trimIndent().encodeToByteArray()
+                        }
+                        "/first.ts" -> {
+                            firstRequests++
+                            200 to first
+                        }
+                        else -> if (manifests == 1) 503 to ByteArray(0) else 200 to last
+                    }
+                },
+            ),
+        )
+        capture.run()
+        assertEquals(2, manifests)
+        assertEquals(1, firstRequests)
+        assertTrue(dir.resolve("index-0.ts").readBytes().contentEquals(first))
+        assertTrue(dir.resolve("index-1.ts").readBytes().contentEquals(last))
+        assertEquals(2, dir.walk().count { it.extension == "ts" })
+    }
+
+    @Test
     fun hlsSegmentRetriesStopOnLastFeedAndKeepEarlierMedia() {
         val clock = VirtualClock()
         val playlist = """

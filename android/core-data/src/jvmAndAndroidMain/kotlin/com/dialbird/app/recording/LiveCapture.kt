@@ -117,7 +117,6 @@ class LiveCapture(
     private val triedFeedUrls = HashSet<String>().apply { add(request.url) }
     private var feedCandidatesExhausted = false
     private val hlsChildRefreshRetries = mutableMapOf<String, Int>()
-    private var consecutiveUnchangedEndlistReopens = 0
 
     internal var elapsedRealtimeClock: () -> Long = ::platformElapsedRealtimeMs
     internal var wallClock: () -> Long = System::currentTimeMillis
@@ -160,6 +159,7 @@ class LiveCapture(
         var lastDiscontinuity: Int? = null
         var lastMap: String? = null
         var lastCapturedKey: SegmentKey? = null
+        var nextSequence: Long? = null
         val mapFiles = mutableMapOf<Triple<String, Long, Long>, String>()
         val lines = StringBuilder()
         /** Number of segments present in the last playlist written to disk. */
@@ -304,7 +304,12 @@ class LiveCapture(
             origin = nextOrigin
             hlsChildRefreshRetries.clear()
             pendingRotationResumes.clear()
-            consecutiveUnchangedEndlistReopens = 0
+            // SAF can keep its output stream across a feed switch. Media sequence
+            // numbers and signed segment URLs belong to the old origin only.
+            persistedTrackStates.values.forEach {
+                it.lastCapturedKey = null
+                it.nextSequence = null
+            }
             rotatedOnFailover = true
             scte35Scanner.onDiscontinuity(elapsedRealtimeClock())
             failoverCount++
@@ -660,7 +665,12 @@ class LiveCapture(
         val allowSafSingleTs: Boolean,
     ) {
         private val state = persistedTrackStates.getOrPut(id) { PersistedTrackState() }
-        var next = resolveInitialTrackNext(playlist, pendingRotationResumes.remove(id), state.lastCapturedKey)
+        private val resume = pendingRotationResumes.remove(id)
+        // A refreshed manifest can change every signed URL. Resume by sequence when
+        // the same feed still contains the checkpoint, including a partially read VOD.
+        var next = (resume?.nextSeq ?: state.nextSequence)
+            ?.takeIf { it >= playlist.mediaSequence && it - playlist.mediaSequence <= playlist.segments.size }
+            ?: resolveInitialTrackNext(playlist, resume, state.lastCapturedKey)
         // If resuming/failing over into an already-populated track, insert an HLS discontinuity before the next segment.
         var gap = state.count > 0
         var lastProgressMs = elapsedRealtimeClock()
@@ -668,6 +678,10 @@ class LiveCapture(
         var stalled = false
         var targetRotationNeeded = false
         val count: Int get() = state.count
+
+        fun checkpointForRotation() {
+            pendingRotationResumes[id] = RotationResume(state.lastCapturedKey, next)
+        }
 
         init {
             val upstreamTarget = HlsPlaylistDurationPolicy.initialTargetDurationSec(playlist.targetDurationUs)
@@ -693,18 +707,8 @@ class LiveCapture(
                 next = playlist.mediaSequence + (playlist.segments.size - 1).coerceAtLeast(0)
             }
             if (next < playlist.mediaSequence) { missedSegments = true; gap = true; next = playlist.mediaSequence }
-            val lastKey = state.lastCapturedKey
-            val skipUntilIdx = if (gap && lastKey != null) {
-                playlist.segments.indexOfFirst { seg ->
-                    val resolved = base.resolve(seg.url)?.toString() ?: return@indexOfFirst false
-                    SegmentKey(resolved, seg.byteRangeOffset, seg.byteRangeLength) == lastKey
-                }
-            } else {
-                -1
-            }
             val upstreamTargetSec = HlsPlaylistDurationPolicy.initialTargetDurationSec(playlist.targetDurationUs)
             if (HlsPlaylistDurationPolicy.requiresPlaylistRotationForLargerTarget(state.maxDuration, state.writtenCount, upstreamTargetSec)) {
-                pendingRotationResumes[id] = RotationResume(state.lastCapturedKey, next)
                 rotatedOnFailover = true
                 targetRotationNeeded = true
                 return
@@ -714,7 +718,7 @@ class LiveCapture(
             }
             for ((index, segment) in playlist.segments.withIndex()) {
                 val seq = playlist.mediaSequence + index
-                if ((skipUntilIdx >= 0 && index <= skipUntilIdx) || seq < next || !running()) {
+                if (seq < next || !running()) {
                     next = maxOf(next, seq + 1)
                     continue
                 }
@@ -750,6 +754,7 @@ class LiveCapture(
                                 state.count++
                                 state.lastCapturedKey = SegmentKey(url.toString(), segment.byteRangeOffset, segment.byteRangeLength)
                                 next = seq + 1
+                                state.nextSequence = next
                                 lastProgressMs = elapsedRealtimeClock()
                                 continue
                             }
@@ -766,7 +771,7 @@ class LiveCapture(
                 val roundedSegSec = HlsPlaylistDurationPolicy.effectiveSegmentDurationSec(segment.durationUs)
                 if (HlsPlaylistDurationPolicy.requiresPlaylistRotationForLargerTarget(state.maxDuration, state.writtenCount, roundedSegSec)) {
                     // RFC 8216 §6.2.1: never increase #EXT-X-TARGETDURATION after a playlist is published; rotate first.
-                    pendingRotationResumes[id] = RotationResume(state.lastCapturedKey, seq)
+                    next = seq
                     rotatedOnFailover = true
                     targetRotationNeeded = true
                     return
@@ -808,6 +813,7 @@ class LiveCapture(
                 state.count++
                 state.lastCapturedKey = SegmentKey(url.toString(), segment.byteRangeOffset, segment.byteRangeLength)
                 next = seq + 1
+                state.nextSequence = next
                 lastProgressMs = elapsedRealtimeClock()
                 maybeWriteTrackPlaylist(id, state)
             }
@@ -849,7 +855,6 @@ class LiveCapture(
         var firstPass = true
         var pendingFailure = false
         val originStr = origin.toString()
-        val bytesAtCaptureStart = totalBytesWritten
         while (running()) {
             pendingFailure = false
             for (track in tracks) {
@@ -859,9 +864,11 @@ class LiveCapture(
                     track.capture()
                     if (track.count > previousCount) {
                         hlsChildRefreshRetries.remove(track.id)
-                        consecutiveUnchangedEndlistReopens = 0
                     }
-                    if (track.targetRotationNeeded) return HlsCaptureOutcome.ROTATE_PLAYLIST
+                    if (track.targetRotationNeeded) {
+                        tracks.forEach { it.checkpointForRotation() }
+                        return HlsCaptureOutcome.ROTATE_PLAYLIST
+                    }
                     if (track.sequenceResetDetected || track.stalled) {
                         track.sequenceResetDetected = false
                         track.stalled = false
@@ -925,20 +932,8 @@ class LiveCapture(
             }
             failures = 0
             if (tracks.all { it.playlist.hasEndTag }) {
-                if (totalBytesWritten > bytesAtCaptureStart) {
-                    consecutiveUnchangedEndlistReopens = 0
-                } else {
-                    consecutiveUnchangedEndlistReopens++
-                    if (consecutiveUnchangedEndlistReopens >= MAX_UNCHANGED_ENDLIST_REOPENS) {
-                        return HlsCaptureOutcome.ENDED
-                    }
-                }
-                if (wallClock() + 3000L < endMs) {
-                    missedSegments = true
-                    val poll = (tracks.minOf { it.playlist.targetDurationUs } / 2000L).coerceIn(500L, 5000L)
-                    sleepWhileRunning(poll, 150L)
-                    return if (running()) HlsCaptureOutcome.REOPEN_ORIGIN else HlsCaptureOutcome.ENDED
-                }
+                // All published segments were consumed. Reopening a completed
+                // playlist cannot extend the recording window.
                 return HlsCaptureOutcome.ENDED
             }
             val poll = (tracks.minOf { it.playlist.targetDurationUs } / 2000L).coerceIn(500L, 5000L)
@@ -1621,7 +1616,6 @@ class LiveCapture(
         private const val CHASE_FLUSH_INTERVAL_MS = 1_000L
         private const val MAX_SAF_HLS_SEGMENT_BYTES = 16 * 1024 * 1024
         private const val MAX_RECONNECT_BACKOFF_MS = 5_000L
-        private const val MAX_UNCHANGED_ENDLIST_REOPENS = 3
         const val DEFAULT_STOP_THRESHOLD_BYTES = 64L * 1024L * 1024L
         /**
          * Default outage (no new media) tolerated on the last available feed before a recording gives up.
