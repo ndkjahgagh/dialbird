@@ -26,7 +26,6 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okio.IOException
 import kotlin.concurrent.Volatile
-import kotlin.math.abs
 
 /** Pure permission/status parser for Dispatcharr `/api/accounts/users/me/` and recording payloads. */
 object DispatcharrDvrPermissionPolicy {
@@ -220,21 +219,17 @@ object DispatcharrDvrReconciler {
         endEpochSec: Long,
         title: String,
     ): DispatcharrServerRecording? {
-        val cleanTitle = title.trim().lowercase()
-        return existing.firstOrNull { rec ->
-            if (rec.channelId != channelId) return@firstOrNull false
-            if (rec.status != DispatcharrRecordingStatus.SCHEDULED &&
-                rec.status != DispatcharrRecordingStatus.RECORDING
-            ) {
-                return@firstOrNull false
-            }
-            val startDiff = abs(rec.startEpochSec - startEpochSec)
-            val endDiff = abs(rec.endEpochSec - endEpochSec)
-            if (startDiff <= 120L && endDiff <= 120L) return@firstOrNull true
-            cleanTitle.isNotEmpty() &&
-                rec.title.trim().lowercase() == cleanTitle &&
-                startDiff <= 600L
+        if (endEpochSec <= startEpochSec) return null
+        // Requests and responses use whole seconds. The endpoints already include padding,
+        // so even consecutive episodes with the same title can overlap substantially.
+        val matching = existing.filter { rec ->
+            rec.channelId == channelId &&
+                (rec.status == DispatcharrRecordingStatus.SCHEDULED ||
+                    rec.status == DispatcharrRecordingStatus.RECORDING) &&
+                rec.startEpochSec == startEpochSec && rec.endEpochSec == endEpochSec
         }
+        return matching.firstOrNull { it.title.trim().equals(title.trim(), ignoreCase = true) }
+            ?: matching.firstOrNull()
     }
 }
 
