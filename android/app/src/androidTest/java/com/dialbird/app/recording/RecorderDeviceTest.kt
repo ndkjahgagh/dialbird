@@ -38,6 +38,7 @@ import java.net.ServerSocket
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 @RunWith(AndroidJUnit4::class)
@@ -53,6 +54,8 @@ class RecorderDeviceTest {
             .also { org.junit.Assume.assumeTrue("Requires RFC1918 IPv4 interface", it != null) }!!
         private val socket = ServerSocket(0)
         private val start = SystemClock.elapsedRealtime()
+        val replacementRequests = AtomicInteger()
+        val recycledRequests = AtomicInteger()
         val base = "http://${address.hostAddress}:${socket.localPort}"
         private val worker = thread(isDaemon = true, name = "recording-fixture") {
             while (!socket.isClosed) {
@@ -62,6 +65,8 @@ class RecorderDeviceTest {
                         peer.soTimeout = 4000
                         val input = peer.getInputStream().bufferedReader()
                         val path = input.readLine()?.split(" ")?.getOrNull(1).orEmpty()
+                        if (path == "/replacement.m3u8") replacementRequests.incrementAndGet()
+                        if (path == "/recycled.m3u8") recycledRequests.incrementAndGet()
                         while (!input.readLine().isNullOrEmpty()) { /* read headers */ }
                         val seq = (SystemClock.elapsedRealtime() - start) / 1000
                         val bytes = if (path.endsWith(".m3u8")) {
@@ -86,6 +91,7 @@ class RecorderDeviceTest {
     @Test fun liveStopOfflinePlaybackAndAlarmWithActivityStopped() = runBlocking {
         val db = DialbirdDatabase.getInstance(context)
         val source = "rec-test-" + UUID.randomUUID()
+        val alternate = "$source-alternate"
         val now = System.currentTimeMillis()
         val live = Recording(channelId = source, sourceId = source, channelTitle = "Test sports", groupKey = "Sports",
             feedKey = source, title = "Live test", startMs = now, endMs = now + 120_000)
@@ -102,8 +108,9 @@ class RecorderDeviceTest {
             feed().use { feed ->
                 db.playlistSourceDao().upsert(PlaylistSourceEntity(source, "Recorder test", "M3U_PLAYLIST", "CURATED_PASSTHROUGH", 0))
                 CredentialStore.getInstance(context).setSecrets(source, SourceSecrets(playlistUrl = feed.base + "/playlist.m3u"))
-                db.channelDao().insertBatch(listOf(ChannelEntity(channelId = source, sourceId = source,
-                    streamRef = feed.base + "/live.m3u8", title = "Test sports", bucket = "Sports")))
+                val original = ChannelEntity(channelId = source, sourceId = source, canonicalKey = source,
+                    streamRef = feed.base + "/live.m3u8", title = "Test sports", bucket = "Sports")
+                db.channelDao().insertBatch(listOf(original))
                 RecordingScheduler.add(context, live)
                 withTimeout(30_000) {
                     while (live.media(context) == null) {
@@ -135,6 +142,14 @@ class RecorderDeviceTest {
                     startMs = timed.endMs, endMs = timed.endMs + 8000)
                 scheduled.addAll(listOf(timed, next))
                 scheduled.forEach { RecordingScheduler.add(context, it) }
+                // The old ID is now an unrelated, equally playable station. Only the
+                // alternate source still carries the feed that was booked.
+                db.playlistSourceDao().upsert(PlaylistSourceEntity(alternate, "Alternate", "M3U_PLAYLIST", "CURATED_PASSTHROUGH", 1))
+                CredentialStore.getInstance(context).setSecrets(alternate, SourceSecrets(playlistUrl = feed.base + "/alternate.m3u"))
+                db.channelDao().insertBatch(listOf(
+                    original.copy(canonicalKey = "$source-other", title = "Other", streamRef = feed.base + "/recycled.m3u8"),
+                    original.copy(channelId = alternate, sourceId = alternate, streamRef = feed.base + "/replacement.m3u8"),
+                ))
                 scenario.moveToState(Lifecycle.State.CREATED)
                 withTimeout(45_000) {
                     for (item in scheduled)
@@ -145,6 +160,8 @@ class RecorderDeviceTest {
                     assertEquals(saved.detail, Recording.COMPLETE, saved.status)
                     assertTrue(saved.media(context)!!.length() > 0)
                 }
+                assertTrue("No request for the booked feed", feed.replacementRequests.get() > 0)
+                assertEquals("Tuned a recycled channel ID", 0, feed.recycledRequests.get())
             }
             // The provider is offline. Verify that the actual saved playlist decodes a frame.
             scenario.moveToState(Lifecycle.State.RESUMED)
@@ -204,6 +221,9 @@ class RecorderDeviceTest {
                 cleanup { db.channelDao().deleteBySource(source) }
                 cleanup { db.playlistSourceDao().deleteById(source) }
                 cleanup { CredentialStore.getInstance(context).deleteSecrets(source) }
+                cleanup { db.channelDao().deleteBySource(alternate) }
+                cleanup { db.playlistSourceDao().deleteById(alternate) }
+                cleanup { CredentialStore.getInstance(context).deleteSecrets(alternate) }
                 if (!hadExactAccessBefore) {
                     cleanup {
                         instrument.uiAutomation.executeShellCommand(
