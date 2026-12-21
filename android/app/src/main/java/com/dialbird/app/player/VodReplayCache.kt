@@ -178,45 +178,49 @@ object VodReplayCache {
      * whenever any live playback reader holds an open handle against `SimpleCache`.
      */
     internal class RefCountedCacheDataSource(
-        private val delegate: DataSource,
-        private val onAcquireReader: () -> Unit,
+        private val cached: DataSource.Factory,
+        private val upstream: DataSource.Factory,
+        private val onAcquireReader: () -> Boolean,
         private val onReleaseReader: () -> Unit,
     ) : DataSource {
+        private val listeners = mutableListOf<TransferListener>()
+        private var delegate: DataSource? = null
         private var readerHeld = false
 
         override fun addTransferListener(transferListener: TransferListener) {
-            delegate.addTransferListener(transferListener)
+            listeners += transferListener
+            delegate?.addTransferListener(transferListener)
         }
 
-        override fun open(dataSpec: DataSpec): Long = openInternal { delegate.open(dataSpec) }
+        override fun open(dataSpec: DataSpec): Long = openInternal { it.open(dataSpec) }
 
-        internal fun openInternal(openAction: () -> Long): Long {
-            if (!readerHeld) {
-                onAcquireReader()
-                readerHeld = true
-            }
+        internal fun openInternal(openAction: (DataSource) -> Long): Long {
+            check(delegate == null) { "DataSource already open" }
+            // A seek can reopen the same source after another playlist cleared the cache.
+            readerHeld = onAcquireReader()
             return try {
-                openAction()
+                val source = (if (readerHeld) cached else upstream).createDataSource()
+                delegate = source
+                listeners.forEach(source::addTransferListener)
+                openAction(source)
             } catch (t: Throwable) {
-                if (readerHeld) {
-                    readerHeld = false
-                    onReleaseReader()
-                }
+                runCatching { close() }
                 throw t
             }
         }
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
-            delegate.read(buffer, offset, length)
+            checkNotNull(delegate).read(buffer, offset, length)
 
-        override fun getUri(): Uri? = delegate.uri
+        override fun getUri(): Uri? = delegate?.uri
 
-        override fun getResponseHeaders(): Map<String, List<String>> = delegate.responseHeaders
+        override fun getResponseHeaders(): Map<String, List<String>> = delegate?.responseHeaders.orEmpty()
 
         override fun close() {
             try {
-                delegate.close()
+                delegate?.close()
             } finally {
+                delegate = null
                 if (readerHeld) {
                     readerHeld = false
                     onReleaseReader()
@@ -225,10 +229,10 @@ object VodReplayCache {
         }
     }
 
-    private fun onCacheReaderAcquired() {
-        synchronized(lock) {
-            activeReaders++
-        }
+    private fun tryPinCache(expected: SimpleCache): Boolean = synchronized(lock) {
+        if (cache !== expected || deferredClearContext != null || deferredReleasePending) return@synchronized false
+        activeReaders++
+        true
     }
 
     private fun onCacheReaderReleased() {
@@ -237,10 +241,9 @@ object VodReplayCache {
         synchronized(lock) {
             if (activeReaders > 0) activeReaders--
             if (activeReaders == 0) {
+                // Keep the cache unpinnable until the IO task has actually released it.
                 deferredCtx = deferredClearContext
-                deferredClearContext = null
                 shouldReleaseOnly = deferredCtx == null && deferredReleasePending
-                deferredReleasePending = false
             } else {
                 deferredCtx = null
                 shouldReleaseOnly = false
@@ -306,8 +309,9 @@ object VodReplayCache {
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
         return DataSource.Factory {
             RefCountedCacheDataSource(
-                delegate = cacheFactory.createDataSource(),
-                onAcquireReader = ::onCacheReaderAcquired,
+                cached = cacheFactory,
+                upstream = upstreamFactory,
+                onAcquireReader = { tryPinCache(simpleCache) },
                 onReleaseReader = ::onCacheReaderReleased,
             )
         }

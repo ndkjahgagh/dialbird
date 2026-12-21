@@ -131,8 +131,8 @@ object AndroidArtworkLoaders {
             if (dir.name == activeDirName) return
             if (!dir.exists()) return
             val trash = File(cacheRoot, "jellyfin_image_cache_trash_${stamp}_$idx")
-            val target = if (dir.renameTo(trash)) trash else dir
-            targets[target.name] = target
+            // Never hand an unrotated directory to the asynchronous delete loop.
+            if (dir.renameTo(trash)) targets[trash.name] = trash
         }
         var idx = 0
         if (retiredDir != null && retiredDir.name != activeDirName) {
@@ -162,14 +162,19 @@ object AndroidArtworkLoaders {
         activeDirName: String? = null,
     ): Job {
         val prev = pendingJellyfinCacheCleanup
+        val scheduledEntry = jellyfinLoaderEntry
         val job = diskCleanupScope.launch {
             prev?.join()
-            val effectiveActive = activeDirName ?: jellyfinLoaderEntry?.cacheDir?.name
-            val retiredTargets = collectRetiredJellyfinCacheDirs(
-                cacheRoot = appCtx.cacheDir,
-                retiredDir = retiredDir,
-                activeDirName = effectiveActive,
-            )
+            val retiredTargets = synchronized(jellyfinLoaderLock) {
+                // A newer account schedules its own purge. Keep selection and rotation
+                // under the same lock as loader creation, then remove trash outside it.
+                if (scheduledEntry !== jellyfinLoaderEntry) return@launch
+                collectRetiredJellyfinCacheDirs(
+                    cacheRoot = appCtx.cacheDir,
+                    retiredDir = retiredDir,
+                    activeDirName = scheduledEntry?.cacheDir?.name ?: activeDirName,
+                )
+            }
             for (target in retiredTargets) {
                 if (target.name == jellyfinLoaderEntry?.cacheDir?.name) continue
                 if (target.exists()) {

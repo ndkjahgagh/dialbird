@@ -17,6 +17,20 @@ import com.dialbird.app.R
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.recording.StreamCapacity
 
+/** Count only consecutive samples with a selected video track and enough buffered media. */
+internal class TileStartupWindow(private val startedMs: Long, private val timeoutMs: Long) {
+    enum class Action { RECHECK, STOP, ESCALATE }
+    private var readySinceMs: Long? = null
+
+    fun poll(nowMs: Long, ready: Boolean): Action {
+        if (!ready) readySinceMs = null
+        if (ready && readySinceMs == null) readySinceMs = nowMs
+        if (ready && nowMs - checkNotNull(readySinceMs) >= timeoutMs) return Action.ESCALATE
+        if (nowMs - startedMs >= 60_000L + timeoutMs) return Action.STOP
+        return Action.RECHECK
+    }
+}
+
 /** Estimates encoded frame cadence when the decoder omits the declared format rate. */
 internal class PresentationFrameRateEstimator {
     private val intervalsUs = LongArray(48)
@@ -387,7 +401,7 @@ internal object SlotWatchdogController {
     }
 
     /**
-     * `M128`: One-shot watchdog for Multi-View tiles stuck in `STATE_BUFFERING` with buffered
+     * `M128`: Bounded watchdog for Multi-View tiles stuck in `STATE_BUFFERING` with buffered
      * video data and no rendered first frame (e.g., a silently wedged HW decoder after `prepare()`
      * or `rebindTileOutput()`), escalating to software decoding instead of spinning for 10 minutes.
      */
@@ -406,26 +420,34 @@ internal object SlotWatchdogController {
         slot.tileNoFrameRunnable?.let { mainHandler.removeCallbacks(it) }
         val index = slot.slotIndex
         val gen = slot.prepGen
-        val check = Runnable {
-            slot.tileNoFrameRunnable = null
-            if (isPoolReleased() || !isSlotCurrent(index, slot) || slot.released || slot.prepGen != gen) return@Runnable
-            val player = slot.player
-            if (!player.playWhenReady ||
-                player.playbackState != Player.STATE_BUFFERING ||
-                slot.firstFrameRendered ||
-                !player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) ||
-                player.totalBufferedDuration < 1_000L
-            ) {
-                return@Runnable
-            }
-            if (!onEscalateTileToSoftwareDecoder(slot)) {
-                val message = AppLocaleContext.wrap(context).getString(R.string.err_channel_could_not_play)
-                onStopStreamPreserveItems(slot)
-                onStreamUnavailable(index, PlaybackErrorCode.UNAVAILABLE, message)
+        val interval = timeoutMs.coerceIn(1L, 1_000L)
+        val window = TileStartupWindow(SystemClock.elapsedRealtime(), timeoutMs)
+        val check = object : Runnable {
+            override fun run() {
+                if (slot.tileNoFrameRunnable !== this) return
+                slot.tileNoFrameRunnable = null
+                if (isPoolReleased() || !isSlotCurrent(index, slot) || slot.released ||
+                    !slot.isMultiViewMode || slot.prepGen != gen || slot.firstFrameRendered) return
+                val player = slot.player
+                if (!player.playWhenReady || player.playbackState != Player.STATE_BUFFERING) return
+                val ready = player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) &&
+                    player.totalBufferedDuration >= 1_000L
+                when (window.poll(SystemClock.elapsedRealtime(), ready)) {
+                    TileStartupWindow.Action.STOP -> return
+                    TileStartupWindow.Action.RECHECK -> {
+                        slot.tileNoFrameRunnable = this
+                        mainHandler.postDelayed(this, interval)
+                    }
+                    TileStartupWindow.Action.ESCALATE -> if (!onEscalateTileToSoftwareDecoder(slot)) {
+                        val message = AppLocaleContext.wrap(context).getString(R.string.err_channel_could_not_play)
+                        onStopStreamPreserveItems(slot)
+                        onStreamUnavailable(index, PlaybackErrorCode.UNAVAILABLE, message)
+                    }
+                }
             }
         }
         slot.tileNoFrameRunnable = check
-        mainHandler.postDelayed(check, timeoutMs)
+        mainHandler.postDelayed(check, interval)
     }
 
     fun scheduleBlackScreenWatchdog(

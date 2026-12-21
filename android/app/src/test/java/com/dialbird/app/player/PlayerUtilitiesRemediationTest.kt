@@ -314,6 +314,19 @@ class PlayerUtilitiesRemediationTest {
     // -------------------------------------------------------------------------
 
     @Test
+    fun delayedVideoSelectionGetsAFullStallWindowAndStarvationNeverTriggersFallback() {
+        val delayed = TileStartupWindow(0L, 8_000L)
+        assertEquals(TileStartupWindow.Action.RECHECK, delayed.poll(8_000L, false))
+        assertEquals(TileStartupWindow.Action.RECHECK, delayed.poll(9_000L, true))
+        assertEquals(TileStartupWindow.Action.RECHECK, delayed.poll(15_000L, false))
+        assertEquals(TileStartupWindow.Action.RECHECK, delayed.poll(16_000L, true))
+        assertEquals(TileStartupWindow.Action.RECHECK, delayed.poll(23_999L, true))
+        assertEquals(TileStartupWindow.Action.ESCALATE, delayed.poll(24_000L, true))
+        val starved = TileStartupWindow(0L, 8_000L)
+        assertEquals(TileStartupWindow.Action.STOP, starved.poll(68_000L, false))
+    }
+
+    @Test
     fun vodReplayCacheDefersReleaseAndWipeUntilAllActiveReadersClose() {
         val coordinator = VodReplayCache.ActiveCacheLifecycleCoordinator()
         assertEquals(
@@ -336,13 +349,15 @@ class PlayerUtilitiesRemediationTest {
             }
         }
         val reader1 = VodReplayCache.RefCountedCacheDataSource(
-            delegate = okDelegate,
-            onAcquireReader = coordinator::onReaderOpened,
+            cached = DataSource.Factory { okDelegate },
+            upstream = DataSource.Factory { error("unexpected fallback") },
+            onAcquireReader = { coordinator.onReaderOpened(); true },
             onReleaseReader = { coordinator.onReaderClosed() },
         )
         val reader2 = VodReplayCache.RefCountedCacheDataSource(
-            delegate = okDelegate,
-            onAcquireReader = coordinator::onReaderOpened,
+            cached = DataSource.Factory { okDelegate },
+            upstream = DataSource.Factory { error("unexpected fallback") },
+            onAcquireReader = { coordinator.onReaderOpened(); true },
             onReleaseReader = { /* tracked explicitly below */ },
         )
 
@@ -371,8 +386,9 @@ class PlayerUtilitiesRemediationTest {
 
         // Failed open() must roll back reader refcount cleanly (never leak active reader count).
         val failingReader = VodReplayCache.RefCountedCacheDataSource(
-            delegate = okDelegate,
-            onAcquireReader = coordinator::onReaderOpened,
+            cached = DataSource.Factory { okDelegate },
+            upstream = DataSource.Factory { error("unexpected fallback") },
+            onAcquireReader = { coordinator.onReaderOpened(); true },
             onReleaseReader = { coordinator.onReaderClosed() },
         )
         val err = runCatching {
@@ -381,7 +397,24 @@ class PlayerUtilitiesRemediationTest {
         assertTrue(err is IOException)
         assertEquals(0, coordinator.activeReaderCount())
         assertEquals(2, openCount)
-        assertEquals(1, closeCount)
+        assertEquals(2, closeCount)
+
+        var cacheAlive = true
+        var releases = 0
+        var upstreamReads = 0
+        val survivingReader = VodReplayCache.RefCountedCacheDataSource(
+            cached = DataSource.Factory { check(cacheAlive); okDelegate },
+            upstream = DataSource.Factory { upstreamReads++; okDelegate },
+            onAcquireReader = { cacheAlive },
+            onReleaseReader = { releases++ },
+        )
+        survivingReader.openInternal { 10L }
+        survivingReader.close()
+        cacheAlive = false
+        survivingReader.openInternal { 7L }
+        survivingReader.close()
+        assertEquals(1, upstreamReads)
+        assertEquals(1, releases)
     }
 
     @Test
