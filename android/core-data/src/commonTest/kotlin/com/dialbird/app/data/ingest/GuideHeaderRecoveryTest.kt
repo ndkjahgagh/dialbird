@@ -29,6 +29,11 @@ class GuideHeaderRecoveryTest {
 
     @Test
     fun interruptedGzipHeaderClosesThePreparedSource() {
+        // Exercise an eager JVM header read and a later read during charset detection.
+        for (length in listOf(6, 10)) verifyInterruptedRead(length)
+    }
+
+    private fun verifyInterruptedRead(headerLength: Int) {
         var sent = false
         var closed = false
         val source = object : Source {
@@ -37,8 +42,8 @@ class GuideHeaderRecoveryTest {
             override fun read(sink: Buffer, byteCount: Long): Long {
                 if (sent) throw IOException("interrupted header")
                 sent = true
-                sink.write(byteArrayOf(0x1f, 0x8b.toByte(), 8, 0, 0, 0))
-                return 6
+                sink.write(byteArrayOf(0x1f, 0x8b.toByte(), 8, 0, 0, 0, 0, 0, 0, 0), 0, headerLength)
+                return headerLength.toLong()
             }
         }
         assertFailsWith<IOException> {

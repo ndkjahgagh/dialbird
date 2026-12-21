@@ -231,10 +231,16 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                 byteAt(0) == 0xFD && byteAt(1) == 0x37 && byteAt(2) == 0x7A &&
                 byteAt(3) == 0x58 && byteAt(4) == 0x5A && byteAt(5) == 0x00
             val countingCompressed = if (isGzip || isXz) CountingSource(source) else null
-            val rawEffective: BufferedSource = when {
-                isGzip -> wrapGzipBufferedSource(countingCompressed!!.buffer())
-                isXz -> wrapXzBufferedSource(countingCompressed!!.buffer())
-                else -> source
+            val rawEffective: BufferedSource = try {
+                when {
+                    isGzip -> wrapGzipBufferedSource(countingCompressed!!.buffer())
+                    isXz -> wrapXzBufferedSource(countingCompressed!!.buffer())
+                    else -> source
+                }
+            } catch (failure: Throwable) {
+                // JVM codecs may read the entire header during construction.
+                runCatching { source.close() }
+                throw failure
             }
             val effective = BoundedBufferedSource(
                 delegate = rawEffective,
