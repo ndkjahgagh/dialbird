@@ -51,8 +51,21 @@ class DesktopPlatformPaths internal constructor(
         get() = File(rootDir, if (os == DesktopOs.WINDOWS) "companion-clients.dpapi.json" else "companion-clients.vault.json")
     // M56: For packaged MSIX installs, default recordings and downloads live under Videos\Dialbird
     // instead of package LocalState so uninstall or Apps > Reset never deletes user media.
+    val usesPackagedMediaDefaults: Boolean get() = isPackaged && defaultUserMediaBaseDir != null
     val recordingsDir: File get() = File(defaultUserMediaBaseDir ?: rootDir, "Recordings")
     val downloadsDir: File get() = File(defaultUserMediaBaseDir ?: rootDir, "Downloads")
+
+    // Older MSIX releases saved absolute paths under LocalState. Keep those two directories
+    // readable for existing rows without making them destinations or trusting redirected folders.
+    fun legacyMediaDirsForPlayback(): List<File> {
+        if (!usesPackagedMediaDefaults) return emptyList()
+        return listOf(rootDir.resolve("Recordings"), rootDir.resolve("Downloads")).filter { dir ->
+            runCatching {
+                dir.isDirectory && dir.toPath().toRealPath() == rootDir.toPath().toRealPath().resolve(dir.name)
+            }.getOrDefault(false)
+        }
+    }
+
     val cacheDir: File get() = File(rootDir, "Cache")
     val backupsDir: File get() = File(rootDir, "Backups")
     val dvrLogsDir: File get() = File(rootDir, "DvrLogs")

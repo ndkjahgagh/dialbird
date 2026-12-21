@@ -488,10 +488,20 @@ class DesktopCredentialStore internal constructor(
             return storeRes.exitCode == 0 && !storeRes.timedOut && storeRes.spawnError == null && !hasErrorOutput
         }
 
+        // security -i can report success even when the interactive command failed.
+        private fun keychainContains(expected: ByteArray): Boolean {
+            val readBack = lookupKey() as? VaultKeyLookupResult.Found ?: return false
+            return try {
+                readBack.key.contentEquals(expected)
+            } finally {
+                readBack.key.fill(0)
+            }
+        }
+
         private fun migrateFallbackKeyIfPossible(existingFallback: ByteArray) {
             val b64 = Base64.getEncoder().encodeToString(existingFallback)
             val storeRes = storeInKeychainViaStdin(b64)
-            if (isKeychainStoreSuccess(storeRes)) {
+            if (isKeychainStoreSuccess(storeRes) && keychainContains(existingFallback)) {
                 securelyDeleteFallbackKeyFile(fallbackKeyFile)
             }
         }
@@ -523,6 +533,10 @@ class DesktopCredentialStore internal constructor(
                 val isDuplicate = storeRes.exitCode == MACOS_ERR_SEC_DUPLICATE_ITEM ||
                     storeRes.stderr.contains("already exists", ignoreCase = true)
                 if (isKeychainStoreSuccess(storeRes) && !isDuplicate) {
+                    if (!keychainContains(key)) {
+                        key.fill(0)
+                        throw IllegalStateException("Could not verify the new vault key in macOS Keychain")
+                    }
                     key
                 } else if (isDuplicate) {
                     key.fill(0)

@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.agent
 
+import com.dialbird.app.data.desktop.DesktopPlatformPaths
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import java.io.File
 import java.util.Locale
@@ -230,7 +231,11 @@ object DesktopDvrAgentLauncher {
         // the parent app's /lib/app entry on LD_LIBRARY_PATH causes sibling native launchers to pass
         // application options (like --data-dir) straight to the JVM and abort before main().
         env.remove("_JPACKAGE_LAUNCHER")
-        env[com.dialbird.app.data.desktop.DesktopPlatformPaths.ENV_DATA_DIR] = paths.rootDir.absolutePath
+        if (paths.asDesktopPaths().usesPackagedMediaDefaults) {
+            env.remove(DesktopPlatformPaths.ENV_DATA_DIR)
+        } else {
+            env[DesktopPlatformPaths.ENV_DATA_DIR] = paths.rootDir.absolutePath
+        }
         if (isLinux) {
             val rawLd = env["LD_LIBRARY_PATH"]
             if (!rawLd.isNullOrBlank()) {

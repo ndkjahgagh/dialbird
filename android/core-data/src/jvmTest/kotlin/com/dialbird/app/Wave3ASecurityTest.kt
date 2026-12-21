@@ -492,6 +492,8 @@ class Wave3ASecurityTest {
                         macLookupResult
                     } else {
                         macStoreCalls.add(cmd)
+                        val stored = checkNotNull(stdinText).substringAfter(" -w \"").substringBefore('"')
+                        macLookupResult = DesktopCredentialStore.VaultCommandResult(0, stored, "")
                         DesktopCredentialStore.VaultCommandResult(exitCode = 0, stdout = "", stderr = "")
                     }
                 }
@@ -523,6 +525,7 @@ class Wave3ASecurityTest {
 
             // Subsequent cold read with NotFound while secretsFile ALREADY exists -> FAILS CLOSED (never clobbers or creates new key!)
             macStoreCalls.clear()
+            macLookupResult = DesktopCredentialStore.VaultCommandResult(44, "", "not found")
             val coldMacStore = DesktopCredentialStore(secretsFile, DesktopOs.MACOS, macProvider)
             assertFailsWith<IllegalStateException> { coldMacStore.getSecrets("s1") }
             assertFailsWith<IllegalStateException> { macStore.setSecrets("s1", SourceSecrets(xtreamPassword = "pw2")) }

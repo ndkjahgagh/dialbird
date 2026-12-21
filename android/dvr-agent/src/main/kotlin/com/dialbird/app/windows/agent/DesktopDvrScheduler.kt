@@ -124,6 +124,9 @@ interface DesktopDvrScheduler {
     /** M182: True when running as a packaged MSIX install whose out-of-package tasks should be horizon-bounded. */
     fun isPackagedInstall(): Boolean = false
 
+    /** Changes when an unchanged schedule needs a different agent command line. */
+    fun scheduleCommandVersion(): String = ""
+
     /**
      * P58: Optional batch install hook (used by [LinuxSystemdScheduler] to write all changed unit
      * files first and issue a single `daemon-reload` + `enable`). Returns `null` to fall back to
@@ -281,7 +284,8 @@ interface DesktopDvrScheduler {
         wakeToRun: Boolean,
         allowLoopback: Boolean,
     ): String {
-        val raw = "$taskName|$startMs|${endMs ?: -1L}|$wakeToRun|$allowLoopback"
+        val commandVersion = scheduleCommandVersion()
+        val raw = "$taskName|$startMs|${endMs ?: -1L}|$wakeToRun|$allowLoopback$commandVersion"
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
         return digest.take(8).joinToString("") { "%02x".format(it) }
     }

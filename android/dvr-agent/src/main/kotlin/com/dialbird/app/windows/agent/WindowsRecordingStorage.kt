@@ -784,6 +784,16 @@ object WindowsRecordingStorage {
             val found = collectPlayableFilesInDir(dir)
             if (found.isNotEmpty()) return found
         }
+        // Pre-upgrade recordings without a stored URI can still be played. Do not extend
+        // candidateRecordingDirs for this fallback, since deletion also uses that list.
+        if (recording.safDocumentUri.isNullOrBlank() && paths.asDesktopPaths().usesPackagedMediaDefaults) {
+            val legacy = paths.asDesktopPaths().legacyMediaDirsForPlayback().firstOrNull { it.name == "Recordings" }
+            val safeId = sanitizeRecordingId(recording.id)
+            if (legacy != null && isValidSafeId(safeId)) {
+                val dir = legacy.resolve(safeId)
+                if (isVerifiedPerRecordingDir(dir, recording, roots)) return collectPlayableFilesInDir(dir)
+            }
+        }
         return emptyList()
     }
 

@@ -16,9 +16,12 @@ import com.dialbird.app.recording.ScheduledWindowTrim
 import com.dialbird.app.vm.core.DvrScheduleUnavailableException
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -45,6 +48,57 @@ import java.util.concurrent.atomic.AtomicLong
  * `VP2-OPS-07`, `VP2-OPS-08`, `VP2-OPS-11`).
  */
 class DvrExecutorAndSchedulerRegressionTest {
+
+    @Test
+    fun timedOutRecoveryAndCaptureRetainDatabaseUntilBothFinishAndRequestRecovery() = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-daemon-recovery-").toFile()
+        val marker = dir.resolve("daemon/recovery.pending")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val releaseRecovery = CompletableDeferred<Unit>()
+        val releaseCapture = CompletableDeferred<Unit>()
+        fun finalizer(gate: CompletableDeferred<Unit>) = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                withContext(NonCancellable) { gate.await() }
+            }
+        }
+        val recovery = finalizer(releaseRecovery)
+        val capture = finalizer(releaseCapture)
+        try {
+            val unfinished = DvrAgentRunner.stopActiveCapturesAndDrainJobs(
+                stopCaptures = {},
+                recoverJob = recovery,
+                activeJobsProvider = { if (capture.isActive) listOf(capture) else emptyList() },
+                cancelScope = { scope.cancel() },
+                graceBeforeCancelMs = 10,
+                graceAfterCancelMs = 10,
+            )
+            assertEquals(setOf(recovery, capture), unfinished.toSet())
+            val closes = AtomicLong()
+            DvrAgentRunner.finishDaemonShutdown(unfinished, marker) { closes.incrementAndGet() }
+            assertTrue(marker.isFile)
+            releaseCapture.complete(Unit)
+            capture.join()
+            assertEquals(0L, closes.get())
+            releaseRecovery.complete(Unit)
+            recovery.join()
+            assertEquals(1L, closes.get())
+
+            val cancelled = runCatching {
+                DvrAgentRunner.recoverDaemonSession(marker) { throw kotlinx.coroutines.CancellationException() }
+            }
+            assertTrue(cancelled.isFailure)
+            assertTrue(marker.isFile)
+            DvrAgentRunner.recoverDaemonSession(marker) {}
+            assertFalse(marker.exists())
+        } finally {
+            releaseCapture.complete(Unit)
+            releaseRecovery.complete(Unit)
+            scope.cancel()
+            dir.deleteRecursively()
+        }
+    }
 
     @Test
     fun vp1Ops03StopActiveCapturesAndDrainJobsStopsBeforeJoiningAndAllowsFinalization() {

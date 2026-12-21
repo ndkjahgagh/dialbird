@@ -72,10 +72,9 @@ fun main(args: Array<String>) {
     }
 
     val detectedDesktop = DesktopPlatformPaths.detect(dataDir)
-    val detectedPaths = WindowsPlatformPaths.detect(detectedDesktop.rootDir)
+    val detectedPaths = WindowsPlatformPaths.fromDesktopPaths(detectedDesktop)
     val dirError = runCatching {
         detectedDesktop.ensureDirectories()
-        detectedPaths.ensureDirectories()
     }.exceptionOrNull()
 
     if (isProbe) {

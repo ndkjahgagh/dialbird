@@ -1,15 +1,78 @@
 package com.dialbird.app.windows.agent
 
+import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.desktop.DesktopOs
+import com.dialbird.app.data.desktop.DesktopPlatformPaths
 import com.dialbird.app.data.desktop.detectDesktopOs
 import com.dialbird.app.data.windows.WindowsPlatformPaths
+import com.dialbird.app.recording.Recording
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.nio.file.Files
 
 class WindowsPlatformPathsTest {
+    @Test
+    fun packagedDaemonAndScheduledLaunchesKeepVideosUnlessUserChoseAnOverride() {
+        val tempDir = Files.createTempDirectory("dialbird-packaged-launch-").toFile()
+        try {
+            val root = tempDir.resolve("LocalState/Dialbird")
+            val videos = tempDir.resolve("Videos/Dialbird")
+            // Simulate package identity outside Windows without querying a real package or profile.
+            val constructor = DesktopPlatformPaths::class.java.getDeclaredConstructor(
+                DesktopOs::class.java, Boolean::class.javaPrimitiveType, String::class.java,
+                String::class.java, File::class.java, File::class.java,
+            )
+            fun packaged(mediaBase: File?) = WindowsPlatformPaths.fromDesktopPaths(
+                constructor.newInstance(DesktopOs.WINDOWS, true, "test-package", "test-family", root, mediaBase),
+            )
+            val paths = packaged(videos)
+            val daemon = DvrAgentRunner.resolveDaemonPaths(paths)
+            assertSame(paths.asDesktopPaths(), daemon.desktop)
+            assertEquals(root.resolve("dialbird.db"), daemon.windows.databaseFile)
+            assertEquals(videos.resolve("Recordings"), daemon.windows.recordingsDir)
+            assertEquals(videos.resolve("Downloads"), daemon.windows.downloadsDir)
+            assertFalse(root.resolve("Recordings").exists())
+            assertFalse(root.resolve("Downloads").exists())
+
+            val scheduled = WindowsTaskScheduler(paths)
+            val launch = scheduled.resolveAgentCommand()
+            assertTrue(launch.baseArguments.isEmpty())
+            assertEquals("--record demo", scheduled.buildRecordingArguments(launch, "demo", false))
+            val env = mutableMapOf(DesktopPlatformPaths.ENV_DATA_DIR to "stale")
+            DesktopDvrAgentLauncher.sanitizeChildEnvironment(env, paths, isLinux = false)
+            assertFalse(DesktopPlatformPaths.ENV_DATA_DIR in env)
+
+            // Even an override equal to the auto-detected root is a user's explicit choice.
+            val custom = packaged(null)
+            val customScheduler = WindowsTaskScheduler(custom)
+            val args = customScheduler.resolveAgentCommand().baseArguments + "--daemon"
+            assertEquals(root, DvrAgentRunner.parseCliArgs(args.toTypedArray())?.dataDir)
+            assertTrue(customScheduler.scheduleCommandVersion() != scheduled.scheduleCommandVersion())
+            DesktopDvrAgentLauncher.sanitizeChildEnvironment(env, custom, isLinux = false)
+            assertEquals(root.absolutePath, env[DesktopPlatformPaths.ENV_DATA_DIR])
+            assertEquals(root.resolve("Recordings"), custom.recordingsDir)
+
+            val previous = root.resolve("Recordings/demo/part.ts")
+            previous.parentFile.mkdirs()
+            previous.writeBytes(ByteArray(188))
+            root.resolve("Downloads").mkdirs()
+            assertEquals(listOf(root.resolve("Recordings"), root.resolve("Downloads")), daemon.desktop.legacyMediaDirsForPlayback())
+            val row = Recording(
+                id = "demo", channelId = "c", sourceId = "s", channelTitle = "Demo", groupKey = "g",
+                feedKey = "f", title = "Sample", startMs = 1, endMs = 2, status = Recording.COMPLETE,
+            )
+            val prefs = InMemoryPreferencesStore()
+            assertEquals(listOf(previous), WindowsRecordingStorage.resolveLocalPlayableFiles(row, paths, prefs))
+            assertEquals(videos.resolve("Recordings/demo"), WindowsRecordingStorage.resolveRecordingDir(row, paths, prefs))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
     @Test
     fun resolvesUnvirtualizedPathsDeterministically() {
         val tempDir = Files.createTempDirectory("dialbird-win-paths-").toFile()

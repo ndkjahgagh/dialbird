@@ -125,13 +125,15 @@ class DesktopVaultAndPlatformRemediationTest {
         assertTrue(recordedCommands.all { it.firstOrNull() == "/usr/bin/security" }, "must invoke absolute /usr/bin/security: $recordedCommands")
         assertTrue(fallbackKeyFile.exists(), "fallback .key must remain when Keychain migration fails")
 
-        // Case 2: Keychain store succeeds -> legacy .key must be securely deleted.
+        // Case 2: both the store and the independent Keychain read-back succeed.
         val okRunner = object : DesktopCredentialStore.VaultCommandRunner {
-            override fun run(cmd: List<String>, stdinText: String?): DesktopCredentialStore.VaultCommandResult = when {
-                cmd.getOrNull(1) == "find-generic-password" ->
-                    DesktopCredentialStore.VaultCommandResult(exitCode = 44, stdout = "", stderr = "", timedOut = false, spawnError = null)
-                else ->
-                    DesktopCredentialStore.VaultCommandResult(exitCode = 0, stdout = "", stderr = "", timedOut = false, spawnError = null)
+            var stored: String? = null
+            override fun run(cmd: List<String>, stdinText: String?): DesktopCredentialStore.VaultCommandResult {
+                if (cmd.getOrNull(1) == "find-generic-password") {
+                    return DesktopCredentialStore.VaultCommandResult(if (stored == null) 44 else 0, stored.orEmpty(), "")
+                }
+                stored = checkNotNull(stdinText).substringAfter(" -w \"").substringBefore('"')
+                return DesktopCredentialStore.VaultCommandResult(0, "", "")
             }
         }
         val providerOk = DesktopCredentialStore.MacOsKeychainKeyProvider(
@@ -140,6 +142,43 @@ class DesktopVaultAndPlatformRemediationTest {
         )
         assertContentEquals(legacyKey, providerOk.readExistingKey())
         assertFalse(fallbackKeyFile.exists(), "fallback .key must be deleted once migrated into Keychain")
+        assertContentEquals(legacyKey, DesktopCredentialStore.MacOsKeychainKeyProvider(fallbackKeyFile, okRunner).readExistingKey())
+    }
+
+    @Test
+    fun macOsKeychainSilentStoreFailurePreservesLegacyKeyAndBlocksUnverifiedFirstUse() {
+        val dir = tempDir("dialbird-keychain-readback-")
+        val key = ByteArray(32) { it.toByte() }
+        val encoded = Base64.getEncoder().encodeToString(key)
+        val other = Base64.getEncoder().encodeToString(ByteArray(32) { 42 })
+        val missing = DesktopCredentialStore.VaultCommandResult(44, "", "")
+        for (readBack in listOf(
+            missing,
+            DesktopCredentialStore.VaultCommandResult(0, other, ""),
+            DesktopCredentialStore.VaultCommandResult(0, "malformed", ""),
+            DesktopCredentialStore.VaultCommandResult(51, "", "locked"),
+            DesktopCredentialStore.VaultCommandResult(null, "", "", timedOut = true),
+        )) {
+            fun provider(file: File) = DesktopCredentialStore.MacOsKeychainKeyProvider(
+                file,
+                object : DesktopCredentialStore.VaultCommandRunner {
+                    var wrote = false
+                    override fun run(cmd: List<String>, stdinText: String?): DesktopCredentialStore.VaultCommandResult {
+                        if (cmd[1] == "find-generic-password") return if (wrote) readBack else missing
+                        wrote = true
+                        return DesktopCredentialStore.VaultCommandResult(0, "", "")
+                    }
+                },
+            )
+            val fallback = File(dir, ".legacy.key").apply { writeText(encoded) }
+            assertContentEquals(key, provider(fallback).readExistingKey())
+            assertEquals(encoded, fallback.readText())
+            assertContentEquals(key, provider(fallback).createKeyOnFirstUse())
+            assertEquals(encoded, fallback.readText())
+            val fresh = File(dir, ".fresh.key")
+            assertFailsWith<IllegalStateException> { provider(fresh).createKeyOnFirstUse() }
+            assertFalse(fresh.exists())
+        }
     }
 
     @Test

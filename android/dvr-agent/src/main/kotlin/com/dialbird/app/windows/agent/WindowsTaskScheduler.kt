@@ -38,6 +38,10 @@ class WindowsTaskScheduler(
 
     override fun isPackagedInstall(): Boolean = paths.isPackaged
 
+    // Re-register cached MSIX tasks that previously passed LocalState as an override.
+    override fun scheduleCommandVersion(): String =
+        if (paths.asDesktopPaths().usesPackagedMediaDefaults) "|msix-default-media" else ""
+
     override fun recordingTaskName(recordingId: String, prefix: String): String {
         require(isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
         require(VALID_PREFIX_RE.matches(prefix)) { "Invalid task prefix: $prefix" }
@@ -63,6 +67,8 @@ class WindowsTaskScheduler(
     }
 
     private fun dataDirArgs(): List<String> {
+        // Let the MSIX alias resolve its own LocalState and Videos folders. Forward only real overrides.
+        if (paths.asDesktopPaths().usesPackagedMediaDefaults) return emptyList()
         val abs = paths.rootDir.absolutePath
         return if (abs.any { it.code > 127 }) {
             listOf("--data-dir-b64", com.dialbird.app.data.desktop.DesktopPlatformPaths.encodeDataDirArgBase64(abs))

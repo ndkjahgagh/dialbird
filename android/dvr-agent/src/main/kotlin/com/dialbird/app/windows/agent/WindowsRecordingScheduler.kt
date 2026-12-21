@@ -31,6 +31,7 @@ import com.dialbird.app.vm.core.PendingNasManifestRemoval
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -62,7 +63,8 @@ class WindowsRecordingScheduler(
 ) : DvrPlatform, Closeable {
 
     private val deletingIds = ConcurrentHashMap.newKeySet<String>()
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal val schedulerJob: Job = SupervisorJob()
+    private val ioScope = CoroutineScope(schedulerJob + Dispatchers.IO)
 
     override fun close() {
         ioScope.cancel()

@@ -6,9 +6,7 @@ import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.desktop.DesktopDiagnosticsLogging
-import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.DesktopPlatformPaths
-import com.dialbird.app.data.desktop.detectDesktopOs
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import kotlinx.coroutines.CancellationException
@@ -18,8 +16,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -34,6 +35,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.system.exitProcess
 
@@ -71,6 +73,10 @@ fun main(args: Array<String>) {
 
 object DvrAgentRunner {
     const val AGENT_VERSION = DialbirdBuildConstants.VERSION_NAME
+    private const val STOP_GRACE_MS = 5_000L
+    private const val FINALIZE_GRACE_MS = 2_000L
+    // Companion.close can also wait two seconds for each of its two worker pools.
+    private const val HOOK_WAIT_MS = STOP_GRACE_MS + FINALIZE_GRACE_MS + 4_000L + 1_000L
     private val probeJson = Json {
         prettyPrint = false
         encodeDefaults = true
@@ -198,7 +204,7 @@ object DvrAgentRunner {
         }
 
         val detectedDesktop = DesktopPlatformPaths.detect(parsed.dataDir ?: defaultDataDir)
-        val detectedPaths = WindowsPlatformPaths.detect(detectedDesktop.rootDir)
+        val detectedPaths = WindowsPlatformPaths.fromDesktopPaths(detectedDesktop)
         if (parsed.mode == AgentCliMode.DAEMON && daemonStarter == null) {
             if (!detectedPaths.prefsFile.isFile ||
                 !ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(WindowsPreferencesStore(detectedPaths))
@@ -209,7 +215,6 @@ object DvrAgentRunner {
         }
         val dirErr = runCatching {
             detectedDesktop.ensureDirectories()
-            detectedPaths.ensureDirectories()
         }.exceptionOrNull()
         if (dirErr != null) {
             val msg = dirErr.message ?: dirErr.javaClass.simpleName
@@ -512,15 +517,7 @@ object DvrAgentRunner {
     internal class DaemonPaths(val desktop: DesktopPlatformPaths, val windows: WindowsPlatformPaths)
 
     internal fun resolveDaemonPaths(paths: WindowsPlatformPaths): DaemonPaths {
-        val desktopOs = detectDesktopOs()
-        val desktopPaths = DesktopPlatformPaths.detect(paths.rootDir, osOverride = desktopOs).ensureDirectories()
-        val effectivePaths = if (desktopOs == DesktopOs.WINDOWS) {
-            paths
-        } else {
-            // Keep rootDir aligned with cross-OS DesktopPlatformPaths (never invoking Windows-only DPAPI directly).
-            WindowsPlatformPaths.detect(desktopPaths.rootDir).ensureDirectories()
-        }
-        return DaemonPaths(desktopPaths, effectivePaths)
+        return DaemonPaths(paths.asDesktopPaths().ensureDirectories(), paths)
     }
 
     /** Runs the daemon under [daemonLock] (taken by [runCli] before logging), which it releases on every exit path. */
@@ -548,8 +545,10 @@ object DvrAgentRunner {
         val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
             System.err.println("DvrAgent daemon coroutine error: ${throwable.message}")
         }
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+        val daemonJob = SupervisorJob()
+        val scope = CoroutineScope(daemonJob + Dispatchers.IO + exceptionHandler)
         val daemonDb = DialbirdDatabase.buildJvmDatabase(effectivePaths.databaseFile)
+        val pendingRecovery = File(DesktopDvrAgentLauncher.daemonStateDir(effectivePaths), "recovery.pending")
 
         val handles = try {
             startDaemonSession(
@@ -579,10 +578,12 @@ object DvrAgentRunner {
                     }
                 },
                 recoverAction = {
-                    executor.recoverInterruptedAndReschedule(
-                        showToast = false,
-                        dbOverride = daemonDb,
-                    )
+                    recoverDaemonSession(pendingRecovery) {
+                        executor.recoverInterruptedAndReschedule(
+                            showToast = false,
+                            dbOverride = daemonDb,
+                        )
+                    }
                 },
             )
         } catch (t: Throwable) {
@@ -622,7 +623,6 @@ object DvrAgentRunner {
         com.dialbird.app.data.ingest.SyncRepository.hasRunningRecordingsHook = {
             hasRunningDvrCaptures(effectivePaths, inFlight)
         }
-        val activeJobs = ConcurrentHashMap<String, Job>()
         val shuttingDown = AtomicBoolean(false)
         val stopLatch = CountDownLatch(1)
         val mainCleanedUpLatch = CountDownLatch(1)
@@ -632,7 +632,7 @@ object DvrAgentRunner {
             runCatching { executor.stopAllActiveCaptures() }
             runCatching { WindowsDvrExecutor.shutdownAllActiveCaptures() }
             stopLatch.countDown()
-            runCatching { mainCleanedUpLatch.await(6_000L, TimeUnit.MILLISECONDS) }
+            runCatching { mainCleanedUpLatch.await(HOOK_WAIT_MS, TimeUnit.MILLISECONDS) }
         }, "dialbird-dvr-agent-shutdown")
         var hookRegistered = false
         var pollJob: Job? = null
@@ -679,7 +679,7 @@ object DvrAgentRunner {
                         for (id in dueIds) {
                             if (shuttingDown.get()) break
                             if (inFlight.add(id)) {
-                                val job = scope.launch {
+                                scope.launch {
                                     try {
                                         val res = executor.executeRecording(
                                             recordingId = id,
@@ -699,8 +699,6 @@ object DvrAgentRunner {
                                         inFlight.remove(id)
                                     }
                                 }
-                                activeJobs[id] = job
-                                job.invokeOnCompletion { activeJobs.remove(id, job) }
                             }
                         }
                     } catch (c: CancellationException) {
@@ -716,31 +714,38 @@ object DvrAgentRunner {
             val fromShutdownHook = shuttingDown.getAndSet(true)
             pollJob?.cancel()
             autoDvrJob?.cancel()
-            // VP1-OPS-03: always stop active captures before joining activeJobs and closing daemonDb
+            handles.companionRetryJob?.cancel()
+            autoDvrScheduler.close()
+            // VP1-OPS-03: always stop active captures before joining jobs and closing daemonDb
             // (including DVR-module-disable exit, not only JVM shutdown hook).
-            stopActiveCapturesAndDrainJobs(
+            val unfinished = stopActiveCapturesAndDrainJobs(
                 stopCaptures = {
                     runCatching { executor.stopAllActiveCaptures() }
                     runCatching { WindowsDvrExecutor.shutdownAllActiveCaptures() }
                 },
                 recoverJob = handles.recoverJob,
-                activeJobsProvider = { activeJobs.values.toList() },
+                activeJobsProvider = {
+                    // Before cancellation, include polling, guide refresh and all captures. After it,
+                    // joining the supervisor also covers children launched concurrently with shutdown.
+                    val users = if (daemonJob.isActive) daemonJob.children.toList() else listOf(daemonJob)
+                    users + autoDvrScheduler.schedulerJob
+                },
                 cancelScope = {
                     if (hookRegistered && !fromShutdownHook) {
                         runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
                     }
-                    runCatching { handles.companionRetryJob?.cancel() }
+                    scope.cancel()
                     runCatching { handles.mdns?.close() }
                     runCatching { handles.companion?.close() }
-                    scope.cancel()
                 },
             )
             com.dialbird.app.data.ingest.SyncRepository.hasRunningRecordingsHook = { false }
-            runCatching { autoDvrScheduler.close() }
-            runCatching { daemonDb.close() }
-            DesktopDvrAgentLauncher.clearDaemonPid(effectivePaths)
-            runCatching { daemonLock.close() }
-            mainCleanedUpLatch.countDown()
+            finishDaemonShutdown(unfinished, pendingRecovery) {
+                runCatching { daemonDb.close() }
+                DesktopDvrAgentLauncher.clearDaemonPid(effectivePaths)
+                runCatching { daemonLock.close() }
+                mainCleanedUpLatch.countDown()
+            }
         }
     }
 
@@ -752,24 +757,51 @@ object DvrAgentRunner {
         recoverJob: Job?,
         activeJobsProvider: () -> List<Job>,
         cancelScope: () -> Unit,
-        graceBeforeCancelMs: Long = 5_000L,
-        graceAfterCancelMs: Long = 2_000L,
-    ) {
+        graceBeforeCancelMs: Long = STOP_GRACE_MS,
+        graceAfterCancelMs: Long = FINALIZE_GRACE_MS,
+    ): List<Job> {
         stopCaptures()
+        val jobs = (listOfNotNull(recoverJob) + activeJobsProvider()).toMutableSet()
         runBlocking {
-            withTimeoutOrNull(graceBeforeCancelMs) {
-                recoverJob?.join()
-                activeJobsProvider().forEach { it.join() }
-            }
+            withTimeoutOrNull(graceBeforeCancelMs) { jobs.joinAll() }
         }
         cancelScope()
-        val remaining = activeJobsProvider().filter { it.isActive }
+        // A cancelling job is inactive while its NonCancellable finalizer can still write to Room.
+        jobs.addAll(activeJobsProvider())
+        val remaining = jobs.filterNot { it.isCompleted }
         if (remaining.isNotEmpty()) {
             runBlocking {
-                withTimeoutOrNull(graceAfterCancelMs) {
-                    remaining.forEach { it.join() }
-                }
+                withTimeoutOrNull(graceAfterCancelMs) { remaining.joinAll() }
             }
         }
+        return remaining.filterNot { it.isCompleted }
+    }
+
+    internal fun finishDaemonShutdown(unfinished: List<Job>, pendingRecovery: File, close: () -> Unit) {
+        if (unfinished.isEmpty()) return close()
+        // The durable ACTIVE/PARTIAL rows are the work list. Record a retry request before the
+        // JVM may exit, and keep Room and the instance lock alive while finalizers still run.
+        runCatching {
+            DesktopSchedulerProcessRunner.writeBytesAtomic(
+                pendingRecovery.absoluteFile.parentFile, pendingRecovery, "recovery", "recover-interrupted\n".toByteArray(),
+            )
+        }
+            .onFailure { System.err.println("Could not persist DVR recovery request: ${it.javaClass.simpleName}") }
+        val outstanding = AtomicInteger(unfinished.size)
+        unfinished.forEach { job ->
+            job.invokeOnCompletion { if (outstanding.decrementAndGet() == 0) close() }
+        }
+    }
+
+    internal suspend fun recoverDaemonSession(pendingRecovery: File, recover: suspend () -> Unit) {
+        if (!pendingRecovery.isFile) return recover()
+        // After an incomplete shutdown, retry a transient failure once and preserve the request
+        // for the next launch if recovery fails again or the daemon is cancelled.
+        runSuspendCatching { recover() }.onFailure {
+            delay(5_000L)
+            recover()
+        }
+        currentCoroutineContext().ensureActive()
+        pendingRecovery.delete()
     }
 }

@@ -1709,6 +1709,7 @@ class LibMpvPlaybackEngine(
             val allowedRoots = buildList {
                 add(paths.recordingsDir)
                 add(paths.downloadsDir)
+                addAll(paths.asDesktopPaths().legacyMediaDirsForPlayback())
                 runCatching { extraAllowedLocalRootsProvider() }.getOrNull()?.let(::addAll)
             }
             return MpvSlotSecurity.isVerifiedLocalFile(
