@@ -324,6 +324,10 @@ internal class DesktopAppServices(
                     return null
                 }
                 is DesktopSingleInstanceCoordinator.AcquireResult.Failed -> {
+                    if (instanceResult.contended) {
+                        System.err.println("A running Dialbird instance is busy. Try again when it responds.")
+                        return null
+                    }
                     // VP1-DSK-09: degrade gracefully instead of aborting startup on NFS/FUSE filesystems without flock.
                     val detail = instanceResult.cause?.let { " (${it.javaClass.simpleName}: ${it.message})" }.orEmpty()
                     System.err.println(

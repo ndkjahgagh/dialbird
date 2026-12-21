@@ -153,7 +153,7 @@ class DesktopSingleInstanceCoordinator private constructor(
     sealed interface AcquireResult {
         data class Acquired(val coordinator: DesktopSingleInstanceCoordinator) : AcquireResult
         data object SignaledExisting : AcquireResult
-        data class Failed(val reason: String, val cause: Throwable? = null) : AcquireResult
+        data class Failed(val reason: String, val cause: Throwable? = null, val contended: Boolean = false) : AcquireResult
     }
 
     companion object {
@@ -237,6 +237,7 @@ class DesktopSingleInstanceCoordinator private constructor(
                 }
             }
             if (lock == null) {
+                var contended = lastLockError == null
                 val deadlineMs = System.currentTimeMillis() + STARTUP_SIGNAL_RETRY_BUDGET_MS
                 var signaled = false
                 while (true) {
@@ -246,6 +247,7 @@ class DesktopSingleInstanceCoordinator private constructor(
                     }
                     val attempt = lockAttemptFn(ch)
                     lock = attempt.first
+                    if (lock == null && attempt.second == null) contended = true
                     if (attempt.second != null) {
                         lastLockError = attempt.second
                     }
@@ -273,6 +275,7 @@ class DesktopSingleInstanceCoordinator private constructor(
                         AcquireResult.Failed(
                             "Could not acquire single-instance lock ${lockFile.absolutePath} and no running instance answered wakeup.",
                             lastLockError,
+                            contended = contended,
                         )
                     }
                 }

@@ -108,6 +108,7 @@ internal object DesktopSensitiveClipboard {
         backend = defaultBackend,
     )
 
+    @Synchronized
     internal fun copyWithBackend(
         text: String,
         sensitive: Boolean,
@@ -117,9 +118,10 @@ internal object DesktopSensitiveClipboard {
         scheduler: ScheduledExecutorService = expiryExecutor,
     ): Boolean {
         if (text.isEmpty() || isHeadless()) return false
-        pendingExpiry.getAndSet(null)?.cancel(false)
         if (!sensitive) {
-            return runCatching { backend.copyPlain(text) }.getOrDefault(false)
+            val copied = runCatching { backend.copyPlain(text) }.getOrDefault(false)
+            if (copied) pendingExpiry.getAndSet(null)?.cancel(false)
+            return copied
         }
         val seq = runCatching { backend.copySensitive(text) }.getOrNull() ?: return false
         if (ttlMs > 0L) {
@@ -130,7 +132,13 @@ internal object DesktopSensitiveClipboard {
                     TimeUnit.MILLISECONDS,
                 )
             }.getOrNull()
+            if (future == null) {
+                runCatching { backend.clearIfUnchanged(seq, text) }
+                return false
+            }
             pendingExpiry.getAndSet(future)?.cancel(false)
+        } else {
+            pendingExpiry.getAndSet(null)?.cancel(false)
         }
         return true
     }

@@ -284,6 +284,9 @@ class WindowsMediaAndTaskbarBridge(
                 it.status == VodDownloadEntity.STATUS_DOWNLOADING
             }
             if (activeDownloads.isNotEmpty()) {
+                if (activeDownloads.any { it.totalBytes <= 0L }) {
+                    return TaskbarProgressState(flag = TaskbarProgressFlag.INDETERMINATE)
+                }
                 val knownTotal = activeDownloads.sumOf { it.totalBytes.coerceAtLeast(0L) }
                 val downloaded = activeDownloads.sumOf { it.bytesDownloaded.coerceAtLeast(0L) }
                 return if (knownTotal > 0L) {

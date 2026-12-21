@@ -110,6 +110,7 @@ class V343DesktopParentalRelockTest {
             }
 
             override fun copyPlain(text: String): Boolean {
+                if (text == "denied") return false
                 plainWrites += text
                 return true
             }
@@ -128,6 +129,8 @@ class V343DesktopParentalRelockTest {
             )
             assertEquals(listOf("lan-dvr-pairing-secret-xyz"), sensitiveWrites)
             assertTrue(plainWrites.isEmpty())
+            assertTrue(!DesktopSensitiveClipboard.copyWithBackend("denied", false,
+                isHeadless = { false }, backend = backend, scheduler = scheduler))
             assertTrue("sensitive clipboard TTL must clear secret", clearedLatch.await(2, TimeUnit.SECONDS))
             assertEquals(42, clearedSeq.get())
 

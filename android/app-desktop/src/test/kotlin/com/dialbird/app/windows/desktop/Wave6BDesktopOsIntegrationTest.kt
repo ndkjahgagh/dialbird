@@ -452,6 +452,13 @@ class Wave6BDesktopOsIntegrationTest {
             WindowsMediaAndTaskbarBridge.computeDesktopTaskbarProgress(dlState, 0L, 0L, 100L),
         )
 
+        val mixed = dlState.copy(vodDownloads = dlState.vodDownloads +
+            dlState.vodDownloads.single().copy(downloadId = "other", bytesDownloaded = 900, totalBytes = -1))
+        assertEquals(
+            WindowsMediaAndTaskbarBridge.TaskbarProgressState(WindowsMediaAndTaskbarBridge.TaskbarProgressFlag.INDETERMINATE),
+            WindowsMediaAndTaskbarBridge.computeDesktopTaskbarProgress(mixed, 0L, 0L, 100L),
+        )
+
         val vodPlayState = MainUiState(
             singlePlayer = ActivePlaybackState(
                 isSinglePlayerOpen = true,
