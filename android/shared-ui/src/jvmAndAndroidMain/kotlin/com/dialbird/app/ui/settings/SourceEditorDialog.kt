@@ -98,6 +98,7 @@ import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.toJavaLocalDate
@@ -131,7 +132,7 @@ fun SourceEditorDialog(
     onProbeHdHomeRun: (suspend (String) -> HdHomeRunDiscoverInfo?)? = null,
     activeTimeZone: TimeZone = TimeZone.getDefault(),
     initialCatchupOffsetMinutes: Int = 0,
-    onCatchupOffsetSaved: (String, Int) -> Unit = { _, _ -> },
+    onCatchupOffsetSaved: (String, Int) -> Unit,
 ) {
     val selectedTypeFocus = remember { FocusRequester() }
     val chooseGroupsFocus = remember { FocusRequester() }
@@ -276,7 +277,8 @@ fun SourceEditorDialog(
     var dispatcharrTestJob by remember(existingId, presetType) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var dispatcharrTestMessage by remember(existingId, presetType) { mutableStateOf<String?>(null) }
     var dispatcharrTestOk by remember(existingId, presetType) { mutableStateOf(false) }
-    var findingDispatcharr by remember(existingId, presetType) { mutableStateOf(false) }
+    val dispatcharrScan = remember(existingId, presetType) { SourceDiscovery() }
+    val findingDispatcharr = dispatcharrScan.busy
     var discoveredDispatcharr by remember(existingId, presetType) { mutableStateOf<List<DiscoveredDispatcharr>>(emptyList()) }
     var dispatcharrFindNotice by remember(existingId, presetType) { mutableStateOf<String?>(null) }
     var hdhrLooksLikeDispatcharr by remember(existingId, presetType) { mutableStateOf(false) }
@@ -292,7 +294,8 @@ fun SourceEditorDialog(
     }
     var manualExpiryDate by remember(existingId, presetType) { mutableStateOf(initialManualExpiryDate) }
     var hdhomerunHost by remember(existingId, presetType) { mutableStateOf(existingSecrets.hdhomerunHost) }
-    var scanningHdhr by remember(existingId, presetType) { mutableStateOf(false) }
+    val hdhrScan = remember(existingId, presetType) { SourceDiscovery() }
+    val scanningHdhr = hdhrScan.busy
     var discoveredTuners by remember(existingId, presetType) { mutableStateOf<List<DiscoveredHdHomeRunTuner>>(emptyList()) }
     var hdhrScanNotice by remember(existingId, presetType) { mutableStateOf<String?>(null) }
     val editorScope = rememberCoroutineScope()
@@ -464,6 +467,8 @@ fun SourceEditorDialog(
                             focusRequester = if (sourceType == st) selectedTypeFocus else null,
                         ) {
                             sourceType = st
+                            dispatcharrScan.cancel()
+                            hdhrScan.cancel()
                             validationError = null
                             dispatcharrTestJob?.cancel()
                             dispatcharrTestSeq++
@@ -691,6 +696,7 @@ fun SourceEditorDialog(
                             value = dispatcharrUrl,
                             onValueChange = {
                                 dispatcharrUrl = it
+                                dispatcharrScan.cancel()
                                 dispatcharrTestJob?.cancel()
                                 dispatcharrTestSeq++
                                 testingDispatcharr = false
@@ -927,19 +933,9 @@ fun SourceEditorDialog(
                                     label = stringResource(if (findingDispatcharr) Res.string.source_dispatcharr_finding else Res.string.source_dispatcharr_find),
                                     enabled = !findingDispatcharr && fieldsEnabled,
                                 ) {
-                                    findingDispatcharr = true
                                     dispatcharrFindNotice = null
-                                    dispatcharrTestJob?.cancel()
-                                    dispatcharrTestJob = editorScope.launch {
-                                        val found = try {
-                                            onDiscoverDispatcharr()
-                                        } catch (c: CancellationException) {
-                                            throw c
-                                        } catch (_: Exception) {
-                                            emptyList()
-                                        }
+                                    dispatcharrScan.start(editorScope, onDiscoverDispatcharr) { found ->
                                         discoveredDispatcharr = found
-                                        findingDispatcharr = false
                                         if (found.isEmpty()) {
                                             dispatcharrFindNotice = getString(Res.string.source_dispatcharr_none_found)
                                         }
@@ -960,6 +956,7 @@ fun SourceEditorDialog(
                                         enabled = fieldsEnabled,
                                     ) {
                                         dispatcharrUrl = server.baseUrl
+                                        dispatcharrScan.cancel()
                                         dispatcharrTestJob?.cancel()
                                         dispatcharrTestSeq++
                                         testingDispatcharr = false
@@ -997,13 +994,9 @@ fun SourceEditorDialog(
                                     accentTint = DialbirdGold,
                                     enabled = !scanningHdhr && fieldsEnabled,
                                 ) {
-                                    scanningHdhr = true
                                     hdhrScanNotice = null
-                                    dispatcharrTestJob?.cancel()
-                                    dispatcharrTestJob = editorScope.launch {
-                                        val found = runSuspendCatching { onDiscoverHdHomeRun() }.getOrDefault(emptyList())
+                                    hdhrScan.start(editorScope, onDiscoverHdHomeRun) { found ->
                                         discoveredTuners = found
-                                        scanningHdhr = false
                                         if (found.isEmpty()) {
                                             hdhrScanNotice = getString(Res.string.source_hdhr_none_found)
                                         }
@@ -1027,6 +1020,7 @@ fun SourceEditorDialog(
                                         enabled = fieldsEnabled,
                                     ) {
                                         hdhomerunHost = tunerBase
+                                        hdhrScan.cancel()
                                         // Guard auto-name with existing == null so editing a source never clobbers its custom name.
                                         if (existing == null && !nameEditedByUser) name = tuner.friendlyName
                                         maxConnections = tuner.tunerCount.coerceIn(1, 5)
@@ -1044,6 +1038,7 @@ fun SourceEditorDialog(
                             value = hdhomerunHost,
                             onValueChange = {
                                 hdhomerunHost = it
+                                hdhrScan.cancel()
                                 hdhrLooksLikeDispatcharr = false
                                 hdhrSaveProbeDone = false
                                 validationError = null
@@ -1793,5 +1788,37 @@ fun SourceEditorDialog(
             },
             onDismiss = { showDiscardConfirm = false },
         )
+    }
+}
+
+
+// Main-thread confined. A cancelled callback must never clear a newer scan's busy state.
+internal class SourceDiscovery {
+    private var job by mutableStateOf<kotlinx.coroutines.Job?>(null)
+    val busy get() = job != null
+
+    fun cancel() {
+        val old = job
+        job = null
+        old?.cancel()
+    }
+
+    fun <T> start(
+        scope: kotlinx.coroutines.CoroutineScope,
+        scan: suspend () -> List<T>,
+        publish: suspend (List<T>) -> Unit,
+    ) {
+        cancel()
+        val next = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                val result = runSuspendCatching { scan() }.getOrDefault(emptyList())
+                ensureActive()
+                publish(result)
+            } finally {
+                if (job === coroutineContext[kotlinx.coroutines.Job]) job = null
+            }
+        }
+        job = next
+        if (!next.start() && job === next) job = null
     }
 }

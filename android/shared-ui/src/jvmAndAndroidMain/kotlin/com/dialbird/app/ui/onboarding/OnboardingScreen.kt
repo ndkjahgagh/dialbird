@@ -422,6 +422,7 @@ fun OnboardingScreen(
                 onDismiss = { editorTarget = null },
                 onSave = viewModel::saveSourceAndSync,
                 onLoadDraftGroups = viewModel::fetchDraftSourceGroups,
+                onCatchupOffsetSaved = viewModel::setSourceCatchupOffsetMinutes,
                 onDiscoverHdHomeRun = viewModel::discoverHdHomeRunTuners,
                 onTestDispatcharr = viewModel::testDispatcharrConnection,
                 onDiscoverDispatcharr = viewModel::discoverDispatcharrServers,

@@ -44,6 +44,27 @@ import java.util.Locale
 
 @OptIn(ExperimentalTestApi::class)
 class SourceGroupFilterDialogTest {
+    @Test
+    fun cancelledScansCannotPublishOrClearTheirReplacement() = runBlocking {
+        repeat(2) {
+            val discovery = SourceDiscovery()
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val seen = mutableListOf<String>()
+            discovery.start<String>(this, { kotlinx.coroutines.awaitCancellation() }) { seen.addAll(it) }
+            kotlinx.coroutines.yield()
+            assertTrue(discovery.busy)
+            discovery.cancel()
+            assertTrue(!discovery.busy)
+            discovery.start(this, { gate.await(); listOf("current") }) { seen.addAll(it) }
+            kotlinx.coroutines.yield()
+            assertTrue(discovery.busy)
+            gate.complete(Unit)
+            kotlinx.coroutines.yield()
+            assertTrue(!discovery.busy)
+            assertEquals(listOf("current"), seen)
+        }
+    }
+
     private fun label(id: StringResource) = runBlocking { getString(id) }
 
     @Test
@@ -64,6 +85,7 @@ class SourceGroupFilterDialogTest {
                             secretStore = store,
                             onDismiss = {},
                             onSave = { source, _, done -> saved.add(source); done(true) },
+                            onCatchupOffsetSaved = { _, _ -> },
                             onLoadDraftGroups = { source, secrets ->
                                 attempts.add(source.id to secrets.playlistUrl)
                                 when (attempts.size) {
@@ -210,6 +232,7 @@ class SourceGroupFilterDialogTest {
                             secretStore = store,
                             onDismiss = { error("Editor dismissed") },
                             onSave = { _, _, _ -> error("Draft saved") },
+                            onCatchupOffsetSaved = { _, _ -> },
                             onLoadDraftGroups = { _, _ -> listOf(SourceGroupSummary("News", 1)) },
                         )
                     }
