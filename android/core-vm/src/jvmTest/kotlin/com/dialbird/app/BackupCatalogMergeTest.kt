@@ -1,0 +1,62 @@
+package com.dialbird.app
+
+import com.dialbird.app.data.config.BackupPlaybackSettings
+import com.dialbird.app.data.config.ConfigBackupCodec
+import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.db.ClassificationMode
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.vm.core.VmStringKey
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+
+class BackupCatalogMergeTest {
+    private fun source(index: Int) = PlaylistSourceEntity(
+        id = "provider-$index", name = "Provider $index", enabled = false,
+        sourceType = SourceType.M3U_PLAYLIST.name,
+        classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+    )
+
+    private fun incoming(vararg indices: Int): String {
+        val peer = InMemorySecretStore()
+        val providers = indices.map { source(it).copy(name = "Updated $it") }
+        providers.forEach { peer.setSecrets(it.id, SourceSecrets(playlistUrl = "https://example.com/${it.id}.m3u")) }
+        return ConfigBackupCodec.exportEncryptedJson(
+            sources = providers, secretProvider = peer, favoriteIds = emptyList(), groupPrefs = emptyList(),
+            myTeams = emptyList(), settings = BackupPlaybackSettings(use24HourTime = true), passphrase = "test-only",
+        )
+    }
+
+    @Test
+    fun updatesToTwoExistingProvidersAtCapacityStillRoundTrip() = runIsolatedStoreTest { store, db, _, _, _, _ ->
+        val limit = ConfigBackupCodec.MAX_PLAYLIST_SOURCES
+        for (index in 1..limit) db.playlistSourceDao().upsert(source(index))
+        store.importBackupJson(incoming(1, limit), passphrase = "test-only")
+        assertEquals("Updated 1", db.playlistSourceDao().getById(source(1).id)?.name)
+        assertEquals("Updated $limit", db.playlistSourceDao().getById(source(limit).id)?.name)
+        val exported = store.exportBackupJson(includeCredentials = false)
+        val decoded = ConfigBackupCodec.decodeJson(exported, allowPlaintextCredentials = false)
+        assertEquals((1..limit).map { source(it).id }.toSet(), decoded.sources.map { it.id }.toSet())
+    }
+
+    @Test
+    fun oneNewProviderAtCapacityRejectsTheWholeMergeBeforeMutations() =
+        runIsolatedStoreTest { store, db, _, prefs, secrets, _ ->
+            val limit = ConfigBackupCodec.MAX_PLAYLIST_SOURCES
+            for (index in 1..limit) db.playlistSourceDao().upsert(source(index))
+            secrets.setSecrets(source(1).id, SourceSecrets(playlistUrl = "https://example.com/original.m3u"))
+            prefs.edit(commit = true) { putBoolean("use_24h_time", false) }
+            val before = db.playlistSourceDao().getAll()
+            val beforeSecrets = secrets.allSecrets()
+            val error = assertFailsWith<LocalizedBackupRestoreException> {
+                store.importBackupJson(incoming(1, limit, limit + 1), passphrase = "test-only")
+            }
+            assertEquals(store.str(VmStringKey.ERR_BACKUP_TOO_MANY_SOURCES, limit), error.message)
+            assertEquals(before, db.playlistSourceDao().getAll())
+            assertEquals(beforeSecrets, secrets.allSecrets())
+            assertFalse(prefs.getBoolean("use_24h_time", true))
+        }
+}

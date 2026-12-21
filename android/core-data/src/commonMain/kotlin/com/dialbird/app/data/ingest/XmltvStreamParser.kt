@@ -41,6 +41,7 @@ data class XmltvFallbackTarget(
 object XmltvStreamParser : XmltvStreamParserBase() {
     internal const val MAX_DECOMPRESSED_BYTES = 2L * 1024L * 1024L * 1024L
     internal const val MAX_KEPT_PROGRAMMES_PER_FEED = 3_000_000
+    private const val MAX_CATEGORY_CHARS = 128
     private val DATE_RE = Regex("""^(\d{12,14})(?:\s*([+-]\d{2}:?\d{2}|Z))?$""", RegexOption.IGNORE_CASE)
     private val ONSCREEN_SE_RE = Regex("""\bS\s*(\d{1,3})\s*E\s*(\d{1,4})\b""", RegexOption.IGNORE_CASE)
     private val ONSCREEN_X_RE = Regex("""\b(\d{1,3})\s*[xX]\s*(\d{1,4})\b""")
@@ -196,6 +197,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         private val curSubTitle = StringBuilder()
         private val curDesc = StringBuilder()
         private val curCategory = StringBuilder()
+        private val categoryText = StringBuilder()
         private var hasLockedTitle = false
         private var hasLockedSubTitle = false
         private var hasLockedDesc = false
@@ -385,8 +387,9 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     "sub-title" -> activeField = if (!hasLockedSubTitle) curSubTitle else null
                     "desc" -> activeField = if (!hasLockedDesc) curDesc else null
                     "category" -> {
-                        if (curCategory.isNotEmpty()) curCategory.append(", ")
-                        activeField = curCategory
+                        // Separators belong only between complete, non-empty category values.
+                        categoryText.setLength(0)
+                        activeField = if (curCategory.length + 2 < MAX_CATEGORY_CHARS) categoryText else null
                     }
                     "episode-num" -> {
                         curEpisodeSystem = attrSystem?.trim()?.lowercase().orEmpty()
@@ -481,7 +484,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                                 else -> "$curEpisodeTag · $rawSub"
                             }
                             val desc = SmartChannelMapper.sanitizeMetadataField(curDesc.toString()).take(1200)
-                            val cat = SmartChannelMapper.sanitizeMetadataField(curCategory.toString()).take(128)
+                            val cat = curCategory.toString().trimEnd()
                             val normBlob = SmartChannelMapper.normalizeSearchBlob("$title $sub $desc")
                             val isMatchup = IngestRegexes.MATCHUP_HINT_RE.containsMatchIn("$title $sub")
                             val airDate = SmartChannelMapper.sanitizeMetadataField(curDate.toString()).take(16)
@@ -564,6 +567,13 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                         "title" -> if (curTitle.isNotBlank()) hasLockedTitle = true else curTitle.setLength(0)
                         "sub-title" -> if (curSubTitle.isNotBlank()) hasLockedSubTitle = true else curSubTitle.setLength(0)
                         "desc" -> if (curDesc.isNotBlank()) hasLockedDesc = true else curDesc.setLength(0)
+                        "category" -> if (inWantedProgram && activeField === categoryText && categoryText.isNotEmpty()) {
+                            val value = SmartChannelMapper.sanitizeMetadataField(categoryText.toString())
+                            if (value.isNotEmpty()) {
+                                if (curCategory.isNotEmpty()) curCategory.append(", ")
+                                curCategory.append(value, 0, minOf(value.length, MAX_CATEGORY_CHARS - curCategory.length))
+                            }
+                        }
                         "episode-num" -> {
                             val parsedEp = parseEpisodeNum(curEpisodeSystem, curEpisodeRaw.toString())
                             val prio = when (curEpisodeSystem) {

@@ -676,6 +676,11 @@ internal class BackupRestoreService(
                     val existingExtraEpgIds = store.db.extraEpgSourceDao().getAll().map { it.id }.toSet()
                     val incomingSourceIds = payload.sources.map { it.id }.toSet()
                     val incomingExtraEpgIds = payload.extraEpgSources.map { it.id }.toSet()
+                    // A restore merges by ID. Check the resulting catalog under the same locks
+                    // as the commit, before preparing or replacing any credentials.
+                    if ((existingPlaylistIds + incomingSourceIds).size > ConfigBackupCodec.MAX_PLAYLIST_SOURCES) {
+                        failBackupValidation(store.str(VmStringKey.ERR_BACKUP_TOO_MANY_SOURCES, ConfigBackupCodec.MAX_PLAYLIST_SOURCES))
+                    }
                     if (incomingSourceIds.any { it in incomingExtraEpgIds || it in existingExtraEpgIds } ||
                         incomingExtraEpgIds.any { it in existingPlaylistIds }
                     ) {

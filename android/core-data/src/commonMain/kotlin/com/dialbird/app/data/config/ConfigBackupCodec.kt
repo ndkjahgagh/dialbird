@@ -1156,6 +1156,9 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             vodCollections = vodCollections.filterValues { it.isNotEmpty() },
             networkRelay = exportedNetworkRelay,
         )
+        // Validate the actual exported collections (after filtering and normalization) before
+        // returning bytes to the file, clone or encryption path. Never silently truncate a backup.
+        validatePayload(payload, allowCredentials = includeCredentials)
         val encoded = json.encodeToString(payload)
         if (encoded.encodeToByteArray().size > MAX_BACKUP_BYTES) {
             throw BackupValidationException(BackupValidationError.TOO_LARGE, "Exported backup exceeds the 2 MiB size limit")
@@ -1211,6 +1214,11 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         val payload = runCatching { json.decodeFromString<DialbirdBackupPayload>(effectiveJson) }.getOrElse {
             throw BackupValidationException(BackupValidationError.INVALID_FORMAT, "Malformed Dialbird backup payload")
         }
+        validatePayload(payload, allowCredentials = wasEncrypted || allowPlaintextCredentials)
+        return payload
+    }
+
+    private fun validatePayload(payload: DialbirdBackupPayload, allowCredentials: Boolean) {
         enforceCollectionCaps(
             sourcesCount = payload.sources.size,
             autoDvrCount = payload.autoDvrRules.size,
@@ -1226,7 +1234,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             watchlistCount = payload.vodWatchlist.size,
             followedCount = payload.followedProgrammes.size,
         )
-        if (!allowPlaintextCredentials && !wasEncrypted) {
+        if (!allowCredentials) {
             if (hasAnyCredentialSecrets(payload)) {
                 throw BackupValidationException(
                     BackupValidationError.PLAINTEXT_CREDENTIALS_REJECTED,
@@ -1267,7 +1275,6 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         ) {
             throw BackupValidationException(BackupValidationError.INVALID_RULE_ID, "Invalid or repeated Auto-DVR rule ID")
         }
-        return payload
     }
 
     private fun hasAnyCredentialSecrets(payload: DialbirdBackupPayload): Boolean =
