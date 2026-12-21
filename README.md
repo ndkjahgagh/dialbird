@@ -23,9 +23,9 @@
   </p>
   <p>
     <a href="#screenshots">Screenshots</a> ·
-    <a href="#downloads-v363">Downloads</a> ·
+    <a href="#downloads-v364">Downloads</a> ·
     <a href="#platform-parity">Platforms</a> ·
-    <a href="#key-features-v363">Features</a> ·
+    <a href="#key-features-v364">Features</a> ·
     <a href="#recording-auto-dvr-commercial-skip--whole-home-nas-library">DVR &amp; NAS</a> ·
     <a href="#build--release-output">Build from Source</a>
   </p>
@@ -101,28 +101,32 @@ Explore these screens in **Demo Mode** without connecting an account. The title 
 
 ---
 
-### Playlist changes in v3.6.3
+### What changed in v3.6.4
+
+Android DVR can now start the next scheduled recording from the running recorder if its alarm arrives late. Playlist refreshes protect favorites and channel settings when a provider returns a partial lineup. Watchlist edits survive a refresh that started before the edit. [Read the release notes](https://github.com/ndkjahgagh/dialbird/releases/tag/v3.6.4).
+
+### Playlist groups and channel titles
 
 Choose groups before importing and clear a saved selection even when the provider's group list fails to load. In **Settings → Clean Up Channel Titles**, `VIP - ESPN 4K` becomes `ESPN`, while `BBC One +1 [HEVC]` keeps its time shift. The cleaner preserves the original title, stream identity and guide mapping. Turn it off to restore provider names without importing again.
 
-## Downloads (`v3.6.3`)
+## Downloads (`v3.6.4`)
 
 Pre-built signed Android APKs and verified Windows & Linux Desktop packages are published on **[GitHub Releases](https://github.com/ndkjahgagh/dialbird/releases/latest)**:
 
 | Platform | Package | Notes / Quick Install |
 | :--- | :--- | :--- |
-| **Android TV / Google TV / Android (64-bit)** | [`dialbird-release-arm64-v8a.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.3/dialbird-release-arm64-v8a.apk) | **Recommended** for modern phones, tablets, Nvidia Shield, Chromecast w/ Google TV & Android 10+ devices |
-| **Android TV / Fire TV (32-bit)** | [`dialbird-release-armeabi-v7a.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.3/dialbird-release-armeabi-v7a.apk) | Requires Android 10 (API 29) or later. For Fire OS 7, use the preview below. |
-| **Android Universal** | [`dialbird-release.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.3/dialbird-release.apk) | Combined `arm64-v8a` + `armeabi-v7a` APK if unsure of device ABI |
-| **Fire TV Cube (3rd gen) · Fire OS 7** | [Download the 32-bit Android 9 preview](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.3/Dialbird-3.6.3-Fire-TV-Cube-armeabi-v7a.apk) | This separate preview supports Fire OS 7 (API 28). Physical Cube testing is still pending. |
-| **Windows x64 (Portable)** | [`DialbirdDesktop-3.6.3-windows-x86_64-portable.zip`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.3/DialbirdDesktop-3.6.3-windows-x86_64-portable.zip) | **Recommended** for Windows 10/11 — extract anywhere and launch `DialbirdDesktop.exe` (includes bundled JDK 17 runtime, DVR agent & LGPL `libmpv-2.dll`) |
-| **Linux x64 (Debian / Ubuntu)** | [`dialbird-desktop_3.6.3-1_amd64.deb`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.3/dialbird-desktop_3.6.3-1_amd64.deb) | Ubuntu 22.04+ / Debian 12+ (`GLIBC <= 2.35`): `sudo apt install ./dialbird-desktop_3.6.3-1_amd64.deb` |
-| **Linux x64 (Fedora / RHEL / openSUSE)** | [`dialbird-desktop-3.6.3-1.x86_64.rpm`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.3/dialbird-desktop-3.6.3-1.x86_64.rpm) | `sudo dnf install ./dialbird-desktop-3.6.3-1.x86_64.rpm` |
-| **Linux x64 (Portable)** | [`DialbirdDesktop-3.6.3-linux-x86_64-portable.tar.gz`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.3/DialbirdDesktop-3.6.3-linux-x86_64-portable.tar.gz) | Extract & run `./DialbirdDesktop/bin/DialbirdDesktop` |
+| **Android TV / Google TV / Android (64-bit)** | [`dialbird-release-arm64-v8a.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.4/dialbird-release-arm64-v8a.apk) | **Recommended** for modern phones, tablets, Nvidia Shield, Chromecast w/ Google TV & Android 10+ devices |
+| **Android TV / Fire TV (32-bit)** | [`dialbird-release-armeabi-v7a.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.4/dialbird-release-armeabi-v7a.apk) | Requires Android 10 (API 29) or later. For Fire OS 7, use the preview below. |
+| **Android Universal** | [`dialbird-release.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.4/dialbird-release.apk) | Combined `arm64-v8a` + `armeabi-v7a` APK if unsure of device ABI |
+| **Fire TV Cube (3rd gen) · Fire OS 7** | [Download the 32-bit Android 9 preview](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.4/Dialbird-3.6.4-Fire-TV-Cube-armeabi-v7a.apk) | This separate preview supports Fire OS 7 (API 28). Physical Cube testing is still pending. |
+| **Windows x64 (Portable)** | [`DialbirdDesktop-3.6.4-windows-x86_64-portable.zip`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.4/DialbirdDesktop-3.6.4-windows-x86_64-portable.zip) | Unsigned portable build for Windows 10/11 — extract anywhere and launch `DialbirdDesktop.exe` (includes bundled JDK 17 runtime, DVR agent & LGPL `libmpv-2.dll`) |
+| **Linux x64 (Debian / Ubuntu)** | [`dialbird-desktop_3.6.4-1_amd64.deb`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.4/dialbird-desktop_3.6.4-1_amd64.deb) | Ubuntu 22.04+ / Debian 12+ (`GLIBC <= 2.35`): `sudo apt install ./dialbird-desktop_3.6.4-1_amd64.deb` |
+| **Linux x64 (Fedora / RHEL / openSUSE)** | [`dialbird-desktop-3.6.4-1.x86_64.rpm`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.4/dialbird-desktop-3.6.4-1.x86_64.rpm) | `sudo dnf install ./dialbird-desktop-3.6.4-1.x86_64.rpm` |
+| **Linux x64 (Portable)** | [`DialbirdDesktop-3.6.4-linux-x86_64-portable.tar.gz`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.4/DialbirdDesktop-3.6.4-linux-x86_64-portable.tar.gz) | Extract & run `./DialbirdDesktop/bin/DialbirdDesktop` |
 | **macOS Desktop** | Source-only build (`:app-desktop`) | No pre-built macOS binary is currently distributed. Build on macOS with JDK 17 + an **LGPL-only** `libmpv`/`FFmpeg` prefix (`-Dgpl=false`, staged in `macos/.tools/mpv-lgpl` or passed via `-Pdialbird.mpv.dir=<dir>` / `DIALBIRD_MPV_DIR`), then run `./gradlew :app-desktop:packageDmg`. *(Stock Homebrew `mpv` links GPL FFmpeg/x264/x265 and is refused by Dialbird's LGPL preflight.)* |
 | **Apple (`iOS`, `iPadOS`, `tvOS`)** | Native SwiftUI (`apple/`) | Build via `xcodegen generate` in `apple/` or GitHub Actions TestFlight workflow (see [docs/APPLE_CLOUD_CI_SETUP.md](docs/APPLE_CLOUD_CI_SETUP.md)) |
 
-> **LGPL Corresponding Sources:** Companion LGPL source & relink archives (`DialbirdDesktop-3.6.3-windows-x86_64-lgpl-sources.zip` and `DialbirdDesktop-3.6.3-linux-x86_64-lgpl-sources.zip`) are published alongside every Windows and Linux binary release, with SHA-256 checksums listed in the [v3.6.3 release notes](https://github.com/ndkjahgagh/dialbird/releases/tag/v3.6.3). Android packages embed `ANDROID-NATIVE-INVENTORY.json` and `ANDROID-NATIVE-SOURCE-OFFER.txt` pinning `kunai974/libmpv-android-lgpl` (`aar-0.41.0-3`).
+> **LGPL Corresponding Sources:** Companion LGPL source & relink archives ([`DialbirdDesktop-3.6.4-windows-x86_64-lgpl-sources.zip`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.4/DialbirdDesktop-3.6.4-windows-x86_64-lgpl-sources.zip) and [`DialbirdDesktop-3.6.4-linux-x86_64-lgpl-sources.zip`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.4/DialbirdDesktop-3.6.4-linux-x86_64-lgpl-sources.zip)) are published alongside every Windows and Linux binary release, with SHA-256 checksums listed in the [v3.6.4 release notes](https://github.com/ndkjahgagh/dialbird/releases/tag/v3.6.4). Android packages embed `ANDROID-NATIVE-INVENTORY.json` and `ANDROID-NATIVE-SOURCE-OFFER.txt` pinning `kunai974/libmpv-android-lgpl` (`aar-0.41.0-3`).
 
 ---
 
@@ -140,7 +144,7 @@ Pre-built signed Android APKs and verified Windows & Linux Desktop packages are 
 
 ---
 
-## Key Features (`v3.6.3`)
+## Key Features (`v3.6.4`)
 
 - **100% Standalone Multi-Source Ingestion**
   - **M3U / M3U8** from a remote URL or local file, with **Extra XMLTV EPG** feeds.
@@ -213,7 +217,7 @@ Start a recording four ways: **Record** in the live player, schedule from the TV
 
 ## Build & Release Output
 
-Dialbird `v3.6.3` builds as `com.dialbird.app` with `versionCode = 363`, `minSdk = 29`, `targetSdk = 36`, and Room schema `v16` (Windows Desktop MSIX `3.6.3.0`, Linux/macOS Desktop `3.6.3`, Apple `3.6.3` / `363`).
+Dialbird `v3.6.4` builds as `com.dialbird.app` with `versionCode = 364`, `minSdk = 29`, `targetSdk = 36`, and Room schema `v16` (Windows Desktop MSIX `3.6.4.0`, Linux/macOS Desktop `3.6.4`, Apple `3.6.4` / `364`).
 
 - **Toolchain:** Checked-in Gradle wrapper (`9.9.4`, JDK 17), Python 3, Android SDK 37.2 + build-tools + cmdline-tools, and NDK `30.0.16248370`.
 - **Android Local Build:** [`android/build-local.ps1`](android/build-local.ps1) builds, tests, lints, R8-minifies, and verifies signed APKs/AAB locally on Windows.
@@ -229,9 +233,9 @@ Dialbird `v3.6.3` builds as `com.dialbird.app` with `versionCode = 363`, `minSdk
 | **Play Store App Bundle** | `dist/dialbird-release.aab` | Signed upload bundle for Google Play Console (with native debug symbols & all 7 locales) |
 | **Universal Release APK** | `dist/dialbird-release.apk` | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) |
 | **Per-ABI Sideload APKs** | `dist/dialbird-release-arm64-v8a.apk`, `dist/dialbird-release-armeabi-v7a.apk` | Smaller signed single-ABI APKs |
-| **Windows Portable ZIP** | `windows/dist/DialbirdDesktop-3.6.3-windows-x86_64-portable.zip` | Self-contained unpack-and-run Windows x64 Desktop bundle |
+| **Windows Portable ZIP** | `windows/dist/DialbirdDesktop-3.6.4-windows-x86_64-portable.zip` | Self-contained unpack-and-run Windows x64 Desktop bundle |
 | **Windows MSIX** | `windows/dist/DialbirdDesktop.msix` | Store-ready / code-signable Windows MSIX installer |
-| **Linux Packages** | `dist/linux/dialbird-desktop_3.6.3-1_amd64.deb`, `.rpm`, `-portable.tar.gz` | Ubuntu 22.04+ / Debian, Fedora / RHEL, and portable Linux x64 packages |
+| **Linux Packages** | `dist/linux/dialbird-desktop_3.6.4-1_amd64.deb`, `.rpm`, `-portable.tar.gz` | Ubuntu 22.04+ / Debian, Fedora / RHEL, and portable Linux x64 packages |
 
 ---
 
@@ -244,7 +248,7 @@ Dialbird `v3.6.3` builds as `com.dialbird.app` with `versionCode = 363`, `minSdk
 
 - [LICENSE](LICENSE) — Apache License 2.0
 - [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) — Windows code signing & provenance policy (SignPath Foundation)
-- [CHANGELOG.md](CHANGELOG.md) — full version history & `v3.6.3` release notes
+- [CHANGELOG.md](CHANGELOG.md) — full version history & `v3.6.4` release notes
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module map and system architecture
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — local builds, signing, and verification steps
 - [docs/DISPATCHARR.md](docs/DISPATCHARR.md) — Dispatcharr setup and troubleshooting

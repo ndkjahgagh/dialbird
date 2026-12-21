@@ -6,10 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [3.6.4] - Unreleased (`versionCode 364`)
+## [3.6.4] - 2026-12-21 (`versionCode 364`)
 
 ### Fixed
 
+- Android DVR starts a booking that became due during a slow save while the app is open. At the end of a recording, the running service also checks for a back-to-back booking in case its alarm arrives late.
+- A profile refresh can no longer undo a newer watchlist edit on screen.
+- Apple playback waits for a valid position before skipping an intro and respects the timeline of multipart titles. The DVR companion preserves local recordings when a remote deletion is denied.
 - Guide-only sync initializes new playlists without reloading existing catalogs. Retry Guide now refreshes only the selected source.
 - DVR keeps separate start and end alarms, preserves recurring bookings across midnight and follows the booked station when a provider reuses its channel ID.
 - Saved IPTV titles recover their source details after restart. Plex download qualities stay separate, and Jellyfin search continues across more than eight libraries.
