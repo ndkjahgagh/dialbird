@@ -366,6 +366,9 @@ class WaveP32A2CoreVmTest {
                 ),
             )
 
+            // A stale search requests a refresh. Keep it from replacing the next case's fixture.
+            store.sports.setSportsForeground(false)
+
             // Case 1: Stale scores (> 300s old) -> must NOT match "Texans"
             store.mutableUiState.update { cur ->
                 cur.copy(
