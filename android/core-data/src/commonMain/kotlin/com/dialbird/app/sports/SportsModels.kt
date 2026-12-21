@@ -250,6 +250,7 @@ data class GameBoxScore(
     val awayTeam: TeamBoxScoreSection? = null,
     val leadersSummary: List<String> = emptyList(),
     val fetchedAtMs: Long = 0L,
+    val isFinal: Boolean = statusDetail.startsWith("Final", ignoreCase = true),
 )
 
 object ChannelDirectoryPolicy {

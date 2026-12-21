@@ -143,7 +143,6 @@ class EspnClient(
 
     private data class CachedBoxScore(
         val fetchedAtMs: Long,
-        val isFinal: Boolean,
         val boxScore: GameBoxScore,
     )
 
@@ -306,6 +305,11 @@ class EspnClient(
         val teamSchedules = HashMap<String, List<GameEventItem>>()
         val sbEventsByLeague = HashMap<String, List<GameEventItem>>()
         val mergedByGameId = HashMap<String, GameEventItem>()
+        val observedAt = HashMap<String, Long>()
+        var oldestFetch: Long? = null
+        fun recordFetch(day: CachedDay) {
+            oldestFetch = minOf(oldestFetch ?: day.fetchedAtMs, day.fetchedAtMs)
+        }
 
         coroutineScope {
             val sbJobs = sbToFetch.map { sb ->
@@ -323,11 +327,11 @@ class EspnClient(
                                 else -> 900_000L
                             }
                             if (cached != null && (nowMs - cached.fetchedAtMs) < ttlMs) {
-                                return@async cached.events
+                                return@async cached
                             }
                             val cleanSportPath = sb.sportPath.trim().trim('/')
                             if (!SAFE_SPORT_PATH_RE.matches(cleanSportPath)) {
-                                return@async cached?.events ?: emptyList()
+                                return@async cached
                             }
                             val params = LinkedHashMap<String, String>().apply {
                                 put("dates", dayStr)
@@ -354,16 +358,13 @@ class EspnClient(
                             coroutineContext.ensureActive()
                             val list = fetched.getOrNull()
                             if (list != null) {
-                                synchronized(cacheLock) { scoreboardCache[key] = CachedDay(nowMs, list) }
-                                list
+                                CachedDay(nowMs, list).also { synchronized(cacheLock) { scoreboardCache[key] = it } }
                             } else {
                                 failCount.incrementAndGet()
-                                cached?.events ?: emptyList()
+                                cached
                             }
                         }
-                    }.awaitAll().flatten().groupBy { it.gameId }.values.map { copies ->
-                        copies.maxWith(compareBy<GameEventItem> { it.isCompleted }.thenBy { it.isLive }.thenBy { it.period }.thenBy { it.startTs })
-                    }.sortedBy { it.startTs }
+                    }.awaitAll().filterNotNull()
                     sb.key to dayLists
                 }
             }
@@ -380,10 +381,10 @@ class EspnClient(
                             !coveredByScoreboard && cached?.events?.let { hasImminentOrLiveEvent(it, nowMs) } == true -> 60_000L
                             else -> 900_000L
                         }
-                        val events = if (cached != null && (nowMs - cached.fetchedAtMs) < ttlMs) {
-                            cached.events
+                        val schedule = if (cached != null && (nowMs - cached.fetchedAtMs) < ttlMs) {
+                            cached
                         } else if (!SAFE_SPORT_PATH_RE.matches(lg.sportPath) || !SAFE_ESPN_ID_RE.matches(lg.espnId)) {
-                            emptyList()
+                            null
                         } else {
                             val url = "$ESPN_SITE_BASE/${lg.sportPath}/teams/${lg.espnId}/schedule"
                             val text = fetchTextWithRateLimitBackoff(
@@ -438,31 +439,46 @@ class EspnClient(
                             coroutineContext.ensureActive()
                             val parsed = fetched.getOrNull()
                             if (parsed != null) {
-                                synchronized(cacheLock) { teamScheduleCache[key] = CachedDay(nowMs, parsed) }
-                                parsed
+                                CachedDay(nowMs, parsed).also { synchronized(cacheLock) { teamScheduleCache[key] = it } }
                             } else {
                                 failCount.incrementAndGet()
-                                cached?.events ?: emptyList()
+                                cached
                             }
                         }
-                        events to mt.key
+                        schedule to mt.key
                     }
                 }
             }
 
-            for ((sbKey, dayLists) in sbJobs.awaitAll()) {
-                sbEventsByLeague[sbKey] = dayLists
-                for (g in dayLists) {
-                    mergedByGameId[g.gameId] = g
+            val priority = compareBy<GameEventItem> { it.isCompleted }.thenBy { it.isLive }
+                .thenBy { it.period }.thenBy { it.startTs }
+            for ((sbKey, days) in sbJobs.awaitAll()) {
+                val selected = LinkedHashMap<String, GameEventItem>()
+                for (day in days) {
+                    recordFetch(day)
+                    for (game in day.events) {
+                        val previous = selected[game.gameId]
+                        if (previous != null) {
+                            val order = priority.compare(game, previous)
+                            if (order < 0 || (order == 0 && day.fetchedAtMs <= observedAt.getValue(game.gameId))) continue
+                        }
+                        selected[game.gameId] = game
+                        observedAt[game.gameId] = day.fetchedAtMs
+                    }
                 }
+                sbEventsByLeague[sbKey] = selected.values.sortedBy { it.startTs }
+                mergedByGameId.putAll(selected)
             }
 
             val schedResults = schedJobs.awaitAll()
             val teamAccum = HashMap<String, MutableMap<String, GameEventItem>>()
             for (mt in myTeams) teamAccum[mt.key] = LinkedHashMap()
 
-            for ((evs, tKey) in schedResults) {
-                for (g in evs) {
+            for ((schedule, tKey) in schedResults) {
+                if (schedule == null) continue
+                recordFetch(schedule)
+                for (g in schedule.events) {
+                    if (g.gameId !in mergedByGameId) observedAt[g.gameId] = schedule.fetchedAtMs
                     val merged = mergedByGameId[g.gameId]?.let { existing ->
                         val keys = (existing.myTeamKeys + g.myTeamKeys + tKey).distinct()
                         existing.copy(myTeamKeys = keys)
@@ -481,17 +497,11 @@ class EspnClient(
             }
         }
 
-        val scoreTimes = synchronized(cacheLock) {
-            sbToFetch.flatMap { league ->
-                daysWindow.mapNotNull { date -> scoreboardCache["${league.key}:$date"]?.fetchedAtMs }
-            }
-        }
-        val scheduleTimes = synchronized(cacheLock) {
-            myTeams.flatMap { team ->
-                team.leagues.mapNotNull { league -> teamScheduleCache["${team.key}:${league.leagueKey}:${league.espnId}"]?.fetchedAtMs }
-            }
-        }
-        val lastSuccessEpochSec = ((scoreTimes + scheduleTimes).minOrNull() ?: 0L) / 1000.0
+        // Live search uses one timestamp for the whole result. Keep the oldest observation
+        // actually supplying a live score, excluding inactive days and shadowed schedules.
+        val oldestLive = mergedByGameId.values.asSequence().filter { it.isLive && !it.isCompleted }
+            .mapNotNull { observedAt[it.gameId] }.minOrNull()
+        val lastSuccessEpochSec = (oldestLive ?: oldestFetch ?: 0L) / 1000.0
         val allSorted = mergedByGameId.values.sortedWith(
             compareBy<GameEventItem> { !it.isLive }.thenBy { it.startTs }.thenBy { it.gameId },
         )
@@ -758,11 +768,13 @@ class EspnClient(
         val cacheKey = "${leagueKey.trim().lowercase()}|$cleanEventId"
         val cached = synchronized(cacheLock) {
             boxScoreCache.entries.removeAll { (nowMs - it.value.fetchedAtMs) > CACHE_MAX_AGE_MS }
-            boxScoreCache[cacheKey]
+            // A completed scoreboard can arrive before the summary. Never promote or
+            // return the cached live period as a final result, even on a failed refresh.
+            boxScoreCache[cacheKey]?.takeUnless { isCompleted && !it.boxScore.isFinal }
         }
         val ttlMs = when {
             forceRefresh -> 0L
-            cached?.isFinal == true || isCompleted -> STANDINGS_TTL_MS
+            cached?.boxScore?.isFinal == true -> STANDINGS_TTL_MS
             isLive -> LIVE_BOXSCORE_TTL_MS
             else -> 120_000L
         }
@@ -778,7 +790,7 @@ class EspnClient(
         currentCoroutineContext().ensureActive()
         val parsed = runCatching {
             parseBoxScoreJson(text, gameId, cleanEventId, leagueKey, fetchedAtMs = nowMs)
-        }.getOrNull()
+        }.getOrNull()?.takeUnless { isCompleted && !it.isFinal && it.statusDetail.isNotBlank() }
         if (parsed != null) {
             synchronized(cacheLock) {
                 if (boxScoreCache.size >= 64) {
@@ -786,7 +798,6 @@ class EspnClient(
                 }
                 boxScoreCache[cacheKey] = CachedBoxScore(
                     fetchedAtMs = nowMs,
-                    isFinal = isCompleted || parsed.statusDetail.startsWith("Final", ignoreCase = true),
                     boxScore = parsed,
                 )
             }
@@ -1053,6 +1064,8 @@ class EspnClient(
             awayTeam = away.takeIf { it.teamName.isNotEmpty() || it.teamStats.isNotEmpty() || it.playerCategories.isNotEmpty() }?.toImmutable(),
             leadersSummary = leadersSummary,
             fetchedAtMs = fetchedAtMs,
+            isFinal = statusType?.str("completed")?.toBooleanStrictOrNull()
+                ?: statusDetail.startsWith("Final", ignoreCase = true),
         )
     }
 

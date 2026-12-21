@@ -53,6 +53,21 @@ class SportsControllerTest {
     @BeforeTest fun setUp() { Dispatchers.setMain(dispatcher) }
     @AfterTest fun tearDown() { Dispatchers.resetMain() }
 
+    @Test fun finalScoresEvictOnlyMatchingLiveSummaries() {
+        val live = com.dialbird.app.sports.GameBoxScore("nba_1", "1", "nba", "4th")
+        val other = live.copy(gameId = "nba_2", espnEventId = "2")
+        val final = com.dialbird.app.sports.GameBoxScore("nba_3", "3", "nba", "Final")
+        val state = com.dialbird.app.SportsHubUiState(
+            boxScoresByEventId = mapOf("1" to live, "2" to other, "3" to final), activeBoxScore = live,
+        )
+        val completed = listOf("nba_1", "nba_3").map {
+            com.dialbird.app.sports.GameEventItem(gameId = it, isCompleted = true)
+        }
+        val refreshed = state.invalidateFinishedGames(completed)
+        assertNull(refreshed.activeBoxScore)
+        assertEquals(mapOf("2" to other, "3" to final), refreshed.boxScoresByEventId)
+    }
+
     private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
         val flow = MutableStateFlow(initial)
         override val value: MainUiState get() = flow.value

@@ -846,6 +846,7 @@ class SportsController(
                         published = true
                         cur.copy(
                             games = enrichedGames,
+                            sports = cur.sports.invalidateFinishedGames(snap.allEvents),
                             myTeams = teamCards,
                             scoresStale = snap.scoresStale || epgPreloadFailed,
                             hasLoadedScoresOnce = true,
@@ -1051,17 +1052,21 @@ class SportsController(
                 if (boxScoreGen.get() != myGen || !ui.value.enabledModules.effectiveSports || ui.value.effectiveParentRules.restricted) {
                     return@withContext null
                 }
+                // A request launched during play may finish after the final score arrived.
+                val current = loaded?.takeUnless { box ->
+                    !box.isFinal && ui.value.games.any { it.gameId == box.gameId && it.isCompleted }
+                }
                 ui.update { cur ->
-                    if (loaded != null) {
+                    if (current != null) {
                         cur.copy(
                             sports = cur.sports.copy(
                                 boxScoresByEventId = putBoundedCacheEntry(
                                     cur.sports.boxScoresByEventId,
                                     cleanEventId,
-                                    loaded,
+                                    current,
                                     MAX_BOX_SCORE_CACHE_ENTRIES,
                                 ),
-                                activeBoxScore = loaded,
+                                activeBoxScore = current,
                                 isLoadingBoxScore = false,
                                 boxScoreError = null,
                             ),
@@ -1075,7 +1080,7 @@ class SportsController(
                         )
                     }
                 }
-                loaded
+                current
             }
         } catch (c: CancellationException) {
             throw c

@@ -174,7 +174,8 @@ class ScoreAlertMonitor(
             val hScore = winner.homeTeam.score.trim().ifBlank { "0" }
             "$awayAbbr $aScore - $hScore $homeAbbr"
         }
-        val detail = winner.statusDetail.trim().ifBlank { if (spoilerSafe) "Live update" else winner.statusName }
+        // Both status fields are provider text and can include the winner and final score.
+        val detail = if (spoilerSafe) "Live update" else winner.statusDetail.trim().ifBlank { winner.statusName }
         return LiveScoreAlert(
             gameId = winner.gameId,
             leagueLabel = winner.leagueLabel.ifBlank { winner.league.uppercase() },

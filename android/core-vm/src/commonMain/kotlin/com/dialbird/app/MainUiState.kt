@@ -378,7 +378,18 @@ data class SportsHubUiState(
     val activeBoxScore: GameBoxScore? = null,
     val isLoadingBoxScore: Boolean = false,
     val boxScoreError: String? = null,
-)
+) {
+    internal fun invalidateFinishedGames(games: List<GameEventItem>): SportsHubUiState {
+        if (boxScoresByEventId.isEmpty() && activeBoxScore == null) return this
+        val finished = games.filter { it.isCompleted }.mapTo(HashSet()) { it.gameId }
+        if (finished.isEmpty()) return this
+        fun expired(box: GameBoxScore) = box.gameId in finished && !box.isFinal
+        val retained = boxScoresByEventId.filterValues { !expired(it) }
+        val active = activeBoxScore?.takeUnless(::expired)
+        if (retained.size == boxScoresByEventId.size && active === activeBoxScore) return this
+        return copy(boxScoresByEventId = retained, activeBoxScore = active)
+    }
+}
 
 data class ActivePlaybackState(
     val isSinglePlayerOpen: Boolean = false,
