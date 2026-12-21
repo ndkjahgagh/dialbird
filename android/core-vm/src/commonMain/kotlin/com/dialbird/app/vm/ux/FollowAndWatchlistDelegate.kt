@@ -275,18 +275,10 @@ internal class FollowAndWatchlistDelegate(
         // H13: Query Room over the full 7-day EPG horizon instead of only ui.epgByChannelId (which holds current+next).
         val effectiveProgramsByChannel: Map<String, List<EpgProgramEntity>> = programsByChannel ?: run {
             val merged = LinkedHashMap<String, MutableList<EpgProgramEntity>>(st.epgByChannelId.size + 16)
-            val sourceOffsets = st.sources.filter { it.enabled }.associate { it.id to it.epgOffsetMinutes }
-            val channelsById = st.allEnabledChannels.associateBy { it.channelId }
-            for ((chId, list) in st.epgByChannelId) {
-                val channel = channelsById[chId] ?: continue
-                val channelOffset = (st.channelPrefs[chId]?.epgOffsetMinutes ?: 0) + channel.tvgShiftMinutes
-                if (list.isNotEmpty()) {
-                    // A prior summary can survive a settings edit. Always derive
-                    // the display time from the stable provider timestamp.
-                    merged[chId] = list.mapTo(ArrayList(list.size)) { p ->
-                        p.withDisplayOffset((sourceOffsets[p.sourceId] ?: 0) + channelOffset)
-                    }
-                }
+            // Summary rows already use display time. Preserve it if the Room
+            // scan is unavailable or has no corresponding provider airing.
+            for ((channelId, programs) in st.epgByChannelId) {
+                if (programs.isNotEmpty()) merged[channelId] = programs.toMutableList()
             }
             val syntheticRules = (globalRules + rulesByChannelLower.values.flatten()).map { rule ->
                 AutoDvrRuleEntity(
@@ -342,12 +334,15 @@ internal class FollowAndWatchlistDelegate(
                     }
                     if (!hits.isNullOrEmpty()) {
                         val dest = merged.getOrPut(ch.channelId) { ArrayList(hits.size) }
-                        val existingStarts = dest.mapTo(HashSet(dest.size + hits.size)) { it.providerStartEpochSec() }
+                        val indices = HashMap<Long, Int>(dest.size + hits.size)
+                        dest.forEachIndexed { index, row -> indices[row.providerStartEpochSec()] = index }
+                        val offset = (st.channelPrefs[ch.channelId]?.epgOffsetMinutes ?: 0) + ch.tvgShiftMinutes
+                        // Room already applied the source shift. Use the new channel
+                        // correction exactly once, replacing any stale cached summary.
                         for (p in hits) {
-                            if (existingStarts.add(p.providerStartEpochSec())) {
-                                val offset = (st.channelPrefs[ch.channelId]?.epgOffsetMinutes ?: 0) + ch.tvgShiftMinutes
-                                dest.add(p.withAdditionalDisplayOffset(offset))
-                            }
+                            val display = p.withAdditionalDisplayOffset(offset)
+                            val index = indices.getOrPut(p.providerStartEpochSec()) { dest.size }
+                            if (index == dest.size) dest.add(display) else dest[index] = display
                         }
                         dest.sortBy { it.startEpochSec }
                     }
