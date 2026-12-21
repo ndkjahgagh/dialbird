@@ -431,6 +431,36 @@ class IptvVodController(
         return category?.name.orEmpty()
     }
 
+    fun openSavedItem(sourceId: String, itemId: String, kind: VodKind, title: String) {
+        val initial = ui.value
+        val source = initial.vodCapableSources.singleOrNull { it.id == sourceId } ?: return
+        if (isVodRestricted(initial)) return
+        val repo = getOrCreateIptvVodRepo()
+        launchVodRequest(detail = true) {
+            val match = withContext(ioDispatcher) {
+                com.dialbird.app.data.config.runSuspendCatching {
+                    val secrets = secretStore.getSecrets(sourceId)
+                    SyncRequests.run {
+                        val query = if (source.sourceType == "STALKER") title else ""
+                        repo.getItemsAsync(source, secrets, kind, "*", "", searchQuery = query,
+                            globalDefaultUserAgent = initial.defaultUserAgent).items.singleOrNull {
+                            it.sourceId == sourceId && it.kind == kind && (it.id == itemId || it.providerItemId == itemId)
+                        }
+                    }
+                }.getOrNull()
+            }
+            val current = ui.value
+            if (initial.activeProfile != current.activeProfile || current.iptvVod.selectedSourceId != sourceId ||
+                !current.enabledModules.iptvVod || isVodRestricted(current)) return@launchVodRequest
+            if (match == null || !allowsVodCategory(resolveVodCategoryName(match, current), current,
+                    contentRating = match.rating, isAdult = match.isAdult)) {
+                ui.update { it.copy(iptvVod = it.iptvVod.copy(errorMessage = strings.str(VmStringKey.VOD_ERR_LOAD_FAILED))) }
+                return@launchVodRequest
+            }
+            openIptvVodDetail(match)
+        }
+    }
+
     fun openIptvVodDetail(item: VodCatalogItem) {
         val st = ui.value
         val effectiveCategory = resolveVodCategoryName(item, st)

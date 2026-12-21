@@ -770,18 +770,10 @@ internal class ParentalSessionCoordinator(
                         store.selectOnDemandSource(entry.sourceId)
                     }
                     store.selectSection(NavSection.VOD_LIBRARY)
-                    val syntheticItem = VodCatalogItem(
-                        id = entry.itemId,
-                        sourceId = entry.sourceId.ifBlank { st.iptvVod.selectedSourceId.orEmpty() },
-                        kind = if ("series" in kindLower) VodKind.SERIES else VodKind.MOVIE,
-                        title = entry.title,
-                        categoryId = "",
-                        categoryName = entry.categoryName,
-                        posterUrl = entry.posterUrl,
-                        rating = entry.contentRating,
-                        year = entry.year,
+                    store.vod.openSavedItem(
+                        entry.sourceId.ifBlank { st.iptvVod.selectedSourceId.orEmpty() }, entry.itemId,
+                        if ("series" in kindLower) VodKind.SERIES else VodKind.MOVIE, entry.title,
                     )
-                    store.openIptvVodDetail(syntheticItem)
                 }
             }
         }

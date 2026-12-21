@@ -32,6 +32,9 @@ internal class JellyfinLibraryDelegate(
     private var jellyfinDetailJob: Job? = null
     private val homeLoadGen = VmAtomicLong(0L)
     private val browseLoadGen = VmAtomicLong(0L)
+    // Negative cursors denote exhausted views. Keep independent offsets since
+    // servers may return fewer rows than requested in just one library.
+    private var libraryCursors = emptyMap<String, Int>()
     private val detailLoadGen = VmAtomicLong(0L)
 
     internal var searchDebounceMs: Long = DEFAULT_SEARCH_DEBOUNCE_MS
@@ -157,10 +160,16 @@ internal class JellyfinLibraryDelegate(
         val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
         if (!st.jellyfin.isConfigured || (effRules.restricted && effRules.lockReplays)) return
         if (viewId == null) {
+            browseLoadGen.incrementAndGet()
+            jellyfinBrowseJob?.cancel()
+            jellyfinBrowseJob = null
+            libraryCursors = emptyMap()
             ctx.ui.update { cur ->
                 cur.copy(
                     jellyfin = cur.jellyfin.copy(
                         selectedViewId = null,
+                        isLoadingItems = false,
+                        homeError = null,
                         searchQuery = "",
                         browseItems = emptyList(),
                         browseTotalCount = 0,
@@ -360,6 +369,7 @@ internal class JellyfinLibraryDelegate(
                     return@launch
                 }
                 val client = ctx.getOrCreateJellyfinClient()
+                val offsets = (if (append) libraryCursors else emptyMap()).toMutableMap()
                 var cursorStart = startIndex
                 var pagesScanned = 0
                 var lastPage: JellyfinItemsPage? = null
@@ -376,7 +386,7 @@ internal class JellyfinLibraryDelegate(
                         return@launch
                     }
                     val pageStart = cursorStart
-                    val isFollowUpPage = append || pagesScanned > 0
+                    var scopedFailure: Throwable? = null
                     val res = withContext(ctx.ioDispatcher) {
                         runSuspendCatching {
                             val cfg = ctx.secretStore.getJellyfinConfig()
@@ -406,36 +416,49 @@ internal class JellyfinLibraryDelegate(
                                             )
                                             p.copy(items = p.items.map { it.copy(libraryViewName = onlyView.name) })
                                         }
-                                        isFollowUpPage -> JellyfinItemsPage(emptyList(), 0, 0)
                                         else -> {
-                                            val scopedViews = allowedViews.take(8)
-                                            val perViewLimit = (60 / scopedViews.size).coerceIn(10, 40)
-                                            val sem = Semaphore(4)
-                                            val combined = coroutineScope {
-                                                scopedViews.map { view ->
-                                                    async {
-                                                        sem.withPermit {
-                                                            runSuspendCatching {
-                                                                client.fetchLibraryItemsAsync(
-                                                                    config = cfg,
-                                                                    parentId = view.id,
-                                                                    startIndex = 0,
-                                                                    limit = perViewLimit,
-                                                                    searchTerm = searchTerm,
-                                                                    deviceName = ctx.jellyfinDeviceName(),
-                                                                    collectionType = view.collectionType,
-                                                                ).items.map { it.copy(libraryViewName = view.name) }
-                                                            }.getOrDefault(emptyList())
+                                        val views = allowedViews.filter { (offsets[it.id] ?: 0) >= 0 }.take(8)
+                                        val limit = (60 / views.size.coerceAtLeast(1)).coerceIn(10, 40)
+                                        val sem = Semaphore(4)
+                                        val pages = coroutineScope {
+                                            views.map { view ->
+                                                async {
+                                                    sem.withPermit {
+                                                        runSuspendCatching {
+                                                            client.fetchLibraryItemsAsync(
+                                                                config = cfg, parentId = view.id,
+                                                                startIndex = offsets[view.id] ?: 0,
+                                                                limit = limit, searchTerm = searchTerm,
+                                                                deviceName = ctx.jellyfinDeviceName(),
+                                                                collectionType = view.collectionType,
+                                                            )
                                                         }
                                                     }
-                                                }.awaitAll().flatten()
-                                            }.distinctBy { it.id }.sortedBy { it.name.lowercase() }
-                                            JellyfinItemsPage(
-                                                items = combined,
-                                                totalRecordCount = combined.size,
-                                                rawRowCount = combined.size,
-                                            )
+                                                }
+                                            }.awaitAll()
                                         }
+                                        val combined = mutableListOf<JellyfinItem>()
+                                        var raw = 0
+                                        for ((view, result) in views.zip(pages)) {
+                                            val page = result.getOrNull()
+                                            if (page == null) {
+                                                scopedFailure = result.exceptionOrNull()
+                                                offsets[view.id] = -1
+                                                continue
+                                            }
+                                            val next = (offsets[view.id] ?: 0) + page.rawRowCount
+                                            offsets[view.id] = if (page.rawRowCount > 0 && next < page.totalRecordCount) next else -1
+                                            raw += page.rawRowCount
+                                            combined += page.items.map { it.copy(libraryViewName = view.name) }
+                                        }
+                                        val more = allowedViews.any { (offsets[it.id] ?: 0) >= 0 }
+                                        val consumed = if (more) raw.coerceAtLeast(1) else raw
+                                        JellyfinItemsPage(
+                                            items = combined.distinctBy { it.id }.sortedBy { it.name.lowercase() },
+                                            totalRecordCount = pageStart + consumed + if (more) 1 else 0,
+                                            rawRowCount = consumed,
+                                        )
+                                    }
                                     }
                                 } else {
                                     val matchedView = if (parentId == "*") {
@@ -482,6 +505,8 @@ internal class JellyfinLibraryDelegate(
                         break
                     }
                     val page = res.getOrThrow()
+                    if (scopedFailure != null) failure = scopedFailure
+                    libraryCursors = offsets.toMap()
                     val filtered = page.items.filter { ctx.allowsViewOrItem(it.libraryViewName, postBrowseSt, it.officialRating) }
                     lastPage = page
                     cursorStart = pageStart + page.rawRowCount

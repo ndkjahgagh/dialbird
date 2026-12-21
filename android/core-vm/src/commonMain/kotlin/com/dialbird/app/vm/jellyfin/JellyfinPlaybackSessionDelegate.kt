@@ -483,7 +483,9 @@ internal class JellyfinPlaybackSessionDelegate(
     ): PendingStopSnapshot? {
         val activeJfTarget = (activeTarget as? ActivePlaybackTarget.JellyfinItemTarget)
             ?.takeIf { !isCasting }
-        val activeJfPosMs = slot0PositionMs?.takeIf { it >= 0L }
+        val activeJfPosMs = activeJfTarget?.let {
+            resolveSafeReportPositionMs(it.plan.playSessionId, slot0PositionMs?.takeIf { pos -> pos >= 0L })
+        }
             ?: ctx.jellyfinBackgroundResumePosMs.takeIf { it > 0L }
             ?: 0L
         val existingJfClient = ctx.jellyfinClientInstance

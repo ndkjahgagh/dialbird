@@ -1117,7 +1117,12 @@ class JellyfinClient(
                 } else {
                     clean
                 }
-                base.resolve(adjustedRelative) ?: return null
+                val directoryPath = when {
+                    adjustedRelative.startsWith("/") || basePath.isEmpty() -> adjustedRelative
+                    adjustedRelative.startsWith(basePath.drop(1) + "/") -> "/$adjustedRelative"
+                    else -> "$basePath/$adjustedRelative"
+                }
+                base.resolve(directoryPath) ?: return null
             }
             if (!isSameOriginUrl(serverUrl, resolved.toString())) return null
             if (!stripApiKey) return resolved.toString()
@@ -1351,7 +1356,17 @@ class JellyfinClient(
                 ?: throw IOException("Invalid Jellyfin PlaybackInfo JSON")
             val playSessionId = root.str("PlaySessionId")
             val sources = (root["MediaSources"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
-            val source = sources.firstOrNull() ?: throw IOException("Jellyfin returned no playable media sources")
+            // Respect the server order, but do not reject the entire title when
+            // only its first version is incompatible with this device or cap.
+            val source = sources.firstOrNull { candidate ->
+                val withinCap = maxBitrateBps <= 0 || candidate.int("Bitrate") in 1..maxBitrateBps
+                val directStream = candidate.str("DirectStreamUrl")
+                val direct = candidate.bool("SupportsDirectPlay") != false ||
+                    (candidate.bool("SupportsDirectStream") == true && (directStream.isBlank() ||
+                        resolveSafeSameOriginPath(cleanBase, directStream) != null))
+                (!forceTranscode && withinCap && direct) ||
+                    resolveSafeSameOriginPath(cleanBase, candidate.str("TranscodingUrl")) != null
+            } ?: sources.firstOrNull() ?: throw IOException("Jellyfin returned no playable media sources")
             val mediaSourceId = source.str("Id").ifBlank { itemId }
             val container = source.str("Container")
             val bitrate = source.int("Bitrate")
