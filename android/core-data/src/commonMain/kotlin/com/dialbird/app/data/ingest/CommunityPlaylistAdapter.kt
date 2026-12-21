@@ -2,9 +2,11 @@ package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.config.UrlSecurityPolicy
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 /**
  * Clean-room adapter for community `TXT #genre#` and JSON channel-array playlists (Tier 2A #32).
@@ -20,7 +22,7 @@ object CommunityPlaylistAdapter {
     private val json = Json { ignoreUnknownKeys = true }
 
     fun parseAuto(rawText: String, allowPrivateLan: Boolean = false): List<CommunityChannelEntry> {
-        val trimmed = rawText.trim()
+        val trimmed = rawText.trim { it == '\uFEFF' || it.isWhitespace() }
         if (trimmed.isEmpty()) return emptyList()
         return if (trimmed.startsWith("[")) {
             parseJsonArray(trimmed, allowPrivateLan)
@@ -56,19 +58,17 @@ object CommunityPlaylistAdapter {
     }
 
     fun parseJsonArray(rawJson: String, allowPrivateLan: Boolean = false): List<CommunityChannelEntry> {
-        val arr = runCatching { json.parseToJsonElement(rawJson).jsonArray }.getOrNull() ?: return emptyList()
+        val arr = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() as? JsonArray ?: return emptyList()
         val folded = LinkedHashMap<Pair<String, String>, LinkedHashSet<String>>()
         for (el in arr) {
-            val obj = runCatching { el.jsonObject }.getOrNull() ?: continue
-            val name = (obj["name"] ?: obj["title"])?.jsonPrimitive?.content?.trim()?.take(120).orEmpty()
-            val group = (obj["group"] ?: obj["category"])?.jsonPrimitive?.content?.trim()?.take(80).orEmpty().ifEmpty { "General" }
+            val obj = el as? JsonObject ?: continue
+            val name = (obj["name"] ?: obj["title"]).textValue()?.take(120).orEmpty()
             if (name.isEmpty()) continue
+            val group = (obj["group"] ?: obj["category"]).textValue()?.take(80).orEmpty().ifEmpty { "General" }
             val candidates = ArrayList<String>()
-            (obj["url"] ?: obj["uri"])?.jsonPrimitive?.content?.trim()?.let(candidates::add)
-            obj["urls"]?.let { uEl ->
-                runCatching { uEl.jsonArray }.getOrNull()?.forEach { item ->
-                    runCatching { item.jsonPrimitive.content.trim() }.getOrNull()?.let(candidates::add)
-                }
+            (obj["url"] ?: obj["uri"]).textValue()?.let(candidates::add)
+            (obj["urls"] as? JsonArray)?.forEach { item ->
+                item.textValue()?.let(candidates::add)
             }
             val valid = candidates.filter { isAllowedStreamUrl(it, allowPrivateLan) }
             if (valid.isEmpty()) continue
@@ -80,6 +80,10 @@ object CommunityPlaylistAdapter {
         }
     }
 
-    private fun isAllowedStreamUrl(url: String, allowPrivateLan: Boolean): Boolean =
-        if (allowPrivateLan) UrlSecurityPolicy.isSafeHttpUrl(url) else UrlSecurityPolicy.isPublicNonLanHttpUrl(url)
+    private fun JsonElement?.textValue(): String? = (this as? JsonPrimitive)?.contentOrNull?.trim()
+
+    private fun isAllowedStreamUrl(url: String, allowPrivateLan: Boolean): Boolean {
+        val cleanUrl = url.substringBefore('|').trim()
+        return if (allowPrivateLan) UrlSecurityPolicy.isSafeHttpUrl(cleanUrl) else UrlSecurityPolicy.isPublicNonLanHttpUrl(cleanUrl)
+    }
 }

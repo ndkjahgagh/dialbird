@@ -357,7 +357,7 @@ object M3uStreamParser : M3uStreamParserBase() {
         SERIES_EPISODE_RE.find(normTitle)?.let { m ->
             val s = m.groupValues[1].toIntOrNull() ?: m.groupValues[3].toIntOrNull()
             val e = m.groupValues[2].toIntOrNull() ?: m.groupValues[4].toIntOrNull()
-            if (s != null && e != null) return EpisodeMatchInfo(s.coerceAtLeast(1), e.coerceAtLeast(1), m.range.first)
+            if (s != null && e != null) return EpisodeMatchInfo(s, e.coerceAtLeast(1), m.range.first)
         }
         MULTILINGUAL_EPISODE_RE.find(normTitle)?.let { m ->
             val s = m.groupValues[1].toIntOrNull()
@@ -366,12 +366,12 @@ object M3uStreamParser : M3uStreamParserBase() {
             val e = m.groupValues[2].toIntOrNull()
                 ?: m.groupValues[4].toIntOrNull()
                 ?: m.groupValues[6].toIntOrNull()
-            if (s != null && e != null) return EpisodeMatchInfo(s.coerceAtLeast(1), e.coerceAtLeast(1), m.range.first)
+            if (s != null && e != null) return EpisodeMatchInfo(s, e.coerceAtLeast(1), m.range.first)
         }
         ARABIC_EPISODE_RE.find(normTitle)?.let { m ->
             val s = m.groupValues[1].toIntOrNull()
             val e = m.groupValues[2].toIntOrNull()
-            if (s != null && e != null) return EpisodeMatchInfo(s.coerceAtLeast(1), e.coerceAtLeast(1), m.range.first)
+            if (s != null && e != null) return EpisodeMatchInfo(s, e.coerceAtLeast(1), m.range.first)
         }
         CJK_EPISODE_RE.find(normTitle)?.let { m ->
             val s = m.groupValues[1].toIntOrNull()
@@ -380,7 +380,7 @@ object M3uStreamParser : M3uStreamParserBase() {
             val e = m.groupValues[4].toIntOrNull()
                 ?: m.groupValues[5].toIntOrNull()
                 ?: m.groupValues[6].toIntOrNull()
-            if (s != null && e != null) return EpisodeMatchInfo(s.coerceAtLeast(1), e.coerceAtLeast(1), m.range.first)
+            if (s != null && e != null) return EpisodeMatchInfo(s, e.coerceAtLeast(1), m.range.first)
         }
         CJK_EPISODE_ONLY_RE.find(normTitle)?.let { m ->
             val e = m.groupValues[1].toIntOrNull()
@@ -566,8 +566,8 @@ object M3uStreamParser : M3uStreamParserBase() {
                 break
             }
             val rawUri = entry.uris.firstOrNull() ?: continue
-            val candidateUrl = rewriteStreamUrl?.invoke(rawUri) ?: rawUri
-            val (cleanUrl, pipeHeaders) = StreamUrlResolver.splitUrlAndPipeHeaders(candidateUrl)
+            val pipe = StreamUrlResolver.splitUrlAndPipeHeaders(rawUri)
+            val cleanUrl = rewriteStreamUrl?.invoke(pipe.cleanUrl) ?: pipe.cleanUrl
             if (StreamUrlResolver.containsCredentialPlaceholder(cleanUrl)) continue
             val allowed = if (allowPrivateLan) {
                 UrlSecurityPolicy.isSafeHttpUrl(cleanUrl)
@@ -575,7 +575,9 @@ object M3uStreamParser : M3uStreamParserBase() {
                 UrlSecurityPolicy.isPublicNonLanHttpUrl(cleanUrl)
             }
             if (!allowed) continue
-            if (!StreamUrlResolver.isCredentialSafeTransport(cleanUrl, credentialed = pipeHeaders.isNotBlank())) {
+            val credentialed = pipe.userAgent.isNotBlank() || pipe.referer.isNotBlank() ||
+                pipe.cookie.isNotBlank() || pipe.extraHeaders.isNotEmpty()
+            if (!StreamUrlResolver.isCredentialSafeTransport(cleanUrl, credentialed = credentialed)) {
                 insecure++
                 if (StreamUrlResolver.isStrictHttpsCredentialsEnabled()) continue
             }
@@ -594,6 +596,9 @@ object M3uStreamParser : M3uStreamParserBase() {
                     channelNumber = null,
                     logoUrl = "",
                     sortOrder = idx,
+                    streamUserAgent = pipe.userAgent,
+                    streamReferer = pipe.referer,
+                    streamHeaders = entryStreamHeaders(pipe.cookie, pipe.extraHeaders),
                 ),
             )
         }

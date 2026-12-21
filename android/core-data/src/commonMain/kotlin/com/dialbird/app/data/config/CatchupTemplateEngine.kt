@@ -398,10 +398,10 @@ object CatchupTemplateEngine {
                 }
             }
             when {
-                format.startsWith("yyyy", i) -> { sb.append(yyyy); i += 4 }
-                format.startsWith("yy", i) -> { sb.append(yy); i += 2 }
+                format.startsWith("yyyy", i) || format.startsWith("YYYY", i) -> { sb.append(yyyy); i += 4 }
+                format.startsWith("yy", i) || format.startsWith("YY", i) -> { sb.append(yy); i += 2 }
                 format.startsWith("MM", i) -> { sb.append(mm); i += 2 }
-                format.startsWith("dd", i) -> { sb.append(dd); i += 2 }
+                format.startsWith("dd", i) || format.startsWith("DD", i) -> { sb.append(dd); i += 2 }
                 format.startsWith("HH", i) -> { sb.append(hh); i += 2 }
                 format.startsWith("mm", i) -> { sb.append(min); i += 2 }
                 format.startsWith("ss", i) -> { sb.append(ss); i += 2 }
