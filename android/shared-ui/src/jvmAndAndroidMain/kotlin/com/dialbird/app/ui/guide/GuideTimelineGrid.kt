@@ -378,6 +378,7 @@ private data class GuideDayJumpOption(
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun VirtualizedTimelineEpgView(
+    isProjectionReady: Boolean,
     state: MainUiState,
     viewModel: DialbirdStore,
     channels: List<ChannelEntity>,
@@ -989,12 +990,18 @@ internal fun VirtualizedTimelineEpgView(
             activeProgramRestoreStart != null -> state.lastReturnedChannelId
             else -> targetChannelId
         }
+        // The normal requester can still be attached to the channel card while the lazy
+        // row is being recomposed. Only the requested airing or gap gets this requester.
+        val cellRestoreRequester = remember(restoreChannelId, activeProgramRestoreStart, activeModalRestore) {
+            FocusRequester()
+        }
         // P1-G06: Restore exact (channelId, programStartSec / gapStartSec, originType) after player or modal return,
         // consuming only on confirmed focus success or deliberate fallback.
         LaunchedEffect(
             activeProgramRestoreStart, state.returnToDirectoryFocusSeq, activeModalRestore,
-            windowStartSec, windowEndSec, restoreChannelId, channelEntriesById, sliceCache,
+            windowStartSec, windowEndSec, restoreChannelId, channelEntriesById, sliceCache, isProjectionReady,
         ) {
+            if (!isProjectionReady) return@LaunchedEffect
             val modalTarget = activeModalRestore
             val retChId = restoreChannelId
             val retStart = if (modalTarget != null) modalTarget.programStartSec else activeProgramRestoreStart
@@ -1055,20 +1062,14 @@ internal fun VirtualizedTimelineEpgView(
                     }
                 }
             }
-            withFrameNanos { }
-            var focused = if (channelOnly) {
-                runCatching { channelRestoreRequester.requestFocus() }.getOrDefault(false)
-            } else {
-                runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false)
-            }
-            if (!focused) {
-                withFrameNanos { }
-                focused = if (channelOnly) {
-                    runCatching { channelRestoreRequester.requestFocus() }.getOrDefault(false)
-                } else {
-                    runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false)
-                }
-            }
+            // Guide data can be ready several frames before its lazy cell is attached.
+            val requester = if (channelOnly) channelRestoreRequester else cellRestoreRequester
+            var focused = withTimeoutOrNull(400L) {
+                do {
+                    withFrameNanos { }
+                } while (!runCatching { requester.requestFocus() }.getOrDefault(false))
+                true
+            } == true
             if (!focused) {
                 // Deliberate fallback: same channel card if the exact program/gap cell is no longer attached.
                 focused = runCatching { channelRestoreRequester.requestFocus() }.getOrDefault(false)
@@ -1407,7 +1408,11 @@ internal fun VirtualizedTimelineEpgView(
                         isNowPlaying = ch.channelId == currentlyPlayingChannelId,
                         verifiedBadge = state.verifiedStreamStats[ch.channelId]
                             ?.let(VerifiedStreamStatsFormatter::formatBadge),
-                        focusRequester = if (isTargetRow) targetFocusRequester else null,
+                        focusRequester = when {
+                            !isTargetRow -> null
+                            isChannelRestoreRow && (desiredRestoreStart != null || desiredRestoreGapStart != null) -> cellRestoreRequester
+                            else -> targetFocusRequester
+                        },
                         channelCardRestoreRequester = if (isChannelRestoreRow) channelRestoreRequester else null,
                         rowJumpFocusRequester = if (isRowJumpTarget) rowJumpFocusRequester else null,
                         restoreStart = desiredRestoreStart,

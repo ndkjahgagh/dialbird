@@ -1073,6 +1073,7 @@ fun TvGuideScreen(
 
             if (state.tvGuideGridMode) {
                 VirtualizedTimelineEpgView(
+                    isProjectionReady = isProjectionReady,
                     state = state,
                     viewModel = viewModel,
                     channels = displayedChannels,
