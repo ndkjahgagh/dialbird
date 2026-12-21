@@ -107,7 +107,6 @@ internal class MpvSessionPlayer(
         val commands = Player.Commands.Builder()
             .addAll(
                 Player.COMMAND_PLAY_PAUSE,
-                Player.COMMAND_PREPARE,
                 Player.COMMAND_STOP,
                 Player.COMMAND_SET_SPEED_AND_PITCH,
                 Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
@@ -241,6 +240,7 @@ internal class MpvSessionAdapter(
                 .setAvailablePlayerCommands(
                     MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.buildUpon()
                         .removeAll(*BackgroundPlaybackPolicy.SESSION_BLOCKED_PLAYER_COMMANDS)
+                        .remove(Player.COMMAND_PREPARE)
                         .build(),
                 )
                 .setMediaButtonPreferences(listOf(stopButton))

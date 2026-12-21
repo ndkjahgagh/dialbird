@@ -894,6 +894,15 @@ internal class LazyMpvPlaybackEngineProxy(
     private var pendingCaptionOffsetMs: Long? = null
     private var pendingAudioSyncOffsetMs: Int? = null
     private var pendingLoudnessMode: BroadcastLoudnessMode? = null
+    private var pendingPicture: Pair<Int, PictureAdjustments>? = null
+
+    override fun updatePictureAdjustments(slotId: Int, adjustments: PictureAdjustments) {
+        val current = synchronized(initLock) {
+            pendingPicture = slotId to adjustments
+            initialized
+        }
+        current?.updatePictureAdjustments(slotId, adjustments)
+    }
 
     internal val isInitialized: Boolean
         get() = initialized != null
@@ -923,6 +932,7 @@ internal class LazyMpvPlaybackEngineProxy(
             pendingCaptionOffsetMs?.let(created::updateCaptionOffsetMs)
             pendingAudioSyncOffsetMs?.let(created::updateAudioSyncOffsetMs)
             pendingLoudnessMode?.let(created::updateBroadcastLoudnessMode)
+            pendingPicture?.let { (slot, adjustment) -> created.updatePictureAdjustments(slot, adjustment) }
             if (!detached) {
                 listeners.forEach(created::addListener)
                 val collectorScope = CoroutineScope(SupervisorJob() + (mainImmediate ?: Dispatchers.Main.immediate))

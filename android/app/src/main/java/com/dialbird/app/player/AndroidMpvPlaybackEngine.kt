@@ -224,7 +224,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
         fun sync(hasPlayingSlot: Boolean, hasActivePlayback: Boolean) {
             synchronized(lock) {
-                if (hasPlayingSlot) {
+                if (hasPlayingSlot || hasActivePlayback) {
                     if (!noisyReceiverRegistered) {
                         noisyReceiverRegistered = runCatching { onRegisterNoisyReceiver() }.getOrDefault(false)
                     }
@@ -1267,8 +1267,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
     private fun applyVideoMetricsAndNotify(holder: MpvSlotHolder, metrics: VideoMetricsSnapshot): Boolean {
         if (holder.isDisposedOrDestroying()) return false
-        val interlacedChanged = metrics.interlaced != holder.streamInterlaced
-        holder.streamInterlaced = metrics.interlaced
+        // bwdif itself reports progressive output. Latch the input classification
+        // until a new source gets its own MpvSlotHolder.
+        val interlacedChanged = metrics.interlaced && !holder.streamInterlaced
+        if (interlacedChanged) holder.streamInterlaced = true
         if (interlacedChanged && holder.deinterlaceOverride == null) {
             applyVideoFiltersNativeAsync(holder)
         }
@@ -1687,7 +1689,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     }
                     "video-frame-info/interlaced", "video-params/interlaced" -> runOnMain {
                         if (holder.isDisposedOrDestroying()) return@runOnMain
-                        if (holder.streamInterlaced != value) {
+                        if (value && !holder.streamInterlaced) {
                             holder.streamInterlaced = value
                             if (holder.deinterlaceOverride == null) {
                                 applyVideoFiltersNativeAsync(holder)

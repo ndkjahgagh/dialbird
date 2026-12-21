@@ -286,14 +286,14 @@ class AppAuditRemediationV354Test {
             onReleaseWakeAndWifiLocks = { releaseCount++ },
         )
 
-        // Buffering: acquires wake/Wi-Fi locks, does not register noisy receiver yet
+        // Buffering with playback armed must also observe headphone disconnects.
         guard.sync(hasPlayingSlot = false, hasActivePlayback = true)
-        assertEquals(0, registerCount)
+        assertEquals(1, registerCount)
         assertEquals(1, acquireCount)
-        assertFalse(guard.noisyReceiverRegistered)
+        assertTrue(guard.noisyReceiverRegistered)
         assertTrue(guard.wakeLocksAcquired)
 
-        // Playing: registers noisy receiver, does not double-acquire wake locks
+        // Playing keeps the receiver registered without duplicating wake locks.
         guard.sync(hasPlayingSlot = true, hasActivePlayback = true)
         assertEquals(1, registerCount)
         assertEquals(1, acquireCount)
