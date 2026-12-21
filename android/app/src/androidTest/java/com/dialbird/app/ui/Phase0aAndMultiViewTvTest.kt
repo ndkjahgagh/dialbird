@@ -80,8 +80,10 @@ class Phase0aTvComposeTest {
         vm.store.mutableUiState.update(transform)
     }
 
-    private fun focusedText(): String {
-        val nodes = compose.onAllNodes(isFocused(), useUnmergedTree = false).fetchSemanticsNodes()
+    private fun focusedText(inDialog: Boolean = false): String {
+        // The underlying window keeps its own focus while a platform dialog is open.
+        val matcher = if (inDialog) isFocused() and hasAnyAncestor(isDialog()) else isFocused()
+        val nodes = compose.onAllNodes(matcher, useUnmergedTree = false).fetchSemanticsNodes()
         if (nodes.isEmpty()) return "<NONE>"
         return nodes.joinToString(" | ") { node ->
             val texts = node.config.getOrNull(SemanticsProperties.Text)?.map { it.text }.orEmpty()
@@ -91,11 +93,11 @@ class Phase0aTvComposeTest {
         }
     }
 
-    private fun pressKey(keyCode: Int): String {
+    private fun pressKey(keyCode: Int, inDialog: Boolean = false): String {
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(keyCode)
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
         compose.waitForIdle()
-        return focusedText()
+        return focusedText(inDialog)
     }
 
     @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
@@ -309,9 +311,9 @@ class Phase0aTvComposeTest {
         // preset FlowRow may wrap. Traverse only actual preset rows, once each.
         val visitedPresets = mutableSetOf<String>()
         val labels = com.dialbird.app.data.config.UserAgentPresets.PRESETS.map { it.label }
-        var afterPresetDown = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        var afterPresetDown = pressKey(KeyEvent.KEYCODE_DPAD_DOWN, inDialog = true)
         while (afterPresetDown in labels && visitedPresets.add(afterPresetDown)) {
-            afterPresetDown = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+            afterPresetDown = pressKey(KeyEvent.KEYCODE_DPAD_DOWN, inDialog = true)
         }
         assertTrue(
             "Expected focus on User-Agent Override field, got: $afterPresetDown",

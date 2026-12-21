@@ -117,6 +117,7 @@ class SavedRecordingPlayerUiTest {
             // checking positions since either one-second fixture can already have ended.
             val withinPlayer = hasAnyAncestor(isDialog())
             val next = withinPlayer and hasContentDescription("Next part (2 of 2)")
+            val previous = withinPlayer and hasContentDescription("Previous part (1 of 2)")
             val pause = withinPlayer and hasText("Pause")
             compose.waitUntil(timeoutMillis = 10_000L) {
                 compose.onAllNodes(next).fetchSemanticsNodes().isNotEmpty() &&
@@ -132,12 +133,12 @@ class SavedRecordingPlayerUiTest {
             }
             awaitPart("Play")
             if (compose.onAllNodes(withinPlayer and hasText("2/2")).fetchSemanticsNodes().isNotEmpty()) {
-                compose.onNode(withinPlayer and hasText("|<")).performClick()
+                compose.onNode(previous).performClick()
             }
             awaitPart("1/2")
             compose.onNode(next).performClick()
             awaitPart("2/2")
-            compose.onNode(withinPlayer and hasText("|<")).performClick()
+            compose.onNode(previous).performClick()
             awaitPart("1/2")
             compose.onNode(hasAnyAncestor(isDialog()) and hasText("1.0x")).assertExists()
             compose.onNode(
