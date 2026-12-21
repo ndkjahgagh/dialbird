@@ -231,7 +231,7 @@ class V343DesktopGlReadbackOrientationTest {
         if (Platform.isWindows()) {
             Kernel32DllDir.INSTANCE?.SetDllDirectoryW((lib.parentFile.absolutePath + "\u0000").toCharArray())
         }
-        return runCatching { Native.load(lib.absolutePath, LibMpvApi::class.java) }
+        return runCatching { LibMpvNative.openLibrary(lib) }
             .getOrElse { assumeTrue("libmpv failed to load: ${it.message}", false); error("unreachable") }
     }
 

@@ -906,6 +906,21 @@ internal object LibMpvNative {
         )
     }
 
+    // On glibc a native library may register thread-local destructors. dlclose from
+    // JNA's shutdown hook can unmap those callbacks before the JVM thread exits.
+    // Hold only the library mapping for process lifetime. Every playback session
+    // still tears down its own render context, threads and mpv handle normally.
+    internal fun openLibrary(file: File, os: DesktopOs = detectDesktopOs()): LibMpvApi {
+        if (os != DesktopOs.LINUX) return Native.load(file.absolutePath, LibMpvApi::class.java)
+        val rtldNow = 2
+        val rtldNodelete = 0x1000
+        return Native.load(
+            file.absolutePath,
+            LibMpvApi::class.java,
+            mapOf(Library.OPTION_OPEN_FLAGS to (rtldNow or rtldNodelete)),
+        )
+    }
+
     private fun loadApi(): LibMpvApi {
         ensureLoopbackNoProxy()
         val os = detectDesktopOs()
@@ -929,7 +944,7 @@ internal object LibMpvNative {
                 }
             }
             lastLoadDiagnostic = "Loaded LGPL libmpv from ${libFile.absolutePath}"
-            return Native.load(libFile.absolutePath, LibMpvApi::class.java)
+            return openLibrary(libFile, os)
         }
         var lastError: Throwable? = null
         val checkedFallbacks = HashSet<String>()
@@ -945,7 +960,7 @@ internal object LibMpvNative {
                 }
                 val loaded = runCatching {
                     resolvedDllFile = fallbackFile
-                    Native.load(fallbackFile.absolutePath, LibMpvApi::class.java)
+                    openLibrary(fallbackFile, os)
                 }
                 if (loaded.isSuccess) {
                     lastLoadDiagnostic = "Loaded LGPL system libmpv from ${fallbackFile.absolutePath}"
