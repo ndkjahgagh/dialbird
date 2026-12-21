@@ -237,6 +237,7 @@ class Wave4BPlexProtocolTest {
         val stopSessions = CopyOnWriteArrayList<String>()
         val pollCount = AtomicInteger(0)
         val injectEvilOnPoll = AtomicInteger(0)
+        val malformedSegment = AtomicInteger(0)
 
         val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
             .newBuilder()
@@ -256,7 +257,9 @@ class Wave4BPlexProtocolTest {
                         .build()
                     "/session/sess-grow/base/index.m3u8" in url -> {
                         val iteration = pollCount.incrementAndGet()
-                        val body = if (injectEvilOnPoll.get() > 0 && iteration >= 2) {
+                        val body = if (malformedSegment.get() == 3 && iteration >= 3) {
+                            "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg1.m4s\n#EXTINF:4.0,\nseg2.m4s\n#EXT-X-ENDLIST"
+                        } else if (injectEvilOnPoll.get() > 0 && iteration >= 2) {
                             "#EXTM3U\n#EXTINF:4.0,\nseg0.m4s\n#EXTINF:4.0,\nhttps://evil.example.com/seg1.m4s\n#EXT-X-ENDLIST"
                         } else {
                             when (iteration) {
@@ -278,8 +281,8 @@ class Wave4BPlexProtocolTest {
                         .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
                         .body("INIT_".encodeToByteArray().toResponseBody("video/mp4".toMediaType())).build()
                     "/session/sess-grow/base/seg0.m4s" in url -> Response.Builder()
-                        .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
-                        .body("S0_".encodeToByteArray().toResponseBody("video/iso.segment".toMediaType())).build()
+                        .request(req).protocol(Protocol.HTTP_1_1).code(if (malformedSegment.get() == 2) 206 else 200).message("OK")
+                        .body((if (malformedSegment.get() == 1) "" else "S0_").encodeToByteArray().toResponseBody("video/iso.segment".toMediaType())).build()
                     "/session/sess-grow/base/seg1.m4s" in url -> Response.Builder()
                         .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
                         .body("S1_".encodeToByteArray().toResponseBody("video/iso.segment".toMediaType())).build()
@@ -334,6 +337,20 @@ class Wave4BPlexProtocolTest {
             assertTrue(recordedDelays.isNotEmpty())
             assertTrue(stopSessions.any { "session=sess-grow-ok" in it })
 
+            // A bodyless segment, a partial response and a shifted window all fail closed.
+            for (case in 1..3) {
+                pollCount.set(0)
+                malformedSegment.set(case)
+                val id = "invalid-segment-$case"
+                val badItem = item.copy(ratingKey = "995$case")
+                downloader.enqueue(id, item = badItem, mode = PlexDownloadMode.TRANSCODED_720P_4M, baseUrl = baseUrl, token = token)
+                val result = downloader.downloadTranscoded(
+                    downloadId = id, item = badItem, mode = PlexDownloadMode.TRANSCODED_720P_4M,
+                    config = cfg, baseUrl = baseUrl, routeTier = PlexRouteTier.WAN, sessionIdentifier = id,
+                )
+                assertEquals(VodDownloadEntity.STATUS_FAILED, result.status)
+            }
+            malformedSegment.set(0)
             // Wave 3A guard: cross-origin segment appearing on a later poll fails closed immediately
             pollCount.set(0)
             injectEvilOnPoll.set(1)

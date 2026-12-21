@@ -864,6 +864,9 @@ class PlexTranscodeDownloader(
                 for (keyUri in nextParsed.keyUris) {
                     validatePlaylistOrSegmentUrl(keyUri, cleanBase, allowPrivateLan)
                 }
+                if ((initWritten || completedCount > 0) && nextParsed.initSegmentUri != parsedPlaylist.initSegmentUri) {
+                    throw IOException("Blocked changed Plex initialization segment")
+                }
                 if (nextParsed.segmentUris.size < completedCount || (0 until completedCount).any { index ->
                         nextParsed.segmentUris[index] != parsedPlaylist.segmentUris[index]
                     }) throw IOException("Plex changed the downloaded segment sequence")
@@ -1458,7 +1461,8 @@ class PlexTranscodeDownloader(
                 throw CancellationException("Transcode download paused or cancelled")
             }
             try {
-                if (resp.code !in 200..299) {
+                // No Range was sent. Partial or bodyless responses cannot complete a segment.
+                if (resp.code != 200) {
                     throw IOException("Plex transcode segment HTTP ${resp.code}")
                 }
                 if (maxStorageBytes > 0L && resp.contentLength > 0L && otherUsedBytesProvider() + totalWritten + resp.contentLength > maxStorageBytes) {
