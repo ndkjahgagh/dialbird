@@ -9,6 +9,7 @@ import com.dialbird.app.cast.CastSessionUiState
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.desktop.DesktopOs
+import com.dialbird.app.data.desktop.detectDesktopOs
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
@@ -632,6 +633,28 @@ class Wave6BDesktopOsIntegrationTest {
             assertFalse(unsupportedTray.install({}, {}, {}, {}))
         } finally {
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun packagedNoticesMatchTheSettingsReaderAndHostInventory() {
+        val resource = "licenses/THIRD-PARTY-NOTICES.txt"
+        val staged = File(checkNotNull(System.getProperty("dialbird.test.stagedNotices"))).readText()
+        val cl = WindowsPlatformUiBridge::class.java.classLoader
+        val bundled = checkNotNull(cl.getResourceAsStream(resource)).bufferedReader().use { it.readText() }
+        assertEquals(staged, bundled)
+        assertEquals(staged, WindowsPlatformUiBridge.readBundledResourceText(resource))
+        val os = detectDesktopOs()
+        val library = when (os) {
+            DesktopOs.WINDOWS -> "libmpv-2.dll"
+            DesktopOs.MACOS -> "libmpv.2.dylib"
+            DesktopOs.LINUX -> "libmpv.so.2"
+        }
+        assertTrue("$os replacement instructions", "$library - exact versions and corresponding source" in staged)
+        assertTrue("$os inventory", "${os.name}-NATIVE-INVENTORY.json" in staged)
+        if (os != DesktopOs.WINDOWS) {
+            assertFalse("Windows inventory on $os", "WINDOWS-NATIVE-INVENTORY.json" in staged)
+            assertFalse("Windows instructions on $os", "libmpv-2.dll" in staged)
         }
     }
 

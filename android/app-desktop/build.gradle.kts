@@ -388,8 +388,9 @@ val verifyDesktopBundledAssets = tasks.register("verifyDesktopBundledAssets") {
 
 val desktopPackageVersion: String = providers.gradleProperty("dialbirdVersionName").get().trim()
 
+val desktopNoticesName = "THIRD-PARTY-NOTICES.txt"
 val commonDesktopLicenseFiles = listOf(
-    "THIRD-PARTY-NOTICES.txt",
+    desktopNoticesName,
     "Apache-2.0.txt",
     "LGPL-2.1.txt",
     "LGPL-3.0.txt",
@@ -548,27 +549,18 @@ fun rewriteStagedNoticesForUnixDesktop(
     offerFileName: String,
     runtimeDirDesc: String,
     releaseChannelUrl: String,
-    bundledLibs: List<Triple<String, String, String>> = emptyList(),
 ) {
-    if (!noticesFile.isFile) return
-    val text = noticesFile.readText(Charsets.UTF_8)
+    val text = noticesFile.readText(Charsets.UTF_8).replace("\r\n", "\n")
     val startMarker = "Windows libmpv-2.dll - exact versions and corresponding source"
     val endMarker = "ISC License\n-----------"
     val startIdx = text.indexOf(startMarker)
     val endIdx = if (startIdx >= 0) text.indexOf(endMarker, startIdx) else -1
-    val libListing = if (bundledLibs.isNotEmpty()) {
-        "\nBundled $osLabel native libraries (filename | id/SONAME | SHA-256):\n" +
-            bundledLibs.joinToString("\n") { (fname, id, sha) -> "- $fname ($id) sha256=$sha" } + "\n"
-    } else {
-        ""
-    }
     val unixSection = """
         $osLabel $mainLibName - exact versions and corresponding source
         -----------------------------------------------------------
         The $osLabel package bundles LGPL builds of libmpv ($mainLibName), FFmpeg,
         libplacebo, libass, and their non-base shared library closure alongside
         the application in $runtimeDirDesc.
-        $libListing
         Corresponding source and dynamic library replacement (LGPLv2.1 Section 6(a) and
         LGPLv3 Section 4(d)(1)):
         - $inventoryFileName (packaged alongside this file in licenses/)
@@ -583,12 +575,9 @@ fun rewriteStagedNoticesForUnixDesktop(
 
 
     """.trimIndent()
-    var updated = if (startIdx >= 0 && endIdx > startIdx) {
-        text.substring(0, startIdx) + unixSection + text.substring(endIdx)
-    } else {
-        text
-    }
-    updated = updated
+    require(startIdx >= 0 && endIdx > startIdx) { "Missing native library notice markers in $noticesFile" }
+    val updated = (text.substring(0, startIdx) + unixSection + text.substring(endIdx))
+        .replace("libmpv-2.dll / libmpv.2.dylib / libmpv.so.2", mainLibName)
         .replace(
             """- libbluray (including libudfread), FriBidi, LAME, libssh, libsoxr, and GNU libiconv
   (bundled inside the Windows LGPL libmpv-2.dll) - VideoLAN libbluray/libudfread,
@@ -607,13 +596,15 @@ fun rewriteStagedNoticesForUnixDesktop(
   licenses/$offerFileName, and "$osLabel $mainLibName - exact versions and corresponding source" below.""",
         )
         .replace("FriBidi 1.0.18 (bundled in Windows LGPL libmpv-2.dll)", "FriBidi (bundled in $osLabel LGPL $mainLibName)")
+    require(inventoryFileName in updated && offerFileName in updated &&
+        windowsNativeInventoryFileName !in updated && "libmpv-2.dll" !in updated
+    ) { "Incomplete $osLabel notices in $noticesFile" }
     noticesFile.writeText(updated, Charsets.UTF_8)
 }
 
 fun rewriteStagedNoticesForLinux(
     noticesFile: File,
     releaseChannelUrl: String = "https://github.com/ndkjahgagh/dialbird/releases",
-    bundledLibs: List<Triple<String, String, String>> = emptyList(),
 ) = rewriteStagedNoticesForUnixDesktop(
     noticesFile = noticesFile,
     osLabel = "Linux",
@@ -622,13 +613,11 @@ fun rewriteStagedNoticesForLinux(
     offerFileName = linuxNativeOfferFileName,
     runtimeDirDesc = "lib/app/resources/",
     releaseChannelUrl = releaseChannelUrl,
-    bundledLibs = bundledLibs,
 )
 
 fun rewriteStagedNoticesForMac(
     noticesFile: File,
     releaseChannelUrl: String = "https://github.com/ndkjahgagh/dialbird/releases",
-    bundledLibs: List<Triple<String, String, String>> = emptyList(),
 ) = rewriteStagedNoticesForUnixDesktop(
     noticesFile = noticesFile,
     osLabel = "macOS",
@@ -637,7 +626,6 @@ fun rewriteStagedNoticesForMac(
     offerFileName = macosNativeOfferFileName,
     runtimeDirDesc = "Contents/app/resources/",
     releaseChannelUrl = releaseChannelUrl,
-    bundledLibs = bundledLibs,
 )
 
 fun verifyStagedOsLicenses(
@@ -1220,21 +1208,61 @@ val stagePackagedMpvResources = tasks.register<Sync>("stagePackagedMpvResources"
     }
 }
 
+// Generate the notices independently of native staging so regular JVM builds
+// need no mpv installation. Exact library hashes live in the adjacent inventory.
+val desktopNoticesSource = file("src/main/resources/licenses/$desktopNoticesName")
+val desktopNoticesOutput = layout.buildDirectory.file("generated/desktop-notices/$desktopNoticesName")
+val desktopHostOs = org.gradle.internal.os.OperatingSystem.current()
+val generateDesktopNotices = tasks.register("generateDesktopNotices") {
+    inputs.file(desktopNoticesSource)
+    inputs.property("desktopHostOs", System.getProperty("os.name"))
+    inputs.property("releaseChannelUrl", linuxReleaseChannelUrl)
+    outputs.file(desktopNoticesOutput)
+    doLast {
+        val output = desktopNoticesOutput.get().asFile
+        // Windows signing and native inventory verification use the original bytes.
+        desktopNoticesSource.copyTo(output, overwrite = true)
+        when {
+            desktopHostOs.isLinux -> rewriteStagedNoticesForLinux(output, linuxReleaseChannelUrl)
+            desktopHostOs.isMacOsX -> rewriteStagedNoticesForMac(output, linuxReleaseChannelUrl)
+            else -> Unit
+        }
+    }
+}
+
+// Exclude only the source-set template. A task-level exclusion would also
+// remove the generated copy from processResources.
+sourceSets.named("main") {
+    resources.exclude("licenses/$desktopNoticesName")
+}
+tasks.named<ProcessResources>("processResources") {
+    from(generateDesktopNotices) { into("licenses") }
+}
+
+fun verifyDesktopNoticeCopies(jarFile: File, staged: File) {
+    val expected = desktopNoticesOutput.get().asFile.readBytes()
+    require(expected.isNotEmpty() && staged.readBytes().contentEquals(expected)) {
+        "Desktop notices differ from the generated resource: $staged"
+    }
+    ZipFile(jarFile).use { zip ->
+        val path = "licenses/$desktopNoticesName"
+        val entry = zip.entries().asSequence().singleOrNull { it.name == path }
+            ?: throw GradleException("Expected exactly one $path in $jarFile")
+        require(zip.getInputStream(entry).use { it.readBytes() }.contentEquals(expected)) {
+            "Desktop JAR notices differ from $staged"
+        }
+    }
+}
+
 val stagePackagedLicenseResources = tasks.register<Sync>("stagePackagedLicenseResources") {
     dependsOn(verifyDesktopLicenses)
-    inputs.property("linuxReleaseChannelUrl", linuxReleaseChannelUrl)
     into(layout.buildDirectory.dir("desktop-app-resources/common/licenses"))
+    from(generateDesktopNotices)
     from(file("src/main/resources/licenses")) {
         include(commonDesktopLicenseFiles)
-        exclude(windowsNativeInventoryFileName, linuxNativeOfferFileName, macosNativeOfferFileName)
+        exclude(windowsNativeInventoryFileName, linuxNativeOfferFileName, macosNativeOfferFileName, desktopNoticesName)
     }
     doLast {
-        val hostOs = org.gradle.internal.os.OperatingSystem.current()
-        if (hostOs.isLinux) {
-            rewriteStagedNoticesForLinux(File(destinationDir, "THIRD-PARTY-NOTICES.txt"), linuxReleaseChannelUrl)
-        } else if (hostOs.isMacOsX) {
-            rewriteStagedNoticesForMac(File(destinationDir, "THIRD-PARTY-NOTICES.txt"), linuxReleaseChannelUrl)
-        }
         for (req in commonDesktopLicenseFiles) {
             val staged = File(destinationDir, req)
             if (!staged.isFile || staged.length() <= 0L) {
@@ -1252,6 +1280,16 @@ val stagePackagedLicenseResources = tasks.register<Sync>("stagePackagedLicenseRe
     }
 }
 
+val stagedDesktopNotices = layout.buildDirectory.file("desktop-app-resources/common/licenses/$desktopNoticesName")
+val desktopAppJar = tasks.named<Jar>("jar").flatMap { it.archiveFile }
+verifyDesktopBundledAssets.configure {
+    dependsOn(stagePackagedLicenseResources)
+    inputs.file(stagedDesktopNotices)
+    doLast {
+        verifyDesktopNoticeCopies(desktopAppJar.get().asFile, stagedDesktopNotices.get().asFile)
+    }
+}
+
 val stageDesktopJpackageInput = tasks.register<Sync>("stageDesktopJpackageInput") {
     dependsOn(tasks.named("jar"), ":dvr-agent:jar", verifyLgplMpvPreflight, verifyDesktopLicenses, verifyDesktopBundledAssets)
     inputs.property("packageVersion", desktopPackageVersion)
@@ -1262,11 +1300,7 @@ val stageDesktopJpackageInput = tasks.register<Sync>("stageDesktopJpackageInput"
     into(layout.buildDirectory.dir("jpackage-input"))
     from(tasks.named("jar"))
     from(configurations.runtimeClasspath)
-    from(file("src/main/resources/licenses")) {
-        include(commonDesktopLicenseFiles)
-        exclude(windowsNativeInventoryFileName, linuxNativeOfferFileName, macosNativeOfferFileName)
-        into("licenses")
-    }
+    from(stagePackagedLicenseResources) { into("licenses") }
     val os = org.gradle.internal.os.OperatingSystem.current()
     if (os.isWindows) {
         from(file("src/main/resources/licenses/$windowsNativeInventoryFileName")) {
@@ -1290,7 +1324,7 @@ val stageDesktopJpackageInput = tasks.register<Sync>("stageDesktopJpackageInput"
         if (os.isLinux) {
             finalizeStagedLinuxMpvDir(destinationDir)
             verifyAndWriteLinuxSourceOfferIfProvided(File(stagedLicDir, linuxNativeOfferFileName))
-            val bundled = generateLinuxNativeInventoryJson(
+            generateLinuxNativeInventoryJson(
                 stagedDir = destinationDir,
                 outputFile = File(stagedLicDir, linuxNativeInventoryFileName),
                 packageVersion = desktopPackageVersion,
@@ -1298,17 +1332,19 @@ val stageDesktopJpackageInput = tasks.register<Sync>("stageDesktopJpackageInput"
                 sourceArchivePattern = linuxSourceArchivePattern,
                 pinnedHashes = loadLinuxPinnedSha256Set(),
             )
-            rewriteStagedNoticesForLinux(File(stagedLicDir, "THIRD-PARTY-NOTICES.txt"), linuxReleaseChannelUrl, bundled)
         } else if (os.isMacOsX) {
             finalizeStagedMacMpvDir(destinationDir)
-            val bundled = generateMacNativeInventoryJson(
+            generateMacNativeInventoryJson(
                 stagedDir = destinationDir,
                 outputFile = File(stagedLicDir, macosNativeInventoryFileName),
                 packageVersion = desktopPackageVersion,
                 releaseChannelUrl = linuxReleaseChannelUrl,
             )
-            rewriteStagedNoticesForMac(File(stagedLicDir, "THIRD-PARTY-NOTICES.txt"), linuxReleaseChannelUrl, bundled)
         }
+        verifyDesktopNoticeCopies(
+            File(destinationDir, desktopAppJar.get().asFile.name),
+            File(stagedLicDir, desktopNoticesName),
+        )
         verifyStagedOsLicenses(
             stagedLicDir = stagedLicDir,
             os = os,
@@ -1354,6 +1390,9 @@ tasks.named("check").configure {
 }
 
 tasks.withType<Test>().configureEach {
+    dependsOn(stagePackagedLicenseResources)
+    inputs.file(stagedDesktopNotices)
+    systemProperty("dialbird.test.stagedNotices", stagedDesktopNotices.get().asFile.absolutePath)
     systemProperty("file.encoding", "UTF-8")
     resolveCachedMpvDir()?.let { dir ->
         systemProperty("dialbird.mpv.dir", dir.absolutePath)
