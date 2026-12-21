@@ -257,12 +257,15 @@ internal fun findMatchingGuideRecordingStatus(
             Recording.SCHEDULED -> hasScheduled = true
         }
     }
-    for (rec in dispatcharrRecordings) {
-        if (rec.sourceId.isNotBlank() && rec.sourceId != channel.sourceId) continue
-        val channelMatch = rec.channelName.isNotBlank() && rec.channelName.equals(channel.title, ignoreCase = true)
-        val titleMatch = program.title.isNotBlank() && rec.title.equals(program.title, ignoreCase = true)
-        val sameSlot = abs(rec.startEpochSec - progStart) <= 120L && (channelMatch || titleMatch)
-        if (!sameSlot) continue
+    val sourceRows = dispatcharrRecordings.filter { it.sourceId == channel.sourceId }
+    val mappedId = com.dialbird.app.data.ingest.DispatcharrUrls.channelKeyFromStreamUrl(channel.streamRef)
+        ?.takeIf { it.startsWith("xc:") }?.removePrefix("xc:")?.toIntOrNull()
+    val sameNameId = if (mappedId == null) sourceRows.asSequence()
+        .filter { it.channelName.isNotBlank() && it.channelName.trim().equals(channel.title.trim(), ignoreCase = true) }
+        .map { it.channelId }.distinct().singleOrNull() else null
+    for (rec in sourceRows) {
+        if (rec.channelId != (mappedId ?: sameNameId)) continue
+        if (abs(rec.startEpochSec - progStart) > 120L) continue
         when (rec.status) {
             DispatcharrRecordingStatus.RECORDING -> return GuideProgramRecordingStatus.RECORDING
             DispatcharrRecordingStatus.SCHEDULED -> hasScheduled = true

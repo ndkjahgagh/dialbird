@@ -571,7 +571,9 @@ internal class DispatcharrDvrDelegate(
         ended: Boolean,
         restart: Boolean = false,
     ) {
-        if (!isDispatcharrPlaybackCurrent(session) || (restart && !session.restart)) return
+        // Start Over may be requested during a resumed session as well as on
+        // its card. Only explicit requests use the zero-position restart flag.
+        if (!isDispatcharrPlaybackCurrent(session) || (restart && positionMs != 0L)) return
         ctx.scope.launch(start = CoroutineStart.UNDISPATCHED) {
             bookmarkLock.withLock {
                 withContext(ctx.ioDispatcher) {

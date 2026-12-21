@@ -805,6 +805,13 @@ class DvrControllerTest {
             assertEquals("https://server.invalid/fresh-2.ts", resumed.media.first)
             assertEquals(28_000L, resumed.startMs)
             assertFalse(controller.isDispatcharrPlaybackCurrent(first))
+            controller.saveDispatcharrProgress(first, 0L, 0L, ended = false, restart = true)
+            assertEquals(28_000L, db.playbackProgressDao().getByKey(key, profile)?.positionMs)
+            controller.saveDispatcharrProgress(resumed, 0L, 0L, ended = false, restart = true)
+            withTimeout(10_000) { while (db.playbackProgressDao().getByKey(key, profile) != null) delay(10) }
+            controller.saveDispatcharrProgress(resumed, 2_000L, 90_000L, ended = false)
+            controller.saveDispatcharrProgress(resumed, 28_000L, 90_000L, ended = false)
+            withTimeout(10_000) { while (db.playbackProgressDao().getByKey(key, profile) == null) delay(10) }
             assertNull(controller.openDispatcharrPlayback(rec, "other", restart = false))
             revoked.set(true)
             assertNull(controller.openDispatcharrPlayback(rec, profile, restart = false))

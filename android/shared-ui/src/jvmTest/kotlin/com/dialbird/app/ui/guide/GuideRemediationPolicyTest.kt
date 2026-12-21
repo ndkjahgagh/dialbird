@@ -136,6 +136,16 @@ class GuideRemediationPolicyTest {
             GuideProgramRecordingStatus.RECORDING,
             findMatchingGuideRecordingStatus(ch, future, emptyList(), listOf(serverRec)),
         )
+        assertEquals(
+            GuideProgramRecordingStatus.NONE,
+            findMatchingGuideRecordingStatus(channel(id = "ch-2"), future, emptyList(), listOf(serverRec)),
+        )
+        assertEquals(
+            GuideProgramRecordingStatus.NONE,
+            findMatchingGuideRecordingStatus(
+                ch.copy(streamRef = "https://fixture.invalid/live/u/p/8.ts"), future, emptyList(), listOf(serverRec),
+            ),
+        )
     }
 
     @Test
