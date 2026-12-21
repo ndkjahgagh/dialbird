@@ -5,6 +5,53 @@ import DialbirdCore
 import AMSMB2
 #endif
 
+/// One clock covers lookup, connection, fallback and dispatch of a destructive operation.
+/// The caller may abandon work only while it is still read-only. Once a request owns
+/// the claim, keep it until the bounded transport and any read-back have settled.
+final class RemoteRemovalDeadline: @unchecked Sendable {
+    let deadline: DispatchTime
+    private let lock = NSLock()
+    private var started = false
+    private var expired = false
+
+    init(seconds: TimeInterval) {
+        deadline = .now() + max(0, seconds)
+    }
+
+    var remaining: TimeInterval {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let end = deadline.uptimeNanoseconds
+        return now >= end ? 0 : Double(end - now) / 1_000_000_000
+    }
+
+    func begin() -> TimeInterval? {
+        lock.lock()
+        defer { lock.unlock() }
+        let budget = remaining
+        guard !expired, !started, budget >= 0.5 else { return nil }
+        started = true
+        return budget
+    }
+
+    func expireBeforeStart() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !started else { return false }
+        expired = true
+        return true
+    }
+
+    func wait(for worker: Task<Void, Never>, signal: DispatchSemaphore) -> Bool {
+        guard signal.wait(timeout: deadline) == .timedOut else { return true }
+        if expireBeforeStart() {
+            worker.cancel()
+            return false
+        }
+        signal.wait()
+        return true
+    }
+}
+
 /// Native iOS/iPadOS/tvOS SMBv2/3 recording, index storage, and streaming HTTP loopback proxy backed by AMSMB2.
 /// Registered into `:core-data` via `AppleSmbBridge.shared.register(delegate:)`.
 final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
@@ -29,13 +76,21 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
     fileprivate static func connectShareEncryptedFirst(
         client: SMB2Manager,
         share: String,
-        allowFallback: Bool
+        allowFallback: Bool,
+        removal: RemoteRemovalDeadline? = nil
     ) async throws -> Bool {
+        try Task.checkCancellation()
         do {
             try await client.connectShare(name: share, encrypted: true)
             return true
         } catch {
             guard allowFallback else { throw error }
+            try Task.checkCancellation()
+            if let removal {
+                let budget = removal.remaining
+                guard budget >= 0.5 else { throw URLError(.timedOut) }
+                client.timeout = min(15, budget)
+            }
             try await client.connectShare(name: share, encrypted: false)
             return false
         }
@@ -101,26 +156,42 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
     func deleteRecordingResult(config: SmbDvrConfig, relativePath: String) -> SmbDeleteResult {
         #if canImport(AMSMB2)
         let configBox = UncheckedSendable(value: config)
+        let removal = RemoteRemovalDeadline(seconds: 18)
         return runSyncBounded(
-            timeoutSeconds: 18.0,
-            fallback: AppleResultFactories.shared.smbDeleteFailed(reason: "SMB delete timed out")
+            timeoutSeconds: 18,
+            removal: removal,
+            fallback: AppleResultFactories.shared.smbDeleteFailed(reason: "SMB connection timed out before deletion")
         ) {
             do {
                 let cfg = configBox.value
                 let (client, share) = try self.makeClient(config: cfg)
-                _ = try await Self.connectShareEncryptedFirst(client: client, share: share, allowFallback: cfg.allowUnencryptedSmb2Fallback)
+                _ = try await Self.connectShareEncryptedFirst(
+                    client: client, share: share, allowFallback: cfg.allowUnencryptedSmb2Fallback, removal: removal
+                )
                 let clean = Self.cleanRelativePath(relativePath)
                 guard !clean.isEmpty else {
                     return AppleResultFactories.shared.smbDeleteFailed(reason: "INVALID_PATH")
                 }
+                guard let budget = removal.begin() else {
+                    return AppleResultFactories.shared.smbDeleteFailed(reason: "SMB connection timed out before deletion")
+                }
+                client.timeout = min(15, budget)
                 do {
                     try await client.removeItem(atPath: clean)
                     return AppleResultFactories.shared.smbDeleted()
-                } catch {
-                    if Self.isNotFoundError(error) {
+                } catch let deleteError {
+                    if Self.isNotFoundError(deleteError) {
                         return AppleResultFactories.shared.smbDeleteNotFound()
                     }
-                    return AppleResultFactories.shared.smbDeleteFailed(reason: error.localizedDescription)
+                    // A lost reply can mean the server committed the delete. Never retry blindly.
+                    client.timeout = 3
+                    do {
+                        _ = try await client.attributesOfItem(atPath: clean)
+                    } catch {
+                        if Self.isNotFoundError(error) { return AppleResultFactories.shared.smbDeleteNotFound() }
+                        return AppleResultFactories.shared.smbDeleteFailed(reason: "Deletion unconfirmed. Refresh NAS recordings before retrying.")
+                    }
+                    return AppleResultFactories.shared.smbDeleteFailed(reason: deleteError.localizedDescription)
                 }
             } catch {
                 return AppleResultFactories.shared.smbDeleteFailed(reason: error.localizedDescription)
@@ -362,28 +433,29 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
         let smbConfigBox = UncheckedSendable(value: smbConfig)
         let relPath = parsed.relativePath
         let reachable = await Self.withBoundedTimeout(seconds: boundedTimeout, fallback: false) {
-            await Task.detached(priority: .userInitiated) {
-                do {
-                    let cfg = smbConfigBox.value
-                    let (client, share) = try self.makeClient(config: cfg, timeoutSeconds: boundedTimeout)
+            do {
+                try Task.checkCancellation()
+                let cfg = smbConfigBox.value
+                let (client, share) = try self.makeClient(config: cfg, timeoutSeconds: boundedTimeout)
+                return try await withTaskCancellationHandler {
+                    try Task.checkCancellation()
                     _ = try await Self.connectShareEncryptedFirst(client: client, share: share, allowFallback: cfg.allowUnencryptedSmb2Fallback)
+                    try Task.checkCancellation()
                     let attrs = try await client.attributesOfItem(atPath: relPath)
-                    let fileSize = (attrs[.fileSizeKey] as? NSNumber)?.int64Value ?? 0
-                    guard fileSize > 0 else { return false }
-                    var readOk = false
+                    guard ((attrs[.fileSizeKey] as? NSNumber)?.int64Value ?? 0) > 0 else { return false }
+                    try Task.checkCancellation()
                     for try await chunk in client.contents(atPath: relPath, range: UInt64(0)..<UInt64(1)) {
-                        if !chunk.isEmpty {
-                            readOk = true
-                            break
-                        }
+                        if !chunk.isEmpty { return true }
                     }
-                    return readOk
-                } catch {
                     return false
+                } onCancel: {
+                    client.disconnectShare(gracefully: false, completionHandler: nil)
                 }
-            }.value
+            } catch {
+                return false
+            }
         }
-        guard reachable else { return nil }
+        guard reachable, !Task.isCancelled else { return nil }
         return streamingLoopbackUrl(config: smbConfig, relativePath: parsed.relativePath)
         #else
         _ = (smbConfig, timeoutSeconds)
@@ -595,20 +667,20 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
 
     fileprivate func runSyncBounded<T>(
         timeoutSeconds: TimeInterval,
+        removal: RemoteRemovalDeadline? = nil,
         fallback: T,
         _ work: @escaping @Sendable () async -> T
     ) -> T {
         let semaphore = DispatchSemaphore(value: 0)
         let box = LockedBox<T>()
-        syncWorkQueue.async {
-            Task.detached(priority: .userInitiated) {
-                let res = await work()
-                box.set(res)
-                semaphore.signal()
-            }
+        let worker = Task.detached(priority: .userInitiated) {
+            box.set(await work())
+            semaphore.signal()
         }
-        let waitResult = semaphore.wait(timeout: .now() + max(0.1, timeoutSeconds))
-        if waitResult == .timedOut {
+        if let removal {
+            guard removal.wait(for: worker, signal: semaphore) else { return fallback }
+        } else if semaphore.wait(timeout: .now() + max(0.1, timeoutSeconds)) == .timedOut {
+            worker.cancel()
             return fallback
         }
         return box.get() ?? fallback
@@ -649,25 +721,25 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
         operation: @escaping @Sendable () async -> T
     ) async -> T {
         let clampedNs = UInt64(max(0.05, seconds) * 1_000_000_000)
-        return await withTaskGroup(of: T?.self) { group in
-            group.addTask {
-                await operation()
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: clampedNs)
-                return nil
-            }
-            while let next = await group.next() {
-                if let value = next {
-                    group.cancelAll()
-                    return value
-                } else {
-                    group.cancelAll()
-                    return fallback
-                }
-            }
-            return fallback
+        guard !Task.isCancelled else { return fallback }
+        // A task group must join a non-cooperative socket operation, even after cancelAll().
+        // Finish a single-result stream on expiry and let the cancelled worker disconnect.
+        let (stream, result) = AsyncStream<T>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let worker = Task.detached(priority: .userInitiated) {
+            result.yield(await operation())
+            result.finish()
         }
+        let timer = Task.detached {
+            try? await Task.sleep(nanoseconds: clampedNs)
+            result.finish()
+        }
+        defer {
+            timer.cancel()
+            worker.cancel()
+            result.finish()
+        }
+        var iterator = stream.makeAsyncIterator()
+        return await iterator.next() ?? fallback
     }
 
     struct SmbAtomicFileOps {

@@ -444,11 +444,13 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         return try await fetchRecordings(server: server)
     }
 
-    private func fetchRecordings(server: CompanionServerRecord, confirmSchedule: Bool = false) async throws -> [CompanionRecordingItem] {
+    func fetchRecordings(
+        server: CompanionServerRecord, confirmSchedule: Bool = false, resourceTimeout: TimeInterval? = nil
+    ) async throws -> [CompanionRecordingItem] {
         let path = confirmSchedule ? "/api/dvr/recordings?confirmSchedule=true" : "/api/dvr/recordings"
         let (data, response) = try await authorizedRequest(
             server: server, path: path, method: "GET",
-            resourceTimeout: confirmSchedule ? Self.scheduleRequestDeadline : nil
+            resourceTimeout: confirmSchedule ? Self.scheduleRequestDeadline : resourceTimeout
         )
         if confirmSchedule, response.value(forHTTPHeaderField: "X-Dialbird-Schedule-Confirmed") != "true" {
             throw NSError(domain: "LanCompanion", code: -12)
@@ -582,6 +584,50 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
             trims: trims,
             originDevice: originDevice
         )
+    }
+
+    /// A slow status request must not queue a mutation after the caller has released
+    /// its row. Pin both stages to the original server, even if pairing changes.
+    func removeRecording(
+        id: String, server: CompanionServerRecord, cancelOnly: Bool, removal: RemoteRemovalDeadline
+    ) async throws {
+        try Task.checkCancellation()
+        guard currentServer == server, let encoded = Self.encodedPathId(id) else {
+            throw NSError(domain: "LanCompanion", code: -10, userInfo: [NSLocalizedDescriptionKey: "DVR pairing or recording changed. Refresh before deleting."])
+        }
+        let path = "/api/dvr/recordings/\(encoded)" + (cancelOnly ? "/cancel" : "")
+        try await Self.confirmRemoval(
+            id: id, removal: removal,
+            submit: { budget in
+                _ = try await self.authorizedRequest(
+                    server: server, path: path, method: cancelOnly ? "POST" : "DELETE", resourceTimeout: budget
+                )
+            },
+            readBack: { try await self.fetchRecordings(server: server, resourceTimeout: 3) }
+        )
+    }
+
+    static func confirmRemoval(
+        id: String,
+        removal: RemoteRemovalDeadline,
+        submit: (TimeInterval) async throws -> Void,
+        readBack: () async throws -> [CompanionRecordingItem]
+    ) async throws {
+        guard let budget = removal.begin() else { throw URLError(.timedOut) }
+        do {
+            try await submit(budget)
+        } catch let requestError {
+            let ns = requestError as NSError
+            if ns.domain == "LanCompanion", ns.code == 404 { return }
+            // Check the same ID before declaring a retry safe. A completed/partial
+            // item must survive an ambiguous cancellation, just like the initial lookup.
+            guard let rows = try? await readBack() else {
+                throw NSError(domain: "LanCompanion", code: -13, userInfo: [
+                    NSLocalizedDescriptionKey: "Removal unconfirmed. Refresh Companion recordings before retrying."
+                ])
+            }
+            if rows.contains(where: { $0.id == id }) { throw requestError }
+        }
     }
 
     func cancelRecording(id: String) async throws {

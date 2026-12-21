@@ -234,12 +234,13 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
                     reason: "LAN DVR Companion is not paired."
                 )
             }
-            if companion.currentServer != nil, let safeId = Self.sanitizedRecordingId(item.id) {
+            if let server = companion.currentServer, let safeId = Self.sanitizedRecordingId(item.id) {
                 let errBox = LockedBox<Error>()
                 let blockedCompletedBox = LockedBox<Bool>()
                 let semaphore = DispatchSemaphore(value: 0)
                 let localWasScheduled = (item.status == Recording.Companion.shared.SCHEDULED)
-                Task.detached { [weak self] in
+                let removal = RemoteRemovalDeadline(seconds: 10)
+                let worker = Task.detached { [weak self] in
                     defer { semaphore.signal() }
                     guard let self else {
                         errBox.set(NSError(domain: "AppleDvrBridge", code: -1, userInfo: [NSLocalizedDescriptionKey: "DVR bridge unavailable."]))
@@ -249,27 +250,30 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
                         if localWasScheduled {
                             // H11: Before removing a local row still marked Scheduled, check the Companion's
                             // authoritative status so deleting a stale Scheduled row never destroys a completed recording.
-                            let remoteItems = try await self.companion.fetchRecordings()
+                            try Task.checkCancellation()
+                            let lookupBudget = removal.remaining
+                            guard lookupBudget >= 0.5 else { throw URLError(.timedOut) }
+                            let remoteItems = try await self.companion.fetchRecordings(server: server, resourceTimeout: lookupBudget)
                             if let remote = remoteItems.first(where: { $0.id == safeId }) {
                                 if remote.status == Recording.Companion.shared.SCHEDULED ||
                                     remote.status == Recording.Companion.shared.ACTIVE {
-                                    try await self.companion.cancelRecording(id: safeId)
+                                    try await self.companion.removeRecording(id: safeId, server: server, cancelOnly: true, removal: removal)
                                 } else if remote.status == Recording.Companion.shared.COMPLETE ||
                                     remote.status == Recording.Companion.shared.PARTIAL {
                                     blockedCompletedBox.set(true)
                                 } else {
-                                    try await self.companion.deleteRecording(id: safeId)
+                                    try await self.companion.removeRecording(id: safeId, server: server, cancelOnly: false, removal: removal)
                                 }
                             }
                             // If absent on Companion, treat as already removed so local row cleans up cleanly.
                         } else {
-                            try await self.companion.deleteRecording(id: safeId)
+                            try await self.companion.removeRecording(id: safeId, server: server, cancelOnly: false, removal: removal)
                         }
                     } catch {
                         errBox.set(error)
                     }
                 }
-                if semaphore.wait(timeout: .now() + 10) == .timedOut {
+                if !removal.wait(for: worker, signal: semaphore) {
                     if isCompanionManaged {
                         return AppleResultFactories.shared.recordingStorageDeleteFailed(
                             storage: "Companion",
@@ -281,15 +285,11 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
                         storage: "Companion",
                         reason: "Recording already completed on LAN DVR Companion; refresh before deleting."
                     )
-                } else if let err = errBox.get() {
-                    let nsErr = err as NSError
-                    let isAlreadyDeleted = (nsErr.domain == "LanCompanion" && nsErr.code == 404)
-                    if isCompanionManaged && !isAlreadyDeleted {
-                        return AppleResultFactories.shared.recordingStorageDeleteFailed(
-                            storage: "Companion",
-                            reason: err.localizedDescription
-                        )
-                    }
+                } else if isCompanionManaged, let err = errBox.get() {
+                    return AppleResultFactories.shared.recordingStorageDeleteFailed(
+                        storage: "Companion",
+                        reason: err.localizedDescription
+                    )
                 }
             }
         }

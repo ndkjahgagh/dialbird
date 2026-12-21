@@ -326,6 +326,49 @@ final class AppleSmbAndDvrTests: XCTestCase {
         XCTAssertNil(ApplePlexSmbPathHelper.parseHttpByteRange("bytes=200-100", fileSize: 1000))
     }
 
+    func testRemoteRemovalRejectsLateAndDuplicateMutations() {
+        let timedOut = RemoteRemovalDeadline(seconds: 0)
+        XCTAssertNil(timedOut.begin())
+        XCTAssertTrue(timedOut.expireBeforeStart())
+        let cancelled = RemoteRemovalDeadline(seconds: 10)
+        XCTAssertTrue(cancelled.expireBeforeStart())
+        XCTAssertNil(cancelled.begin())
+        let started = RemoteRemovalDeadline(seconds: 10)
+        XCTAssertNotNil(started.begin())
+        XCTAssertNil(started.begin())
+        XCTAssertFalse(started.expireBeforeStart())
+    }
+
+    func testRemoteRemovalTimeoutRetiresDelayedLookupBeforeItCanDelete() {
+        let deadline = RemoteRemovalDeadline(seconds: 0.1)
+        let signal = DispatchSemaphore(value: 0)
+        let proceed = DispatchSemaphore(value: 0)
+        let deleted = LockedBox<Bool>()
+        let worker = Task.detached {
+            proceed.wait()
+            deleted.set(deadline.begin() != nil)
+            signal.signal()
+        }
+        XCTAssertFalse(deadline.wait(for: worker, signal: signal))
+        proceed.signal()
+        XCTAssertEqual(signal.wait(timeout: .now() + 3), .success)
+        XCTAssertEqual(deleted.get(), false)
+    }
+
+    func testAppleSmbTimeoutDoesNotJoinDetachedProbe() async {
+        let start = Date()
+        let result = await AppleSmbClient.withBoundedTimeout(seconds: 0.1, fallback: false) {
+            await Task.detached {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                return true
+            }.value
+        }
+        XCTAssertFalse(result)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+        let success = await AppleSmbClient.withBoundedTimeout(seconds: 2, fallback: false) { true }
+        XCTAssertTrue(success)
+    }
+
     func testAppleSmbBoundedTimeoutAndFallbackPlanner() async throws {
         let start = Date()
         let timedOut = await AppleSmbClient.withBoundedTimeout(seconds: 0.15, fallback: false) {
@@ -405,6 +448,44 @@ final class AppleSmbAndDvrTests: XCTestCase {
         )
         let resumed = ApplePlexSmbPlaybackPlanner.copyConfig(baseCfg, resumePositionMs: 42_000)
         XCTAssertEqual(resumed.startPositionMs?.int64Value, 42_000)
+    }
+
+    func testCompanionRemovalReadbackConfirmsOnlyAbsentIdWithoutRepeatingWrite() async throws {
+        var writes = 0
+        var reads = 0
+        let completed = CompanionRecordingItem(
+            id: "completed", channelId: "ch", sourceId: "source", channelTitle: "Channel",
+            title: "Game", startMs: 200, endMs: 300, status: Recording.Companion.shared.COMPLETE, detail: ""
+        )
+        let attempt: (String, TimeInterval) async throws -> Void = { id, seconds in
+            try await LanDvrCompanionClient.confirmRemoval(
+                id: id, removal: RemoteRemovalDeadline(seconds: seconds),
+                submit: { budget in
+                    XCTAssertLessThanOrEqual(budget, seconds)
+                    writes += 1
+                    throw URLError(.timedOut)
+                },
+                readBack: {
+                    reads += 1
+                    return [completed]
+                }
+            )
+        }
+        try await attempt("missing", 10)
+        do {
+            try await attempt("completed", 10)
+            XCTFail("A completed recording must survive an ambiguous cancellation")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .timedOut)
+        }
+        do {
+            try await attempt("expired", 0)
+            XCTFail("No mutation may start after timeout")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .timedOut)
+        }
+        XCTAssertEqual(writes, 2)
+        XCTAssertEqual(reads, 2)
     }
 
     func testCompanionScheduleReadbackConfirmsLostResponseWithoutRepeatingWrite() async throws {
