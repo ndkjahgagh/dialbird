@@ -456,6 +456,42 @@ class VodDownloadManagerRemediationTest {
     }
 
     @Test
+    fun overlongRangeCannotLeaveACompletablePartialOnRetry() = runTest {
+        val url = "https://cdn.example.org/video.mp4"
+        for (length in listOf(20L, -1L)) {
+            val fs = FakeFileSystem()
+            val dir = "/overflow".toPath().also { fs.createDirectories(it) }
+            val requests = mutableListOf<String?>()
+            val manager = VodDownloadManager(
+                dao = ThreadSafeVodDownloadDao(), downloadsDir = dir, fileSystem = fs,
+                minHostRequestIntervalMs = 0L,
+                streamOpener = { _, _, headers, _ ->
+                    requests.add(headers["Range"])
+                    when {
+                        requests.size == 1 -> HttpBufferedResponse(
+                            source = Buffer().writeUtf8("X".repeat(20)), code = 206, finalUrl = url,
+                            contentLength = length, contentRangeHeader = "bytes 0-9/20", etagHeader = "\"media\"",
+                        )
+                        headers["Range"] != null -> HttpBufferedResponse(
+                            source = Buffer(), code = 416, finalUrl = url, contentRangeHeader = "bytes */20",
+                            etagHeader = "\"media\"",
+                        )
+                        else -> HttpBufferedResponse(
+                            source = Buffer().writeUtf8("A".repeat(20)), code = 200, finalUrl = url, contentLength = 20L,
+                        )
+                    }
+                },
+            )
+            val entry = manager.enqueue("overrun", sourceId = "iptv", itemKind = "iptv_movie", itemId = "1", title = "Movie", streamRef = url)
+            val request = ResolvedPlaybackRequest(url, "UA")
+            assertEquals(VodDownloadEntity.STATUS_FAILED, manager.download(entry.downloadId, request).status)
+            assertEquals(VodDownloadEntity.STATUS_COMPLETED, manager.resume(entry.downloadId, request).status)
+            assertEquals(listOf<String?>(null, null), requests)
+            assertEquals("A".repeat(20), fs.read(entry.localPath.toPath()) { readUtf8() })
+        }
+    }
+
+    @Test
     fun freshPartialResponseCannotCompleteWithoutProofOfTotalMediaLength() = runTest {
         val url = "https://cdn.example.org/video.mp4"
         for (range in listOf("bytes 0-9/*", null, "invalid", "bytes 0-9/10")) {

@@ -369,6 +369,9 @@ internal class HttpRangeTransferEngine(
                                             resp.contentLength > 0L -> (if (isPartial) effectiveExistingBytes else 0L) + resp.contentLength
                                             else -> -1L
                                         }
+                                        if (rangeSpec != null && resp.contentLength >= 0L &&
+                                            resp.contentLength != expectedChunkEndBytes - rangeSpec.start
+                                        ) throw IOException("Media range length mismatch")
                                         if (!isPartial) {
                                             currentDownloaded = 0L
                                             ConcurrentDownloadCoordinator.updateActiveQuotaBytes(dirKey, transferKey, 0L)
@@ -491,6 +494,7 @@ internal class HttpRangeTransferEngine(
                                         var pausedForWifi = false
                                         var pausedForStorage = false
                                         var midBodyIoError: IOException? = null
+                                        var rangeOverrun = false
                                         val bytesBeforeChunk = currentDownloaded
                                         var bytesSinceFreeSpaceCheck = 0L
                                         var bytesSinceLoopMetrics = 0L
@@ -519,6 +523,12 @@ internal class HttpRangeTransferEngine(
                                                     break
                                                 }
                                                 if (read > 0L) {
+                                                    // Never append bytes outside a 206 slice. Otherwise a subsequent
+                                                    // 416 probe could mistake a rejected body for a complete file.
+                                                    if (rangeSpec != null && read > expectedChunkEndBytes - currentDownloaded) {
+                                                        rangeOverrun = true
+                                                        break
+                                                    }
                                                     if (maxStorageBytes > 0L) {
                                                         var otherUsed = cachedOtherUsedBytes
                                                         if (otherUsed + currentDownloaded + read > maxStorageBytes) {
@@ -591,6 +601,10 @@ internal class HttpRangeTransferEngine(
                                             midBodyIoError = io
                                         } finally {
                                             runCatching { sink.close() }
+                                        }
+                                        if (rangeOverrun) {
+                                            fileSystem.delete(ckptPath, mustExist = false)
+                                            throw IOException("Media body exceeded its declared range")
                                         }
 
                                         if (midBodyIoError != null &&
