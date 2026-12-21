@@ -123,7 +123,7 @@ class ReminderController(
                     val due = eligible.firstOrNull { it.triggerEpochSec >= now - 15L } ?: eligible.firstOrNull()
                     if (due != null) {
                         if (hidden) {
-                            deliverReminderAsNotification(due)
+                            postNotificationIfStillPending(due)
                         } else {
                             val title = host.enabledChannel(due.channelId)?.title
                             triggerReminderBanner(due, title ?: due.subtitle, missed = due.triggerEpochSec < now - 15L)
@@ -170,7 +170,7 @@ class ReminderController(
             !st.activeProfile.countryFilterJson.isNullOrBlank()
         if (restricted && !host.hasEnabledChannel(reminder.channelId)) return false
         val title = host.enabledChannel(reminder.channelId)?.title
-        triggerReminderBanner(reminder, title ?: reminder.subtitle, missed = false)
+        triggerReminderBanner(reminder, title ?: reminder.subtitle, missed = reminder.triggerEpochSec < nowMs() / 1000L - 15L)
         return ui.value.activeReminderBanner?.reminder?.reminderId == reminder.reminderId
     }
 
@@ -185,14 +185,10 @@ class ReminderController(
         postNotificationIfStillPending(reminder)
     }
 
-    /**
-     * Hidden-window delivery: drops [reminder] from the pending list right away (so the 10 s watcher never
-     * repeats it) and posts the OS notification, mirroring the banner hand-off.
-     */
-    private fun deliverReminderAsNotification(reminder: ReminderEntity) {
-        val id = reminder.reminderId
-        ui.update { state -> state.copy(reminders = state.reminders.filterNot { it.reminderId == id }) }
-        postNotificationIfStillPending(reminder)
+    // A rejected notification must remain eligible for a later visible banner.
+    private suspend fun finishDelivery(current: ReminderEntity) {
+        store.markFired(current.reminderId)
+        ui.update { state -> state.copy(reminders = state.reminders.filterNot { it.reminderId == current.reminderId }) }
     }
 
     private fun postNotificationIfStillPending(reminder: ReminderEntity) {
@@ -212,17 +208,17 @@ class ReminderController(
                         true
                     }
                     if (blocked) {
-                        store.markFired(current.reminderId)
+                        finishDelivery(current)
                         return@launch
                     }
                 }
                 if (!host.allowsChannelId(current.channelId)) {
-                    store.markFired(current.reminderId)
+                    finishDelivery(current)
                     return@launch
                 }
                 // H52: Only mark fired if the OS notification was actually posted/enqueued.
-                if (alarms.postNotificationNow(current)) {
-                    store.markFired(current.reminderId)
+                if (alarms.postNotificationConfirmed(current)) {
+                    finishDelivery(current)
                 }
             }
         }
@@ -318,6 +314,29 @@ class ReminderController(
         }
     }
 
+    // Registration may wait on a system authorization sheet. An unfollow or
+    // cancellation while it is visible must also withdraw a late notification.
+    internal suspend fun registerPersistedReminder(entity: ReminderEntity): Boolean? {
+        val scheduled = alarms.scheduleConfirmed(entity)
+        val pending = store.getById(entity.reminderId)
+        if (pending == null || pending.fired) {
+            alarms.cancel(entity.reminderId)
+            return null
+        }
+        if (pending != entity) {
+            alarms.scheduleConfirmed(pending)
+            return null
+        }
+        return scheduled
+    }
+
+    internal fun forgetFollowAlerts(prefix: String) {
+        if (ui.value.activeReminderBanner?.reminder?.reminderId?.startsWith(prefix) == true) {
+            dismissReminderBanner(acknowledge = false)
+        }
+        ui.update { state -> state.copy(reminders = state.reminders.filterNot { it.reminderId.startsWith(prefix) }) }
+    }
+
     fun scheduleReminder(
         title: String,
         subtitle: String,
@@ -339,7 +358,7 @@ class ReminderController(
                 fired = false,
             )
             store.upsert(entity)
-            val exactScheduled = alarms.schedule(entity)
+            val exactScheduled = registerPersistedReminder(entity) ?: return@launch
             withContext(mainImmediate) {
                 autoDismissedMissedIds.remove(id)
                 if (!exactScheduled && alarms.warnsOnInexactAlarm() && !exactAlarmReminderWarned) {

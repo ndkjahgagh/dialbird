@@ -48,6 +48,9 @@ import kotlinx.coroutines.flow.StateFlow
 
 /** Host callbacks required by [UxPersonalizationAndDiagnosticsController]. */
 interface UxPersonalizationHost {
+    suspend fun registerFollowAlert(entity: com.dialbird.app.data.db.ReminderEntity) {}
+    fun cancelFollowAlert(id: String) {}
+    fun forgetFollowAlerts(prefix: String) {}
     val activeTarget: ActivePlaybackTarget?
     fun isHostForeground(): Boolean
     fun allowsChannelWithPrefs(

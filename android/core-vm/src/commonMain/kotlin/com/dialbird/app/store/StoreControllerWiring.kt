@@ -83,6 +83,11 @@ internal fun DialbirdStore.createUxPersonalization(): UxPersonalizationAndDiagno
     tmdbSecretStore = tmdbSecretStore,
     httpClient = httpClient,
     host = object : UxPersonalizationHost {
+        override suspend fun registerFollowAlert(entity: com.dialbird.app.data.db.ReminderEntity) {
+            reminders.registerPersistedReminder(entity)
+        }
+        override fun cancelFollowAlert(id: String) = resolvedReminderAlarms.cancel(id)
+        override fun forgetFollowAlerts(prefix: String) = reminders.forgetFollowAlerts(prefix)
         override val activeTarget: ActivePlaybackTarget? get() = this@createUxPersonalization.activeTarget
         override fun isHostForeground(): Boolean = isHostForeground
         override fun allowsChannelWithPrefs(
@@ -543,7 +548,7 @@ internal fun DialbirdStore.createReminders(): ReminderController = ReminderContr
         override fun tune(channel: ChannelEntity, gameId: String?) {
             openChannelInSinglePlayer(channel, gameId = gameId)
         }
-        override fun isHostWindowHidden(): Boolean = hostLifecycle.hostWindowHidden
+        override fun isHostWindowHidden(): Boolean = hostLifecycle.reminderWindowHidden
     },
     store = resolvedReminderStore,
     alarms = resolvedReminderAlarms,

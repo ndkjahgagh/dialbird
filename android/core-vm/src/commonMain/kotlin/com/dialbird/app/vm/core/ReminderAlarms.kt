@@ -10,6 +10,8 @@ import com.dialbird.app.data.db.ReminderEntity
 interface ReminderAlarms {
     /** True when an exact alarm was scheduled. */
     fun schedule(reminder: ReminderEntity): Boolean
+    suspend fun scheduleConfirmed(reminder: ReminderEntity): Boolean = schedule(reminder)
+    suspend fun postNotificationConfirmed(reminder: ReminderEntity): Boolean = postNotificationNow(reminder)
     fun cancel(reminderId: String)
     /** H52: Returns true only when an OS notification was actually posted/enqueued; false leaves the reminder pending. */
     fun postNotificationNow(reminder: ReminderEntity): Boolean

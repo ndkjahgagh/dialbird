@@ -347,6 +347,30 @@ class ReminderControllerTest {
         e.parent.cancel()
     }
 
+    @Test fun lateForegroundHandoffCannotAutoTune() = runTest(dispatcher) {
+        val e = env()
+        e.host.channels["ch1"] = channel("ch1")
+        val r = reminder("late", trigger = NOW_BASE_MS / 1000L - 16)
+        assertTrue(e.c.handleForegroundAlarmReminderSync(r))
+        assertTrue(e.ui.value.activeReminderBanner!!.missed)
+        assertNull(e.c.countdown.value)
+        e.parent.cancel()
+    }
+
+    @Test fun hiddenNotificationRejectionKeepsVisiblePendingState() = runTest(dispatcher) {
+        val e = env()
+        e.host.channels["ch1"] = channel("ch1")
+        e.host.windowHidden = true
+        e.alarms.postResult = false
+        val r = reminder("retry")
+        e.store.rows[r.reminderId] = r
+        e.ui.update { it.copy(reminders = listOf(r)) }
+        e.c.startReminderWatcher()
+        runCurrent()
+        assertEquals(listOf(r), e.ui.value.reminders)
+        e.parent.cancel()
+    }
+
     @Test fun foregroundAlarmIsRejectedInPip() = runTest(dispatcher) {
         val e = env()
         e.ui.update { it.copy(isInPictureInPictureMode = true) }

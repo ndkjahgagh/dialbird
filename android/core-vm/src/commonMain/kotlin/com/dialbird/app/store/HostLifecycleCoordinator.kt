@@ -41,6 +41,8 @@ internal class HostLifecycleCoordinator(
             store.playbackEngine.setBackgroundAudioOnly(value)
         }
     var pausedByBackgroundStop: Boolean = false
+    @Volatile var reminderWindowHidden: Boolean = false
+        private set
     @Volatile var hostWindowHidden: Boolean = false
         private set
     var hostWindowTrayHidden: Boolean = false
@@ -335,7 +337,13 @@ internal class HostLifecycleCoordinator(
 
     fun setHostWindowHidden(hidden: Boolean, playbackVisibleElsewhere: Boolean = false) {
         val effectivelyHidden = hidden && !playbackVisibleElsewhere
-        if (hostWindowHidden == effectivelyHidden) return
+        // Pop-outs show video but never render the primary window's reminder banner.
+        val reminderVisibilityChanged = reminderWindowHidden != hidden
+        reminderWindowHidden = hidden
+        if (hostWindowHidden == effectivelyHidden) {
+            if (reminderVisibilityChanged) store.reminders.syncForegroundReminderHandler()
+            return
+        }
         hostWindowHidden = effectivelyHidden
         store.uiStateHolder.update { cur ->
             val nextVisible = !effectivelyHidden

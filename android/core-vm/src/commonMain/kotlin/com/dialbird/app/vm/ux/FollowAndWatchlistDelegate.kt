@@ -36,7 +36,7 @@ internal class FollowAndWatchlistDelegate(
     // ==================== VOD WATCHLIST ====================
 
     fun buildVodWatchlistKey(itemId: String, kind: String, sourceId: String = ""): String {
-        val cleanKind = kind.trim().lowercase().ifEmpty { "vod" }
+        val cleanKind = com.dialbird.app.data.config.watchlistKind(kind, sourceId.trim())
         val cleanSource = sourceId.trim()
         val cleanId = itemId.trim()
         return if (cleanSource.isNotEmpty()) "$cleanKind:$cleanSource:$cleanId" else "$cleanKind:$cleanId"
@@ -148,6 +148,8 @@ internal class FollowAndWatchlistDelegate(
             commit = false,
         )
         ctx.ui.update { it.copy(followedProgrammes = updated) }
+        val retained = updated.mapTo(hashSetOf()) { it.id }
+        st.followedProgrammes.filterNot { it.id in retained }.forEach { withdrawAlerts(it.id) }
         evaluateFollowedProgrammesAsync()
         return createdRule
     }
@@ -169,7 +171,22 @@ internal class FollowAndWatchlistDelegate(
             commit = false,
         )
         ctx.ui.update { it.copy(followedProgrammes = updated) }
+        val retained = updated.mapTo(hashSetOf()) { it.id }
+        st.followedProgrammes.filterNot { it.id in retained }.forEach { withdrawAlerts(it.id) }
         evaluateFollowedProgrammesAsync()
+    }
+
+    private fun withdrawAlerts(ruleId: String) {
+        val prefix = "follow_${ruleId}_"
+        ctx.host.forgetFollowAlerts(prefix)
+        ctx.scope.launch(ctx.ioDispatcher) {
+            val dao = ctx.db.reminderDao()
+            for (row in dao.getPending()) {
+                if (!row.reminderId.startsWith(prefix)) continue
+                dao.deleteById(row.reminderId)
+                ctx.host.cancelFollowAlert(row.reminderId)
+            }
+        }
     }
 
     fun cancelFollowedEvaluation() {
@@ -302,7 +319,8 @@ internal class FollowAndWatchlistDelegate(
                         val existingStarts = dest.mapTo(HashSet(dest.size + hits.size)) { it.providerStartEpochSec() }
                         for (p in hits) {
                             if (existingStarts.add(p.providerStartEpochSec())) {
-                                dest.add(p)
+                                val offset = (st.channelPrefs[ch.channelId]?.epgOffsetMinutes ?: 0) + ch.tvgShiftMinutes
+                            dest.add(if (offset == 0) p else p.withAdditionalDisplayOffset(offset))
                             }
                         }
                         dest.sortBy { it.startEpochSec }
@@ -346,7 +364,7 @@ internal class FollowAndWatchlistDelegate(
             val cur = ctx.ui.value
             return cur.activeProfile.id == expectedProfileId &&
                 cur.effectiveParentRules == expectedParentRules &&
-                cur.enabledModules.iptvLive
+                cur.enabledModules.iptvLive && cur.followedProgrammes == st.followedProgrammes
         }
         for ((chId, progs) in effectiveProgramsByChannel) {
             if (!isSessionStillCurrent()) return emptyList()
@@ -380,16 +398,24 @@ internal class FollowAndWatchlistDelegate(
                         val triggerSec = (prog.startEpochSec - leadSec).coerceAtLeast(nowEpochSec)
                         withContext(ctx.ioDispatcher) {
                             runSuspendCatching {
-                                if (ctx.db.reminderDao().getById(remId) == null) {
-                                    ctx.db.reminderDao().upsert(
-                                        ReminderEntity(
-                                            reminderId = remId,
-                                            title = prog.title,
-                                            subtitle = chTitle,
-                                            channelId = chId,
-                                            triggerEpochSec = triggerSec,
-                                        ),
-                                    )
+                                val dao = ctx.db.reminderDao()
+                                val previous = dao.getById(remId)
+                                val row = ReminderEntity(
+                                    reminderId = remId, title = prog.title, subtitle = chTitle,
+                                    channelId = chId, triggerEpochSec = triggerSec,
+                                )
+                                // Avoid moving an already due reminder forward at each tick.
+                                if (previous?.fired != true && previous != row && isSessionStillCurrent() &&
+                                    (previous == null || triggerSec > nowEpochSec || previous.triggerEpochSec > nowEpochSec)
+                                ) {
+                                    dao.upsert(row)
+                                    if (ctx.ui.value.followedProgrammes.none { it.id == rule.id } &&
+                                        ctx.ui.value.activeProfile.id == expectedProfileId) {
+                                        dao.deleteById(remId)
+                                        ctx.host.cancelFollowAlert(remId)
+                                    } else {
+                                        ctx.host.registerFollowAlert(row)
+                                    }
                                 }
                             }
                         }
