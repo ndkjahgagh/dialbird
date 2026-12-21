@@ -271,32 +271,7 @@ struct OnDemandView: View {
     }
 
     private func openWatchlistItem(_ item: VodWatchlistItem, state st: MainUiState) {
-        let kindLower = item.itemKind.lowercased()
-        if kindLower == "jellyfin" {
-            model.store.selectOnDemandSource(sourceKey: "jellyfin")
-            if let match = (st.jellyfin.resumeItems + st.jellyfin.nextUpItems + st.jellyfin.latestItems + st.jellyfin.browseItems).first(where: { $0.id == item.itemId }) {
-                model.store.openJellyfinDetail(item: match)
-            } else {
-                model.store.updateJellyfinSearchQuery(query: item.title)
-            }
-        } else if kindLower == "plex" {
-            model.store.selectOnDemandSource(sourceKey: "plex")
-            if let match = st.plex.hubs.flatMap(\.items).first(where: { $0.ratingKey == item.itemId }) {
-                model.openPlexItemDetail(match)
-            } else {
-                model.searchPlex(item.title)
-            }
-        } else {
-            if !item.sourceId.isEmpty {
-                model.store.selectOnDemandSource(sourceKey: item.sourceId)
-            }
-            if let match = st.iptvVod.items.first(where: { $0.id == item.itemId }) {
-                model.store.openIptvVodDetail(item: match)
-            } else {
-                model.store.selectIptvVodKind(kind: kindLower == "series" ? .series : .movie)
-                model.store.updateIptvVodSearchQuery(query: item.title)
-            }
-        }
+        model.store.openWatchlistEntry(entry: item)
     }
 
     @ViewBuilder

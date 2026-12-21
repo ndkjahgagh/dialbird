@@ -123,6 +123,25 @@ data class VodWatchlistItem(
     val deleted: Boolean = false,
 )
 
+/** Generic Apple names and typed Compose names refer to the same library item. */
+fun watchlistKind(kind: String, source: String): String {
+    val clean = kind.trim().lowercase()
+    return when {
+        source == "jellyfin" && clean in setOf("jellyfin_movie", "jellyfin_series", "jellyfin_episode") -> "jellyfin"
+        source == "plex" && clean in setOf("plex_movie", "plex_series", "plex_episode", "plex_show") -> "plex"
+        source.isNotBlank() && source != "plex" && source != "jellyfin" && clean in setOf("movie", "series") -> "iptv_$clean"
+        else -> clean.ifEmpty { "vod" }
+    }
+}
+
+internal fun VodWatchlistItem.canonicalWatchlistItem(): VodWatchlistItem {
+    if (sourceId.isBlank() || itemKind.isBlank()) return this
+    val canonical = watchlistKind(itemKind, sourceId)
+    val originalKey = "${itemKind.lowercase()}:$sourceId:$itemId"
+    if (itemKey != originalKey) return this
+    return copy(itemKey = "$canonical:$sourceId:$itemId")
+}
+
 @Serializable
 data class FollowedProgrammeRule(
     val id: String,
@@ -169,6 +188,7 @@ data class UserSyncPayload(
     val speedTestHistory: List<SpeedTestHistoryEntry> = emptyList(),
     val enabledAppModules: EnabledAppModules? = null,
     val enabledAppModulesUpdatedAtEpochMs: Long = 0L,
+    val speedTestClearedAtEpochMs: Long = 0L,
 ) {
     companion object {
         const val CURRENT_SYNC_SCHEMA_VERSION = 2

@@ -475,6 +475,14 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
     const val ENCRYPTED_ENVELOPE_VERSION = 7
     const val LEGACY_ENCRYPTED_ENVELOPE_VERSION = 6
     const val MAX_DECOMPRESSED_SYNC_JSON_BYTES = 16 * 1024 * 1024
+
+    private fun compressSyncPayload(text: String): ByteArray {
+        val bytes = text.encodeToByteArray()
+        if (bytes.size > MAX_DECOMPRESSED_SYNC_JSON_BYTES) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Sync exceeds the decompressed size limit")
+        }
+        return platformGzipCompress(bytes)
+    }
     const val ENCRYPTED_FORMAT = "dialbird-encrypted-backup"
     private val ENCRYPTED_ENVELOPE_KEYS = setOf(
         "app",
@@ -625,7 +633,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
     @OptIn(ExperimentalEncodingApi::class)
     fun encryptCompressedBackupJson(plaintextJson: String, passphrase: String): String =
         encryptBackupBytes(
-            payloadBytes = platformGzipCompress(plaintextJson.encodeToByteArray()),
+            payloadBytes = compressSyncPayload(plaintextJson),
             passphrase = passphrase,
             envelopeVersion = GZIP_ENCRYPTED_ENVELOPE_VERSION,
         )
@@ -676,7 +684,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         session: DecryptedBackupSession,
         fallbackPassphrase: String,
     ): String {
-        val payloadBytes = platformGzipCompress(plaintextJson.encodeToByteArray())
+        val payloadBytes = compressSyncPayload(plaintextJson)
         val keyRef = session.keyBytesRef()
         // Always upgrade legacy KDF iteration counts to PBKDF2_ITERATIONS with a fresh salt.
         if (session.iterations != PBKDF2_ITERATIONS || session.salt.size != SALT_BYTES || keyRef.size != 32 || keyRef.all { it == 0.toByte() }) {

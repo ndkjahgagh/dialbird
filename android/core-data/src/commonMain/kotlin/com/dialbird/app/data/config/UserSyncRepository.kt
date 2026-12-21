@@ -601,6 +601,7 @@ class UserSyncRepository(
             vodWatchlist = vodWatchlist,
             followedProgrammes = followedProgrammes,
             speedTestHistory = speedTestHistory,
+            speedTestClearedAtEpochMs = prefs.getLong(UxPreferenceKeys.KEY_SPEED_TEST_CLEARED),
             enabledAppModules = enabledModules,
             enabledAppModulesUpdatedAtEpochMs = enabledModulesUpdatedAtMs,
         )
@@ -1211,16 +1212,8 @@ class UserSyncRepository(
             UxPreferencesStore.replaceFollowedProgrammesAll(prefs, finalFollowed)
         }
 
-        if (merged.speedTestHistory.isNotEmpty()) {
-            val localSpeed = UxPreferencesStore.readSpeedTestHistory(prefs)
-            val mergedSpeed = mergeByKey(
-                local = localSpeed,
-                remote = merged.speedTestHistory,
-                keyOf = { it.id },
-                timestampOf = { it.testedAtEpochMs },
-                tieBreak = { a, _ -> a },
-            )
-            UxPreferencesStore.replaceSpeedTestHistory(prefs, mergedSpeed)
+        if (merged.speedTestHistory.isNotEmpty() || merged.speedTestClearedAtEpochMs > 0L) {
+            UxPreferencesStore.mergeSpeedTests(prefs, merged.speedTestHistory, merged.speedTestClearedAtEpochMs)
         }
 
         merged.enabledAppModules?.let { incomingModules ->
@@ -1899,8 +1892,8 @@ class UserSyncRepository(
                 )
             }
             val mergedWatchlist = mergeByKey(
-                local = local.vodWatchlist,
-                remote = remote.vodWatchlist,
+                local = local.vodWatchlist.map { it.canonicalWatchlistItem() },
+                remote = remote.vodWatchlist.map { it.canonicalWatchlistItem() },
                 keyOf = { it.profileId to it.itemKey },
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b ->
@@ -1918,13 +1911,14 @@ class UserSyncRepository(
                     else if (a.titleQuery <= b.titleQuery) a else b
                 },
             )
+            val speedClear = maxOf(local.speedTestClearedAtEpochMs, remote.speedTestClearedAtEpochMs)
             val mergedSpeedHistory = mergeByKey(
                 local = local.speedTestHistory,
                 remote = remote.speedTestHistory,
                 keyOf = { it.id },
                 timestampOf = { it.testedAtEpochMs },
                 tieBreak = { a, _ -> a },
-            ).sortedByDescending { it.testedAtEpochMs }
+            ).filter { it.testedAtEpochMs > speedClear }.sortedByDescending { it.testedAtEpochMs }
                 .take(UxPreferencesStore.DEFAULT_MAX_SPEED_TEST_ENTRIES)
             val localModulesTs = local.enabledAppModulesUpdatedAtEpochMs.takeIf { it > 0L } ?: local.exportedAtEpochMs
             val remoteModulesTs = remote.enabledAppModulesUpdatedAtEpochMs.takeIf { it > 0L } ?: remote.exportedAtEpochMs
@@ -1952,6 +1946,7 @@ class UserSyncRepository(
                 vodWatchlist = compactDeletedItems(mergedWatchlist, { it.deleted }, { it.updatedAtEpochMs }, MAX_PROFILE_TOMBSTONES, tombstoneCutoffMs),
                 followedProgrammes = compactDeletedItems(mergedFollowed, { it.deleted }, { it.updatedAtEpochMs }, MAX_PROFILE_TOMBSTONES, tombstoneCutoffMs),
                 speedTestHistory = mergedSpeedHistory,
+                speedTestClearedAtEpochMs = speedClear,
                 enabledAppModules = mergedModules,
                 enabledAppModulesUpdatedAtEpochMs = if (mergedModules != null) mergedModulesUpdatedAt else 0L,
             )

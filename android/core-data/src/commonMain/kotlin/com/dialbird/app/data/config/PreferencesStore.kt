@@ -373,6 +373,7 @@ object UxPreferenceKeys {
     const val KEY_UX_SETTINGS_UPDATED_AT_MS = "pref_ux_settings_updated_at_ms"
     const val KEY_VOD_WATCHLIST_JSON = "pref_vod_watchlist_json"
     const val KEY_FOLLOWED_PROGRAMMES_JSON = "pref_followed_programmes_json"
+    const val KEY_SPEED_TEST_CLEARED = "pref_speed_test_cleared_ms"
     const val KEY_SPEED_TEST_HISTORY_JSON = "pref_speed_test_history_json"
 }
 
@@ -443,7 +444,11 @@ object UxPreferencesStore {
     private fun tryDecodeVodWatchlistLocked(prefs: PreferencesStore): List<VodWatchlistItem>? {
         val raw = prefs.getString(UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON, null)
             ?.takeIf { it.isNotBlank() } ?: return emptyList()
-        return runCatching { json.decodeFromString<List<VodWatchlistItem>>(raw) }.getOrNull()
+        return runCatching {
+            json.decodeFromString<List<VodWatchlistItem>>(raw).map { it.canonicalWatchlistItem() }
+                .sortedWith(compareByDescending<VodWatchlistItem> { it.updatedAtEpochMs }.thenByDescending { it.deleted })
+                .distinctBy { it.profileId to it.itemKey }
+        }.getOrNull()
     }
 
     private fun readVodWatchlistLocked(
@@ -492,6 +497,11 @@ object UxPreferencesStore {
             .any { it.itemKey == itemKey }
     }
 
+    private fun nextWatchlistEdit(rows: List<VodWatchlistItem>, profile: String, key: String, now: Long): Long {
+        val last = rows.firstOrNull { it.profileId == profile && it.itemKey == key }?.updatedAtEpochMs ?: return now
+        return maxOf(now, last.coerceAtMost(Long.MAX_VALUE - 1) + 1)
+    }
+
     fun upsertVodWatchlistItem(
         prefs: PreferencesStore,
         item: VodWatchlistItem,
@@ -503,9 +513,9 @@ object UxPreferencesStore {
         val normalized = item.copy(
             profileId = scopedProfile,
             addedAtEpochMs = if (item.addedAtEpochMs > 0L) item.addedAtEpochMs else nowMs,
-            updatedAtEpochMs = maxOf(item.updatedAtEpochMs, nowMs),
+            updatedAtEpochMs = nextWatchlistEdit(decoded, scopedProfile, item.canonicalWatchlistItem().itemKey, maxOf(item.updatedAtEpochMs, nowMs)),
             deleted = false,
-        )
+        ).canonicalWatchlistItem()
         val cur = decoded.filterNot { it.profileId == scopedProfile && it.itemKey == normalized.itemKey }
         val updated = listOf(normalized) + cur
         replaceVodWatchlistAllLocked(prefs, updated, commit = commit)
@@ -572,7 +582,7 @@ object UxPreferencesStore {
                 profileId = scopedProfile,
                 itemKey = effectiveKey,
                 addedAtEpochMs = if (item.addedAtEpochMs > 0L) item.addedAtEpochMs else nowMs,
-                updatedAtEpochMs = maxOf(item.updatedAtEpochMs, nowMs),
+                updatedAtEpochMs = nextWatchlistEdit(decoded, scopedProfile, effectiveKey, maxOf(item.updatedAtEpochMs, nowMs)),
                 deleted = false,
             )
             val cur = decoded.filterNot { it.profileId == scopedProfile && it.itemKey == normalized.itemKey }
@@ -808,8 +818,25 @@ object UxPreferencesStore {
         replaceSpeedTestHistoryLocked(prefs, entries, maxEntries)
     }
 
-    fun clearSpeedTestHistory(prefs: PreferencesStore) = synchronized(lock) {
+    fun mergeSpeedTests(prefs: PreferencesStore, entries: List<SpeedTestHistoryEntry>, remoteClear: Long) = synchronized(lock) {
+        val cleared = maxOf(remoteClear, prefs.getLong(UxPreferenceKeys.KEY_SPEED_TEST_CLEARED))
+        val kept = (readSpeedTestHistoryLocked(prefs) + entries)
+            .filter { it.testedAtEpochMs > cleared }
+            .sortedByDescending { it.testedAtEpochMs }.distinctBy { it.id }
+            .take(DEFAULT_MAX_SPEED_TEST_ENTRIES)
         prefs.edit(commit = false) {
+            putLong(UxPreferenceKeys.KEY_SPEED_TEST_CLEARED, cleared)
+            putString(UxPreferenceKeys.KEY_SPEED_TEST_HISTORY_JSON, json.encodeToString(kept))
+        }
+        Unit
+    }
+
+    fun clearSpeedTestHistory(prefs: PreferencesStore) = synchronized(lock) {
+        val cleared = maxOf(Clock.System.now().toEpochMilliseconds(),
+            prefs.getLong(UxPreferenceKeys.KEY_SPEED_TEST_CLEARED),
+            readSpeedTestHistoryLocked(prefs).maxOfOrNull { it.testedAtEpochMs } ?: 0L)
+        prefs.edit(commit = false) {
+            putLong(UxPreferenceKeys.KEY_SPEED_TEST_CLEARED, cleared)
             remove(UxPreferenceKeys.KEY_SPEED_TEST_HISTORY_JSON)
         }
         Unit
