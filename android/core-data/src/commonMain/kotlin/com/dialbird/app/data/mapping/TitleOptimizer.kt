@@ -25,12 +25,25 @@ object TitleOptimizer {
         "HDR", "HDR10", "DV", "10bit", "8bit", "1080p", "720p", "480p",
         "MULTI", "MULTISUB", "2160p", "3840p", "1080i", "8K", "HDTV",
         "60FPS", "50FPS", "30FPS", "25FPS", "60 FPS", "50 FPS", "30 FPS", "25 FPS",
-        "BACKUP", "MIRROR", "HLS",
+        "BACKUP", "MIRROR", "HLS", "LQ", "F HD", "Multi-Sub",
     )
 
     private val defaultTokens = DEFAULT_WORDS.mapTo(HashSet()) { it.uppercase() }
     private val edgeIcons = listOf("🔥", "⚡", "⭐", "🔴", "🟢", "★", "☆")
-    private const val EDGE_SEPARATORS = "|:–—-•·/*~_┃│║»«"
+    private const val EDGE_SEPARATORS = "|:–—-•·/*~_┃│║»«◉"
+    private val tierFields = setOf("PRIME", "PREM", "GOLD", "TV", "T2")
+    private val categoryFields = setOf("NEWS", "MUSIC", "SPORTS")
+    private val extraMarketFields = setOf(
+        "ALB", "BIH", "CRO", "NPL", "SRB", "TRK", "SYR", "EGYPT", "IRAQ",
+        "KRD", "LAM", "LAT", "EX-YU", "HI", "HE",
+    )
+    private val fieldDelimiters = charArrayOf(':', '|')
+    private val compoundMarketField = Regex("""^([A-Z]{2})-[A-Z]{1,5}\s*\|\s*""")
+    private val providerSuffix = Regex("""\|\s*[\p{L}\d]{2,24}\s+Premium\s*$""", RegexOption.IGNORE_CASE)
+    private val timeShift = Regex("""\|\s*([-+]\d{1,2}[hH])$""")
+    private val secondaryMarket = Regex("""^(?:[A-Z]{2,3}\s*[:|]|\([A-Z]{2,3}\)\s)""")
+    private const val SUPERSCRIPT_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
+    private fun Char.isTagChar() = isLetterOrDigit() || (code > 127 && this in SUPERSCRIPT_DIGITS)
 
     // Strip only recognized decorations at the edges. In particular, never trim '+' or
     // punctuation inside a call sign, a time shift, a subchannel number or a station name.
@@ -59,18 +72,28 @@ object TitleOptimizer {
         var copied = 0
         var i = 0
         while (i < title.length) {
-            if (!title[i].isLetterOrDigit()) {
+            if (!title[i].isTagChar()) {
                 i++
                 continue
             }
             val start = i
-            while (i < title.length && title[i].isLetterOrDigit()) i++
+            while (i < title.length && title[i].isTagChar()) i++
             if (i == start + 1 && title[start].equals('H', ignoreCase = true) && title.getOrNull(i) == '.') {
                 i++
                 while (i < title.length && title[i].isLetterOrDigit()) i++
             }
+            // Some providers split the FHD tag. Keep standalone letters in names intact.
+            if (i == start + 1 && title[start] == 'F' && title.startsWith(" HD", i, ignoreCase = true) &&
+                title.getOrNull(i + 3)?.isLetterOrDigit() != true
+            ) i += 3
             if (i - start !in 2..8) continue
-            var token = toAsciiUpper(title.substring(start, i))
+            var token = title.substring(start, i)
+            // The catalog normalizes most superscripts on import. Handle the remaining
+            // modifier V and titles arriving directly from a search or playback result.
+            if (token.any { it.code > 127 && (it in '\u1D2C'..'\u1DBF' || it == 'ⱽ' || it in SUPERSCRIPT_DIGITS) }) {
+                token = SmartChannelMapper.normalizeDisplayText(token.replace('ⱽ', 'V'))
+            }
+            token = toAsciiUpper(token)
             if (token.length == 2 && token[0].isDigit() && title.getOrNull(i)?.isWhitespace() == true) {
                 var next = i + 1
                 while (next < title.length && title[next].isWhitespace()) next++
@@ -83,11 +106,82 @@ object TitleOptimizer {
             }
             if (token !in defaultTokens) continue
             if (token == "RAW" && start >= 4 && title.startsWith("WWE ", start - 4, ignoreCase = true)) continue
+            // Mirror Now and Black Mirror are valid names. Only treat MIRROR as a
+            // routing label in its own delimited field, such as [Mirror].
+            if (token == "MIRROR") {
+                var before = start - 1
+                while (before >= 0 && title[before].isWhitespace()) before--
+                var after = i
+                while (after < title.length && title[after].isWhitespace()) after++
+                if ((before >= 0 && title[before].isLetterOrDigit()) ||
+                    (after < title.length && title[after].isLetterOrDigit())
+                ) continue
+            }
+            if (token == "MULTI" && title.startsWith("-Sub", i, ignoreCase = true) &&
+                title.getOrNull(i + 4)?.isTagChar() != true
+            ) i += 4
             if (result == null) result = StringBuilder(title.length)
             result.append(title, copied, start).append(' ')
             copied = i
         }
         return result?.append(title, copied, title.length)?.toString() ?: title
+    }
+
+    private fun cleanDefault(original: String, stripCountry: Boolean): String {
+        val untagged = stripDefaultTags(original)
+        val trimmed = trimDecorations(if (untagged != original) postCleanSeparators(untagged) else original)
+        var name = stripLeadingFields(trimmed, stripCountry)
+        if ('|' in name) {
+            // Strip a separate provider field only after resolving the market. In
+            // "RU | Amedia Premium" the text after the pipe is the entire station.
+            if (name.endsWith("Premium", ignoreCase = true) &&
+                (stripCountry || CountryChannelFilter.stripLeadingCountryPrefix(name) == name)
+            ) name = providerSuffix.replace(name, "").trimEnd()
+            if (name.endsWith('H', ignoreCase = true)) {
+                timeShift.find(name)?.let { name = name.substring(0, it.range.first).trimEnd() + " " + it.groupValues[1] }
+            }
+        }
+        return name
+    }
+
+    private fun stripLeadingFields(name: String, stripCountry: Boolean): String {
+        // Only remove known routing fields with their delimiter. Network identifiers
+        // such as "ABC: Austin TX KVUE" and "FOX 2 (KTVU)" must remain visible.
+        val sep = name.indexOfAny(fieldDelimiters)
+        if (sep in 2..10) {
+            val field = name.substring(0, sep).trimEnd()
+            if ((name[sep] == ':' && field in tierFields) ||
+                (name[sep] == '|' && field in categoryFields) ||
+                (stripCountry && field in extraMarketFields)
+            ) return trimDecorations(name.substring(sep + 1))
+            if (stripCountry && name.getOrNull(2) == '-') {
+                val match = compoundMarketField.find(name)
+                if (match != null && CountryChannelFilter.normalizeCode(match.groupValues[1]) != null) {
+                    return trimDecorations(name.substring(match.range.last + 1))
+                }
+            }
+        }
+        if (!stripCountry) return name
+        // Avoid confusing station initials with a space-delimited market.
+        if (name.getOrNull(2) == ' ') {
+            if (name.length == 5 && name.endsWith(" TV")) return name
+            if (name.getOrNull(3)?.isDigit() == true && name.drop(3).all { it.isDigit() }) return name
+            if (name.startsWith("BR Fernsehen", ignoreCase = true) ||
+                name.startsWith("GB News", ignoreCase = true) || name.startsWith("DE Pelicula", ignoreCase = true)
+            ) return name
+        }
+        val station = CountryChannelFilter.stripLeadingCountryPrefix(name)
+        if (station != name && name.startsWith('(') && station.startsWith('(')) {
+            val label = station.substringBefore(' ')
+            if (label == "(IZ)" || label == "(M)" || label == "(VF)") {
+                return trimDecorations(station.substring(label.length))
+            }
+        }
+        // A second market must have an explicit delimiter. "PT | AR TV" keeps AR.
+        if (station != name && secondaryMarket.containsMatchIn(station)) {
+            return trimDecorations(CountryChannelFilter.stripLeadingCountryPrefix(station))
+        }
+        return trimDecorations(station)
     }
 
     private val BRACKET_OPEN_DANGLING_SEP_RE = Regex("""([\(\[\{])\s*[\|:\-•·/\*~_]+\s*""")
@@ -124,8 +218,11 @@ object TitleOptimizer {
             }
             val original = rawTitle.trim()
             if (original.isEmpty()) return rawTitle
-            var working = if (useDefaultTags) trimDecorations(stripDefaultTags(original)) else original
-            if (stripCountryPrefixes) working = CountryChannelFilter.stripLeadingCountryPrefix(working)
+            var working = when {
+                useDefaultTags -> cleanDefault(original, stripCountryPrefixes)
+                stripCountryPrefixes -> CountryChannelFilter.stripLeadingCountryPrefix(original)
+                else -> original
+            }
             if (rules.isNotEmpty() && working.isNotEmpty()) {
                 var asciiUpper = toAsciiUpper(working)
                 var changed = false
@@ -147,13 +244,8 @@ object TitleOptimizer {
                 if (changed || working != original) {
                     working = postCleanSeparators(working)
                 }
-            } else if (working != original) {
+            } else if (!useDefaultTags && working != original) {
                 working = postCleanSeparators(working)
-            }
-            if (useDefaultTags && working != original) {
-                // Removing bracketed tags can expose another prefix, e.g. "[VIP] |US| ESPN".
-                working = trimDecorations(working)
-                if (stripCountryPrefixes) working = trimDecorations(CountryChannelFilter.stripLeadingCountryPrefix(working))
             }
             val result = if (working.any { it.isLetterOrDigit() }) working else original
             if (cacheLock != null && cleanedCache != null) {

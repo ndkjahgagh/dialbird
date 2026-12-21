@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - Clean Up Channel Titles is on by default unless you saved a different preference. It removes common provider and quality tags such as VIP, 4K and 60 FPS from display names. Original playlist titles, custom names, channel IDs and guide links are preserved.
+- The cleaner also recognizes superscript quality tags, provider tiers and routing labels. It keeps time shifts and station names such as GB News, Mirror Now and ESPN Premium intact.
 - Smart filtering now applies within selected groups. If it would hide an entire selected group, Dialbird shows that group's original lineup.
 - Larger Xtream group selections use a single stream listing with local filtering. Rate limits stop the request sequence.
 
