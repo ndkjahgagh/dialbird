@@ -132,16 +132,18 @@ object RecordingScheduler {
         return "dialbird-recording:$encoded".toUri()
     }
 
+    // Request code 0 preserves the identity of starts already scheduled on older installs.
+    private const val START_REQUEST = 0
+    private const val FINALIZATION_REQUEST = 1
+
     internal fun cancelAlarmForRecording(context: Context, recordingId: String) {
-        val existingAlarm = PendingIntent.getBroadcast(
-            context,
-            0,
-            Intent(context, RecordingAlarmReceiver::class.java)
-                .setAction(START)
-                .setData(recordingDataUri(recordingId)),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE,
-        )
-        if (existingAlarm != null) {
+        for (request in intArrayOf(START_REQUEST, FINALIZATION_REQUEST)) {
+            val existingAlarm = PendingIntent.getBroadcast(
+                context,
+                request,
+                alarmIntent(context, recordingId),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE,
+            ) ?: continue
             context.getSystemService(AlarmManager::class.java)?.cancel(existingAlarm)
             existingAlarm.cancel()
         }
@@ -283,9 +285,13 @@ object RecordingScheduler {
         item: Recording,
         messageOverride: String? = null,
     ) {
-        val localized = AppLocaleContext.wrap(context)
         // Even a live recording started without exact-alarm access needs eventual finalization.
         armFinalizationAlarm(context, item)
+        showForegroundHint(context, item, messageOverride)
+    }
+
+    private fun showForegroundHint(context: Context, item: Recording, messageOverride: String?) {
+        val localized = AppLocaleContext.wrap(context)
         val manager = context.getSystemService(NotificationManager::class.java)
         if (!manager.areNotificationsEnabled() || (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) !=
@@ -397,13 +403,16 @@ object RecordingScheduler {
     fun hasExactAccess(context: Context): Boolean = Build.VERSION.SDK_INT < 31 ||
         context.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
 
-    private fun alarm(context: Context, id: String) = PendingIntent.getBroadcast(
-        context,
-        0,
+    private fun alarmIntent(context: Context, id: String) =
         Intent(context, RecordingAlarmReceiver::class.java)
             .setAction(START)
             .setData(recordingDataUri(id))
-            .putExtra("id", id),
+            .putExtra("id", id)
+
+    private fun alarm(context: Context, id: String, request: Int = START_REQUEST) = PendingIntent.getBroadcast(
+        context,
+        request,
+        alarmIntent(context, id),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
@@ -826,6 +835,7 @@ object RecordingScheduler {
         else -> RecordingAlarmAction.START_DUE
     }
 
+    @android.annotation.SuppressLint("ScheduleExactAlarm")
     internal fun armFinalizationAlarm(
         context: Context,
         item: Recording,
@@ -833,15 +843,16 @@ object RecordingScheduler {
     ) {
         val triggerAt = maxOf(item.endMs, nowMs + 1_000L)
         val alarms = context.getSystemService(AlarmManager::class.java)
+        val pending = alarm(context, item.id, FINALIZATION_REQUEST)
         if (hasExactAccess(context)) {
             try {
-                rearm(context, item.copy(startMs = triggerAt))
+                alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
                 return
             } catch (_: SecurityException) {
             } catch (_: IllegalStateException) {
             }
         }
-        alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, alarm(context, item.id))
+        alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
     }
 
     internal fun rearmPublic(context: Context, item: Recording) = rearm(context, item)
@@ -888,7 +899,8 @@ object RecordingScheduler {
             val firstScheduled = pendingItems.firstOrNull { it.status == Recording.SCHEDULED && it.endMs > now }
             if (firstScheduled != null) {
                 runCatching {
-                    waitForForeground(
+                    // A permission hint must not schedule finalization for a future start.
+                    showForegroundHint(
                         context = context,
                         item = firstScheduled,
                         messageOverride = AppLocaleContext.wrap(context).getString(R.string.recordings_err_exact_alarms),
