@@ -172,6 +172,8 @@ class RecordingService : Service() {
             return START_NOT_STICKY
         }
         RecordingScheduler.traceStart(this, id, "service")
+        val hasBridge = intent?.getBooleanExtra(RecordingScheduler.EXTRA_START_BRIDGE, false) == true &&
+            flags and START_FLAG_REDELIVERY == 0
         val fromBootRecovery = intent?.getBooleanExtra(RecordingScheduler.EXTRA_BOOT_RECOVERY, false) == true
         // Android 12-15 requires every startForegroundService() delivery to promote via startForeground()
         // within 5 seconds, even if another overlapping recording task is already active.
@@ -182,6 +184,7 @@ class RecordingService : Service() {
                 startForeground(NOTIFICATION, notification())
             }
         } catch (_: RuntimeException) {
+            if (hasBridge) RecordingScheduler.releaseStartBridgeWakeLock()
             // A scheduled/boot alarm can create this service even when FGS promotion is denied.
             if (!tasks.containsKey(id)) {
                 val app = applicationContext
@@ -208,15 +211,39 @@ class RecordingService : Service() {
         }
         stopFinalized.set(false)
         isTimeoutShutdown.set(false)
-        if (tasks.containsKey(id)) return START_REDELIVER_INTENT
-        val task = Task()
-        tasks[id] = task
-        running.add(id)
-        scope.launch { runRecording(id, task) }
+        beginTask(id, hasBridge)
         return START_REDELIVER_INTENT
     }
 
-    private suspend fun runRecording(id: String, task: Task) {
+    // Both alarm deliveries and local handoffs serialize on the main thread.
+    private fun beginTask(id: String, hasBridge: Boolean, adjacentStart: Long? = null) {
+        if (tasks.containsKey(id)) {
+            if (hasBridge) RecordingScheduler.releaseStartBridgeWakeLock()
+            return
+        }
+        val task = Task()
+        tasks[id] = task
+        running.add(id)
+        scope.launch { runRecording(id, task, hasBridge, adjacentStart) }
+    }
+
+    // The next RTC wakeup can be late. While this service is still foreground, hand
+    // off at the boundary after releasing the provider lease, before slow storage
+    // finalization. Keep the alarm armed as a fallback. Never wait for future work.
+    private suspend fun startAdjacent(dao: RecordingDao, boundary: Long) {
+        if (!scope.isActive || isTimeoutShutdown.get() || System.currentTimeMillis() < boundary) return
+        val adjacent = withTimeoutOrNull(1_000L) {
+            runSuspendCatching { dao.scheduledAt(boundary) }.getOrNull()
+        } ?: return
+        if (!scope.isActive || isTimeoutShutdown.get() || !RecordingScheduler.isDvrModuleEnabled(this)) return
+        for (item in adjacent) {
+            if (item.endMs <= System.currentTimeMillis() || RecordingScheduler.isAfterBoot(item) || isRunning(item.id)) continue
+            RecordingScheduler.traceStart(this, item.id, "handoff", boundary)
+            beginTask(item.id, hasBridge = false, adjacentStart = boundary)
+        }
+    }
+
+    private suspend fun runRecording(id: String, task: Task, hasBridge: Boolean, adjacentStart: Long?) {
         val db = DialbirdDatabase.getInstance(this)
         val dao = db.recordingDao()
         var record: Recording? = null
@@ -253,7 +280,7 @@ class RecordingService : Service() {
                         acquire(60_000L)
                     }
             }.getOrNull()
-            RecordingScheduler.releaseStartBridgeWakeLock()
+            if (hasBridge) RecordingScheduler.releaseStartBridgeWakeLock()
             withContext(Dispatchers.IO) {
                 val prefStore = AndroidSharedPreferencesStore(getSharedPreferences("dialbird_prefs", MODE_PRIVATE))
                 StreamUrlResolver.hydrateStrictHttpsPref(prefStore)
@@ -261,6 +288,9 @@ class RecordingService : Service() {
                 cachedParentalRestricted = runSuspendCatching { externalPolicy().mutationRestricted }.getOrDefault(true)
             }
             val item = dao.find(id) ?: return
+            RecordingScheduler.traceStart(this, id, "service_read", item.startMs)
+            if (adjacentStart != null && (item.status != Recording.SCHEDULED || item.startMs != adjacentStart ||
+                    RecordingScheduler.isAfterBoot(item) || System.currentTimeMillis() !in item.startMs until item.endMs)) return
             // Remote household NAS index rows belong to the peer TV that is recording them — never capture locally.
             if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID) return
             // Only this instance can own an id in tasks. ACTIVE here means Android redelivered
@@ -288,6 +318,7 @@ class RecordingService : Service() {
             val startedLate = actualStart - item.startMs > 60_000
             val remaining = item.endMs - actualStart
             if (remaining <= 0) {
+                RecordingScheduler.traceStart(this, id, "expired_claim", item.startMs)
                 detailCode = RecordingDetailCodes.MISSED_WINDOW
                 throw CaptureError(locStr(R.string.recordings_detail_missed_window), RecordingDetailCodes.MISSED_WINDOW)
             }
@@ -846,6 +877,9 @@ class RecordingService : Service() {
                         totalBudgetMs = ON_TIMEOUT_SMB_TOTAL_BUDGET_MS,
                     )
                     try {
+                        if (claimed && task.capture != null && !task.stopped) {
+                            runSuspendCatching { startAdjacent(dao, task.endMs) }
+                        }
                         activeIndexPublishJob.getAndSet(null)?.let { job ->
                             job.cancel()
                             val joinTimeout = if (isTimeoutShutdown.get()) {

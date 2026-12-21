@@ -48,11 +48,11 @@ class RecorderDeviceTest {
     private val context: Context get() = instrument.targetContext
 
     /** A fresh, one-second H.264 test card per live window. Works entirely on the test device. */
-    private class Feed(private val ts: ByteArray) : Closeable {
+    internal class Feed(private val ts: ByteArray) : Closeable {
         private val address = NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
             .filterIsInstance<Inet4Address>().firstOrNull { it.isSiteLocalAddress && !it.isLoopbackAddress }
             .also { org.junit.Assume.assumeTrue("Requires RFC1918 IPv4 interface", it != null) }!!
-        private val socket = ServerSocket(0)
+        private val socket = ServerSocket(0, 4, address)
         private val start = SystemClock.elapsedRealtime()
         val replacementRequests = AtomicInteger()
         val recycledRequests = AtomicInteger()
@@ -88,7 +88,11 @@ class RecorderDeviceTest {
 
     private fun feed() = Feed(instrument.context.assets.open("one-second.ts").use { it.readBytes() })
 
-    @Test fun liveStopOfflinePlaybackAndAlarmWithActivityStopped() = runBlocking {
+    @Test fun liveStopOfflinePlaybackAndAlarmWithActivityStopped() = adjacentRecordings(delaySecondAlarm = false)
+
+    @Test fun adjacentRecordingSurvivesSecondAlarmDeliveredAfterEnd() = adjacentRecordings(delaySecondAlarm = true)
+
+    private fun adjacentRecordings(delaySecondAlarm: Boolean) = runBlocking {
         val db = DialbirdDatabase.getInstance(context)
         val source = "rec-test-" + UUID.randomUUID()
         val alternate = "$source-alternate"
@@ -151,16 +155,28 @@ class RecorderDeviceTest {
                     original.copy(channelId = alternate, sourceId = alternate, streamRef = feed.base + "/replacement.m3u8"),
                 ))
                 scenario.moveToState(Lifecycle.State.CREATED)
+                if (delaySecondAlarm) {
+                    // Withhold just the second wakeup. Replay its real receiver after expiry
+                    // to check both continuity and idempotence of the late delivery.
+                    RecordingScheduler.cancelAlarmForRecording(context, next.id)
+                    delay((next.endMs + 500L - System.currentTimeMillis()).coerceAtLeast(0L))
+                    context.sendBroadcast(android.content.Intent(context, RecordingAlarmReceiver::class.java)
+                        .setAction(RecordingScheduler.START).putExtra("id", next.id))
+                    instrument.waitForIdleSync()
+                }
                 withTimeout(45_000) {
                     for (item in scheduled)
                         while (db.recordingDao().find(item.id)?.status in listOf(Recording.SCHEDULED, Recording.ACTIVE)) delay(150)
                 }
-                for (item in scheduled) {
+                val outcomes = scheduled.mapIndexed { index, item ->
                     val saved = db.recordingDao().find(item.id)!!
-                    val timing = "key=${item.id.hashCode()} start=${item.startMs} end=${item.endMs} " +
+                    val timing = "booking=${index + 1} elapsed=${SystemClock.elapsedRealtime()} key=${item.id.hashCode()} start=${item.startMs} end=${item.endMs} " +
                         "observed=${System.currentTimeMillis()} exact=${RecordingScheduler.hasExactAccess(context)} " +
                         "freeBytes=${context.filesDir.usableSpace} code=${saved.detailCode} status=${saved.status}"
                     android.util.Log.i("DialbirdDvrTiming", timing)
+                    saved to timing
+                }
+                for ((saved, timing) in outcomes) {
                     assertEquals("$timing ${saved.detail}", Recording.COMPLETE, saved.status)
                     assertTrue(saved.media(context)!!.length() > 0)
                 }

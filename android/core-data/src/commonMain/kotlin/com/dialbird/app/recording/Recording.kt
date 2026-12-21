@@ -141,6 +141,9 @@ interface RecordingDao {
     @Query("SELECT * FROM recordings WHERE status IN ('Scheduled','Recording') AND sourceId != 'nas_shared'")
     suspend fun pending(): List<Recording>
 
+    @Query("SELECT * FROM recordings WHERE status = 'Scheduled' AND sourceId != 'nas_shared' AND startMs = :boundary")
+    suspend fun scheduledAt(boundary: Long): List<Recording>
+
     @Query("SELECT * FROM recordings WHERE status = 'Deleting'")
     suspend fun deleting(): List<Recording>
 

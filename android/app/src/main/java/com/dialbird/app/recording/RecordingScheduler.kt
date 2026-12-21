@@ -24,6 +24,7 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.player.MultiViewBudgetPolicy
+import com.dialbird.app.vm.core.isAppProcessInForeground
 import kotlinx.coroutines.*
 
 data class PaddedRecordingWindow(
@@ -447,6 +448,7 @@ object RecordingScheduler {
         else -> BootOrAlarmRecoveryAction.START_SPECIAL_USE
     }
 
+    internal const val EXTRA_START_BRIDGE = "dialbird.extra.START_BRIDGE"
     internal const val EXTRA_BOOT_RECOVERY = "dialbird.extra.BOOT_RECOVERY"
 
     fun service(context: Context, action: String, id: String) =
@@ -488,6 +490,33 @@ object RecordingScheduler {
         false
     } catch (_: IllegalStateException) {
         false
+    }
+
+    // Android 10 can push even an exact alarm out to five seconds after registration.
+    // A slow transaction can consume the entire lead time of an initially future booking.
+    private const val FOREGROUND_START_GUARD_MS = 5_000L
+
+    internal fun guardForegroundStart(
+        scope: CoroutineScope,
+        item: Recording,
+        startMode: RecordingStartMode,
+        find: suspend (String) -> Recording?,
+        nowMs: () -> Long = System::currentTimeMillis,
+        start: (String) -> Unit,
+    ) {
+        if (startMode != RecordingStartMode.FOREGROUND) return
+        val committedAt = nowMs()
+        if (item.endMs <= committedAt || item.startMs > committedAt + FOREGROUND_START_GUARD_MS) return
+        scope.launch {
+            // Leave the exact alarm intact if the process goes away or Android denies this attempt.
+            runSuspendCatching {
+                delay((item.startMs - nowMs()).coerceIn(0L, FOREGROUND_START_GUARD_MS))
+                val row = find(item.id) ?: return@runSuspendCatching
+                if (row.status != Recording.SCHEDULED || row.sourceId == Recording.NAS_SHARED_SOURCE_ID ||
+                    row.startMs != item.startMs || isAfterBoot(row)) return@runSuspendCatching
+                if (nowMs() in row.startMs until row.endMs) start(row.id)
+            }
+        }
     }
 
     /**
@@ -634,13 +663,23 @@ object RecordingScheduler {
                 }
             }
         }
-        val startPath = RecordingStartPolicy.immediateStartPath(future, startMode, hasExactAccess(context))
+        if (future) {
+            val app = context.applicationContext
+            guardForegroundStart(RecordingAlarmReceiver.alarmScope, recordToInsert, startMode, dao::find) { id ->
+                if (isAppProcessInForeground() && isDvrModuleEnabled(app) && !RecordingService.isRunning(id)) {
+                    traceStart(app, id, "foreground", recordToInsert.startMs)
+                    ContextCompat.startForegroundService(app, service(app, START, id))
+                }
+            }
+            return@withContext
+        }
+        val startPath = RecordingStartPolicy.immediateStartPath(false, startMode, hasExactAccess(context))
         // Background callers (WorkManager) may not start a foreground service on Android 12+. Delivery of
         // an exact alarm is exempt, so hand the start to RecordingAlarmReceiver; the row stays SCHEDULED,
         // which reconcile() also starts on the next app open if the alarm is somehow never delivered.
         val armedForNow = startPath == ImmediateStartPath.EXACT_ALARM &&
             armImmediateAlarm(context, recordToInsert)
-        if (!future && !armedForNow) try {
+        if (!armedForNow) try {
             ContextCompat.startForegroundService(context, service(context, START, recordToInsert.id))
         } catch (e: RuntimeException) {
             val limitMsg = androidLimitMessage(context)
@@ -923,6 +962,7 @@ object RecordingScheduler {
         for ((item, action) in deferredItems) {
             when (action) {
                 BootOrAlarmRecoveryAction.EXPIRE -> {
+                    traceStart(context, item.id, "expired_reconcile", item.startMs)
                     finishUnavailable(
                         context = context,
                         id = item.id,
@@ -1063,6 +1103,7 @@ object RecordingScheduler {
             return
         }
         val intent = service(context, START, id).apply {
+            putExtra(EXTRA_START_BRIDGE, true)
             if (fromBootRecovery) putExtra(EXTRA_BOOT_RECOVERY, true)
         }
         acquireStartBridgeWakeLock(context)
@@ -1127,8 +1168,10 @@ class RecordingAlarmReceiver : BroadcastReceiver() {
                     RecordingScheduler.cancelAlarmForRecording(appContext, id)
                     return@launchBoundedBroadcast
                 }
+                RecordingScheduler.traceStart(appContext, id, "alarm_io")
                 val dao = DialbirdDatabase.getInstance(appContext).recordingDao()
                 val item = dao.find(id) ?: return@launchBoundedBroadcast
+                RecordingScheduler.traceStart(appContext, id, "alarm_read", item.startMs)
                 if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID) return@launchBoundedBroadcast
                 if (RecordingService.isRunning(id) || item.status !in setOf(Recording.ACTIVE, Recording.SCHEDULED)) return@launchBoundedBroadcast
                 val now = System.currentTimeMillis()
@@ -1152,6 +1195,7 @@ class RecordingAlarmReceiver : BroadcastReceiver() {
                         RecordingScheduler.startDue(appContext, id)
                     }
                     RecordingScheduler.RecordingAlarmAction.FINISH_UNAVAILABLE -> {
+                        RecordingScheduler.traceStart(appContext, id, "expired_alarm", item.startMs)
                         RecordingScheduler.finishUnavailable(
                             appContext,
                             id,
