@@ -1359,7 +1359,10 @@
     <string name="settings_dvr_ad_skip_title">Omisión de comerciales DVR</string>
     <string name="source_default_name_hdhomerun">Sintonizador HDHomeRun OTA</string>
     <string name="source_groups_badge_active">%1$d grupos</string>
-    <string name="source_groups_dialog_all_subtitle">Actualmente se importan todos los grupos de canales. Selecciona grupos específicos abajo para acelerar la sincronización y simplificar tu guía.</string>
+    <string name="source_groups_dialog_all_subtitle">Se importarán todos los grupos de canales.</string>
+    <string name="source_groups_choose_hint">Elige los grupos que quieras importar o selecciona Importar todo.</string>
+    <string name="source_groups_limit">Puedes seleccionar hasta %1$d grupos. Seleccionaste %2$d.</string>
+    <string name="source_groups_unavailable">%1$s (no disponible)</string>
     <string name="source_groups_dialog_title">Filtrar grupos · %1$s</string>
     <string name="source_groups_empty">No se encontraron grupos de canales para esta fuente.</string>
     <string name="source_groups_filter_btn">Filtrar grupos</string>
@@ -1369,6 +1372,7 @@
     <string name="source_groups_save_sync">Guardar y sincronizar</string>
     <string name="source_groups_search_label">Buscar grupos</string>
     <string name="source_groups_select_visible">Seleccionar visibles</string>
+    <string name="source_groups_deselect_visible">Deseleccionar visibles</string>
     <string name="source_hdhr_description">Conecta un sintonizador OTA en red Silicondust HDHomeRun en tu Wi-Fi o Ethernet local. Los canales con bloqueo DRM se omiten automáticamente.</string>
     <string name="source_hdhr_err_lan_host">Ingresa una dirección IP o nombre de host de red local válido para tu HDHomeRun.</string>
     <string name="source_hdhr_host_label">Dirección de HDHomeRun (ej. 192.168.1.40 o 192.168.1.50:9191/hdhr)</string>

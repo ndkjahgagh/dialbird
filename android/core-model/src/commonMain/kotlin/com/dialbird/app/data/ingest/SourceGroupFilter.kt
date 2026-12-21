@@ -5,6 +5,7 @@ import kotlinx.serialization.json.Json
 
 data class SourceGroupSummary(
     val groupName: String,
+    /** -1 when the provider exposes category names without channel counts. */
     val channelCount: Int,
 )
 
@@ -43,7 +44,7 @@ object SourceGroupFilter {
     fun isCorruptFilter(includedGroupsJson: String?): Boolean {
         val raw = includedGroupsJson?.trim().orEmpty()
         if (raw.isEmpty()) return false
-        return runCatching { json.decodeFromString<List<String>>(raw) }.isFailure
+        return INVALID_FILTER_SENTINEL in parseAllowedKeys(raw)
     }
 
     fun parseDisplayGroups(includedGroupsJson: String?): List<String> {
@@ -63,14 +64,19 @@ object SourceGroupFilter {
         if (raw.isEmpty()) return emptySet()
         val parsed = runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull()
             ?: return setOf(INVALID_FILTER_SENTINEL)
-        return parsed
+        val keys = parsed
             .asSequence()
             .map { it.trim() }
             .filter { it.isNotEmpty() && it != INVALID_FILTER_SENTINEL }
             .map { normalizeKey(it) }
             .distinct()
-            .take(MAX_ALLOWED_GROUPS)
+            .take(MAX_ALLOWED_GROUPS + 1)
             .toCollection(LinkedHashSet())
+        // A nonempty list of invalid values must not silently turn into Import All.
+        if ((parsed.isNotEmpty() && keys.isEmpty()) || keys.size > MAX_ALLOWED_GROUPS) {
+            return setOf(INVALID_FILTER_SENTINEL)
+        }
+        return keys
     }
 
     fun encodeAllowedGroups(groups: Collection<String>): String? {

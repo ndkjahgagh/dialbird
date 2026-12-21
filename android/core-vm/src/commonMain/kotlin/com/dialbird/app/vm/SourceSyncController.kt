@@ -647,6 +647,8 @@ class SourceSyncController(
                                 includedGroupsJson = encoded,
                                 playlistEtag = "",
                                 playlistLastModified = "",
+                                epgEtag = "",
+                                epgLastModified = "",
                             )
                         )
                     }

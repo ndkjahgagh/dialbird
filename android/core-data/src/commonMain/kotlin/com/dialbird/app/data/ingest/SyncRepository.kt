@@ -413,8 +413,12 @@ class SyncRepository(
 
             val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
             pruneExpiredEpgInBatches(nowSec - 14L * 86_400L)
-            // Only prune orphan favorites/recents/prefs when every enabled source synced cleanly without >50% shrink (D-H1).
-            if (failCount == 0 && okCount > 0 && !suppressOrphanPrune) {
+            // These deletes are global. A scoped sync cannot tell whether other sources are complete,
+            // and narrowing a playlist is reversible, including for temporarily disabled sources.
+            if (onlySourceIds == null && failCount == 0 && okCount > 0 && !suppressOrphanPrune &&
+                extraEpgScopePrefs?.getString(PREF_SOURCE_FILTER_DSL_JSON).isNullOrBlank() &&
+                db.playlistSourceDao().getAll().none { !it.includedGroupsJson.isNullOrBlank() }
+            ) {
                 db.favoriteDao().deleteOrphans()
                 db.recentChannelDao().deleteOrphans()
                 db.channelPrefDao().deleteOrphans()
@@ -755,9 +759,10 @@ class SyncRepository(
                     try {
                         val portal = StalkerPortal(secrets, ua, httpClient).connectAsync()
                         val epgIds = HashMap<String, String>()
+                        val published = aliasesBySource[src.id].orEmpty().mapTo(HashSet()) { it.tvgIdLower }
                         portal.channelsAsync { candidate, _ ->
                             val rawId = candidate.streamRef.removePrefix("stalker:")
-                            if (rawId.isNotEmpty() && candidate.tvgId.isNotBlank()) {
+                            if (rawId.isNotEmpty() && candidate.tvgId.isNotBlank() && candidate.tvgId.lowercase() in published) {
                                 epgIds[rawId] = candidate.tvgId
                             }
                         }
@@ -1023,31 +1028,26 @@ class SyncRepository(
             val ua = StreamUrlResolver.sanitizeHeaderValue(
                 source.userAgent.ifBlank { globalDefaultUserAgent },
             ).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
-            var counts = LinkedHashMap<String, Pair<String, Int>>()
-            fun tallyInto(targetCounts: MutableMap<String, Pair<String, Int>>, rawGroup: String) {
-                val sanitized = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(rawGroup))
+            val counts = LinkedHashMap<String, Pair<String, Int>>()
+            fun tally(rawGroup: String, countKnown: Boolean = true) {
+                val sanitized = providerGroupLabel(rawGroup)
                 val key = SourceGroupFilter.normalizeKey(sanitized)
                 val label = if (SourceGroupFilter.isUngrouped(sanitized)) SourceGroupFilter.UNGROUPED_LABEL else sanitized
-                val prev = targetCounts[key]
-                targetCounts[key] = if (prev == null) label to 1 else prev.first to (prev.second + 1)
+                val prev = counts[key]
+                counts[key] = (prev?.first ?: label) to if (countKnown) (prev?.second ?: 0) + 1 else -1
             }
-            fun tally(rawGroup: String) = tallyInto(counts, rawGroup)
             when (SourceType.fromString(source.sourceType)) {
                 SourceType.XTREAM -> {
                     val candidates = StreamUrlResolver.resolveXtreamBaseCandidates(secrets)
                     val attemptCount = maxOf(1, candidates.size)
                     var lastGroupErr: Exception? = null
                     for (dnsIndex in 0 until attemptCount) {
-                        val attemptCounts = LinkedHashMap<String, Pair<String, Int>>()
                         try {
-                            xtreamClient.fetchXtreamSourceStreamingAtDnsIndexAsync(
-                                sourceId = source.id,
-                                secrets = secrets,
-                                userAgent = ua,
-                                includeSportsReplayVod = false,
-                                backupDnsIndex = dnsIndex,
-                            ) { cand -> tallyInto(attemptCounts, cand.rawGroup) }
-                            counts = attemptCounts
+                            val names = xtreamClient.fetchLiveCategoryNames(secrets, ua, dnsIndex)
+                            names.forEach { tally(it, countKnown = false) }
+                            // The category index cannot say whether streams with missing IDs exist.
+                            // Keep the option available without requesting all streams for counts.
+                            tally(SourceGroupFilter.UNGROUPED_LABEL, countKnown = false)
                             lastGroupErr = null
                             break
                         } catch (e: Exception) {
@@ -1086,19 +1086,26 @@ class SyncRepository(
                     val udpxyRewrite: ((String) -> String)? = if (udpxyBase != null && allowLanM3u) {
                         { raw -> com.dialbird.app.data.config.UdpxyRewritePolicy.rewriteIfEligible(raw, udpxyBase, allowPrivateLan = true) ?: raw }
                     } else null
+                    suspend fun scan(stream: BufferedSource) {
+                        val stats = M3uStreamParser.parseStreamingWithCommunityFallbackAsync(
+                            stream, tokenCtx, allowPrivateLan = allowLanM3u, rewriteStreamUrl = udpxyRewrite,
+                            // Count valid rows before building playback metadata and tokenizing URLs.
+                            acceptLiveGroup = { group ->
+                                tally(group)
+                                false
+                            },
+                        ) {}
+                        if (stats.truncated) throw IOException(msg(SyncStringKey.ERR_PLAYLIST_CATALOG_LIMIT, "Playlist exceeds the catalog limit."))
+                    }
                     if (isLocalPlaylistDocument(url)) {
                         val opener = localDocumentOpener?.takeIf { it.handles(url) }
                             ?: throw IOException(msg(SyncStringKey.ERR_LOCAL_DOC_UNAVAILABLE, "Local document access unavailable"))
                         opener.openBufferedSource(url)?.use { stream ->
-                            M3uStreamParser.parseStreaming(stream, tokenCtx, includeSportsReplayVod = false, allowPrivateLan = allowLanM3u, rewriteStreamUrl = udpxyRewrite) { cand ->
-                                tally(cand.rawGroup)
-                            }
+                            scan(stream)
                         } ?: throw IOException(msg(SyncStringKey.ERR_PLAYLIST_DOC_UNAVAILABLE, "Playlist document unavailable"))
                     } else if (url.isNotEmpty()) {
-                        httpClient.openStreamBufferedAsync(url, ua, StreamUrlResolver.safeCustomHeadersForUrl(url, secrets), allowPrivateLan = allowLanM3u).use { resp ->
-                            M3uStreamParser.parseStreaming(resp.source, tokenCtx, includeSportsReplayVod = false, allowPrivateLan = allowLanM3u, rewriteStreamUrl = udpxyRewrite) { cand ->
-                                tally(cand.rawGroup)
-                            }
+                        httpClient.openStreamBufferedAsync(url, ua, StreamUrlResolver.safeCustomHeadersForUrl(url, secrets), longCatalogImport = true, allowPrivateLan = allowLanM3u).use { resp ->
+                            scan(resp.source)
                         }
                     }
                 }
@@ -1183,7 +1190,13 @@ class SyncRepository(
                 marketPrefs,
             )
             val resolvedPrevSourceCount = previousSourceCount ?: db.channelDao().countForSource(source.id)
-            val allowedGroupKeys = SourceGroupFilter.parseAllowedKeys(source.includedGroupsJson)
+            val parsedGroups = SourceGroupFilter.parseAllowedKeys(source.includedGroupsJson)
+            if (SourceGroupFilter.INVALID_FILTER_SENTINEL in parsedGroups) {
+                throw IOException("Invalid source group selection. Choose groups again.")
+            }
+            val allowedGroupKeys = parsedGroups.mapTo(LinkedHashSet()) {
+                SourceGroupFilter.normalizeKey(providerGroupLabel(it))
+            }
             val rawFilterMap = extraEpgScopePrefs?.getString(PREF_SOURCE_FILTER_DSL_JSON)?.takeIf { it.isNotBlank() }?.let { raw ->
                 runCatching { kotlinx.serialization.json.Json.decodeFromString<Map<String, String>>(raw) }.getOrNull()
             }.orEmpty()

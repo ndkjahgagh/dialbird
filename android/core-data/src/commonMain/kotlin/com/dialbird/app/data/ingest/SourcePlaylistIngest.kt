@@ -14,6 +14,7 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runWithDeferredFtsRebuild
 import com.dialbird.app.data.db.toStaging
 import com.dialbird.app.data.mapping.MappedChannelCandidate
+import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.recording.ProviderQuota
 import kotlinx.coroutines.CancellationException
@@ -26,9 +27,11 @@ import okio.BufferedSource
 import okio.IOException
 import okio.use
 
-/**
- * Shared mutable context for a single source playlist ingest run inside [SourcePlaylistIngest].
- */
+/** Use exactly the text presented in the picker for comparisons on every provider. */
+internal fun providerGroupLabel(raw: String): String =
+    SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(raw))
+
+/** Shared mutable context for a single source playlist ingest run. */
 internal class PlaylistIngestContext(
     val source: PlaylistSourceEntity,
     val secrets: SourceSecrets,
@@ -57,14 +60,31 @@ internal class PlaylistIngestContext(
         }
     }
 
+    private var lastGroup: String? = null
+    private var lastGroupAccepted = false
+
+    fun acceptsGroup(raw: String): Boolean {
+        if (allowedGroupKeys.isEmpty()) return true
+        if (lastGroup != raw) {
+            lastGroupAccepted = SourceGroupFilter.shouldInclude(providerGroupLabel(raw), allowedGroupKeys)
+            lastGroup = raw
+        }
+        return lastGroupAccepted
+    }
+
     fun mapChannel(candidate: MappedChannelCandidate): ChannelEntity? {
-        if (!SourceGroupFilter.shouldInclude(candidate.rawGroup, allowedGroupKeys)) return null
+        if (!acceptsGroup(candidate.rawGroup)) return null
         if (source.sourceType != SourceType.DISPATCHARR.name &&
             filterDsl != null &&
             !filterDsl.matches(candidate.rawGroup, candidate.title)
         ) return null
         rawCount++
         val row = primaryMapper(candidate)
+        // A named group the viewer chose explicitly may be outside the smart classifier's markets.
+        // Preserve its original channels even if another selected group did have smart matches.
+        if (row == null && allowedGroupKeys.isNotEmpty() && source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name) {
+            return originalMapper(candidate)
+        }
         return row ?: if (!sawVisible && source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name) {
             originalMapper(candidate)?.copy(visibility = "import_fallback")
         } else {
@@ -161,7 +181,7 @@ internal class SourcePlaylistIngest(
             }
         }
 
-        suspend fun ingestXtreamAttempt(backupDnsIndex: Int): XtreamStreamingStats {
+        suspend fun ingestXtreamAttempt(backupDnsIndex: Int, scoped: Boolean = true): XtreamStreamingStats {
             batch.clear()
             seenIds.clear()
             vis = 0
@@ -176,6 +196,7 @@ internal class SourcePlaylistIngest(
                     userAgent = ctx.ua,
                     includeSportsReplayVod = source.includeSportsReplayVod,
                     backupDnsIndex = backupDnsIndex,
+                    allowedGroupKeys = if (scoped) ctx.allowedGroupKeys else emptySet(),
                     onAuthenticated = ctx.authenticated,
                     onLiveCandidate = ::acceptXtreamCandidate,
                 )
@@ -202,6 +223,12 @@ internal class SourcePlaylistIngest(
             } catch (e: Exception) {
                 batch.clear()
                 runCatching { withContext(NonCancellable) { db.channelDao().deleteStagingBySource(stagingId) } }
+                if (scoped && e is UnsupportedLiveCategory) {
+                    // This provider ignores category_id. Start over with clean staging, keeping the
+                    // local allowlist in mapChannel even when we must read the entire response.
+                    SyncRequests.checkActiveSuspend()
+                    return ingestXtreamAttempt(backupDnsIndex, scoped = false)
+                }
                 throw e
             }
         }
@@ -455,6 +482,7 @@ internal class SourcePlaylistIngest(
                     includeSportsReplayVod = source.includeSportsReplayVod,
                     allowPrivateLan = allowLanM3u,
                     rewriteStreamUrl = udpxyRewrite,
+                    acceptLiveGroup = if (ctx.allowedGroupKeys.isEmpty()) null else ctx::acceptsGroup,
                 ) { candidate ->
                     tryCaptureXtreamProbe(candidate.streamRef)
                     val mapped = ctx.mapChannel(candidate)

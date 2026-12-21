@@ -62,6 +62,7 @@ struct OnboardingView: View {
     @State private var m3uUrl = ""
     @State private var sourceValidationError = ""
     @State private var isSavingSource = false
+    @State private var groupRequest: SourceGroupRequest?
     @State private var showDemo = false
     @State private var discoveredTvs: [DiscoveredCloneTv] = []
     @State private var selectedCloneTv: DiscoveredCloneTv?
@@ -180,6 +181,15 @@ struct OnboardingView: View {
                 }
             }
         }
+        .disabled(isSavingSource)
+        .sheet(item: $groupRequest) { request in
+            SourceGroupPicker(request: request) { groups in
+                guard groupRequest?.id == request.id, let secrets = request.draftSecrets else { return }
+                let source = model.store.sourceWithIncludedGroups(source: request.source, groups: groups)
+                persistInitialSource(source, secrets: secrets)
+            }
+            .id(request.id)
+        }
         .onChange(of: canDemo) { _, allowed in
             if !allowed {
                 showDemo = false
@@ -187,6 +197,7 @@ struct OnboardingView: View {
         }
         .onChange(of: st.activeProfile.id) { _, _ in
             showDemo = false
+            groupRequest = nil
         }
         .onAppear {
             if st.modulesConfigured {
@@ -512,12 +523,16 @@ struct OnboardingView: View {
                     .foregroundStyle(theme.error)
             }
 
+            Button(model.loc("browse_choose_groups")) {
+                saveInitialSource(chooseGroups: true)
+            }
+            .buttonStyle(.bordered)
+
             Button(isSavingSource ? model.loc("common_loading") : model.loc("source_save_and_sync")) {
                 saveInitialSource()
             }
             .buttonStyle(.borderedProminent)
             .tint(theme.accent)
-            .disabled(isSavingSource)
 
             Divider().overlay(theme.cardDivider)
 
@@ -646,7 +661,7 @@ struct OnboardingView: View {
         }
     }
 
-    private func saveInitialSource() {
+    private func saveInitialSource(chooseGroups: Bool = false) {
         guard !isSavingSource else { return }
         sourceValidationError = ""
         let trimmedName = sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -710,6 +725,15 @@ struct OnboardingView: View {
             sharedConnectionAccount: "",
             xtreamFallbackBaseUrls: []
         )
+        if chooseGroups {
+            groupRequest = SourceGroupRequest(source: src, draftSecrets: secrets)
+        } else {
+            persistInitialSource(src, secrets: secrets)
+        }
+    }
+
+    private func persistInitialSource(_ src: PlaylistSourceEntity, secrets: SourceSecrets) {
+        guard !isSavingSource else { return }
         isSavingSource = true
         model.store.saveSourceAndSync(source: src, secrets: secrets) { saved in
             let ok = dialbirdUnwrapBool(saved)

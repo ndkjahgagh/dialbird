@@ -69,6 +69,8 @@ import com.dialbird.app.data.ingest.DispatcharrProbeResult
 import com.dialbird.app.data.ingest.DispatcharrUrls
 import com.dialbird.app.data.ingest.HdHomeRunClient
 import com.dialbird.app.data.ingest.HdHomeRunDiscoverInfo
+import com.dialbird.app.data.ingest.SourceGroupFilter
+import com.dialbird.app.data.ingest.SourceGroupSummary
 import com.dialbird.app.data.ingest.StalkerPortal
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.recording.ProviderQuota
@@ -107,6 +109,13 @@ import org.jetbrains.compose.resources.stringResource
 import java.util.TimeZone
 import java.util.UUID
 
+// Keep credentials only in this editor's composition until the user confirms the first import.
+private class SourceImportDraft(
+    val source: PlaylistSourceEntity,
+    val secrets: SourceSecrets,
+    val catchupOffset: Int,
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SourceEditorDialog(
@@ -114,6 +123,7 @@ fun SourceEditorDialog(
     secretStore: SourceSecretProvider,
     onDismiss: () -> Unit,
     onSave: (PlaylistSourceEntity, SourceSecrets, (Boolean) -> Unit) -> Unit,
+    onLoadDraftGroups: suspend (PlaylistSourceEntity, SourceSecrets) -> List<SourceGroupSummary>,
     onDiscoverHdHomeRun: (suspend () -> List<DiscoveredHdHomeRunTuner>)? = null,
     onTestDispatcharr: (suspend (url: String, profile: String, user: String, pass: String, apiUser: String, apiPass: String, apiToken: String) -> DispatcharrProbeResult)? = null,
     onDiscoverDispatcharr: (suspend () -> List<DiscoveredDispatcharr>)? = null,
@@ -288,6 +298,8 @@ fun SourceEditorDialog(
     var showPortalPass by remember(existingId, presetType) { mutableStateOf(false) }
     var showAuthHeaderVal by remember(existingId, presetType) { mutableStateOf(false) }
     var saving by remember(existingId, presetType) { mutableStateOf(false) }
+    var preparing by remember(existingId, presetType) { mutableStateOf(false) }
+    var pendingImport by remember(existingId, presetType) { mutableStateOf<SourceImportDraft?>(null) }
     var validationError by remember(existingId, presetType) { mutableStateOf<String?>(null) }
     var showDiscardConfirm by remember(existingId, presetType) { mutableStateOf(false) }
     var showExpiryDatePicker by remember(existingId, presetType) { mutableStateOf(false) }
@@ -361,8 +373,21 @@ fun SourceEditorDialog(
             sharedConnectionAccount != existingSecrets.sharedConnectionAccount
     }
 
+    fun submit(source: PlaylistSourceEntity, secrets: SourceSecrets, catchupOffsetMinutes: Int) {
+        saving = true
+        onSave(source, secrets) { success ->
+            saving = false
+            if (success) {
+                onCatchupOffsetSaved(source.id, catchupOffsetMinutes)
+                onDismiss()
+            } else {
+                editorScope.launch { validationError = getString(Res.string.source_err_save_failed) }
+            }
+        }
+    }
+
     val requestClose = {
-        if (!saving) {
+        if (!saving && !preparing && pendingImport == null) {
             if (isDirty) showDiscardConfirm = true else onDismiss()
         }
     }
@@ -403,7 +428,7 @@ fun SourceEditorDialog(
         val sideActions = !isTvEditor && maxHeight < 160.dp && maxWidth >= 420.dp
         val keyboard = LocalSoftwareKeyboardController.current
         val finishTyping = sideActions && WindowInsets.ime.getBottom(LocalDensity.current) > 0
-        val fieldsEnabled = !saving
+        val fieldsEnabled = !saving && !preparing && pendingImport == null
 
         SourceFormLayout(
             sideActions = sideActions,
@@ -1439,12 +1464,7 @@ fun SourceEditorDialog(
                     }
                 }
 
-                suspend fun attemptSave() {
-                    if (saving) return
-                    if (finishTyping) {
-                        keyboard?.hide()
-                        return
-                    }
+                suspend fun prepareSource(chooseGroups: Boolean) {
                     val trimmedName = name.trim()
                     if (trimmedName.isEmpty()) {
                         validationError = getString(Res.string.source_err_enter_name)
@@ -1491,28 +1511,13 @@ fun SourceEditorDialog(
                             DispatcharrEditorValidation.shouldProbeHdhrOnSave(cleanHdhr, existingHdhrBase)
                         ) {
                             hdhrSaveProbeDone = true
-                            saving = true
-                            editorScope.launch {
-                                val info = try {
-                                    probe(cleanHdhr)
-                                } catch (c: CancellationException) {
-                                    throw c
-                                } catch (_: Exception) {
-                                    null
-                                } finally {
-                                    saving = false
-                                }
-                                if (cleanHdhr != HdHomeRunClient.normalizeBase(hdhomerunHost)) {
-                                    return@launch
-                                }
-                                if (info != null && DispatcharrUrls.looksLikeDispatcharr(info.friendlyName)) {
-                                    hdhrLooksLikeDispatcharr = true
-                                    validationError = getString(Res.string.source_hdhr_dispatcharr_hint)
-                                } else {
-                                    attemptSave()
-                                }
+                            val info = runSuspendCatching { probe(cleanHdhr) }.getOrNull()
+                            if (cleanHdhr != HdHomeRunClient.normalizeBase(hdhomerunHost)) return
+                            if (info != null && DispatcharrUrls.looksLikeDispatcharr(info.friendlyName)) {
+                                hdhrLooksLikeDispatcharr = true
+                                validationError = getString(Res.string.source_hdhr_dispatcharr_hint)
+                                return
                             }
-                            return
                         }
                     } else if (sourceType == SourceType.DISPATCHARR) {
                         val dspError = DispatcharrEditorValidation.validate(
@@ -1672,26 +1677,43 @@ fun SourceEditorDialog(
                         exportHeaderValue = StreamUrlResolver.sanitizeHeaderValue(authHeaderValue).takeIf { sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
                         hdhomerunHost = cleanHdhrSave.takeIf { sourceType == SourceType.HDHOMERUN }.orEmpty(),
                     )
-                    saving = true
-                    onSave(entity, secrets) { success ->
-                        saving = false
-                        if (success) {
-                            onCatchupOffsetSaved(entity.id, clampedCatchupOffset)
-                            onDismiss()
-                        } else {
-                            editorScope.launch {
-                                validationError = getString(Res.string.source_err_save_failed)
-                            }
+                    validationError = null
+                    if (chooseGroups) {
+                        pendingImport = SourceImportDraft(entity, secrets, clampedCatchupOffset)
+                    } else {
+                        submit(entity, secrets, clampedCatchupOffset)
+                    }
+                }
+
+                fun attemptSave(chooseGroups: Boolean) {
+                    if (saving || preparing || pendingImport != null) return
+                    if (finishTyping) {
+                        keyboard?.hide()
+                        return
+                    }
+                    // Lock both actions before validation can suspend for document access or tuner discovery.
+                    preparing = true
+                    editorScope.launch {
+                        try {
+                            prepareSource(chooseGroups)
+                        } finally {
+                            preparing = false
                         }
                     }
                 }
 
                 FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    DialbirdActionPill(stringResource(Res.string.common_cancel), enabled = !saving, onClick = requestClose)
+                    DialbirdActionPill(stringResource(Res.string.common_cancel), enabled = fieldsEnabled, onClick = requestClose)
+                    if (existing == null && sourceType != SourceType.DISPATCHARR && !finishTyping) {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.browse_choose_groups),
+                            enabled = fieldsEnabled,
+                        ) { attemptSave(chooseGroups = true) }
+                    }
                     DialbirdActionPill(
                         label = stringResource(
                             when {
@@ -1703,12 +1725,27 @@ fun SourceEditorDialog(
                         ),
                         selected = true,
                         accentTint = DialbirdGold,
-                        enabled = !saving,
+                        enabled = fieldsEnabled,
                         focusRequester = saveActionFocus,
-                    ) { editorScope.launch { attemptSave() } }
+                    ) { attemptSave(chooseGroups = false) }
                 }
             }
         }
+    }
+
+    pendingImport?.let { draft ->
+        SourceGroupFilterDialog(
+            source = draft.source,
+            onLoadGroups = { onLoadDraftGroups(draft.source, draft.secrets) },
+            onSaveGroups = { groups ->
+                if (pendingImport === draft && !saving) {
+                    pendingImport = null
+                    val filtered = draft.source.copy(includedGroupsJson = SourceGroupFilter.encodeAllowedGroups(groups))
+                    submit(filtered, draft.secrets, draft.catchupOffset)
+                }
+            },
+            onDismiss = { pendingImport = null },
+        )
     }
 
     if (showExpiryDatePicker) {

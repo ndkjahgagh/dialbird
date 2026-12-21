@@ -1359,7 +1359,10 @@
     <string name="settings_dvr_ad_skip_title">DVR विज्ञापन स्किप</string>
     <string name="source_default_name_hdhomerun">HDHomeRun OTA ट्यूनर</string>
     <string name="source_groups_badge_active">%1$d समूह</string>
-    <string name="source_groups_dialog_all_subtitle">वर्तमान में सभी चैनल समूह इम्पोर्ट किए जा रहे हैं। सिंक तेज़ करने और गाइड को व्यवस्थित रखने के लिए नीचे विशिष्ट समूह चुनें।</string>
+    <string name="source_groups_dialog_all_subtitle">सभी चैनल समूह इम्पोर्ट किए जाएँगे।</string>
+    <string name="source_groups_choose_hint">इम्पोर्ट करने के लिए समूह चुनें या सभी समूह इम्पोर्ट करें।</string>
+    <string name="source_groups_limit">आप अधिकतम %1$d समूह चुन सकते हैं। आपने %2$d समूह चुने हैं।</string>
+    <string name="source_groups_unavailable">%1$s (उपलब्ध नहीं)</string>
     <string name="source_groups_dialog_title">समूह फ़िल्टर करें · %1$s</string>
     <string name="source_groups_empty">इस स्रोत के लिए कोई चैनल समूह नहीं मिला।</string>
     <string name="source_groups_filter_btn">समूह फ़िल्टर करें</string>
@@ -1369,6 +1372,7 @@
     <string name="source_groups_save_sync">सहेजें और सिंक करें</string>
     <string name="source_groups_search_label">समूह खोजें</string>
     <string name="source_groups_select_visible">दिखाई देने वाले चुनें</string>
+    <string name="source_groups_deselect_visible">दिख रहे समूहों का चयन हटाएँ</string>
     <string name="source_hdhr_description">अपने स्थानीय Wi-Fi या ईथरनेट पर Silicondust HDHomeRun नेटवर्क OTA ट्यूनर कनेक्ट करें। DRM-लॉक चैनल स्वतः छोड़ दिए जाते हैं।</string>
     <string name="source_hdhr_err_lan_host">अपने HDHomeRun ट्यूनर के लिए मान्य स्थानीय LAN IP पता या होस्टनाम दर्ज करें।</string>
     <string name="source_hdhr_host_label">HDHomeRun पता (जैसे 192.168.1.40 या 192.168.1.50:9191/hdhr)</string>

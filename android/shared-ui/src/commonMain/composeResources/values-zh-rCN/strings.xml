@@ -1336,7 +1336,10 @@
     <string name="settings_dvr_ad_skip_title">DVR 广告跳过</string>
     <string name="source_default_name_hdhomerun">HDHomeRun OTA 调谐器</string>
     <string name="source_groups_badge_active">%1$d 个分组</string>
-    <string name="source_groups_dialog_all_subtitle">当前正在导入所有频道分组。在下方选择特定分组可加快同步并精简指南。</string>
+    <string name="source_groups_dialog_all_subtitle">将导入所有频道分组。</string>
+    <string name="source_groups_choose_hint">请选择要导入的分组，或选择全部导入。</string>
+    <string name="source_groups_limit">最多可选择 %1$d 个分组。已选择 %2$d 个。</string>
+    <string name="source_groups_unavailable">%1$s（不可用）</string>
     <string name="source_groups_dialog_title">筛选分组 · %1$s</string>
     <string name="source_groups_empty">未找到此播放源的频道分组。</string>
     <string name="source_groups_filter_btn">筛选分组</string>
@@ -1346,6 +1349,7 @@
     <string name="source_groups_save_sync">保存并同步</string>
     <string name="source_groups_search_label">搜索分组</string>
     <string name="source_groups_select_visible">全选可见项</string>
+    <string name="source_groups_deselect_visible">取消选择可见项</string>
     <string name="source_hdhr_description">连接局域网 Wi-Fi 或以太网上的 Silicondust HDHomeRun 网络 OTA 调谐器。DRM 加密频道会自动跳过。</string>
     <string name="source_hdhr_err_lan_host">请输入有效的 HDHomeRun 局域网 IP 地址或本地主机名。</string>
     <string name="source_hdhr_host_label">HDHomeRun 地址（例如 192.168.1.40 或 192.168.1.50:9191/hdhr）</string>

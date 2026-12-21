@@ -51,6 +51,9 @@ data class XtreamStreamingStats(
     val replayRefreshFailed: Boolean = false,
 )
 
+/** A provider rejected a category request or returned an empty or unscoped response. */
+internal class UnsupportedLiveCategory : IOException("Xtream live category unavailable")
+
 class XtreamClient(
     internal val httpClient: IptvHttpClient,
 ) : XtreamClientBase() {
@@ -119,6 +122,35 @@ class XtreamClient(
         onLiveCandidate = onLiveCandidate,
     )
 
+    private suspend fun readLiveIndex(
+        apiBase: String,
+        authQs: String,
+        userAgent: String,
+        allowLan: Boolean,
+        onAuthenticated: suspend (XtreamAccountInfo) -> Unit = {},
+    ): Pair<XtreamAccountInfo, Map<String, String>> {
+        val account = readAccount("$apiBase?$authQs", userAgent, allowLan)
+        if (!account.active) throw IOException("Xtream account authentication failed, expired, or inactive")
+        onAuthenticated(account)
+        val categories = httpClient.openStreamBufferedAsync(
+            url = "$apiBase?$authQs&action=get_live_categories",
+            userAgent = userAgent,
+            allowPrivateLan = allowLan,
+        ).use { parseCategoriesMap(it.source) }
+        return account to categories
+    }
+
+    internal suspend fun fetchLiveCategoryNames(
+        secrets: SourceSecrets,
+        userAgent: String,
+        backupDnsIndex: Int,
+    ): Collection<String> = readLiveIndex(
+        StreamUrlResolver.resolveXtreamApiUrlAtDnsIndex(secrets, backupDnsIndex),
+        authQuery(secrets),
+        userAgent.ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT },
+        StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.XTREAM, secrets),
+    ).second.values
+
     suspend fun fetchXtreamSourceStreamingAtDnsIndexAsync(
         sourceId: String,
         secrets: SourceSecrets,
@@ -126,6 +158,7 @@ class XtreamClient(
         includeSportsReplayVod: Boolean,
         backupDnsIndex: Int = 0,
         maxEntries: Int = M3uStreamParser.DEFAULT_MAX_ENTRIES,
+        allowedGroupKeys: Set<String> = emptySet(),
         onAuthenticated: suspend (XtreamAccountInfo) -> Unit = {},
         onLiveCandidate: suspend (MappedChannelCandidate) -> Unit,
     ): XtreamStreamingStats {
@@ -135,38 +168,47 @@ class XtreamClient(
         val allowLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.XTREAM, secrets)
         val lanPin = if (allowLan) lanPinForUrl(apiBase) else null
 
-        val accountInfo = readAccount("$apiBase?$authQs", effectiveUa, allowLan)
-        if (!accountInfo.active) {
-            throw IOException("Xtream account authentication failed, expired, or inactive")
-        }
-        onAuthenticated(accountInfo)
-
-        val liveCats = httpClient.openStreamBufferedAsync(
-            url = "$apiBase?$authQs&action=get_live_categories",
-            userAgent = effectiveUa,
-            allowPrivateLan = allowLan,
-        ).use { resp ->
-            parseCategoriesMap(resp.source)
-        }
+        val (accountInfo, liveCats) = readLiveIndex(apiBase, authQs, effectiveUa, allowLan, onAuthenticated)
+        val scopedIds = selectedCategoryIds(liveCats, allowedGroupKeys)
 
         val preferredExt = pickPreferredLiveExtension(accountInfo.allowedOutputFormats)
         val liveUrl = "$apiBase?$authQs&action=get_live_streams"
-        suspend fun fetchLiveBatch(emit: suspend (MappedChannelCandidate, Boolean) -> Unit): Pair<Int, Int> =
-            httpClient.openStreamBufferedAsync(
-                url = liveUrl,
-                userAgent = effectiveUa,
-                longCatalogImport = true,
-                allowPrivateLan = allowLan,
-            ).use { resp ->
-                parseLiveItemsStreamingAsync(
-                    source = resp.source,
-                    categoriesById = liveCats,
-                    maxEntries = maxEntries,
-                    liveExtension = preferredExt,
-                    lanOrigin = lanPin,
-                    onItem = emit,
-                )
+        suspend fun fetchLiveBatch(emit: suspend (MappedChannelCandidate, Boolean) -> Unit): Pair<Int, Int> {
+            var total = 0
+            var nonRadio = 0
+            for (id in scopedIds.ifEmpty { listOf(null) }) {
+                SyncRequests.checkActiveSuspend()
+                val response = try {
+                    httpClient.openStreamBufferedAsync(
+                        url = if (id == null) liveUrl else "$liveUrl&category_id=${urlEncodeFormUtf8(id)}",
+                        userAgent = effectiveUa,
+                        longCatalogImport = true,
+                        allowPrivateLan = allowLan,
+                    )
+                } catch (e: IOException) {
+                    // Both HTTP transports report status as "HTTP <code>". Do not retry auth,
+                    // rate limits, timeouts or failures from the parser or staging callback here.
+                    if (id != null && e.message in UNSUPPORTED_CATEGORY_RESPONSES) throw UnsupportedLiveCategory()
+                    throw e
+                }
+                val (count, tvCount) = response.use { resp ->
+                    parseLiveItemsStreamingAsync(
+                        source = resp.source,
+                        categoriesById = liveCats,
+                        maxEntries = maxEntries - total,
+                        liveExtension = preferredExt,
+                        lanOrigin = lanPin,
+                        expectedCategory = id,
+                        orderOffset = total,
+                        onItem = emit,
+                    )
+                }
+                if (id != null && count == 0) throw UnsupportedLiveCategory()
+                total += count
+                nonRadio += tvCount
             }
+            return total to nonRadio
+        }
 
         // Some Xtream edge caches transiently return only the radio_streams slice on a cold request
         // even when dozens of live TV categories exist. Buffer small radio-only prefixes (<= 500)
@@ -191,7 +233,7 @@ class XtreamClient(
                 onLiveCandidate(cand)
             }
         }
-        val liveCount = if (firstNonRadio == 0 && firstTotal > 0 && radioOnlyBuffer.isNotEmpty() && !sawNonRadio && liveCats.size >= 20) {
+        val liveCount = if (scopedIds.isEmpty() && firstNonRadio == 0 && firstTotal > 0 && radioOnlyBuffer.isNotEmpty() && !sawNonRadio && liveCats.size >= 20) {
             kotlinx.coroutines.delay(300L)
             var retrySawNonRadio = false
             val retryRadioBuffer = ArrayList<MappedChannelCandidate>(64)
@@ -215,7 +257,8 @@ class XtreamClient(
                 }
             } catch (e: Exception) {
                 SyncRequests.checkActiveSuspend()
-                if (e is CancellationException) throw e
+                // Once a retry has called the staging callback its prefix cannot be published alone.
+                if (e is CancellationException || retrySawNonRadio) throw e
                 null
             }
             if (retrySawNonRadio) {
@@ -544,6 +587,26 @@ class XtreamClient(
         private const val MAX_JSON_SMALL_BYTES = 16L * 1024L * 1024L
         private const val MAX_JSON_STREAM_BYTES = 128L * 1024L * 1024L
         private const val MAX_CATEGORIES = 10_000
+        // A large allowlist can otherwise create hundreds of serial API requests per refresh.
+        private const val MAX_CATEGORY_REQUESTS = 24
+        private val UNSUPPORTED_CATEGORY_RESPONSES = setOf("HTTP 400", "HTTP 404", "HTTP 405", "HTTP 422", "HTTP 501")
+
+        internal fun selectedCategoryIds(categories: Map<String, String>, keys: Set<String>): List<String> {
+            if (keys.isEmpty() || keys.size > MAX_CATEGORY_REQUESTS || keys.any(SourceGroupFilter::isUngrouped)) {
+                return emptyList()
+            }
+            val ids = mutableListOf<String>()
+            val matched = mutableSetOf<String>()
+            for ((id, name) in categories) {
+                val key = SourceGroupFilter.normalizeKey(providerGroupLabel(name))
+                if (key !in keys) continue
+                // A provider may give several distinct categories the same display name.
+                if (ids.size == MAX_CATEGORY_REQUESTS || id == "0") return emptyList()
+                ids.add(id)
+                matched.add(key)
+            }
+            return if (matched == keys && ids.size < categories.size) ids else emptyList()
+        }
         private const val MAX_TOTAL_REPLAY_VOD = M3uStreamParser.MAX_REPLAYS
         private val SAFE_EXT_RE = Regex("""^[a-z0-9]{1,8}$""")
         private val SAFE_EPISODE_ID_RE = Regex("""^[A-Za-z0-9_-]{1,64}$""")
@@ -860,6 +923,7 @@ class XtreamClient(
             safeExt: String,
             orderIdx: Int,
             lanOrigin: LanArtworkOriginPolicy.Pin? = null,
+            expectedCategory: String? = null,
         ): ParsedLiveItem? {
             if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
                 reader.skipValue()
@@ -897,6 +961,7 @@ class XtreamClient(
             reader.endObject()
 
             if (streamId < 1 || name.isEmpty()) return null
+            if (expectedCategory != null && catId != expectedCategory) throw UnsupportedLiveCategory()
 
             val groupName = categoriesById[catId] ?: ""
             val safeIcon = StreamUrlResolver.sanitizeSourceScopedLogoUrl(icon, lanOrigin)
@@ -931,6 +996,8 @@ class XtreamClient(
             maxEntries: Int,
             liveExtension: String,
             lanOrigin: LanArtworkOriginPolicy.Pin?,
+            expectedCategory: String? = null,
+            orderOffset: Int = 0,
             emit: (MappedChannelCandidate, Boolean) -> Unit,
         ): Pair<Int, Int> {
             val safeExt = if (SAFE_EXT_RE.matches(liveExtension)) liveExtension else "ts"
@@ -941,7 +1008,7 @@ class XtreamClient(
                 val ok = forEachArrayOrObjectItem(reader) {
                     if ((orderIdx and 0xFF) == 0) SyncRequests.checkActive()
                     if (orderIdx >= maxEntries) throw IOException("Live catalog exceeds $maxEntries channels")
-                    val item = readNextLiveItem(reader, categoriesById, safeExt, orderIdx, lanOrigin)
+                    val item = readNextLiveItem(reader, categoriesById, safeExt, orderOffset + orderIdx, lanOrigin, expectedCategory)
                     if (item != null) {
                         orderIdx++
                         if (!item.isRadio) nonRadioCount++
@@ -961,8 +1028,10 @@ class XtreamClient(
             maxEntries: Int = M3uStreamParser.DEFAULT_MAX_ENTRIES,
             liveExtension: String = "ts",
             lanOrigin: LanArtworkOriginPolicy.Pin? = null,
+            expectedCategory: String? = null,
+            orderOffset: Int = 0,
             onItem: suspend (MappedChannelCandidate, Boolean) -> Unit,
-        ): Pair<Int, Int> = parseLiveItemsCore(source, categoriesById, maxEntries, liveExtension, lanOrigin) { cand, isRadio ->
+        ): Pair<Int, Int> = parseLiveItemsCore(source, categoriesById, maxEntries, liveExtension, lanOrigin, expectedCategory, orderOffset) { cand, isRadio ->
             onItem(cand, isRadio)
         }
 

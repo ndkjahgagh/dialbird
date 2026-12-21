@@ -1359,7 +1359,10 @@
     <string name="settings_dvr_ad_skip_title">Saut des publicités DVR</string>
     <string name="source_default_name_hdhomerun">Tuner HDHomeRun OTA</string>
     <string name="source_groups_badge_active">%1$d groupes</string>
-    <string name="source_groups_dialog_all_subtitle">Tous les groupes de chaînes sont actuellement importés. Sélectionnez des groupes précis ci-dessous pour accélérer la synchro et alléger le guide.</string>
+    <string name="source_groups_dialog_all_subtitle">Tous les groupes de chaînes seront importés.</string>
+    <string name="source_groups_choose_hint">Choisissez les groupes à importer ou sélectionnez Tout importer.</string>
+    <string name="source_groups_limit">Vous pouvez sélectionner jusqu’à %1$d groupes. Vous en avez sélectionné %2$d.</string>
+    <string name="source_groups_unavailable">%1$s (indisponible)</string>
     <string name="source_groups_dialog_title">Filtrer les groupes · %1$s</string>
     <string name="source_groups_empty">Aucun groupe de chaînes trouvé pour cette source.</string>
     <string name="source_groups_filter_btn">Filtrer les groupes</string>
@@ -1369,6 +1372,7 @@
     <string name="source_groups_save_sync">Enregistrer &amp; synchroniser</string>
     <string name="source_groups_search_label">Rechercher des groupes</string>
     <string name="source_groups_select_visible">Sélectionner visibles</string>
+    <string name="source_groups_deselect_visible">Désélectionner les groupes visibles</string>
     <string name="source_hdhr_description">Connectez un tuner réseau OTA Silicondust HDHomeRun sur votre Wi-Fi ou Ethernet local. Les chaînes protégées par DRM sont ignorées automatiquement.</string>
     <string name="source_hdhr_err_lan_host">Saisissez une adresse IP ou un nom d'hôte local valide pour votre tuner HDHomeRun.</string>
     <string name="source_hdhr_host_label">Adresse HDHomeRun (ex. 192.168.1.40 ou 192.168.1.50:9191/hdhr)</string>

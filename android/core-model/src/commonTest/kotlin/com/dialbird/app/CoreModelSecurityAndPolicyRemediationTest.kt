@@ -404,6 +404,13 @@ class CoreModelSecurityAndPolicyRemediationTest {
         assertFalse(SourceGroupFilter.shouldInclude("Sports", corruptKeys))
         assertFalse(SourceGroupFilter.shouldInclude("", corruptKeys))
         assertFalse(SourceGroupFilter.shouldInclude(SourceGroupFilter.INVALID_FILTER_SENTINEL, corruptKeys))
+        val oversized = (0..SourceGroupFilter.MAX_ALLOWED_GROUPS).joinToString(prefix = "[", postfix = "]") { "\"Group $it\"" }
+        for (invalid in listOf("""["  "]""", oversized)) {
+            assertTrue(SourceGroupFilter.isCorruptFilter(invalid))
+            assertFalse(SourceGroupFilter.shouldInclude("Group 1", SourceGroupFilter.parseAllowedKeys(invalid)))
+        }
+        assertFalse(SourceGroupFilter.isCorruptFilter("[]"))
+        assertTrue(SourceGroupFilter.shouldInclude("News", SourceGroupFilter.parseAllowedKeys("[]")))
         assertTrue(SourceGroupFilter.isUngrouped("__DIALBIRD_UNGROUPED__"))
     }
 

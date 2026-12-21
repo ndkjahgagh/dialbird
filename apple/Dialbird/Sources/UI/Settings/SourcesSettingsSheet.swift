@@ -31,11 +31,7 @@ struct SourcesManagerSheet: View {
     @State private var editingId: String?
     @State private var editingSource: PlaylistSourceEntity?
     @State private var editingSecrets: SourceSecrets?
-    @State private var groupEditSourceId: String?
-    @State private var groupEditSourceName = ""
-    @State private var availableGroups: [SourceGroupSummary] = []
-    @State private var selectedGroups: Set<String> = []
-    @State private var loadingGroups = false
+    @State private var groupRequest: SourceGroupRequest?
 
     var body: some View {
         let sourcesTitle = model.pluralLoc("sources", count: model.uiState.sources.count)
@@ -68,11 +64,13 @@ struct SourcesManagerSheet: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .disabled(restricted)
-                                Button(model.loc("source_groups_filter_btn")) {
-                                    openGroupFilter(src)
+                                if src.sourceType != SourceType.dispatcharr.name {
+                                    Button(model.loc("source_groups_filter_btn")) {
+                                        groupRequest = SourceGroupRequest(source: src, draftSecrets: nil)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(restricted || isSaving || model.uiState.isSyncing)
                                 }
-                                .buttonStyle(.bordered)
-                                .disabled(restricted)
                                 Button(model.loc("common_delete"), role: .destructive) {
                                     guard !model.uiState.isMutationRestricted else { return }
                                     if editingId == src.id {
@@ -83,47 +81,6 @@ struct SourcesManagerSheet: View {
                                 .buttonStyle(.bordered)
                                 .disabled(restricted)
                             }
-                        }
-                    }
-                }
-
-                if groupEditSourceId != nil {
-                    Section(model.loc("source_groups_dialog_title", groupEditSourceName)) {
-                        if loadingGroups {
-                            ProgressView()
-                        } else {
-                            Button(model.loc("source_groups_import_all")) {
-                                guard !model.uiState.isMutationRestricted else { return }
-                                if let gid = groupEditSourceId {
-                                    model.store.updateSourceIncludedGroups(sourceId: gid, selectedGroups: [])
-                                }
-                                groupEditSourceId = nil
-                                groupEditSourceName = ""
-                            }
-                            .disabled(restricted)
-                            ForEach(availableGroups, id: \.groupName) { grp in
-                                let chosen = selectedGroups.contains(grp.groupName)
-                                Button {
-                                    if chosen { selectedGroups.remove(grp.groupName) } else { selectedGroups.insert(grp.groupName) }
-                                } label: {
-                                    HStack {
-                                        Text("\(grp.groupName) (\(grp.channelCount))")
-                                        Spacer()
-                                        if chosen { Image(systemName: "checkmark") }
-                                    }
-                                }
-                                .disabled(restricted)
-                            }
-                            Button(model.loc("source_groups_save_sync")) {
-                                guard !model.uiState.isMutationRestricted else { return }
-                                if let gid = groupEditSourceId {
-                                    model.store.updateSourceIncludedGroups(sourceId: gid, selectedGroups: Array(selectedGroups))
-                                }
-                                groupEditSourceId = nil
-                                groupEditSourceName = ""
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(restricted)
                         }
                     }
                 }
@@ -252,6 +209,13 @@ struct SourcesManagerSheet: View {
                             .foregroundStyle(.red)
                     }
 
+                    if editingId == nil && type != .dispatcharr {
+                        Button(model.loc("browse_choose_groups")) {
+                            saveSource(chooseGroups: true)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isSaving)
+                    }
                     HStack {
                         Button(model.loc(isSaving ? "source_saving" : "source_save_and_sync")) {
                             saveSource()
@@ -276,6 +240,21 @@ struct SourcesManagerSheet: View {
                 }
             }
         }
+        .sheet(item: $groupRequest) { request in
+            SourceGroupPicker(request: request) { groups in
+                guard groupRequest?.id == request.id, !model.uiState.isMutationRestricted else { return }
+                let source = model.store.sourceWithIncludedGroups(source: request.source, groups: groups)
+                if let secrets = request.draftSecrets {
+                    persistSource(source, secrets: secrets)
+                } else {
+                    // Keep an open editor from restoring its old filter on the next save.
+                    if editingId == source.id { editingSource = source }
+                    model.store.updateSourceIncludedGroups(sourceId: source.id, selectedGroups: groups)
+                }
+            }
+            .id(request.id)
+        }
+        .onChange(of: model.uiState.activeProfile.id) { _, _ in groupRequest = nil }
     }
 
     private var urlPlaceholder: String {
@@ -428,24 +407,12 @@ struct SourcesManagerSheet: View {
         includeSportsReplayVod = true
     }
 
-    private func openGroupFilter(_ src: PlaylistSourceEntity) {
-        guard !model.uiState.isMutationRestricted else { return }
-        groupEditSourceId = src.id
-        groupEditSourceName = src.name
-        selectedGroups = Set(SourceGroupFilter.shared.parseDisplayGroups(includedGroupsJson: src.includedGroupsJson))
-        loadingGroups = true
-        Task {
-            availableGroups = (try? await model.store.fetchSourceAvailableGroups(sourceId: src.id)) ?? []
-            loadingGroups = false
-        }
-    }
-
     static func parseClampedEpgOffsetMinutes(_ raw: String) -> Int32 {
         let parsed = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         return Int32(max(-720, min(720, parsed)))
     }
 
-    private func saveSource() {
+    private func saveSource(chooseGroups: Bool = false) {
         guard !model.uiState.isMutationRestricted else {
             saveError = model.loc("parental_access_required")
             return
@@ -460,7 +427,12 @@ struct SourcesManagerSheet: View {
         let trimmedOffset = epgOffsetField.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedExpiry = manualExpiryDateField.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if (type == .m3uPlaylist || type == .xtream) && !StreamUrlResolver.shared.isSafeHttpUrl(url: cleanUrl) {
+        if type == .xtream && (!StreamUrlResolver.shared.isSafeHttpUrl(url: cleanUrl) ||
+            userField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || passField.isEmpty) {
+            saveError = model.loc("source_err_xtream_fields")
+            return
+        }
+        if type == .m3uPlaylist && !StreamUrlResolver.shared.isSafeHttpUrl(url: cleanUrl) {
             saveError = model.loc("source_err_m3u_url")
             return
         }
@@ -549,6 +521,15 @@ struct SourcesManagerSheet: View {
             xtreamFallbackBaseUrls: xtreamEndpoints?.fallbackBaseUrls ?? []
         )
         saveError = nil
+        if chooseGroups && prev == nil && !isDispatcharr {
+            groupRequest = SourceGroupRequest(source: src, draftSecrets: secrets)
+        } else {
+            persistSource(src, secrets: secrets)
+        }
+    }
+
+    private func persistSource(_ src: PlaylistSourceEntity, secrets: SourceSecrets) {
+        guard !isSaving, !model.uiState.isMutationRestricted else { return }
         isSaving = true
         model.store.saveSourceAndSync(source: src, secrets: secrets) { saved in
             let ok = dialbirdUnwrapBool(saved)

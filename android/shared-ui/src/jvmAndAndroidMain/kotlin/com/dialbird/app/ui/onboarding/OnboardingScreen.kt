@@ -421,6 +421,7 @@ fun OnboardingScreen(
                 secretStore = viewModel.secretStore,
                 onDismiss = { editorTarget = null },
                 onSave = viewModel::saveSourceAndSync,
+                onLoadDraftGroups = viewModel::fetchDraftSourceGroups,
                 onDiscoverHdHomeRun = viewModel::discoverHdHomeRunTuners,
                 onTestDispatcharr = viewModel::testDispatcharrConnection,
                 onDiscoverDispatcharr = viewModel::discoverDispatcharrServers,

@@ -15,6 +15,9 @@ import com.dialbird.app.vod.VodCategory
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
 import kotlin.time.Clock
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -506,7 +509,8 @@ object M3uStreamParser : M3uStreamParserBase() {
     /**
      * Streaming M3U parser with bounded clean-room fallback for community `TXT #genre#` and JSON
      * channel-array playlists (`CommunityPlaylistAdapter`). Starts with `#EXTM3U` / `#EXTINF`
-     * always stay on the zero-buffer streaming M3U path.
+     * always stay on the zero-buffer streaming M3U path. [acceptLiveGroup] filters emitted live
+     * channels only. Parsed counts, limits and sort order refer to the full playlist.
      */
     suspend fun parseStreamingWithCommunityFallbackAsync(
         source: BufferedSource,
@@ -515,6 +519,7 @@ object M3uStreamParser : M3uStreamParserBase() {
         includeSportsReplayVod: Boolean = false,
         allowPrivateLan: Boolean = false,
         rewriteStreamUrl: ((String) -> String)? = null,
+        acceptLiveGroup: ((String) -> Boolean)? = null,
         onCandidate: suspend (MappedChannelCandidate) -> Unit,
     ): M3uStreamStats {
         val isGzip = source.request(2) &&
@@ -542,6 +547,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                 includeSportsReplayVod = includeSportsReplayVod,
                 allowPrivateLan = allowPrivateLan,
                 rewriteStreamUrl = rewriteStreamUrl,
+                acceptLiveGroup = acceptLiveGroup,
                 onCandidate = onCandidate,
             )
         }
@@ -554,6 +560,7 @@ object M3uStreamParser : M3uStreamParserBase() {
         var insecure = 0
         var truncated = false
         for ((idx, entry) in entries.withIndex()) {
+            if ((idx and 0xFF) == 0) SyncRequests.checkActiveSuspend()
             if (parsed >= maxEntries) {
                 truncated = true
                 break
@@ -572,9 +579,11 @@ object M3uStreamParser : M3uStreamParserBase() {
                 insecure++
                 if (StreamUrlResolver.isStrictHttpsCredentialsEnabled()) continue
             }
+            parsed++
+            val safeGroup = SmartChannelMapper.sanitizeMetadataField(entry.group)
+            if (acceptLiveGroup != null && !acceptLiveGroup(safeGroup)) continue
             val tokenized = StreamUrlResolver.tokenizeUrlForStorage(cleanUrl, redactionCtx)
             val safeTitle = SmartChannelMapper.sanitizeMetadataField(entry.name)
-            val safeGroup = SmartChannelMapper.sanitizeMetadataField(entry.group)
             onCandidate(
                 MappedChannelCandidate(
                     streamRef = tokenized,
@@ -587,7 +596,6 @@ object M3uStreamParser : M3uStreamParserBase() {
                     sortOrder = idx,
                 ),
             )
-            parsed++
         }
         return M3uStreamStats(
             parsedCount = parsed,
@@ -669,9 +677,14 @@ object M3uStreamParser : M3uStreamParserBase() {
             if (allowPrivateLan) StreamUrlResolver.isSafeHttpUrl(candidateUrl)
             else StreamUrlResolver.isPublicNonLanHttpUrl(candidateUrl)
 
-        fun nextCandidate(): MappedChannelCandidate? {
+        fun nextCandidate(acceptLiveGroup: ((String) -> Boolean)? = null, job: Job? = null): MappedChannelCandidate? {
             if (done) return null
             while (lineCount < MAX_LINES) {
+                // Discovery and heavily filtered lists may not yield a single candidate to the caller.
+                if ((lineCount and 0xFF) == 0) {
+                    job?.ensureActive()
+                    SyncRequests.checkActive()
+                }
                 var line = lineReader.readLine() ?: run {
                     done = true
                     return null
@@ -769,26 +782,12 @@ object M3uStreamParser : M3uStreamParserBase() {
                         lastParsedGrp = parsed
                     }
                 }
-                val tvgId = attrs["tvg-id"].orEmpty().trim()
                 val tvgName = attrs["tvg-name"].orEmpty().trim()
                 val title = pending.title.ifBlank { inlineTitle }.ifBlank { tvgName }.ifBlank { "Untitled" }
-                val rawCatchupSource = attrs["catchup-source"].orEmpty().trim().ifEmpty { playlistCatchupSource }
                 val rawLogo = attrs["tvg-logo"]
-                val rawChNo = attrs["tvg-chno"] ?: attrs["channel-number"]
-                val catchupType = (attrs["catchup"] ?: attrs["catchup-type"] ?: "").trim().lowercase()
-                    .ifEmpty { playlistCatchupType }
-                val rawCatchupDays = (attrs["catchup-days"] ?: attrs["tvg-rec"] ?: attrs["timeshift"])
-                    ?.takeIf { it.isNotBlank() }
-                    ?: playlistCatchupDays
                 val rawUa = parsedPipe.userAgent.ifBlank { attrs["user-agent"] ?: pending.userAgent }
                 val rawRef = parsedPipe.referer.ifBlank { attrs["referrer"] ?: attrs["referer"] ?: pending.referer }
                 val rawCookie = parsedPipe.cookie.ifBlank { attrs["cookies"] ?: attrs["cookie"] ?: pending.cookie }
-                val tvgShiftMinutes = attrs["tvg-shift"]?.takeIf { it.isNotBlank() }
-                    ?.let(StreamUrlResolver::parseTvgShiftMinutes)
-                    ?: playlistTvgShiftMinutes
-                val catchupCorrectionMinutes = attrs["catchup-correction"]?.takeIf { it.isNotBlank() }
-                    ?.let(StreamUrlResolver::parseCatchupCorrectionMinutes)
-                    ?: playlistCatchupCorrectionMinutes
                 val rawDrmType = pending.drmLicenseType
                 val rawDrmKey = pending.drmLicenseKey
                 val rawDrmManifestType = pending.drmManifestType
@@ -842,15 +841,6 @@ object M3uStreamParser : M3uStreamParserBase() {
                     return null
                 }
 
-                val logoUrl = logoSanitizer(rawLogo)
-                val chNum = channelNumberParser(rawChNo)
-                val catchupDays = (rawCatchupDays ?: "")
-                    .trim()
-                    .toIntOrNull()
-                    ?.coerceIn(0, 30)
-                    ?: 0
-                val hasCatchup = catchupType.isNotEmpty() || catchupDays > 0 || rawCatchupSource.isNotEmpty()
-                val streamUa = StreamUrlResolver.sanitizeHeaderValue(rawUa)
                 val streamRefUrl = StreamUrlResolver.sanitizeHeaderValue(rawRef)
                 val cleanCookie = StreamUrlResolver.sanitizeHeaderValue(rawCookie)
 
@@ -862,6 +852,31 @@ object M3uStreamParser : M3uStreamParserBase() {
                 ) {
                     insecureLiveEntries++
                 }
+                val sortOrder = orderIdx++
+                if (acceptLiveGroup != null && !acceptLiveGroup(rawGrp)) continue
+
+                val tvgId = attrs["tvg-id"].orEmpty().trim()
+                val logoUrl = logoSanitizer(rawLogo)
+                val chNum = channelNumberParser(attrs["tvg-chno"] ?: attrs["channel-number"])
+                val rawCatchupSource = attrs["catchup-source"].orEmpty().trim().ifEmpty { playlistCatchupSource }
+                val catchupType = (attrs["catchup"] ?: attrs["catchup-type"] ?: "").trim().lowercase()
+                    .ifEmpty { playlistCatchupType }
+                val rawCatchupDays = (attrs["catchup-days"] ?: attrs["tvg-rec"] ?: attrs["timeshift"])
+                    ?.takeIf { it.isNotBlank() }
+                    ?: playlistCatchupDays
+                val catchupDays = (rawCatchupDays ?: "")
+                    .trim()
+                    .toIntOrNull()
+                    ?.coerceIn(0, 30)
+                    ?: 0
+                val hasCatchup = catchupType.isNotEmpty() || catchupDays > 0 || rawCatchupSource.isNotEmpty()
+                val tvgShiftMinutes = attrs["tvg-shift"]?.takeIf { it.isNotBlank() }
+                    ?.let(StreamUrlResolver::parseTvgShiftMinutes)
+                    ?: playlistTvgShiftMinutes
+                val catchupCorrectionMinutes = attrs["catchup-correction"]?.takeIf { it.isNotBlank() }
+                    ?.let(StreamUrlResolver::parseCatchupCorrectionMinutes)
+                    ?: playlistCatchupCorrectionMinutes
+                val streamUa = StreamUrlResolver.sanitizeHeaderValue(rawUa)
                 val tokenizedRef = StreamUrlResolver.tokenizeUrlForStorage(rawUrl, redactionCtx)
                 val tokenizedCatchup = if (rawCatchupSource.isNotEmpty() &&
                     !StreamUrlResolver.containsCredentialPlaceholder(rawCatchupSource) &&
@@ -916,7 +931,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                     catchupSource = tokenizedCatchup,
                     streamUserAgent = streamUa,
                     streamReferer = streamRefUrl,
-                    sortOrder = orderIdx++,
+                    sortOrder = sortOrder,
                     drmScheme = if (drmLicenseRef.isNotEmpty()) drmScheme else "",
                     drmLicenseRef = drmLicenseRef,
                     tvgShiftMinutes = tvgShiftMinutes,
@@ -956,6 +971,7 @@ object M3uStreamParser : M3uStreamParserBase() {
         acceptStreamUrl: ((String) -> Boolean)? = null,
         rewriteStreamUrl: ((String) -> String)? = null,
         detectVodEntries: Boolean = true,
+        acceptLiveGroup: ((String) -> Boolean)? = null,
         onCandidate: suspend (MappedChannelCandidate) -> Unit,
     ): M3uStreamStats = openStreamSession(
         source = source,
@@ -969,8 +985,9 @@ object M3uStreamParser : M3uStreamParserBase() {
         rewriteStreamUrl = rewriteStreamUrl,
         detectVodEntries = detectVodEntries,
     ).use { session ->
+        val job = currentCoroutineContext()[Job]
         while (true) {
-            val candidate = session.nextCandidate() ?: break
+            val candidate = session.nextCandidate(acceptLiveGroup, job) ?: break
             onCandidate(candidate)
         }
         session.finishStats()

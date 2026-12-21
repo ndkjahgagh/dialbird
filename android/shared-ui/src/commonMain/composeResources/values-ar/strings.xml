@@ -1451,7 +1451,10 @@
     <string name="settings_dvr_ad_skip_title">تخطي الإعلانات في DVR</string>
     <string name="source_default_name_hdhomerun">موالف HDHomeRun OTA</string>
     <string name="source_groups_badge_active">%1$d مجموعات</string>
-    <string name="source_groups_dialog_all_subtitle">يتم حاليًا استيراد جميع مجموعات القنوات. اختر مجموعات محددة أدناه لتسريع المزامنة وتنظيم دليلك.</string>
+    <string name="source_groups_dialog_all_subtitle">سيتم استيراد جميع مجموعات القنوات.</string>
+    <string name="source_groups_choose_hint">اختر المجموعات المراد استيرادها أو اختر استيراد الكل.</string>
+    <string name="source_groups_limit">يمكنك تحديد ما يصل إلى %1$d مجموعة. حدّدت %2$d.</string>
+    <string name="source_groups_unavailable">%1$s (غير متاحة)</string>
     <string name="source_groups_dialog_title">تصفية المجموعات · %1$s</string>
     <string name="source_groups_empty">لم يتم العثور على مجموعات قنوات لهذا المصدر.</string>
     <string name="source_groups_filter_btn">تصفية المجموعات</string>
@@ -1461,6 +1464,7 @@
     <string name="source_groups_save_sync">حفظ ومزامنة</string>
     <string name="source_groups_search_label">ابحث في المجموعات</string>
     <string name="source_groups_select_visible">تحديد الظاهر</string>
+    <string name="source_groups_deselect_visible">إلغاء تحديد المجموعات الظاهرة</string>
     <string name="source_hdhr_description">صل موالف Silicondust HDHomeRun OTA الشبكي على شبكة Wi-Fi أو Ethernet المحلية. يتم تخطي القنوات المحمية بـ DRM تلقائيًا.</string>
     <string name="source_hdhr_err_lan_host">أدخل عنوان IP محلي أو اسم مضيف صالحًا لموالف HDHomeRun.</string>
     <string name="source_hdhr_host_label">عنوان HDHomeRun (مثال: 192.168.1.40 أو 192.168.1.50:9191/hdhr)</string>

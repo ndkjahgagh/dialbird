@@ -1373,7 +1373,10 @@
     <string name="settings_dvr_ad_skip_title">DVR Commercial Skip</string>
     <string name="source_default_name_hdhomerun">HDHomeRun OTA Tuner</string>
     <string name="source_groups_badge_active">%1$d groups</string>
-    <string name="source_groups_dialog_all_subtitle">Currently importing all channel groups. Select specific groups below to speed up sync and declutter your guide.</string>
+    <string name="source_groups_dialog_all_subtitle">All channel groups will be imported.</string>
+    <string name="source_groups_choose_hint">Choose the groups to import or select Import All.</string>
+    <string name="source_groups_limit">You can select up to %1$d groups. You selected %2$d.</string>
+    <string name="source_groups_unavailable">%1$s (unavailable)</string>
     <string name="source_groups_dialog_title">Filter Groups · %1$s</string>
     <string name="source_groups_empty">No channel groups found for this source.</string>
     <string name="source_groups_filter_btn">Filter Groups</string>
@@ -1383,6 +1386,7 @@
     <string name="source_groups_save_sync">Save &amp; Sync</string>
     <string name="source_groups_search_label">Search groups</string>
     <string name="source_groups_select_visible">Select Visible</string>
+    <string name="source_groups_deselect_visible">Deselect Visible</string>
     <string name="source_hdhr_description">Connect a Silicondust HDHomeRun network OTA tuner on your local Wi-Fi or Ethernet. DRM-locked channels are skipped automatically.</string>
     <string name="source_hdhr_err_lan_host">Enter a valid local LAN IP address or hostname for your HDHomeRun tuner.</string>
     <string name="source_hdhr_host_label">HDHomeRun address (e.g. 192.168.1.40 or 192.168.1.50:9191/hdhr)</string>

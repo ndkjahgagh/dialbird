@@ -1,0 +1,126 @@
+package com.dialbird.app.ui.settings
+
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.runComposeUiTest
+import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.db.ClassificationMode
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.ingest.SourceGroupFilter
+import com.dialbird.app.data.ingest.SourceGroupSummary
+import com.dialbird.app.ui.LocalDialbirdPlatformUi
+import com.dialbird.app.ui.PlatformUiBridge
+import com.dialbird.app.ui.ProvidePlatformBackHost
+import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
+import com.dialbird.app.ui.theme.DialbirdAppTheme
+import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.shared.ui.generated.resources.*
+import kotlinx.coroutines.runBlocking
+import org.jetbrains.compose.resources.StringResource
+import org.jetbrains.compose.resources.getString
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Locale
+
+@OptIn(ExperimentalTestApi::class)
+class SourceGroupFilterDialogTest {
+    private fun label(id: StringResource) = runBlocking { getString(id) }
+
+    @Test
+    fun draftDiscoveryRetriesWithoutSavingAndCommitsOnlyTheChosenGroups() = runComposeUiTest {
+        val playlist = "https://example.org/channels.m3u"
+        val bridge = object : PlatformUiBridge {
+            override fun readClipboardText() = playlist
+        }
+        val store = InMemorySecretStore()
+        val attempts = mutableListOf<Pair<String, String>>()
+        val saved = mutableListOf<PlaylistSourceEntity>()
+        setContent {
+            CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides bridge) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
+                    ProvidePlatformBackHost {
+                        SourceEditorDialog(
+                            target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
+                            secretStore = store,
+                            onDismiss = {},
+                            onSave = { source, _, done -> saved.add(source); done(true) },
+                            onLoadDraftGroups = { source, secrets ->
+                                attempts.add(source.id to secrets.playlistUrl)
+                                when (attempts.size) {
+                                    1 -> error("offline")
+                                    2 -> emptyList()
+                                    else -> listOf(SourceGroupSummary("Local", -1), SourceGroupSummary("News", 8))
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        val retry = label(Res.string.common_retry)
+        val save = label(Res.string.source_groups_save_sync)
+        onNodeWithText(label(Res.string.source_paste_url)).performScrollTo().performClick()
+        onNodeWithText(label(Res.string.browse_choose_groups)).performClick()
+        waitUntil(timeoutMillis = 5_000) { onAllNodesWithText(retry).fetchSemanticsNodes().isNotEmpty() }
+        onNodeWithText(save).assertIsNotEnabled()
+        onNodeWithText(retry).performClick()
+        onNodeWithText(label(Res.string.source_groups_empty)).assertExists()
+        onNodeWithText(save).assertIsNotEnabled()
+        onNodeWithText(retry).performClick()
+        onNodeWithText("Local").performClick()
+        onNodeWithText("Local").performClick()
+        onNodeWithText(save).assertIsNotEnabled()
+        onNodeWithText("News (8)").performClick()
+        assertTrue(saved.isEmpty())
+        onNodeWithText(save).performClick()
+        waitForIdle()
+        val result = saved.single()
+        assertEquals(List(3) { result.id to playlist }, attempts)
+        assertEquals(listOf("News"), SourceGroupFilter.parseDisplayGroups(result.includedGroupsJson))
+    }
+
+    @Test
+    fun bulkActionsAffectOnlySearchMatchesAndClearingTheFilterRequiresImportAll() = runComposeUiTest {
+        val source = PlaylistSourceEntity(
+            id = "saved", name = "Provider", sourceType = SourceType.XTREAM.name,
+            classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+            includedGroupsJson = SourceGroupFilter.encodeAllowedGroups(listOf("Local")),
+        )
+        var saved: Collection<String>? = null
+        setContent {
+            CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides object : PlatformUiBridge {}) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
+                    ProvidePlatformBackHost {
+                        SourceGroupFilterDialog(
+                            source = source,
+                            onLoadGroups = { listOf("Local", "US News", "US Sports").map { SourceGroupSummary(it, -1) } },
+                            onSaveGroups = { saved = it },
+                            onDismiss = {},
+                        )
+                    }
+                }
+            }
+        }
+
+        val save = label(Res.string.source_groups_save_sync)
+        onNode(hasSetTextAction()).performTextInput("US")
+        onNodeWithText(label(Res.string.source_groups_select_visible)).performClick()
+        onNodeWithText(label(Res.string.source_groups_deselect_visible)).performClick()
+        onNodeWithText(save).assertIsEnabled().performClick()
+        assertEquals(listOf("Local"), saved)
+        onNodeWithText(label(Res.string.source_groups_import_all)).performClick()
+        onNodeWithText(save).performClick()
+        assertEquals(emptyList<String>(), saved)
+    }
+}

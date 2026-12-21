@@ -50,6 +50,7 @@ import com.dialbird.app.data.db.MultiViewPresetEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.PlexDownloadRuleEntity
+import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
@@ -61,6 +62,7 @@ import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import com.dialbird.app.data.ingest.DohProvider
 import com.dialbird.app.data.ingest.HdHomeRunDiscoverInfo
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.ingest.SourceGroupSummary
 import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
@@ -1199,6 +1201,24 @@ class DialbirdStore(
     suspend fun probeHdHomeRunBase(rawBase: String): HdHomeRunDiscoverInfo? = sync.probeHdHomeRunBase(rawBase)
     @Throws(Exception::class)
     suspend fun fetchSourceAvailableGroups(sourceId: String): List<SourceGroupSummary> = sync.fetchSourceAvailableGroups(sourceId)
+
+    /** Discover groups without persisting a draft or starting the first sync. */
+    @Throws(Exception::class)
+    suspend fun fetchDraftSourceGroups(source: PlaylistSourceEntity, secrets: SourceSecrets): List<SourceGroupSummary> {
+        val state = uiStateHolder.value
+        check(!state.isMutationRestricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
+        val type = SourceType.fromString(source.sourceType)
+        require(type != SourceType.DISPATCHARR)
+        return syncRepository.fetchAvailableGroupsForSource(
+            source,
+            StreamUrlResolver.sanitizeSecretsForSourceType(type, secrets),
+            state.defaultUserAgent,
+        )
+    }
+
+    fun sourceWithIncludedGroups(source: PlaylistSourceEntity, groups: List<String>): PlaylistSourceEntity =
+        source.copy(includedGroupsJson = SourceGroupFilter.encodeAllowedGroups(groups))
+
     fun updateSourceIncludedGroups(sourceId: String, selectedGroups: Collection<String>) =
         sync.updateSourceIncludedGroups(sourceId, selectedGroups)
     fun addExtraEpgSource(name: String, url: String): String? = sync.addExtraEpgSource(name, url)
