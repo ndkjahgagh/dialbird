@@ -492,18 +492,27 @@ class StalkerPortal(
             )
         }
         val consumed = (rowsBefore ?: (page - 1).coerceAtLeast(0).toLong() * (pageSize ?: rows.size)) + rows.size
-        val more = if (total != null && rowsBefore != null) rows.isNotEmpty() && consumed < total
-            else computeVodHasMore(page = page, rowCount = rows.size, pageSize = pageSize, total = total)
-        return VodCategoryPageResult(items, hasMore = more && page < 1000, truncated = more && page >= 1000,
-            rowsConsumed = consumed, firstProviderId = rows.firstOrNull()?.string("id").orEmpty())
+        val more = if (total != null) consumed < total
+            else computeVodHasMore(page = page, rowCount = rows.size, pageSize = pageSize, total = null)
+        val stalled = more && (page >= 1000 || rows.isEmpty())
+        return VodCategoryPageResult(
+            items, hasMore = more && !stalled, truncated = stalled,
+            rowsConsumed = consumed, firstProviderId = rows.firstOrNull()?.string("id").orEmpty().trim(),
+        )
     }
 
     /** Fetches Stalker series seasons/episodes lazily when a user opens a series item. */
     suspend fun vodSeriesEpisodesAsync(item: VodCatalogItem): VodDetailInfo {
         val seasonsMap = LinkedHashMap<Int, MutableList<VodEpisodeItem>>()
         val seenEpisodeIds = HashSet<String>()
-        val seenPageFirstIds = HashSet<String>()
-        var epCounter = 1
+        val seenEpisodePages = HashSet<Int>()
+        val nextEpisodeBySeason = HashMap<Int, Int>()
+        fun episodeNumber(season: Int, declared: String?): Int {
+            val next = nextEpisodeBySeason[season] ?: 1
+            val value = declared?.toIntOrNull()?.takeIf { it >= 0 } ?: next
+            nextEpisodeBySeason[season] = maxOf(next, value.coerceAtMost(Int.MAX_VALUE - 1) + 1)
+            return value
+        }
         var seenRows = 0
         for (page in 1..MAX_SERIES_EPISODE_PAGES) {
             val reply = callAsync(
@@ -513,9 +522,9 @@ class StalkerPortal(
             )
             val rows = reply.rows()
             if (rows.isEmpty()) break
-            val pageFirstKey = "${rows.first().string("id")}|${rows.first().string("name")}"
-            if (page > 1 && !seenPageFirstIds.add(pageFirstKey)) break
-            if (page == 1) seenPageFirstIds.add(pageFirstKey)
+            // Flat seasons often start with the same unnamed, ID-less episode.
+            // Include the full set of provider fields when detecting stuck pages.
+            if (!seenEpisodePages.add(rows.hashCode())) break
 
             val pageInfo = reply as? JsonObject
             val total = pageInfo?.string("total_items")?.toIntOrNull()
@@ -534,9 +543,9 @@ class StalkerPortal(
                         ?: 1
                     for (numStr in seriesNums) {
                         if (seenEpisodeIds.size >= MAX_SERIES_EPISODES) break
-                        val epNum = numStr.toIntOrNull() ?: epCounter++
                         val fullId = "st_ep:${item.sourceId}:${epId}_$numStr"
                         if (!seenEpisodeIds.add(fullId)) continue
+                        val epNum = episodeNumber(seasonNum, numStr)
                         seasonsMap.getOrPut(seasonNum) { ArrayList() }.add(
                             VodEpisodeItem(
                                 id = fullId,
@@ -549,11 +558,11 @@ class StalkerPortal(
                         )
                     }
                 } else {
-                    val declared = row.string("series_number").trim().takeIf { it.toIntOrNull() != null }
-                    val seasonNum = row.string("season_number").toIntOrNull()?.coerceAtLeast(0) ?: 1
-                    val epNum = declared?.toInt() ?: (seasonsMap[seasonNum].orEmpty().size + 1)
+                    val declared = row.string("series_number").trim().takeIf { (it.toIntOrNull() ?: -1) >= 0 }
+                    val seasonNum = row.string("season_number").trim().toIntOrNull()?.coerceAtLeast(0) ?: 1
                     val fullId = "st_ep:${item.sourceId}:$epId"
                     if (!seenEpisodeIds.add(fullId)) continue
+                    val epNum = episodeNumber(seasonNum, declared)
                     val epTitle = SmartChannelMapper.sanitizeMetadataField(row.string("name")).ifBlank { "Episode $epNum" }
                     seasonsMap.getOrPut(seasonNum) { ArrayList() }.add(
                         VodEpisodeItem(

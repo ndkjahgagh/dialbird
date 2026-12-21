@@ -246,10 +246,26 @@ class IptvVodRepository(
                     searchQuery = cleanQuery,
                     rowsBefore = previous?.rowsConsumed,
                 )
-                val repeating = raw.firstProviderId.isNotBlank() && previous?.firstProviderId == raw.firstProviderId
-                val fetched = if (repeating) raw.copy(items = emptyList(), hasMore = false, truncated = true) else raw
-                synchronized(lock) { itemsCache[cacheKey] = fetched }
-                fetched
+                synchronized(lock) {
+                    // A pinned first row is not a repeated page. Compare the full ID
+                    // sequence against the bounded cache, including A/B/A cycles.
+                    val prefix = "${source.id}|STALKER|$categoryId|"
+                    val repeating = raw.items.isNotEmpty() && itemsCache.entriesSnapshot().any { (key, prior) ->
+                        val otherPage = key.removePrefix(prefix).substringBefore('|').toIntOrNull()
+                        otherPage != null && otherPage < page && key == "$prefix$otherPage|$cleanQuery" &&
+                            prior.items.size == raw.items.size &&
+                            raw.items.indices.all { prior.items[it].providerItemId == raw.items[it].providerItemId }
+                    }
+                    val fetched = if (repeating) raw.copy(items = emptyList(), hasMore = false, truncated = true) else raw
+                    if (forceRefresh) {
+                        itemsCache.keys.removeAll { key ->
+                            val later = key.removePrefix(prefix).substringBefore('|').toIntOrNull()
+                            later != null && later > page && key == "$prefix$later|$cleanQuery"
+                        }
+                    }
+                    itemsCache[cacheKey] = fetched
+                    fetched
+                }
             }
             SourceType.M3U_PLAYLIST -> {
                 val catalog = loadM3uVodCatalogAsync(source, secrets, ua, forceRefresh = forceRefresh)
