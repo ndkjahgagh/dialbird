@@ -1131,7 +1131,21 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         engine.setSlotVolume(0.45, slotId: 0)
 
         // M09: pause() must clear playWhenReady in currentConfig so subsequent reloads (e.g. audio boost) stay paused.
-        let m09EngineCfg = PlayerEngineConfig(
+        slot.currentConfig = AppleModelBuilders.shared.makeRecordingPlaybackConfig(
+            recordingId: "rec-m09",
+            startPositionMs: nil,
+            engineConfig: playbackEngineFixture(),
+            aspectMode: .fit
+        )
+        XCTAssertEqual(slot.currentConfig?.playWhenReady, true)
+        slot.pause()
+        XCTAssertEqual(slot.currentConfig?.playWhenReady, false)
+        slot.play()
+        XCTAssertEqual(slot.currentConfig?.playWhenReady, true)
+    }
+
+    private func playbackEngineFixture() -> PlayerEngineConfig {
+        PlayerEngineConfig(
             liveBufferProfile: .normal,
             audioOutputMode: .auto,
             videoDecoderMode: .hardware,
@@ -1153,17 +1167,101 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             plexAudioPassthroughCodecs: PlayerEngineConfig.Companion.shared.DEFAULT_PLEX_PASSTHROUGH_CODECS,
             plexSubtitlePolicy: .clientSideNeverBurn
         )
-        slot.currentConfig = AppleModelBuilders.shared.makeRecordingPlaybackConfig(
-            recordingId: "rec-m09",
-            startPositionMs: nil,
-            engineConfig: m09EngineCfg,
-            aspectMode: .fit
+    }
+
+    private func livePlaybackConfig() -> SlotPlaybackConfig {
+        SlotPlaybackConfig(
+            channelId: "live-fixture", isLive: true, isMultiView: false, forcedFormat: .auto,
+            playWhenReady: true, startPositionMs: nil, isVodReplay: false, bypassVodDiskCache: true,
+            preserveTrackOverrides: false, preferExtensionAudio: false, enableMediaSession: false,
+            engineConfig: playbackEngineFixture(), aspectMode: .fit, videoDecoderOverride: nil,
+            loudnessMode: .off, backupDnsAttempted: false, externalSubtitles: [], subtitlesDisabled: false
         )
-        XCTAssertEqual(slot.currentConfig?.playWhenReady, true)
+    }
+
+    private final class RecordingPlayer: AVPlayer, @unchecked Sendable {
+        var requestedRates: [Float] = []
+        override func pause() { requestedRates.append(0) }
+        override func playImmediately(atRate rate: Float) { requestedRates.append(rate) }
+    }
+
+    @MainActor
+    func testDelayedAvAttachmentHonorsLatestPlaybackIntentAndGeneration() throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        let generation = slot.currentOpenGeneration()
+        let player = RecordingPlayer()
+        slot.avPlayer = player
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("intent.m3u8")
+        // The proxy completion and direct opens share the same item attachment path.
+        // Pass a stale open config after issuing a command while no backend is attached.
+        let playing = livePlaybackConfig()
+        slot.currentConfig = playing
         slot.pause()
-        XCTAssertEqual(slot.currentConfig?.playWhenReady, false)
+        slot.startAvPlayer(url: url, headers: [:], config: playing, renderView: nil, expectedGeneration: generation)
+        XCTAssertNotNil(player.currentItem)
+        XCTAssertEqual(player.requestedRates.last, 0)
+        XCTAssertFalse(player.requestedRates.contains { $0 > 0 })
+
+        slot.teardownBackends(syncMain: false, preserveAvPlayerForReuse: true)
+        let paused = try XCTUnwrap(slot.currentConfig)
+        slot.setPlaybackSpeed(speed: 1.25)
         slot.play()
-        XCTAssertEqual(slot.currentConfig?.playWhenReady, true)
+        slot.startAvPlayer(url: url, headers: [:], config: paused, renderView: nil, expectedGeneration: generation)
+        XCTAssertEqual(player.requestedRates.last, 1.25)
+
+        slot.openGeneration &+= 1
+        slot.currentConfig = paused
+        slot.applyAvPlaybackIntent(expectedGeneration: generation)
+        XCTAssertEqual(player.requestedRates.last, 1.25)
+    }
+
+    @MainActor
+    func testLiveStallNotificationCountsOnceAcrossPausedAndWaitingCallbacks() throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        let generation = slot.currentOpenGeneration()
+        let config = livePlaybackConfig()
+        slot.currentConfig = config
+        slot.avPlayer = RecordingPlayer()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("stall.m3u8")
+        slot.startAvPlayer(url: url, headers: [:], config: config, renderView: nil, expectedGeneration: generation)
+        let item = try XCTUnwrap(slot.avPlayer?.currentItem)
+        func start() {
+            slot.observeBufferState(generation: generation, playing: true, buffering: false, playbackStarted: true)
+        }
+        func stall() {
+            NotificationCenter.default.post(name: .AVPlayerItemPlaybackStalled, object: item)
+        }
+        stall()
+        XCTAssertEqual(slot.snapshotDiagnostics().rebufferCount, 0)
+        start()
+        slot.observeBufferState(generation: generation, playing: false, buffering: false)
+        XCTAssertEqual(slot.snapshotDiagnostics().rebufferCount, 0)
+        stall()
+        stall()
+        slot.observeBufferState(generation: generation, playing: false, buffering: true)
+        XCTAssertEqual(slot.snapshotDiagnostics().rebufferCount, 1)
+        start()
+        slot.observeBufferState(generation: generation, playing: false, buffering: true)
+        stall()
+        XCTAssertEqual(slot.snapshotDiagnostics().rebufferCount, 2)
+
+        start()
+        slot.beginSeek(generation: generation)
+        stall()
+        start()
+        slot.pause()
+        stall()
+        slot.play()
+        stall()
+        XCTAssertEqual(slot.snapshotDiagnostics().rebufferCount, 2)
+        slot.stop()
+        XCTAssertNil(slot.stallObserver)
+        stall()
+        XCTAssertEqual(slot.snapshotDiagnostics().rebufferCount, 0)
     }
 
     func testWaveP23B_audioDspRoutingAndStereoDownmixAndForceMaxAbr() throws {

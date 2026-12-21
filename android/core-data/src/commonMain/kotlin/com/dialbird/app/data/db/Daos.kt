@@ -189,6 +189,13 @@ interface ChannelDao {
     @Query("DELETE FROM channels_staging WHERE sourceId = :sourceId AND visibility = 'import_fallback'")
     suspend fun discardStagingFallback(sourceId: String)
 
+    @Query(
+        "UPDATE channels_staging SET visibility = 'visible', bucket = rawGroup " +
+            "WHERE sourceId = :sourceId AND visibility = 'import_fallback' AND rawGroup COLLATE NOCASE NOT IN " +
+            "(SELECT rawGroup FROM channels_staging WHERE sourceId = :sourceId AND visibility = 'visible')"
+    )
+    suspend fun restoreUnmatchedStagingGroups(sourceId: String): Int
+
     @Query("UPDATE channels SET visibility = 'visible', bucket = rawGroup WHERE sourceId = :sourceId")
     suspend fun keepOriginalGroups(sourceId: String): Int
 
@@ -264,6 +271,9 @@ interface ChannelDao {
 
     @Query("SELECT * FROM channels WHERE sourceId = :sourceId")
     suspend fun getBySource(sourceId: String): List<ChannelEntity>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM channels WHERE sourceId = :sourceId AND rawGroup COLLATE NOCASE IN ('', 'Uncategorized', '(No group)', '__dialbird_ungrouped__'))")
+    suspend fun hasUngroupedChannels(sourceId: String): Boolean
 
     @Query("SELECT * FROM channels WHERE channelId = :channelId LIMIT 1")
     suspend fun getById(channelId: String): ChannelEntity?

@@ -492,7 +492,7 @@ class PeriodicSyncWorker(
                 val filterMode = CountryFilterMode.fromString(
                     prefs.getString("country_filter_mode", CountryFilterMode.INCLUDE_ONLY.name),
                 )
-                val titleOptEnabled = prefs.getBoolean("title_optimizer_enabled", false)
+                val titleOptEnabled = prefs.getBoolean("title_optimizer_enabled", com.dialbird.app.data.mapping.TitleOptimizer.DEFAULT_ENABLED)
                 val titleOptStripCountry = prefs.getBoolean("title_optimizer_strip_country", true)
                 val titleOptWords = prefs.getString("title_optimizer_words_json", null)?.let { raw ->
                     runCatching {

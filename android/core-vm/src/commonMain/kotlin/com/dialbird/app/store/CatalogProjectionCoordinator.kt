@@ -25,6 +25,7 @@ import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.data.mapping.CatalogSortPolicy
+import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.sports.ChannelDirectoryPolicy
 import com.dialbird.app.data.mapping.SportsReplayFilter
 import com.dialbird.app.data.mapping.TitleOptimizer
@@ -1724,7 +1725,7 @@ internal class CatalogProjectionCoordinator(
         if (visibleIdx != null) {
             state.visibleChannels.getOrNull(visibleIdx)?.title?.takeIf { it.isNotBlank() }?.let { return it }
         }
-        return if (state.titleOptimizerEnabled) {
+        return if (state.titleOptimizerEnabled && !SmartChannelMapper.isDispatcharrRow(channel)) {
             TitleOptimizer.cleanSingle(
                 rawTitle = channel.title,
                 config = TitleOptimizerConfig(
@@ -1749,7 +1750,7 @@ internal class CatalogProjectionCoordinator(
             val st = store.uiStateHolder.value
             val rawCh = rawEnabledChannelsById[channelId]
                 ?: st.allEnabledChannels.firstOrNull { it.channelId == channelId }
-            val fallbackTitle = if (rawCh != null && st.titleOptimizerEnabled) {
+            val fallbackTitle = if (rawCh != null && st.titleOptimizerEnabled && !SmartChannelMapper.isDispatcharrRow(rawCh)) {
                 TitleOptimizer.cleanSingle(
                     rawTitle = rawCh.title,
                     config = TitleOptimizerConfig(

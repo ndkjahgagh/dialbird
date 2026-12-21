@@ -428,6 +428,7 @@ class IptvPlayerPool(
         internal var loudnessProcessor: BroadcastLoudnessAudioProcessor? = null
         internal var assHandler: AssHandler? = null
         internal val hfrDropBurstDetector = HfrDropBurstDetector()
+        internal var multiViewHfrRecovery = MultiViewHfrRecovery()
         internal val uhdFrameRateRecovery = UhdFrameRateRecovery()
         internal val seekCoalescer = SeekCoalescer()
         internal val audioTrackStallDetector = AudioTrackStallDetector()
@@ -588,6 +589,7 @@ class IptvPlayerPool(
         slot.audioUnderrunCount = 0
         slot.rebufferCount = 0
         slot.hfrDropBurstCount = 0
+        slot.multiViewHfrRecovery = MultiViewHfrRecovery()
         slot.thermalForceDecimation = false
         slot.dropBurstForceDecimation = false
         slot.mpvRouteNotificationSent = false

@@ -440,7 +440,11 @@ class Wave1BV33FeaturesTest {
             // Kids channel tunes and records profile-scoped recent, while Sports channel is blocked
             val kidsCh = store.uiState.value.visibleChannels.first { it.channelId == "ch-kids" }
             val sportsCh = h.db.channelDao().getById("ch-sports")!!
+            assertEquals("Cartoons", kidsCh.title)
+            assertEquals("US Cartoons HD", store.resolveAuthoritativeChannel(kidsCh).title)
             assertTrue(store.allowsChannelWithPrefs(kidsCh))
+            assertTrue(store.parentalSession.compileChannelPredicate()(kidsCh))
+            assertFalse(store.allowsChannelWithPrefs(kidsCh.copy(title = "UK | Cartoons"), profile = kidsProfile.copy(countryFilterJson = """["UK"]""")))
             assertFalse(store.allowsChannelWithPrefs(sportsCh))
 
             store.openChannelInSinglePlayer(kidsCh)

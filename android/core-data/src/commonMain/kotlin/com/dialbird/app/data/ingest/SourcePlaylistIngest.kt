@@ -80,12 +80,9 @@ internal class PlaylistIngestContext(
         ) return null
         rawCount++
         val row = primaryMapper(candidate)
-        // A named group the viewer chose explicitly may be outside the smart classifier's markets.
-        // Preserve its original channels even if another selected group did have smart matches.
-        if (row == null && allowedGroupKeys.isNotEmpty() && source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name) {
-            return originalMapper(candidate)
-        }
-        return row ?: if (!sawVisible && source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name) {
+        return row ?: if ((!sawVisible || allowedGroupKeys.isNotEmpty()) &&
+            source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name
+        ) {
             originalMapper(candidate)?.copy(visibility = "import_fallback")
         } else {
             null
@@ -94,8 +91,13 @@ internal class PlaylistIngestContext(
 
     suspend fun finishGroups(visible: Int): Int {
         if (visible > 0) {
+            // Apply the existing empty-lineup fallback per explicit group. A smart match in
+            // another group must not hide a whole selected market, or revive rejected peers.
+            val restored = if (allowedGroupKeys.isNotEmpty() &&
+                source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name
+            ) db.channelDao().restoreUnmatchedStagingGroups(stagingId) else 0
             db.channelDao().discardStagingFallback(stagingId)
-            return visible
+            return visible + restored
         }
         val count = db.channelDao().keepStagingOriginalGroups(stagingId)
         // Only treat zero-channel outcomes as a sync warning; graceful fallback to original groups is informational, not an error.
@@ -239,7 +241,7 @@ internal class SourcePlaylistIngest(
             retryOnTransientStreamAbort { ingestXtreamAttempt(backupDnsIndex = 0) }
         } catch (primaryErr: Exception) {
             if (primaryErr is CancellationException) throw primaryErr
-            if (xtreamCandidates.size <= 1) {
+            if (xtreamCandidates.size <= 1 || primaryErr.message == "HTTP 429") {
                 throw primaryErr
             }
             var succeededStats: XtreamStreamingStats? = null
@@ -250,7 +252,7 @@ internal class SourcePlaylistIngest(
                     usedXtreamDnsIndex = idx
                     break
                 } catch (e: Exception) {
-                    if (e is CancellationException) throw e
+                    if (e is CancellationException || e.message == "HTTP 429") throw e
                     lastBackupErr = e
                 }
             }

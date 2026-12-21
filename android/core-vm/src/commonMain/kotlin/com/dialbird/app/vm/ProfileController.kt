@@ -51,6 +51,12 @@ import kotlinx.serialization.json.contentOrNull
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
+// A display label may have lost the only country tag, or gained one from a custom name.
+// Restore just the provider title so the caller's group, feed and restriction flags still apply.
+internal fun ChannelEntity.withProviderTitle(raw: ChannelEntity): ChannelEntity =
+    if (title == raw.title || channelId != raw.channelId || sourceId != raw.sourceId || streamRef != raw.streamRef) this
+    else copy(title = raw.title)
+
 /** Host callbacks needed by [ProfileController] when the active profile changes or mutates. */
 interface ProfileHost {
     suspend fun onBeforeProfileSwitchCommitted(previous: UserProfileEntity, next: UserProfileEntity) = Unit

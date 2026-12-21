@@ -364,7 +364,8 @@ fun AllChannelsScreen(
                             ch.heightPx in 1..719 -> "SD"
                             else -> null
                         }
-                        val headline = hit.verifiedGameLabel.ifBlank { hit.program?.title.orEmpty() }.ifBlank { ch.title }
+                        val channelTitle = viewModel.resolveDisplayChannelTitle(ch, state)
+                        val headline = hit.verifiedGameLabel.ifBlank { hit.program?.title.orEmpty() }.ifBlank { channelTitle }
                         val hitFocusKey = "live_now_${ch.channelId}_$idx"
                         val hitFocus = overlayFocusRestore.rememberRequester(hitFocusKey)
                         DialbirdDoubleRingCard(
@@ -386,7 +387,7 @@ fun AllChannelsScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Text(
-                                            text = ch.title,
+                                            text = channelTitle,
                                             color = DialbirdWhite,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Bold,
@@ -492,7 +493,7 @@ fun AllChannelsScreen(
                                         }
                                     }
                                     Text(
-                                        text = "${hit.channel.title} · ${formatEpochClock(hit.program.startEpochSec, activeTimeZone, state.use24HourTime, activeLocale)}",
+                                        text = "${viewModel.resolveDisplayChannelTitle(hit.channel, state)} · ${formatEpochClock(hit.program.startEpochSec, activeTimeZone, state.use24HourTime, activeLocale)}",
                                         color = DialbirdTextMuted,
                                         style = TabularTextStyle,
                                         fontSize = 11.sp,

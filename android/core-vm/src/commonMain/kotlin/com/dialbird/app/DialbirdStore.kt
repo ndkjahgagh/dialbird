@@ -70,6 +70,7 @@ import com.dialbird.app.data.ingest.XtreamClient
 import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.data.mapping.CountryChannelFilter
 import com.dialbird.app.data.mapping.CountryFilterMode
+import com.dialbird.app.data.mapping.TitleOptimizer
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
@@ -439,7 +440,7 @@ class DialbirdStore(
                 countryFilterMode = CountryFilterMode.fromString(
                     prefs.getString("country_filter_mode", CountryFilterMode.INCLUDE_ONLY.name),
                 ),
-                titleOptimizerEnabled = prefs.getBoolean("title_optimizer_enabled", false),
+                titleOptimizerEnabled = prefs.getBoolean("title_optimizer_enabled", TitleOptimizer.DEFAULT_ENABLED),
                 titleOptimizerStripCountryPrefixes = prefs.getBoolean("title_optimizer_strip_country", true),
                 titleOptimizerWords = readStoredTitleOptimizerWords(),
                 iptvVodEnabled = prefs.getBoolean("iptv_vod_enabled", false),

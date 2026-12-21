@@ -81,6 +81,7 @@ import com.dialbird.app.ui.DialbirdDatePickerDialog
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformDialogWindowEffect
 import com.dialbird.app.ui.rememberPlatformOpenDocumentUriLauncher
+import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
@@ -133,6 +134,7 @@ fun SourceEditorDialog(
     onCatchupOffsetSaved: (String, Int) -> Unit = { _, _ -> },
 ) {
     val selectedTypeFocus = remember { FocusRequester() }
+    val chooseGroupsFocus = remember { FocusRequester() }
     val saveActionFocus = remember { FocusRequester() }
     val xtreamServerFocus = remember { FocusRequester() }
     val xtreamUserFocus = remember { FocusRequester() }
@@ -404,19 +406,18 @@ fun SourceEditorDialog(
         PlatformDialogWindowEffect(secure = true)
         val isTvEditor = LocalIsTvDevice.current
         val windowInfo = LocalWindowInfo.current
-        var initialFocusApplied by remember(existingId, presetType) { mutableStateOf(false) }
-        // Key TV initial focus on windowInfo.isWindowFocused with frame-retry latch so frame-1 focus never drops.
-        LaunchedEffect(isTvEditor, windowInfo.isWindowFocused) {
-            if (isTvEditor && !initialFocusApplied) {
-                val attempts = if (windowInfo.isWindowFocused) 5 else 1
-                repeat(attempts) {
-                    if (initialFocusApplied) return@repeat
-                    withFrameNanos { }
-                    val ok = runCatching { selectedTypeFocus.requestFocus() }.getOrDefault(false)
-                    if (ok && windowInfo.isWindowFocused) {
-                        initialFocusApplied = true
-                        return@repeat
-                    }
+        val fieldsEnabled = !saving && !preparing && pendingImport == null
+        var pendingFocus by remember(existingId, presetType) { mutableStateOf<FocusRequester?>(selectedTypeFocus) }
+        // Disabling the form drops TV focus. Restore the initiating action after validation or picker dismissal.
+        LaunchedEffect(isTvEditor, windowInfo.isWindowFocused, fieldsEnabled, pendingFocus) {
+            val targetFocus = pendingFocus ?: return@LaunchedEffect
+            if (!isTvEditor || !fieldsEnabled) return@LaunchedEffect
+            val attempts = if (windowInfo.isWindowFocused) 5 else 1
+            repeat(attempts) {
+                withFrameNanos { }
+                if (targetFocus.requestFocusSafely() && windowInfo.isWindowFocused) {
+                    pendingFocus = null
+                    return@LaunchedEffect
                 }
             }
         }
@@ -428,7 +429,6 @@ fun SourceEditorDialog(
         val sideActions = !isTvEditor && maxHeight < 160.dp && maxWidth >= 420.dp
         val keyboard = LocalSoftwareKeyboardController.current
         val finishTyping = sideActions && WindowInsets.ime.getBottom(LocalDensity.current) > 0
-        val fieldsEnabled = !saving && !preparing && pendingImport == null
 
         SourceFormLayout(
             sideActions = sideActions,
@@ -1692,6 +1692,7 @@ fun SourceEditorDialog(
                         return
                     }
                     // Lock both actions before validation can suspend for document access or tuner discovery.
+                    if (isTvEditor) pendingFocus = if (chooseGroups) chooseGroupsFocus else saveActionFocus
                     preparing = true
                     editorScope.launch {
                         try {
@@ -1712,6 +1713,7 @@ fun SourceEditorDialog(
                         DialbirdActionPill(
                             label = stringResource(Res.string.browse_choose_groups),
                             enabled = fieldsEnabled,
+                            focusRequester = chooseGroupsFocus,
                         ) { attemptSave(chooseGroups = true) }
                     }
                     DialbirdActionPill(

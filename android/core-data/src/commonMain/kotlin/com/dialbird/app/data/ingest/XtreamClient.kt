@@ -587,8 +587,9 @@ class XtreamClient(
         private const val MAX_JSON_SMALL_BYTES = 16L * 1024L * 1024L
         private const val MAX_JSON_STREAM_BYTES = 128L * 1024L * 1024L
         private const val MAX_CATEGORIES = 10_000
-        // A large allowlist can otherwise create hundreds of serial API requests per refresh.
-        private const val MAX_CATEGORY_REQUESTS = 24
+        // Limit serial requests on throttled panels. Larger selections use one streaming
+        // download with the same local group filter, before the provider has to reject us.
+        private const val MAX_CATEGORY_REQUESTS = 4
         private val UNSUPPORTED_CATEGORY_RESPONSES = setOf("HTTP 400", "HTTP 404", "HTTP 405", "HTTP 422", "HTTP 501")
 
         internal fun selectedCategoryIds(categories: Map<String, String>, keys: Set<String>): List<String> {

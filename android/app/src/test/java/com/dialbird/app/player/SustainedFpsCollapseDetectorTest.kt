@@ -107,4 +107,55 @@ class SustainedFpsCollapseDetectorTest {
         assertTrue(sample(34L, 8).canRetryFullRate)
         assertFalse(detector.sample(70_000L, 2100, 60f, false, 8).canRetryFullRate)
     }
+
+    @Test
+    fun failedMultiViewTrialsBackOffPerTileAndRemainBounded() {
+        val tile = MultiViewHfrRecovery()
+        for (seconds in listOf(24, 48, 96, 192, 240, 240)) {
+            // The same tile can get fresh counters after a selector change or a rebuild.
+            val detector = SustainedFpsCollapseDetector()
+            detector.sample(0, 0, 60f, true)
+            for (second in 2..seconds step 2) {
+                val capped = detector.sample(second * 1_000L, second * 30L, 60f, true)
+                assertEquals(second == seconds, tile.shouldRetry(1, capped))
+                if (second == 24) {
+                    // A different tile or a newly tuned stream still gets its first trial.
+                    assertTrue(MultiViewHfrRecovery().shouldRetry(1, capped))
+                    assertTrue(capped.canRetryFullRate)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun onlySustainedHighRateOutputRestoresTheInitialMultiViewRetry() {
+        val tile = MultiViewHfrRecovery()
+        val detector = SustainedFpsCollapseDetector()
+        var now = 0L
+        var rendered = 0L
+        fun play(fps: Int, seconds: Int, capped: Boolean): Boolean {
+            var retry = false
+            repeat(seconds / 2) {
+                now += 2_000L
+                rendered += 2L * fps
+                val sample = detector.sample(now, rendered, 60f, true)
+                retry = tile.shouldRetry(if (capped) 1 else 0, sample)
+            }
+            return retry
+        }
+        detector.sample(now, rendered, 60f, true)
+        assertTrue(play(30, 24, capped = true))
+        // The rendition can stay at 30 after removing the drop cap. A short HFR
+        // run following it must not inherit any of those stable seconds.
+        assertFalse(play(30, 32, capped = false))
+        assertFalse(play(60, 22, capped = false))
+        detector.onDropBurst()
+        assertFalse(play(30, 24, capped = true))
+        detector.onDropBurst()
+        assertFalse(play(30, 46, capped = true))
+        assertTrue(play(30, 2, capped = true))
+        assertFalse(play(50, 24, capped = false))
+        detector.onDropBurst()
+        assertTrue(play(30, 24, capped = true))
+    }
 }

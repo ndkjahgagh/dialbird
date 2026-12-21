@@ -110,6 +110,7 @@ internal fun IptvPlayerPool.ext_rebuildAndReplay(
         }
         val savedResolutionTier = slot.currentResolutionTier
         val savedHfrDropBursts = slot.hfrDropBurstCount
+        val savedHfrRecovery = slot.multiViewHfrRecovery
         val savedDegradedComposition = slot.degradedCompositionDetected
         // M269: Capture active audio/caption overrides and format hints before releasing the old selector.
         val savedTrackSnapshot = captureTrackSelectionSnapshot(slot)
@@ -145,6 +146,7 @@ internal fun IptvPlayerPool.ext_rebuildAndReplay(
         if (isMultiView && slots[slotIndex] === rebuilt && !rebuilt.released && rebuilt.currentChannelId == channelId) {
             rebuilt.currentResolutionTier = savedResolutionTier
             rebuilt.hfrDropBurstCount = savedHfrDropBursts
+            rebuilt.multiViewHfrRecovery = savedHfrRecovery
             rebuilt.degradedCompositionDetected = savedDegradedComposition
             lastMultiViewLayoutParams?.let { snap ->
                 updateMultiViewTileVideoCaps(

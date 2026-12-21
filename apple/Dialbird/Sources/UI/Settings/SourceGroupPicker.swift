@@ -8,7 +8,21 @@ struct SourceGroupRequest: Identifiable {
     let draftSecrets: SourceSecrets?
 }
 
-private struct GroupChoice: Identifiable {
+enum SourceGroupPhase {
+    case loading, failed, empty, ready
+
+    func allowsImportAll(isDraft: Bool, includedGroupsJson: String?) -> Bool {
+        switch self {
+        case .loading: return false
+        case .ready: return true
+        case .failed, .empty:
+            // Corrupt filters also block imports. Only an existing source can recover here.
+            return !isDraft && !SourceGroupFilter.shared.parseAllowedKeys(includedGroupsJson: includedGroupsJson).isEmpty
+        }
+    }
+}
+
+struct GroupChoice: Identifiable {
     let id: String
     let name: String
     let count: Int32
@@ -20,7 +34,7 @@ private struct GroupChoice: Identifiable {
     }
 }
 
-private struct GroupSelection {
+struct GroupSelection {
     static let limit = Int(SourceGroupFilter.shared.MAX_ALLOWED_GROUPS)
     let unavailable: Set<String>
     private(set) var selected: Set<String>
@@ -31,8 +45,15 @@ private struct GroupSelection {
         unavailable = selected.subtracting(available)
     }
 
-    var canSave: Bool {
-        importsAll || (selected.count <= Self.limit && !selected.isSubset(of: unavailable))
+    var hasAvailableSelection: Bool {
+        selected.count <= Self.limit && !selected.isSubset(of: unavailable)
+    }
+
+    func canSave(in phase: SourceGroupPhase, isDraft: Bool, includedGroupsJson: String?) -> Bool {
+        if importsAll {
+            return phase.allowsImportAll(isDraft: isDraft, includedGroupsJson: includedGroupsJson)
+        }
+        return phase == .ready && hasAvailableSelection
     }
 
     mutating func importAll() {
@@ -78,8 +99,7 @@ struct SourceGroupPicker: View {
     let request: SourceGroupRequest
     let onSave: ([String]) -> Void
 
-    private enum Phase { case loading, failed, empty, ready }
-    @State private var phase = Phase.loading
+    @State private var phase = SourceGroupPhase.loading
     @State private var attempt = UUID()
     @State private var choices: [GroupChoice] = []
     @State private var selection = GroupSelection()
@@ -94,7 +114,14 @@ struct SourceGroupPicker: View {
                     ProgressView(model.loc("source_groups_loading"))
                 case .failed, .empty:
                     Text(model.loc(phase == .failed ? "source_groups_load_failed" : "source_groups_empty"))
+                    if phase.allowsImportAll(
+                        isDraft: request.draftSecrets != nil, includedGroupsJson: request.source.includedGroupsJson
+                    ) {
+                        importAllButton
+                        if selection.importsAll { Text(model.loc("source_groups_dialog_all_subtitle")) }
+                    }
                     Button(model.loc("common_retry")) {
+                        selection = GroupSelection()
                         phase = .loading
                         attempt = UUID()
                     }
@@ -124,7 +151,22 @@ struct SourceGroupPicker: View {
     }
 
     private var canSave: Bool {
-        phase == .ready && selection.canSave && !saving && !model.uiState.isMutationRestricted
+        !saving && !model.uiState.isMutationRestricted && selection.canSave(
+            in: phase, isDraft: request.draftSecrets != nil, includedGroupsJson: request.source.includedGroupsJson
+        )
+    }
+
+    private var importAllButton: some View {
+        Button {
+            selection.importAll()
+        } label: {
+            HStack {
+                Text(model.loc("source_groups_import_all"))
+                Spacer()
+                if selection.importsAll { Image(systemName: "checkmark") }
+            }
+        }
+        .disabled(saving || model.uiState.isMutationRestricted)
     }
 
     @ViewBuilder
@@ -136,22 +178,14 @@ struct SourceGroupPicker: View {
         Section {
             if selection.importsAll {
                 Text(model.loc("source_groups_dialog_all_subtitle"))
-            } else if selection.canSave {
+            } else if selection.hasAvailableSelection {
                 Text(model.pluralLoc("source_groups_dialog_filtered_subtitle_plural", count: selection.selected.count))
             } else {
                 Text(model.loc("source_groups_choose_hint"))
             }
             TextField(model.loc("source_groups_search_label"), text: $query)
                 .autocorrectionDisabled()
-            Button {
-                selection.importAll()
-            } label: {
-                HStack {
-                    Text(model.loc("source_groups_import_all"))
-                    Spacer()
-                    if selection.importsAll { Image(systemName: "checkmark") }
-                }
-            }
+            importAllButton
             Button(model.loc("source_groups_select_visible")) { selection.select(visible) }
                 .disabled(eligible.isEmpty || !fits)
             Button(model.loc("source_groups_deselect_visible")) { selection.deselect(visible) }

@@ -51,8 +51,9 @@ fun SourceGroupFilterDialog(
     var loadError by remember(source.id) { mutableStateOf<String?>(null) }
     var groups by remember(source.id) { mutableStateOf<List<SourceGroupSummary>>(emptyList()) }
     var search by remember(source.id) { mutableStateOf("") }
+    val corruptFilter = remember(source.includedGroupsJson) { SourceGroupFilter.isCorruptFilter(source.includedGroupsJson) }
     val saved = remember(source.id, source.includedGroupsJson) {
-        if (SourceGroupFilter.isCorruptFilter(source.includedGroupsJson)) emptyMap()
+        if (corruptFilter) emptyMap()
         else SourceGroupFilter.parseDisplayGroups(source.includedGroupsJson).associateBy(SourceGroupFilter::normalizeKey)
     }
     // An empty selection is incomplete. Only an explicit Import All may clear the saved filter.
@@ -89,8 +90,10 @@ fun SourceGroupFilterDialog(
         rows.keys.filter { q.isEmpty() || rows.getValue(it).groupName.contains(q, ignoreCase = true) }
     }
     val loaded = !loading && loadError == null && available.isNotEmpty()
+    // Clearing a saved filter does not require discovery. A new source still needs a successful load.
+    val canImportAll = loaded || (!loading && (saved.isNotEmpty() || corruptFilter))
     val exceedsGroupLimit = selectedKeys.size > SourceGroupFilter.MAX_ALLOWED_GROUPS
-    val canSave = loaded && !exceedsGroupLimit && (importAll || selectedKeys.any { it in available })
+    val canSave = if (importAll) canImportAll else loaded && !exceedsGroupLimit && selectedKeys.any { it in available }
 
     fun select(keys: Set<String>) {
         importAll = false
@@ -155,7 +158,7 @@ fun SourceGroupFilterDialog(
                 label = stringResource(Res.string.source_groups_import_all),
                 selected = importAll,
                 accentTint = DialbirdGold,
-                enabled = loaded,
+                enabled = canImportAll,
             ) {
                 selectedKeys = emptySet()
                 importAll = true
@@ -181,7 +184,10 @@ fun SourceGroupFilterDialog(
                     fontSize = 13.sp,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
-                DialbirdActionPill(stringResource(Res.string.common_retry)) { attempt++ }
+                DialbirdActionPill(stringResource(Res.string.common_retry)) {
+                    select(saved.keys.toSet())
+                    attempt++
+                }
             }
             filtered.isEmpty() -> Text(stringResource(Res.string.source_groups_empty), color = DialbirdTextMuted, fontSize = 13.sp)
             else -> {

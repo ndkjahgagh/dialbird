@@ -1,5 +1,6 @@
 package com.dialbird.app
 
+import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ChannelPrefEntity
@@ -7,6 +8,7 @@ import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.FavoriteChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.RecentChannelEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.LocalDocumentOpener
@@ -40,8 +42,8 @@ class SelectivePlaylistSyncTest {
         classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name, includeSportsReplayVod = false,
     )
 
-    private fun row(category: String, channel: Int) =
-        """{"stream_id":$channel,"name":"Channel $channel","category_id":"$category","epg_channel_id":"tv$channel"}"""
+    private fun row(category: String, channel: Int, name: String = "Channel $channel") =
+        """{"stream_id":$channel,"name":"$name","category_id":"$category","epg_channel_id":"tv$channel"}"""
 
     private class Provider(
         names: Map<String, String>,
@@ -81,6 +83,102 @@ class SelectivePlaylistSyncTest {
             db.close()
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun completeScheduledRefreshPrunesOnlyAfterEverySourceIsSafe() = withDb { db ->
+        val other = source.copy(id = "second")
+        var fail = false
+        val provider = Provider(mapOf("1" to "A", "2" to "B")) {
+            if (fail) throw IOException("offline")
+            "[${row("1", 1)}]"
+        }
+        val store = InMemorySecretStore().apply {
+            setSecrets(source.id, credentials)
+            setSecrets(other.id, credentials)
+        }
+        val prefs = InMemoryPreferencesStore()
+        val repo = SyncRepository(db = db, secretProvider = store, httpClient = provider.http, extraEpgScopePrefs = prefs)
+        val sources = db.playlistSourceDao()
+        sources.upsertAll(listOf(source, other))
+        val due = setOf(source.id, other.id)
+        db.favoriteDao().upsert(FavoriteChannelEntity(channelId = "gone", addedEpochSec = 1L))
+        db.recentChannelDao().upsert(RecentChannelEntity(channelId = "gone", lastWatchedEpochSec = 1L))
+        db.channelPrefDao().upsert(ChannelPrefEntity(channelId = "gone", customTitle = "Saved"))
+        suspend fun refresh(ids: Set<String>, retained: Boolean = true) {
+            val summary = repo.syncAllEnabledSources(onlySourceIds = ids)
+            assertEquals(fail, summary.failedSources > 0, summary.errorMessages.toString())
+            assertEquals(retained, "gone" in db.favoriteDao().getAllIdsAcrossProfiles())
+            assertEquals(retained, db.recentChannelDao().getAllAcrossProfiles().any { it.channelId == "gone" })
+            assertEquals(retained, db.channelPrefDao().getById("gone")?.customTitle == "Saved")
+        }
+        refresh(setOf(source.id))
+        sources.setEnabled(other.id, false)
+        refresh(due)
+        sources.upsert(other.copy(includedGroupsJson = SourceGroupFilter.encodeAllowedGroups(listOf("A"))))
+        refresh(due)
+        sources.upsert(other)
+        prefs.edit { putString(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON, """{"second":"A"}""") }
+        refresh(due)
+        prefs.edit { remove(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON) }
+        fail = true
+        refresh(due)
+        fail = false
+        refresh(due, retained = false)
+    }
+
+    @Test
+    fun selectedGroupsAdmitUnmatchedMarketsButKeepSmartContentRules() = withDb { db ->
+        val names = mapOf("1" to "US| NEWS NETWORK", "2" to "Community", "3" to "Unselected")
+        val provider = Provider(names) { id ->
+            when (id) {
+                "1" -> "[${row(id, 1, "CNN")},${row(id, 2, "Telemundo")}]"
+                "2" -> "[${row(id, 3)}]"
+                else -> error("unexpected category")
+            }
+        }
+        val repo = SyncRepository(db = db, secretProvider = InMemorySecretStore().apply { setSecrets(source.id, credentials) }, httpClient = provider.http)
+        db.playlistSourceDao().upsert(source.copy(
+            classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+            includedGroupsJson = SourceGroupFilter.encodeAllowedGroups(names.values.take(2)),
+        ))
+        assertNull(repo.syncSingleSource(source.id))
+        assertEquals(setOf("CNN", "Channel 3"), db.channelDao().getBySource(source.id).map { it.title }.toSet())
+    }
+
+    @Test
+    fun rateLimitStopsWithoutRetryingOtherHostsOrReplacingTheCatalog() = withDb { db ->
+        val store = InMemorySecretStore().apply {
+            setSecrets(source.id, credentials.copy(xtreamBackupBaseUrl = "https://backup.example.org"))
+        }
+        val names = mapOf("1" to "A", "2" to "B")
+        db.playlistSourceDao().upsert(source.copy(includedGroupsJson = SourceGroupFilter.encodeAllowedGroups(listOf("A"))))
+        val initial = Provider(names) { "[${row("1", 1)}]" }
+        assertNull(SyncRepository(db = db, secretProvider = store, httpClient = initial.http).syncSingleSource(source.id))
+        val limited = Provider(names, categoryStatus = 429) { "[]" }
+        assertNotNull(SyncRepository(db = db, secretProvider = store, httpClient = limited.http).syncSingleSource(source.id))
+        assertEquals(listOf("login", "get_live_categories", "live/1"), limited.requests.toList())
+        assertEquals("Channel 1", db.channelDao().getBySource(source.id).single().title)
+    }
+
+    @Test
+    fun largerSelectionsUseOneFilteredDownloadAndOnlyOfferKnownUngroupedStreams() = withDb { db ->
+        val names = (1..13).associate { it.toString() to "Group $it" }
+        val provider = Provider(names, categoryStatus = 429) {
+            (1..14).joinToString(",", "[", "]") { row(it.toString(), it) }
+        }
+        val store = InMemorySecretStore().apply { setSecrets(source.id, credentials) }
+        val repo = SyncRepository(db = db, secretProvider = store, httpClient = provider.http)
+        suspend fun hasUngrouped() = repo.fetchAvailableGroupsForSource(source, credentials).any { SourceGroupFilter.isUngrouped(it.groupName) }
+        assertEquals(false, hasUngrouped())
+        db.playlistSourceDao().upsert(source.copy(includedGroupsJson = SourceGroupFilter.encodeAllowedGroups(names.values.take(12))))
+        assertNull(repo.syncSingleSource(source.id))
+        assertEquals(listOf("live/all"), provider.requests.filter { it.startsWith("live/") })
+        assertEquals(names.values.take(12).toSet(), db.channelDao().getBySource(source.id).map { it.rawGroup }.toSet())
+        assertEquals(false, hasUngrouped())
+        db.playlistSourceDao().upsert(source)
+        assertNull(repo.syncSingleSource(source.id))
+        assertTrue(hasUngrouped())
     }
 
     @Test

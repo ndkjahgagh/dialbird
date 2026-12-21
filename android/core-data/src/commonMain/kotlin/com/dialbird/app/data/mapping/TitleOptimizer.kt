@@ -6,7 +6,7 @@ import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 
 data class TitleOptimizerConfig(
-    val enabled: Boolean = false,
+    val enabled: Boolean = TitleOptimizer.DEFAULT_ENABLED,
     val stripCountryPrefixes: Boolean = true,
     val words: List<String> = TitleOptimizer.DEFAULT_WORDS,
 )
@@ -15,6 +15,7 @@ data class TitleOptimizerConfig(
  * Non-destructive, display-time channel title cleaner.
  */
 object TitleOptimizer {
+    const val DEFAULT_ENABLED = true
     const val MAX_CUSTOM_WORDS = 100
     const val MAX_WORD_LENGTH = 40
 
@@ -22,8 +23,72 @@ object TitleOptimizer {
         "VIP", "RAW", "4K", "UHD", "FHD", "HD", "SD", "HQ",
         "HEVC", "H265", "H264", "H.265", "H.264", "x265", "x264",
         "HDR", "HDR10", "DV", "10bit", "8bit", "1080p", "720p", "480p",
-        "MULTI", "MULTISUB",
+        "MULTI", "MULTISUB", "2160p", "3840p", "1080i", "8K", "HDTV",
+        "60FPS", "50FPS", "30FPS", "25FPS", "60 FPS", "50 FPS", "30 FPS", "25 FPS",
+        "BACKUP", "MIRROR", "HLS",
     )
+
+    private val defaultTokens = DEFAULT_WORDS.mapTo(HashSet()) { it.uppercase() }
+    private val edgeIcons = listOf("🔥", "⚡", "⭐", "🔴", "🟢", "★", "☆")
+    private const val EDGE_SEPARATORS = "|:–—-•·/*~_┃│║»«"
+
+    // Strip only recognized decorations at the edges. In particular, never trim '+' or
+    // punctuation inside a call sign, a time shift, a subchannel number or a station name.
+    private fun trimDecorations(text: String): String {
+        var start = 0
+        var end = text.length
+        while (start < end) {
+            val c = text[start]
+            if (c.isWhitespace() || c in EDGE_SEPARATORS || c == '\uFE0F') start++
+            else if (c.isLetterOrDigit()) break
+            else start += edgeIcons.firstOrNull { text.startsWith(it, start) }?.length ?: break
+        }
+        while (end > start) {
+            val c = text[end - 1]
+            if (c.isWhitespace() || c in EDGE_SEPARATORS || c == '\uFE0F') end--
+            else if (c.isLetterOrDigit()) break
+            else end -= edgeIcons.firstOrNull { end - start >= it.length && text.startsWith(it, end - it.length) }?.length ?: break
+        }
+        return if (start == 0 && end == text.length) text else text.substring(start, end)
+    }
+
+    // Most catalogs use the stock words. Scan each distinct title once instead of running
+    // a regex for each word. Only allocate the output buffer after finding a complete tag.
+    private fun stripDefaultTags(title: String): String {
+        var result: StringBuilder? = null
+        var copied = 0
+        var i = 0
+        while (i < title.length) {
+            if (!title[i].isLetterOrDigit()) {
+                i++
+                continue
+            }
+            val start = i
+            while (i < title.length && title[i].isLetterOrDigit()) i++
+            if (i == start + 1 && title[start].equals('H', ignoreCase = true) && title.getOrNull(i) == '.') {
+                i++
+                while (i < title.length && title[i].isLetterOrDigit()) i++
+            }
+            if (i - start !in 2..8) continue
+            var token = toAsciiUpper(title.substring(start, i))
+            if (token.length == 2 && token[0].isDigit() && title.getOrNull(i)?.isWhitespace() == true) {
+                var next = i + 1
+                while (next < title.length && title[next].isWhitespace()) next++
+                if (title.startsWith("FPS", next, ignoreCase = true) && title.getOrNull(next + 3)?.isLetterOrDigit() != true &&
+                    "$token FPS" in defaultTokens
+                ) {
+                    token += "FPS"
+                    i = next + 3
+                }
+            }
+            if (token !in defaultTokens) continue
+            if (token == "RAW" && start >= 4 && title.startsWith("WWE ", start - 4, ignoreCase = true)) continue
+            if (result == null) result = StringBuilder(title.length)
+            result.append(title, copied, start).append(' ')
+            copied = i
+        }
+        return result?.append(title, copied, title.length)?.toString() ?: title
+    }
 
     private val BRACKET_OPEN_DANGLING_SEP_RE = Regex("""([\(\[\{])\s*[\|:\-•·/\*~_]+\s*""")
     private val BRACKET_CLOSE_DANGLING_SEP_RE = Regex("""\s*[\|:\-•·/\*~_]+\s*([\)\]\}])""")
@@ -48,6 +113,7 @@ object TitleOptimizer {
         private val rules: List<CompiledRule>,
         private val cacheLock: SynchronizedObject? = null,
         private val cleanedCache: HashMap<String, String>? = null,
+        private val useDefaultTags: Boolean = false,
     ) {
         fun clean(rawTitle: String): String {
             if (!enabled) return rawTitle
@@ -58,11 +124,8 @@ object TitleOptimizer {
             }
             val original = rawTitle.trim()
             if (original.isEmpty()) return rawTitle
-            var working = if (stripCountryPrefixes) {
-                CountryChannelFilter.stripLeadingCountryPrefix(original)
-            } else {
-                original
-            }
+            var working = if (useDefaultTags) trimDecorations(stripDefaultTags(original)) else original
+            if (stripCountryPrefixes) working = CountryChannelFilter.stripLeadingCountryPrefix(working)
             if (rules.isNotEmpty() && working.isNotEmpty()) {
                 var asciiUpper = toAsciiUpper(working)
                 var changed = false
@@ -87,7 +150,12 @@ object TitleOptimizer {
             } else if (working != original) {
                 working = postCleanSeparators(working)
             }
-            val result = working.ifBlank { original }
+            if (useDefaultTags && working != original) {
+                // Removing bracketed tags can expose another prefix, e.g. "[VIP] |US| ESPN".
+                working = trimDecorations(working)
+                if (stripCountryPrefixes) working = trimDecorations(CountryChannelFilter.stripLeadingCountryPrefix(working))
+            }
+            val result = if (working.any { it.isLetterOrDigit() }) working else original
             if (cacheLock != null && cleanedCache != null) {
                 synchronized(cacheLock) {
                     if (cleanedCache.size >= MAX_CLEANED_CACHE_ENTRIES) {
@@ -160,11 +228,12 @@ object TitleOptimizer {
         if (!config.enabled) {
             return Compiled(enabled = false, stripCountryPrefixes = false, rules = emptyList())
         }
-        val normalized = normalizeWords(config.words)
+        val defaults = config.words == DEFAULT_WORDS
+        val normalized = if (defaults) DEFAULT_WORDS else normalizeWords(config.words)
         val fingerprint = TitleOptimizerConfig(
             enabled = true,
             stripCountryPrefixes = config.stripCountryPrefixes,
-            words = normalized.map { it.lowercase() },
+            words = if (defaults) DEFAULT_WORDS else normalized.map { it.lowercase() },
         )
         synchronized(compileCacheLock) {
             if (cachedConfigKey == fingerprint) {
@@ -172,7 +241,7 @@ object TitleOptimizer {
             }
         }
         val compiledRules = ArrayList<CompiledRule>(normalized.size)
-        for (token in normalized) {
+        for (token in if (defaults) emptyList() else normalized) {
             // Only use the fast ASCII pre-filter anchor for pure-ASCII tokens so locale/Unicode
             // case folding (e.g., ß/SS, İ/i, accented chars) is never skipped by pre-filtering.
             val anchor = if (isPureAscii(token)) toAsciiUpper(token) else ""
@@ -197,6 +266,7 @@ object TitleOptimizer {
             rules = compiledRules,
             cacheLock = SynchronizedObject(),
             cleanedCache = HashMap(256),
+            useDefaultTags = defaults,
         )
         synchronized(compileCacheLock) {
             cachedConfigKey = fingerprint

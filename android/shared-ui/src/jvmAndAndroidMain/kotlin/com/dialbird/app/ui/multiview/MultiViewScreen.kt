@@ -552,6 +552,7 @@ fun MultiViewScreen(
                                 playbackEngine = viewModel.playbackEngine,
                                 tileIndex = i,
                                 channel = channel,
+                                displayTitle = viewModel.resolveDisplayChannelTitle(channel, state),
                                 isFocusedTile = mv.focusedTileIndex == i,
                                 isAudioPlaying = mv.audioPlayingTileIndex == i && i !in mv.tileErrors,
                                 pipPair = pipPair,

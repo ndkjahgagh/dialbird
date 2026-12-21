@@ -479,6 +479,22 @@ struct SettingsView: View {
                                 button: model.loc("settings_country_filter_choose_btn")
                             ) { showCountrySheet = true }
 
+                            if mods.iptvLive {
+                                Divider().overlay(theme.cardDivider)
+                                Toggle(model.loc("settings_title_optimizer_title"), isOn: Binding(
+                                    get: { st.titleOptimizerEnabled },
+                                    set: { model.store.setTitleOptimizerEnabled(enabled: $0) }
+                                ))
+                                .foregroundStyle(theme.textPrimary)
+                                if st.titleOptimizerEnabled {
+                                    Toggle(model.loc("settings_title_optimizer_strip_country_title"), isOn: Binding(
+                                        get: { st.titleOptimizerStripCountryPrefixes },
+                                        set: { model.store.setTitleOptimizerStripCountryPrefixes(strip: $0) }
+                                    ))
+                                    .foregroundStyle(theme.textPrimary)
+                                }
+                            }
+
                             if mods.iptvLive && !st.allEnabledChannels.isEmpty {
                                 Divider().overlay(theme.cardDivider)
 

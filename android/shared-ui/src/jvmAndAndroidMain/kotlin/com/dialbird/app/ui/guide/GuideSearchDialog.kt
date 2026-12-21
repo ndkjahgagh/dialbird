@@ -564,7 +564,8 @@ internal fun GuideProgramSearchDialog(
                             items(liveNowResults, key = { "gs_live_${it.channel.channelId}" }) { hit ->
                                 val ch = hit.channel
                                 val pref = channelPrefs[ch.channelId]
-                                val dispTitle = pref?.customTitle?.takeIf { it.isNotBlank() } ?: ch.title
+                                val dispTitle = pref?.customTitle?.takeIf { it.isNotBlank() }
+                                    ?: guideStore.resolveDisplayChannelTitle(ch, catalog)
                                 val numPrefix = ch.channelNumber?.let { "$it · " }.orEmpty()
                                 val qualityTag = channelQualityBadgeLabel(ch)
                                 val prog = hit.program
@@ -637,7 +638,8 @@ internal fun GuideProgramSearchDialog(
                             }
                             items(channelResults, key = { "gs_ch_${it.channelId}" }) { ch ->
                                 val pref = channelPrefs[ch.channelId]
-                                val dispTitle = pref?.customTitle?.takeIf { it.isNotBlank() } ?: ch.title
+                                val dispTitle = pref?.customTitle?.takeIf { it.isNotBlank() }
+                                    ?: guideStore.resolveDisplayChannelTitle(ch, catalog)
                                 val numPrefix = ch.channelNumber?.let { "$it · " }.orEmpty()
                                 val nowProg = EpgSelectionPolicy.selectCurrentAndNext(epgByChannelId[ch.channelId].orEmpty(), nowSec).first
                                 val rawGroupLabel = pref?.customGroup?.takeIf { it.isNotBlank() } ?: ch.bucket.ifBlank { ch.rawGroup }
@@ -744,6 +746,7 @@ internal fun GuideProgramSearchDialog(
                                 isRtl,
                             )
                             val id = "gs_${hit.channel.channelId}_${hit.program.startEpochSec}"
+                            val channelTitle = guideStore.resolveDisplayChannelTitle(hit.channel, catalog)
                             DialbirdDoubleRingCard(
                                 modifier = rowModifier(id),
                                 onFocused = { positions.focused(selectedTab, keys, id) },
@@ -758,7 +761,7 @@ internal fun GuideProgramSearchDialog(
                                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                             Text(
-                                                text = prog.title.ifBlank { hit.channel.title },
+                                                text = prog.title.ifBlank { channelTitle },
                                                 color = DialbirdWhite,
                                                 fontSize = 13.sp,
                                                 fontWeight = FontWeight.Bold,
@@ -773,7 +776,7 @@ internal fun GuideProgramSearchDialog(
                                             }
                                         }
                                         Text(
-                                            text = "${hit.channel.title} · $dayStr · $timeRange",
+                                            text = "$channelTitle · $dayStr · $timeRange",
                                             color = DialbirdTextMuted,
                                             fontSize = 11.sp,
                                             maxLines = 1,

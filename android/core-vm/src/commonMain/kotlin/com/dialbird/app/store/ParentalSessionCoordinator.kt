@@ -22,6 +22,7 @@ import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.app.vm.ProfileController
+import com.dialbird.app.vm.withProviderTitle
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.VodCatalogItem
@@ -79,6 +80,7 @@ internal class ParentalSessionCoordinator(
         } else {
             emptyMap()
         }
+        val checkCountry = !profile.countryFilterJson.isNullOrBlank()
         return { channel ->
             val customGroup = channelPrefs[channel.channelId]?.customGroup
             (!effRules.restricted || ParentalGate.allowsChannel(
@@ -86,7 +88,7 @@ internal class ParentalSessionCoordinator(
                 rules = effRules,
                 customGroup = customGroup,
             )) && (profilePredicate == null || profilePredicate.allows(
-                channel = channel,
+                channel = if (checkCountry) channel.withProviderTitle(store.resolveAuthoritativeChannel(channel)) else channel,
                 customGroup = customGroup,
                 sourceType = sourceTypeById[channel.sourceId],
             ))
@@ -111,7 +113,9 @@ internal class ParentalSessionCoordinator(
         }
         if (!profile.allowedGroupsJson.isNullOrBlank() || !profile.countryFilterJson.isNullOrBlank()) {
             val sourceType = store.uiStateHolder.value.sources.firstOrNull { it.id == channel.sourceId }?.sourceType
-            if (!ProfileController.allowsChannel(channel, profile, customGroup, sourceType)) return false
+            val forProfile = if (profile.countryFilterJson.isNullOrBlank()) channel
+                else channel.withProviderTitle(store.resolveAuthoritativeChannel(channel))
+            if (!ProfileController.allowsChannel(forProfile, profile, customGroup, sourceType)) return false
         }
         return true
     }

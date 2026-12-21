@@ -228,6 +228,7 @@ internal fun MultiViewGridTile(
     playbackEngine: PlaybackEngine,
     tileIndex: Int,
     channel: ChannelEntity,
+    displayTitle: String = channel.title,
     isFocusedTile: Boolean,
     isAudioPlaying: Boolean,
     pipPair: Boolean = false,
@@ -318,9 +319,9 @@ internal fun MultiViewGridTile(
                 }
             }
     }
-    val tileDesc = stringResource(Res.string.a11y_multiview_tile, tileIndex + 1, channel.title)
+    val tileDesc = stringResource(Res.string.a11y_multiview_tile, tileIndex + 1, displayTitle)
     val audioStateDesc = stringResource(if (isAudioPlaying) Res.string.multiview_audio_on else Res.string.multiview_muted)
-    val openFullscreenDesc = stringResource(Res.string.a11y_open_fullscreen, channel.title)
+    val openFullscreenDesc = stringResource(Res.string.a11y_open_fullscreen, displayTitle)
     Box(
         modifier = modifier
             .zIndex(if (dpadFocused) 1f else 0f)
@@ -490,7 +491,7 @@ internal fun MultiViewGridTile(
                     )
                 }
                 Text(
-                    text = channel.title,
+                    text = displayTitle,
                     modifier = Modifier.weight(1f),
                     color = when {
                         isAudioPlaying || isFocusedTile -> palette.overlayText

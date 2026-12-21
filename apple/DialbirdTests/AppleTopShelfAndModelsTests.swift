@@ -13,6 +13,37 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
     }
 
 
+    func testFailedOrEmptyGroupDiscoveryRequiresExplicitImportAllForASavedFilter() {
+        for phase in [SourceGroupPhase.failed, .empty] {
+            for filter in [#"["News"]"#, "invalid JSON"] {
+                var selection = GroupSelection()
+                XCTAssertTrue(phase.allowsImportAll(isDraft: false, includedGroupsJson: filter))
+                XCTAssertFalse(selection.canSave(in: phase, isDraft: false, includedGroupsJson: filter))
+                selection.importAll()
+                XCTAssertTrue(selection.selected.isEmpty)
+                XCTAssertTrue(selection.canSave(in: phase, isDraft: false, includedGroupsJson: filter))
+                XCTAssertFalse(selection.canSave(in: phase, isDraft: true, includedGroupsJson: filter))
+                XCTAssertFalse(selection.canSave(in: .loading, isDraft: false, includedGroupsJson: filter))
+            }
+            for filter: String? in [nil, "", "  ", "[]"] {
+                XCTAssertFalse(phase.allowsImportAll(isDraft: false, includedGroupsJson: filter))
+            }
+        }
+    }
+
+    func testGroupFilterNeverTreatsDeselectionAsImportAll() {
+        let news = GroupChoice("News")
+        var selection = GroupSelection(saved: [news], available: [news.id])
+        XCTAssertTrue(selection.canSave(in: .ready, isDraft: false, includedGroupsJson: #"["News"]"#))
+        XCTAssertFalse(selection.canSave(in: .failed, isDraft: false, includedGroupsJson: #"["News"]"#))
+        selection.toggle(news.id)
+        XCTAssertFalse(selection.canSave(in: .ready, isDraft: false, includedGroupsJson: #"["News"]"#))
+        selection.importAll()
+        XCTAssertTrue(selection.canSave(in: .ready, isDraft: true, includedGroupsJson: nil))
+        selection.toggle(news.id)
+        XCTAssertFalse(selection.importsAll)
+    }
+
     func testTopShelfDeepLinkEscaping() throws {
         // Channel ID containing colons inside catchup key must survive intact.
         let catchupUrl = try XCTUnwrap(TopShelfDeepLink.deepLinkUrl(forItemKey: "catchup:src1:ch:42:1700000000"))

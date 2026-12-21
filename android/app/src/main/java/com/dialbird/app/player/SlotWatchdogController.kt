@@ -165,6 +165,26 @@ internal class TileLivenessTracker {
     }
 }
 
+private const val HFR_RETRY_WINDOWS = 3
+
+/** Per-tile retry history survives observation gaps and same-stream player rebuilds. */
+internal class MultiViewHfrRecovery {
+    private var requiredWindows = HFR_RETRY_WINDOWS
+
+    fun shouldRetry(dropBursts: Int, measurement: SustainedFpsCollapseDetector.Measurement): Boolean {
+        if (dropBursts == 0) {
+            // A selector or the renderer can still hold the tile at 30 after we lift our cap.
+            if (measurement.sustainedHfr) requiredWindows = HFR_RETRY_WINDOWS
+            return false
+        }
+        if (measurement.stableWindows < requiredWindows) return false
+        // A new burst before sustained HFR means the previous trial failed. Require
+        // 24, 48, 96, 192, then at most 240 seconds of stable playback between trials.
+        requiredWindows = minOf(requiredWindows * 2, 30)
+        return true
+    }
+}
+
 /**
  * Measure disjoint intervals so a single burst of dropped frames cannot count as repeated
  * evidence. A stopped renderer belongs to VideoOutputGuard, not the low-cadence fallback.
@@ -179,8 +199,11 @@ internal class SustainedFpsCollapseDetector(
         val measuredFps: Float = 0f,
         val isDegradedCollapse: Boolean = false,
         val isRecovered: Boolean = false,
-        val canRetryFullRate: Boolean = false,
-    )
+        val stableWindows: Int = 0,
+        val sustainedHfr: Boolean = false,
+    ) {
+        val canRetryFullRate: Boolean get() = stableWindows >= HFR_RETRY_WINDOWS
+    }
 
     private var windowStartElapsedMs: Long = Long.MIN_VALUE
     private var windowStartRendered: Long = -1L
@@ -190,10 +213,12 @@ internal class SustainedFpsCollapseDetector(
     private var degradedMs = 0L
     private var healthyMs = 0L
     private var stableMs = 0L
+    private var stableHfrMs = 0L
 
     fun onDropBurst() {
         healthyMs = 0L
         stableMs = 0L
+        stableHfrMs = 0L
     }
 
     fun reset() {
@@ -242,14 +267,16 @@ internal class SustainedFpsCollapseDetector(
         val evidenceMs = minOf(elapsedMs, minWindowMs / 2L)
         degradedMs = if (collapsed) degradedMs + evidenceMs else 0L
         healthyMs = if (healthy) healthyMs + evidenceMs else 0L
-        // A forced HFR cap can mask a continuing overload. Give that protection a
-        // longer cooldown and only lift it after three windows of near-lossless output.
-        stableMs = if (healthy && droppedFps <= measuredFps * 0.02f) stableMs + evidenceMs else 0L
+        val stable = healthy && droppedFps <= measuredFps * 0.02f
+        stableMs = if (stable) stableMs + evidenceMs else 0L
+        // Allow sampling jitter on 48 Hz sources while excluding decimated output.
+        stableHfrMs = if (stable && measuredFps >= 45f) stableHfrMs + evidenceMs else 0L
         return Measurement(
             measuredFps = measuredFps,
             isDegradedCollapse = degradedMs >= minWindowMs,
             isRecovered = healthyMs >= minWindowMs,
-            canRetryFullRate = stableMs >= 3 * minWindowMs,
+            stableWindows = (stableMs / minWindowMs).toInt(),
+            sustainedHfr = stableHfrMs >= HFR_RETRY_WINDOWS * minWindowMs,
         )
     }
 }
@@ -539,10 +566,12 @@ internal object SlotWatchdogController {
                 } else if (fpsMeasurement.isRecovered) {
                     slot.degradedCompositionDetected = false
                     if (slot.isMultiViewMode) {
-                        val liftCap = fpsMeasurement.canRetryFullRate && slot.hfrDropBurstCount > 0
+                        val liftCap = slot.multiViewHfrRecovery.shouldRetry(slot.hfrDropBurstCount, fpsMeasurement)
                         if (liftCap) {
                             slot.hfrDropBurstCount = 0
                             slot.hfrDropBurstDetector.reset()
+                            // Only observations after the trial starts can prove it succeeded.
+                            slot.fpsCollapseDetector.reset()
                         }
                         slot.dropBurstForceDecimation = multiViewDropDecimation(
                             isPrimary = slot.isPrimaryOrFocusedMultiViewTile,

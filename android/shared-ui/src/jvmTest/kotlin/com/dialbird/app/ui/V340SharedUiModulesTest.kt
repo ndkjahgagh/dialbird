@@ -517,8 +517,9 @@ class V340SharedUiModulesTest {
             }
             onNodeWithText(expectedChannelsHeader).assertIsDisplayed()
             assertTrue(
-                onAllNodesWithText("ESPN HD", substring = true).fetchSemanticsNodes().size >= 2,
+                onAllNodesWithText("ESPN").fetchSemanticsNodes().size >= 2,
             )
+            onNodeWithText("ESPN HD").assertDoesNotExist()
 
             assertTrue(
                 createdStore.uiState.value.sources.single().lastSyncError.contains("Software caused connection abort"),

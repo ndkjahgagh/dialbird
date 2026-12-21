@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## Unreleased
+
+### Changed
+
+- Clean Up Channel Titles is on by default unless you saved a different preference. It removes common provider and quality tags such as VIP, 4K and 60 FPS from display names. Original playlist titles, custom names, channel IDs and guide links are preserved.
+- Smart filtering now applies within selected groups. If it would hide an entire selected group, Dialbird shows that group's original lineup.
+- Larger Xtream group selections use a single stream listing with local filtering. Rate limits stop the request sequence.
+
+### Fixed
+
+- You can clear a saved group selection with Import all even when the provider returns no groups or fails to load. TV focus returns to the editor after cancelling or correcting a validation error.
+- Complete automatic refreshes can clean up orphaned favorites, recents and channel settings. Filtered, incomplete and suspicious refreshes retain those records.
+- Android multiview waits longer between unsuccessful attempts to restore full frame rate.
+- Apple playback respects a pause during proxy setup and counts live stalls reported by AVPlayer.
+
 ## [3.6.2] - 2026-12-19 (`versionCode 362`)
 
 Comprehensive UI/UX, WCAG contrast, accessibility, playback, navigation, and cross-platform parity remediation resolving all **51 findings** (`9 P0`, `23 P1`, `17 P2`, `2 P3`) from the `v3.6.1` Cinema Glass UI/UX audit across Android, Android TV, Windows Desktop (MSIX `3.6.2.0`), Linux/macOS Desktop (`3.6.2`), DVR Agent, and Apple (`3.6.2` / `362`).

@@ -10,6 +10,7 @@ import com.dialbird.app.data.ingest.DispatcharrDvrClient
 import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.DvrHost
 import com.dialbird.app.vm.ProfileController
+import com.dialbird.app.vm.withProviderTitle
 import com.dialbird.app.vm.ToastController
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.DvrScheduleErrorReason
@@ -106,6 +107,7 @@ internal class DvrSharedContext(
         if (!ParentalGate.allowsChannel(channel, effRules, customGroup)) return false
         if (!host.allowsChannelWithPrefs(channel, effRules, state.channelPrefs, state.activeProfile)) return false
         val srcType = state.sources.firstOrNull { it.id == channel.sourceId }?.sourceType
-        return ProfileController.allowsChannel(channel, state.activeProfile, customGroup, srcType)
+        val forProfile = channel.withProviderTitle(host.resolveAuthoritativeChannel(channel))
+        return ProfileController.allowsChannel(forProfile, state.activeProfile, customGroup, srcType)
     }
 }

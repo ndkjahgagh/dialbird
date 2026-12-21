@@ -310,7 +310,7 @@ class SyncRepository(
                         // Block orphan pruning if a previously populated source shrank below 50% of its durable
                         // healthy baseline (protecting across consecutive short/empty syncs) OR churned >50% of
                         // its IDs in this sync (H06, D-H1, P1-SYNC-02).
-                        if (belowDurableBaseline || churnedFromPrev) {
+                        if (afterCount == 0 || belowDurableBaseline || churnedFromPrev) {
                             suppressOrphanPrune = true
                             if (persistedHealthy < durableBaseline) {
                                 effectiveGuideHealthStore.recordHealthyChannelCount(source.id, source.name, durableBaseline)
@@ -413,15 +413,23 @@ class SyncRepository(
 
             val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
             pruneExpiredEpgInBatches(nowSec - 14L * 86_400L)
-            // These deletes are global. A scoped sync cannot tell whether other sources are complete,
-            // and narrowing a playlist is reversible, including for temporarily disabled sources.
-            if (onlySourceIds == null && failCount == 0 && okCount > 0 && !suppressOrphanPrune &&
-                extraEpgScopePrefs?.getString(PREF_SOURCE_FILTER_DSL_JSON).isNullOrBlank() &&
-                db.playlistSourceDao().getAll().none { !it.includedGroupsJson.isNullOrBlank() }
+            // A scheduled refresh can cover the entire catalog. All three deletes are global,
+            // so check actual successful sources, including any disabled or newly added sources.
+            if (failCount == 0 && okCount > 0 && !suppressOrphanPrune &&
+                sources.all { it.includedGroupsJson.isNullOrBlank() } &&
+                extraEpgScopePrefs?.getString(PREF_SOURCE_FILTER_DSL_JSON).isNullOrBlank()
             ) {
-                db.favoriteDao().deleteOrphans()
-                db.recentChannelDao().deleteOrphans()
-                db.channelPrefDao().deleteOrphans()
+                db.runInWriteTransaction {
+                    val configured = db.playlistSourceDao().getAll()
+                    if (configured.size == pendingMetaUpdates.size && configured.all {
+                            it.enabled && it.id in pendingMetaUpdates && it.includedGroupsJson.isNullOrBlank()
+                        }
+                    ) {
+                        db.favoriteDao().deleteOrphans()
+                        db.recentChannelDao().deleteOrphans()
+                        db.channelPrefDao().deleteOrphans()
+                    }
+                }
             }
             if (okCount > 0 || failCount > 0) {
                 DialbirdDatabase.runWalMaintenance(db, truncate = true)
@@ -1045,13 +1053,15 @@ class SyncRepository(
                         try {
                             val names = xtreamClient.fetchLiveCategoryNames(secrets, ua, dnsIndex)
                             names.forEach { tally(it, countKnown = false) }
-                            // The category index cannot say whether streams with missing IDs exist.
-                            // Keep the option available without requesting all streams for counts.
-                            tally(SourceGroupFilter.UNGROUPED_LABEL, countKnown = false)
+                            // Missing category IDs are only known after an import. Avoid a full
+                            // provider download just to check for uncategorized streams.
+                            if (db.channelDao().hasUngroupedChannels(source.id)) {
+                                tally(SourceGroupFilter.UNGROUPED_LABEL, countKnown = false)
+                            }
                             lastGroupErr = null
                             break
                         } catch (e: Exception) {
-                            if (e is CancellationException) throw e
+                            if (e is CancellationException || e.message == "HTTP 429") throw e
                             lastGroupErr = e
                         }
                     }
@@ -1183,7 +1193,6 @@ class SyncRepository(
         return runCatching {
             val sType = SourceType.fromString(source.sourceType)
             val configuredMax = (secrets.configuredMaxConnections ?: source.maxConnections).coerceIn(1, ProviderQuota.DEVICE_LIMIT)
-            val primaryMapper = SmartChannelMapper.streamingMapper(source, nowSec, marketPrefs)
             val originalMapper = SmartChannelMapper.streamingMapper(
                 source.copy(classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name),
                 nowSec,
@@ -1197,6 +1206,10 @@ class SyncRepository(
             val allowedGroupKeys = parsedGroups.mapTo(LinkedHashSet()) {
                 SourceGroupFilter.normalizeKey(providerGroupLabel(it))
             }
+            // Choosing a group opts it into the lineup even if its market isn't recognized.
+            // The remaining Smart rules still apply to individual channels in that group.
+            val mappingSource = if (allowedGroupKeys.isEmpty()) source else source.copy(includeUnmatchedGroups = true)
+            val primaryMapper = SmartChannelMapper.streamingMapper(mappingSource, nowSec, marketPrefs)
             val rawFilterMap = extraEpgScopePrefs?.getString(PREF_SOURCE_FILTER_DSL_JSON)?.takeIf { it.isNotBlank() }?.let { raw ->
                 runCatching { kotlinx.serialization.json.Json.decodeFromString<Map<String, String>>(raw) }.getOrNull()
             }.orEmpty()

@@ -573,6 +573,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     var lastAppliedAfrKey: String? = nil
     var rateObserver: NSKeyValueObservation?
     var endObserver: NSObjectProtocol?
+    var stallObserver: NSObjectProtocol?
     var errorObserver: NSObjectProtocol?
     #if !os(tvOS)
     final class PipStateDelegate: NSObject, AVPictureInPictureControllerDelegate {
@@ -640,6 +641,11 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         defer { stateLock.unlock() }
         guard openGeneration == generation, playbackStarted || bufferPhase != .starting else { return }
         let wantsPlayback = currentConfig?.playWhenReady != false
+        // Live AVPlayer can pause on an empty buffer before the item reports a stall.
+        // Keep the playing edge armed until that signal or an explicit pause/seek.
+        if !playing && !buffering && wantsPlayback && backend == .avPlayer && currentConfig?.isLive == true {
+            return
+        }
         if bufferPhase == .playing && wantsPlayback && buffering && rebufferCount < Int32.max {
             rebufferCount += 1
         }
@@ -1112,7 +1118,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     override func play() {
         stateLock.lock()
         let activeBackend = backend
-        let speed = currentSpeed
+        let generation = openGeneration
         let lifecycle = mpvLifecycle
         // M09: keep currentConfig.playWhenReady synchronized with play() as well as pause().
         if let cfg = currentConfig {
@@ -1122,9 +1128,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         switch activeBackend {
         case .avPlayer:
             Self.runOnMainAsync { [weak self] in
-                guard let self else { return }
-                self.avPlayer?.playImmediately(atRate: speed)
-                self.updateNowPlayingInfo(isPlaying: true)
+                self?.applyAvPlaybackIntent(expectedGeneration: generation)
             }
         case .mpv:
             #if canImport(Libmpv) || canImport(MPVKit)
@@ -1146,6 +1150,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     override func pause() {
         stateLock.lock()
         let activeBackend = backend
+        let generation = openGeneration
+        if activeBackend == .avPlayer { bufferPhase = .starting }
         let lifecycle = mpvLifecycle
         // M09: keep currentConfig.playWhenReady synchronized with pause() so AVPlayer -> libmpv
         // Audio Boost handoff never restarts paused playback.
@@ -1156,8 +1162,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         switch activeBackend {
         case .avPlayer:
             Self.runOnMainAsync { [weak self] in
-                self?.avPlayer?.pause()
-                self?.updateNowPlayingInfo(isPlaying: false)
+                self?.applyAvPlaybackIntent(expectedGeneration: generation)
             }
         case .mpv:
             #if canImport(Libmpv) || canImport(MPVKit)
@@ -1895,6 +1900,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         rateObserver = nil
         let endObsToRemove = endObserver
         endObserver = nil
+        let stallObsToRemove = stallObserver
+        stallObserver = nil
         let errorObsToRemove = errorObserver
         errorObserver = nil
         let renderViewToClear = boundRenderView
@@ -1931,6 +1938,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             rateObsToInvalidate?.invalidate()
             if let endObsToRemove {
                 NotificationCenter.default.removeObserver(endObsToRemove)
+            }
+            if let stallObsToRemove {
+                NotificationCenter.default.removeObserver(stallObsToRemove)
             }
             if let errorObsToRemove {
                 NotificationCenter.default.removeObserver(errorObsToRemove)

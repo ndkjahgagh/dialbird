@@ -138,10 +138,11 @@ class ComposeUiSmokeTest {
             }
 
             waitUntil(timeoutMillis = 5_000) {
-                onAllNodesWithText("Example News HD", substring = true)
+                onAllNodesWithText("Example News")
                     .fetchSemanticsNodes().isNotEmpty()
             }
-            onAllNodesWithText("Example News HD", substring = true)[0].assertIsDisplayed()
+            onAllNodesWithText("Example News")[0].assertIsDisplayed()
+            onNodeWithText("Example News HD").assertDoesNotExist()
 
             createdStore.selectSection(NavSection.TV_GUIDE)
             setContent {

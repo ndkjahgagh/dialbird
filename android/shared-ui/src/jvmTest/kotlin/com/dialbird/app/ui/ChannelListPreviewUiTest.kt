@@ -173,11 +173,12 @@ class ChannelListPreviewUiTest {
             }
 
             waitUntil(timeoutMillis = 5_000) {
-                onAllNodes(hasText("Bravo News HD") and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
+                onAllNodes(hasText("Bravo News") and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
             }
 
             // First click starts inline mini-preview without opening fullscreen.
-            onNode(hasText("Bravo News HD") and hasClickAction()).performClick()
+            onNodeWithText("Bravo News HD").assertDoesNotExist()
+            onNode(hasText("Bravo News") and hasClickAction()).performClick()
             waitUntil(timeoutMillis = 5_000) { store.uiState.value.guidePreviewChannelId == "ch-2" }
             assertFalse(store.uiState.value.singlePlayer.isSinglePlayerOpen)
             onNodeWithText("Watch live").assertIsDisplayed()
@@ -190,12 +191,13 @@ class ChannelListPreviewUiTest {
             }
             assertNull(engine.slots.value[0])
 
-            onNode(hasText("Bravo News HD") and hasClickAction()).performClick()
+            onNode(hasText("Bravo News") and hasClickAction()).performClick()
             waitUntil(timeoutMillis = 5_000) { store.uiState.value.guidePreviewChannelId == "ch-2" }
 
-            onNode(hasText("Bravo News HD") and hasClickAction()).performClick()
+            onNode(hasText("Bravo News") and hasClickAction()).performClick()
             waitUntil(timeoutMillis = 5_000) { store.uiState.value.singlePlayer.isSinglePlayerOpen }
             assertEquals("ch-2", store.uiState.value.singlePlayer.activeChannelId)
+            assertEquals("Bravo News", store.uiState.value.singlePlayer.title)
         }
     }
 
@@ -423,12 +425,12 @@ class ChannelListPreviewUiTest {
             }
 
             waitUntil(timeoutMillis = 5_000) {
-                onAllNodes(hasText("Bravo News HD") and isFocusable()).fetchSemanticsNodes().isNotEmpty()
+                onAllNodes(hasText("Bravo News") and isFocusable()).fetchSemanticsNodes().isNotEmpty()
             }
 
-            onNode(hasText("Bravo News HD") and isFocusable()).requestFocus()
+            onNode(hasText("Bravo News") and isFocusable()).requestFocus()
             waitForIdle()
-            onNode(hasText("Bravo News HD") and isFocusable()).performKeyInput { pressKey(Key.Enter) }
+            onNode(hasText("Bravo News") and isFocusable()).performKeyInput { pressKey(Key.Enter) }
             waitUntil(timeoutMillis = 5_000) {
                 store.uiState.value.guidePreviewChannelId == "ch-2" && engine.slots.value[0]?.channelId == "ch-2"
             }
@@ -445,7 +447,7 @@ class ChannelListPreviewUiTest {
             }
             waitForIdle()
             assertNull(engine.slots.value[0])
-            onNode(hasText("Bravo News HD") and isFocusable()).assertIsFocused()
+            onNode(hasText("Bravo News") and isFocusable()).assertIsFocused()
         }
     }
 
@@ -476,12 +478,12 @@ class ChannelListPreviewUiTest {
             }
 
             waitUntil(timeoutMillis = 5_000) {
-                onAllNodes(hasText("Bravo News HD") and isFocusable()).fetchSemanticsNodes().isNotEmpty()
+                onAllNodes(hasText("Bravo News") and isFocusable()).fetchSemanticsNodes().isNotEmpty()
             }
 
-            onNode(hasText("Bravo News HD") and isFocusable()).requestFocus()
+            onNode(hasText("Bravo News") and isFocusable()).requestFocus()
             waitForIdle()
-            onNode(hasText("Bravo News HD") and isFocusable()).performKeyInput { pressKey(Key.Enter) }
+            onNode(hasText("Bravo News") and isFocusable()).performKeyInput { pressKey(Key.Enter) }
             waitUntil(timeoutMillis = 5_000) {
                 store.uiState.value.guidePreviewChannelId == "ch-2" && engine.slots.value[0]?.channelId == "ch-2"
             }
@@ -498,7 +500,7 @@ class ChannelListPreviewUiTest {
             }
             waitForIdle()
             assertNull(engine.slots.value[0])
-            onNode(hasText("Bravo News HD") and isFocusable()).assertIsFocused()
+            onNode(hasText("Bravo News") and isFocusable()).assertIsFocused()
         }
     }
 }

@@ -218,7 +218,6 @@ extension ApplePlayerSlotHandle {
         let volSnapshot = currentVolume
         let gainSnapshot = currentAudioGainPercent
         let aspectSnapshot = currentAspectMode
-        let speedSnapshot = currentSpeed
         stateLock.unlock()
         engine?.updateSlotEngineBackend(slotId: slotId, backendName: "AVPlayer")
 
@@ -299,6 +298,17 @@ extension ApplePlayerSlotHandle {
             guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
             self.engine?.notifyStreamEnded(slotId: self.slotId)
         }
+        let newStallObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { [weak self] note in
+            guard let self, self.isCurrentGeneration(expectedGeneration),
+                  let stalledItem = note.object as? AVPlayerItem,
+                  self.currentAvPlayerRef()?.currentItem === stalledItem else { return }
+            // Share the waiting-state edge so a notification and KVO count only once.
+            self.observeBufferState(generation: expectedGeneration, playing: false, buffering: true)
+        }
         let newErrorObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime,
             object: item,
@@ -318,6 +328,7 @@ extension ApplePlayerSlotHandle {
             newTracksObserver.invalidate()
             newRateObserver.invalidate()
             NotificationCenter.default.removeObserver(newEndObserver)
+            NotificationCenter.default.removeObserver(newStallObserver)
             NotificationCenter.default.removeObserver(newErrorObserver)
             if reusedPlayer == nil {
                 player.pause()
@@ -331,12 +342,14 @@ extension ApplePlayerSlotHandle {
         lastAvPresentationSize = .zero
         rateObserver = newRateObserver
         endObserver = newEndObserver
+        stallObserver = newStallObserver
         errorObserver = newErrorObserver
         avPlayer = player
+        let pauseBeforeReplace = currentConfig?.playWhenReady != true
         stateLock.unlock()
 
         if reusedPlayer != nil {
-            if !config.playWhenReady {
+            if pauseBeforeReplace {
                 player.pause()
             }
             player.replaceCurrentItem(with: item)
@@ -357,10 +370,27 @@ extension ApplePlayerSlotHandle {
             let t = CMTime(seconds: Double(startMs) / 1000.0, preferredTimescale: 1000)
             player.seek(to: t)
         }
-        if config.playWhenReady {
-            player.playImmediately(atRate: speedSnapshot)
+        applyAvPlaybackIntent(expectedGeneration: expectedGeneration)
+    }
+
+    // Proxy registration and queued transport commands can outlive the original play/pause intent.
+    func applyAvPlaybackIntent(expectedGeneration: UInt64) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        stateLock.lock()
+        guard openGeneration == expectedGeneration, backend == .avPlayer, let player = avPlayer,
+              let shouldPlay = currentConfig?.playWhenReady else {
+            stateLock.unlock()
+            return
         }
-        updateNowPlayingInfo(isPlaying: config.playWhenReady)
+        let speed = currentSpeed
+        stateLock.unlock()
+        if shouldPlay {
+            player.playImmediately(atRate: speed)
+        } else {
+            player.pause()
+        }
+        guard isCurrentGeneration(expectedGeneration) else { return }
+        updateNowPlayingInfo(isPlaying: shouldPlay)
     }
 
     private func handleAvItemStatusChange(_ item: AVPlayerItem, expectedGeneration: UInt64) {
