@@ -1410,12 +1410,13 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         val redactedUrl = redactArchiveSampleUrl(sampleReq.url, sourceIdKey, secrets)
         return try {
             val skipHead = HeadUnsupportedCache.shared.isHeadUnsupported(sourceIdKey, sampleReq.url)
-            var resp = if (skipHead) {
-                httpClient.executeRawAsync(
+            // Some archives ignore Range. Inspect headers without buffering media.
+            suspend fun probe(head: Boolean): Pair<Int, String?> {
+                val response = httpClient.openRawStreamAsync(
                     HttpRequestSpec(
                         url = sampleReq.url,
-                        method = "GET",
-                        headers = sampleReq.headers + ("Range" to "bytes=0-0"),
+                        method = if (head) "HEAD" else "GET",
+                        headers = if (head) sampleReq.headers else sampleReq.headers + ("Range" to "bytes=0-0"),
                         userAgent = sampleReq.userAgent,
                         allowPrivateLan = sampleReq.allowPrivateLan,
                         connectTimeoutMs = 6_000L,
@@ -1425,40 +1426,18 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                         registerWithSyncRequests = false,
                     ),
                 )
-            } else {
-                httpClient.executeRawAsync(
-                    HttpRequestSpec(
-                        url = sampleReq.url,
-                        method = "HEAD",
-                        headers = sampleReq.headers,
-                        userAgent = sampleReq.userAgent,
-                        allowPrivateLan = sampleReq.allowPrivateLan,
-                        connectTimeoutMs = 6_000L,
-                        readTimeoutMs = 8_000L,
-                        callTimeoutMs = 10_000L,
-                        maxResponseBytes = 64L * 1024L,
-                        registerWithSyncRequests = false,
-                    ),
-                )
+                return try {
+                    response.code to response.contentType
+                } finally {
+                    response.close()
+                }
             }
-            if (!skipHead && (resp.code == 405 || resp.code == 501)) {
+            val first = probe(head = !skipHead)
+            val (code, type) = if (!skipHead && (first.first == 405 || first.first == 501)) {
                 HeadUnsupportedCache.shared.recordHeadUnsupported(sourceIdKey, sampleReq.url)
-                resp = httpClient.executeRawAsync(
-                    HttpRequestSpec(
-                        url = sampleReq.url,
-                        method = "GET",
-                        headers = sampleReq.headers + ("Range" to "bytes=0-0"),
-                        userAgent = sampleReq.userAgent,
-                        allowPrivateLan = sampleReq.allowPrivateLan,
-                        connectTimeoutMs = 6_000L,
-                        readTimeoutMs = 8_000L,
-                        callTimeoutMs = 10_000L,
-                        maxResponseBytes = 64L * 1024L,
-                        registerWithSyncRequests = false,
-                    ),
-                )
-            }
-            val reachable = resp.code in 200..299 || resp.code == 206
+                probe(head = false)
+            } else first
+            val reachable = code in 200..299
             CatchupDiagnosticReport(
                 channelId = channel.channelId,
                 hasCatchupFlag = true,
@@ -1469,9 +1448,9 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 urlConstructed = true,
                 probeAttempted = true,
                 probeReachable = reachable,
-                httpStatusCode = resp.code,
-                contentType = resp.contentType,
-                detail = if (reachable) "Archive endpoint reachable (HTTP ${resp.code})" else "Archive probe returned HTTP ${resp.code}",
+                httpStatusCode = code,
+                contentType = type,
+                detail = if (reachable) "Archive endpoint reachable (HTTP $code)" else "Archive probe returned HTTP $code",
             )
         } catch (c: CancellationException) {
             throw c
