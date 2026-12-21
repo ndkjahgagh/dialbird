@@ -359,13 +359,13 @@ private fun formatDarwinNetworkError(err: NSError): DarwinNetworkIOException {
     )
 }
 
-private data class GuardedResponseMeta(
+internal data class GuardedResponseMeta(
     val statusCode: Int,
     val headers: Map<String, List<String>>,
     val contentLength: Long,
 )
 
-private sealed interface HeaderOutcome {
+internal sealed interface HeaderOutcome {
     data class Ok(val meta: GuardedResponseMeta) : HeaderOutcome
     data class Err(val error: IOException) : HeaderOutcome
 }
@@ -394,9 +394,15 @@ object ApplePinnedHttpBridge {
         provider.value?.createRoute(host, port, addresses)
 }
 
-private class GuardedTaskContext(private val route: ApplePinnedHttpRoute) {
+internal class GuardedTaskContext(private val route: ApplePinnedHttpRoute) {
+    // Preserve response, data and completion order per hop without serializing unrelated streams.
+    val delegateQueue = NSOperationQueue().apply {
+        maxConcurrentOperationCount = 1
+        name = "com.dialbird.apple.http.transport"
+    }
     val headersDeferred = CompletableDeferred<HeaderOutcome>()
-    val completionDeferred = CompletableDeferred<IOException?>()
+    // The channel's close cause is the terminal result. A reader must never wait for
+    // another delegate callback after cancelFromCaller() invalidates the session.
     val dataQueue = Channel<ByteArray>(capacity = Channel.UNLIMITED)
 
     private val lock = SynchronizedObject()
@@ -417,6 +423,12 @@ private class GuardedTaskContext(private val route: ApplePinnedHttpRoute) {
         synchronized(lock) {
             sessionRef = session
             taskRef = task
+        }
+    }
+
+    fun start() {
+        synchronized(lock) {
+            if (!closedByCaller) taskRef?.resume()
         }
     }
 
@@ -453,6 +465,7 @@ private class GuardedTaskContext(private val route: ApplePinnedHttpRoute) {
 
     fun complete(transportError: IOException?) {
         synchronized(lock) {
+            if (closedByCaller) return
             sessionRef = null
             taskRef = null
         }
@@ -460,7 +473,6 @@ private class GuardedTaskContext(private val route: ApplePinnedHttpRoute) {
             failHeaders(transportError ?: IOException("Connection closed before HTTP headers"))
         }
         dataQueue.close(transportError)
-        completionDeferred.complete(transportError)
         closeRouteOnce()
     }
 
@@ -474,8 +486,9 @@ private class GuardedTaskContext(private val route: ApplePinnedHttpRoute) {
             taskRef = null
             s to t
         }
-        dataQueue.close()
-        failHeaders(IOException("Cancelled"))
+        val cancellation = CancellationException("HTTP request cancelled")
+        dataQueue.cancel(cancellation)
+        headersDeferred.cancel(cancellation)
         taskToCancel?.cancel()
         sessionToCancel?.invalidateAndCancel()
         closeRouteOnce()
@@ -561,11 +574,6 @@ private object GuardedAppleHttpTransport {
         }
     }
 
-    private val delegateQueue: NSOperationQueue = NSOperationQueue().apply {
-        maxConcurrentOperationCount = 4
-        name = "com.dialbird.apple.http.transport"
-    }
-
     @OptIn(ExperimentalForeignApi::class)
     suspend fun openHop(
         originUrl: ParsedHttpUrl,
@@ -626,7 +634,7 @@ private object GuardedAppleHttpTransport {
         // Keep the origin URL for platform TLS verification, SNI and Host. Each
         // connection in this session is made by the route to a vetted address.
         val ctx = GuardedTaskContext(route)
-        val session = NSURLSession.sessionWithConfiguration(cfg, delegate = delegate(ctx), delegateQueue = delegateQueue)
+        val session = NSURLSession.sessionWithConfiguration(cfg, delegate = delegate(ctx), delegateQueue = ctx.delegateQueue)
         val task = session.dataTaskWithRequest(req)
         ctx.attachSessionAndTask(session, task)
         val cancelHook = SyncCancelHandle { ctx.cancelFromCaller() }
@@ -636,7 +644,7 @@ private object GuardedAppleHttpTransport {
             ctx.cancelFromCaller()
             throw t
         }
-        task.resume()
+        ctx.start()
         val headerWaitTimeoutMs = minOf(callTimeoutMs, maxOf(readTimeoutMs, 240_000L))
         val outcome = try {
             withTimeoutOrNull(headerWaitTimeoutMs) {
@@ -714,14 +722,10 @@ private class GuardedChannelOkioSource(
                 continue
             }
             if (nonBlocking.isClosed) {
-
-                if (stagingBuffer.size > 0L) break
                 val err = nonBlocking.exceptionOrNull()
-                    ?: runCatching { runBlocking { opened.ctx.completionDeferred.await() } }.getOrNull()
-
-                if (err != null) {
-                    throw (err as? IOException ?: IOException(err.message ?: "HTTP stream read error", err))
-                }
+                if (err is CancellationException) throw err
+                if (stagingBuffer.size > 0L) break
+                if (err != null) throw err
                 return -1L
             }
             if (stagingBuffer.size > 0L) break
@@ -734,7 +738,7 @@ private class GuardedChannelOkioSource(
                 }
             } catch (t: CancellationException) {
                 opened.close()
-                throw IOException("Cancelled", t)
+                throw t
             } ?: run {
                 opened.close()
                 throw IOException("HTTP stream read timed out (${effectiveReadTimeout}ms)")
@@ -744,17 +748,7 @@ private class GuardedChannelOkioSource(
                 stagingBuffer.write(chunk)
                 opened.ctx.onBytesConsumed(chunk.size.toLong())
             } else {
-
-                val err = awaited.exceptionOrNull()
-                    ?: runCatching {
-                        runBlocking {
-                            withTimeoutOrNull(effectiveReadTimeout) { opened.ctx.completionDeferred.await() }
-                        }
-                    }.getOrNull()
-
-                if (err != null) {
-                    throw (err as? IOException ?: IOException(err.message ?: "HTTP stream read error", err))
-                }
+                awaited.exceptionOrNull()?.let { throw it }
                 return -1L
             }
         }
@@ -1046,19 +1040,10 @@ actual class IptvHttpClient actual constructor() {
                 buffer.write(chunk)
                 opened.ctx.onBytesConsumed(chunk.size.toLong())
             } else {
-
-                val channelErr = received.exceptionOrNull()
-                if (channelErr != null) {
-                    throw (channelErr as? IOException ?: IOException(channelErr.message ?: "HTTP read failed", channelErr))
-                }
+                received.exceptionOrNull()?.let { throw it }
                 break
             }
         }
-        val completionErr = withTimeoutOrNull(effectiveReadTimeout) {
-            opened.ctx.completionDeferred.await()
-        }
-
-        if (completionErr != null) throw completionErr
         return buffer.readByteArray()
     }
 
@@ -1229,7 +1214,6 @@ actual class IptvHttpClient actual constructor() {
                     return OpenedStream(ctx, meta, currentUrl, syncReqs, liveHook, readTimeoutMs)
                 }
                 ctx.cancelFromCaller()
-                runCatching { withTimeoutOrNull(250L) { ctx.completionDeferred.await() } }
                 syncReqs?.unregisterCancel(liveHook)
 
                 if (hops >= IptvHttpSecurity.MAX_REDIRECTS) {

@@ -66,7 +66,7 @@ internal class ProxyHttpServer(
     )
 
     private val closed = AtomicBoolean(false)
-    private val started = AtomicBoolean(false)
+    private var started = false
     private val serverSocket: ServerSocket = serverSocketFactory?.invoke()
         ?: ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
     private val activeClientSockets = ConcurrentHashMap.newKeySet<Socket>()
@@ -143,9 +143,11 @@ internal class ProxyHttpServer(
     val activeClientSocketCount: Int get() = activeClientSockets.size
     val isClosed: Boolean get() = closed.get()
 
+    @Synchronized
     fun start() {
-        if (!started.compareAndSet(false, true)) return
+        if (closed.get() || started) return
         acceptExecutor.execute { acceptLoop() }
+        started = true
     }
 
     /** Closes idle keep-alive sockets whose last request served [sessionId] so their workers exit promptly. */
@@ -420,15 +422,14 @@ internal class ProxyHttpServer(
         )
     }
 
+    @Synchronized
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         runCatching { serverSocket.close() }
         idleKeepAliveSockets.clear()
-        val openSockets = activeClientSockets.toList()
-        activeClientSockets.clear()
-        for (sock in openSockets) {
-            runCatching { sock.close() }
-        }
+        // Iterate the concurrent set directly. A worker can remove the last client between
+        // toList() checking size == 1 and calling next(). Late accepts close themselves.
+        for (socket in activeClientSockets) untrackAndCloseSocket(socket)
         acceptExecutor.shutdownNow()
         workerExecutor.shutdownNow()
         rejectCloserExecutor.shutdownNow()
