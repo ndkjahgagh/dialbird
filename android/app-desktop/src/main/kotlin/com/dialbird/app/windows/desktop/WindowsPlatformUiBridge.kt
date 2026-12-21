@@ -296,6 +296,7 @@ class WindowsPlatformUiBridge(
         preferenceWriter.close()
     }
 
+    override val recordingRequiresAwakeHost: Boolean = Platform.isLinux() || Platform.isMac()
     override val versionName: String = DialbirdBuildConstants.VERSION_NAME
 
     @Volatile

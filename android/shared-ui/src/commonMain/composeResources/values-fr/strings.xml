@@ -697,6 +697,7 @@
     <string name="settings_step_plus_30m">+30m</string>
     <string name="settings_step_plus_1h">+1h</string>
     <string name="settings_dvr_title">Enregistrements &amp; stockage DVR</string>
+    <string name="settings_dvr_awake_host">Gardez cet ordinateur éveillé jusqu’au début de l’enregistrement. Les enregistrements programmés ne peuvent pas le sortir de veille.</string>
     <string name="settings_dvr_subtitle">Choisissez l'emplacement des captures DVR et configurez les marges avant et de prolongation sportive.</string>
     <string name="settings_dvr_storage_external">Stockage : Dossier externe (SAF) · %1$s</string>
     <string name="settings_dvr_selected_folder_fallback">Dossier sélectionné</string>

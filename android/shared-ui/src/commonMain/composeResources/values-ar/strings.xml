@@ -789,6 +789,7 @@
     <string name="settings_step_plus_30m">⁦+30⁩ د</string>
     <string name="settings_step_plus_1h">⁦+1⁩ س</string>
     <string name="settings_dvr_title">التسجيلات وتخزين DVR</string>
+    <string name="settings_dvr_awake_host">أبقِ هذا الكمبيوتر قيد التشغيل حتى يبدأ التسجيل. لا تستطيع التسجيلات المجدولة إيقاظه من وضع السكون.</string>
     <string name="settings_dvr_subtitle">اختر مكان حفظ تسجيلات DVR واضبط البدء المبكر وتمديد الوقت الإضافي للرياضة.</string>
     <string name="settings_dvr_storage_external">التخزين: مجلد خارجي (SAF) · %1$s</string>
     <string name="settings_dvr_selected_folder_fallback">المجلد المحدد</string>

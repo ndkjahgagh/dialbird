@@ -201,6 +201,9 @@ interface PlatformArtworkHost {
 }
 
 interface PlatformUiBridge {
+    /** The host scheduler cannot resume a sleeping computer for a future capture. */
+    val recordingRequiresAwakeHost: Boolean get() = false
+
     /** Fresh app-owned local file, within the platform player's allowed roots. */
     fun createDemoClipFile(): java.io.File? = null
 

@@ -697,6 +697,7 @@
     <string name="settings_step_plus_30m">+30m</string>
     <string name="settings_step_plus_1h">+1h</string>
     <string name="settings_dvr_title">Gravações e armazenamento DVR</string>
+    <string name="settings_dvr_awake_host">Mantenha o computador ativo até a gravação começar. As gravações agendadas não podem tirá-lo do modo de suspensão.</string>
     <string name="settings_dvr_subtitle">Escolha onde salvar as gravações DVR e configure a margem inicial e a margem extra para prorrogações esportivas.</string>
     <string name="settings_dvr_storage_external">Armazenamento: Pasta externa (SAF) · %1$s</string>
     <string name="settings_dvr_selected_folder_fallback">Pasta selecionada</string>

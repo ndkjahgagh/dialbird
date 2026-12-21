@@ -697,6 +697,7 @@
     <string name="settings_step_plus_30m">+30 मि.</string>
     <string name="settings_step_plus_1h">+1 घंटा</string>
     <string name="settings_dvr_title">रिकॉर्डिंग और DVR स्टोरेज</string>
+    <string name="settings_dvr_awake_host">रिकॉर्डिंग शुरू होने तक कंप्यूटर को स्लीप मोड में न जाने दें। शेड्यूल की गई रिकॉर्डिंग उसे जगा नहीं सकती।</string>
     <string name="settings_dvr_subtitle">चुनें कि DVR कैप्चर कहाँ सहेजे जाएँ और प्री-पैडिंग तथा खेल ओवरटाइम पोस्ट-पैडिंग कॉन्फ़िगर करें।</string>
     <string name="settings_dvr_storage_external">स्टोरेज: बाहरी फ़ोल्डर (SAF) · %1$s</string>
     <string name="settings_dvr_selected_folder_fallback">चयनित फ़ोल्डर</string>

@@ -697,6 +697,7 @@
     <string name="settings_step_plus_30m">+30m</string>
     <string name="settings_step_plus_1h">+1h</string>
     <string name="settings_dvr_title">Grabaciones y almacenamiento DVR</string>
+    <string name="settings_dvr_awake_host">Mantén este equipo despierto hasta que empiece la grabación. Las grabaciones programadas no pueden reactivarlo.</string>
     <string name="settings_dvr_subtitle">Elige dónde se guardan las grabaciones DVR y configura el margen inicial y el margen extra para deportes.</string>
     <string name="settings_dvr_storage_external">Almacenamiento: Carpeta externa (SAF) · %1$s</string>
     <string name="settings_dvr_selected_folder_fallback">Carpeta seleccionada</string>

@@ -713,6 +713,7 @@
     <string name="settings_step_plus_30m">+30m</string>
     <string name="settings_step_plus_1h">+1h</string>
     <string name="settings_dvr_title">Recordings &amp; DVR Storage</string>
+    <string name="settings_dvr_awake_host">Keep this computer awake until recording starts. Scheduled recordings cannot wake it from sleep.</string>
     <string name="settings_dvr_subtitle">Choose where DVR captures are stored and configure pre-padding and sports overtime post-padding.</string>
     <string name="settings_dvr_storage_external">Storage: External Folder (SAF) · %1$s</string>
     <string name="settings_dvr_selected_folder_fallback">Selected folder</string>

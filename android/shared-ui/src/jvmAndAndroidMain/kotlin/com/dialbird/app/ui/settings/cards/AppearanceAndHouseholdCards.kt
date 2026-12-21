@@ -311,7 +311,10 @@ internal fun DvrSettingsCard(
     val isExternal = !state.dvrSafTreeUri.isNullOrBlank()
     SettingsCard(
         title = stringResource(Res.string.settings_dvr_title),
-        subtitle = stringResource(Res.string.settings_dvr_subtitle),
+        subtitle = stringResource(Res.string.settings_dvr_subtitle) +
+            if (com.dialbird.app.ui.LocalDialbirdPlatformUi.current.recordingRequiresAwakeHost) {
+                " " + stringResource(Res.string.settings_dvr_awake_host)
+            } else "",
         modifier = cardModifier,
     ) {
         OptionChipGroup(

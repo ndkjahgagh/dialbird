@@ -674,6 +674,7 @@
     <string name="settings_step_plus_30m">+30分</string>
     <string name="settings_step_plus_1h">+1小时</string>
     <string name="settings_dvr_title">录制与 DVR 存储</string>
+    <string name="settings_dvr_awake_host">录制开始前，请保持电脑唤醒。定时录制无法从睡眠状态唤醒电脑。</string>
     <string name="settings_dvr_subtitle">选择 DVR 录制文件的存储位置，并设置提前录制和体育加时延长缓冲。</string>
     <string name="settings_dvr_storage_external">存储位置：外部文件夹 (SAF) · %1$s</string>
     <string name="settings_dvr_selected_folder_fallback">已选文件夹</string>
