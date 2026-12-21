@@ -1227,6 +1227,7 @@ class DialbirdStore(
     fun deleteExtraEpgSource(id: String) = sync.deleteExtraEpgSource(id)
     fun syncExtraEpgSourcesNow() = sync.syncExtraEpgSourcesNow()
     fun syncEpgOnlyNow() = sync.syncEpgOnlyNow()
+    fun retryGuideForSource(id: String) = sync.retryGuideForSource(id)
     fun setSourceCatchupOffsetMinutes(sourceId: String, offsetMinutes: Int) =
         sync.setSourceCatchupOffsetMinutes(sourceId, offsetMinutes)
     fun syncAllSources() = sync.syncAllSources()

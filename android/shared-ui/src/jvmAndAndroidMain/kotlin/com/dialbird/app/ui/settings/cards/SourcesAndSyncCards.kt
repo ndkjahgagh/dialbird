@@ -199,7 +199,7 @@ internal fun SourcesSettingsCard(
                             deleteFocusRequester = focusRestore.rememberRequester(srcDelKey),
                             onToggleEnabled = { en -> viewModel.toggleSourceEnabled(src, en) },
                             onSync = { viewModel.syncSingleSource(src.id) },
-                            onRetryGuide = { viewModel.syncEpgOnlyNow() },
+                            onRetryGuide = { viewModel.retryGuideForSource(src.id) },
                             onEdit = {
                                 onOpenSourceEditor(SourceEditorTarget(src, SourceType.fromString(src.sourceType)), srcEditKey)
                             },

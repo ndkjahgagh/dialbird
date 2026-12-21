@@ -845,6 +845,11 @@ class SourceSyncController(
         }
     }
 
+    fun retryGuideForSource(id: String) {
+        if (id.isBlank() || ui.value.isMutationRestricted) return
+        syncDueSources(LaunchSyncPlan(LaunchSyncAction.EPG_ONLY, setOf(id), emptySet()))
+    }
+
     fun syncEpgOnlyNow() {
         cancelPendingLaunchSync()
         if (syncJob?.isActive == true) return
