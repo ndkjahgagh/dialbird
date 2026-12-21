@@ -189,6 +189,21 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
         )
     }
 
+    // The list's scheduled refresh sleeps until the next program boundary. A
+    // playing snapshot can reach EOF or be stopped well before its planned end.
+    val activeServerRow = playingServer?.latestRecording(state.dispatcharrRecordings)
+    val growingSession = playingServer?.takeIf {
+        hasDispatcharrSources && !replaysLocked && activeServerRow?.status == DispatcharrRecordingStatus.RECORDING
+    }
+    PlatformRepeatWhileStarted(key1 = growingSession, key2 = owner) {
+        val session = growingSession ?: return@PlatformRepeatWhileStarted
+        while (true) {
+            delay(15_000L)
+            if (!viewModel.dvr.isDispatcharrPlaybackCurrent(session)) break
+            viewModel.refreshDispatcharrDvr(silent = true)
+        }
+    }
+
     val listState = rememberLazyListState()
     val playedCardFocus = remember { FocusRequester() }
     val channelsById by produceState(
@@ -688,7 +703,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
         )
     }
     playingServer?.takeUnless { replaysLocked }?.let { session ->
-        val serverRec = session.recording
+        val serverRec = activeServerRow ?: session.recording
         val (uri, headers, originBase) = session.media
         val syntheticItem = remember(serverRec) {
             Recording(

@@ -4,6 +4,9 @@ import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SmbDvrSecretStore
 import com.dialbird.app.data.windows.WindowsPlatformPaths
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -96,6 +99,89 @@ class SavedRecordingPlayerHardeningTest {
     }
 
     // ---------------------------------------------------------------- VP1-DSK-14: non-blocking handlePartEnded, concurrency & shared proxy
+
+    @Test
+    fun growingHttpSnapshotReopensAfterAuthenticatedHeadShowsNewMedia() =
+        exerciseHttpEof(grows = true, rangeOnly = false)
+
+    @Test
+    fun rangeOnlyArchiveReopensUsingTotalLengthInsteadOfOneBytePayload() =
+        exerciseHttpEof(grows = true, rangeOnly = true)
+
+    @Test
+    fun finalizedHttpSnapshotWithoutNewMediaLeavesBufferingAndEnds() =
+        exerciseHttpEof(grows = false, rangeOnly = false)
+
+    private fun exerciseHttpEof(grows: Boolean, rangeOnly: Boolean) {
+        val dir = Files.createTempDirectory("dialbird-http-snapshot-").toFile()
+        val upstream = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val measured = AtomicInteger()
+        val recording = java.util.concurrent.atomic.AtomicBoolean(true)
+        upstream.createContext("/recording.ts") { exchange ->
+            exchange.use {
+                if (it.requestHeaders.getFirst("X-Fixture") != "authorized") {
+                    it.sendResponseHeaders(401, -1L)
+                    return@use
+                }
+                val head = it.requestMethod == "HEAD"
+                if (head && rangeOnly) {
+                    it.sendResponseHeaders(405, -1L)
+                    return@use
+                }
+                if (!head && it.requestHeaders.getFirst("Range") != "bytes=0-0") {
+                    it.sendResponseHeaders(400, -1L)
+                    return@use
+                }
+                val sample = measured.incrementAndGet()
+                if (!grows && sample > 1) recording.set(false)
+                val length = if (grows && sample > 1) 2_000_000L else 1_000_000L
+                it.responseHeaders.set("Content-Type", "video/mp2t")
+                if (head) {
+                    it.responseHeaders.set("Content-Length", length.toString())
+                    it.sendResponseHeaders(200, -1L)
+                } else {
+                    it.responseHeaders.set("Content-Range", "bytes 0-0/$length")
+                    it.sendResponseHeaders(206, 1L)
+                    it.responseBody.use { body -> body.write(0x47) }
+                }
+            }
+        }
+        upstream.start()
+        val origin = "http://127.0.0.1:" + upstream.address.port
+        val reopened = CountDownLatch(1)
+        val player = WindowsSavedRecordingPlayer(
+            paths = WindowsPlatformPaths.detect(dir).ensureDirectories(),
+            smbSecretStore = FakeSmbSecretStore(),
+            smbRelativePath = "",
+            expectedTargetId = "",
+            isGrowingProvider = recording::get,
+            httpHeaders = mapOf("X-Fixture" to "authorized"),
+            allowedHttpOriginBaseUrl = origin,
+            sharedPrefs = InMemoryPreferencesStore(),
+        )
+        player.engine.nativeInitHookForTest = { throw UnsatisfiedLinkError("fixture requires no native renderer") }
+        player.openPartObserverForTest = { index, url, allowPrivate ->
+            if (index == 0 && url == "$origin/recording.ts" && allowPrivate) reopened.countDown()
+        }
+        try {
+            player.setMediaItems(listOf("$origin/recording.ts"), startPartIndex = 0, startPositionMs = 0L)
+            player.handlePartEnded()
+            if (grows) {
+                assertTrue("A larger fixed-length HTTP snapshot must reopen", reopened.await(8, TimeUnit.SECONDS))
+            } else {
+                val terminal = runBlocking { withTimeout(8_000L) { player.state.first { it.isEnded } } }
+                assertFalse(terminal.isBuffering)
+                assertFalse(terminal.playWhenReady)
+                assertFalse(terminal.hasError)
+                assertEquals(1L, reopened.count)
+            }
+            assertTrue("Expected baseline and updated byte counts", measured.get() >= 2)
+        } finally {
+            player.release()
+            upstream.stop(0)
+            dir.deleteRecursively()
+        }
+    }
 
     @Test
     fun handlePartEndedOffloadsBlockingSmbMeasurementAndSharedProxySurvivesPlayerRelease() {

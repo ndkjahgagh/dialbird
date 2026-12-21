@@ -16,6 +16,18 @@ class DispatcharrPlayback internal constructor(
     val restart: Boolean,
 ) {
     internal val identity = Any()
+
+    /** The active player owns its original authorization. Only copy finalization
+     * metadata from the same recording in the currently authorized server list. */
+    fun latestRecording(rows: List<DispatcharrServerRecording>): DispatcharrServerRecording {
+        if (recording.status != DispatcharrRecordingStatus.RECORDING) return recording
+        val row = rows.firstOrNull {
+            it.sourceId == recording.sourceId && it.id == recording.id &&
+                it.channelId == recording.channelId && it.startEpochSec == recording.startEpochSec &&
+                DispatcharrProgress.canPlay(it)
+        } ?: return recording
+        return recording.copy(status = row.status, endEpochSec = row.endEpochSec, errorMessage = row.errorMessage)
+    }
 }
 
 internal object DispatcharrProgress {

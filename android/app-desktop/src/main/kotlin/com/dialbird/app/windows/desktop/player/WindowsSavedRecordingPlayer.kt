@@ -437,6 +437,8 @@ class WindowsSavedRecordingPlayer(
     @Volatile private var currentMuted = false
     @Volatile private var openSeq = 0L
     @Volatile private var activePartGeneration = 0L
+    // Capture length at open, before a fixed-length HTTP snapshot can fall behind the server.
+    private var openedHttpBytes: Long? = null
     private var smbProxy: LocalhostSmbRangeProxy? = null
     private val proxyLock = Any()
     private val jobLock = Any()
@@ -533,6 +535,7 @@ class WindowsSavedRecordingPlayer(
             repeat(uriStrings.size) { partDurations.add(0L) }
             openSeq++
             activePartGeneration = 0L
+            openedHttpBytes = null
             partEnded = false
             lastEndedResumePosMs = 0L
             currentPartIdx = startPartIndex.coerceIn(0, (uriStrings.size - 1).coerceAtLeast(0))
@@ -686,8 +689,23 @@ class WindowsSavedRecordingPlayer(
                 )
                 try {
                     val probe = okhttp3.Request.Builder().url(local).head().build()
-                    sizeProbeClient.newCall(probe).execute().use { response ->
-                        if (response.isSuccessful) response.header("Content-Length")?.toLongOrNull() ?: 0L else 0L
+                    val length = sizeProbeClient.newCall(probe).execute().use { response ->
+                        when {
+                            response.isSuccessful -> response.header("Content-Length")?.toLongOrNull()
+                            response.code == 405 || response.code == 501 -> null
+                            else -> 0L
+                        }
+                    }
+                    // Some archives do not implement HEAD. Never buffer a full 200 response
+                    // or mistake a single byte returned by the range request for the file size.
+                    length ?: sizeProbeClient.newCall(
+                        probe.newBuilder().get().header("Range", "bytes=0-0").build(),
+                    ).execute().use { response ->
+                        when (response.code) {
+                            206 -> response.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: 0L
+                            200 -> response.header("Content-Length")?.toLongOrNull() ?: 0L
+                            else -> 0L
+                        }
                     }
                 } finally {
                     proxy.unregisterSession(local)
@@ -768,9 +786,11 @@ class WindowsSavedRecordingPlayer(
             val isRemoteOrHttp = isSmbPart ||
                 currentUri?.startsWith("http://", ignoreCase = true) == true ||
                 currentUri?.startsWith("https://", ignoreCase = true) == true
+            val httpSnapshot = openedHttpBytes
+            val isHttp = isRemoteOrHttp && !isSmbPart
             chasePlayJob = scope.launch {
                 if (!isActive || released.get()) return@launch
-                if (!isGrowingProvider()) {
+                if (!isGrowingProvider() && httpSnapshot == null) {
                     val stillCurrent = synchronized(jobLock) { !released.get() && openSeq == expectedSeq }
                     if (stillCurrent) {
                         _state.update { it.copy(isPlaying = false, playWhenReady = false, isBuffering = false, isEnded = true) }
@@ -778,8 +798,9 @@ class WindowsSavedRecordingPlayer(
                     return@launch
                 }
                 // Baseline byte measurement executes strictly on Dispatchers.IO, never the event thread.
-                val baselineBytes = measurePartBytes(currentUri)
                 val waitStartedAtMs = System.nanoTime() / 1_000_000L
+                var baselineBytes = httpSnapshot ?: measurePartBytes(currentUri)
+                if (!isActive || released.get() || openSeq != expectedSeq) return@launch
                 _state.update { it.copy(isBuffering = true, playWhenReady = wantPlay, isEnded = false) }
                 var pollAttempt = 0
                 // M06: wait with bounded backoff for as long as the recording is actively growing
@@ -801,6 +822,9 @@ class WindowsSavedRecordingPlayer(
                         return@launch
                     }
                     val updatedBytes = measurePartBytes(currentUri)
+                    if (!isActive || released.get() || openSeq != expectedSeq || !wantPlay) return@launch
+                    // A failed HEAD followed by a successful one is not evidence of growth.
+                    if (isHttp && baselineBytes <= 0L) baselineBytes = updatedBytes
                     val stillGrowing = isGrowingProvider()
                     val elapsedWaitMs = (System.nanoTime() / 1_000_000L - waitStartedAtMs).coerceAtLeast(0L)
                     // M249: Batch live-edge growth for HTTP/SMB fixed-Content-Length sources before reopening.
@@ -813,13 +837,14 @@ class WindowsSavedRecordingPlayer(
                             requireCushion = isRemoteOrHttp,
                         )
                     ) {
-                        val stillCurrent = synchronized(jobLock) { !released.get() && openSeq == expectedSeq }
-                        if (stillCurrent) {
-                            openPart(partIdxSnapshot, resumePosSnapshot, autoPlay = true)
+                        synchronized(jobLock) {
+                            if (!released.get() && openSeq == expectedSeq && isActive && wantPlay) {
+                                openPartLocked(partIdxSnapshot, resumePosSnapshot, autoPlay = true)
+                            }
                         }
                         return@launch
                     }
-                    val snapshotExpired = isRemoteOrHttp && !isSmbPart && elapsedWaitMs >= HTTP_IDLE_LIMIT_MS
+                    val snapshotExpired = isHttp && elapsedWaitMs >= HTTP_IDLE_LIMIT_MS
                     if (!stillGrowing || snapshotExpired) {
                         // Recheck tail bytes and parts one final time after capture transitions to terminal status.
                         val finalNext = synchronized(jobLock) {
@@ -829,16 +854,22 @@ class WindowsSavedRecordingPlayer(
                             openPart(finalNext, 0L, autoPlay = true)
                             return@launch
                         }
-                        if (measurePartBytes(currentUri) > baselineBytes) {
-                            val stillCurrent = synchronized(jobLock) { !released.get() && openSeq == expectedSeq }
-                            if (stillCurrent) {
-                                openPart(partIdxSnapshot, resumePosSnapshot, autoPlay = true)
+                        if ((!isHttp || baselineBytes > 0L) && measurePartBytes(currentUri) > baselineBytes) {
+                            synchronized(jobLock) {
+                                if (!released.get() && openSeq == expectedSeq && isActive && wantPlay) {
+                                    openPartLocked(partIdxSnapshot, resumePosSnapshot, autoPlay = true)
+                                }
                             }
                             return@launch
                         }
-                        val stillCurrent = synchronized(jobLock) { !released.get() && openSeq == expectedSeq }
-                        if (stillCurrent) {
-                            _state.update { it.copy(isPlaying = false, playWhenReady = false, isBuffering = false, isEnded = true) }
+                        synchronized(jobLock) {
+                            if (released.get() || openSeq != expectedSeq || !isActive || !wantPlay) return@launch
+                            // A stale active snapshot is retryable. Never report it as a completed watch.
+                            val timedOut = snapshotExpired && stillGrowing
+                            _state.update {
+                                it.copy(isPlaying = false, playWhenReady = false, isBuffering = false,
+                                    isEnded = !timedOut, hasError = timedOut)
+                            }
                         }
                         return@launch
                     }
@@ -862,6 +893,7 @@ class WindowsSavedRecordingPlayer(
         val previousOpenJob = openJob
         previousOpenJob?.cancel()
         val mySeq = ++openSeq
+        openedHttpBytes = null
         partEnded = false
         currentPartIdx = partIndex
         pendingSeekMs = startPosMs.takeIf { it > 0L }
@@ -896,12 +928,17 @@ class WindowsSavedRecordingPlayer(
                 allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
                 isLocalSmbProxyUrl = resolved.isLocalSmbProxy,
             )
+            val openedBytes = if (rawUri.toHttpUrlOrNull() != null && isGrowingProvider()) {
+                measurePartBytes(rawUri).takeIf { it > 0L }
+            } else null
+            if (!isActive || released.get() || openSeq != mySeq) return@launch
             openPartObserverForTest?.invoke(partIndex, resolved.url, effectiveAllowPrivateLan)
             val (effectiveStartPos, effectivePlayWhenReady) = synchronized(jobLock) {
                 if (released.get() || openSeq != mySeq) return@launch
                 val start = pendingSeekMs ?: startPosMs
                 pendingSeekMs = null
                 activePartGeneration = mySeq
+                openedHttpBytes = openedBytes
                 start to wantPlay
             }
             val currentCfg = engineConfigProvider().normalized()

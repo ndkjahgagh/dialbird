@@ -578,7 +578,7 @@ internal class DispatcharrDvrDelegate(
             bookmarkLock.withLock {
                 withContext(ctx.ioDispatcher) {
                     if (!isDispatcharrPlaybackCurrent(session)) return@withContext
-                    val rec = session.recording
+                    val rec = session.latestRecording(ctx.ui.value.dispatcharrRecordings)
                     val now = ctx.nowMs()
                     val duration = DispatcharrProgress.available(rec, durationMs, now)
                     val row = DispatcharrProgress.row(session.progressId, session.profileId, positionMs, duration, now)
