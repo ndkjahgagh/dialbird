@@ -15,10 +15,12 @@ import com.dialbird.app.recording.AutoDvrRuleEvaluator
 import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.vm.ControllerAccessPolicy
+import com.dialbird.app.vm.followRuleId
 import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -149,7 +151,9 @@ internal class FollowAndWatchlistDelegate(
         )
         ctx.ui.update { it.copy(followedProgrammes = updated) }
         val retained = updated.mapTo(hashSetOf()) { it.id }
-        st.followedProgrammes.filterNot { it.id in retained }.forEach { withdrawAlerts(it.id) }
+        val withdrawn = st.followedProgrammes.filterNot { it.id in retained }
+        withdrawn.forEach { ctx.host.forgetFollowAlerts(it.id) }
+        if (withdrawn.isNotEmpty()) reconcileFollowAlerts()
         evaluateFollowedProgrammesAsync()
         return createdRule
     }
@@ -172,19 +176,31 @@ internal class FollowAndWatchlistDelegate(
         )
         ctx.ui.update { it.copy(followedProgrammes = updated) }
         val retained = updated.mapTo(hashSetOf()) { it.id }
-        st.followedProgrammes.filterNot { it.id in retained }.forEach { withdrawAlerts(it.id) }
+        val withdrawn = st.followedProgrammes.filterNot { it.id in retained }
+        withdrawn.forEach { ctx.host.forgetFollowAlerts(it.id) }
+        if (withdrawn.isNotEmpty()) reconcileFollowAlerts()
         evaluateFollowedProgrammesAsync()
     }
 
-    private fun withdrawAlerts(ruleId: String) {
-        val prefix = "follow_${ruleId}_"
-        ctx.host.forgetFollowAlerts(prefix)
+    fun reconcileFollowAlerts() {
         ctx.scope.launch(ctx.ioDispatcher) {
-            val dao = ctx.db.reminderDao()
-            for (row in dao.getPending()) {
-                if (!row.reminderId.startsWith(prefix)) continue
-                dao.deleteById(row.reminderId)
-                ctx.host.cancelFollowAlert(row.reminderId)
+            runSuspendCatching {
+                val dao = ctx.db.reminderDao()
+                val pending = dao.getPending().mapNotNull { row -> row.followRuleId()?.let { it to row } }
+                if (pending.isEmpty()) return@runSuspendCatching
+                // All profiles share the alarm table. Do not drop another profile's
+                // alerts just because its rules are absent from the current UI.
+                val active = UxPreferencesStore.activeFollowAlertIdsOrNull(ctx.prefs) ?: return@runSuspendCatching
+                val retired = pending.mapNotNullTo(mutableSetOf()) { (id, _) -> id.takeUnless { it in active } }
+                if (retired.isEmpty()) return@runSuspendCatching
+                withContext(ctx.mainImmediate) {
+                    retired.forEach { ctx.host.forgetFollowAlerts(it) }
+                }
+                for ((id, row) in pending) {
+                    if (id !in retired) continue
+                    dao.deleteById(row.reminderId)
+                    ctx.host.cancelFollowAlert(row.reminderId)
+                }
             }
         }
     }
@@ -259,8 +275,18 @@ internal class FollowAndWatchlistDelegate(
         // H13: Query Room over the full 7-day EPG horizon instead of only ui.epgByChannelId (which holds current+next).
         val effectiveProgramsByChannel: Map<String, List<EpgProgramEntity>> = programsByChannel ?: run {
             val merged = LinkedHashMap<String, MutableList<EpgProgramEntity>>(st.epgByChannelId.size + 16)
+            val sourceOffsets = st.sources.filter { it.enabled }.associate { it.id to it.epgOffsetMinutes }
+            val channelsById = st.allEnabledChannels.associateBy { it.channelId }
             for ((chId, list) in st.epgByChannelId) {
-                if (list.isNotEmpty()) merged[chId] = list.toMutableList()
+                val channel = channelsById[chId] ?: continue
+                val channelOffset = (st.channelPrefs[chId]?.epgOffsetMinutes ?: 0) + channel.tvgShiftMinutes
+                if (list.isNotEmpty()) {
+                    // A prior summary can survive a settings edit. Always derive
+                    // the display time from the stable provider timestamp.
+                    merged[chId] = list.mapTo(ArrayList(list.size)) { p ->
+                        p.withDisplayOffset((sourceOffsets[p.sourceId] ?: 0) + channelOffset)
+                    }
+                }
             }
             val syntheticRules = (globalRules + rulesByChannelLower.values.flatten()).map { rule ->
                 AutoDvrRuleEntity(
@@ -320,7 +346,7 @@ internal class FollowAndWatchlistDelegate(
                         for (p in hits) {
                             if (existingStarts.add(p.providerStartEpochSec())) {
                                 val offset = (st.channelPrefs[ch.channelId]?.epgOffsetMinutes ?: 0) + ch.tvgShiftMinutes
-                            dest.add(if (offset == 0) p else p.withAdditionalDisplayOffset(offset))
+                                dest.add(p.withAdditionalDisplayOffset(offset))
                             }
                         }
                         dest.sortBy { it.startEpochSec }
@@ -364,7 +390,9 @@ internal class FollowAndWatchlistDelegate(
             val cur = ctx.ui.value
             return cur.activeProfile.id == expectedProfileId &&
                 cur.effectiveParentRules == expectedParentRules &&
-                cur.enabledModules.iptvLive && cur.followedProgrammes == st.followedProgrammes
+                cur.enabledModules.iptvLive && cur.followedProgrammes == st.followedProgrammes &&
+                cur.channelPrefs == st.channelPrefs && cur.allEnabledChannels == st.allEnabledChannels &&
+                cur.sources == st.sources
         }
         for ((chId, progs) in effectiveProgramsByChannel) {
             if (!isSessionStillCurrent()) return emptyList()
@@ -396,7 +424,10 @@ internal class FollowAndWatchlistDelegate(
                     if (rule.notifyEnabled && prog.startEpochSec > nowEpochSec && isSessionStillCurrent()) {
                         val remId = "follow_${rule.id}_${chId}_${prog.providerStartEpochSec()}"
                         val triggerSec = (prog.startEpochSec - leadSec).coerceAtLeast(nowEpochSec)
-                        withContext(ctx.ioDispatcher) {
+                        // A fresh guide evaluation cancels this scan. Keep an already
+                        // started upsert and platform registration together in the
+                        // controller scope so a refresh cannot strand an unbooked row.
+                        ctx.scope.async(ctx.ioDispatcher) {
                             runSuspendCatching {
                                 val dao = ctx.db.reminderDao()
                                 val previous = dao.getById(remId)
@@ -409,7 +440,7 @@ internal class FollowAndWatchlistDelegate(
                                     (previous == null || triggerSec > nowEpochSec || previous.triggerEpochSec > nowEpochSec)
                                 ) {
                                     dao.upsert(row)
-                                    if (ctx.ui.value.followedProgrammes.none { it.id == rule.id } &&
+                                    if (ctx.ui.value.followedProgrammes.none { it.id == rule.id && it.notifyEnabled && !it.deleted } &&
                                         ctx.ui.value.activeProfile.id == expectedProfileId) {
                                         dao.deleteById(remId)
                                         ctx.host.cancelFollowAlert(remId)
@@ -418,7 +449,7 @@ internal class FollowAndWatchlistDelegate(
                                     }
                                 }
                             }
-                        }
+                        }.await()
                     }
                     var scheduledDvr = false
                     val canAttemptDvr = rule.autoRecord &&
@@ -496,7 +527,7 @@ internal class FollowAndWatchlistDelegate(
             ctx.ui.update { cur ->
                 if (cur.activeProfile.id != expectedProfileId ||
                     cur.effectiveParentRules != expectedParentRules ||
-                    !cur.enabledModules.iptvLive
+                    cur.followedProgrammes != st.followedProgrammes || !cur.enabledModules.iptvLive
                 ) {
                     cur
                 } else {

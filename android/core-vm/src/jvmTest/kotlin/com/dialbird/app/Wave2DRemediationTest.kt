@@ -3,7 +3,9 @@ package com.dialbird.app
 import com.dialbird.app.data.config.BackupProfileEntry
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.DialbirdBackupPayload
+import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.FollowedProgrammeRule
+import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.PlexConfig
@@ -12,6 +14,8 @@ import com.dialbird.app.data.config.UserSyncBackend
 import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
+import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
@@ -28,6 +32,7 @@ import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.CatchupRef
+import com.dialbird.app.vm.core.ReminderAlarms
 import com.dialbird.app.vod.VodDownloadManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -53,6 +58,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 
 class Wave2DRemediationTest {
@@ -69,14 +75,32 @@ class Wave2DRemediationTest {
         override fun releaseAll() = Unit
     }
 
+    private class RecordingAlarms : ReminderAlarms {
+        val scheduled = CopyOnWriteArrayList<ReminderEntity>()
+        val cancelled = CopyOnWriteArrayList<String>()
+        @Volatile var handler: ((ReminderEntity) -> Boolean)? = null
+        override var activeBannerReminderId: String? = null
+        override fun schedule(reminder: ReminderEntity): Boolean {
+            scheduled.add(reminder)
+            return true
+        }
+        override fun cancel(reminderId: String) { cancelled.add(reminderId) }
+        override fun postNotificationNow(reminder: ReminderEntity) = true
+        override fun parentRules() = ParentRules()
+        override fun registerForegroundEntityHandler(handler: ((ReminderEntity) -> Boolean)?) { this.handler = handler }
+        override fun registerForegroundHandler(handler: ((String) -> Boolean)?) = Unit
+    }
+
     private fun buildTestStore(
         db: DialbirdDatabase,
         prefs: InMemoryPreferencesStore,
         secrets: InMemorySecretStore,
         scope: CoroutineScope,
         mainDisp: kotlinx.coroutines.CoroutineDispatcher,
+        alarms: ReminderAlarms? = null,
     ): DialbirdStore = DialbirdStore(
         parentScope = scope,
+        reminderAlarms = alarms,
         prefs = prefs,
         secretStore = secrets,
         smbSecretStore = secrets,
@@ -332,6 +356,50 @@ class Wave2DRemediationTest {
     }
 
     @Test
+    fun liveToggleRestartsForegroundRemindersWithoutAWindowResume() = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-live-toggle-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("test.db"))
+        val mainDisp = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        val alarms = RecordingAlarms()
+        val store = buildTestStore(db, InMemoryPreferencesStore(), InMemorySecretStore(), scope, mainDisp, alarms)
+        try {
+            val enabled = EnabledAppModules(iptvLive = true, sportsHub = false, dvrRecordings = false, iptvVod = true)
+            val due = ReminderEntity(
+                reminderId = "epg_ch_1", title = "News", channelId = "ch", triggerEpochSec = System.currentTimeMillis() / 1_000L,
+            )
+            withContext(mainDisp) {
+                store.hostLifecycle.isHostForeground = true
+                store.uiStateHolder.update { it.copy(
+                    enabledModules = enabled, showOnboardingOverlay = false, showProfilePicker = false,
+                ) }
+                store.reminders.syncForegroundReminderHandler()
+                val before = requireNotNull(alarms.handler)
+                assertTrue(before(due))
+                store.setEnabledAppModules(enabled.copy(iptvLive = false))
+                assertEquals(null, store.uiStateHolder.value.activeReminderBanner)
+                assertEquals(null, alarms.handler)
+                assertFalse(before(due))
+                store.uiStateHolder.update { it.copy(reminders = listOf(due)) }
+                store.setEnabledAppModules(enabled)
+                assertNotNull(alarms.handler)
+            }
+            withTimeout(5_000L) {
+                while (store.uiStateHolder.value.activeReminderBanner == null) delay(20)
+            }
+            assertEquals(due, store.uiStateHolder.value.activeReminderBanner?.reminder)
+        } finally {
+            withContext(NonCancellable) {
+                store.onCleared()
+                scope.coroutineContext[Job]?.cancelAndJoin()
+            }
+            db.close()
+            mainDisp.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun h13_followProgramEvaluatesSevenDayRoomHorizonAndCreatesReminder() = runBlocking {
         val dir = Files.createTempDirectory("dialbird-w2d-follow-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("test.db"))
@@ -375,7 +443,8 @@ class Wave2DRemediationTest {
                 ),
             )
 
-            val store = buildTestStore(db, prefs, secrets, scope, mainDisp)
+            val alarms = RecordingAlarms()
+            val store = buildTestStore(db, prefs, secrets, scope, mainDisp, alarms)
             try {
                 // Publish catalog with EMPTY epgByChannelId (simulating normal GuideSummaryCache without 48h airing).
                 store.catalogProjection.projectCatalogOffMain(
@@ -407,6 +476,68 @@ class Wave2DRemediationTest {
                 val reminder = db.reminderDao().getById(remId)
                 assertNotNull("Expected ReminderEntity for future followed airing", reminder)
                 assertEquals(futureStartSec - 15L * 60L, reminder!!.triggerEpochSec)
+                assertEquals(listOf(reminder), alarms.scheduled.toList())
+
+                // Re-evaluate the same Room-only provider event after source, playlist
+                // and channel corrections. The alarm ID must stay stable.
+                val shifted = ch.copy(tvgShiftMinutes = 20)
+                store.uiStateHolder.update { it.copy(
+                    sources = listOf(src.copy(epgOffsetMinutes = -5)),
+                    allEnabledChannels = listOf(shifted),
+                    channelPrefs = mapOf(ch.channelId to ChannelPrefEntity(channelId = ch.channelId, epgOffsetMinutes = 45)),
+                ) }
+                store.uxPersonalization.evaluateFollowedProgrammesAsync()
+                val shiftedStart = futureStartSec + 60L * 60L
+                withTimeout(5_000L) {
+                    while (store.uiStateHolder.value.upcomingFollowedMatches.singleOrNull()?.startEpochSec != shiftedStart) delay(20)
+                }
+                assertEquals(listOf(remId, remId), alarms.scheduled.map { it.reminderId })
+                assertEquals(shiftedStart - 15L * 60L, alarms.scheduled.last().triggerEpochSec)
+                assertEquals(alarms.scheduled.last(), db.reminderDao().getById(remId))
+
+                // The next guide snapshot can still carry the earlier display offset.
+                val stale = EpgProgramEntity(
+                    sourceId = src.id, tvgIdLower = ch.tvgIdLower,
+                    startEpochSec = futureStartSec, endEpochSec = futureEndSec, title = "Premier League Final",
+                ).withDisplayOffset(60)
+                store.uiStateHolder.update { it.copy(
+                    epgByChannelId = mapOf(ch.channelId to listOf(stale)),
+                    channelPrefs = mapOf(ch.channelId to ChannelPrefEntity(channelId = ch.channelId, epgOffsetMinutes = -15)),
+                ) }
+                store.uxPersonalization.evaluateFollowedProgrammesAsync()
+                withTimeout(5_000L) {
+                    while (alarms.scheduled.size < 3) delay(20)
+                }
+                assertEquals(reminder, alarms.scheduled.last())
+
+                val manual = reminder.copy(reminderId = "epg_ch-1_$futureStartSec")
+                db.reminderDao().upsert(manual)
+                store.removeFollowedProgramme(createdRule.id)
+                withTimeout(5_000L) {
+                    while (remId !in alarms.cancelled) delay(20)
+                }
+                assertEquals(null, db.reminderDao().getById(remId))
+                assertEquals(manual, db.reminderDao().getById(manual.reminderId))
+
+                // Recreate and remove via the persisted snapshot used by sync.
+                val second = requireNotNull(store.toggleFollowProgramme("Premier League", channelId = ch.channelId))
+                val secondId = "follow_${second.id}_${ch.channelId}_$futureStartSec"
+                withTimeout(5_000L) {
+                    while (alarms.scheduled.none { it.reminderId == secondId }) delay(20)
+                }
+                val other = second.copy(id = second.id + "_other", profileId = "other")
+                val otherAlarm = reminder.copy(reminderId = "follow_${other.id}_${ch.channelId}_$futureStartSec")
+                db.reminderDao().upsert(otherAlarm)
+                UxPreferencesStore.replaceFollowedProgrammesAll(prefs, listOf(second.copy(deleted = true), other))
+                store.reloadUxAndProfilePrefs(second.profileId)
+                withTimeout(5_000L) {
+                    while (secondId !in alarms.cancelled) delay(20)
+                }
+                assertEquals(null, db.reminderDao().getById(secondId))
+                assertEquals(manual, db.reminderDao().getById(manual.reminderId))
+                assertEquals(otherAlarm, db.reminderDao().getById(otherAlarm.reminderId))
+                assertFalse(alarms.cancelled.contains(otherAlarm.reminderId))
+                assertFalse(alarms.cancelled.contains(manual.reminderId))
             } finally {
                 withContext(NonCancellable) {
                     store.onCleared()

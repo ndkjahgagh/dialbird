@@ -87,7 +87,7 @@ internal fun DialbirdStore.createUxPersonalization(): UxPersonalizationAndDiagno
             reminders.registerPersistedReminder(entity)
         }
         override fun cancelFollowAlert(id: String) = resolvedReminderAlarms.cancel(id)
-        override fun forgetFollowAlerts(prefix: String) = reminders.forgetFollowAlerts(prefix)
+        override fun forgetFollowAlerts(ruleId: String) = reminders.forgetFollowAlerts(ruleId)
         override val activeTarget: ActivePlaybackTarget? get() = this@createUxPersonalization.activeTarget
         override fun isHostForeground(): Boolean = isHostForeground
         override fun allowsChannelWithPrefs(

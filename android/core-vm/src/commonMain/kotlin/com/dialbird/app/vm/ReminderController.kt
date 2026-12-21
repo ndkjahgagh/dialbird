@@ -22,6 +22,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** Follow IDs end with the full channel ID and provider timestamp. Both the channel
+ * and rule can contain underscores, so match the exact suffix instead of a prefix. */
+internal fun ReminderEntity.followRuleId(): String? {
+    if (!reminderId.startsWith("follow_") || reminderId.substringAfterLast('_').toLongOrNull() == null) return null
+    val head = reminderId.substringBeforeLast('_').removePrefix("follow_")
+    val suffix = "_$channelId"
+    return if (head.endsWith(suffix)) head.removeSuffix(suffix).takeIf { it.isNotBlank() } else null
+}
+
+private fun isMissed(triggerSec: Long, nowSec: Long): Boolean = triggerSec < nowSec - 15L
+
 /** What the reminder domain needs from the rest of MainViewModel. Never called from construction. */
 interface ReminderHost {
     fun isHostForeground(): Boolean
@@ -82,7 +93,7 @@ class ReminderController(
 
     /** The in-app banner (and its auto-tune countdown) can only be presented in a visible foreground window. */
     private val canPresentInApp: Boolean
-        get() = isHostForeground && !hostWindowHidden && !ui.value.isInPictureInPictureMode && !savedRecordingOpen
+        get() = ui.value.enabledModules.iptvLive && isHostForeground && !hostWindowHidden && !ui.value.isInPictureInPictureMode && !savedRecordingOpen
 
     private fun showToast(msg: String) = toasts.showToast(msg)
     private fun str(key: VmStringKey, vararg args: Any): String = strings.str(key, *args)
@@ -92,7 +103,7 @@ class ReminderController(
         reminderTickerJob = scope.launch {
             val nowSec = nowMs() / 1000L
             withContext(ioDispatcher) { store.pruneExpired(nowSec - 3600L) }
-            while (isHostForeground && !ui.value.isInPictureInPictureMode) {
+            while (isHostForeground && ui.value.enabledModules.iptvLive && !ui.value.isInPictureInPictureMode) {
                 val state = ui.value
                 val now = nowMs() / 1000L
                 val hidden = hostWindowHidden
@@ -111,8 +122,8 @@ class ReminderController(
                         !state.activeProfile.countryFilterJson.isNullOrBlank()
                     val onTimeOnly = hidden || activeBanner?.missed == true
                     val eligible = state.reminders.filter { reminder ->
-                        val isMissed = reminder.triggerEpochSec < now - 15L
-                        !reminder.fired &&
+                        val isMissed = isMissed(reminder.triggerEpochSec, now)
+                        !reminder.fired && hasActiveFollow(reminder) &&
                             reminder.reminderId != activeBanner?.reminder?.reminderId &&
                             reminder.triggerEpochSec in (now - 3600L)..(now + 15L) &&
                             (!onTimeOnly || !isMissed) &&
@@ -120,13 +131,13 @@ class ReminderController(
                             (!restrictionActive || host.hasEnabledChannel(reminder.channelId)) &&
                             host.allowsChannelId(reminder.channelId)
                     }
-                    val due = eligible.firstOrNull { it.triggerEpochSec >= now - 15L } ?: eligible.firstOrNull()
+                    val due = eligible.firstOrNull { !isMissed(it.triggerEpochSec, now) } ?: eligible.firstOrNull()
                     if (due != null) {
                         if (hidden) {
                             postNotificationIfStillPending(due)
                         } else {
                             val title = host.enabledChannel(due.channelId)?.title
-                            triggerReminderBanner(due, title ?: due.subtitle, missed = due.triggerEpochSec < now - 15L)
+                            triggerReminderBanner(due, title ?: due.subtitle, missed = isMissed(due.triggerEpochSec, now))
                         }
                     }
                 }
@@ -160,8 +171,13 @@ class ReminderController(
         return handleForegroundAlarmReminderSync(rem)
     }
 
+    private fun hasActiveFollow(reminder: ReminderEntity): Boolean {
+        val id = reminder.followRuleId() ?: return true
+        return ui.value.followedProgrammes.any { it.id == id && !it.deleted && it.notifyEnabled }
+    }
+
     internal fun handleForegroundAlarmReminderSync(reminder: ReminderEntity): Boolean {
-        if (!canPresentInApp) return false
+        if (!canPresentInApp || !hasActiveFollow(reminder)) return false
         val st = ui.value
         if (st.isReminderPresentationBlocked) return false
         if (st.activeReminderBanner?.reminder?.reminderId == reminder.reminderId) return true
@@ -170,7 +186,7 @@ class ReminderController(
             !st.activeProfile.countryFilterJson.isNullOrBlank()
         if (restricted && !host.hasEnabledChannel(reminder.channelId)) return false
         val title = host.enabledChannel(reminder.channelId)?.title
-        triggerReminderBanner(reminder, title ?: reminder.subtitle, missed = reminder.triggerEpochSec < nowMs() / 1000L - 15L)
+        triggerReminderBanner(reminder, title ?: reminder.subtitle, missed = isMissed(reminder.triggerEpochSec, nowMs() / 1000L))
         return ui.value.activeReminderBanner?.reminder?.reminderId == reminder.reminderId
     }
 
@@ -194,7 +210,7 @@ class ReminderController(
     private fun postNotificationIfStillPending(reminder: ReminderEntity) {
         scope.launch(ioDispatcher) {
             val current = store.getById(reminder.reminderId) ?: return@launch
-            if (!current.fired) {
+            if (!current.fired && current == reminder && hasActiveFollow(current) && ui.value.enabledModules.iptvLive) {
                 val rules = com.dialbird.app.data.config.ParentalGate.effectiveRules(
                     alarms.parentRules(),
                     ui.value.activeProfile,
@@ -218,7 +234,13 @@ class ReminderController(
                 }
                 // H52: Only mark fired if the OS notification was actually posted/enqueued.
                 if (alarms.postNotificationConfirmed(current)) {
-                    finishDelivery(current)
+                    val latest = store.getById(current.reminderId)
+                    when {
+                        latest == null -> alarms.cancel(current.reminderId)
+                        latest == current && hasActiveFollow(current) -> finishDelivery(current)
+                        !latest.fired && hasActiveFollow(latest) -> registerPersistedReminder(latest)
+                        else -> alarms.cancel(current.reminderId)
+                    }
                 }
             }
         }
@@ -300,7 +322,7 @@ class ReminderController(
         if (!canPresentInApp) return
         val banner = ui.value.activeReminderBanner ?: return
         // M106: Never consume or auto-tune a reminder behind a blocking overlay (onboarding / profile picker).
-        if (ui.value.isReminderPresentationBlocked) {
+        if (ui.value.isReminderPresentationBlocked || !hasActiveFollow(banner.reminder)) {
             dismissReminderBanner(acknowledge = false)
             return
         }
@@ -317,24 +339,24 @@ class ReminderController(
     // Registration may wait on a system authorization sheet. An unfollow or
     // cancellation while it is visible must also withdraw a late notification.
     internal suspend fun registerPersistedReminder(entity: ReminderEntity): Boolean? {
-        val scheduled = alarms.scheduleConfirmed(entity)
-        val pending = store.getById(entity.reminderId)
-        if (pending == null || pending.fired) {
-            alarms.cancel(entity.reminderId)
-            return null
+        var current = entity
+        while (true) {
+            val scheduled = alarms.scheduleConfirmed(current)
+            val pending = store.getById(entity.reminderId)
+            if (pending == null || pending.fired) {
+                alarms.cancel(entity.reminderId)
+                return null
+            }
+            if (pending == current) return if (current == entity) scheduled else null
+            current = pending
         }
-        if (pending != entity) {
-            alarms.scheduleConfirmed(pending)
-            return null
-        }
-        return scheduled
     }
 
-    internal fun forgetFollowAlerts(prefix: String) {
-        if (ui.value.activeReminderBanner?.reminder?.reminderId?.startsWith(prefix) == true) {
+    internal fun forgetFollowAlerts(ruleId: String) {
+        if (ui.value.activeReminderBanner?.reminder?.followRuleId() == ruleId) {
             dismissReminderBanner(acknowledge = false)
         }
-        ui.update { state -> state.copy(reminders = state.reminders.filterNot { it.reminderId.startsWith(prefix) }) }
+        ui.update { state -> state.copy(reminders = state.reminders.filterNot { it.followRuleId() == ruleId }) }
     }
 
     fun scheduleReminder(

@@ -243,6 +243,7 @@ internal class SettingsCoordinator(
             store.jobs.cancel(JOB_STALL_WATCHDOG)
             store.reminders.stopWatcher()
             store.reminders.dismissReminderBanner(acknowledge = false)
+            store.reminders.syncForegroundReminderHandler()
             // P1-20: stop active Cast sessions for disabled iptvLive module.
             store.castBridge.stopCastPlaybackIfMatches {
                 it is ActivePlaybackTarget.LiveChannel ||

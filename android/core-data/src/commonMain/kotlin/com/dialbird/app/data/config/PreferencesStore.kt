@@ -649,6 +649,14 @@ object UxPreferencesStore {
         }
     }
 
+    /** Never treat a corrupt preferences snapshot as permission to delete every pending alarm. */
+    fun activeFollowAlertIdsOrNull(prefs: PreferencesStore): Set<String>? = synchronized(lock) {
+        tryDecodeFollowedProgrammesLocked(prefs)?.asSequence()
+            ?.filter { !it.deleted && it.notifyEnabled }
+            ?.map { it.id }
+            ?.toSet()
+    }
+
     fun readFollowedProgrammes(
         prefs: PreferencesStore,
         profileId: String? = null,

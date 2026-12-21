@@ -350,7 +350,7 @@ class ReminderControllerTest {
     @Test fun lateForegroundHandoffCannotAutoTune() = runTest(dispatcher) {
         val e = env()
         e.host.channels["ch1"] = channel("ch1")
-        val r = reminder("late", trigger = NOW_BASE_MS / 1000L - 16)
+        val r = reminder("late", trigger = NOW_BASE_MS / 1000L - 600)
         assertTrue(e.c.handleForegroundAlarmReminderSync(r))
         assertTrue(e.ui.value.activeReminderBanner!!.missed)
         assertNull(e.c.countdown.value)

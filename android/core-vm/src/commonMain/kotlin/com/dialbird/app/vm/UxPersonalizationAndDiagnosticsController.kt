@@ -50,7 +50,7 @@ import kotlinx.coroutines.flow.StateFlow
 interface UxPersonalizationHost {
     suspend fun registerFollowAlert(entity: com.dialbird.app.data.db.ReminderEntity) {}
     fun cancelFollowAlert(id: String) {}
-    fun forgetFollowAlerts(prefix: String) {}
+    fun forgetFollowAlerts(ruleId: String) {}
     val activeTarget: ActivePlaybackTarget?
     fun isHostForeground(): Boolean
     fun allowsChannelWithPrefs(
@@ -189,7 +189,13 @@ class UxPersonalizationAndDiagnosticsController(
 
     fun setIntroDbEnabled(enabled: Boolean) = uxPrefs.setIntroDbEnabled(enabled)
 
-    fun reloadUxAndProfilePrefs(profileId: String) = uxPrefs.reloadUxAndProfilePrefs(profileId)
+    fun reloadUxAndProfilePrefs(profileId: String) {
+        uxPrefs.reloadUxAndProfilePrefs(profileId)
+        // This is also the post-sync and backup restore path. Profile projection
+        // may already have replaced the UI rules before this call.
+        followWatchlist.reconcileFollowAlerts()
+        followWatchlist.evaluateFollowedProgrammesAsync()
+    }
 
     // ==================== VOD WATCHLIST ====================
 
