@@ -60,13 +60,16 @@ final class AppleTransportSafetyTests: XCTestCase {
         await fulfillment(of: [ready], timeout: 3)
         let port = try XCTUnwrap(listener.port?.rawValue)
         let authority = "dialbird-route-fixture.invalid"
-        let route = try XCTUnwrap(ApplePinnedHttpProvider.shared.createRoute(
+        // Keep this loopback listener out of the app's pool and close it with the lease.
+        let provider = ApplePinnedHttpProvider(maxPooledRoutes: 1, idleTtlSeconds: 0, observeNetworkPath: false)
+        let route = try XCTUnwrap(provider.createRoute(
             host: authority, port: Int32(port), approvedAddressLiterals: ["127.0.0.1"]
         ))
         defer { route.close() }
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 5
-        configuration.timeoutIntervalForResource = 5
+        // Leave time for the HTTP exchange after the route's 22-second SOCKS handshake budget.
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 30
         XCTAssertTrue(route.configure(configuration: configuration))
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }

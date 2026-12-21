@@ -15,6 +15,7 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
@@ -29,17 +30,21 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.CatchupRef
 import com.dialbird.app.vod.VodDownloadManager
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -206,6 +211,47 @@ class Wave2DRemediationTest {
             db.close()
             dir.deleteRecursively()
             mainExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun inFlightCatalogRefreshKeepsNewlyLoadedAndClearedBookmarks() = runTest {
+        val worker = StandardTestDispatcher(testScheduler)
+        val store = DialbirdStore(
+            parentScope = backgroundScope,
+            dbProvider = { error("No database needed for an in-memory projection") },
+            playbackEngine = NoOpPlaybackEngine(),
+            defaultDispatcher = worker,
+            mainImmediate = worker,
+            autoStartStartupLoads = false,
+        )
+        val bookmark = PlaybackProgressEntity(
+            itemKey = "recording:morning",
+            itemType = "recording",
+            itemId = "morning",
+            title = "Morning Show",
+            positionMs = 600_000L,
+            durationMs = 1_800_000L,
+            updatedAtEpochMs = 1L,
+        )
+        try {
+            val catalog = store.catalogProjection
+            for (progress in listOf(listOf(bookmark), emptyList())) {
+                // Capture the old progress, then let the progress observer win the race
+                // while the catalog computation is queued on the worker dispatcher.
+                val refresh = async(start = CoroutineStart.UNDISPATCHED) {
+                    catalog.projectCatalogOffMain(sources = emptyList(), rawAllEnabled = emptyList())
+                }
+                assertFalse(refresh.isCompleted)
+                catalog.rawContinueWatching = progress
+                store.uiStateHolder.update { catalog.projectWatchProgress(it, progress) }
+
+                assertTrue(refresh.await())
+                assertEquals(progress, store.uiState.value.continueWatching)
+                assertEquals(progress.associateBy { it.itemKey }, store.uiState.value.progressByKey)
+            }
+        } finally {
+            store.onCleared()
         }
     }
 
