@@ -143,7 +143,7 @@ class GuideRemediationPolicyTest {
         assertEquals(
             GuideProgramRecordingStatus.NONE,
             findMatchingGuideRecordingStatus(
-                ch.copy(streamRef = "https://fixture.invalid/live/u/p/8.ts"), future, emptyList(), listOf(serverRec),
+                ch.copy(streamRef = "https://example.invalid/live/u/p/8.ts"), future, emptyList(), listOf(serverRec),
             ),
         )
         val duplicateName = serverRec.copy(id = 43L, channelId = 8)

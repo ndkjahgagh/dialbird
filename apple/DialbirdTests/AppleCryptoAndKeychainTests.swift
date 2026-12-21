@@ -212,7 +212,8 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             followedProgrammes: [],
             speedTestHistory: [],
             enabledAppModules: nil,
-            enabledAppModulesUpdatedAtEpochMs: 0
+            enabledAppModulesUpdatedAtEpochMs: 0,
+            speedTestClearedAtEpochMs: 100
         )
         let remotePayload = UserSyncPayload(
             app: "Dialbird",
@@ -234,10 +235,12 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             followedProgrammes: [],
             speedTestHistory: [],
             enabledAppModules: nil,
-            enabledAppModulesUpdatedAtEpochMs: 0
+            enabledAppModulesUpdatedAtEpochMs: 0,
+            speedTestClearedAtEpochMs: 200
         )
 
         let merged = UserSyncRepository.Companion.shared.mergeSyncPayloads(local: localPayload, remote: remotePayload)
+        XCTAssertEqual(merged.speedTestClearedAtEpochMs, 200)
         XCTAssertEqual(merged.profiles.first(where: { $0.id == "kids" })?.name, "Kids Updated")
         XCTAssertEqual(merged.favorites.first(where: { $0.channelId == "ch-deleted" })?.deleted, true)
         XCTAssertTrue(merged.favorites.contains(where: { $0.profileId == "kids" && $0.channelId == "ch-kids-1" }))

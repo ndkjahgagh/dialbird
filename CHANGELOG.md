@@ -6,10 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased]
+## [3.6.4] - Unreleased (`versionCode 364`)
 
 ### Fixed
 
+- Guide-only sync initializes new playlists without reloading existing catalogs. Retry Guide now refreshes only the selected source.
+- DVR keeps separate start and end alarms, preserves recurring bookings across midnight and follows the booked station when a provider reuses its channel ID.
+- Saved IPTV titles recover their source details after restart. Plex download qualities stay separate, and Jellyfin search continues across more than eight libraries.
+- Synced watchlists preserve removals across devices. Guide events respect the current profile and channel mapping.
+- Desktop recording playback detects growing HTTP files and bounds retries. Linux keeps the native playback library loaded through shutdown.
 - Smart filtering retains saved channel settings when a group is hidden. Refreshes protect favorites, recent channels and custom titles when a provider returns less than half its usual lineup.
 - Group selection handles accented labels and sports groups consistently. Custom cleanup words preserve station and programme names.
 - An explicit Xtream category rejection can fall back to a locally filtered listing. A failed or inconsistent radio-only retry keeps the previous lineup.
