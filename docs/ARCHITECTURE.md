@@ -1,7 +1,7 @@
-# Dialbird Architecture (`v3.6.2`)
+# Dialbird Architecture (`v3.6.3`)
 
 **Dialbird** (`com.dialbird.app`) is a 100% standalone Live TV, EPG, Sports Hub, and DVR application for Android TV, Google TV, Android tablets, phones, and Windows Desktop (`:app-desktop`, `:dvr-agent`), built with Kotlin Multiplatform (`:core-model`, `:core-player-api`, `:core-data`, `:core-vm`, `:shared-ui`) and Apple `DialbirdCore.xcframework` compatibility.
-- Build targets: `minSdk = 29`, `targetSdk = 36`, `versionCode = 362`, `versionName = "3.6.2"`, Windows MSIX `3.6.2.0`, Apple `3.6.2` / `362`, Room schema `v16`.
+- Build targets: `minSdk = 29`, `targetSdk = 36`, `versionCode = 363`, `versionName = "3.6.3"`, Windows MSIX `3.6.3.0`, Apple `3.6.3` / `363`, Room schema `v16`.
 - Everything runs natively on the device, with no central proxy or developer account:
   - playlist ingestion and channel classification;
   - XMLTV EPG parsing and ESPN scoreboard matching;
@@ -14,7 +14,7 @@
 
 ## Logical module & package map
 
-Dialbird `v3.6.2` is organized across eight Gradle modules under `android/` plus `apple/` and `windows/`:
+Dialbird `v3.6.3` is organized across eight Gradle modules under `android/` plus `apple/` and `windows/`:
 
 ```text
 android/

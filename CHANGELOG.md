@@ -6,7 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## Unreleased
+## [3.6.3] - 2026-12-21 (`versionCode 363`)
+
+### Added
+
+- Choose the live TV groups you want before importing a playlist. Edit the selection later or switch back to Import All.
 
 ### Changed
 
@@ -19,8 +23,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - You can clear a saved group selection with Import all even when the provider returns no groups or fails to load. TV focus returns to the editor after cancelling or correcting a validation error.
 - Complete automatic refreshes can clean up orphaned favorites, recents and channel settings. Filtered, incomplete and suspicious refreshes retain those records.
+- A catalog refresh can no longer overwrite a newer playback bookmark or bring back a bookmark you just cleared.
 - Android multiview waits longer between unsuccessful attempts to restore full frame rate.
 - Apple playback respects a pause during proxy setup and counts live stalls reported by AVPlayer.
+- Android handles stalled UHD streams and suspends secondary audio tracks in four-tile mode. Desktop updates improve live playback pacing and multiview controls.
 
 ## [3.6.2] - 2026-12-19 (`versionCode 362`)
 
