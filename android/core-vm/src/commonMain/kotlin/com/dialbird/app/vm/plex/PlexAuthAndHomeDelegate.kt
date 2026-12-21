@@ -412,10 +412,14 @@ internal class PlexAuthAndHomeDelegate(
                     ctx.activeEndpoint = null
                     withContext(ctx.mainImmediate) {
                         if (ctx.plexCredentialGen.get() != committedCredGen) return@withContext
+                        onCancelLibraryJobs()
+                        ctx.homeRevision.incrementAndGet()
                         ctx.syncPlexArtworkAuth(savedCfg)
                         ctx.ui.update { cur ->
                             cur.copy(
-                                plex = ctx.plexConfigToUiState(savedCfg, cur.plex).copy(
+                                // Never carry a previous account's library into a new OAuth session.
+                                plex = ctx.plexConfigToUiState(savedCfg).copy(
+                                    smartRules = cur.plex.smartRules,
                                     isSigningIn = false,
                                     pinId = 0L,
                                     pinCode = "",
@@ -1265,9 +1269,11 @@ internal class PlexAuthAndHomeDelegate(
         }
         ctx.activeEndpoint = probe
         withContext(ctx.mainImmediate) {
+            if (resetIdentityAndRoutes) onCancelLibraryJobs()
             ctx.syncPlexArtworkAuth(savedCfg, probe?.baseUrl ?: normalizedUrl)
             ctx.ui.update { cur ->
-                val basePlex = ctx.plexConfigToUiState(savedCfg, cur.plex)
+                val previous = if (resetIdentityAndRoutes) PlexUiState(smartRules = cur.plex.smartRules) else cur.plex
+                val basePlex = ctx.plexConfigToUiState(savedCfg, previous)
                 cur.copy(
                     plex = basePlex.copy(
                         homeUsers = if (resetIdentityAndRoutes) emptyList() else basePlex.homeUsers,

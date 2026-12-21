@@ -244,7 +244,12 @@ internal class JellyfinAuthDelegate(
         val expectedCredGen = ctx.jellyfinCredentialGen.get()
         ctx.ui.update { cur ->
             if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
-            cur.copy(jellyfin = cur.jellyfin.copy(authBusy = true, authError = null))
+            cur.copy(jellyfin = cur.jellyfin.copy(
+                authBusy = true,
+                authError = null,
+                quickConnectCode = "",
+                quickConnectPolling = false,
+            ))
         }
         jellyfinPasswordAuthJob = ctx.scope.launch {
             val res = runSuspendCatching {

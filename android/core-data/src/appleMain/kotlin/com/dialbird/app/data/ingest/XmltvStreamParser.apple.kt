@@ -162,6 +162,16 @@ private val ISO_8859_9_TABLE: CharArray by lazy {
     }
 }
 
+private val WINDOWS_1254_TABLE: CharArray by lazy {
+    CharArray(256) { i ->
+        when (i) {
+            0x81, 0x8D, 0x8E, 0x8F, 0x90, 0x9D, 0x9E -> '\uFFFD'
+            in 0x80..0x9F -> WINDOWS_1252_TABLE[i]
+            else -> ISO_8859_9_TABLE[i]
+        }
+    }
+}
+
 // ISO-8859-6 (Arabic)
 private val ISO_8859_6_TABLE: CharArray by lazy {
     CharArray(256) { i ->
@@ -206,7 +216,8 @@ internal actual fun platformResolveSingleByteCharsetTable(charsetName: String): 
         "ISO-8859-6", "ISO8859-6", "ARABIC" -> ISO_8859_6_TABLE
         "ISO-8859-7", "ISO8859-7", "GREEK", "GREEK8" -> ISO_8859_7_TABLE
         "ISO-8859-8", "ISO8859-8", "ISO-8859-8-I", "HEBREW" -> ISO_8859_8_TABLE
-        "ISO-8859-9", "ISO8859-9", "LATIN5", "LATIN-5", "WINDOWS-1254", "CP1254" -> ISO_8859_9_TABLE
+        "ISO-8859-9", "ISO8859-9", "LATIN5", "LATIN-5" -> ISO_8859_9_TABLE
+        "WINDOWS-1254", "CP1254", "CP-1254", "WIN1254" -> WINDOWS_1254_TABLE
         "KOI8-R", "KOI8R" -> KOI8_R_TABLE
         else -> null
     }

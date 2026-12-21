@@ -241,8 +241,14 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                 maxBytes = MAX_DECOMPRESSED_BYTES,
                 compressedBytesRead = countingCompressed?.let { counter -> { counter.bytesRead } },
             ).buffer()
-            val encoding = XmlCharsetSniffer.sniffAndSkipBom(effective, fallbackCharsetName)
-            return effective to StreamingXmlCharReader(effective, encoding)
+            try {
+                val encoding = XmlCharsetSniffer.sniffAndSkipBom(effective, fallbackCharsetName)
+                return effective to StreamingXmlCharReader(effective, encoding)
+            } catch (failure: Throwable) {
+                // No caller owns the inflater yet when the header read fails.
+                runCatching { effective.close() }
+                throw failure
+            }
         }
 
         private val canonicalSourceId = explicitCanonicalSourceId?.takeIf { it.isNotBlank() }
