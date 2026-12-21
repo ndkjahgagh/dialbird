@@ -12,12 +12,18 @@ struct BackupAndCloneSheet: View {
     @State private var status = ""
     #if !os(tvOS)
     @State private var showFileImporter = false
+    @State private var selectedFilename: String?
     #endif
 
     var body: some View {
         let restricted = model.uiState.isMutationRestricted
         NavigationStack {
             Form {
+                #if os(tvOS)
+                Section(model.loc("settings_backup_title")) {
+                    Text("File backup and restore are unavailable on Apple TV. Use User Sync to transfer supported settings.")
+                }
+                #else
                 Section(model.loc("settings_backup_export_settings")) {
                     Toggle(model.loc("settings_backup_export_creds"), isOn: $includeCreds)
                         .disabled(restricted)
@@ -32,6 +38,8 @@ struct BackupAndCloneSheet: View {
                         }
                         Task {
                             do {
+                                selectedFilename = nil
+                                backupText = ""
                                 backupText = try await model.store.exportBackupJson(
                                     includeCredentials: includeCreds,
                                     passphrase: exportPassphrase.isEmpty ? nil : exportPassphrase
@@ -43,32 +51,29 @@ struct BackupAndCloneSheet: View {
                         }
                     }
                     .disabled(restricted)
-                    #if !os(tvOS)
                     if !backupText.isEmpty {
                         ShareLink(item: backupText) {
                             Label(model.loc("settings_backup_export_settings"), systemImage: "square.and.arrow.up")
                         }
                     }
-                    #endif
                 }
 
                 Section(model.loc("settings_backup_restore_action")) {
-                    #if !os(tvOS)
-                    TextEditor(text: $backupText).frame(minHeight: 120)
+                    if let selectedFilename {
+                        Text(selectedFilename).font(.caption)
+                    }
+                    TextEditor(text: Binding(get: { backupText }, set: {
+                        selectedFilename = nil
+                        status = ""
+                        backupText = $0
+                    })).frame(minHeight: 120)
+                    .disabled(restricted)
                     Button {
                         showFileImporter = true
                     } label: {
                         Label(model.loc("settings_backup_json_label"), systemImage: "doc")
                     }
                     .disabled(restricted)
-                    #else
-                    // M255: Avoid dumping hundreds of KB of JSON into a single-line tvOS TextField.
-                    if !backupText.isEmpty {
-                        Text("\(backupText.count) B")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    #endif
                     // Always expose a dedicated Restore passphrase field regardless of the Export toggle
                     // so encrypted backups can always be decrypted on restore (VP1-APP-10).
                     SecureField(model.loc("settings_backup_passphrase_label"), text: $restorePassphrase)
@@ -96,11 +101,12 @@ struct BackupAndCloneSheet: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(restricted)
+                    .disabled(restricted || backupText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     if !status.isEmpty {
                         Text(status).font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                #endif
             }
             .navigationTitle(model.loc("settings_backup_title"))
             #if !os(tvOS)
@@ -109,14 +115,24 @@ struct BackupAndCloneSheet: View {
                 allowedContentTypes: [.json],
                 allowsMultipleSelection: false
             ) { result in
-                if case .success(let urls) = result, let url = urls.first {
-                    let accessed = url.startAccessingSecurityScopedResource()
-                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                    if let data = try? Data(contentsOf: url),
-                       let text = String(data: data, encoding: .utf8) {
-                        backupText = text
-                    }
-                }
+                if case .failure(let error) = result, (error as? CocoaError)?.code == .userCancelled { return }
+                if case .success(let urls) = result, urls.isEmpty { return }
+                selectedFilename = nil
+                restorePassphrase = ""
+                backupText = ""
+                status = model.loc("settings_backup_read_failed")
+                guard case .success(let urls) = result, let url = urls.first else { return }
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+                defer { try? handle.close() }
+                let limit = 2 * 1024 * 1024
+                guard let data = try? handle.read(upToCount: limit + 1), data.count <= limit,
+                      let text = String(data: data, encoding: .utf8),
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                backupText = text
+                selectedFilename = url.lastPathComponent
+                status = ""
             }
             #endif
             .toolbar {

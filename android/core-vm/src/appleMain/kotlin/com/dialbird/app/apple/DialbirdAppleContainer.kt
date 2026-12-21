@@ -148,10 +148,13 @@ interface AppleKeychainStringStore {
 }
 
 /** Swift UserNotifications-backed reminder bridge for [AppleReminderAlarms] (H52). */
+interface AppleReminderCompletion {
+    fun complete(accepted: Boolean)
+}
+
 interface AppleReminderDelegate {
-    fun schedule(reminder: ReminderEntity): Boolean
+    fun submit(reminder: ReminderEntity, immediate: Boolean, result: AppleReminderCompletion)
     fun cancel(reminderId: String)
-    fun postNotificationNow(reminder: ReminderEntity): Boolean
     fun warnsOnInexactAlarm(): Boolean
     fun inexactAlarmWarningMessage(): String?
 }
@@ -163,12 +166,26 @@ private class AppleReminderAlarms(
     private val isTvDevice: Boolean,
 ) : ReminderAlarms {
     override var activeBannerReminderId: String? = null
-    override fun schedule(reminder: ReminderEntity): Boolean = delegate?.schedule(reminder) ?: false
+    // The synchronous interface cannot confirm an asynchronous authorization prompt.
+    override fun schedule(reminder: ReminderEntity): Boolean = false
+    override suspend fun scheduleConfirmed(reminder: ReminderEntity) = submit(reminder, immediate = false)
+    override suspend fun postNotificationConfirmed(reminder: ReminderEntity) = submit(reminder, immediate = true)
+
+    private suspend fun submit(reminder: ReminderEntity, immediate: Boolean): Boolean {
+        val native = delegate ?: return false
+        return kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+            native.submit(reminder, immediate, object : AppleReminderCompletion {
+                override fun complete(accepted: Boolean) {
+                    continuation.resumeWith(Result.success(accepted))
+                }
+            })
+            continuation.invokeOnCancellation { native.cancel(reminder.reminderId) }
+        }
+    }
     override fun cancel(reminderId: String) {
         delegate?.cancel(reminderId)
     }
-    override fun postNotificationNow(reminder: ReminderEntity): Boolean =
-        delegate?.postNotificationNow(reminder) ?: false
+    override fun postNotificationNow(reminder: ReminderEntity): Boolean = false
     override fun parentRules(): ParentRules = parental.rules()
     override fun warnsOnInexactAlarm(): Boolean = delegate?.warnsOnInexactAlarm() ?: isTvDevice
     override fun inexactAlarmWarningMessage(): String? =
@@ -1570,13 +1587,14 @@ class AppleStorePlatformHost(
 }
 
 private class AppleSourceSyncPlatform(
+    private val reminders: AppleReminderDelegate?,
     private val storePlatform: AppleStorePlatformHost,
     private val playbackActiveProvider: () -> Boolean,
     private val runningRecordingsProvider: () -> Boolean,
     private val periodicScheduler: InProcessPeriodicSyncScheduler,
     private val meteredProvider: () -> Boolean,
 ) : SourceSyncPlatform {
-    override fun cancelReminderAlarm(reminderId: String) = Unit
+    override fun cancelReminderAlarm(reminderId: String) { reminders?.cancel(reminderId) }
     override fun clearVodReplayCache() = Unit
     override fun clearStartupCache() = storePlatform.clearStartupCatalogCache()
     override fun saveStartupCacheWithStats(snapshot: StartupCatalogSnapshot): Pair<Boolean, StartupCacheStats> =
@@ -1745,6 +1763,7 @@ class DialbirdAppleContainer(
             isTvDevice = isTvDevice,
         ),
         sourceSyncPlatform = AppleSourceSyncPlatform(
+            reminders = reminderDelegate,
             storePlatform = appleStorePlatform,
             playbackActiveProvider = { playbackEngine.hasActivePlayback() },
             runningRecordingsProvider = {

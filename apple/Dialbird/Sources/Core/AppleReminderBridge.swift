@@ -12,40 +12,35 @@ final class AppleReminderBridge: AppleReminderDelegate, @unchecked Sendable {
 
     #if !os(tvOS)
     private let lock = NSLock()
-    private var authorizationStatus: UNAuthorizationStatus = .notDetermined
-    private var requestedAuthorization = false
+    private var pending: [String: UUID] = [:]
 
-    private init() {
-        refreshAuthorizationStatus()
-    }
+    private init() {}
 
-    private func refreshAuthorizationStatus() {
-        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
-            guard let self else { return }
-            self.lock.lock()
-            self.authorizationStatus = settings.authorizationStatus
-            self.lock.unlock()
-        }
-    }
-
-    private func ensureAuthorizationRequested() {
-        lock.lock()
-        let shouldRequest = !requestedAuthorization && authorizationStatus == .notDetermined
-        if shouldRequest { requestedAuthorization = true }
-        lock.unlock()
-        guard shouldRequest else { return }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, _ in
-            guard let self else { return }
-            self.lock.lock()
-            self.authorizationStatus = granted ? .authorized : .denied
-            self.lock.unlock()
-        }
-    }
-
-    private func isExplicitlyDenied() -> Bool {
+    private func begin(_ id: String) -> UUID {
         lock.lock()
         defer { lock.unlock() }
-        return authorizationStatus == .denied
+        let token = UUID()
+        pending[id] = token
+        return token
+    }
+
+    private func isCurrent(_ id: String, _ token: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending[id] == token
+    }
+
+    private func finish(_ id: String, _ token: UUID, accepted: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard pending[id] == token else {
+            if accepted && pending[id] == nil {
+                UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id])
+            }
+            return false
+        }
+        pending[id] = nil
+        return accepted
     }
 
     private func notificationIdentifier(_ reminderId: String) -> String {
@@ -66,65 +61,57 @@ final class AppleReminderBridge: AppleReminderDelegate, @unchecked Sendable {
         return content
     }
 
-    func schedule(reminder: ReminderEntity) -> Bool {
-        refreshAuthorizationStatus()
-        ensureAuthorizationRequested()
-        if isExplicitlyDenied() {
-            return false
+    func submit(reminder: ReminderEntity, immediate: Bool, result: AppleReminderCompletion) {
+        let id = notificationIdentifier(reminder.reminderId)
+        let token = begin(id)
+        let center = UNUserNotificationCenter.current()
+        let content = buildContent(for: reminder)
+        let triggerTime = Double(reminder.triggerEpochSec)
+        Task {
+            var accepted = false
+            defer { result.complete(accepted: finish(id, token, accepted: accepted)) }
+            do {
+                let settings = await center.notificationSettings()
+                switch settings.authorizationStatus {
+                case .notDetermined:
+                    guard try await center.requestAuthorization(options: [.alert, .sound, .badge]) else { return }
+                case .authorized, .provisional, .ephemeral: break
+                default: return
+                }
+                guard isCurrent(id, token) else { return }
+                let delay = immediate ? 1.0 : max(1.0, triggerTime - Date().timeIntervalSince1970)
+                let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
+                try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
+                accepted = true
+            } catch {
+                // Report the queue failure through the shared in-app warning.
+            }
         }
-        let delay = max(1.0, Double(reminder.triggerEpochSec) - Date().timeIntervalSince1970)
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
-        let request = UNNotificationRequest(
-            identifier: notificationIdentifier(reminder.reminderId),
-            content: buildContent(for: reminder),
-            trigger: trigger
-        )
-        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
-        return true
     }
 
     func cancel(reminderId: String) {
         let id = notificationIdentifier(reminderId)
+        lock.lock()
+        defer { lock.unlock() }
+        pending[id] = nil
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: [id])
         center.removeDeliveredNotifications(withIdentifiers: [id])
     }
 
-    func postNotificationNow(reminder: ReminderEntity) -> Bool {
-        refreshAuthorizationStatus()
-        ensureAuthorizationRequested()
-        if isExplicitlyDenied() {
-            return false
-        }
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1.0, repeats: false)
-        let request = UNNotificationRequest(
-            identifier: notificationIdentifier(reminder.reminderId),
-            content: buildContent(for: reminder),
-            trigger: trigger
-        )
-        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
-        return true
-    }
-
-    func warnsOnInexactAlarm() -> Bool {
-        isExplicitlyDenied()
-    }
+    func warnsOnInexactAlarm() -> Bool { true }
 
     func inexactAlarmWarningMessage() -> String? {
-        isExplicitlyDenied() ? "Enable Notifications in Settings to receive Dialbird reminders." : nil
+        "The reminder is saved in Dialbird. iOS could not schedule the notification. Check Notifications in Settings."
     }
     #else
     private init() {}
 
-    func schedule(reminder: ReminderEntity) -> Bool {
-        false
+    func submit(reminder: ReminderEntity, immediate: Bool, result: AppleReminderCompletion) {
+        result.complete(accepted: false)
     }
 
     func cancel(reminderId: String) {}
-
-    func postNotificationNow(reminder: ReminderEntity) -> Bool {
-        false
-    }
 
     func warnsOnInexactAlarm() -> Bool {
         true
