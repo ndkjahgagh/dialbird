@@ -35,6 +35,7 @@ import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
+import okio.Buffer
 import okio.FileSystem
 import okio.IOException
 import okio.Path
@@ -124,13 +125,27 @@ class VodDownloadManager(
         plexServerMachineId: String = "",
         plexUserUuid: String = "",
     ): VodDownloadEntity {
-        val cleanId = sanitizeIdComponent(downloadId)
+        val owner = profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
+        val requestedId = sanitizeIdComponent(downloadId)
+        val cleanId = if (itemKind.startsWith("iptv_") &&
+            requestedId == buildScopedIptvDownloadId(owner, sourceId, itemKind, itemId)
+        ) {
+            resolveIptvDownloadId(owner, sourceId, itemKind, itemId, dao.findAllByItem(itemKind, itemId, owner))
+        } else {
+            requestedId
+        }
         val normalizedDir = downloadsDir.normalized()
         val key = transferKey(cleanId)
         return ConcurrentDownloadCoordinator.withClaim(key) {
             val existing = dao.getById(cleanId)
             var reusableExistingPath: Path? = null
             if (existing != null) {
+                // Check ownership before reusing a completed file, resuming a partial or
+                // deleting a checkpoint. Old sanitized IDs can represent unrelated items.
+                require(existing.profileId == owner && existing.sourceId == sourceId &&
+                    existing.itemKind == itemKind && existing.itemId == itemId &&
+                    existing.plexServerMachineId == plexServerMachineId && existing.plexUserUuid == plexUserUuid
+                ) { "Download ID belongs to a different item" }
                 val (rebasedExisting, existingPath) = OfflineSidecarFetcher.rebaseEntryIfNeeded(
                     entry = existing,
                     normalizedDir = normalizedDir,
@@ -201,7 +216,7 @@ class VodDownloadManager(
             val safeSidecarsJson = sanitizeSubtitleSidecarsJson(subtitleSidecarsJson.ifBlank { "[]" })
             val entity = VodDownloadEntity(
                 downloadId = cleanId,
-                profileId = profileId.ifBlank { UserProfileEntity.DEFAULT_ID },
+                profileId = owner,
                 sourceId = sourceId,
                 itemKind = itemKind,
                 itemId = itemId,
@@ -793,7 +808,44 @@ class VodDownloadManager(
             sourceId: String,
             itemKind: String,
             itemId: String,
-        ): String = sanitizeIdComponent("${profileId}_${sourceId}_${itemKind}_$itemId")
+        ): String {
+            // Preserve unambiguous numeric catalogue IDs. Else hash the original length-
+            // prefixed fields before filename normalization can erase case, punctuation or tails.
+            val raw = "${profileId}_${sourceId}_${itemKind}_$itemId"
+            if (raw.length <= 160 && (itemKind == "iptv_movie" || itemKind == "iptv_episode") &&
+                profileId.isSimpleScope() && sourceId.isSimpleScope() &&
+                itemId.isNotEmpty() && itemId.all { it in '0'..'9' }
+            ) return raw
+            val identity = Buffer()
+            for (field in listOf(profileId, sourceId, itemKind, itemId)) {
+                identity.writeInt(field.length)
+                identity.writeUtf8(field)
+            }
+            // Fits the 32-character filename component without another lossy compaction.
+            return "iv2-" + identity.readByteString().sha256().hex().take(28)
+        }
+
+        private fun String.isSimpleScope(): Boolean =
+            isNotEmpty() && all { it in 'a'..'z' || it in '0'..'9' || it == '-' }
+
+        /** Keep existing IDs, files and resume checkpoints only for the exact original owner. */
+        fun resolveIptvDownloadId(
+            profileId: String,
+            sourceId: String,
+            itemKind: String,
+            itemId: String,
+            candidates: List<VodDownloadEntity>,
+        ): String {
+            val current = buildScopedIptvDownloadId(profileId, sourceId, itemKind, itemId)
+            val owned = candidates.filter {
+                it.profileId == profileId && it.sourceId == sourceId && it.itemKind == itemKind && it.itemId == itemId
+            }
+            if (owned.isEmpty() || owned.any { it.downloadId == current }) return current
+            val previous = sanitizeIdComponent("${profileId}_${sourceId}_${itemKind}_$itemId")
+            if (owned.any { it.downloadId == previous }) return previous
+            val legacy = buildLegacyDownloadId(profileId, itemKind, itemId)
+            return if (owned.any { it.downloadId == legacy }) legacy else current
+        }
 
         fun buildScopedPlexDownloadId(
             profileId: String,

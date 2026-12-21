@@ -399,7 +399,11 @@ class VodDownloadController(
         }
         val profileId = st.activeProfile.id
         val downloadId = downloadIdOverride?.takeIf { it.isNotBlank() }
-            ?: buildDownloadId(profileId, itemKind, itemId)
+            ?: if (itemKind.startsWith("iptv_")) {
+                VodDownloadManager.resolveIptvDownloadId(profileId, sourceId, itemKind, itemId, st.vodDownloads)
+            } else {
+                buildDownloadId(profileId, itemKind, itemId)
+            }
         val encodedMarkersJson = OfflineDownloadMetadataCodec.encode(
             markersJsonOrEmpty = markersJson,
             contentRating = contentRating,
@@ -483,12 +487,6 @@ class VodDownloadController(
             else "${item.title} · $epLabel"
         } ?: item.title
         val subtitle = item.categoryName
-        val scopedId = buildScopedIptvDownloadId(
-            profileId = st.activeProfile.id,
-            sourceId = item.sourceId,
-            itemKind = itemKind,
-            itemId = itemId,
-        )
         return enqueueVodDownload(
             sourceId = item.sourceId,
             itemKind = itemKind,
@@ -502,7 +500,6 @@ class VodDownloadController(
             episodeNumber = episode?.episodeNumber ?: 0,
             containerExt = ext,
             resolvedRequest = resolvedRequest,
-            downloadIdOverride = scopedId,
             contentRating = item.rating,
             ratingKnown = true,
         )
