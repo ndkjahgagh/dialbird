@@ -24,11 +24,13 @@ internal class RecordingProvider(
         StreamUrlResolver.resolveLivePlayback(channel, source, secrets, userAgent)
 }
 
+internal const val RECORDING_FEED_PAGE_SIZE = 32
+
 internal suspend fun resolveRecordingChannel(
     booking: Recording,
     sources: List<PlaylistSourceEntity>,
     direct: ChannelEntity?,
-    replacements: suspend () -> List<ChannelEntity>,
+    replacements: suspend (offset: Int) -> List<ChannelEntity>,
     allowed: suspend (ChannelEntity) -> Boolean,
 ): ChannelEntity? {
     val enabled = sources.filter { it.enabled }.mapTo(HashSet()) { it.id }
@@ -46,14 +48,21 @@ internal suspend fun resolveRecordingChannel(
     // A lineup refresh can recycle IDs. A conflicting feed cannot be rescued by a similar title.
     if (feed.isBlank()) {
         if (booking.channelTitle.isBlank()) return null
-        return replacements().singleOrNull {
+        return replacements(0).singleOrNull {
             it.sourceId == booking.sourceId && matchesTitle(it)
         }?.takeIf { allowed(it) }
     }
-    // The DAO orders peers by priority. Prefer the booked provider even when it ranks last.
-    val candidates = replacements().filter { it.canonicalKey == feed && it.sourceId in enabled }
-    return candidates.firstOrNull { it.sourceId == booking.sourceId && allowed(it) }
-        ?: candidates.firstOrNull { it.sourceId != booking.sourceId && allowed(it) }
+    // The DAO puts the booked provider first. A whole page of blocked peers is
+    // not evidence that every matching station is unavailable.
+    var offset = 0
+    while (true) {
+        val page = replacements(offset)
+        val candidates = page.filter { it.canonicalKey == feed && it.sourceId in enabled }
+        val match = candidates.firstOrNull { it.sourceId == booking.sourceId && allowed(it) }
+            ?: candidates.firstOrNull { it.sourceId != booking.sourceId && allowed(it) }
+        if (match != null || page.size < RECORDING_FEED_PAGE_SIZE) return match
+        offset += page.size
+    }
 }
 
 internal suspend fun ChannelDao.recordingBackupCandidates(

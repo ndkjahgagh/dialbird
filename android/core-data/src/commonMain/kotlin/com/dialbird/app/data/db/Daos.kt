@@ -263,14 +263,16 @@ interface ChannelDao {
     )
     suspend fun getFirstEnabledByCanonicalKey(canonicalKey: String): ChannelEntity?
 
-    // DVR replacements must prefer the booked provider before applying the backup search bound.
+    // Keep the booked provider first across page boundaries, with a unique final sort key.
     @Query(
         "SELECT c.* FROM channels c INNER JOIN playlist_sources s ON c.sourceId = s.id " +
             "WHERE s.enabled = 1 AND c.canonicalKey = :canonicalKey " +
             "ORDER BY CASE WHEN c.sourceId = :preferredSourceId THEN 0 ELSE 1 END, " +
-            "s.priority, c.sortOrder, c.channelId LIMIT 32"
+            "s.priority, c.sortOrder, c.channelId LIMIT :pageSize OFFSET :offset"
     )
-    suspend fun getRecordingFeedCandidates(canonicalKey: String, preferredSourceId: String): List<ChannelEntity>
+    suspend fun getRecordingFeedCandidates(
+        canonicalKey: String, preferredSourceId: String, pageSize: Int, offset: Int,
+    ): List<ChannelEntity>
 
     @Query(
         "SELECT c.* FROM channels c INNER JOIN playlist_sources s ON c.sourceId = s.id " +

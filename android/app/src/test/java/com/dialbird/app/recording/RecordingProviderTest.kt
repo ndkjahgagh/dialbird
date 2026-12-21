@@ -63,6 +63,18 @@ class RecordingProviderTest {
     }
 
     @Test
+    fun blockedFirstPageDoesNotHidePermittedStation() = runBlocking {
+        val blocked = List(RECORDING_FEED_PAGE_SIZE) { newsA.copy(channelId = "blocked-$it") }
+        val offsets = mutableListOf<Int>()
+        val selected = resolveRecordingChannel(booking, sources, otherStation, { offset ->
+            offsets += offset
+            (blocked + newsB).drop(offset).take(RECORDING_FEED_PAGE_SIZE)
+        }) { it.channelId == newsB.channelId }
+        assertSame(newsB, selected)
+        assertEquals(listOf(0, RECORDING_FEED_PAGE_SIZE), offsets)
+    }
+
+    @Test
     fun foreignIdCannotBypassProfileOrDisabledProvider() = runBlocking {
         val recycled = newsB.copy(channelId = booking.channelId)
         assertNull(resolveRecordingChannel(booking, sources, recycled, { listOf(recycled) }) { false })

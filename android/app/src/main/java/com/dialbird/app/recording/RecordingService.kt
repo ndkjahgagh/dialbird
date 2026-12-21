@@ -321,9 +321,9 @@ class RecordingService : Service() {
                     booking = item,
                     sources = sources,
                     direct = channels.getById(item.channelId),
-                    replacements = {
+                    replacements = { offset ->
                         if (item.feedKey.isBlank()) channels.getBySource(item.sourceId)
-                        else channels.getRecordingFeedCandidates(item.feedKey, item.sourceId)
+                        else channels.getRecordingFeedCandidates(item.feedKey, item.sourceId, RECORDING_FEED_PAGE_SIZE, offset)
                     },
                     allowed = { candidate ->
                         val current = policy ?: externalPolicy().also { policy = it }
