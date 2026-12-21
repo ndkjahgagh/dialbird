@@ -875,7 +875,6 @@ internal class CatalogProjectionCoordinator(
         observed += store.jobs.launchTracked(store.parentScope) {
             store.db.recordingDao().observe().collectLatest { all ->
                 rawRecordings = all
-                hasLoadedRecordings = true
                 val snap = store.uiStateHolder.value
                 val progress = rawContinueWatching
                 val projection = withContext(store.defaultDispatcher) {
@@ -910,6 +909,7 @@ internal class CatalogProjectionCoordinator(
                         unifiedContinueWatching = projection.unifiedCw,
                     ).withLatestWatchProgress(progress)
                 }
+                hasLoadedRecordings = true
                 scheduleTvHomeWatchNextSync(rawContinueWatching)
                 store.deepLinks.maybeExecutePendingDeepLink()
             }
@@ -1236,7 +1236,6 @@ internal class CatalogProjectionCoordinator(
                     SportsReplayFilter.deduplicateReplays(valid, priorities) to counts
                 }
                 rawReplays = deduped
-                hasLoadedReplays = true
                 store.sports.bumpReplaysGen()
                 store.uiStateHolder.update { cur ->
                     val effRules = ParentalGate.effectiveRules(cur.parent, cur.activeProfile)
@@ -1253,6 +1252,7 @@ internal class CatalogProjectionCoordinator(
                         replayCountsBySource = countsBySource,
                     )
                 }
+                hasLoadedReplays = true
                 store.sports.catalogIndex?.replays = store.uiStateHolder.value.sportsReplays
                 store.sports.recomputeMatchedSports()
                 store.rehydratePendingCastTargetIfNeededInternal()
@@ -1454,7 +1454,6 @@ internal class CatalogProjectionCoordinator(
             allProgressByKey = allTypedProgress.associateBy { it.itemKey }
             rawContinueWatching = typedProgress
             rawVodDownloads = typedDownloads
-            hasLoadedVodDownloads = true
             hasLoadedFavoritesFromRoom = true
             hasLoadedRecentsFromRoom = true
             store.uiStateHolder.update { cur ->
@@ -1483,6 +1482,10 @@ internal class CatalogProjectionCoordinator(
                     trashedRecordingIds = trashedForProfile,
                     unifiedContinueWatching = finalUcw,
                 )
+            }
+            if (store.uiStateHolder.value.activeProfile == snap.activeProfile) {
+                hasLoadedVodDownloads = true
+                store.deepLinks.maybeExecutePendingDeepLink()
             }
         }
     }

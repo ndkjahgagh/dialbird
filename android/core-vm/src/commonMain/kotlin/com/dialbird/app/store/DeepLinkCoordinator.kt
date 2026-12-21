@@ -184,7 +184,7 @@ internal class DeepLinkCoordinator(
         // never for a later request or an already published but missing item.
         val catalog = store.catalogProjection
         val waiting = when (queued) {
-            is PendingDeepLink.Channel, is PendingDeepLink.Catchup -> catalog.catalogProjectionGen.get() == 0L
+            is PendingDeepLink.Channel, is PendingDeepLink.Catchup -> !st.catalogFromDatabase
             is PendingDeepLink.Recording -> !catalog.hasLoadedRecordings
             is PendingDeepLink.Replay -> !catalog.hasLoadedReplays
             is PendingDeepLink.OfflineVod -> !catalog.hasLoadedVodDownloads
@@ -212,8 +212,8 @@ internal class DeepLinkCoordinator(
             baseRules
         }
         // M133: Only treat a missing channel as unavailable once the full Room catalog projection has
-        // published (catalogProjectionGen > 0); the 2,500-channel startup cache is only a subset.
-        val fullCatalogLoaded = store.catalogProjection.catalogProjectionGen.get() > 0L &&
+        // published; the 2,500-channel startup cache is only a subset.
+        val fullCatalogLoaded = st.catalogFromDatabase &&
             st.sources.isNotEmpty() &&
             !st.isSyncing
         when (pending) {

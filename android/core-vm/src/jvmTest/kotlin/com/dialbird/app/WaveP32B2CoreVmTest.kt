@@ -139,6 +139,97 @@ class WaveP32B2CoreVmTest {
     // -------------------------------------------------------------------------
 
     @Test
+    fun lateCatalogRestartsChannelLinkWindowOnlyOncePublished() = runBlocking {
+        val db = newInMemoryDb()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val store = createStore(db, scope)
+            store.hostLifecycle.isHostForeground = true
+            store.mutableUiState.update {
+                it.copy(onboardingCompleted = true, showOnboardingOverlay = false, catalogFromDatabase = false)
+            }
+            val expired = store.storePlatform.elapsedRealtimeMs() - 16_000L
+            val link = com.dialbird.app.store.DeepLinkCoordinator.PendingDeepLink.Channel("ch", createdAtMs = expired)
+            store.deepLinks.pendingDeepLink = link
+            // Generation advances as a projection starts, before any channels have been published.
+            store.catalogProjection.catalogProjectionGen.incrementAndGet()
+            assertFalse(store.deepLinks.maybeExecutePendingDeepLink())
+            assertEquals(link, store.deepLinks.pendingDeepLink)
+            store.mutableUiState.update { it.copy(catalogFromDatabase = true) }
+            assertFalse(store.deepLinks.maybeExecutePendingDeepLink())
+            assertTrue(requireNotNull(store.deepLinks.pendingDeepLink).createdAtMs > expired)
+            store.deepLinks.pendingDeepLink = link
+            assertFalse(store.deepLinks.maybeExecutePendingDeepLink())
+            assertNull(store.deepLinks.pendingDeepLink)
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun channelNavigationUsesOnlyTheOriginatingScreenFilter() = runBlocking {
+        val db = newInMemoryDb()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val store = createStore(db, scope)
+            val channels = (1..3).map { i ->
+                ChannelEntity(channelId = "ch-$i", sourceId = "s", title = "Station $i", streamRef = "ref-$i")
+            }
+            store.mutableUiState.update {
+                it.copy(activeSection = NavSection.ALL_CHANNELS, visibleChannels = channels,
+                    tvGuideFavoritesOnly = true, directoryFavoritesOnly = false,
+                    favoriteChannelIds = setOf("ch-1", "ch-3"))
+            }
+            assertEquals(channels, store.getActiveChannelNavigationList())
+            store.mutableUiState.update { it.copy(activeSection = NavSection.TV_GUIDE) }
+            assertEquals(listOf(channels.first(), channels.last()), store.getActiveChannelNavigationList())
+            store.mutableUiState.update { it.copy(tvGuideFavoritesOnly = false, directoryFavoritesOnly = true) }
+            assertEquals(channels, store.getActiveChannelNavigationList())
+            store.mutableUiState.update { it.copy(activeSection = NavSection.ALL_CHANNELS) }
+            assertEquals(listOf(channels.first(), channels.last()), store.getActiveChannelNavigationList())
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun enteringPipWhileForegroundFollowsAudioOnlyOnTheInitialSwitch() = runBlocking {
+        val db = newInMemoryDb()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val store = createStore(db, scope)
+            store.hostLifecycle.isHostForeground = true
+            val source = PlaylistSourceEntity("s", "Fixture", SourceType.M3U_PLAYLIST.name,
+                ClassificationMode.CURATED_PASSTHROUGH.name, maxConnections = 2, enabled = true)
+            val channels = (1..2).map { i ->
+                ChannelEntity(channelId = "ch-$i", sourceId = "s", title = "Station $i",
+                    canonicalKey = "ch-$i", streamRef = "https://example.invalid/$i.ts")
+            }
+            store.mutableUiState.update {
+                it.copy(activeSection = NavSection.MULTI_VIEW, sources = listOf(source), allEnabledChannels = channels,
+                    visibleChannels = channels,
+                    multiViewBudget = it.multiViewBudget.copy(isMultiViewSupported = true,
+                        maxConcurrentTiles = 2, allowedLayouts = listOf("2-split", "pip")),
+                    multiView = MultiViewUiState(layout = "2-split", tileChannels = channels,
+                        focusedTileIndex = 1, audioPlayingTileIndex = 1, primaryTileIndex = 0))
+            }
+            store.setMultiViewLayout(MultiViewLayoutPreset.PIP.wireId)
+            val pip = store.uiState.value.multiView
+            assertEquals(2, pip.tileChannels.size)
+            assertEquals("ch-2", pip.tileChannels[pip.primaryTileIndex].channelId)
+            val manual = 1 - pip.primaryTileIndex
+            store.mutableUiState.update { it.copy(multiView = it.multiView.copy(primaryTileIndex = manual)) }
+            store.setMultiViewLayout(MultiViewLayoutPreset.PIP.wireId)
+            assertEquals(manual, store.uiState.value.multiView.primaryTileIndex)
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
     fun m98_switchToPipSynchronizesPrimaryTileIndexWithAudibleChannel() = runBlocking {
         val db = newInMemoryDb()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
