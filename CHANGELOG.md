@@ -26,6 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A catalog refresh can no longer overwrite a newer playback bookmark or bring back a bookmark you just cleared.
 - Resuming an offline download as soon as it shows Paused now waits for the previous transfer to finish stopping.
 - Returning to a replay in the TV Guide restores focus to the selected program even when the filtered rows are still loading.
+- Closing LAN pairing no longer crashes if the last connected client disconnects at the same time.
 - Android multiview waits longer between unsuccessful attempts to restore full frame rate.
 - Apple playback respects a pause during proxy setup and counts live stalls reported by AVPlayer.
 - Android handles stalled UHD streams and suspends secondary audio tracks in four-tile mode. Desktop updates improve live playback pacing and multiview controls.

@@ -32,7 +32,6 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.SSLSocket
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
@@ -63,7 +62,8 @@ class LanOnboardingServer(
     private val stateLock = Any()
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val rng = SecureRandom()
-    private val activeClientSockets = ConcurrentHashMap.newKeySet<Socket>()
+    // Guard all access with stateLock so stopLocked sees a stable set for this session.
+    private val activeClientSockets = mutableSetOf<Socket>()
     private val pinLimiter = LanPinAttemptLimiter()
     private val discoveryResponder = LanCloneDiscoveryResponder()
     private val clockOriginNanos = System.nanoTime()
@@ -222,7 +222,15 @@ class LanOnboardingServer(
                         runCatching { client.close() }
                         continue
                     }
-                    activeClientSockets.add(client)
+                    // stop() may have closed the listener after accept() returned.
+                    val registered = synchronized(stateLock) {
+                        isRunning && currentGeneration == myGen && activeClientSockets.add(client)
+                    }
+                    if (!registered) {
+                        runCatching { client.close() }
+                        sessionSemaphore.release()
+                        continue
+                    }
                     launch(Dispatchers.IO) {
                         try {
                             handleClient(client, sessionSnap)
@@ -234,7 +242,7 @@ class LanOnboardingServer(
                             java.util.logging.Logger.getLogger("LanOnboardingServer")
                                 .warning("Client request failed (${failure.javaClass.simpleName})")
                         } finally {
-                            activeClientSockets.remove(client)
+                            synchronized(stateLock) { activeClientSockets.remove(client) }
                             runCatching { client.close() }
                             sessionSemaphore.release()
                         }
