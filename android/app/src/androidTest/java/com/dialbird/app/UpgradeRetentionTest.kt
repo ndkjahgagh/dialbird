@@ -29,6 +29,10 @@ class UpgradeRetentionTest {
         val db = DialbirdDatabase.getInstance(ctx)
         val prefs = ctx.getSharedPreferences("dialbird_prefs", 0)
         val seed = phase == "seed"
+        // Cold start prunes progress older than 30 days. Persist one recent timestamp
+        // so verification can compare the entire row without making it newer.
+        val watchedAt = if (seed) System.currentTimeMillis() else prefs.getLong("upgrade_fixture_watched", -1)
+        check(watchedAt > 0)
         val providers = listOf("fixture-a", "fixture-b")
         val profiles = listOf("ordinary", "locked", "kids")
         val chain = """["fixture-b:7","fixture-a:8"]"""
@@ -36,9 +40,9 @@ class UpgradeRetentionTest {
             createdAtEpochMs = 1, newOnly = true, recurrenceRule = "DAILY", recurrenceStartMinutes = 60,
             recurrenceDurationMinutes = 60)
         val recording = Recording("36400000-0000-4000-8000-000000000001", "fixture-a:7", "fixture-a", "News", "group",
-            "feed", "Replay", 1000, 100000, Recording.COMPLETE)
+            "feed", "Replay", watchedAt - 99000, watchedAt, Recording.COMPLETE)
         val progress = PlaybackProgressEntity("recording:${recording.id}", "recording", recording.id,
-            recording.title, positionMs = 67000, durationMs = 99000, updatedAtEpochMs = 42,
+            recording.title, positionMs = 67000, durationMs = 99000, updatedAtEpochMs = watchedAt,
             partIndex = 1, partPositionMs = 7000, profileId = "locked")
         val parts = listOf("stream.ts", "stream-1.ts")
         fun marker(i: Int) = ByteArray(RecordingStorage.MIN_VALID_TS_BYTES.toInt() + 188) { (i + 1).toByte() }
@@ -67,7 +71,8 @@ class UpgradeRetentionTest {
             val dir = recording.directory(ctx).apply { mkdirs() }
             parts.forEachIndexed { i, name -> File(dir, name).writeBytes(marker(i)) }
             db.playbackProgressDao().upsert(progress)
-            check(prefs.edit().putInt("upgrade_fixture_origin", BuildConfig.VERSION_CODE).commit())
+            check(prefs.edit().putInt("upgrade_fixture_origin", BuildConfig.VERSION_CODE)
+                .putLong("upgrade_fixture_watched", watchedAt).commit())
         } else {
             assertEquals(364, BuildConfig.VERSION_CODE)
         }
