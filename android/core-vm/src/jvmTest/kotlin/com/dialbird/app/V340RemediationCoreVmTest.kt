@@ -114,6 +114,9 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -1888,6 +1891,59 @@ class V340RemediationCoreVmTest {
         }
     }
 
+
+    @Test
+    fun profileProjectionCannotRollBackANewerWatchlistEdit() = runBlocking {
+        val dir = Files.createTempDirectory("watchlist-reload-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
+        val parent = CoroutineScope(SupervisorJob() + testDispatcher)
+        val paused = CompletableDeferred<Runnable>()
+        val projection = CoroutineName("pause-profile-projection")
+        val dispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                if (context[CoroutineName] == projection && paused.complete(block)) return
+                Dispatchers.Default.dispatch(context, block)
+            }
+        }
+        val prefs = InMemoryPreferencesStore()
+        ModuleGatingPolicy.persistModules(prefs, EnabledAppModules(iptvLive = true, iptvVod = true))
+        prefs.edit(commit = true) {
+            putBoolean("modules_configured", true)
+            putBoolean("onboarding_completed", true)
+        }
+        val store = DialbirdStore(
+            httpClient = offlineHttp, parentScope = parent, prefs = prefs,
+            parental = ParentalControls(prefs), secretStore = InMemorySecretStore(),
+            dbProvider = { db }, playbackEngine = FakePlaybackEngine(),
+            storePlatform = JvmStorePlatformHost(), espnFetcher = noOpEspnFetcher(),
+            mainImmediate = testDispatcher, defaultDispatcher = dispatcher,
+        )
+        try {
+            withTimeout(10_000) {
+                store.jobs.get(com.dialbird.app.store.HostLifecycleCoordinator.JOB_BACKGROUND_INIT)?.join()
+                val profile = store.uiState.value.activeProfile.id
+                fun toggle(id: String) = store.toggleVodWatchlist(id, "iptv_movie", "source", id)
+                assertTrue(toggle("old"))
+                // Pause this reload after reading preferences and before publishing the result.
+                val reload = async(projection) { store.catalogProjection.reloadProfileScopedState(profile) }
+                val resume = paused.await()
+                try {
+                    assertFalse(toggle("old"))
+                    assertTrue(toggle("new"))
+                } finally {
+                    resume.run()
+                }
+                reload.await()
+                assertEquals(listOf("new"), store.uiState.value.vodWatchlist.map { it.itemId })
+            }
+        } finally {
+            store.onCleared()
+            parent.coroutineContext[Job]?.cancelAndJoin()
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
+
     @Test
     fun p02WatchlistFilteringAndSmartRuleEvaluationTrigger() = runBlocking {
         val tempDir = Files.createTempDirectory("dialbird-w6b-p02-smart-").toFile()
@@ -1960,14 +2016,14 @@ class V340RemediationCoreVmTest {
                     title = "JF Documentary",
                 ),
             )
-            assertEquals(2, createdStore.uiState.value.vodWatchlist.size)
+            assertEquals(2, createdStore.uiState.value.vodWatchlist.size, "A startup projection lost a watchlist edit")
 
             // Locking Plex Home hides Plex watchlist entries on reload/profile sync while keeping Jellyfin.
             // Bump plexSessionGen on testDispatcher so any in-flight startup initializeFromStore() cannot overwrite the lock.
             withContext(testDispatcher) {
                 createdStore.plexController.plexSessionGen.incrementAndGet()
                 secretStore.setPlexConfig(secretStore.getPlexConfig()!!.copy(homeSessionLocked = true))
-                createdStore.mutableUiState.update { it.copy(plex = it.plex.copy(homeSessionLocked = true)) }
+                createdStore.uiStateHolder.update { it.copy(plex = it.plex.copy(homeSessionLocked = true)) }
                 createdStore.toggleVodWatchlist(
                     itemId = "vod-9",
                     itemKind = "iptv_movie",
@@ -1979,7 +2035,7 @@ class V340RemediationCoreVmTest {
             assertTrue(createdStore.uiState.value.vodWatchlist.any { it.sourceId == "jellyfin" })
 
             // Parental lockReplays blocks new watchlist mutations
-            createdStore.mutableUiState.update {
+            createdStore.uiStateHolder.update {
                 it.copy(parent = ParentRules(enabled = true, unlocked = false, lockReplays = true))
             }
             assertFalse(
@@ -2100,7 +2156,7 @@ class V340RemediationCoreVmTest {
                 }.vodDownloads.first { it.itemId == "511" }
             }
             assertEquals("u-owner", completedSmartEp.plexUserUuid)
-            assertTrue(File(completedSmartEp.localPath).isFile)
+            assertTrue(File(completedSmartEp.localPath).isFile, "Smart download completed without a local file")
         } finally {
             withContext(NonCancellable) {
                 store?.onCleared()

@@ -1350,9 +1350,15 @@ internal class CatalogProjectionCoordinator(
                         PlexSessionProjection(dls, wl, cw, map, ucw)
                     }
                     store.uiStateHolder.update { cur ->
-                        if (!sameProjectionSessionGuard(cur, snap)) {
+                        // A toggle can commit while the preference read or filtering is in flight.
+                        // On contention, re-read under the preference lock and apply the current profile and parental rules.
+                        if (cur.activeProfile.id != snap.activeProfile.id) return@update cur
+                        if (!sameProjectionSessionGuard(cur, snap) || cur.vodWatchlist !== snap.vodWatchlist) {
                             projectWatchProgress(
-                                cur.copy(vodDownloads = rawDls.filter { store.parentalSession.canAccessOfflineDownload(it, cur) }),
+                                cur.copy(
+                                    vodDownloads = rawDls.filter { store.parentalSession.canAccessOfflineDownload(it, cur) },
+                                    vodWatchlist = latestVisibleWatchlist(cur),
+                                ),
                                 rawContinueWatching,
                             )
                         } else {
@@ -1369,6 +1375,11 @@ internal class CatalogProjectionCoordinator(
         }
         dbObserverJobs = observed
     }
+
+    private fun latestVisibleWatchlist(cur: MainUiState): List<VodWatchlistItem> =
+        store.parentalSession.filterVodWatchlistForState(
+            UxPreferencesStore.readVodWatchlist(store.prefs, profileId = cur.activeProfile.id), cur,
+        )
 
     suspend fun reloadProfileScopedState(profileId: String) {
         val cleanPid = profileId.trim().ifEmpty { UserProfileEntity.DEFAULT_ID }
@@ -1389,6 +1400,8 @@ internal class CatalogProjectionCoordinator(
         @Suppress("UNCHECKED_CAST")
         val typedDownloads = downloads as List<VodDownloadEntity>
 
+        // Capture this before IO. A later snapshot can already include an intervening edit.
+        val watchlistBeforeRead = store.uiStateHolder.value.vodWatchlist
         val watchlistForProfile = withContext(store.ioDispatcher) {
             UxPreferencesStore.readVodWatchlist(store.prefs, profileId = cleanPid)
         }
@@ -1458,13 +1471,13 @@ internal class CatalogProjectionCoordinator(
             hasLoadedRecentsFromRoom = true
             store.uiStateHolder.update { cur ->
                 if (cur.activeProfile != snap.activeProfile) return@update cur
-                if (!sameProjectionSessionGuard(cur, snap)) {
+                if (!sameProjectionSessionGuard(cur, snap) || cur.vodWatchlist !== watchlistBeforeRead) {
                     val latest = cur.copy(
                         favoriteChannelIds = typedFavs.map { it.channelId }.toSet(),
                         favoriteOrderIds = typedFavs.map { it.channelId },
                         recentChannelIds = typedRecents.map { it.channelId },
                         vodDownloads = typedDownloads.filter { store.parentalSession.canAccessOfflineDownload(it, cur) },
-                        vodWatchlist = store.parentalSession.filterVodWatchlistForState(watchlistForProfile, cur),
+                        vodWatchlist = latestVisibleWatchlist(cur),
                         followedProgrammes = followedForProfile,
                         trashedRecordingIds = trashedForProfile,
                     )

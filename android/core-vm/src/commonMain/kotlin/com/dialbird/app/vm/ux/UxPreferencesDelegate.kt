@@ -291,6 +291,7 @@ internal class UxPreferencesDelegate(
         val cleanPid = profileId.trim().ifEmpty { UserProfileEntity.DEFAULT_ID }
         val ux = UxPreferencesStore.readUxSettings(ctx.prefs)
         IptvHttpClient.configureDoh(ux.dohEnabled, ux.dohProvider)
+        val watchlistBeforeRead = ctx.ui.value.vodWatchlist
         val watchlist = UxPreferencesStore.readVodWatchlist(ctx.prefs, profileId = cleanPid)
         val followed = UxPreferencesStore.readFollowedProgrammes(ctx.prefs, profileId = cleanPid)
         val speedHistory = UxPreferencesStore.readSpeedTestHistory(ctx.prefs)
@@ -303,7 +304,9 @@ internal class UxPreferencesDelegate(
                 watchedThresholdPercent = ux.watchedThresholdPercent,
                 dohEnabled = ux.dohEnabled,
                 dohProvider = DohProvider.fromId(ux.dohProvider),
-                vodWatchlist = watchlist,
+                vodWatchlist = if (cur.activeProfile.id == cleanPid && cur.vodWatchlist === watchlistBeforeRead) {
+                    watchlist
+                } else cur.vodWatchlist,
                 followedProgrammes = followed,
                 speedTest = cur.speedTest.copy(
                     lastResult = speedHistory.firstOrNull(),
