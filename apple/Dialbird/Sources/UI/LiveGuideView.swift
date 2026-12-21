@@ -37,6 +37,7 @@ struct AppleGuideProgramSearchSnapshot {
 }
 
 private struct AppleGuideChannelListKey: Equatable {
+    let profileId: String
     let catalogRevision: Int64
     let channelsCount: Int
     let favoriteIds: Set<String>
@@ -126,6 +127,44 @@ struct GuideTimelineGeometry: Equatable {
 struct AppleGuideProgramFocusKey: Hashable {
     let channelId: String
     let programStartEpochSec: Int64
+}
+
+/// The player replaces the guide in HybridRootView. Resolve its return target
+/// against the new filtered rows, never the previous SwiftUI view's indices.
+struct AppleGuideReplayReturn: Equatable {
+    let profileId: String
+    let sequence: Int32
+    let target: AppleGuideProgramFocusKey
+
+    func offsetSteps(nowSec: Int64, geometry: GuideTimelineGeometry) -> Int {
+        let shift = target.programStartEpochSec / geometry.slotSeconds - nowSec / geometry.slotSeconds
+        return Int(max(-336, min(336, shift)))
+    }
+
+    enum Destination: Equatable {
+        case waiting
+        case unavailable
+        case row(Int)
+    }
+
+    func destination(rows: [ChannelEntity], filterReady: Bool, catalogReady: Bool) -> Destination {
+        guard filterReady else { return .waiting }
+        if let index = rows.firstIndex(where: { $0.channelId == target.channelId }) {
+            return .row(index)
+        }
+        return catalogReady ? .unavailable : .waiting
+    }
+}
+
+struct AppleGuideWindowLoad: Equatable {
+    let key: String
+    let listRevision: UInt64
+    let anchorChunk: Int
+    let replay: AppleGuideReplayReturn?
+
+    func canRestore(channelId: String, completed: AppleGuideWindowLoad?) -> Bool {
+        replay?.target.channelId == channelId && completed == self
+    }
 }
 
 struct AppleGuideProgramActionEligibility: Equatable {
@@ -257,6 +296,7 @@ struct LiveGuideView: View {
     @State private var windowPrograms: [String: [EpgProgramEntity]] = [:]
     @State private var loadedGridWindowKey: String = ""
     @State private var gridAnchorIndex: Int = 0
+    @State private var readyReplayWindow: AppleGuideWindowLoad?
     @State private var showSavedSearchesSheet = false
     @State private var showProviderHealthSheet = false
     @State private var programSearchSnapshot: AppleGuideProgramSearchSnapshot?
@@ -407,7 +447,7 @@ struct LiveGuideView: View {
                 channelListPane(displayed, liveNowMatches: eligibleLiveNow, programMatches: eligiblePrograms, state: st, selectedId: selectedChannel?.channelId)
             }
         }
-        .onChange(of: focusedChannelId) { _, fid in
+        .onChange(of: focusedChannelId) { previous, fid in
             if let fid, fid != manuallyStoppedPreviewId {
                 manuallyStoppedPreviewId = nil
             }
@@ -415,6 +455,9 @@ struct LiveGuideView: View {
             guard let fid,
                   let ch = displayed.first(where: { $0.channelId == fid }) else {
                 return
+            }
+            if previous != nil, let request = replayReturn(curSt), fid != request.target.channelId {
+                cancelReplayReturn()
             }
             focusRestoreTask?.cancel()
             lastChannelFocusRestoreId = fid
@@ -427,8 +470,11 @@ struct LiveGuideView: View {
                 inspectedProgram = curProg
             }
         }
-        .onChange(of: focusedProgramKey) { _, pKey in
+        .onChange(of: focusedProgramKey) { previous, pKey in
             guard let pKey else { return }
+            if previous != nil, let request = replayReturn(model.uiState), request.target != pKey {
+                cancelReplayReturn()
+            }
             focusRestoreTask?.cancel()
             lastFocusRestoreKey = pKey
             lastChannelFocusRestoreId = pKey.channelId
@@ -444,10 +490,8 @@ struct LiveGuideView: View {
                 inspectedProgram = prog
             }
         }
-        .onChange(of: st.singlePlayer.isSinglePlayerOpen) { wasOpen, isOpen in
-            if wasOpen && !isOpen {
-                scheduleGuideFocusRestore()
-            }
+        .onChange(of: isSearchFieldFocused) { _, editing in
+            if editing { cancelReplayReturn() }
         }
         .task(id: dwellKey) {
             guard let targetId = dwellKey.targetChannelId,
@@ -522,6 +566,9 @@ struct LiveGuideView: View {
         }
         .onChange(of: st.activeProfile.id) { _, _ in
             focusRestoreTask?.cancel()
+            cancelReplayReturn()
+            windowPrograms = [:]
+            loadedGridWindowKey = ""
             lastFocusRestoreKey = nil
             lastChannelFocusRestoreId = nil
             inspectedChannel = nil
@@ -624,6 +671,7 @@ struct LiveGuideView: View {
 
                 if isInspectorSplit && st.activeSection == .tvGuide {
                     Button {
+                        cancelReplayReturn()
                         model.store.setTvGuideGridMode(gridMode: !st.tvGuideGridMode)
                     } label: {
                         DialbirdPill(
@@ -810,37 +858,114 @@ struct LiveGuideView: View {
         .background(theme.cardFocused)
     }
 
+    private func replayReturn(_ st: MainUiState) -> AppleGuideReplayReturn? {
+        guard st.isTvDevice, st.activeSection == .tvGuide, st.tvGuideGridMode,
+              st.pendingDirectoryFocusRestore, !st.singlePlayer.isSinglePlayerOpen,
+              let channelId = st.lastReturnedChannelId,
+              let start = st.lastReturnedProgramStartSec?.int64Value else { return nil }
+        return AppleGuideReplayReturn(
+            profileId: st.activeProfile.id, sequence: st.returnToDirectoryFocusSeq,
+            target: AppleGuideProgramFocusKey(channelId: channelId, programStartEpochSec: start)
+        )
+    }
+
+    private func cancelReplayReturn() {
+        readyReplayWindow = nil
+        if replayReturn(model.uiState) != nil { model.store.consumePendingDirectoryFocusRestore() }
+    }
+
+    private func replayDestination(_ request: AppleGuideReplayReturn, state st: MainUiState) -> AppleGuideReplayReturn.Destination {
+        let query = pendingQuery ?? st.directorySearchQuery
+        let searchReady = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || st.ftsSearchChannelIds != nil
+        return request.destination(
+            rows: cachedChannels, filterReady: lastFilterKey == Self.makeListKey(st, query: query),
+            catalogReady: st.hasLoadedCatalog && !st.isSyncing && searchReady
+        )
+    }
+
+    private func restoreReplayRow(
+        _ channel: ChannelEntity, load: AppleGuideWindowLoad, windowStart: Int64, geometry: GuideTimelineGeometry
+    ) {
+        let st = model.uiState
+        guard let replay = load.replay, replay == replayReturn(st),
+              replay.target.channelId == channel.channelId,
+              load.listRevision == channelListRevision,
+              lastFilterKey == Self.makeListKey(st, query: pendingQuery ?? st.directorySearchQuery),
+              load.key == "\(windowStart)|\(windowStart + geometry.windowDurationSeconds)|\(st.epgRevision)"
+        else { return }
+        defer { cancelReplayReturn() }
+        guard !showChannelOptions, !showCompactInspector, !showKeypadSheet, !showSavedSearchesSheet,
+              !showProviderHealthSheet, !isSearchFieldFocused, !st.showProfilePicker else { return }
+
+        focusRestoreTask?.cancel()
+        let program = Self.visibleProgram(
+            startSec: replay.target.programStartEpochSec,
+            programs: windowPrograms[channel.channelId] ?? st.epgByChannelId[channel.channelId] ?? [],
+            windowStart: windowStart, geometry: geometry
+        )
+        inspectedSearchKey = nil
+        inspectedChannel = channel
+        inspectedProgram = program
+        lastChannelFocusRestoreId = channel.channelId
+        lastFocusRestoreKey = program == nil ? nil : replay.target
+        if program != nil {
+            focusedProgramKey = replay.target
+        } else {
+            // A removed or fully overlapped airing has no focusable button.
+            focusedChannelId = channel.channelId
+        }
+    }
+
     @ViewBuilder
     private func epgTimeGridPane(_ channels: [ChannelEntity], liveNowMatches: [LiveNowSearchHit], programMatches: [EpgSearchResult], state st: MainUiState, selectedId: String?) -> some View {
         let nowSec = Int64(Date().timeIntervalSince1970)
         let geometry = GuideTimelineGeometry()
-        let windowStart = geometry.windowStart(nowSec: nowSec, offsetSteps: gridWindowOffsetSteps)
+        let request = replayReturn(st)
+        let destination = request.map { replayDestination($0, state: st) }
+        let restoreIndex: Int? = {
+            if case let .row(index)? = destination { return index }
+            return nil
+        }()
+        let replay = restoreIndex == nil ? nil : request
+        let offset = replay?.offsetSteps(nowSec: nowSec, geometry: geometry) ?? gridWindowOffsetSteps
+        let windowStart = geometry.windowStart(nowSec: nowSec, offsetSteps: offset)
         let windowEnd = windowStart + geometry.windowDurationSeconds
+        let load = AppleGuideWindowLoad(
+            key: "\(windowStart)|\(windowEnd)|\(st.epgRevision)",
+            listRevision: channelListRevision, anchorChunk: (restoreIndex ?? gridAnchorIndex) / 32,
+            replay: replay
+        )
         let playheadOffsetX = geometry.clampedOffsetX(for: nowSec, windowStart: windowStart)
         let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
 
         if channels.isEmpty {
             channelListPane(channels, liveNowMatches: liveNowMatches, programMatches: programMatches, state: st, selectedId: selectedId)
+                .onChange(of: destination, initial: true) { _, result in
+                    if result == .unavailable { cancelReplayReturn() }
+                }
         } else {
             VStack(spacing: 0) {
                 // Time-window navigation controls beyond the 3-hour viewport
                 HStack(spacing: 8) {
                     Button {
-                        gridWindowOffsetSteps = max(-336, gridWindowOffsetSteps - 4)
+                        cancelReplayReturn()
+                        gridWindowOffsetSteps = max(-336, offset - 4)
                     } label: {
                         DialbirdPill(title: model.loc("guide_time_jump_minus_2h"), icon: "chevron.left")
                     }
                     .buttonStyle(.dialbirdPillFocus)
 
                     Button {
+                        cancelReplayReturn()
                         gridWindowOffsetSteps = 0
                     } label: {
-                        DialbirdPill(title: model.loc("common_now"), isSelected: gridWindowOffsetSteps == 0, icon: "clock")
+                        DialbirdPill(title: model.loc("common_now"), isSelected: offset == 0, icon: "clock")
                     }
                     .buttonStyle(.dialbirdPillFocus)
 
                     Button {
-                        gridWindowOffsetSteps = min(336, gridWindowOffsetSteps + 4)
+                        cancelReplayReturn()
+                        gridWindowOffsetSteps = min(336, offset + 4)
                     } label: {
                         DialbirdPill(title: model.loc("guide_time_jump_plus_2h"), icon: "chevron.right")
                     }
@@ -954,6 +1079,7 @@ struct LiveGuideView: View {
                     Divider().overlay(theme.cardDivider)
                 }
 
+                ScrollViewReader { proxy in
                 ScrollView([.vertical, .horizontal]) {
                 LazyVStack(alignment: .leading, spacing: 6, pinnedViews: [.sectionHeaders]) {
                     Section {
@@ -991,7 +1117,7 @@ struct LiveGuideView: View {
                                     .focused($focusedChannelId, equals: ch.channelId)
                                     .onAppear {
                                         // H53: Shift the lazy EPG chunk anchor when scrolling near the edge of the loaded chunk.
-                                        if abs(rowIdx - gridAnchorIndex) >= 32 {
+                                        if replay == nil && abs(rowIdx - gridAnchorIndex) >= 32 {
                                             gridAnchorIndex = rowIdx
                                         }
                                     }
@@ -1124,6 +1250,11 @@ struct LiveGuideView: View {
                                 .frame(width: geometry.totalGridWidth, height: 58, alignment: .leading)
                             }
                             .frame(width: geometry.totalRowWidth, alignment: .leading)
+                            .id(ch.channelId)
+                            .onChange(of: readyReplayWindow, initial: true) { _, ready in
+                                guard load.canRestore(channelId: ch.channelId, completed: ready) else { return }
+                                restoreReplayRow(ch, load: load, windowStart: windowStart, geometry: geometry)
+                            }
                         }
                     } header: {
                         // Pinned Time Header Row sharing exact GuideTimelineGeometry origin and slot widths
@@ -1161,38 +1292,57 @@ struct LiveGuideView: View {
                     }
                 }
                 .padding(14)
-            }
-            }
-            .task(id: "\(windowStart)|\(windowEnd)|\(st.epgRevision)|\(channelListRevision)|\(gridAnchorIndex / 32)") {
-                let winKey = "\(windowStart)|\(windowEnd)|\(st.epgRevision)"
-                if loadedGridWindowKey != winKey {
-                    loadedGridWindowKey = winKey
-                    windowPrograms = [:]
                 }
-                guard !channels.isEmpty else { return }
-                let clampedAnchor = max(0, min(channels.count - 1, gridAnchorIndex))
-                let chunkStart = max(0, clampedAnchor - 24)
-                let chunkEnd = min(channels.count, chunkStart + 96)
-                let chunk = Array(channels[chunkStart..<chunkEnd])
-                let missing = chunk.filter { windowPrograms[$0.channelId] == nil }
-                guard !missing.isEmpty else { return }
-                if let fetched = try? await model.store.loadProgramsForWindow(
-                    channels: missing,
-                    windowStartSec: windowStart,
-                    windowEndSec: windowEnd
-                ) {
-                    guard !Task.isCancelled, loadedGridWindowKey == winKey else { return }
-                    var merged = windowPrograms
-                    for ch in missing {
-                        merged[ch.channelId] = fetched[ch.channelId] ?? []
+                .onChange(of: destination, initial: true) { _, result in
+                    if result == .unavailable { cancelReplayReturn() }
+                }
+                .task(id: load) {
+                    if let replay, let restoreIndex {
+                        guard !Task.isCancelled, replay == replayReturn(model.uiState) else { return }
+                        gridAnchorIndex = restoreIndex
+                        gridWindowOffsetSteps = offset
+                        proxy.scrollTo(replay.target.channelId, anchor: .leading)
                     }
-                    if merged.count > 256 {
-                        let keepIds = Set(chunk.map(\.channelId))
-                        merged = merged.filter { keepIds.contains($0.key) }
-                    }
-                    windowPrograms = merged
+                    await loadGuideWindow(load, channels: channels, windowStart: windowStart, windowEnd: windowEnd)
+                }
                 }
             }
+        }
+    }
+
+    @MainActor
+    private func loadGuideWindow(
+        _ load: AppleGuideWindowLoad, channels: [ChannelEntity], windowStart: Int64, windowEnd: Int64
+    ) async {
+        guard !Task.isCancelled, !channels.isEmpty else { return }
+        if loadedGridWindowKey != load.key {
+            loadedGridWindowKey = load.key
+            windowPrograms = [:]
+        }
+        let anchor = max(0, min(channels.count - 1, gridAnchorIndex))
+        let chunkStart = max(0, anchor - 24)
+        let chunkEnd = min(channels.count, chunkStart + 96)
+        let chunk = Array(channels[chunkStart..<chunkEnd])
+        let missing = chunk.filter { windowPrograms[$0.channelId] == nil }
+        if !missing.isEmpty, let fetched = try? await model.store.loadProgramsForWindow(
+            channels: missing, windowStartSec: windowStart, windowEndSec: windowEnd
+        ) {
+            guard !Task.isCancelled, loadedGridWindowKey == load.key, channelListRevision == load.listRevision else { return }
+            var merged = windowPrograms
+            for ch in missing {
+                merged[ch.channelId] = fetched[ch.channelId] ?? []
+            }
+            if merged.count > 256 {
+                let keepIds = Set(chunk.map(\.channelId))
+                merged = merged.filter { keepIds.contains($0.key) }
+            }
+            windowPrograms = merged
+        }
+        // A row can appear before its EPG query completes, or vice versa.
+        // Publish readiness only for the exact mounted list and time window.
+        if let replay = load.replay, !Task.isCancelled, replay == replayReturn(model.uiState),
+           loadedGridWindowKey == load.key, channelListRevision == load.listRevision {
+            readyReplayWindow = load
         }
     }
 
@@ -2017,6 +2167,7 @@ struct LiveGuideView: View {
         // all 50k ChannelEntity rows synchronously on every SwiftUI body evaluation.
         let ftsIds = (query == st.directorySearchQuery) ? st.ftsSearchChannelIds : nil
         return AppleGuideChannelListKey(
+            profileId: st.activeProfile.id,
             catalogRevision: st.catalogRevision,
             channelsCount: st.visibleChannels.count,
             favoriteIds: st.favoriteChannelIds,

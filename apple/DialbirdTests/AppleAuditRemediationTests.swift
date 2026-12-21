@@ -84,6 +84,42 @@ final class AppleAuditRemediationTests: XCTestCase {
     }
 
     @MainActor
+    func testReplayRemountWaitsForFiltersAndLocatesTheAiringOutsideTheFirstChunk() throws {
+        let channel = makeChannel(hasCatchup: true, catchupDays: 7)
+        let preceding = (0..<128).map { makeChannel(hasCatchup: true, catchupDays: 7, channelId: "other-\($0)") }
+        let now: Int64 = 1_700_000_400
+        let start = now - 27_321
+        let key = AppleGuideProgramFocusKey(channelId: channel.channelId, programStartEpochSec: start)
+        let replay = AppleGuideReplayReturn(profileId: "a", sequence: 41, target: key)
+        let rows = preceding + [channel]
+        XCTAssertEqual(replay.destination(rows: rows, filterReady: false, catalogReady: true), .waiting)
+        XCTAssertEqual(replay.destination(rows: [], filterReady: true, catalogReady: false), .waiting)
+        XCTAssertEqual(replay.destination(rows: rows, filterReady: true, catalogReady: true), .row(128))
+        XCTAssertEqual(replay.destination(rows: [channel], filterReady: true, catalogReady: true), .row(0))
+        XCTAssertEqual(replay.destination(rows: preceding, filterReady: true, catalogReady: true), .unavailable)
+        let current = AppleGuideWindowLoad(key: "past", listRevision: 8, anchorChunk: 4, replay: replay)
+        let oldRows = AppleGuideWindowLoad(key: "past", listRevision: 7, anchorChunk: 4, replay: replay)
+        let oldWindow = AppleGuideWindowLoad(key: "now", listRevision: 8, anchorChunk: 4, replay: replay)
+        XCTAssertFalse(current.canRestore(channelId: channel.channelId, completed: nil))
+        XCTAssertFalse(current.canRestore(channelId: channel.channelId, completed: oldRows))
+        XCTAssertFalse(current.canRestore(channelId: channel.channelId, completed: oldWindow))
+        XCTAssertFalse(current.canRestore(channelId: "other-0", completed: current))
+        XCTAssertTrue(current.canRestore(channelId: channel.channelId, completed: current))
+        let geometry = GuideTimelineGeometry()
+        let offset = replay.offsetSteps(nowSec: now, geometry: geometry)
+        XCTAssertEqual(offset, -15)
+        let windowStart = geometry.windowStart(nowSec: now, offsetSteps: offset)
+        let airing = makeProgram(id: 25, start: start, end: start + 1800, title: "Earlier news")
+        let visible = LiveGuideView.visibleProgram(
+            startSec: key.programStartEpochSec, programs: [airing], windowStart: windowStart, geometry: geometry
+        )
+        XCTAssertEqual(try XCTUnwrap(visible).id, airing.id)
+        XCTAssertNotEqual(replay, AppleGuideReplayReturn(profileId: "b", sequence: 41, target: key))
+        XCTAssertNotEqual(replay, AppleGuideReplayReturn(profileId: "a", sequence: 42, target: key))
+        XCTAssertEqual(replay.offsetSteps(nowSec: now + 8 * 86_400, geometry: geometry), -336)
+    }
+
+    @MainActor
     func testRestoreRequiresAVisibleAiringInTheCurrentWindow() {
         let geometry = GuideTimelineGeometry()
         let start = geometry.windowStart(nowSec: 20_000, offsetSteps: -4)
@@ -411,9 +447,9 @@ final class AppleAuditRemediationTests: XCTestCase {
         XCTAssertFalse(dark(second, light: 90))
     }
 
-    private func makeChannel(hasCatchup: Bool, catchupDays: Int32) -> ChannelEntity {
+    private func makeChannel(hasCatchup: Bool, catchupDays: Int32, channelId: String = "ch_test") -> ChannelEntity {
         ChannelEntity(
-            channelId: "ch_test", sourceId: "src", streamRef: "ref", tvgId: "ch", tvgIdLower: "ch",
+            channelId: channelId, sourceId: "src", streamRef: "ref", tvgId: "ch", tvgIdLower: "ch",
             tvgName: "Channel", title: "Channel", rawGroup: "General", bucket: "General", visibility: "visible",
             channelNumber: nil, logoUrl: "", callSign: "", network: "", canonicalKey: "", secondaryNetworkKey: "",
             fpsTier: 1, heightPx: 1080, hasCatchup: hasCatchup, catchupType: hasCatchup ? "default" : "",

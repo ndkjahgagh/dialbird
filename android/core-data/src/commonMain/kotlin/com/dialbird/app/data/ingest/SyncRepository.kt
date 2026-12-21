@@ -261,6 +261,11 @@ class SyncRepository(
             val epgTargets = ArrayList<Triple<PlaylistSourceEntity, SourceSecrets, List<String>>>()
             val pendingMetaUpdates = LinkedHashMap<String, PlaylistSyncInternalResult>()
             var suppressOrphanPrune = false
+            // Only consider state that existed when this refresh began. Discard candidates
+            // as their provider identities are seen, including channels hidden by Smart.
+            val pruneCandidates = if (sources.all { it.includedGroupsJson.isNullOrBlank() } &&
+                extraEpgScopePrefs?.getString(PREF_SOURCE_FILTER_DSL_JSON).isNullOrBlank()
+            ) db.channelDao().savedChannelIds().toHashSet() else null
 
             suspend fun reconcilePass1Locked() {
                 if (pendingMetaUpdates.isEmpty()) return
@@ -291,7 +296,10 @@ class SyncRepository(
                 for (source in sources) {
                     val prevIds = db.channelDao().getChannelIdsForSource(source.id)
                     val prevSourceCount = prevIds.size
-                    val res = syncPlaylistLocked(source, globalDefaultUserAgent, marketPrefs, previousSourceCount = prevSourceCount)
+                    val res = syncPlaylistLocked(
+                        source, globalDefaultUserAgent, marketPrefs, previousSourceCount = prevSourceCount,
+                        pruneCandidates = pruneCandidates,
+                    )
                     if (res.playlistError != null) {
                         failCount++
                         errors.add("${source.name}: ${res.playlistError}")
@@ -300,13 +308,14 @@ class SyncRepository(
                     } else {
                         okCount++
                         val afterIds = db.channelDao().getChannelIdsForSource(source.id)
+                        if (!pruneCandidates.isNullOrEmpty()) afterIds.forEach { pruneCandidates.remove(it) }
                         val afterCount = afterIds.size
                         val prevIdSet = prevIds.toHashSet()
                         val retainedCount = afterIds.count { it in prevIdSet }
                         val persistedHealthy = effectiveGuideHealthStore.getLastHealthyChannelCount(source.id)
                         val durableBaseline = maxOf(prevSourceCount, persistedHealthy)
-                        val belowDurableBaseline = durableBaseline >= 10 && afterCount < durableBaseline / 2
-                        val churnedFromPrev = prevSourceCount >= 10 && retainedCount < prevSourceCount / 2
+                        val belowDurableBaseline = durableBaseline >= 10 && 2L * afterCount < durableBaseline
+                        val churnedFromPrev = prevSourceCount >= 10 && 2L * retainedCount < prevSourceCount
                         // Block orphan pruning if a previously populated source shrank below 50% of its durable
                         // healthy baseline (protecting across consecutive short/empty syncs) OR churned >50% of
                         // its IDs in this sync (H06, D-H1, P1-SYNC-02).
@@ -415,8 +424,7 @@ class SyncRepository(
             pruneExpiredEpgInBatches(nowSec - 14L * 86_400L)
             // A scheduled refresh can cover the entire catalog. All three deletes are global,
             // so check actual successful sources, including any disabled or newly added sources.
-            if (failCount == 0 && okCount > 0 && !suppressOrphanPrune &&
-                sources.all { it.includedGroupsJson.isNullOrBlank() } &&
+            if (failCount == 0 && okCount > 0 && !suppressOrphanPrune && !pruneCandidates.isNullOrEmpty() &&
                 extraEpgScopePrefs?.getString(PREF_SOURCE_FILTER_DSL_JSON).isNullOrBlank()
             ) {
                 db.runInWriteTransaction {
@@ -425,9 +433,11 @@ class SyncRepository(
                             it.enabled && it.id in pendingMetaUpdates && it.includedGroupsJson.isNullOrBlank()
                         }
                     ) {
-                        db.favoriteDao().deleteOrphans()
-                        db.recentChannelDao().deleteOrphans()
-                        db.channelPrefDao().deleteOrphans()
+                        for (batch in pruneCandidates.chunked(450)) {
+                            db.favoriteDao().deleteOrphans(batch)
+                            db.recentChannelDao().deleteOrphans(batch)
+                            db.channelPrefDao().deleteOrphans(batch)
+                        }
                     }
                 }
             }
@@ -1173,6 +1183,7 @@ class SyncRepository(
         globalDefaultUserAgent: String,
         marketPrefs: UserMarketPrefs,
         previousSourceCount: Int? = null,
+        pruneCandidates: MutableSet<String>? = null,
         prefetchedDispatcharrPlaylist: ByteArray? = null,
     ): PlaylistSyncInternalResult {
         val secrets = try {
@@ -1232,6 +1243,7 @@ class SyncRepository(
                 msg = { key, fallback -> msg(key, fallback) },
                 pluralMsg = { key, count, fallback -> pluralMsg(key, count, fallback) },
                 filterDsl = compiledFilterDsl,
+                pruneCandidates = pruneCandidates,
                 udpxyBaseUrl = udpxyBaseUrl,
             )
             val outcome = when (sType) {
@@ -1244,6 +1256,11 @@ class SyncRepository(
             var fallbackNotice = ingestCtx.fallbackNotice
             val visibleCount = outcome.visibleCount
             val freshCatalog = outcome.freshCatalog
+            // A 304 only confirms the stored representation. We cannot reconstruct
+            // which Smart-rejected identities were present in the original response.
+            if (!freshCatalog && source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name) {
+                pruneCandidates?.clear()
+            }
             val savedReplayCount = db.sportsReplayDao().countReplaysForSource(source.id)
             if (freshCatalog && visibleCount == 0 && savedReplayCount == 0 && fallbackNotice.isEmpty()) {
                 fallbackNotice = msg(SyncStringKey.ERR_NO_LIVE_CHANNELS, "No live channels in this source.")

@@ -67,7 +67,7 @@ object TitleOptimizer {
 
     // Most catalogs use the stock words. Scan each distinct title once instead of running
     // a regex for each word. Only allocate the output buffer after finding a complete tag.
-    private fun stripDefaultTags(title: String): String {
+    private fun stripDefaultTags(title: String, tags: Set<String>): String {
         var result: StringBuilder? = null
         var copied = 0
         var i = 0
@@ -83,7 +83,7 @@ object TitleOptimizer {
                 while (i < title.length && title[i].isLetterOrDigit()) i++
             }
             // Some providers split the FHD tag. Keep standalone letters in names intact.
-            if (i == start + 1 && title[start] == 'F' && title.startsWith(" HD", i, ignoreCase = true) &&
+            if (i == start + 1 && title[start].equals('F', ignoreCase = true) && "F HD" in tags && title.startsWith(" HD", i, ignoreCase = true) &&
                 title.getOrNull(i + 3)?.isLetterOrDigit() != true
             ) i += 3
             if (i - start !in 2..8) continue
@@ -98,14 +98,21 @@ object TitleOptimizer {
                 var next = i + 1
                 while (next < title.length && title[next].isWhitespace()) next++
                 if (title.startsWith("FPS", next, ignoreCase = true) && title.getOrNull(next + 3)?.isLetterOrDigit() != true &&
-                    "$token FPS" in defaultTokens
+                    "$token FPS" in tags
                 ) {
-                    token += "FPS"
+                    token += " FPS"
                     i = next + 3
                 }
             }
-            if (token !in defaultTokens) continue
-            if (token == "RAW" && start >= 4 && title.startsWith("WWE ", start - 4, ignoreCase = true)) continue
+            if (token == "MULTI" && title.startsWith("-Sub", i, ignoreCase = true) &&
+                title.getOrNull(i + 4)?.isTagChar() != true
+            ) {
+                token = "MULTI-SUB"
+                i += 4
+            }
+            if (token !in tags) continue
+            if (token == "RAW" && (title.precededBy(start, "WWE ") || title.precededBy(start, "Monday Night "))
+            ) continue
             // Mirror Now and Black Mirror are valid names. Only treat MIRROR as a
             // routing label in its own delimited field, such as [Mirror].
             if (token == "MIRROR") {
@@ -117,9 +124,6 @@ object TitleOptimizer {
                     (after < title.length && title[after].isLetterOrDigit())
                 ) continue
             }
-            if (token == "MULTI" && title.startsWith("-Sub", i, ignoreCase = true) &&
-                title.getOrNull(i + 4)?.isTagChar() != true
-            ) i += 4
             if (result == null) result = StringBuilder(title.length)
             result.append(title, copied, start).append(' ')
             copied = i
@@ -127,11 +131,16 @@ object TitleOptimizer {
         return result?.append(title, copied, title.length)?.toString() ?: title
     }
 
-    private fun cleanDefault(original: String, stripCountry: Boolean): String {
-        val untagged = stripDefaultTags(original)
+    private fun String.precededBy(start: Int, prefix: String): Boolean =
+        start >= prefix.length && startsWith(prefix, start - prefix.length, ignoreCase = true)
+
+    private fun cleanTags(original: String, stripCountry: Boolean, tags: Set<String>): String {
+        val untagged = if (tags.isEmpty()) original else stripDefaultTags(original, tags)
+        val providerFields = tags.size == defaultTokens.size
+        if (!providerFields && original == untagged && !stripCountry) return original
         val trimmed = trimDecorations(if (untagged != original) postCleanSeparators(untagged) else original)
-        var name = stripLeadingFields(trimmed, stripCountry)
-        if ('|' in name) {
+        var name = stripLeadingFields(trimmed, stripCountry, providerFields)
+        if (providerFields && '|' in name) {
             // Strip a separate provider field only after resolving the market. In
             // "RU | Amedia Premium" the text after the pipe is the entire station.
             if (name.endsWith("Premium", ignoreCase = true) &&
@@ -144,11 +153,11 @@ object TitleOptimizer {
         return name
     }
 
-    private fun stripLeadingFields(name: String, stripCountry: Boolean): String {
+    private fun stripLeadingFields(name: String, stripCountry: Boolean, providerFields: Boolean): String {
         // Only remove known routing fields with their delimiter. Network identifiers
         // such as "ABC: Austin TX KVUE" and "FOX 2 (KTVU)" must remain visible.
         val sep = name.indexOfAny(fieldDelimiters)
-        if (sep in 2..10) {
+        if (providerFields && sep in 2..10) {
             val field = name.substring(0, sep).trimEnd()
             if ((name[sep] == ':' && field in tierFields) ||
                 (name[sep] == '|' && field in categoryFields) ||
@@ -166,7 +175,8 @@ object TitleOptimizer {
         if (name.getOrNull(2) == ' ') {
             if (name.length == 5 && name.endsWith(" TV")) return name
             if (name.getOrNull(3)?.isDigit() == true && name.drop(3).all { it.isDigit() }) return name
-            if (name.startsWith("BR Fernsehen", ignoreCase = true) ||
+            if (name.startsWith("CN Cartoon Network", ignoreCase = true) ||
+                name.startsWith("BR Fernsehen", ignoreCase = true) ||
                 name.startsWith("GB News", ignoreCase = true) || name.startsWith("DE Pelicula", ignoreCase = true)
             ) return name
         }
@@ -207,7 +217,7 @@ object TitleOptimizer {
         private val rules: List<CompiledRule>,
         private val cacheLock: SynchronizedObject? = null,
         private val cleanedCache: HashMap<String, String>? = null,
-        private val useDefaultTags: Boolean = false,
+        private val tags: Set<String> = emptySet(),
     ) {
         fun clean(rawTitle: String): String {
             if (!enabled) return rawTitle
@@ -218,11 +228,7 @@ object TitleOptimizer {
             }
             val original = rawTitle.trim()
             if (original.isEmpty()) return rawTitle
-            var working = when {
-                useDefaultTags -> cleanDefault(original, stripCountryPrefixes)
-                stripCountryPrefixes -> CountryChannelFilter.stripLeadingCountryPrefix(original)
-                else -> original
-            }
+            var working = original
             if (rules.isNotEmpty() && working.isNotEmpty()) {
                 var asciiUpper = toAsciiUpper(working)
                 var changed = false
@@ -241,12 +247,11 @@ object TitleOptimizer {
                         changed = true
                     }
                 }
-                if (changed || working != original) {
+                if (changed) {
                     working = postCleanSeparators(working)
                 }
-            } else if (!useDefaultTags && working != original) {
-                working = postCleanSeparators(working)
             }
+            working = cleanTags(working, stripCountryPrefixes, tags)
             val result = if (working.any { it.isLetterOrDigit() }) working else original
             if (cacheLock != null && cleanedCache != null) {
                 synchronized(cacheLock) {
@@ -332,8 +337,16 @@ object TitleOptimizer {
                 cachedCompiled?.let { return it }
             }
         }
-        val compiledRules = ArrayList<CompiledRule>(normalized.size)
+        // Keep stock tag protections even when the user adds or removes a word.
+        // Only genuinely custom phrases need a separate regex.
+        val compiledRules = ArrayList<CompiledRule>()
+        val tags = HashSet<String>()
         for (token in if (defaults) emptyList() else normalized) {
+            val stock = toAsciiUpper(token)
+            if (stock in defaultTokens) {
+                tags.add(stock)
+                continue
+            }
             // Only use the fast ASCII pre-filter anchor for pure-ASCII tokens so locale/Unicode
             // case folding (e.g., ß/SS, İ/i, accented chars) is never skipped by pre-filtering.
             val anchor = if (isPureAscii(token)) toAsciiUpper(token) else ""
@@ -358,7 +371,7 @@ object TitleOptimizer {
             rules = compiledRules,
             cacheLock = SynchronizedObject(),
             cleanedCache = HashMap(256),
-            useDefaultTags = defaults,
+            tags = if (defaults) defaultTokens else tags,
         )
         synchronized(compileCacheLock) {
             cachedConfigKey = fingerprint

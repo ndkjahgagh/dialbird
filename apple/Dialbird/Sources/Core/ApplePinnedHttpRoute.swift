@@ -160,7 +160,12 @@ final class ApplePinnedHttpProvider: NSObject, ApplePinnedHttpRouteProvider, @un
 
         var postCreateClose: [ApplePinnedHttpSocketRoute] = []
         lock.lock()
-        if useOverflow || generation != expectedGen || !socketRoute.isUsable || idleTtlSeconds <= 0 {
+        guard socketRoute.isUsable else {
+            lock.unlock()
+            socketRoute.close()
+            return nil
+        }
+        if useOverflow || generation != expectedGen || idleTtlSeconds <= 0 {
             newEntry.retired = true
             newEntry.activeLeases = 1
             lock.unlock()
@@ -405,100 +410,119 @@ struct ApplePinnedHttpPolicy {
     }
 }
 
+/// A single waiter bridges NWListener's callback queue to the synchronous KMP provider.
+/// Timeout and invalidation are terminal, including when a late ready callback is queued.
+final class ApplePinnedListenerState: @unchecked Sendable {
+    private let lock = NSLock()
+    private let started = DispatchSemaphore(value: 0)
+    private var boundPort: NWEndpoint.Port?
+    private var stopped = false
+
+    var port: NWEndpoint.Port? {
+        lock.lock()
+        defer { lock.unlock() }
+        return boundPort
+    }
+
+    func ready(_ port: NWEndpoint.Port) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped, boundPort == nil, port.rawValue != 0 else { return }
+        boundPort = port
+        started.signal()
+    }
+
+    func stop() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped else { return }
+        stopped = true
+        if boundPort == nil { started.signal() }
+        boundPort = nil
+    }
+
+    func waitForPort(until deadline: DispatchTime) -> Bool {
+        guard started.wait(timeout: deadline) == .success else {
+            stop()
+            return false
+        }
+        return port != nil
+    }
+}
+
 private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, @unchecked Sendable {
     private let listener: NWListener
-    private let listenerPort: NWEndpoint.Port
     private let queue: DispatchQueue
     private let username: String
     private let password: String
-    private let usableBox = LockedBox<Bool>(false)
+    private let startup = ApplePinnedListenerState()
     private let onInvalidated: (() -> Void)?
     private var flows: [UUID: ApplePinnedHttpSocketFlow] = [:]
     private var closed = false
 
     var isUsable: Bool {
-        usableBox.get() == true
+        startup.port != nil
     }
 
     init?(policy: ApplePinnedHttpPolicy, onInvalidated: (() -> Void)? = nil) {
-        let queue = DispatchQueue(label: "com.dialbird.http.pinned-route")
+        let queue = DispatchQueue(label: "com.dialbird.http.pinned-route", qos: .userInitiated)
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         guard let listener = try? NWListener(using: parameters) else { return nil }
-        let ready = DispatchSemaphore(value: 0)
-        let readyStateBox = LockedBox<Bool>(false)
-        let signaledBox = LockedBox<Bool>(false)
-        listener.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                readyStateBox.set(true)
-                if signaledBox.get() != true {
-                    signaledBox.set(true)
-                    ready.signal()
-                }
-            case .failed, .cancelled:
-                readyStateBox.set(false)
-                if signaledBox.get() != true {
-                    signaledBox.set(true)
-                    ready.signal()
-                }
-            default:
-                break
-            }
-        }
-        // Deny any client until the route has installed the authenticated handler.
-        listener.newConnectionHandler = { $0.cancel() }
-        listener.start(queue: queue)
-        guard ready.wait(timeout: .now() + 2) == .success,
-              readyStateBox.get() == true,
-              let listenerPort = listener.port else {
-            listener.cancel()
-            return nil
-        }
-
         self.queue = queue
         self.listener = listener
-        self.listenerPort = listenerPort
         self.onInvalidated = onInvalidated
         username = UUID().uuidString
         password = UUID().uuidString
         super.init()
-        usableBox.set(true)
-        // Install the authenticated handler synchronously on the listener's own serial queue
-        // so there is no cross-thread data race with NWListener dispatch.
-        queue.sync {
-            listener.stateUpdateHandler = { [weak self] state in
-                switch state {
-                case .failed, .cancelled:
-                    self?.handleListenerInvalidated()
-                default:
-                    break
-                }
-            }
-            listener.newConnectionHandler = { [weak self] connection in
-                guard let self, !self.closed, self.flows.count < 16 else {
-                    connection.cancel()
+        // Install both handlers before starting. Never lose a terminal event between
+        // receiving readiness and publishing the authenticated listener to callers.
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                guard let port = self.listener.port, port.rawValue != 0 else {
+                    self.handleListenerInvalidated()
                     return
                 }
-                let id = UUID()
-                let flow = ApplePinnedHttpSocketFlow(
-                    local: connection,
-                    policy: policy,
-                    username: Data(self.username.utf8),
-                    password: Data(self.password.utf8),
-                    queue: queue,
-                    didClose: { [weak self] in
-                        _ = self?.flows.removeValue(forKey: id)
-                    }
-                )
-                self.flows[id] = flow
-                flow.start()
+                self.startup.ready(port)
+            case .failed, .cancelled:
+                self.handleListenerInvalidated()
+            default:
+                break
             }
+        }
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self, self.isUsable, !self.closed, self.flows.count < 16 else {
+                connection.cancel()
+                return
+            }
+            let id = UUID()
+            let flow = ApplePinnedHttpSocketFlow(
+                local: connection,
+                policy: policy,
+                username: Data(self.username.utf8),
+                password: Data(self.password.utf8),
+                queue: queue,
+                didClose: { [weak self] in
+                    _ = self?.flows.removeValue(forKey: id)
+                }
+            )
+            self.flows[id] = flow
+            flow.start()
+        }
+        listener.start(queue: queue)
+        // Cold network services can take several seconds on a busy simulator. Keep
+        // the previous main-thread bound for synchronous callers, and fail closed.
+        let budget: DispatchTimeInterval = .seconds(Thread.isMainThread ? 2 : 8)
+        guard startup.waitForPort(until: .now() + budget) else {
+            listener.cancel()
+            return nil
         }
     }
 
     private func handleListenerInvalidated() {
-        usableBox.set(false)
+        startup.stop()
         let shouldNotify = !closed
         if !closed {
             closed = true
@@ -512,7 +536,7 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
     }
 
     func configure(configuration: URLSessionConfiguration) -> Bool {
-        guard isUsable else { return false }
+        guard let listenerPort = startup.port else { return false }
         var proxy = ProxyConfiguration(socksv5Proxy: .hostPort(host: .ipv4(.loopback), port: listenerPort))
         proxy.applyCredential(username: username, password: password)
         proxy.allowFailover = false
@@ -521,7 +545,7 @@ private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute, 
     }
 
     func close() {
-        usableBox.set(false)
+        startup.stop()
         queue.async { [self] in
             guard !closed else { return }
             closed = true

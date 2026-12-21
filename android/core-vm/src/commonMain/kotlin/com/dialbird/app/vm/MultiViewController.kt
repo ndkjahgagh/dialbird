@@ -252,19 +252,26 @@ class MultiViewController(
         budgetRefreshJob?.cancel()
     }
 
-    /** lockParentalControls: multiViewHydrateJob cancel + null */
-    fun cancelHydrate() {
-        multiViewHydrateGen.incrementAndGet()
+    private fun cancelPendingGridSelection() {
         autoFillGen.incrementAndGet()
         autoFillJob?.cancel()
         autoFillJob = null
+        multiViewHydrateJob?.cancel()
+        multiViewHydrateJob = null
+    }
+
+    private fun cancelPendingChannelSelections() {
+        cancelPendingGridSelection()
+        multiViewHydrateGen.incrementAndGet()
+        tileHydrateJobs.values.forEach { it.cancel() }
+        tileHydrateJobs.clear()
+    }
+
+    fun cancelHydrate() {
+        cancelPendingChannelSelections()
         multiViewStaggerJob?.cancel()
         multiViewStaggerJob = null
         pendingStaggerSlots.clear()
-        multiViewHydrateJob?.cancel()
-        multiViewHydrateJob = null
-        tileHydrateJobs.values.forEach { it.cancel() }
-        tileHydrateJobs.clear()
     }
 
     private fun cancelPendingStaggerForSlot(slotIndex: Int) {
@@ -823,8 +830,8 @@ class MultiViewController(
         val maxTiles = maxTilesForEffectiveLayout(budget, state.multiView.layout)
         val sourcesById = state.sources.filter { it.enabled }.associateBy { it.id }
         val cached = cachedSportsEligibility?.takeIf { it.first == state.catalogRevision }?.second
-        val expectedGen = autoFillGen.incrementAndGet()
-        autoFillJob?.cancel()
+        cancelPendingChannelSelections()
+        val expectedGen = autoFillGen.get()
         autoFillJob = scope.launch {
             val (sportsIds, picked) = withContext(defaultDispatcher) {
                 val computedSports = cached ?: MultiViewBudgetPolicy.computeEligibleSportsIds(state.allEnabledChannels)
@@ -878,14 +885,8 @@ class MultiViewController(
             toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_DISABLED_SINGLE))
             return false
         }
-        autoFillGen.incrementAndGet()
-        autoFillJob?.cancel()
-        autoFillJob = null
-        val expectedHydrateGen = multiViewHydrateGen.incrementAndGet()
-        multiViewHydrateJob?.cancel()
-        multiViewHydrateJob = null
-        tileHydrateJobs.values.forEach { it.cancel() }
-        tileHydrateJobs.clear()
+        cancelPendingChannelSelections()
+        val expectedHydrateGen = multiViewHydrateGen.get()
         val maxTiles = maxTilesForEffectiveLayout(budget, state.multiView.layout)
         val sourcesById = state.sources.filter { it.enabled }.associateBy { it.id }
         val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
@@ -1268,11 +1269,17 @@ class MultiViewController(
      */
     fun addOrSwapMultiViewTile(tileIndex: Int, newChannel: ChannelEntity) {
         val state = ui.value
+        val curTiles = state.multiView.tileChannels
+        if (tileIndex in curTiles.indices) {
+            swapMultiViewTile(tileIndex, newChannel)
+            return
+        }
         if (!host.isHostForeground() || state.singlePlayer.isSinglePlayerOpen ||
             state.cast.isConnectingOrConnected || state.activeSection != NavSection.MULTI_VIEW ||
             state.isProfileSelectionRequired
         ) return
         if (!host.allowsChannelWithPrefs(newChannel, state.effectiveParentRules, state.channelPrefs)) return
+        cancelPendingGridSelection()
         if (newChannel.streamRef.isEmpty()) {
             val expectedGen = multiViewHydrateGen.get()
             tileHydrateJobs.remove(tileIndex)?.cancel()
@@ -1288,11 +1295,6 @@ class MultiViewController(
                 if (hydrated.streamRef.isEmpty() || !host.allowsChannelWithPrefs(hydrated, cur.effectiveParentRules, cur.channelPrefs)) return@launch
                 addOrSwapMultiViewTile(tileIndex, hydrated)
             }
-            return
-        }
-        val curTiles = state.multiView.tileChannels
-        if (tileIndex in curTiles.indices) {
-            swapMultiViewTile(tileIndex, newChannel)
             return
         }
         val budget = state.multiViewBudget
@@ -1338,6 +1340,8 @@ class MultiViewController(
             state.isProfileSelectionRequired
         ) return
         if (!host.allowsChannelWithPrefs(newChannel, state.effectiveParentRules, state.channelPrefs)) return
+        if (tileIndex !in state.multiView.tileChannels.indices) return
+        cancelPendingGridSelection()
         cancelPendingStaggerForSlot(tileIndex)
         tileHydrateJobs.remove(tileIndex)?.cancel()
         if (newChannel.streamRef.isEmpty()) {
@@ -1357,7 +1361,6 @@ class MultiViewController(
             return
         }
         val cur = state.multiView.tileChannels
-        if (tileIndex !in cur.indices) return
         val dupIndex = cur.indexOfFirst { existing -> isSameMultiViewFeed(existing, newChannel) }
         if (dupIndex >= 0 && dupIndex != tileIndex) {
             focusMultiViewTile(dupIndex)

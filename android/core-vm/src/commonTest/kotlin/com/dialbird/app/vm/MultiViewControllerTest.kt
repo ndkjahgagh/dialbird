@@ -1431,6 +1431,36 @@ class MultiViewControllerTest {
     }
 
     @Test
+    fun manualTileReplacementSupersedesCachedAutoFill() = runTest(dispatcher) {
+        val sports = listOf(channel("a").copy(title = "ESPN"), channel("b").copy(title = "Golf"))
+        val news = channel("news")
+        val movies = channel("movies")
+        val catalog = sports + listOf(news, movies)
+        val e = env(mvState(tiles = sports).copy(allEnabledChannels = catalog, visibleChannels = catalog))
+        e.host.playable = catalog.map { it.channelId }.toSet()
+        sports.forEachIndexed { index, feed -> e.tiles.slots[index] = FakeSlot(index, feed.channelId) }
+        e.store.hydrated[news.channelId] = news
+        e.store.hydrated[movies.channelId] = movies
+        try {
+            e.c.autoFillMultiView()
+            testScheduler.advanceUntilIdle()
+            assertEquals(setOf("a", "b"), e.ui.value.multiView.tileChannels.map { it.channelId }.toSet())
+
+            e.c.autoFillMultiView()
+            e.c.addOrSwapMultiViewTile(0, news.copy(streamRef = ""))
+            testScheduler.advanceUntilIdle()
+            assertEquals(news.channelId, e.ui.value.multiView.tileChannels.first().channelId)
+
+            e.c.addOrSwapMultiViewTile(1, movies.copy(streamRef = ""))
+            e.c.autoFillMultiView()
+            testScheduler.advanceUntilIdle()
+            assertEquals(setOf("a", "b"), e.ui.value.multiView.tileChannels.map { it.channelId }.toSet())
+        } finally {
+            e.parent.cancel()
+        }
+    }
+
+    @Test
     fun swapMultiViewTilePersistsTileIds() = runTest(dispatcher) {
         val e = env(mvState(tiles = chans.take(2)))
         e.c.swapMultiViewTile(0, chans[2])

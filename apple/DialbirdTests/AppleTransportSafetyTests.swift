@@ -28,18 +28,57 @@ final class AppleTransportSafetyTests: XCTestCase {
         XCTAssertNil(ApplePinnedHttpPolicy(host: "guide.example", port: 443, approvedAddressLiterals: []))
     }
 
-    func testLoopbackRouteConfiguresURLSessionWithoutDirectFailover() throws {
-        let route = try XCTUnwrap(ApplePinnedHttpProvider.shared.createRoute(
-            host: "guide.example",
-            port: 443,
-            approvedAddressLiterals: ["192.0.2.5"]
-        ))
+    func testPinnedListenerTimeoutOrCancellationRejectsLateReadiness() throws {
+        let port = try XCTUnwrap(NWEndpoint.Port(rawValue: 54321))
+        let timedOut = ApplePinnedListenerState()
+        XCTAssertFalse(timedOut.waitForPort(until: .now()))
+        timedOut.ready(port)
+        XCTAssertNil(timedOut.port)
+
+        let cancelled = ApplePinnedListenerState()
+        cancelled.stop()
+        cancelled.ready(port)
+        XCTAssertFalse(cancelled.waitForPort(until: .now()))
+        XCTAssertNil(cancelled.port)
+
+        let invalidated = ApplePinnedListenerState()
+        invalidated.ready(port)
+        invalidated.stop()
+        XCTAssertFalse(invalidated.waitForPort(until: .now()))
+    }
+
+    func testPinnedListenerPublishesBoundPortAndRetiresItOnce() throws {
+        let state = ApplePinnedListenerState()
+        let port = try XCTUnwrap(NWEndpoint.Port(rawValue: 54321))
+        DispatchQueue.global(qos: .userInitiated).async { state.ready(port) }
+        XCTAssertTrue(state.waitForPort(until: .now() + 3))
+        XCTAssertEqual(state.port, port)
+        state.stop()
+        state.stop()
+        state.ready(port)
+        XCTAssertNil(state.port)
+    }
+
+    func testLoopbackRouteConfiguresURLSessionWithoutDirectFailover() async throws {
+        // Match the worker-thread path used by the HTTP client, isolated from app traffic.
+        let provider = ApplePinnedHttpProvider(maxPooledRoutes: 1, idleTtlSeconds: 0, observeNetworkPath: false)
+        let created = await Task.detached(priority: .userInitiated) {
+            UncheckedSendable(value: provider.createRoute(
+                host: "guide.example",
+                port: 443,
+                approvedAddressLiterals: ["192.0.2.5"]
+            ))
+        }.value
+        let route = try XCTUnwrap(created.value)
         defer { route.close() }
         let configuration = URLSessionConfiguration.ephemeral
         XCTAssertTrue(route.configure(configuration: configuration))
         let proxy = try XCTUnwrap(configuration.proxyConfigurations.first)
         XCTAssertEqual(configuration.proxyConfigurations.count, 1)
         XCTAssertFalse(proxy.allowFailover)
+        route.close()
+        XCTAssertFalse(route.configure(configuration: .ephemeral))
+        XCTAssertEqual(provider.pooledRouteCount, 0)
     }
 
     func testURLSessionSendsOriginalAuthorityThroughPinnedRoute() async throws {

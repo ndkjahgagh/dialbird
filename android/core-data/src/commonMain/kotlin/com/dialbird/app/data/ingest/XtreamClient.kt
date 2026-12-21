@@ -203,7 +203,6 @@ class XtreamClient(
                         onItem = emit,
                     )
                 }
-                if (id != null && count == 0) throw UnsupportedLiveCategory()
                 total += count
                 nonRadio += tvCount
             }
@@ -238,42 +237,30 @@ class XtreamClient(
             var retrySawNonRadio = false
             val retryRadioBuffer = ArrayList<MappedChannelCandidate>(64)
             var retryEmitted = 0
-            val retryOutcome = try {
-                fetchLiveBatch { cand, isRadio ->
-                    if (!retrySawNonRadio && isRadio && retryRadioBuffer.size < radioBufferCap) {
-                        retryRadioBuffer.add(cand)
-                    } else {
-                        if (!retrySawNonRadio) {
-                            retrySawNonRadio = true
-                            for (buffered in retryRadioBuffer) {
-                                retryEmitted++
-                                onLiveCandidate(buffered)
-                            }
-                            retryRadioBuffer.clear()
-                        }
-                        retryEmitted++
-                        onLiveCandidate(cand)
-                    }
-                }
-            } catch (e: Exception) {
-                SyncRequests.checkActiveSuspend()
-                // Once a retry has called the staging callback its prefix cannot be published alone.
-                if (e is CancellationException || retrySawNonRadio) throw e
-                null
-            }
-            if (retrySawNonRadio) {
-                retryEmitted
-            } else {
-                val chosen = if (retryOutcome != null && retryRadioBuffer.size > radioOnlyBuffer.size) {
-                    retryRadioBuffer
+            // A failed confirmation must abort staging, even before any retry rows were
+            // emitted. The first radio-only response may be a provider's incomplete TV catalog.
+            val (retryTotal, _) = fetchLiveBatch { cand, isRadio ->
+                if (!retrySawNonRadio && isRadio && retryRadioBuffer.size < radioBufferCap) {
+                    retryRadioBuffer.add(cand)
                 } else {
-                    radioOnlyBuffer
+                    if (!retrySawNonRadio) {
+                        retrySawNonRadio = true
+                        for (buffered in retryRadioBuffer) {
+                            retryEmitted++
+                            onLiveCandidate(buffered)
+                        }
+                        retryRadioBuffer.clear()
+                    }
+                    retryEmitted++
+                    onLiveCandidate(cand)
                 }
-                for (buffered in chosen) {
-                    onLiveCandidate(buffered)
-                }
-                chosen.size
             }
+            if (retryTotal == 0) throw IOException("Xtream radio-only catalog could not be confirmed")
+            for (buffered in retryRadioBuffer) {
+                retryEmitted++
+                onLiveCandidate(buffered)
+            }
+            retryEmitted
         } else {
             if (radioOnlyBuffer.isNotEmpty()) {
                 for (buffered in radioOnlyBuffer) {
@@ -591,6 +578,14 @@ class XtreamClient(
         // download with the same local group filter, before the provider has to reject us.
         private const val MAX_CATEGORY_REQUESTS = 4
         private val UNSUPPORTED_CATEGORY_RESPONSES = setOf("HTTP 400", "HTTP 404", "HTTP 405", "HTTP 422", "HTTP 501")
+        private val CATEGORY_REJECTION = Regex(
+            """(?:(?:unsupported|unknown|invalid|unrecognized) category[_ ]id|category[_ ]id (?:is )?(?:unsupported|not supported|not implemented|invalid|unknown|unrecognized))[.!]?""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val RATE_LIMIT_MESSAGE = Regex(
+            """(?:HTTP 429|too many requests|rate limit(?: exceeded| reached)?)[.!]?""",
+            RegexOption.IGNORE_CASE,
+        )
 
         internal fun selectedCategoryIds(categories: Map<String, String>, keys: Set<String>): List<String> {
             if (keys.isEmpty() || keys.size > MAX_CATEGORY_REQUESTS || keys.any(SourceGroupFilter::isUngrouped)) {
@@ -624,6 +619,7 @@ class XtreamClient(
         private inline fun forEachArrayOrObjectItemWhile(
             reader: PureJsonReader,
             allowEmptyObject: Boolean = false,
+            handleObjectEntry: (String) -> Boolean = { false },
             onItem: () -> Boolean,
         ): Boolean = when (reader.peek()) {
             PureJsonToken.BEGIN_ARRAY -> {
@@ -640,7 +636,7 @@ class XtreamClient(
                 var sawObjectEntry = false
                 var keepReading = true
                 while (keepReading && reader.hasNext()) {
-                    reader.nextName()
+                    if (handleObjectEntry(reader.nextName())) continue
                     if (reader.peek() == PureJsonToken.BEGIN_OBJECT) sawObjectEntry = true
                     keepReading = onItem()
                 }
@@ -653,8 +649,9 @@ class XtreamClient(
         private inline fun forEachArrayOrObjectItem(
             reader: PureJsonReader,
             allowEmptyObject: Boolean = false,
+            handleObjectEntry: (String) -> Boolean = { false },
             onItem: () -> Unit,
-        ): Boolean = forEachArrayOrObjectItemWhile(reader, allowEmptyObject) {
+        ): Boolean = forEachArrayOrObjectItemWhile(reader, allowEmptyObject, handleObjectEntry) {
             onItem()
             true
         }
@@ -916,6 +913,7 @@ class XtreamClient(
         private data class ParsedLiveItem(
             val candidate: MappedChannelCandidate,
             val isRadio: Boolean,
+            val categoryId: String,
         )
 
         private fun readNextLiveItem(
@@ -924,7 +922,6 @@ class XtreamClient(
             safeExt: String,
             orderIdx: Int,
             lanOrigin: LanArtworkOriginPolicy.Pin? = null,
-            expectedCategory: String? = null,
         ): ParsedLiveItem? {
             if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
                 reader.skipValue()
@@ -962,7 +959,6 @@ class XtreamClient(
             reader.endObject()
 
             if (streamId < 1 || name.isEmpty()) return null
-            if (expectedCategory != null && catId != expectedCategory) throw UnsupportedLiveCategory()
 
             val groupName = categoriesById[catId] ?: ""
             val safeIcon = StreamUrlResolver.sanitizeSourceScopedLogoUrl(icon, lanOrigin)
@@ -988,6 +984,7 @@ class XtreamClient(
                     isAdult = isAdult,
                 ),
                 isRadio = isRadio,
+                categoryId = catId,
             )
         }
 
@@ -1006,21 +1003,64 @@ class XtreamClient(
             var nonRadioCount = 0
             val bounded = BoundedBufferedSource(source, MAX_JSON_STREAM_BYTES).buffer()
             PureJsonReader(bounded, lenient = true).use { reader ->
-                val ok = forEachArrayOrObjectItem(reader) {
+                val isArray = reader.peek() == PureJsonToken.BEGIN_ARRAY
+                var sawItem = false
+                var sawOtherCategory = false
+                val envelope = mutableMapOf<String, String>()
+                var ambiguousEnvelope = false
+                val ok = forEachArrayOrObjectItem(reader, handleObjectEntry = { key ->
+                    if (key !in LIVE_ENVELOPE_FIELDS) false else {
+                        val value = when (reader.peek()) {
+                            PureJsonToken.STRING, PureJsonToken.NUMBER -> reader.nextStringTruncated(256).trim()
+                            PureJsonToken.BOOLEAN -> reader.nextBoolean().toString()
+                            else -> {
+                                reader.skipValue()
+                                ambiguousEnvelope = true
+                                ""
+                            }
+                        }
+                        val previous = envelope.put(key, value)
+                        if (previous != null) ambiguousEnvelope = true
+                        if (RATE_LIMIT_MESSAGE.matches(value) ||
+                            ((key == "status" || key == "code") && value == "429")
+                        ) throw IOException("HTTP 429")
+                        true
+                    }
+                }) {
+                    sawItem = true
                     if ((orderIdx and 0xFF) == 0) SyncRequests.checkActive()
                     if (orderIdx >= maxEntries) throw IOException("Live catalog exceeds $maxEntries channels")
-                    val item = readNextLiveItem(reader, categoriesById, safeExt, orderOffset + orderIdx, lanOrigin, expectedCategory)
+                    val item = readNextLiveItem(reader, categoriesById, safeExt, orderOffset + orderIdx, lanOrigin)
                     if (item != null) {
                         orderIdx++
                         if (!item.isRadio) nonRadioCount++
-                        emit(item.candidate, item.isRadio)
+                        if (expectedCategory != null && item.categoryId != expectedCategory) sawOtherCategory = true
+                        if (!sawOtherCategory) emit(item.candidate, item.isRadio)
                     }
                 }
-                if (!ok) {
-                    throw IOException("Xtream get_live_streams did not return a JSON array or object")
+                if (expectedCategory != null && reader.peek() != PureJsonToken.END_DOCUMENT) {
+                    throw IOException("Xtream live category returned trailing data")
                 }
+                val failed = "error" in envelope || envelope["success"] == "false" ||
+                    listOfNotNull(envelope["status"], envelope["code"]).any { (it.toIntOrNull() ?: 0) in 400..599 }
+                if (expectedCategory != null && !sawItem && (isArray || isCategoryRejection(envelope, ambiguousEnvelope))) {
+                    throw UnsupportedLiveCategory()
+                }
+                if (!ok || failed || (expectedCategory != null && orderIdx == 0)) {
+                    throw IOException("Xtream get_live_streams did not return a valid live catalog")
+                }
+                if (sawOtherCategory) throw UnsupportedLiveCategory()
             }
             return orderIdx to nonRadioCount
+        }
+
+        private val LIVE_ENVELOPE_FIELDS = setOf("error", "message", "status", "code", "success")
+
+        private fun isCategoryRejection(envelope: Map<String, String>, ambiguous: Boolean): Boolean {
+            if (ambiguous || envelope["success"]?.let { it != "false" } == true) return false
+            val descriptions = listOfNotNull(envelope["error"], envelope["message"])
+            return descriptions.isNotEmpty() && descriptions.all(CATEGORY_REJECTION::matches) &&
+                listOfNotNull(envelope["status"], envelope["code"]).all { "HTTP $it" in UNSUPPORTED_CATEGORY_RESPONSES }
         }
 
         internal suspend fun parseLiveItemsStreamingAsync(

@@ -1261,7 +1261,7 @@ class VodDownloadController(
                 withContext(mainImmediate) {
                     val sp = ui.value.singlePlayer
                     if (playback.isSinglePlayerOpen() && sp.isOfflinePlayback &&
-                        (sp.title == entry.title || sp.activeChannelId == entry.downloadId)
+                        sp.activeChannelId == entry.downloadId
                     ) {
                         playback.closeSinglePlayer()
                     }

@@ -48,6 +48,7 @@ internal class PlaylistIngestContext(
     private val pluralMsg: (SyncStringKey, Int, String) -> String,
     val filterDsl: com.dialbird.app.data.mapping.SourceFilterDsl.CompiledFilter? = null,
     val udpxyBaseUrl: String? = null,
+    private val pruneCandidates: MutableSet<String>? = null,
 ) {
     var sawVisible: Boolean = false
     var rawCount: Int = 0
@@ -72,21 +73,39 @@ internal class PlaylistIngestContext(
         return lastGroupAccepted
     }
 
-    fun mapChannel(candidate: MappedChannelCandidate): ChannelEntity? {
+    fun mapChannel(candidate: MappedChannelCandidate, m3u: M3uChannelStorage? = null): ChannelEntity? {
         if (!acceptsGroup(candidate.rawGroup)) return null
         if (source.sourceType != SourceType.DISPATCHARR.name &&
             filterDsl != null &&
             !filterDsl.matches(candidate.rawGroup, candidate.title)
         ) return null
         rawCount++
-        val row = primaryMapper(candidate)
-        return row ?: if ((!sawVisible || allowedGroupKeys.isNotEmpty()) &&
-            source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name
-        ) {
-            originalMapper(candidate)?.copy(visibility = "import_fallback")
-        } else {
-            null
+        primaryMapper(candidate)?.let { return it }
+        if (source.classificationMode == ClassificationMode.CURATED_PASSTHROUGH.name) return null
+
+        // Smart rejection is not evidence that a provider removed a channel. Keep only
+        // saved IDs in memory, and never claim an M3U ID or persist a rejected stream.
+        val fallback = !sawVisible || allowedGroupKeys.isNotEmpty()
+        val tracking = !pruneCandidates.isNullOrEmpty()
+        val original = if (fallback || (tracking && m3u != null)) originalMapper(candidate) else null
+        if (tracking && pruneCandidates != null) {
+            val id = original?.channelId ?: SmartChannelMapper.makeDeterministicChannelId(
+                source.id, candidate.identityKey.ifBlank { candidate.streamRef },
+            )
+            pruneCandidates.remove(id)
+            if (m3u != null && original != null) m3u.preserveFilteredIds(original, pruneCandidates)
         }
+        return if (fallback) original?.copy(visibility = "import_fallback") else null
+    }
+
+    private suspend fun restoreSelectedGroups(): Int {
+        // SQL NOCASE only folds ASCII. Compare the same Unicode keys as the picker,
+        // then update the exact stored spellings in batches below SQLite's bind limit.
+        val dao = db.channelDao()
+        val groups = dao.stagedGroupVisibility(stagingId)
+        val visibleKeys = groups.filter { it.hasVisible }.mapTo(hashSetOf()) { SourceGroupFilter.normalizeKey(it.rawGroup) }
+        val unmatched = groups.map { it.rawGroup }.filter { SourceGroupFilter.normalizeKey(it) !in visibleKeys }
+        return unmatched.chunked(450).sumOf { dao.restoreUnmatchedStagingGroups(stagingId, it) }
     }
 
     suspend fun finishGroups(visible: Int): Int {
@@ -95,7 +114,7 @@ internal class PlaylistIngestContext(
             // another group must not hide a whole selected market, or revive rejected peers.
             val restored = if (allowedGroupKeys.isNotEmpty() &&
                 source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name
-            ) db.channelDao().restoreUnmatchedStagingGroups(stagingId) else 0
+            ) restoreSelectedGroups() else 0
             db.channelDao().discardStagingFallback(stagingId)
             return visible + restored
         }
@@ -487,7 +506,7 @@ internal class SourcePlaylistIngest(
                     acceptLiveGroup = if (ctx.allowedGroupKeys.isEmpty()) null else ctx::acceptsGroup,
                 ) { candidate ->
                     tryCaptureXtreamProbe(candidate.streamRef)
-                    val mapped = ctx.mapChannel(candidate)
+                    val mapped = ctx.mapChannel(candidate, storage)
                     if (mapped != null && seenIds.add(mapped.channelId)) {
                         val row = storage.prepare(mapped)
                         if (row.visibility == "visible") {

@@ -287,13 +287,20 @@ class VodDownloadControllerRemediationTest {
                 updatedAtEpochMs = 1000L,
             )
             db.vodDownloadDao().upsert(entity)
+            val otherCopy = entity.copy(
+                downloadId = "dl_other_copy",
+                itemId = "m2",
+                localPath = dlDir.resolve("other.mp4").absolutePath,
+            )
+            db.vodDownloadDao().upsert(otherCopy)
             val ui = FakeUi(
                 MainUiState(
-                    vodDownloads = listOf(entity),
+                    vodDownloads = listOf(entity, otherCopy),
                     singlePlayer = ActivePlaybackState(
                         isSinglePlayerOpen = true,
                         isOfflinePlayback = true,
                         title = "Playing Movie",
+                        activeChannelId = downloadId,
                     ),
                 ),
             )
@@ -326,7 +333,12 @@ class VodDownloadControllerRemediationTest {
             managers.forEach { assertSame(firstMgr, it) }
             transcoders.forEach { assertSame(firstTx, it) }
 
-            // Deleting an offline download currently playing in single player must stop playback first.
+            controller.deleteVodDownload(otherCopy.downloadId)
+            withTimeout(10_000) {
+                while (db.vodDownloadDao().getById(otherCopy.downloadId) != null) delay(10)
+            }
+            assertEquals(0, playbackHost.closeCalls.get(), "deleting another copy must keep playback open")
+
             controller.deleteVodDownload(downloadId)
             withTimeout(10_000) {
                 while (db.vodDownloadDao().getById(downloadId) != null) delay(10)

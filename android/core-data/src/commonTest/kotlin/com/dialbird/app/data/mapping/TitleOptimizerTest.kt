@@ -8,6 +8,23 @@ import kotlin.test.assertEquals
 
 class TitleOptimizerTest {
     @Test
+    fun customizingWordsKeepsStationAndProgramNames() {
+        val tags = TitleOptimizer.DEFAULT_WORDS + "SampleProvider"
+        val custom = TitleOptimizer.compile(TitleOptimizerConfig(words = tags))
+        val withoutHd = TitleOptimizer.compile(TitleOptimizerConfig(words = tags - "HD"))
+        val defaults = TitleOptimizer.compile(TitleOptimizerConfig())
+        for (title in listOf("GB News", "BR Fernsehen Süd", "CN Cartoon Network", "WWE Raw", "WWE Monday Night Raw", "Mirror Now", "Black Mirror")) {
+            assertEquals(title, defaults.clean("$title HD"))
+            assertEquals(title, custom.clean("SampleProvider $title HD"))
+            assertEquals("$title HD", withoutHd.clean("SampleProvider $title HD"))
+        }
+        assertEquals("ESPN", custom.clean("PRIME: ESPN RAW [Mirror] SampleProvider"))
+        assertEquals("ESPN", defaults.clean("RAW ESPN"))
+        val spacedOnly = TitleOptimizer.compile(TitleOptimizerConfig(words = listOf("60 FPS")))
+        assertEquals("ESPN 60FPS", spacedOnly.clean("ESPN 60FPS 60 FPS"))
+    }
+
+    @Test
     fun removesProviderTagsAndKeepsStationIdentity() {
         val cleaner = TitleOptimizer.compile(TitleOptimizerConfig())
         val cases = mapOf(

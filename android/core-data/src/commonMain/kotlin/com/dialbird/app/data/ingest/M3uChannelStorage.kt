@@ -25,12 +25,23 @@ class M3uChannelStorage(previous: List<StoredStreamIdentity>, secrets: SourceSec
         .groupBy { Triple(it.tvgId, it.title, it.rawGroup) }
     private val claimed = HashSet<String>()
 
+    private fun stableId(channel: ChannelEntity, key: List<String>): String =
+        if (channel.streamRef.toParsedHttpUrlOrNull() == null) channel.channelId
+        else SmartChannelMapper.makeDeterministicChannelId(channel.sourceId, key.joinToString("\u0000"))
+
+    /** Protect the stable ID and any installed ID retained across a signed URL rotation. */
+    internal fun preserveFilteredIds(channel: ChannelEntity, candidates: MutableSet<String>) {
+        val key = identity(channel.streamRef, channel.tvgId, channel.title, channel.rawGroup)
+        candidates.remove(stableId(channel, key))
+        existing[key]?.forEach { candidates.remove(it.stored.channelId) }
+        existingByMeta[Triple(channel.tvgId, channel.title, channel.rawGroup)]?.singleOrNull()?.let {
+            candidates.remove(it.channelId)
+        }
+    }
+
     fun prepare(channel: ChannelEntity): ChannelEntity {
         val key = identity(channel.streamRef, channel.tvgId, channel.title, channel.rawGroup)
         val options = existing[key].orEmpty()
-        val refUrl = channel.streamRef.toParsedHttpUrlOrNull()
-        val stableId = if (refUrl == null) channel.channelId
-            else SmartChannelMapper.makeDeterministicChannelId(channel.sourceId, key.joinToString("\u0000"))
         val priorId = options.firstOrNull {
             it.stored.channelId == channel.channelId || it.openedRef == channel.streamRef
         }?.stored?.channelId
@@ -40,7 +51,7 @@ class M3uChannelStorage(previous: List<StoredStreamIdentity>, secrets: SourceSec
             } else {
                 null
             }
-        val suggested = priorId ?: stableId
+        val suggested = priorId ?: stableId(channel, key)
         val id = claimUniqueId(suggested, channel.channelId, channel.sourceId)
         return channel.copy(
             channelId = id,

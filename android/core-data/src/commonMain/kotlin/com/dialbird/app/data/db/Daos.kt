@@ -156,6 +156,8 @@ data class StoredStreamIdentity(val channelId: String, val streamRef: String, va
 
 data class StoredChannelRefs(val streamRef: String, val catchupSource: String, val drmLicenseRef: String)
 
+data class StagedGroupVisibility(val rawGroup: String, val hasVisible: Boolean)
+
 data class ChannelGuideAliasRow(
     val sourceId: String,
     val tvgIdLower: String,
@@ -180,6 +182,12 @@ data class DedupRow(
 
 @Dao
 interface ChannelDao {
+    @Query(
+        "SELECT channelId FROM favorite_channels UNION SELECT channelId FROM recent_channels " +
+            "UNION SELECT channelId FROM channel_prefs"
+    )
+    suspend fun savedChannelIds(): List<String>
+
     @Query("SELECT COUNT(*) FROM channels WHERE sourceId = :sourceId AND visibility = 'visible'")
     suspend fun countVisibleForSource(sourceId: String): Int
 
@@ -190,11 +198,16 @@ interface ChannelDao {
     suspend fun discardStagingFallback(sourceId: String)
 
     @Query(
-        "UPDATE channels_staging SET visibility = 'visible', bucket = rawGroup " +
-            "WHERE sourceId = :sourceId AND visibility = 'import_fallback' AND rawGroup COLLATE NOCASE NOT IN " +
-            "(SELECT rawGroup FROM channels_staging WHERE sourceId = :sourceId AND visibility = 'visible')"
+        "SELECT rawGroup, MAX(visibility = 'visible') AS hasVisible FROM channels_staging " +
+            "WHERE sourceId = :sourceId GROUP BY rawGroup"
     )
-    suspend fun restoreUnmatchedStagingGroups(sourceId: String): Int
+    suspend fun stagedGroupVisibility(sourceId: String): List<StagedGroupVisibility>
+
+    @Query(
+        "UPDATE channels_staging SET visibility = 'visible', bucket = rawGroup " +
+            "WHERE sourceId = :sourceId AND visibility IN ('import_fallback', 'hidden_pool') AND rawGroup IN (:groups)"
+    )
+    suspend fun restoreUnmatchedStagingGroups(sourceId: String, groups: List<String>): Int
 
     @Query("UPDATE channels SET visibility = 'visible', bucket = rawGroup WHERE sourceId = :sourceId")
     suspend fun keepOriginalGroups(sourceId: String): Int
@@ -1614,8 +1627,8 @@ interface FavoriteDao {
         ids.distinct().chunked(450).forEach { deleteByIdsAllProfilesBatch(it) }
     }
 
-    @Query("DELETE FROM favorite_channels WHERE channelId NOT IN (SELECT channelId FROM channels)")
-    suspend fun deleteOrphans()
+    @Query("DELETE FROM favorite_channels WHERE channelId IN (:ids) AND channelId NOT IN (SELECT channelId FROM channels)")
+    suspend fun deleteOrphans(ids: List<String>)
 
     @Query("DELETE FROM favorite_channels WHERE profileId = :profileId")
     suspend fun deleteAll(profileId: String = UserProfileEntity.DEFAULT_ID)
@@ -1671,8 +1684,8 @@ interface RecentChannelDao {
         ids.distinct().chunked(450).forEach { deleteByIdsAllProfilesBatch(it) }
     }
 
-    @Query("DELETE FROM recent_channels WHERE channelId NOT IN (SELECT channelId FROM channels)")
-    suspend fun deleteOrphans()
+    @Query("DELETE FROM recent_channels WHERE channelId IN (:ids) AND channelId NOT IN (SELECT channelId FROM channels)")
+    suspend fun deleteOrphans(ids: List<String>)
 
     @Query("DELETE FROM recent_channels WHERE profileId = :profileId")
     suspend fun clearAll(profileId: String = UserProfileEntity.DEFAULT_ID)
@@ -1733,8 +1746,8 @@ interface ChannelPrefDao {
 
     suspend fun deleteByIdsChunked(ids: List<String>) = deleteByIds(ids)
 
-    @Query("DELETE FROM channel_prefs WHERE channelId NOT IN (SELECT channelId FROM channels)")
-    suspend fun deleteOrphans()
+    @Query("DELETE FROM channel_prefs WHERE channelId IN (:ids) AND channelId NOT IN (SELECT channelId FROM channels)")
+    suspend fun deleteOrphans(ids: List<String>)
 
     @Query("DELETE FROM channel_prefs")
     suspend fun deleteAll()
