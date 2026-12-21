@@ -500,8 +500,11 @@ class WaveP32A2CoreVmTest {
                 store.deepLinks.pendingDeepLink,
             )
 
-            // Once full DB projection has run (catalogProjectionGen > 0), missing channel is rejected
+            // Starting projection is not publication. The startup cache is still incomplete.
             store.catalogProjection.catalogProjectionGen.incrementAndGet()
+            store.deepLinks.maybeExecutePendingDeepLink()
+            assertNotNull(store.deepLinks.pendingDeepLink)
+            store.mutableUiState.update { it.copy(catalogFromDatabase = true) }
             store.deepLinks.maybeExecutePendingDeepLink()
             assertNull(
                 "Pending deep link should be cleared once full DB catalog has loaded without the channel",
