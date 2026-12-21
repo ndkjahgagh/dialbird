@@ -341,7 +341,7 @@ class ParentalAndSecurityRemediationTest {
         val seed = CustomSeedImporter.parseSeedJson(
             """
             {
-              "seedId": "seed-sec",
+              "seedId": "seed-sec", "replaceExisting": false,
               "sources": [
                 {"id": "bad_file", "name": "Bad", "sourceType": "M3U_PLAYLIST", "playlistUrl": "file:///etc/passwd"},
                 {"id": "bad_unc", "name": "BadUNC", "sourceType": "M3U_PLAYLIST", "playlistUrl": "\\\\evil\\share\\a.m3u"},

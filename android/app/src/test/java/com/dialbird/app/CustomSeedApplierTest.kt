@@ -79,6 +79,17 @@ class CustomSeedApplierTest {
     }
 
     @Test
+    fun replacementSeedCannotSilentlyOmitRows() {
+        val first = """{"id":"one","name":"First","playlistUrl":"https://one.example.org/list"}"""
+        for (bad in listOf("null", first, """{"id":"two","name":""}""",
+            """{"id":"src_test__staging","name":"reserved"}""",
+            """{"id":"two","name":"Second","playlistUrl":"file:///broken"}""")) {
+            val seed = """{"seedId":"v2","sources":[$first,$bad]}"""
+            assertNull(CustomSeedImporter.parseSeedJson(seed))
+        }
+    }
+
+    @Test
     fun parseSeedJsonHandlesMultiHostXtreamAndM3uAndRejectsInvalidPayloads() {
         assertNull(CustomSeedImporter.parseSeedJson(""))
         assertNull(CustomSeedImporter.parseSeedJson("""{"seedId":"s1","sources":[]}"""))
@@ -90,11 +101,7 @@ class CustomSeedApplierTest {
               "seedId": "seed-v1",
               "replaceExisting": true,
               "sources": [
-                {
-                  "id": "src_test__staging",
-                  "name": "Ignored Reserved",
-                  "sourceType": "XTREAM"
-                },
+
                 {
                   "id": "src_xt",
                   "name": "Alpha XC",

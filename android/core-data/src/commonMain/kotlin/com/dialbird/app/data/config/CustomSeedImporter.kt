@@ -68,7 +68,9 @@ object CustomSeedImporter {
         val root = runCatching { seedJson.parseToJsonElement(trimmed) as? JsonObject }.getOrNull() ?: return null
         val seedId = (root["seedId"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         if (seedId.isEmpty()) return null
-        val replaceExisting = (root["replaceExisting"] as? JsonPrimitive)?.booleanOrNull ?: true
+        val replaceExisting = if ("replaceExisting" in root) {
+            (root["replaceExisting"] as? JsonPrimitive)?.booleanOrNull ?: return null
+        } else true
         val arr = root["sources"] as? JsonArray ?: return null
         val entries = ArrayList<SeedEntry>(arr.size)
         val seenIds = HashSet<String>(arr.size)
@@ -148,7 +150,8 @@ object CustomSeedImporter {
             )
             entries.add(SeedEntry(entity = entity, secrets = sanitizedSecrets))
         }
-        if (entries.isEmpty()) return null
+        // An omitted row in replacement mode would delete that source and its user data.
+        if (entries.isEmpty() || (replaceExisting && entries.size != arr.size)) return null
         return CustomSeedPayload(
             seedId = seedId,
             replaceExisting = replaceExisting,
