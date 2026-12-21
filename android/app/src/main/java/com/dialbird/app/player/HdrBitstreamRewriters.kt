@@ -325,7 +325,12 @@ object HdrBitstreamRewriters {
         if (dvProfile == 10 && capabilities?.supportsDvProfile10 == false) {
             return "Dolby Vision Profile 10 hardware decoder unavailable"
         }
-        if (DeviceMediaCapabilities.isVc1MimeType(mime) || "wvc1" in codecs || "vc1" in codecs) {
+        // RFC 6381 uses comma-separated identifiers. Both avc1 and hvc1 end in "vc1".
+        val hasVc1Codec = "vc1" in codecs && codecs.splitToSequence(',').any {
+            val token = it.trim().substringBefore('.')
+            token == "vc1" || token == "wvc1"
+        }
+        if (DeviceMediaCapabilities.isVc1MimeType(mime) || hasVc1Codec) {
             val container = format.containerMimeType.orEmpty().lowercase(Locale.US)
             val urlLower = streamUrl.lowercase(Locale.US)
             val isMkv = "matroska" in container ||
