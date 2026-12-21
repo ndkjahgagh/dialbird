@@ -47,6 +47,27 @@ internal object TvHomeLiveExpiryPolicy {
         val nextTriggerAtMs: Long?,
     )
 
+    data class PruneResult(val remaining: Map<String, Long>, val deleted: Int)
+
+    // A null snapshot means the provider did not answer. Only a successful query can
+    // establish that an expired row is already absent. Failed duplicates also need a retry.
+    fun prune(
+        stored: Map<String, Long>,
+        plan: Plan,
+        snapshot: Map<String, List<Long>>?,
+        delete: (Long) -> Boolean,
+    ): PruneResult {
+        if (snapshot == null) return PruneResult(stored, 0)
+        val remaining = plan.remaining.toMutableMap()
+        var deleted = 0
+        for (id in plan.expired) {
+            for (rowId in snapshot[id].orEmpty()) {
+                if (delete(rowId)) deleted++ else remaining[id] = stored.getValue(id)
+            }
+        }
+        return PruneResult(remaining, deleted)
+    }
+
     fun isRearmAction(action: String?): Boolean =
         action == ACTION_BOOT_COMPLETED || action == ACTION_MY_PACKAGE_REPLACED
 

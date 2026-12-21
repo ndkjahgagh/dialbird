@@ -391,8 +391,8 @@ object TvHomeChannelPublisher {
         }.getOrNull()
 
     internal fun safeProviderUpdate(resolver: ContentResolver, uri: Uri, values: ContentValues): Boolean =
-        runCatching { resolver.update(uri, values, null, null) >= 0 }.getOrDefault(false)
+        runCatching { resolver.update(uri, values, null, null) > 0 }.getOrDefault(false)
 
     internal fun safeProviderDelete(resolver: ContentResolver, uri: Uri): Boolean =
-        runCatching { resolver.delete(uri, null, null) >= 0 }.getOrDefault(false)
+        runCatching { resolver.delete(uri, null, null) > 0 }.getOrDefault(false)
 }

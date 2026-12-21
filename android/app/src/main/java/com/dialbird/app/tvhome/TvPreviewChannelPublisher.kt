@@ -132,17 +132,19 @@ internal object TvPreviewChannelPublisher {
                 val currentFlags = PeriodicSyncWorker.readModuleFlags(prefs)
                 val resolver = appContext.contentResolver
                 if (!currentFlags.iptvLive) {
+                    val retry = mutableMapOf<String, Long>()
                     val existingChannelId = findExistingChannelId(resolver)
                     if (existingChannelId != null) {
                         val existingPrograms = queryPreviewProgramsForChannel(resolver, existingChannelId)
-                        for ((_, rowIds) in existingPrograms) {
+                        for ((providerId, rowIds) in existingPrograms) {
                             for (rowId in rowIds) {
-                                TvHomeChannelPublisher.safeProviderDelete(resolver, TvContractCompat.buildPreviewProgramUri(rowId))
+                                val removed = TvHomeChannelPublisher.safeProviderDelete(resolver, TvContractCompat.buildPreviewProgramUri(rowId))
+                                if (!removed && providerId.startsWith("game:")) retry[providerId] = System.currentTimeMillis()
                             }
                         }
                     }
                     lastHomeHash = ""
-                    persistAndScheduleLiveExpiries(appContext, emptyMap())
+                    persistAndScheduleLiveExpiries(appContext, retry)
                     return@runSuspendCatching
                 }
                 val activeProfile = TvHomeChannelPublisher.resolveActiveProfile(appContext)
@@ -286,6 +288,7 @@ internal object TvPreviewChannelPublisher {
                         for (rowId in rowIds) {
                             if (!TvHomeChannelPublisher.safeProviderDelete(resolver, TvContractCompat.buildPreviewProgramUri(rowId))) {
                                 allSucceeded = false
+                                if (providerId.startsWith("game:")) liveExpiries[providerId] = nowMsSync
                             }
                         }
                     } else if (rowIds.size > 1) {
@@ -344,23 +347,17 @@ internal object TvPreviewChannelPublisher {
                     scheduleNextExpiryAlarm(appContext, plan.remaining, nowMs)
                     return@runSuspendCatching 0
                 }
-                val expired = plan.expired
-                var deleted = 0
-                val channelId = findExistingChannelId(appContext.contentResolver)
-                if (channelId != null) {
-                    val existing = queryPreviewProgramsForChannel(appContext.contentResolver, channelId)
-                    for (providerId in expired) {
-                        val rowIds = existing[providerId].orEmpty()
-                        for (rowId in rowIds) {
-                            if (TvHomeChannelPublisher.safeProviderDelete(appContext.contentResolver, TvContractCompat.buildPreviewProgramUri(rowId))) {
-                                deleted++
-                            }
-                        }
-                    }
+                val resolver = appContext.contentResolver
+                val existing = runCatching {
+                    val channelId = findExistingChannelId(resolver)
+                    if (channelId == null) emptyMap() else queryPreviewProgramsForChannel(resolver, channelId)
+                }.getOrNull()
+                val result = TvHomeLiveExpiryPolicy.prune(stored, plan, existing) { id ->
+                    TvHomeChannelPublisher.safeProviderDelete(resolver, TvContractCompat.buildPreviewProgramUri(id))
                 }
-                if (deleted > 0) lastHomeHash = ""
-                persistAndScheduleLiveExpiries(appContext, plan.remaining, nowMs)
-                deleted
+                lastHomeHash = ""
+                persistAndScheduleLiveExpiries(appContext, result.remaining, nowMs)
+                result.deleted
             }.getOrDefault(0)
         }
     }
@@ -542,17 +539,15 @@ internal object TvPreviewChannelPublisher {
             TvContractCompat.Channels._ID,
             TvContractCompat.Channels.COLUMN_INTERNAL_PROVIDER_ID,
         )
-        return runCatching {
-            resolver.query(TvContractCompat.Channels.CONTENT_URI, projection, null, null, null)?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    if (cursor.isNull(0)) continue
-                    val id = cursor.getLong(0)
-                    val providerId = if (cursor.isNull(1)) "" else cursor.getString(1).orEmpty()
-                    if (providerId == TvHomeChannelPublisher.HOME_CHANNEL_PROVIDER_ID) return@runCatching id
-                }
+        resolver.query(TvContractCompat.Channels.CONTENT_URI, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                if (cursor.isNull(0)) continue
+                val id = cursor.getLong(0)
+                val providerId = if (cursor.isNull(1)) "" else cursor.getString(1).orEmpty()
+                if (providerId == TvHomeChannelPublisher.HOME_CHANNEL_PROVIDER_ID) return id
             }
-            null
-        }.getOrNull()
+        } ?: error("TV provider query returned no cursor")
+        return null
     }
 
     private fun channelExists(resolver: ContentResolver, channelId: Long): Boolean =
@@ -573,19 +568,17 @@ internal object TvPreviewChannelPublisher {
             TvContractCompat.PreviewPrograms.COLUMN_CHANNEL_ID,
             TvContractCompat.PreviewPrograms.COLUMN_INTERNAL_PROVIDER_ID,
         )
-        runCatching {
-            resolver.query(TvContractCompat.PreviewPrograms.CONTENT_URI, projection, null, null, null)?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    if (cursor.isNull(0) || cursor.isNull(1)) continue
-                    val rowId = cursor.getLong(0)
-                    val rowChannelId = cursor.getLong(1)
-                    val providerId = if (cursor.isNull(2)) "" else cursor.getString(2).orEmpty()
-                    if (rowChannelId == channelId && providerId.isNotBlank()) {
-                        result.getOrPut(providerId) { ArrayList(1) }.add(rowId)
-                    }
+        resolver.query(TvContractCompat.PreviewPrograms.CONTENT_URI, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                if (cursor.isNull(0) || cursor.isNull(1)) continue
+                val rowId = cursor.getLong(0)
+                val rowChannelId = cursor.getLong(1)
+                val providerId = if (cursor.isNull(2)) "" else cursor.getString(2).orEmpty()
+                if (rowChannelId == channelId && providerId.isNotBlank()) {
+                    result.getOrPut(providerId) { ArrayList(1) }.add(rowId)
                 }
             }
-        }
+        } ?: error("TV provider query returned no cursor")
         return result
     }
 }

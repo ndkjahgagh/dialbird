@@ -119,6 +119,19 @@ class TvHomePosterNamingAndExpiryRearmTest {
     }
 
     @Test
+    fun pruneRetriesFailedLookupsAndPartialDeletesWithoutResurrectingExpiredCards() {
+        val now = 999L
+        val stored = mapOf("gone" to 2L, "partial" to 3L, "future" to 80_000L)
+        val plan = TvHomeLiveExpiryPolicy.plan(stored, now)
+        val failed = TvHomeLiveExpiryPolicy.prune(stored, plan, null) { error("No snapshot") }
+        assertEquals(stored, failed.remaining)
+        val partial = TvHomeLiveExpiryPolicy.prune(stored, plan, mapOf("partial" to listOf(5L, 6L))) { it == 5L }
+        assertEquals(mapOf("partial" to 3L, "future" to 80_000L), partial.remaining)
+        assertEquals(1, partial.deleted)
+        assertEquals(now + TvHomeLiveExpiryPolicy.MIN_RESCHEDULE_DELAY_MS, TvHomeLiveExpiryPolicy.nextTriggerAt(partial.remaining, now))
+    }
+
+    @Test
     fun rearmActions_onlyBootAndPackageReplaced() {
         assertTrue(TvHomeLiveExpiryPolicy.isRearmAction("android.intent.action.BOOT_COMPLETED"))
         assertTrue(TvHomeLiveExpiryPolicy.isRearmAction("android.intent.action.MY_PACKAGE_REPLACED"))
