@@ -157,7 +157,11 @@ class RecorderDeviceTest {
                 }
                 for (item in scheduled) {
                     val saved = db.recordingDao().find(item.id)!!
-                    assertEquals(saved.detail, Recording.COMPLETE, saved.status)
+                    val timing = "key=${item.id.hashCode()} start=${item.startMs} end=${item.endMs} " +
+                        "observed=${System.currentTimeMillis()} exact=${RecordingScheduler.hasExactAccess(context)} " +
+                        "freeBytes=${context.filesDir.usableSpace} code=${saved.detailCode} status=${saved.status}"
+                    android.util.Log.i("DialbirdDvrTiming", timing)
+                    assertEquals("$timing ${saved.detail}", Recording.COMPLETE, saved.status)
                     assertTrue(saved.media(context)!!.length() > 0)
                 }
                 assertTrue("No request for the booked feed", feed.replacementRequests.get() > 0)

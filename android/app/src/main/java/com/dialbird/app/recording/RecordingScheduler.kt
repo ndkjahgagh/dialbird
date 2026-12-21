@@ -93,6 +93,17 @@ object RecordingStartPolicy {
 }
 
 object RecordingScheduler {
+    // Debug timings omit stream metadata. The hashed recording key correlates a single
+    // capture across alarm delivery, service startup and its first committed media.
+    internal fun traceStart(context: Context, id: String, step: String, scheduledMs: Long? = null) {
+        if (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0) return
+        android.util.Log.d(
+            "DialbirdDvrTiming",
+            "key=${id.hashCode()} step=$step at=${System.currentTimeMillis()} elapsed=${android.os.SystemClock.elapsedRealtime()}" +
+                (scheduledMs?.let { " scheduled=$it" } ?: ""),
+        )
+    }
+
     const val START = "com.dialbird.app.RECORD"
     const val STOP = "com.dialbird.app.STOP_RECORDING"
     const val ANDROID_LIMIT = "Android did not allow background recording. Open Dialbird before starting another recording."
@@ -463,6 +474,7 @@ object RecordingScheduler {
             item.startMs,
             alarm(context, item.id),
         )
+        traceStart(context, item.id, "armed", item.startMs)
     }
 
     /**
@@ -1087,6 +1099,9 @@ object RecordingScheduler {
 
 class RecordingAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == RecordingScheduler.START) {
+            intent.getStringExtra("id")?.let { RecordingScheduler.traceStart(context, it, "alarm") }
+        }
         val appContext = context.applicationContext
         if (!RecordingScheduler.isDvrModuleEnabled(appContext)) {
             if (intent.action == RecordingScheduler.START) {

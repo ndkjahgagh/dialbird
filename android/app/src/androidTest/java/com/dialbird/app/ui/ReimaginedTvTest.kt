@@ -148,7 +148,7 @@ class ReimaginedTvTest {
                 favoriteChannelIds = setOf(channels.first().channelId),
             )
         }
-        compose.setContent {
+        compose.setTvContent {
             val input = LocalInputModeManager.current
             LaunchedEffect(input) { input.requestInputMode(InputMode.Keyboard) }
             val state by store.uiState.collectAsState()

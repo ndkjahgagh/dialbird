@@ -104,7 +104,7 @@ class Phase0aTvComposeTest {
         channels: List<ChannelEntity> = emptyList(),
     ): MainViewModel {
         var vmRef: MainViewModel? = null
-        compose.setContent {
+        compose.setTvContent {
             val vm = viewModel<MainViewModel>()
             vmRef = vm
             val inputMode = LocalInputModeManager.current

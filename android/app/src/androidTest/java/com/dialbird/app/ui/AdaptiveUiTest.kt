@@ -15,6 +15,16 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.DeviceConfigurationOverride
+import androidx.compose.ui.test.ForcedSize
+import androidx.compose.ui.test.junit4.ComposeContentTestRule
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.requestFocus
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsOff
@@ -50,9 +60,39 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
+/** TV D-pad tests assume 1080p at 320 DPI, including the number of posters per row.
+ * The override is confined to this composition and never changes global display settings. */
+@OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
+internal fun ComposeContentTestRule.setTvContent(content: @androidx.compose.runtime.Composable () -> Unit) {
+    setContent {
+        DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(960.dp, 540.dp))) {
+            content()
+        }
+    }
+}
+
 class AdaptiveUiTest {
     @get:Rule(order = 0) val restorePreferences = RestoreDialbirdPreferencesRule()
     @get:Rule(order = 1) val compose = createComposeRule()
+
+    @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class, androidx.compose.ui.test.ExperimentalTestApi::class)
+    @Test fun portraitPhoneFavoriteHandlesTouchThenKeyboard() {
+        val selected = mutableStateOf(false)
+        compose.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(411.dp, 914.dp))) {
+                val input = LocalInputModeManager.current
+                LaunchedEffect(selected.value) {
+                    if (selected.value) input.requestInputMode(InputMode.Keyboard)
+                }
+                DialbirdFavoritePill(selected.value) { selected.value = !selected.value }
+            }
+        }
+        val favorite = compose.onNodeWithContentDescription("Favorite channel")
+        favorite.assertIsOff().performTouchInput { click() }
+        favorite.assertIsOn().requestFocus()
+        favorite.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+        favorite.assertIsOff()
+    }
 
     @Test fun favoriteHasSpokenStateAndATouchSizedTarget() {
         val selected = mutableStateOf(false)

@@ -151,7 +151,7 @@ class OnDemandTvFocusTest {
         imageTag: String = "",
     ): MainViewModel {
         var vmRef: MainViewModel? = null
-        compose.setContent {
+        compose.setTvContent {
             val vm = viewModel<MainViewModel>()
             vmRef = vm
             val inputMode = LocalInputModeManager.current
@@ -432,7 +432,7 @@ class OnDemandTvFocusTest {
     @Test
     fun plexDoubleRingCardStandaloneFocusRetentionOnFirstAndRepeatedFocus() {
         var clickedLabel = ""
-        compose.setContent {
+        compose.setTvContent {
             val inputMode = LocalInputModeManager.current
             LaunchedEffect(inputMode) { inputMode.requestInputMode(InputMode.Keyboard) }
             CompositionLocalProvider(LocalIsTvDevice provides true) {

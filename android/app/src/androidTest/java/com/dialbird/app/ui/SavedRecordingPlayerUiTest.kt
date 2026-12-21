@@ -74,7 +74,7 @@ class SavedRecordingPlayerUiTest {
                 EnabledAppModules(iptvLive = true, sportsHub = true, dvrRecordings = true),
                 configured = true,
             )
-            compose.setContent {
+            compose.setTvContent {
                 val model = viewModel<MainViewModel>()
                 LaunchedEffect(model) {
                     model.configureDeviceFormFactor(isTv = true, pipSupported = false)
@@ -106,8 +106,32 @@ class SavedRecordingPlayerUiTest {
             compose.onNode(hasAnyAncestor(isDialog()) and hasText("Start Over")).assertExists()
             compose.onNode(hasAnyAncestor(isDialog()) and hasText("-15s")).assertExists()
             compose.onNode(hasAnyAncestor(isDialog()) and hasText("+15s")).assertExists()
-            compose.onNode(hasAnyAncestor(isDialog()) and hasText("1/2")).assertExists()
-            compose.onNode(hasAnyAncestor(isDialog()) and hasContentDescription("Next part (2 of 2)")).assertExists()
+            // The dialog shell appears before playlist preparation. Pause before
+            // checking positions since either one-second fixture can already have ended.
+            val withinPlayer = hasAnyAncestor(isDialog())
+            val next = withinPlayer and hasContentDescription("Next part (2 of 2)")
+            val pause = withinPlayer and hasText("Pause")
+            compose.waitUntil(timeoutMillis = 10_000L) {
+                compose.onAllNodes(next).fetchSemanticsNodes().isNotEmpty() &&
+                    compose.onAllNodes(pause or (withinPlayer and hasText("2/2"))).fetchSemanticsNodes().isNotEmpty()
+            }
+            if (compose.onAllNodes(pause).fetchSemanticsNodes().isNotEmpty()) {
+                compose.onNode(pause).performClick()
+            }
+            fun awaitPart(label: String) {
+                compose.waitUntil(timeoutMillis = 5_000L) {
+                    compose.onAllNodes(withinPlayer and hasText(label)).fetchSemanticsNodes().isNotEmpty()
+                }
+            }
+            awaitPart("Play")
+            if (compose.onAllNodes(withinPlayer and hasText("2/2")).fetchSemanticsNodes().isNotEmpty()) {
+                compose.onNode(withinPlayer and hasText("|<")).performClick()
+            }
+            awaitPart("1/2")
+            compose.onNode(next).performClick()
+            awaitPart("2/2")
+            compose.onNode(withinPlayer and hasText("|<")).performClick()
+            awaitPart("1/2")
             compose.onNode(hasAnyAncestor(isDialog()) and hasText("1.0x")).assertExists()
             compose.onNode(
                 hasAnyAncestor(isDialog()) and (hasText("Pause") or hasText("Play")),

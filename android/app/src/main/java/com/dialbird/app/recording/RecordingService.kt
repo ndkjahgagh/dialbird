@@ -171,6 +171,7 @@ class RecordingService : Service() {
             if (tasks.isEmpty()) stopSelfResult(lastStartId)
             return START_NOT_STICKY
         }
+        RecordingScheduler.traceStart(this, id, "service")
         val fromBootRecovery = intent?.getBooleanExtra(RecordingScheduler.EXTRA_BOOT_RECOVERY, false) == true
         // Android 12-15 requires every startForegroundService() delivery to promote via startForeground()
         // within 5 seconds, even if another overlapping recording task is already active.
@@ -737,7 +738,10 @@ class RecordingService : Service() {
                     }
                 },
                 onBytesWritten = { bytes ->
-                    activeBytes[id] = bytes
+                    val previousBytes = activeBytes.put(id, bytes)
+                    if (bytes > 0L && (previousBytes ?: 0L) == 0L) {
+                        RecordingScheduler.traceStart(this@RecordingService, id, "first-write")
+                    }
                 },
                 context = this@RecordingService,
                 backupRequestProvider = backupRequestProvider,
