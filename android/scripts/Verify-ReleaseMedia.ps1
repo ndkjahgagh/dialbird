@@ -48,8 +48,10 @@ function Test-ReleaseArchiveMedia {
         "libfrei0r",
         "This build of mpv is licensed under the GPL"
     )
-    $enabledFeaturesRegex = [regex]::new('List of enabled features:\s*([^\x00\r\n]+)')
-    $mpvConfigRegex = [regex]::new('Configuration:\s*([^\x00\r\n]+)')
+    # Accept a missing body only at the window boundary. The scanner rechecks
+    # the label after appending more data, including split whitespace.
+    $enabledFeaturesRegex = [regex]::new('List of enabled features:\s*([^\x00\r\n]+|\z)')
+    $mpvConfigRegex = [regex]::new('Configuration:\s*([^\x00\r\n]+|\z)')
 
     $avcodecAllowed = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     foreach ($s in @(
@@ -76,6 +78,10 @@ function Test-ReleaseArchiveMedia {
         "libmpv.so"      = $mpvAllowed
         "libmpv-2.dll"   = $libmpvDllAllowed
     }
+
+    $nativeContext = $maxNeedleOverlap + 1
+    foreach ($item in $forbiddenMarkers) { $nativeContext = [Math]::Max($nativeContext, $item.Length + 1) }
+    foreach ($item in $libmpvDllAllowed) { $nativeContext = [Math]::Max($nativeContext, $item.Length + 1) }
 
     $requiredLicenses = @(
         "Apache-2.0.txt",
@@ -131,8 +137,8 @@ function Test-ReleaseArchiveMedia {
 
     function Test-StreamText {
         param([byte[]]$Prefix, [int]$PrefixCount, [System.IO.Stream]$Stream, [string]$Location)
-        $chunkSize = 65536
-        $buf = New-Object byte[] ($maxNeedleOverlap + $chunkSize)
+        $chunkSize = 32768
+        $buf = [byte[]]::new($maxNeedleOverlap + $chunkSize)
         $tailLen = 0
         if ($PrefixCount -gt 0) {
             [Array]::Copy($Prefix, 0, $buf, 0, $PrefixCount)
@@ -203,49 +209,95 @@ function Test-ReleaseArchiveMedia {
 
     function Test-NativePayload {
         param(
-            [byte[]]$Data,
+            [byte[]]$Prefix,
+            [int]$PrefixCount,
+            [System.IO.Stream]$Stream,
             [string]$FileName,
             [string]$Location,
             [System.Collections.Generic.HashSet[string]]$Metadata
         )
-        $text = $latin1.GetString($Data)
-        foreach ($marker in $forbiddenMarkers) {
-            if ($text.IndexOf($marker, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                throw "${Location}: prohibited media build marker $marker"
-            }
-        }
-        $featMatch = $enabledFeaturesRegex.Match($text)
-        if ($featMatch.Success) {
-            $tokens = $featMatch.Groups[1].Value -split '\s+'
-            if ($tokens -contains "gpl") {
-                throw "${Location}: prohibited mpv 'gpl' feature token in 'List of enabled features:'"
-            }
-        }
-        if ($FileName.ToLowerInvariant().StartsWith("libmpv")) {
-            $cfgMatch = $mpvConfigRegex.Match($text)
-            if (-not $cfgMatch.Success -or $cfgMatch.Groups[1].Value.IndexOf("-Dgpl=false", [System.StringComparison]::Ordinal) -lt 0) {
-                throw "${Location}: missing positive LGPL evidence ('Configuration: ... -Dgpl=false')"
-            }
-        }
-        Assert-NoObsoleteText -Text $text -Location $Location
 
-        $allowed = if ($reviewed.ContainsKey($FileName)) { $reviewed[$FileName] } else { $null }
-        $matches = $codecRegex.Matches($text)
-        foreach ($m in $matches) {
-            $start = $m.Index
-            $end = $m.Index + $m.Length
-            while ($start -gt 0 -and $Data[$start - 1] -ge 32 -and $Data[$start - 1] -le 126) {
-                $start--
+        # Scan fixed windows. Leave enough context on both sides of each codec hit
+        # to distinguish a complete reviewed literal from a substring of a longer one.
+        # The window also covers every forbidden marker and UTF-16 obsolete needle.
+        $allowed = $reviewed[$FileName]
+        $buf = [byte[]]::new(32768)
+        [Array]::Copy($Prefix, $buf, $PrefixCount)
+        $used = $PrefixCount
+        $firstCodec = 0
+        $needConfig = $FileName.StartsWith("libmpv", [StringComparison]::OrdinalIgnoreCase)
+        $needFeatures = $true
+        $eof = $false
+        while (-not $eof) {
+            # A compressed stream may return short reads even before EOF.
+            while ($used -lt $buf.Length) {
+                $n = $Stream.Read($buf, $used, $buf.Length - $used)
+                if ($n -eq 0) { $eof = $true; break }
+                $used += $n
             }
-            while ($end -lt $Data.Length -and $Data[$end] -ge 32 -and $Data[$end] -le 126) {
-                $end++
+            $text = $latin1.GetString($buf, 0, $used)
+            Assert-NoObsoleteText -Text $text -Location $Location
+            foreach ($marker in $forbiddenMarkers) {
+                if ($text.IndexOf($marker, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    throw "${Location}: prohibited media build marker $marker"
+                }
             }
-            $literal = [System.Text.Encoding]::ASCII.GetString($Data, $start, $end - $start)
-            if ($null -eq $allowed -or -not $allowed.Contains($literal)) {
-                $preview = if ($literal.Length -gt 160) { $literal.Substring(0, 160) } else { $literal }
-                throw "${Location}: unreviewed codec string '$preview'"
+
+            $codecLimit = if ($eof) { $used } else { $used - $nativeContext }
+            $advance = $codecLimit - $nativeContext
+            foreach ($m in $codecRegex.Matches($text)) {
+                if ($m.Index -lt $firstCodec -or $m.Index -ge $codecLimit) { continue }
+                $start = $m.Index
+                $end = $m.Index + $m.Length
+                while ($start -gt 0 -and $buf[$start - 1] -ge 32 -and $buf[$start - 1] -le 126 -and
+                       $end - $start -lt $nativeContext) { $start-- }
+                while ($end -lt $used -and $buf[$end] -ge 32 -and $buf[$end] -le 126 -and
+                       $end - $start -lt $nativeContext) { $end++ }
+                $literal = $text.Substring($start, $end - $start)
+                if ($null -eq $allowed -or -not $allowed.Contains($literal)) {
+                    throw "${Location}: unreviewed codec string '$literal'"
+                }
+                [void]$Metadata.Add("${FileName}: $literal")
             }
-            [void]$Metadata.Add("${FileName}: ${literal}")
+
+            # Never approve a partial configuration or feature line. Carry the
+            # entire unfinished line, including the label, into the next read.
+            if ($needFeatures) {
+                $feat = $enabledFeaturesRegex.Match($text)
+                if ($feat.Success) {
+                    if (-not $eof -and $feat.Index + $feat.Length -eq $used) {
+                        $advance = [Math]::Min($advance, $feat.Index)
+                    } elseif ($feat.Groups[1].Length -gt 0) {
+                        $needFeatures = $false
+                        if (($feat.Groups[1].Value -split '\s+') -contains "gpl") {
+                            throw "${Location}: prohibited mpv 'gpl' feature token in 'List of enabled features:'"
+                        }
+                    }
+                }
+            }
+            if ($needConfig) {
+                $cfg = $mpvConfigRegex.Match($text)
+                if ($cfg.Success) {
+                    if (-not $eof -and $cfg.Index + $cfg.Length -eq $used) {
+                        $advance = [Math]::Min($advance, $cfg.Index)
+                    } elseif ($cfg.Groups[1].Length -gt 0) {
+                        if ($cfg.Groups[1].Value.IndexOf("-Dgpl=false", [StringComparison]::Ordinal) -lt 0) {
+                            throw "${Location}: missing positive LGPL evidence ('Configuration: ... -Dgpl=false')"
+                        }
+                        $needConfig = $false
+                    }
+                }
+            }
+            if ($eof) { break }
+            if ($advance -le 0) {
+                throw "${Location}: native media build metadata exceeds the scan window"
+            }
+            $used -= $advance
+            $firstCodec = $codecLimit - $advance
+            [Array]::Copy($buf, $advance, $buf, 0, $used)
+        }
+        if ($needConfig) {
+            throw "${Location}: missing positive LGPL evidence ('Configuration: ... -Dgpl=false')"
         }
     }
 
@@ -300,7 +352,7 @@ function Test-ReleaseArchiveMedia {
             $ext = [System.IO.Path]::GetExtension($fileName).ToLowerInvariant()
             $stream = $entry.Open()
             try {
-                $prefix = New-Object byte[] 8
+                $prefix = [byte[]]::new(8)
                 $prefixCount = 0
                 while ($prefixCount -lt 8) {
                     $n = $stream.Read($prefix, $prefixCount, 8 - $prefixCount)
@@ -328,9 +380,7 @@ function Test-ReleaseArchiveMedia {
                         $nestedMs.Dispose()
                     }
                 } elseif ((Test-IsNativePrefix -Prefix $prefix -Count $prefixCount) -or ($ext -in @(".jnilib", ".dylib", ".dll", ".exe", ".so"))) {
-                    $nativeBytes = Read-AllEntryBytes -Prefix $prefix -PrefixCount $prefixCount -Stream $stream
-                    Test-NativePayload -Data $nativeBytes -FileName $fileName -Location $location -Metadata $State.Metadata
-                    $nativeBytes = $null
+                    Test-NativePayload -Prefix $prefix -PrefixCount $prefixCount -Stream $stream -FileName $fileName -Location $location -Metadata $State.Metadata
                     $State.NativeCount++
                 } elseif ($ext -eq ".cvr") {
                     $cvrBytes = Read-AllEntryBytes -Prefix $prefix -PrefixCount $prefixCount -Stream $stream
