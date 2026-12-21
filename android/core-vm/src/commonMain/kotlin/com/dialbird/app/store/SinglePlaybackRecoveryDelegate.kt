@@ -129,7 +129,7 @@ internal class SinglePlaybackRecoveryDelegate(
             is ActivePlaybackTarget.PlexItemTarget -> playback.mediaPipelines.startPlexSlotPlayback(
                 target = target,
                 preferExtAudio = preferExt,
-                initialStartPositionMs = currentPos,
+                initialTitlePositionMs = currentPos,
                 resumePlayback = !store.uiStateHolder.value.singlePlayer.isPaused,
             )
         }
@@ -578,7 +578,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 playback.mediaPipelines.startPlexSlotPlayback(
                     target = target,
                     preferExtAudio = preferExtAudio,
-                    initialStartPositionMs = fallbackNonLivePos,
+                    initialTitlePositionMs = fallbackNonLivePos,
                     preserveTrackOverrides = preserveTrackOverrides,
                 )
             null -> {

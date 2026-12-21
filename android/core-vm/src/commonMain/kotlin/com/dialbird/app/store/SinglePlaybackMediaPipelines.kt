@@ -316,7 +316,7 @@ internal class SinglePlaybackMediaPipelines(
         val adjacentEps = effectiveQueue.map { ep ->
             ActiveSeriesEpisodeOption(
                 episodeId = ep.id,
-                title = "S${ep.seasonNumber}E${ep.episodeNumber} · ${ep.title}",
+                title = ep.title,
                 seasonNumber = ep.seasonNumber,
                 episodeNumber = ep.episodeNumber,
                 isCurrent = ep.id == itemId,
@@ -685,7 +685,7 @@ internal class SinglePlaybackMediaPipelines(
                 val eNum = ep.episodeNumber ?: 0
                 ActiveSeriesEpisodeOption(
                     episodeId = ep.id,
-                    title = if (sNum > 0 || eNum > 0) "S${sNum}E${eNum} · ${ep.name}" else ep.name,
+                    title = ep.name,
                     seasonNumber = sNum,
                     episodeNumber = eNum,
                     isCurrent = ep.id == item.id,
@@ -1359,7 +1359,7 @@ internal class SinglePlaybackMediaPipelines(
                     val eNum = ep.index ?: 0
                     ActiveSeriesEpisodeOption(
                         episodeId = ep.ratingKey,
-                        title = if (sNum > 0 || eNum > 0) "S${sNum}E${eNum} · ${ep.title}" else ep.title,
+                        title = ep.title,
                         seasonNumber = sNum,
                         episodeNumber = eNum,
                         isCurrent = ep.ratingKey == resolvedItem.ratingKey,
@@ -1428,16 +1428,10 @@ internal class SinglePlaybackMediaPipelines(
                         ),
                     )
                 }
-                // P1-16: Preserve TIME_UNSET instead of collapsing through partSpan.localTime(TIME_UNSET).
-                val localStartMs = if (resumePosMs == PlaybackConstants.TIME_UNSET) {
-                    PlaybackConstants.TIME_UNSET
-                } else {
-                    plan.partSpan?.localTime(resumePosMs) ?: resumePosMs
-                }
                 startPlexSlotPlayback(
                     target = target,
                     preferExtAudio = effectivePreferExtAudio,
-                    initialStartPositionMs = localStartMs,
+                    initialTitlePositionMs = resumePosMs,
                     resumePlayback = effectivePlayWhenReady,
                 )
                 if (trackScope != null && (audioPick != null || subtitlePick != null || automaticSubtitles)) {
@@ -1553,11 +1547,18 @@ internal class SinglePlaybackMediaPipelines(
     fun startPlexSlotPlayback(
         target: ActivePlaybackTarget.PlexItemTarget,
         preferExtAudio: Boolean,
-        initialStartPositionMs: Long,
+        initialTitlePositionMs: Long,
         resumePlayback: Boolean = true,
         preserveTrackOverrides: Boolean = false,
     ) {
         if (!store.hostLifecycle.isHostForeground) return
+        // Plan changes, explicit decoder switches and watchdog retries all use
+        // whole-title time. Only the local decoder receives a part-relative offset.
+        val initialStartPositionMs = if (initialTitlePositionMs == PlaybackConstants.TIME_UNSET) {
+            PlaybackConstants.TIME_UNSET
+        } else {
+            target.plan.partSpan?.localTime(initialTitlePositionMs) ?: initialTitlePositionMs
+        }
         val req = buildPlexPlaybackRequest(target.plan, target.item.ratingKey)
         val extSubs = if (target.plan.clientSubtitlesDisabled) emptyList()
         else toExternalSubtitleConfigs(target.plan.externalSubtitles)

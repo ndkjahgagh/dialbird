@@ -27,7 +27,6 @@ import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
-import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
@@ -351,18 +350,7 @@ class MainViewModel(
     }
 
     private fun pauseActiveVodDownloadsForServiceTimeout() {
-        val activeIds = uiState.value.vodDownloads
-            .asSequence()
-            .filter {
-                it.status == VodDownloadEntity.STATUS_DOWNLOADING ||
-                    it.status == VodDownloadEntity.STATUS_QUEUED
-            }
-            .map { it.downloadId }
-            .toList()
-        for (id in activeIds) {
-            store.pauseVodDownloadForSystem(id)
-        }
-        store.cancelSmartSyncDownloadsForServiceTimeout()
+        store.pauseAllVodDownloadsForServiceTimeout()
     }
 
     // ==================== ANDROID RECORDING / MEDIA3 HELPERS ====================

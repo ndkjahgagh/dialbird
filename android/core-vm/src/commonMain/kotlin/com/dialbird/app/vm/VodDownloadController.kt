@@ -1495,6 +1495,34 @@ class VodDownloadController(
         }
     }
 
+    fun pauseAllForServiceTimeout() {
+        // A service owns all manual jobs even if the profile changed. Cancel them
+        // synchronously so each transfer engine can save its partial checkpoint.
+        // User-triggered pause/delete remain governed by OfflineDownloadPolicy.
+        val running = activeJobs.snapshot()
+        running.values.forEach { it.cancel() }
+        cancelSmartSyncForServiceTimeout()
+        if (running.isEmpty()) return
+        scope.launch(ioDispatcher) {
+            running.values.forEach { it.join() }
+            // Cancellation between enqueue and engine startup has no engine
+            // checkpoint. Mark only those owned rows that still need pausing.
+            for (row in db.vodDownloadDao().getAll()) {
+                val key = row.iptvTransfer()?.key ?: row.downloadId
+                if (key !in running || activeJobs[key] != null) continue
+                if (row.status != VodDownloadEntity.STATUS_QUEUED &&
+                    row.status != VodDownloadEntity.STATUS_DOWNLOADING) continue
+                runSuspendCatching {
+                    if (row.sourceId == "plex" && row.downloadMode != PlexDownloadMode.ORIGINAL.name) {
+                        getOrCreateTranscodeDownloader()?.pause(row.downloadId, userInitiated = false)
+                    } else {
+                        getOrCreateManager()?.pause(row.downloadId, userInitiated = false)
+                    }
+                }
+            }
+        }
+    }
+
     fun cancelSmartSyncForServiceTimeout() {
         smartSyncJob?.cancel()
         smartSyncJob = null

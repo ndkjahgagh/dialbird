@@ -2099,6 +2099,18 @@ class DialbirdStore(
         seriesRatingKey: String,
     ) = vodDownloadController.deletePlexSmartRule(profileId, serverMachineId, seriesRatingKey)
 
+    fun changeActivePlexPlaybackMode(mode: PlexPlaybackMode) {
+        val target = activeTarget as? ActivePlaybackTarget.PlexItemTarget ?: return
+        val position = if (playbackEngine.hasSlot(0)) slot0HandleInternal().currentPositionMs() else null
+        val titleMs = position?.takeIf { it >= 0L }?.let(singlePlayback::playerTitlePosition)
+            ?: singlePlayback.rememberedNonLivePositionMs() ?: target.plan.partSpan?.startMs ?: 0L
+        singlePlayback.mediaPipelines.planPlexPlayback(
+            item = target.item, nextEpisode = target.nextEpisode, episodeQueue = target.episodeQueue,
+            startOver = false, modeOverride = mode, overrideStartPositionMs = titleMs,
+            selectedAudioStreamId = null, selectedSubtitleStreamId = null, replacingSession = target,
+        )
+    }
+
     fun openPlexPlayback(
         item: PlexMediaItem,
         nextEpisode: PlexMediaItem? = null,
@@ -2267,6 +2279,8 @@ class DialbirdStore(
     fun pauseVodDownloadForSystem(downloadId: String) = vodDownloadController.pauseVodDownload(downloadId, userInitiated = false)
     fun resumeVodDownload(downloadId: String) = vodDownloadController.resumeVodDownload(downloadId)
     fun deleteVodDownload(downloadId: String) = vodDownloadController.deleteVodDownload(downloadId)
+    fun pauseAllVodDownloadsForServiceTimeout() = vodDownloadController.pauseAllForServiceTimeout()
+
     fun cancelSmartSyncDownloadsForServiceTimeout() = vodDownloadController.cancelSmartSyncForServiceTimeout()
     fun playOfflineDownload(downloadId: String) = vodDownloadController.playOfflineDownload(downloadId)
 

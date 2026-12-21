@@ -80,7 +80,6 @@ import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.i18n.labelRes
 import com.dialbird.app.jellyfin.MediaSegmentType
 import com.dialbird.app.player.AudioOutputMode
-import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.PlaybackRecoveryHint
@@ -2460,20 +2459,7 @@ internal fun applyPlexPlaybackModeInPlayer(
     mode: PlexPlaybackMode,
 ) {
     viewModel.setPlexPreferredPlaybackMode(mode)
-    val target = viewModel.activeTarget as? ActivePlaybackTarget.PlexItemTarget ?: return
-    val curPos = if (viewModel.playbackEngine.hasSlot(0)) {
-        viewModel.playbackEngine.acquireSlot(0).currentPositionMs()?.takeIf { it > 0L }
-    } else {
-        null
-    }
-    viewModel.openPlexPlayback(
-        item = target.item,
-        nextEpisode = target.nextEpisode,
-        episodeQueue = target.episodeQueue,
-        startOver = false,
-        modeOverride = mode,
-        overrideStartPositionMs = curPos ?: PlaybackConstants.TIME_UNSET,
-    )
+    viewModel.changeActivePlexPlaybackMode(mode)
 }
 
 internal fun resolveRecoveryReasonRes(recoveryHint: PlaybackRecoveryHint): StringResource? = when (recoveryHint) {
