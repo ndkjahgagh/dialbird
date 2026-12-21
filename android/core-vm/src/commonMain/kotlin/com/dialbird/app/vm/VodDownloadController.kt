@@ -59,6 +59,8 @@ import kotlinx.coroutines.withContext
 import okio.Path.Companion.toPath
 import kotlin.concurrent.Volatile
 
+internal class OfflineMediaRemovalFailed : Exception()
+
 /**
  * Offline VOD download queue controller backed by [VodDownloadManager], [PlexTranscodeDownloader],
  * [PlexSmartDownloadManager], and [VodDownloadPlatformHost].
@@ -1219,9 +1221,8 @@ class VodDownloadController(
         entry: VodDownloadEntity,
         manager: VodDownloadManager?,
         transcoder: PlexTranscodeDownloader?,
-        deleteRecordOnFallbackFailure: Boolean,
-    ) {
-        if (entry.sourceId == "plex" &&
+    ): Boolean {
+        return if (entry.sourceId == "plex" &&
             entry.downloadMode != PlexDownloadMode.ORIGINAL.name &&
             transcoder != null
         ) {
@@ -1232,9 +1233,8 @@ class VodDownloadController(
             transcoder.cancel(cleanId, deleteRecord = true)
         } else {
             val deleted = entry.localPath.isBlank() || platform.deleteLocalFile(entry.localPath)
-            if (deleted || deleteRecordOnFallbackFailure) {
-                db.vodDownloadDao().deleteById(cleanId)
-            }
+            if (deleted) db.vodDownloadDao().deleteById(cleanId)
+            deleted
         }
     }
 
@@ -1254,9 +1254,9 @@ class VodDownloadController(
         val profileId = ui.value.activeProfile.id
         launchDownloadControl(cleanId) {
             val mutated = withContext(ioDispatcher) {
-                val entry = db.vodDownloadDao().getById(cleanId) ?: return@withContext false
+                val entry = db.vodDownloadDao().getById(cleanId) ?: return@withContext null
                 if (entry.profileId != profileId || !OfflineDownloadPolicy.canDeleteOrPause(entry, ui.value)) {
-                    return@withContext false
+                    return@withContext null
                 }
                 withContext(mainImmediate) {
                     val sp = ui.value.singlePlayer
@@ -1278,14 +1278,13 @@ class VodDownloadController(
                     entry = entry,
                     manager = manager,
                     transcoder = transcoder,
-                    deleteRecordOnFallbackFailure = false,
                 )
-                true
             }
-            if (!mutated) {
+            if (mutated == null) {
                 toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
                 return@launchDownloadControl
             }
+            if (!mutated) toasts.showToast(strings.str(VmStringKey.VOD_DOWNLOAD_FAILED))
             refreshDownloadsSnapshotForProfile(profileId)
             notifyActiveDownloads(null)
         }
@@ -1316,13 +1315,9 @@ class VodDownloadController(
                 if (cleanId != null) {
                     activeSmartTransferIds.remove(cleanId)
                     cancelAndJoinActiveJob(cleanId)
-                    cancelEntryOrFallback(
-                        cleanId = cleanId,
-                        entry = entry,
-                        manager = manager,
-                        transcoder = transcoder,
-                        deleteRecordOnFallbackFailure = true,
-                    )
+                    if (!cancelEntryOrFallback(cleanId, entry, manager, transcoder)) {
+                        throw OfflineMediaRemovalFailed()
+                    }
                 } else {
                     db.vodDownloadDao().deleteById(entry.downloadId)
                 }

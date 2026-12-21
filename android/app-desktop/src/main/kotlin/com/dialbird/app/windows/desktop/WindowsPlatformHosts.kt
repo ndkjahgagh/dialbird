@@ -1000,7 +1000,7 @@ class DesktopVodDownloadPlatformHost(
         val rootPath = runCatching { downloadsDir.canonicalFile.toPath() }.getOrNull() ?: return false
         val targetFile = runCatching { File(trimmed).canonicalFile }.getOrNull() ?: return false
         if (!targetFile.toPath().startsWith(rootPath)) return false
-        return targetFile.isFile && targetFile.delete()
+        return !targetFile.exists() || (targetFile.isFile && targetFile.delete())
     }
 }
 

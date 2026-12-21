@@ -265,6 +265,12 @@ jobs:
         with:
           cache-disabled: true
 
+      - name: Test the checked-out Windows release revision before packaging
+        working-directory: android
+        run: |
+          .\gradlew.bat --no-daemon --max-workers=2 --stacktrace :core-data:jvmTest :core-vm:jvmTest :dvr-agent:test :app-desktop:test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build verified unsigned Windows Portable ZIP and MSIX
         id: build
         env:

@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- Smart filtering retains saved channel settings when a group is hidden. Refreshes protect favorites, recent channels and custom titles when a provider returns less than half its usual lineup.
+- Group selection handles accented labels and sports groups consistently. Custom cleanup words preserve station and programme names.
+- An explicit Xtream category rejection can fall back to a locally filtered listing. A failed or inconsistent radio-only retry keeps the previous lineup.
+- Manual Multi-View selections take precedence over pending Sports Auto Fill work. A rejected swap no longer leaves a tile idle.
+- Offline removal targets the correct copy and can be retried when storage is busy. Deleting a profile preserves other profiles’ watchlists and follow rules.
+- DVR recovery retains interrupted recordings on unavailable storage. HLS recording preserves repeated path separators, and Apple playback follows resumed recording parts.
+- The Apple guide restores the selected replay after loading its schedule. Loopback startup handles late callbacks after cancellation and timeout.
+
+### Changed
+
+- Offline transfers restart when the server cannot confirm that a partial download belongs to the same file. A server that only returns partial ranges must supply a strong ETag or Last-Modified value for the app to join them.
+
 ## [3.6.3] - 2026-12-21 (`versionCode 363`)
 
 ### Added

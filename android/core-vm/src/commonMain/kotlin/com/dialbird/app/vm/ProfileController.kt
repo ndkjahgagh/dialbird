@@ -738,7 +738,13 @@ class ProfileController(
                 return@withLock null
             }
             if (existing.pinHash != authorized.pinHash) return@withLock null
-            host.onPurgeProfileDownloads(cleanId)
+            // A storage failure must leave the profile and remaining downloads retryable.
+            try {
+                host.onPurgeProfileDownloads(cleanId)
+            } catch (_: OfflineMediaRemovalFailed) {
+                toasts.showToast(strings.str(VmStringKey.VOD_DOWNLOAD_FAILED))
+                return@withLock null
+            }
             withContext(ioDispatcher) {
                 db.runInWriteTransaction {
                     db.userProfileDao().deleteById(cleanId)
@@ -765,18 +771,7 @@ class ProfileController(
                 }
             }
             runCatching {
-                val allWatchlist = UxPreferencesStore.readVodWatchlist(prefs, profileId = null, includeDeleted = true)
-                val keptWatchlist = allWatchlist.filterNot { it.profileId == cleanId }
-                if (keptWatchlist.size != allWatchlist.size) {
-                    UxPreferencesStore.replaceVodWatchlistAll(prefs, keptWatchlist)
-                }
-            }
-            runCatching {
-                val allFollowed = UxPreferencesStore.readFollowedProgrammes(prefs, profileId = null, includeDeleted = true)
-                val keptFollowed = allFollowed.filterNot { it.profileId == cleanId }
-                if (keptFollowed.size != allFollowed.size) {
-                    UxPreferencesStore.replaceFollowedProgrammesAll(prefs, keptFollowed)
-                }
+                UxPreferencesStore.removeProfilePersonalization(prefs, cleanId)
             }
         }
         withContext(mainImmediate) {

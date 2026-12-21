@@ -239,7 +239,7 @@ class XtreamClient(
             var retryEmitted = 0
             // A failed confirmation must abort staging, even before any retry rows were
             // emitted. The first radio-only response may be a provider's incomplete TV catalog.
-            val (retryTotal, _) = fetchLiveBatch { cand, isRadio ->
+            val (retryTotal, retryTv) = fetchLiveBatch { cand, isRadio ->
                 if (!retrySawNonRadio && isRadio && retryRadioBuffer.size < radioBufferCap) {
                     retryRadioBuffer.add(cand)
                 } else {
@@ -255,7 +255,12 @@ class XtreamClient(
                     onLiveCandidate(cand)
                 }
             }
-            if (retryTotal == 0) throw IOException("Xtream radio-only catalog could not be confirmed")
+            // Two different radio slices do not establish that either list is complete.
+            // The first buffer is bounded, so compare stable stream references only when
+            // the confirmation is also radio-only. A response with TV can recover normally.
+            if (retryTv == 0 && (retryTotal != firstTotal ||
+                    retryRadioBuffer.mapTo(hashSetOf()) { it.streamRef } != radioOnlyBuffer.mapTo(hashSetOf()) { it.streamRef })
+            ) throw IOException("Xtream radio-only catalog could not be confirmed")
             for (buffered in retryRadioBuffer) {
                 retryEmitted++
                 onLiveCandidate(buffered)

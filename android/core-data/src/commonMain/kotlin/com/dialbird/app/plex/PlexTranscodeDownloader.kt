@@ -1209,7 +1209,7 @@ class PlexTranscodeDownloader(
         reconciled
     }
 
-    suspend fun cancel(downloadId: String, deleteRecord: Boolean = false) {
+    suspend fun cancel(downloadId: String, deleteRecord: Boolean = false): Boolean {
         val cleanId = VodDownloadManager.sanitizeIdComponent(downloadId)
         val (jobToCancel, responseToClose) = synchronized(lock) {
             cancelRequestedIds.add(cleanId)
@@ -1223,25 +1223,10 @@ class PlexTranscodeDownloader(
         }
         val normalizedDir = downloadsDir.normalized()
         try {
-            ConcurrentDownloadCoordinator.withClaim("${normalizedDir}|${cleanId}") {
+            return ConcurrentDownloadCoordinator.withClaim("${normalizedDir}|${cleanId}") {
                 val entry = dao.getById(cleanId)
                 if (entry != null) {
-                    val targetPath = com.dialbird.app.vod.OfflineSidecarFetcher.rebasePathIntoDir(
-                        rawPath = entry.localPath,
-                        normalizedDir = normalizedDir,
-                        fileSystem = fileSystem,
-                        checkPartSuffix = true,
-                    )
-                    if (targetPath != null && targetPath.parent == normalizedDir) {
-                        val partPath = "${targetPath}.part".toPath()
-                        val ckptPath = "${targetPath}.ckpt".toPath()
-                        if (partPath.parent == normalizedDir && ckptPath.parent == normalizedDir) {
-                            runCatching { fileSystem.delete(partPath, mustExist = false) }
-                            runCatching { fileSystem.delete(ckptPath, mustExist = false) }
-                            runCatching { fileSystem.delete("${ckptPath}.tmp".toPath(), mustExist = false) }
-                            runCatching { fileSystem.delete(targetPath, mustExist = false) }
-                        }
-                    }
+                    if (!VodDownloadManager.deleteMediaFiles(entry, normalizedDir, fileSystem)) return@withClaim false
                     VodDownloadManager.deleteLocalPlexSidecarsAndPoster(entry, normalizedDir, fileSystem)
                     if (deleteRecord) {
                         dao.deleteById(cleanId)
@@ -1256,6 +1241,7 @@ class PlexTranscodeDownloader(
                         )
                     }
                 }
+                true
             }
         } finally {
             synchronized(lock) {

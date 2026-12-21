@@ -528,7 +528,8 @@ class VodDownloadManager(
     ): VodDownloadEntity =
         download(downloadId, request, wifiOnly = wifiOnly, maxStorageBytes = maxStorageBytes)
 
-    suspend fun cancel(downloadId: String, deleteRecord: Boolean = false) {
+    /** False means storage refused deletion. Keep the row so the user can retry. */
+    suspend fun cancel(downloadId: String, deleteRecord: Boolean = false): Boolean {
         val cleanId = sanitizeIdComponent(downloadId)
         val key = transferKey(cleanId)
         val signal = ConcurrentDownloadCoordinator.requestCancel(key)
@@ -541,24 +542,10 @@ class VodDownloadManager(
                 jobToCancel?.cancel()
             }
             val normalizedDir = downloadsDir.normalized()
-            ConcurrentDownloadCoordinator.withClaim(key) {
+            return ConcurrentDownloadCoordinator.withClaim(key) {
                 val entry = dao.getById(cleanId)
                 if (entry != null) {
-                    val targetPath = OfflineSidecarFetcher.rebasePathIntoDir(
-                        rawPath = entry.localPath,
-                        normalizedDir = normalizedDir,
-                        fileSystem = fileSystem,
-                        checkPartSuffix = true,
-                    )
-                    if (targetPath != null && targetPath.parent == normalizedDir) {
-                        val partPath = partPathFor(targetPath)
-                        val ckptPath = checkpointPathFor(targetPath)
-                        if (partPath.parent == normalizedDir && ckptPath.parent == normalizedDir) {
-                            runCatching { fileSystem.delete(partPath, mustExist = false) }
-                            runCatching { fileSystem.delete(ckptPath, mustExist = false) }
-                            runCatching { fileSystem.delete(targetPath, mustExist = false) }
-                        }
-                    }
+                    if (!deleteMediaFiles(entry, normalizedDir, fileSystem)) return@withClaim false
                     deleteLocalPlexSidecarsAndPoster(entry, normalizedDir, fileSystem)
                     if (deleteRecord) {
                         dao.deleteById(cleanId)
@@ -573,6 +560,7 @@ class VodDownloadManager(
                         )
                     }
                 }
+                true
             }
         } finally {
             ConcurrentDownloadCoordinator.finishCancelRequest(key)
@@ -872,6 +860,24 @@ class VodDownloadManager(
             normalizedDir: Path,
             excludePaths: Set<Path> = emptySet(),
         ): Long = OfflineSidecarFetcher.usedStorageBytes(fileSystem, normalizedDir, excludePaths)
+
+        /** Only remove files owned by this downloads directory. Stale paths from a
+         * previous container with no local equivalent can still be forgotten. */
+        internal fun deleteMediaFiles(entry: VodDownloadEntity, dir: Path, fs: FileSystem): Boolean {
+            return try {
+                val target = OfflineSidecarFetcher.rebasePathIntoDir(entry.localPath, dir, fs, checkPartSuffix = true)
+                    ?: return true
+                if (target.parent != dir) return false
+                for (suffix in listOf(".ckpt.tmp", ".ckpt", ".part", "")) {
+                    val file = "$target$suffix".toPath()
+                    if (file.parent != dir) return false
+                    fs.delete(file, mustExist = false)
+                }
+                true
+            } catch (_: IOException) {
+                false
+            }
+        }
 
         internal fun deleteLocalPlexSidecarsAndPoster(
             entry: VodDownloadEntity,

@@ -157,10 +157,18 @@ struct AppleGuideReplayReturn: Equatable {
 }
 
 struct AppleGuideWindowLoad: Equatable {
+    static let pageSize = 32
     let key: String
     let listRevision: UInt64
     let anchorChunk: Int
     let replay: AppleGuideReplayReturn?
+
+    // Cover the entire anchor page and both neighbours, even on a cold replay return.
+    func rowRange(count: Int) -> Range<Int> {
+        let anchor = min(max(0, count - 1), anchorChunk * Self.pageSize)
+        let start = max(0, anchor - Self.pageSize)
+        return start..<min(count, start + 3 * Self.pageSize)
+    }
 
     func canRestore(channelId: String, completed: AppleGuideWindowLoad?) -> Bool {
         replay?.target.channelId == channelId && completed == self
@@ -932,7 +940,7 @@ struct LiveGuideView: View {
         let windowEnd = windowStart + geometry.windowDurationSeconds
         let load = AppleGuideWindowLoad(
             key: "\(windowStart)|\(windowEnd)|\(st.epgRevision)",
-            listRevision: channelListRevision, anchorChunk: (restoreIndex ?? gridAnchorIndex) / 32,
+            listRevision: channelListRevision, anchorChunk: (restoreIndex ?? gridAnchorIndex) / AppleGuideWindowLoad.pageSize,
             replay: replay
         )
         let playheadOffsetX = geometry.clampedOffsetX(for: nowSec, windowStart: windowStart)
@@ -1117,7 +1125,7 @@ struct LiveGuideView: View {
                                     .focused($focusedChannelId, equals: ch.channelId)
                                     .onAppear {
                                         // H53: Shift the lazy EPG chunk anchor when scrolling near the edge of the loaded chunk.
-                                        if replay == nil && abs(rowIdx - gridAnchorIndex) >= 32 {
+                                        if replay == nil && abs(rowIdx - gridAnchorIndex) >= AppleGuideWindowLoad.pageSize {
                                             gridAnchorIndex = rowIdx
                                         }
                                     }
@@ -1319,15 +1327,24 @@ struct LiveGuideView: View {
             loadedGridWindowKey = load.key
             windowPrograms = [:]
         }
-        let anchor = max(0, min(channels.count - 1, gridAnchorIndex))
-        let chunkStart = max(0, anchor - 24)
-        let chunkEnd = min(channels.count, chunkStart + 96)
-        let chunk = Array(channels[chunkStart..<chunkEnd])
+        let chunk = Array(channels[load.rowRange(count: channels.count)])
         let missing = chunk.filter { windowPrograms[$0.channelId] == nil }
-        if !missing.isEmpty, let fetched = try? await model.store.loadProgramsForWindow(
-            channels: missing, windowStartSec: windowStart, windowEndSec: windowEnd
-        ) {
-            guard !Task.isCancelled, loadedGridWindowKey == load.key, channelListRevision == load.listRevision else { return }
+        if !missing.isEmpty {
+            var fetched = try? await model.store.loadProgramsForWindow(
+                channels: missing, windowStartSec: windowStart, windowEndSec: windowEnd
+            )
+            // A failed lookup cannot establish that a replay has disappeared. Retry a
+            // transient error once and leave the return target pending on failure.
+            if fetched == nil, let replay = load.replay, !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, replay == replayReturn(model.uiState),
+                      loadedGridWindowKey == load.key, channelListRevision == load.listRevision else { return }
+                fetched = try? await model.store.loadProgramsForWindow(
+                    channels: missing, windowStartSec: windowStart, windowEndSec: windowEnd
+                )
+            }
+            guard let fetched, !Task.isCancelled, loadedGridWindowKey == load.key,
+                  channelListRevision == load.listRevision else { return }
             var merged = windowPrograms
             for ch in missing {
                 merged[ch.channelId] = fetched[ch.channelId] ?? []

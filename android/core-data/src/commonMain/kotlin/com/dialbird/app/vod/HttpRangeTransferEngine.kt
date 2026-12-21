@@ -292,7 +292,6 @@ internal class HttpRangeTransferEngine(
                     var nextExistingBytes = existingPartBytes
                     var nextReqHeaders = reqHeaders
                     var rangeChunks = 0
-                    var serverProvenRangeSupport = existingPartBytes > 0L && readDownloadCheckpoint(fileSystem, ckptPath) != null
                     var consecutiveNoProgressRetries = 0
                     var totalMidBodyResumes = 0
                     var terminalResult: VodDownloadEntity? = null
@@ -314,7 +313,6 @@ internal class HttpRangeTransferEngine(
                             baseRequest = activeBaseRequest,
                             initialHeaders = nextReqHeaders,
                             existingPartBytes = nextExistingBytes,
-                            partPath = partPath,
                             ckptPath = ckptPath,
                             hostThrottle = hostThrottle,
                         )
@@ -348,7 +346,6 @@ internal class HttpRangeTransferEngine(
                                     currentDownloaded = 0L
                                     totalBytes = -1L
                                     ConcurrentDownloadCoordinator.updateActiveQuotaBytes(dirKey, transferKey, 0L)
-                                    runCatching { fileSystem.delete(ckptPath, mustExist = false) }
                                 }
                                 var continueNextRange = false
                                 val chunkOutcome: VodDownloadEntity? = outcome.response.use { resp ->
@@ -458,9 +455,9 @@ internal class HttpRangeTransferEngine(
 
                                         // On HTTP 200 restart (or any non-partial overwrite), discard BOTH stale
                                         // .part and stale .ckpt for ALL item kinds only after first-chunk sniff passes.
-                                        if (!isPartial && effectiveExistingBytes > 0L) {
-                                            runCatching { fileSystem.delete(partPath, mustExist = false) }
-                                            runCatching { fileSystem.delete(ckptPath, mustExist = false) }
+                                        if (!isPartial) {
+                                            fileSystem.delete(partPath, mustExist = false)
+                                            fileSystem.delete(ckptPath, mustExist = false)
                                         }
 
                                         dao.updateProgress(
@@ -474,9 +471,7 @@ internal class HttpRangeTransferEngine(
                                         val prevCkpt = if (isPartial) readDownloadCheckpoint(fileSystem, ckptPath) else null
                                         val respEtag = resp.etagHeader?.trim().orEmpty().ifEmpty { prevCkpt?.etag.orEmpty() }
                                         val respLm = resp.lastModifiedHeader?.trim().orEmpty().ifEmpty { prevCkpt?.lastModified.orEmpty() }
-                                        if (resp.code == 206 || respEtag.isNotEmpty() || respLm.isNotEmpty()) {
-                                            serverProvenRangeSupport = true
-                                        }
+                                        val hasResumeValidator = CatchupTransfer.strongTag(respEtag) != null || respLm.isNotEmpty()
                                         if (respEtag.isNotEmpty() || respLm.isNotEmpty() || totalBytes > 0L) {
                                             writeDownloadCheckpoint(
                                                 fileSystem = fileSystem,
@@ -615,7 +610,7 @@ internal class HttpRangeTransferEngine(
                                                 }
                                             }
                                             val canAutoResume = entry.itemKind != VodDownloadManager.CATCHUP &&
-                                                serverProvenRangeSupport &&
+                                                hasResumeValidator &&
                                                 currentDownloaded > 0L
                                             if (canAutoResume) {
                                                 if (currentDownloaded > bytesBeforeChunk) {
@@ -728,10 +723,11 @@ internal class HttpRangeTransferEngine(
                                             rangeSpec.totalBytes != null &&
                                             currentDownloaded < rangeSpec.totalBytes
                                         if (hasMoreRanges) {
-                                            if (entry.itemKind == VodDownloadManager.CATCHUP &&
-                                                CatchupTransfer.strongTag(respEtag) == null
+                                            if ((!hasResumeValidator && outcome.resetPartial) ||
+                                                (entry.itemKind == VodDownloadManager.CATCHUP &&
+                                                    CatchupTransfer.strongTag(respEtag) == null)
                                             ) {
-                                                throw IOException("Cannot join unverified archive ranges")
+                                                throw IOException("Cannot join unverified media ranges")
                                             }
                                             if (currentDownloaded > bytesBeforeChunk && rangeChunks < MAX_206_CHUNK_CONTINUATIONS) {
                                                 rangeChunks++
@@ -1149,7 +1145,6 @@ internal class HttpRangeTransferEngine(
         baseRequest: ResolvedPlaybackRequest,
         initialHeaders: Map<String, String>,
         existingPartBytes: Long,
-        partPath: Path,
         ckptPath: Path,
         hostThrottle: HostThrottleState?,
     ): StreamOpenOutcome {
@@ -1159,23 +1154,15 @@ internal class HttpRangeTransferEngine(
         var direct416ContentRange: String? = null
         var direct416Etag: String? = null
         var direct416LastModified: String? = null
-        val archiveCheckpoint = if (entry.itemKind == VodDownloadManager.CATCHUP && existingPartBytes > 0L) {
-            val checkpoint = readDownloadCheckpoint(fileSystem, ckptPath)
-            if (checkpoint == null || CatchupTransfer.strongTag(checkpoint.etag) == null ||
-                checkpoint.totalBytes <= existingPartBytes
-            ) {
-                return restartFreshFromZero(transferKey, entry, activeRequest, initialHeaders, partPath, ckptPath, hostThrottle)
-            }
-            checkpoint
-        } else {
-            null
+        val checkpoint = if (existingPartBytes > 0L) readDownloadCheckpoint(fileSystem, ckptPath) else null
+        val strongTag = CatchupTransfer.strongTag(checkpoint?.etag)
+        val archiveResume = entry.itemKind == VodDownloadManager.CATCHUP && existingPartBytes > 0L
+        if (archiveResume && (strongTag == null || checkpoint == null || checkpoint.totalBytes <= existingPartBytes)) {
+            return restartFreshFromZero(transferKey, entry, activeRequest, initialHeaders, hostThrottle)
         }
-        val requestHeaders = if (archiveCheckpoint == null) {
-            initialHeaders
-        } else {
-            LinkedHashMap<String, String>(initialHeaders).apply {
-                putHeaderCaseInsensitive(this, "If-Range", archiveCheckpoint.etag)
-            }
+        val requestHeaders = LinkedHashMap<String, String>(initialHeaders).apply {
+            removeHeadersCaseInsensitive(this, "If-Range")
+            if (strongTag != null) putHeaderCaseInsensitive(this, "If-Range", strongTag)
         }
         try {
             val (reqUsed, resp) = openWithRateLimitBackoff(
@@ -1219,21 +1206,18 @@ internal class HttpRangeTransferEngine(
                 throw HttpStatusException(code)
             }
             if (resp.code == 206 && existingPartBytes > 0L) {
-                val existingCkpt = readDownloadCheckpoint(fileSystem, ckptPath)
-                val catchupMismatch = archiveCheckpoint != null && (
-                    CatchupTransfer.strongTag(resp.etagHeader) != archiveCheckpoint.etag ||
-                        parseContentRangeSpec(resp.contentRangeHeader)?.totalBytes != archiveCheckpoint.totalBytes
-                    )
+                val catchupMismatch = archiveResume &&
+                    parseContentRangeSpec(resp.contentRangeHeader)?.totalBytes != checkpoint?.totalBytes
                 val valid206 = !catchupMismatch && validatePartial206Response(
                     resumeFromBytes = existingPartBytes,
                     contentRangeHeader = resp.contentRangeHeader,
                     responseEtag = resp.etagHeader,
                     responseLastModified = resp.lastModifiedHeader,
-                    checkpoint = existingCkpt,
+                    checkpoint = checkpoint,
                 )
                 if (!valid206) {
                     runCatching { resp.close() }
-                    return restartFreshFromZero(transferKey, entry, activeRequest, initialHeaders, partPath, ckptPath, hostThrottle)
+                    return restartFreshFromZero(transferKey, entry, activeRequest, initialHeaders, hostThrottle)
                 }
             }
             return StreamOpenOutcome.Opened(activeRequest, resp, resetPartial = false)
@@ -1241,9 +1225,8 @@ internal class HttpRangeTransferEngine(
 
         // HTTP 416 Range Not Satisfiable recovery (only reached when existingPartBytes > 0L)
         if (entry.itemKind == VodDownloadManager.CATCHUP) {
-            return restartFreshFromZero(transferKey, entry, activeRequest, initialHeaders, partPath, ckptPath, hostThrottle)
+            return restartFreshFromZero(transferKey, entry, activeRequest, initialHeaders, hostThrottle)
         }
-        val existingCkpt = readDownloadCheckpoint(fileSystem, ckptPath)
         val probe = probeRepresentationOn416(
             request = activeRequest,
             existingPartBytes = existingPartBytes,
@@ -1257,13 +1240,13 @@ internal class HttpRangeTransferEngine(
                 probeTotalBytes = probe.totalBytes,
                 probeEtag = probe.etag,
                 probeLastModified = probe.lastModified,
-                checkpoint = existingCkpt,
+                checkpoint = checkpoint,
             )
         ) {
             return StreamOpenOutcome.AlreadyComplete(activeRequest, probe.totalBytes!!)
         }
 
-        return restartFreshFromZero(transferKey, entry, activeRequest, initialHeaders, partPath, ckptPath, hostThrottle)
+        return restartFreshFromZero(transferKey, entry, activeRequest, initialHeaders, hostThrottle)
     }
 
     private suspend fun restartFreshFromZero(
@@ -1271,12 +1254,8 @@ internal class HttpRangeTransferEngine(
         entry: VodDownloadEntity,
         activeRequest: ResolvedPlaybackRequest,
         initialHeaders: Map<String, String>,
-        partPath: Path,
-        ckptPath: Path,
         hostThrottle: HostThrottleState?,
     ): StreamOpenOutcome.Opened {
-        runCatching { fileSystem.delete(partPath, mustExist = false) }
-        runCatching { fileSystem.delete(ckptPath, mustExist = false) }
         val freshHeaders = LinkedHashMap<String, String>(activeRequest.headers).apply {
             putMissingHeadersCaseInsensitive(this, initialHeaders)
             removeHeadersCaseInsensitive(this, "Range", "If-Range")
@@ -1468,19 +1447,16 @@ internal class HttpRangeTransferEngine(
         ): Boolean {
             val spec = parseContentRangeSpec(contentRangeHeader) ?: return false
             if (spec.start != resumeFromBytes) return false
-            if (checkpoint != null) {
-                val savedEtag = checkpoint.etag.trim()
-                val savedLastModified = checkpoint.lastModified.trim()
-                if (checkpoint.totalBytes > 0L && spec.totalBytes != null && spec.totalBytes != checkpoint.totalBytes) {
-                    return false
-                }
-                if (savedEtag.isNotEmpty() && responseEtag?.trim() != savedEtag) {
-                    return false
-                }
-                if (savedLastModified.isNotEmpty() && responseLastModified?.trim() != savedLastModified) {
-                    return false
-                }
+            val saved = checkpoint ?: return false
+            val savedEtag = saved.etag.trim()
+            val savedTag = CatchupTransfer.strongTag(savedEtag)
+            val savedLastModified = saved.lastModified.trim()
+            if (savedTag == null && savedLastModified.isEmpty()) return false
+            if (saved.totalBytes > 0L && spec.totalBytes != null && spec.totalBytes != saved.totalBytes) {
+                return false
             }
+            if (savedEtag.isNotEmpty() && responseEtag?.trim() != savedEtag) return false
+            if (savedLastModified.isNotEmpty() && responseLastModified?.trim() != savedLastModified) return false
             return true
         }
 

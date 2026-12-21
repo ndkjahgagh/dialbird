@@ -137,13 +137,14 @@ class SelectivePlaylistSyncTest {
     @Test
     fun smartImportAllKeepsFilteredSavedIdsAcrossSignedUrlRotationAndPrunesGenuineOrphans() = withDb { db ->
         var signature = "original"
+        var path = "local"
         val opener = object : LocalDocumentOpener {
             override fun openBufferedSource(uriString: String) = Buffer().writeUtf8("""
                 #EXTM3U
                 #EXTINF:-1 tvg-id="cnn" group-title="US| NEWS NETWORK",CNN
                 https://example.org/news.ts
                 #EXTINF:-1 tvg-id="community" group-title="Community",Community Local
-                https://example.org/local.ts?sig=$signature
+                https://example.org/$path.ts?sig=$signature
             """.trimIndent())
         }
         val store = InMemorySecretStore().apply { setSecrets(source.id, SourceSecrets(playlistUrl = "content://local/fixture.m3u")) }
@@ -172,6 +173,37 @@ class SelectivePlaylistSyncTest {
         assertEquals(id, communityId())
         assertEquals(id, db.recentChannelDao().getAllAcrossProfiles().single().channelId)
         assertEquals("Local", db.channelPrefDao().getById(id)?.customTitle)
+
+        // The provider relocates a channel while it is visible. A metadata match keeps
+        // its old ID until Import All removes the last stored copy of that identity.
+        path = "relocated"
+        assertNull(repo.syncSingleSource(source.id))
+        assertEquals(id, communityId())
+        db.playlistSourceDao().upsert(smart)
+        assertNull(repo.syncSingleSource(source.id))
+        repeat(2) { assertEquals(1, repo.syncAllEnabledSources().totalVisibleChannels) }
+        db.playlistSourceDao().upsert(selected)
+        assertNull(repo.syncSingleSource(source.id))
+        val restored = communityId()
+        assertEquals(setOf(restored), db.favoriteDao().getAllIdsAcrossProfiles().toSet())
+        assertEquals(restored, db.recentChannelDao().getAllAcrossProfiles().single().channelId)
+        assertEquals("Local", db.channelPrefDao().getById(restored)?.customTitle)
+
+        // Explicit group exclusion happens before the streaming callback.
+        path = "another-location"
+        assertNull(repo.syncSingleSource(source.id))
+        assertEquals(restored, communityId())
+        db.playlistSourceDao().upsert(selected.copy(
+            includedGroupsJson = SourceGroupFilter.encodeAllowedGroups(listOf("US| NEWS NETWORK")),
+        ))
+        assertNull(repo.syncSingleSource(source.id))
+        assertEquals(listOf("CNN"), db.channelDao().getBySource(source.id).map { it.title })
+        db.playlistSourceDao().upsert(selected)
+        assertNull(repo.syncSingleSource(source.id))
+        val reselected = communityId()
+        assertEquals(setOf(reselected), db.favoriteDao().getAllIdsAcrossProfiles().toSet())
+        assertEquals(reselected, db.recentChannelDao().getAllAcrossProfiles().single().channelId)
+        assertEquals("Local", db.channelPrefDao().getById(reselected)?.customTitle)
     }
 
     @Test
@@ -426,18 +458,37 @@ class SelectivePlaylistSyncTest {
     }
 
     @Test
+    fun inconsistentRadioOnlyRetryDoesNotReplaceExistingLineup() = withDb { db ->
+        var requests = 0
+        fun station(id: Int) = """{"stream_id":$id,"name":"Radio $id","category_id":"1","stream_type":"radio"}"""
+        val provider = Provider((1..25).associate { it.toString() to "Group $it" }) {
+            when (++requests) {
+                1 -> "[${row("1", 1)}]"
+                2 -> "[${station(2)},${station(3)}]"
+                else -> "[${station(2)}]"
+            }
+        }
+        val store = InMemorySecretStore().apply { setSecrets(source.id, credentials) }
+        val repo = SyncRepository(db = db, secretProvider = store, httpClient = provider.http)
+        db.playlistSourceDao().upsert(source)
+        assertNull(repo.syncSingleSource(source.id))
+        assertNotNull(repo.syncSingleSource(source.id))
+        assertEquals(listOf("Channel 1"), db.channelDao().getBySource(source.id).map { it.title })
+    }
+
+    @Test
     fun radioOnlyCatalogCanPublishAfterASecondCompleteRadioResponse() = runTest {
         var calls = 0
         val names = (1..25).associate { it.toString() to "Group $it" }
         fun radio(id: Int) = """[{"stream_id":$id,"name":"Radio $id","category_id":"1","stream_type":"radio"}]"""
-        val provider = Provider(names) { radio(++calls) }
+        val provider = Provider(names) { calls++; radio(1) }
         val imported = mutableListOf<String>()
         val stats = XtreamClient(provider.http).fetchXtreamSourceStreamingAsync(source.id, credentials, "", false) {
             imported.add(it.title)
         }
         assertEquals(2, calls)
         assertEquals(1, stats.liveParsedCount)
-        assertEquals(listOf("Radio 2"), imported)
+        assertEquals(listOf("Radio 1"), imported)
     }
 
     @Test

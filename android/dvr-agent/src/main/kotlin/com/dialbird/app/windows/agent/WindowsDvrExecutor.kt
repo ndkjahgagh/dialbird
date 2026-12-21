@@ -238,16 +238,7 @@ class WindowsDvrExecutor(
                 var sourceSecrets = SourceSecrets()
                 // A resumed recording that cannot continue keeps what was captured before the interruption.
                 suspend fun keepResumedPartialIfAny(): Boolean = resumed &&
-                    DesktopRecordingRecovery.hasRecoverableMedia(activeRec, paths, prefs) { creds.getSmbDvrConfig() } &&
-                    DesktopRecordingRecovery.finalizeInterrupted(
-                        rec = activeRec,
-                        expected = Recording.ACTIVE,
-                        dao = dao,
-                        paths = paths,
-                        prefs = prefs,
-                        smbConfigProvider = { creds.getSmbDvrConfig() },
-                        resumedBefore = true,
-                    ) == 1
+                    DesktopRecordingRecovery.keepResumedPartial(activeRec, dao, paths, prefs) { creds.getSmbDvrConfig() }
 
                 suspend fun finalizeBeforeCapture(detailCode: String): Boolean {
                     val keptPartial = withContext(NonCancellable) {
@@ -323,6 +314,12 @@ class WindowsDvrExecutor(
                     val backupProvider = resolvedRequests.backupProvider
 
                     val baseRecDir = if (resumed) {
+                        // The row can point to one local capture directory. Keep the original
+                        // location recoverable if its volume disappeared between sessions.
+                        val original = WindowsRecordingStorage.parseLocalDirectoryPath(activeRec.safDocumentUri)
+                        if (original?.parentFile?.isDirectory == false) {
+                            throw java.io.IOException("Prior recording volume unavailable")
+                        }
                         WindowsRecordingStorage.candidateRecordingDirs(activeRec, paths, prefs).firstOrNull()
                             ?: WindowsRecordingStorage.resolveRecordingDir(activeRec, paths, prefs)
                     } else {
@@ -531,7 +528,9 @@ class WindowsDvrExecutor(
 
                     val hasMedia = recordedBytes >= Recording.MIN_VALID_TS_BYTES ||
                         WindowsRecordingStorage.hasLocalMediaParts(latestAfter, paths, prefs) ||
-                        (resumed && DesktopRecordingRecovery.hasRecoverableMedia(latestAfter, paths, prefs) { priorSmbConfig })
+                        (resumed && DesktopRecordingRecovery.checkRecoverableMedia(activeRec, paths, prefs) {
+                            priorSmbConfig
+                        } != DesktopRecordingRecovery.MediaCheck.ABSENT)
 
                     val stopReason = activeStopReasons.remove(recordingId)
                         ?: globalStopReasons.remove(recordingId)
@@ -632,16 +631,7 @@ class WindowsDvrExecutor(
                                 val keptPartial = wasResumed &&
                                     p != null &&
                                     c != null &&
-                                    DesktopRecordingRecovery.hasRecoverableMedia(row, paths, p) { c.getSmbDvrConfig() } &&
-                                    DesktopRecordingRecovery.finalizeInterrupted(
-                                        rec = row,
-                                        expected = Recording.ACTIVE,
-                                        dao = dao,
-                                        paths = paths,
-                                        prefs = p,
-                                        smbConfigProvider = { c.getSmbDvrConfig() },
-                                        resumedBefore = true,
-                                    ) == 1
+                                    DesktopRecordingRecovery.keepResumedPartial(row, dao, paths, p) { c.getSmbDvrConfig() }
                                 if (!keptPartial) {
                                     dao.transitionWithCode(
                                         id = recordingId,

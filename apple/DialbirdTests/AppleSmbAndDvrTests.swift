@@ -731,13 +731,17 @@ final class AppleSmbAndDvrTests: XCTestCase {
         )
         XCTAssertTrue(bridge.isChasePlayReady(item: activeCompanionRec))
         // Use explicit part metadata so this test never probes the dummy LAN server.
-        let parts = bridge.resolvePlaybackUris(item: activeCompanionRec, knownPartCount: 2)
-        XCTAssertEqual(parts.count, 2)
+        let parts = bridge.resolvePlaybackUris(item: activeCompanionRec, knownPartCount: 3)
+        XCTAssertEqual(parts.count, 3)
         XCTAssertEqual(parts.first, firstLoopUrl.absoluteString)
-        let partOneText = try XCTUnwrap(parts.last)
+        let partOneText = try XCTUnwrap(parts.dropFirst().first)
         let partOne = try XCTUnwrap(URL(string: partOneText))
         XCTAssertTrue(partOne.path.hasSuffix("/rec-42/1/stream.ts"))
         XCTAssertTrue(client.isRegisteredLoopbackUrl(partOne))
+        let partTwo = try XCTUnwrap(parts.last.flatMap { URL(string: $0) })
+        XCTAssertTrue(partTwo.path.hasSuffix("/rec-42/2/stream.ts"))
+        XCTAssertTrue(client.isRegisteredLoopbackUrl(partTwo))
+        XCTAssertEqual(bridge.resolvePlaybackUris(item: activeCompanionRec, knownPartCount: 1), [firstLoopUrl.absoluteString])
 
         replayLocked = true
         XCTAssertFalse(bridge.isChasePlayReady(item: activeCompanionRec))

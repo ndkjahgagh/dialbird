@@ -3,12 +3,16 @@ package com.dialbird.app.data.ingest
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamFieldCipher
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.StoredStreamIdentity
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 
 /** Retain installed IDs when only a request signature rotates. Distinct feeds stay distinct. */
-class M3uChannelStorage(previous: List<StoredStreamIdentity>, secrets: SourceSecrets) {
+class M3uChannelStorage(
+    previous: List<StoredStreamIdentity>,
+    secrets: SourceSecrets,
+) {
     private data class OpenedIdentity(val stored: StoredStreamIdentity, val openedRef: String)
     private val cipher = StreamFieldCipher(secrets.streamStorageKey)
     private val openedRows = previous.mapNotNull { row ->
@@ -24,25 +28,57 @@ class M3uChannelStorage(previous: List<StoredStreamIdentity>, secrets: SourceSec
         .filter { it.tvgId.isNotBlank() || it.title.isNotBlank() }
         .groupBy { Triple(it.tvgId, it.title, it.rawGroup) }
     private val claimed = HashSet<String>()
+    private val filteredMoves = mutableMapOf<String, String>()
+    internal val hasInstalledRows = previous.isNotEmpty()
 
     private fun stableId(channel: ChannelEntity, key: List<String>): String =
         if (channel.streamRef.toParsedHttpUrlOrNull() == null) channel.channelId
         else SmartChannelMapper.makeDeterministicChannelId(channel.sourceId, key.joinToString("\u0000"))
 
     /** Protect the stable ID and any installed ID retained across a signed URL rotation. */
-    internal fun preserveFilteredIds(channel: ChannelEntity, candidates: MutableSet<String>) {
+    internal fun preserveFilteredIds(channel: ChannelEntity, candidates: MutableSet<String>?) {
         val key = identity(channel.streamRef, channel.tvgId, channel.title, channel.rawGroup)
-        candidates.remove(stableId(channel, key))
-        existing[key]?.forEach { candidates.remove(it.stored.channelId) }
-        existingByMeta[Triple(channel.tvgId, channel.title, channel.rawGroup)]?.singleOrNull()?.let {
-            candidates.remove(it.channelId)
+        val stable = stableId(channel, key)
+        candidates?.remove(stable)
+        existing[key]?.forEach { candidates?.remove(it.stored.channelId) }
+        val old = installedId(channel, key) ?: return
+        candidates?.remove(old)
+        // When a moved feed disappears behind Smart, the next refresh cannot infer
+        // its former path. Migrate only an unambiguous saved identity to its current ID.
+        if (old != stable) {
+            val prior = filteredMoves[old]
+            filteredMoves[old] = if (prior == null || prior == stable) stable else ""
         }
     }
 
-    fun prepare(channel: ChannelEntity): ChannelEntity {
-        val key = identity(channel.streamRef, channel.tvgId, channel.title, channel.rawGroup)
+    internal suspend fun filteredRemaps(db: DialbirdDatabase, sourceId: String, filtered: Boolean): Map<String, String> {
+        if (!hasInstalledRows || (filteredMoves.isEmpty() && !filtered)) return emptyMap()
+        // Take this snapshot inside the commit transaction. A user may have added a
+        // favorite or scheduled a recording during a long playlist download.
+        val saved = ChannelIdRemapper.collectUserReferencedIds(db) + db.channelDao().savedChannelIds()
+        if (saved.isEmpty()) return emptyMap()
+        if (filtered) {
+            // A group allowlist can skip a feed before the parser callback. Use its last
+            // installed path when a prior move left a legacy ID on that row.
+            for ((key, rows) in existing) {
+                val row = rows.singleOrNull() ?: continue
+                val old = row.stored.channelId
+                if (old !in saved || old in claimed || old in filteredMoves || row.openedRef.toParsedHttpUrlOrNull() == null) continue
+                val stable = SmartChannelMapper.makeDeterministicChannelId(sourceId, key.joinToString("\u0000"))
+                if (stable != old) filteredMoves[old] = stable
+            }
+        }
+        if (filteredMoves.isEmpty()) return emptyMap()
+        val present = db.channelDao().getByIds(filteredMoves.keys.toList() + filteredMoves.values).mapTo(hashSetOf()) { it.channelId }
+        val counts = filteredMoves.values.groupingBy { it }.eachCount()
+        return filteredMoves.filter { (old, next) ->
+            next.isNotEmpty() && counts[next] == 1 && old in saved && next !in saved && old !in present && next !in present
+        }
+    }
+
+    private fun installedId(channel: ChannelEntity, key: List<String>): String? {
         val options = existing[key].orEmpty()
-        val priorId = options.firstOrNull {
+        return options.firstOrNull {
             it.stored.channelId == channel.channelId || it.openedRef == channel.streamRef
         }?.stored?.channelId
             ?: options.singleOrNull()?.stored?.channelId
@@ -51,7 +87,11 @@ class M3uChannelStorage(previous: List<StoredStreamIdentity>, secrets: SourceSec
             } else {
                 null
             }
-        val suggested = priorId ?: stableId(channel, key)
+    }
+
+    fun prepare(channel: ChannelEntity): ChannelEntity {
+        val key = identity(channel.streamRef, channel.tvgId, channel.title, channel.rawGroup)
+        val suggested = installedId(channel, key) ?: stableId(channel, key)
         val id = claimUniqueId(suggested, channel.channelId, channel.sourceId)
         return channel.copy(
             channelId = id,

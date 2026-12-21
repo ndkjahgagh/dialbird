@@ -50,7 +50,7 @@ final class AppModel {
     let vodDownloadManager: AppleVodDownloadManager
     let userSyncBridge: AppleUserSyncBridge
     let container: DialbirdAppleContainer
-    private var dvrBridge: AppleDvrBridge?
+    private(set) var dvrBridge: AppleDvrBridge?
 
     private(set) var uiState: MainUiState
     private(set) var toastState: ToastState?

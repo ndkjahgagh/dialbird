@@ -83,6 +83,17 @@ final class AppleAuditRemediationTests: XCTestCase {
         )
     }
 
+    func testGuidePagingCoversBothDirectionsBetweenAnchorChanges() {
+        let page = AppleGuideWindowLoad.pageSize
+        for anchor in 0..<251 {
+            let load = AppleGuideWindowLoad(key: "now", listRevision: 1, anchorChunk: anchor / page, replay: nil)
+            let rows = load.rowRange(count: 251)
+            XCTAssertTrue(rows.contains(max(0, anchor - page)))
+            XCTAssertTrue(rows.contains(min(250, anchor + page)))
+            XCTAssertLessThanOrEqual(rows.count, 96)
+        }
+    }
+
     @MainActor
     func testReplayRemountWaitsForFiltersAndLocatesTheAiringOutsideTheFirstChunk() throws {
         let channel = makeChannel(hasCatchup: true, catchupDays: 7)
@@ -98,6 +109,8 @@ final class AppleAuditRemediationTests: XCTestCase {
         XCTAssertEqual(replay.destination(rows: [channel], filterReady: true, catalogReady: true), .row(0))
         XCTAssertEqual(replay.destination(rows: preceding, filterReady: true, catalogReady: true), .unavailable)
         let current = AppleGuideWindowLoad(key: "past", listRevision: 8, anchorChunk: 4, replay: replay)
+        XCTAssertTrue(current.rowRange(count: rows.count).contains(100))
+        XCTAssertTrue(current.rowRange(count: rows.count).contains(128))
         let oldRows = AppleGuideWindowLoad(key: "past", listRevision: 7, anchorChunk: 4, replay: replay)
         let oldWindow = AppleGuideWindowLoad(key: "now", listRevision: 8, anchorChunk: 4, replay: replay)
         XCTAssertFalse(current.canRestore(channelId: channel.channelId, completed: nil))

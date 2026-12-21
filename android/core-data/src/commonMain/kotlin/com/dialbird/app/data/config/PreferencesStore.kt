@@ -585,6 +585,20 @@ object UxPreferencesStore {
         }
     }
 
+    fun removeProfilePersonalization(prefs: PreferencesStore, profileId: String) = synchronized(lock) {
+        tryDecodeVodWatchlistLocked(prefs)?.let { items ->
+            if (items.any { it.profileId == profileId }) {
+                replaceVodWatchlistAllLocked(prefs, items.filterNot { it.profileId == profileId }, commit = true)
+            }
+        }
+        tryDecodeFollowedProgrammesLocked(prefs)?.let { rules ->
+            if (rules.any { it.profileId == profileId }) {
+                replaceFollowedProgrammesAllLocked(prefs, rules.filterNot { it.profileId == profileId })
+            }
+        }
+        Unit
+    }
+
     fun replaceVodWatchlistAll(prefs: PreferencesStore, items: List<VodWatchlistItem>) = synchronized(lock) {
         replaceVodWatchlistAllLocked(prefs, items)
     }

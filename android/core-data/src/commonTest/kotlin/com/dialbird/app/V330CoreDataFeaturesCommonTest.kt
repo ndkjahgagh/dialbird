@@ -315,6 +315,7 @@ class V330CoreDataFeaturesCommonTest {
                         finalUrl = "https://cdn.example.com/movie.mp4",
                         contentLength = slice.size.toLong(),
                         contentRangeHeader = "bytes $start-${fullData.size - 1}/${fullData.size}",
+                        etagHeader = "\"test-movie\"",
                     )
                 } else {
                     HttpBufferedResponse(
@@ -338,6 +339,11 @@ class V330CoreDataFeaturesCommonTest {
         // Seed partial .part file (first 10 bytes)
         val partPath = mgr.partPathFor(item.localPath.toPath())
         fs.write(partPath) { write(fullData, 0, 10) }
+        VodDownloadManager.writeDownloadCheckpoint(
+            fs,
+            mgr.checkpointPathFor(item.localPath.toPath()),
+            VodDownloadManager.Companion.VodDownloadCheckpoint(etag = "\"test-movie\"", totalBytes = 20L),
+        )
 
         val req = ResolvedPlaybackRequest(url = "https://cdn.example.com/movie.mp4", userAgent = "Dialbird/3.3")
         val done = mgr.resume("dl-1", req)

@@ -340,7 +340,7 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
                 uris.append(firstLoop)
                 // H14: prefer explicit Companion partCount when provided; otherwise probe bounded additional parts
                 // independently of failoverCount so restarted/resumed multi-part recordings never drop later sessions.
-                if let explicitCount = knownPartCount, explicitCount > 1 {
+                if let explicitCount = knownPartCount, explicitCount >= 1 {
                     for idx in 1..<min(16, explicitCount) {
                         if let partUrl = companion.playbackLoopbackUrl(recordingId: safeId, partIndex: idx) {
                             uris.append(partUrl)
@@ -387,18 +387,18 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
     }
 
     private func resolveAdditionalCompanionPartIndices(recordingId: String, expectedExtraParts: Int) -> [Int] {
-        let maxProbeIndex = min(16, expectedExtraParts + 1)
         let box = LockedBox<[Int]>()
         let semaphore = DispatchSemaphore(value: 0)
         let companion = self.companion
         let probeTask = Task.detached(priority: .userInitiated) {
             defer { semaphore.signal() }
             var found: [Int] = []
-            for idx in 1...maxProbeIndex {
+            for idx in 1..<16 {
                 if Task.isCancelled { break }
                 if let exists = await companion.probeRecordingPartExists(id: recordingId, partIndex: idx) {
                     if exists {
                         found.append(idx)
+                        box.set(found)
                     } else {
                         break
                     }
@@ -413,7 +413,10 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         }
         if semaphore.wait(timeout: .now() + 2.5) == .timedOut {
             probeTask.cancel()
-            return Self.fallbackAdditionalPartIndices(expectedExtraParts: expectedExtraParts)
+            let confirmed = box.get() ?? []
+            return Self.fallbackAdditionalPartIndices(
+                expectedExtraParts: max(expectedExtraParts, confirmed.last ?? 0)
+            )
         }
         return box.get() ?? Self.fallbackAdditionalPartIndices(expectedExtraParts: expectedExtraParts)
     }

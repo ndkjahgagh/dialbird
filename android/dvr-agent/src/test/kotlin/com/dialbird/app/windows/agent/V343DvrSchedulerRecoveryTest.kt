@@ -155,6 +155,29 @@ class V343DvrSchedulerRecoveryTest {
     // ---- D-24 --------------------------------------------------------------------------------------------------
 
     @Test
+    fun endedLocalRecordingSurvivesRecoveryWhileItsVolumeIsUnavailable() = withPaths("dialbird-volume-") { paths, db ->
+        val prefs = WindowsPreferencesStore(paths)
+        val root = File(paths.rootDir, "custom-volume")
+        val now = System.currentTimeMillis()
+        val captureDir = File(root, "rec_usb")
+        assertTrue(captureDir.mkdirs())
+        val part = File(captureDir, "stream.ts").apply { writeBytes(ByteArray(188 * 4) { 0x47 }) }
+        val row = rec("rec_usb", Recording.ACTIVE, now - 60_000, now - 1_000)
+            .copy(safDocumentUri = captureDir.toURI().toString())
+        prefs.edit(commit = true) { putString(Recording.PREF_DVR_SAF_TREE_URI, root.toURI().toString()) }
+        val dao = db.recordingDao()
+        dao.upsert(row)
+        val detached = File(paths.rootDir, "detached-volume")
+        Files.move(root.toPath(), detached.toPath())
+        DesktopRecordingRecovery.recoverInterruptedActive(row, dao, paths, prefs, { SmbDvrConfig() }, now)
+        val recovered = dao.find(row.id)!!
+        assertEquals(Recording.PARTIAL, recovered.status)
+        assertFalse(root.exists())
+        Files.move(detached.toPath(), root.toPath())
+        assertEquals(listOf(part), WindowsRecordingStorage.resolveLocalPlayableFiles(recovered, paths, prefs))
+    }
+
+    @Test
     fun recoveryResumesOpenWindowsAndOnlyFinalizesEndedOnes() = withPaths("dialbird-d24-") { paths, db ->
         val prefs = WindowsPreferencesStore(paths)
         val dao = db.recordingDao()
@@ -344,6 +367,29 @@ class V343DvrSchedulerRecoveryTest {
             nasBytes = 0L
             assertEquals(localParts.map { it.toURI().toString() }, sched.resolvePlaybackUris(saved))
             sched.close()
+        }
+    }
+
+    @Test
+    fun resumedPreflightDistinguishesUnknownPriorMediaFromConfirmedAbsence() = withPaths("dialbird-resume-preflight-") { paths, db ->
+        val now = System.currentTimeMillis()
+        val dao = db.recordingDao()
+        db.playlistSourceDao().upsert(source())
+        val scheduler = WindowsTaskScheduler(paths, commandRunner = { Result.success("OK") })
+        val executor = WindowsDvrExecutor(paths)
+        val missing = rec("missing", Recording.SCHEDULED, now - 600_000L, now + 600_000L,
+            channelId = "gone", detailCode = RecordingDetailCodes.INTERRUPTED_RESUMED)
+        val detached = missing.copy(id = "detached", channelId = "gone-local",
+            safDocumentUri = File(paths.rootDir, "detached-disk/detached").toURI().toString())
+        val nas = missing.copy(id = "nas", channelId = "gone-nas", smbRelativePath = "prior.ts")
+        for ((row, expected) in listOf(missing to Recording.FAILED, detached to Recording.PARTIAL, nas to Recording.PARTIAL)) {
+            dao.upsert(row)
+            val result = executor.executeRecording(row.id, showToast = false, scheduler = scheduler, dbOverride = db)
+            assertEquals(expected, result.finalStatus)
+            val stored = dao.find(row.id)!!
+            assertEquals(expected, stored.status)
+            assertEquals(row.safDocumentUri, stored.safDocumentUri)
+            assertEquals(row.smbRelativePath, stored.smbRelativePath)
         }
     }
 

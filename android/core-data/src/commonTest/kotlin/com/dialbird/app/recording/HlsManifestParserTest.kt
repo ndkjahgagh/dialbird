@@ -113,6 +113,21 @@ class HlsManifestParserTest {
     }
 
     @Test
+    fun resolvesSegmentsWithoutCollapsingEmptyPathComponents() {
+        val host = "https://stream.example"
+        fun check(base: String, reference: String, expected: String) {
+            assertEquals(host + expected, HlsManifestParser.resolveUri(host + base, reference))
+        }
+        check("/live/index.m3u8", "seg.ts", "/live/seg.ts")
+        check("/live//index.m3u8", "seg.ts", "/live//seg.ts")
+        check("/live/index.m3u8", "parts///seg.ts?q=//a#b", "/live/parts///seg.ts?q=//a#b")
+        check("/live//index.m3u8", "../seg.ts", "/live/seg.ts")
+        check("/live//index.m3u8", "./parts/../.", "/live//")
+        check("/live/index.m3u8", "/a//b/..", "/a//")
+        check("/live/index.m3u8", "../../../seg.ts", "/seg.ts")
+    }
+
+    @Test
     fun resolveUriHandlesRelativeAbsoluteSchemeAndDotSegments() {
         val base = "https://stream.example/v1/channel/playlist.m3u8?session=99"
         assertEquals("https://stream.example/v1/channel/seg1.ts", HlsManifestParser.resolveUri(base, "seg1.ts"))

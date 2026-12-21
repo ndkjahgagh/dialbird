@@ -8,6 +8,14 @@ import kotlin.test.assertEquals
 
 class TitleOptimizerTest {
     @Test
+    fun asciiCustomWordAllowsUnicodeCaseEquivalentInTitle() {
+        val cleaner = TitleOptimizer.compile(TitleOptimizerConfig(words = listOf("izmir")))
+        assertEquals("News", cleaner.clean("İzmir News"))
+        assertEquals("News", cleaner.clean("Izmir News"))
+        assertEquals("İzmirli News", cleaner.clean("İzmirli News"))
+    }
+
+    @Test
     fun customizingWordsKeepsStationAndProgramNames() {
         val tags = TitleOptimizer.DEFAULT_WORDS + "SampleProvider"
         val custom = TitleOptimizer.compile(TitleOptimizerConfig(words = tags))

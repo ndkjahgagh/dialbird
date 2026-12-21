@@ -153,6 +153,32 @@ class WaveP21ARemediationTest {
     }
 
     @Test
+    fun profileCleanupPreservesOtherProfilesAndConcurrentWatchlistUpdates() {
+        val prefs = CountingPreferencesStore()
+        val removed = VodWatchlistItem("removed", "movie:1", "movie", "1", title = "First")
+        val kept = removed.copy(profileId = "kept", deleted = true)
+        val rule = FollowedProgrammeRule(id = "fp1", profileId = "removed", titleQuery = "News")
+        val keptRule = rule.copy(id = "fp2", profileId = "kept", deleted = true)
+        UxPreferencesStore.replaceVodWatchlistAll(prefs, listOf(removed, kept))
+        UxPreferencesStore.replaceFollowedProgrammesAll(prefs, listOf(rule, keptRule))
+        val addition = kept.copy(itemKey = "movie:2", itemId = "2", deleted = false)
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val writer = java.util.concurrent.FutureTask {
+            gate.await()
+            UxPreferencesStore.upsertVodWatchlistItem(prefs, addition, nowMs = 10L)
+        }
+        Thread(writer).start()
+        gate.countDown()
+        UxPreferencesStore.removeProfilePersonalization(prefs, "removed")
+        writer.get()
+        val items = UxPreferencesStore.readVodWatchlist(prefs, includeDeleted = true)
+        assertEquals(setOf("movie:1", "movie:2"), items.map { it.itemKey }.toSet())
+        assertTrue(items.all { it.profileId == "kept" })
+        assertTrue(items.single { it.itemKey == kept.itemKey }.deleted)
+        assertEquals(listOf(keptRule), UxPreferencesStore.readFollowedProgrammes(prefs, includeDeleted = true))
+    }
+
+    @Test
     fun m205_singlePassWatchlistAndFollowedTogglesUseAsyncApplyAndPreserveCorruptJson() {
         val prefs = CountingPreferencesStore()
         val item = VodWatchlistItem(

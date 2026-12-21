@@ -523,11 +523,19 @@ struct RecordingsView: View {
         let storeBox = UncheckedSendable(value: store)
         let recBox = UncheckedSendable(value: rec)
         let requestedProfileId = model.uiState.activeProfile.id
+        let bridge = model.dvrBridge
+        let partCount = model.companionRecordings.first { $0.id == rec.id && $0.streamReady }?.partCount
         openRecordingTask?.cancel()
         openRecordingTask = Task { @MainActor in
             let (ready, uris) = await Task.detached(priority: .userInitiated) {
+                guard storeBox.value.canAccessRecording(item: recBox.value) else { return (false, [String]()) }
                 let isReady = !requireChasePlayReady || storeBox.value.canChasePlayRecording(item: recBox.value)
-                let resolved = isReady ? storeBox.value.resolveRecordingPlaybackUriStrings(item: recBox.value) : []
+                guard isReady else { return (false, [String]()) }
+                let resolved = if let bridge, let partCount {
+                    bridge.resolvePlaybackUris(item: recBox.value, knownPartCount: partCount)
+                } else {
+                    storeBox.value.resolveRecordingPlaybackUriStrings(item: recBox.value)
+                }
                 return (isReady, resolved)
             }.value
             guard !Task.isCancelled else { return }

@@ -201,7 +201,11 @@ class MultiViewControllerTest {
         var saveResult = true
         val saved = mutableListOf<MultiViewPresetEntity>()
         val deleted = mutableListOf<String>()
-        override suspend fun channelById(channelId: String) = hydrated[channelId]
+        var lookupDelayMs = 0L
+        override suspend fun channelById(channelId: String): ChannelEntity? {
+            kotlinx.coroutines.delay(lookupDelayMs)
+            return hydrated[channelId]
+        }
         override suspend fun savePresetIfRoom(entity: MultiViewPresetEntity, maxPresets: Int): Boolean {
             saved += entity
             return saveResult
@@ -633,6 +637,61 @@ class MultiViewControllerTest {
         assertEquals(setOf(0, 1, 2), e.ui.value.multiView.tileErrors.keys)
         assertEquals(-1, e.ui.value.multiView.audioPlayingTileIndex)
         assertTrue(e.tiles.caps.isNotEmpty())
+    }
+
+    @Test
+    fun rejectedSwapKeepsStaggeredStart() = runTest(dispatcher) {
+        val e = env()
+        repeat(3) { e.tiles.slots[it] = FakeSlot(it, "") }
+        e.host.playable = setOf("a", "b", "c")
+        e.c.assignMultiViewChannels(chans.take(3))
+        e.c.swapMultiViewTile(2, channel("a"))
+        advanceUntilIdle()
+        assertEquals(0, e.ui.value.multiView.focusedTileIndex)
+        assertEquals(listOf("a", "b", "c"), e.host.liveRequests)
+    }
+
+    @Test
+    fun pendingSwapSkipsOriginalWhenHydrationCommits() = runTest(dispatcher) {
+        val e = env()
+        repeat(3) { e.tiles.slots[it] = FakeSlot(it, "") }
+        e.host.playable = setOf("a", "b", "c", "d")
+        e.store.lookupDelayMs = 150L
+        e.store.hydrated["d"] = channel("d")
+        e.c.assignMultiViewChannels(chans.take(3))
+        e.c.swapMultiViewTile(2, channel("d", streamRef = ""))
+        advanceTimeBy(101)
+        assertEquals(listOf("a", "b"), e.host.liveRequests)
+        advanceUntilIdle()
+        assertEquals(listOf("a", "b", "d"), e.host.liveRequests)
+        assertEquals("d", e.ui.value.multiView.tileChannels[2].channelId)
+    }
+
+    @Test
+    fun missingSwapRestoresOriginalOnceWithoutDelayingOtherTiles() = runTest(dispatcher) {
+        val e = env()
+        repeat(3) { e.tiles.slots[it] = FakeSlot(it, "") }
+        e.host.playable = setOf("a", "b", "c")
+        e.store.lookupDelayMs = 150L
+        e.c.assignMultiViewChannels(chans.take(3))
+        e.c.swapMultiViewTile(1, channel("d", streamRef = ""))
+        advanceTimeBy(101)
+        assertEquals(listOf("a", "c"), e.host.liveRequests)
+        advanceUntilIdle()
+        assertEquals(listOf("a", "c", "b"), e.host.liveRequests)
+        assertEquals("b", e.ui.value.multiView.tileChannels[1].channelId)
+    }
+
+    @Test
+    fun missingSwapRechecksOriginalPermissionAfterLookup() = runTest(dispatcher) {
+        val e = env()
+        e.store.lookupDelayMs = 150L
+        e.c.assignMultiViewChannels(chans.take(3))
+        e.c.swapMultiViewTile(1, channel("d", streamRef = ""))
+        advanceTimeBy(101)
+        e.host.blockedChannelId = "b"
+        advanceUntilIdle()
+        assertEquals(listOf("a", "c"), e.host.liveRequests)
     }
 
     @Test

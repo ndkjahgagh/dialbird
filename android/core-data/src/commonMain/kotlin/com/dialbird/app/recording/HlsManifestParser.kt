@@ -687,12 +687,11 @@ object HlsManifestParser {
 
     private fun removeDotSegments(path: String): String {
         val leadingSlash = path.startsWith("/")
-        val trailingSlash = path.endsWith("/") || path == "." || path.endsWith("/.") ||
-            path == ".." || path.endsWith("/..")
         val out = ArrayList<String>()
-        for (seg in path.split('/')) {
+        // Keep empty segments (including the trailing one). Only the root slash is structural.
+        for (seg in path.removePrefix("/").split('/')) {
             when (seg) {
-                "", "." -> Unit
+                "." -> Unit
                 ".." -> if (out.isNotEmpty()) out.removeAt(out.lastIndex)
                 else -> out.add(seg)
             }
@@ -700,7 +699,7 @@ object HlsManifestParser {
         return buildString {
             if (leadingSlash) append('/')
             append(out.joinToString("/"))
-            if (trailingSlash && out.isNotEmpty() && !endsWith('/')) append('/')
+            if (out.isNotEmpty() && (path.endsWith("/.") || path.endsWith("/.."))) append('/')
         }
     }
 

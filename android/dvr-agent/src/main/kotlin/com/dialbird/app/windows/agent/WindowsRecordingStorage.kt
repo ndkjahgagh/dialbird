@@ -544,8 +544,9 @@ object WindowsRecordingStorage {
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
     ): StorageRootPaths {
-        val configuredRoot = resolveConfiguredRootDir(paths, prefs)
         val safTreeDir = configuredSafTreeDir(prefs)
+        // A storage probe must never recreate a missing mount point while discovering prior captures.
+        val configuredRoot = safTreeDir?.takeIf { it.isDirectory } ?: paths.recordingsDir
         val recordingsPath = runCatching { paths.recordingsDir.canonicalFile.toPath() }.getOrNull()
         val configuredPath = runCatching { configuredRoot.canonicalFile.toPath() }.getOrNull()
         val safTreePath = safTreeDir?.let { runCatching { it.canonicalFile.toPath() }.getOrNull() }

@@ -522,7 +522,7 @@ class PlexSmartDownloadManager(
             }
             if (!isWatched) continue
 
-            vodDownloadManager.cancel(dl.downloadId, deleteRecord = true)
+            if (!vodDownloadManager.cancel(dl.downloadId, deleteRecord = true)) continue
             removeSmartOwnedDownload(downloadsDir, dl.downloadId, fileSystem)
             deleted++
         }

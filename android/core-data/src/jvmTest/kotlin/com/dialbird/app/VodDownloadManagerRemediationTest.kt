@@ -16,7 +16,9 @@ import com.dialbird.app.data.db.VodMetadataCacheEntity
 import com.dialbird.app.data.ingest.HttpBufferedResponse
 import com.dialbird.app.data.ingest.HttpRawResponse
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexExternalSubtitle
+import com.dialbird.app.plex.PlexTranscodeDownloader
 import com.dialbird.app.vod.ConcurrentDownloadCoordinator
 import com.dialbird.app.vod.IntroDbClient
 import com.dialbird.app.vod.IntroDbSegment
@@ -73,6 +75,46 @@ import okio.fakefilesystem.FakeFileSystem
 class VodDownloadManagerRemediationTest {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    @Test
+    fun deletingLockedMediaRetainsTheDownloadForRetry() = runTest {
+        val fs = FakeFileSystem()
+        val dir = "/offline".toPath().also { fs.createDirectories(it) }
+        val media = dir / "movie.mp4"
+        val dao = ThreadSafeVodDownloadDao()
+        var locked = true
+        val storage = object : okio.ForwardingFileSystem(fs) {
+            override fun delete(path: okio.Path, mustExist: Boolean) {
+                if (locked && path == media) throw IOException("File is in use")
+                super.delete(path, mustExist)
+            }
+        }
+        val manager = VodDownloadManager(dao = dao, downloadsDir = dir, fileSystem = storage, secretProvider = InMemorySecretStore())
+        val entry = VodDownloadEntity(
+            downloadId = "locked", profileId = "default", sourceId = "iptv", itemKind = "iptv_movie",
+            itemId = "1", title = "Movie", streamRef = "", localPath = media.toString(),
+            status = VodDownloadEntity.STATUS_COMPLETED,
+        )
+        fs.write(media) { writeUtf8("media") }
+        dao.upsert(entry)
+        assertFalse(manager.cancel(entry.downloadId, deleteRecord = true))
+        assertTrue(fs.exists(media))
+        assertEquals(entry, dao.getById(entry.downloadId))
+        locked = false
+        assertTrue(manager.cancel(entry.downloadId, deleteRecord = true))
+        assertFalse(fs.exists(media))
+        assertNull(dao.getById(entry.downloadId))
+        val plex = PlexTranscodeDownloader(dao, dir, PlexClient(IptvHttpClient()), storage)
+        fs.write(media) { writeUtf8("transcoded") }
+        dao.upsert(entry.copy(sourceId = "plex"))
+        locked = true
+        assertFalse(plex.cancel(entry.downloadId, deleteRecord = true))
+        assertNotNull(dao.getById(entry.downloadId))
+        locked = false
+        assertTrue(plex.cancel(entry.downloadId, deleteRecord = true))
+        assertFalse(fs.exists(media))
+        assertNull(dao.getById(entry.downloadId))
+    }
 
     private fun fakePublicDns(): Dns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> =
@@ -470,6 +512,7 @@ class VodDownloadManagerRemediationTest {
             minHostRequestIntervalMs = 0L,
             streamOpener = { url, _, headers, _ ->
                 validRanges.add(headers["Range"])
+                assertEquals("\"v-stable\"", headers["If-Range"])
                 val slice = fullData.copyOfRange(10, fullData.size)
                 HttpBufferedResponse(
                     source = Buffer().write(slice),
@@ -501,7 +544,7 @@ class VodDownloadManagerRemediationTest {
         assertEquals(listOf("bytes=10-"), validRanges.toList())
         assertEquals(fullData.decodeToString(), fs.read(valTarget) { readUtf8() })
 
-        // B2) Validated non-catchup HTTP 206 with Content-Range matching partSize (without .ckpt) resumes cleanly
+        // B2) Matching range geometry alone cannot identify the original representation.
         val noCkptRanges = CopyOnWriteArrayList<String?>()
         val noCkptMgr = VodDownloadManager(
             dao = dao,
@@ -509,14 +552,15 @@ class VodDownloadManagerRemediationTest {
             fileSystem = fs,
             minHostRequestIntervalMs = 0L,
             streamOpener = { url, _, headers, _ ->
-                noCkptRanges.add(headers["Range"])
-                val slice = fullData.copyOfRange(10, fullData.size)
+                val range = headers["Range"]
+                noCkptRanges.add(range)
+                val body = if (range == null) fullData else fullData.copyOfRange(10, fullData.size)
                 HttpBufferedResponse(
-                    source = Buffer().write(slice),
-                    code = 206,
+                    source = Buffer().write(body),
+                    code = if (range == null) 200 else 206,
                     finalUrl = url,
-                    contentLength = slice.size.toLong(),
-                    contentRangeHeader = "bytes 10-19/20",
+                    contentLength = body.size.toLong(),
+                    contentRangeHeader = if (range == null) null else "bytes 10-19/20",
                 )
             },
         )
@@ -529,11 +573,34 @@ class VodDownloadManagerRemediationTest {
             streamRef = "https://cdn.example.com/valid-nockpt.mp4",
         )
         val noCkptTarget = noCkptEntry.localPath.toPath()
-        fs.write(noCkptMgr.partPathFor(noCkptTarget)) { write(fullData, 0, 10) }
+        fs.write(noCkptMgr.partPathFor(noCkptTarget)) { writeUtf8("STALE_10_B") }
         val noCkptDone = noCkptMgr.download("dl_val_206_nockpt", ResolvedPlaybackRequest("https://cdn.example.com/valid-nockpt.mp4", "UA"))
         assertEquals(VodDownloadEntity.STATUS_COMPLETED, noCkptDone.status)
-        assertEquals(listOf("bytes=10-"), noCkptRanges.toList())
+        assertEquals(listOf("bytes=10-", null), noCkptRanges.toList())
         assertEquals(fullData.decodeToString(), fs.read(noCkptTarget) { readUtf8() })
+
+        assertFalse(VodDownloadManager.validatePartial206Response(
+            resumeFromBytes = 10L,
+            contentRangeHeader = "bytes 10-19/20",
+            responseEtag = "\"replacement\"",
+            responseLastModified = null,
+            checkpoint = VodDownloadManager.Companion.VodDownloadCheckpoint(totalBytes = 20L),
+        ))
+        assertFalse(VodDownloadManager.validatePartial206Response(
+            resumeFromBytes = 10L,
+            contentRangeHeader = "bytes 10-19/20",
+            responseEtag = "W/\"same\"",
+            responseLastModified = null,
+            checkpoint = VodDownloadManager.Companion.VodDownloadCheckpoint(etag = "W/\"same\"", totalBytes = 20L),
+        ))
+        val lastModified = "Wed, 09 Dec 2026 10:00:00 GMT"
+        assertTrue(VodDownloadManager.validatePartial206Response(
+            resumeFromBytes = 10L,
+            contentRangeHeader = "bytes 10-19/20",
+            responseEtag = null,
+            responseLastModified = lastModified,
+            checkpoint = VodDownloadManager.Companion.VodDownloadCheckpoint(lastModified = lastModified, totalBytes = 20L),
+        ))
 
         // B3) HTTP 206 with persisted .ckpt ETag but missing ETag on 206 response MUST restart from byte 0
         val missingEtagRanges = CopyOnWriteArrayList<String?>()

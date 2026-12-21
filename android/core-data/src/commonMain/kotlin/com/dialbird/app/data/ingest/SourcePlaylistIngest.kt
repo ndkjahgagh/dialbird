@@ -87,14 +87,15 @@ internal class PlaylistIngestContext(
         // saved IDs in memory, and never claim an M3U ID or persist a rejected stream.
         val fallback = !sawVisible || allowedGroupKeys.isNotEmpty()
         val tracking = !pruneCandidates.isNullOrEmpty()
-        val original = if (fallback || (tracking && m3u != null)) originalMapper(candidate) else null
+        val trackM3u = m3u != null && (tracking || m3u.hasInstalledRows)
+        val original = if (fallback || trackM3u) originalMapper(candidate) else null
         if (tracking && pruneCandidates != null) {
             val id = original?.channelId ?: SmartChannelMapper.makeDeterministicChannelId(
                 source.id, candidate.identityKey.ifBlank { candidate.streamRef },
             )
             pruneCandidates.remove(id)
-            if (m3u != null && original != null) m3u.preserveFilteredIds(original, pruneCandidates)
         }
+        if (trackM3u && original != null) m3u?.preserveFilteredIds(original, pruneCandidates)
         return if (fallback) original?.copy(visibility = "import_fallback") else null
     }
 
@@ -543,6 +544,7 @@ internal class SourcePlaylistIngest(
                         keyRotated,
                     )
                     db.channelDao().commitStagingChannels(stagingId, source.id)
+                    remapChannelIdsLocked(storage.filteredRemaps(db, source.id, ctx.allowedGroupKeys.isNotEmpty() || ctx.filterDsl != null))
                     db.playlistSourceDao().saveProvisionalCounts(source.id, ctx.rawCount, visible)
                     db.sportsReplayDao().replaceSourceReplays(source.id, replays)
                     stats to visible

@@ -1058,6 +1058,7 @@ class MultiViewController(
         }
         applyMultiViewTileVideoCaps()
         if (deferredIndices.isNotEmpty()) {
+            val profileId = state.activeProfile.id
             pendingStaggerSlots.addAll(deferredIndices)
             multiViewStaggerJob = scope.launch {
                 for (idx in deferredIndices) {
@@ -1072,13 +1073,28 @@ class MultiViewController(
                         pendingStaggerSlots.clear()
                         break
                     }
-                    if (!pendingStaggerSlots.remove(idx)) continue
-                    val expectedChannel = assigned.getOrNull(idx) ?: continue
-                    val currentChannel = st.multiView.tileChannels.getOrNull(idx)
-                    if (currentChannel?.channelId != expectedChannel.channelId) continue
-                    if (!host.allowsChannelWithPrefs(currentChannel, st.effectiveParentRules, st.channelPrefs)) continue
-                    startMultiViewTileSlot(idx, assigned, baseCfg)
-                    applyMultiViewTileVideoCaps()
+                    // Wait only this slot. A committed swap consumes its pending start,
+                    // while a rejected lookup leaves the original selection eligible.
+                    launch startTile@{
+                        while (idx in pendingStaggerSlots) {
+                            val lookup = tileHydrateJobs[idx]?.takeIf { it.isActive } ?: break
+                            lookup.join()
+                        }
+                        ensureActive()
+                        if (!pendingStaggerSlots.remove(idx)) return@startTile
+                        val current = ui.value
+                        if (!host.isHostForeground() || current.activeSection != NavSection.MULTI_VIEW ||
+                            current.singlePlayer.isSinglePlayerOpen || current.cast.isConnectingOrConnected ||
+                            current.isProfileSelectionRequired || current.activeProfile.id != profileId ||
+                            current.multiView.isRecordingHandoff(idx)
+                        ) return@startTile
+                        val channel = current.multiView.tileChannels.getOrNull(idx) ?: return@startTile
+                        if (channel != assigned[idx] ||
+                            !host.allowsChannelWithPrefs(channel, current.effectiveParentRules, current.channelPrefs)
+                        ) return@startTile
+                        startMultiViewTileSlot(idx, assigned, baseCfg)
+                        applyMultiViewTileVideoCaps()
+                    }
                 }
             }
         }
@@ -1342,12 +1358,18 @@ class MultiViewController(
         if (!host.allowsChannelWithPrefs(newChannel, state.effectiveParentRules, state.channelPrefs)) return
         if (tileIndex !in state.multiView.tileChannels.indices) return
         cancelPendingGridSelection()
-        cancelPendingStaggerForSlot(tileIndex)
+        // Keep the original start pending until applyTileSwap commits a replacement.
         tileHydrateJobs.remove(tileIndex)?.cancel()
         if (newChannel.streamRef.isEmpty()) {
             val expectedGen = multiViewHydrateGen.get()
             tileHydrateJobs[tileIndex] = scope.launch {
-                val hydrated = withContext(ioDispatcher) { store.channelById(newChannel.channelId) } ?: return@launch
+                val hydrated = try {
+                    withContext(ioDispatcher) { store.channelById(newChannel.channelId) }
+                } catch (c: kotlinx.coroutines.CancellationException) {
+                    throw c
+                } catch (_: Exception) {
+                    null
+                } ?: return@launch
                 ensureActive()
                 if (multiViewHydrateGen.get() != expectedGen) return@launch
                 val cur = ui.value

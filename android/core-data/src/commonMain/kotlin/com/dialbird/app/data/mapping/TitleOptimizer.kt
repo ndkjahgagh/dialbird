@@ -230,10 +230,11 @@ object TitleOptimizer {
             if (original.isEmpty()) return rawTitle
             var working = original
             if (rules.isNotEmpty() && working.isNotEmpty()) {
-                var asciiUpper = toAsciiUpper(working)
+                val asciiInput = isPureAscii(working)
+                var asciiUpper = if (asciiInput) toAsciiUpper(working) else ""
                 var changed = false
                 for (rule in rules) {
-                    if (rule.anchorUpper.isNotEmpty() && !asciiUpper.contains(rule.anchorUpper)) continue
+                    if (asciiInput && rule.anchorUpper.isNotEmpty() && !asciiUpper.contains(rule.anchorUpper)) continue
                     val next = UnicodeTextUtils.replaceTokenWithBoundaries(
                         text = working,
                         tokenRegex = rule.regex,
@@ -243,7 +244,7 @@ object TitleOptimizer {
                     )
                     if (next != working) {
                         working = next
-                        asciiUpper = toAsciiUpper(working)
+                        if (asciiInput) asciiUpper = toAsciiUpper(working)
                         changed = true
                     }
                 }

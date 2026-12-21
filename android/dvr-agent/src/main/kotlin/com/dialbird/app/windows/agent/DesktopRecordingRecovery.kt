@@ -119,20 +119,38 @@ object DesktopRecordingRecovery {
         if (WindowsRecordingStorage.localMediaBytes(rec, paths, prefs) >= Recording.MIN_VALID_TS_BYTES) {
             return MediaCheck.PRESENT
         }
-        val rel = rec.smbRelativePath?.takeIf { it.isNotBlank() } ?: return MediaCheck.ABSENT
+        // A disconnected capture volume and an empty recording both report zero bytes.
+        val recordedDir = WindowsRecordingStorage.parseLocalDirectoryPath(rec.safDocumentUri)
+        val root = recordedDir?.parentFile ?: WindowsRecordingStorage.parseLocalDirectoryPath(
+            prefs.getString(Recording.PREF_DVR_SAF_TREE_URI),
+        ) ?: paths.recordingsDir
+        val localResult = if (root.isDirectory && root.canRead() &&
+            (recordedDir == null || !recordedDir.exists() || recordedDir.canRead())
+        ) MediaCheck.ABSENT else MediaCheck.UNKNOWN
+        val rel = rec.smbRelativePath?.takeIf { it.isNotBlank() } ?: return localResult
         val smbCfg = runCatching { smbConfigProvider() }.getOrNull() ?: return MediaCheck.UNKNOWN
         if (!smbCfg.isConfigured || !rec.matchesSmbConfig(smbCfg)) return MediaCheck.UNKNOWN
         return when (val res = runCatching { SmbRecordingStorage.recordingSizeResult(smbCfg, rel) }.getOrNull()) {
-            is SmbSizeResult.Found -> if (res.bytes >= Recording.MIN_VALID_TS_BYTES) MediaCheck.PRESENT else MediaCheck.ABSENT
-            is SmbSizeResult.NotFound -> MediaCheck.ABSENT
+            is SmbSizeResult.Found -> if (res.bytes >= Recording.MIN_VALID_TS_BYTES) MediaCheck.PRESENT else localResult
+            is SmbSizeResult.NotFound -> localResult
             is SmbSizeResult.Unreachable, null -> MediaCheck.UNKNOWN
         }
     }
 
-    fun hasRecoverableMedia(
+    suspend fun keepResumedPartial(
         rec: Recording,
+        dao: RecordingDao,
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
         smbConfigProvider: () -> SmbDvrConfig,
-    ): Boolean = checkRecoverableMedia(rec, paths, prefs, smbConfigProvider) == MediaCheck.PRESENT
+    ): Boolean {
+        if (checkRecoverableMedia(rec, paths, prefs, smbConfigProvider) == MediaCheck.ABSENT) return false
+        return dao.transitionWithCode(
+            id = rec.id,
+            expected = Recording.ACTIVE,
+            next = Recording.PARTIAL,
+            detail = "",
+            detailCode = RecordingDetailCodes.INTERRUPTED_RESUMED,
+        ) == 1
+    }
 }
