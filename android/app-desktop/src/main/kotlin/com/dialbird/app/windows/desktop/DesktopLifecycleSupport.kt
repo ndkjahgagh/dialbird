@@ -14,8 +14,7 @@ import com.sun.jna.Platform
 import com.sun.jna.platform.win32.Advapi32Util
 import com.sun.jna.platform.win32.WinReg
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.compose.resources.getString
 import java.io.File
@@ -36,7 +35,7 @@ class DesktopReminderAlarms(
     private val languageTagProvider: () -> String,
     /** Shows the notification; returns false when no tray/notification surface is available. */
     private val notifier: (caption: String, body: String, reminder: ReminderEntity) -> Boolean,
-    /** Optional coroutine scope for non-blocking Compose resource resolution off the Swing EDT. */
+    /** Do not post after the window and its notification surface have been disposed. */
     private val notificationScope: CoroutineScope? = null,
 ) : ReminderAlarms {
     @Volatile override var activeBannerReminderId: String? = null
@@ -46,19 +45,18 @@ class DesktopReminderAlarms(
 
     override fun cancel(reminderId: String) = Unit
 
+    // The caller already dispatches delivery off the UI thread. Launching another
+    // coroutine here would turn a rejected tray notification into a false success.
     override fun postNotificationNow(reminder: ReminderEntity): Boolean {
-        val langTag = languageTagProvider()
-        val scope = notificationScope
-        return if (scope != null) {
-            scope.launch(Dispatchers.IO) {
-                val (caption, body) = notificationTextAsync(reminder, langTag)
-                runCatching { notifier(caption, body, reminder) }
-            }
-            true
-        } else {
-            val (caption, body) = notificationText(reminder, langTag)
-            runCatching { notifier(caption, body, reminder) }.getOrDefault(false)
-        }
+        if (notificationScope?.isActive == false) return false
+        val (caption, body) = notificationText(reminder, languageTagProvider())
+        return runCatching { notifier(caption, body, reminder) }.getOrDefault(false)
+    }
+
+    override suspend fun postNotificationConfirmed(reminder: ReminderEntity): Boolean {
+        if (notificationScope?.isActive == false) return false
+        val (caption, body) = notificationTextAsync(reminder, languageTagProvider())
+        return runCatching { notifier(caption, body, reminder) }.getOrDefault(false)
     }
 
     override fun parentRules(): ParentRules = parental.rules()

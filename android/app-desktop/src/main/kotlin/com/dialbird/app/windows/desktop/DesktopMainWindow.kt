@@ -558,6 +558,7 @@ internal fun ApplicationScope.DesktopApplicationHost(
             }.getOrDefault("")
             if (nextSig != lastDisplaySig) {
                 lastDisplaySig = nextSig
+                rawPlaybackEngine.displayHdrController.onDisplayTopologyChanged()
                 displayTopologyRevision++
             }
         }

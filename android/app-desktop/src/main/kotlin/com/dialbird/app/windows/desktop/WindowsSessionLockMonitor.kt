@@ -126,7 +126,8 @@ internal class WindowsSessionLockMonitor private constructor(
      * Stateful line parser supporting both `gdbus monitor` (single-line signals & `LockedHint` property updates)
      * and `dbus-monitor` (signal header followed by `boolean true`/`false` payload lines).
      */
-    internal class LinuxDbusEventParser {
+    internal class LinuxDbusEventParser(private val sessionPath: String? = null) {
+        private var unrelatedSignal = false
         private var awaitingScreenSaverBoolean = false
         private var awaitingLockedHintVariant = false
 
@@ -134,6 +135,18 @@ internal class WindowsSessionLockMonitor private constructor(
             val line = rawLine.trim()
             if (line.isEmpty()) return null
 
+            if (sessionPath != null) {
+                if (line.startsWith("signal ") || line.startsWith("method ") || line.startsWith("error ")) {
+                    unrelatedSignal = line.substringAfter("path=", "").substringBefore(';').trim() != sessionPath
+                } else if (line.startsWith('/')) {
+                    unrelatedSignal = line.substringBefore(':') != sessionPath
+                }
+                if (unrelatedSignal) {
+                    awaitingLockedHintVariant = false
+                    awaitingScreenSaverBoolean = false
+                    return null
+                }
+            }
             // Reset multi-line expectation when a new dbus-monitor header arrives.
             if (line.startsWith("signal ") || line.startsWith("method ") || line.startsWith("error ")) {
                 awaitingScreenSaverBoolean = false
@@ -239,6 +252,24 @@ internal class WindowsSessionLockMonitor private constructor(
                 .start()
         },
         private val shutdownTimeoutMs: Long = 250L,
+        private val resolveSessionPath: () -> String? = {
+            // Ask login1 for *this process*, independent of session numbering/escaping.
+            runCatching {
+                val proc = ProcessBuilder("gdbus", "call", "--system", "--dest", "org.freedesktop.login1",
+                    "--object-path", "/org/freedesktop/login1", "--method",
+                    "org.freedesktop.login1.Manager.GetSessionByPID", ProcessHandle.current().pid().toString())
+                    .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+                try {
+                    if (proc.waitFor(2, TimeUnit.SECONDS) && proc.exitValue() == 0) {
+                        proc.inputStream.bufferedReader().use { reader ->
+                            Regex("/org/freedesktop/login1/session/[A-Za-z0-9_]+").find(reader.readText())?.value
+                        }
+                    } else null
+                } finally {
+                    if (proc.isAlive) proc.destroyForcibly()
+                }
+            }.getOrNull()
+        },
     ) : AutoCloseable {
         private val closed = AtomicBoolean(false)
         private val processes = CopyOnWriteArrayList<Process>()
@@ -247,6 +278,7 @@ internal class WindowsSessionLockMonitor private constructor(
         fun start() {
             spawnWatcher(
                 name = "dialbird-linux-login1-lock",
+                loginSession = true,
                 commandCandidates = listOf(
                     listOf("gdbus", "monitor", "--system", "--dest", "org.freedesktop.login1"),
                     listOf("dbus-monitor", "--system", "type='signal',interface='org.freedesktop.login1.Session'"),
@@ -261,8 +293,10 @@ internal class WindowsSessionLockMonitor private constructor(
             )
         }
 
-        private fun spawnWatcher(name: String, commandCandidates: List<List<String>>) {
+        private fun spawnWatcher(name: String, commandCandidates: List<List<String>>, loginSession: Boolean = false) {
             val t = Thread({
+                val path = if (loginSession) resolveSessionPath() else null
+                if (loginSession && path == null) return@Thread
                 for (cmd in commandCandidates) {
                     if (closed.get()) break
                     val proc = runCatching { processStarter(cmd) }.getOrNull() ?: continue
@@ -272,7 +306,7 @@ internal class WindowsSessionLockMonitor private constructor(
                     }
                     processes.add(proc)
                     runCatching { proc.outputStream.close() }
-                    val parser = LinuxDbusEventParser()
+                    val parser = LinuxDbusEventParser(path)
                     val startedAt = System.nanoTime()
                     try {
                         BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8)).use { br ->

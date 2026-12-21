@@ -658,6 +658,7 @@ internal class DesktopAppServices(
             val uiBridge = WindowsPlatformUiBridge(
                 localeHost = localeHost,
                 playbackEngine = rawPlaybackEngine,
+                stopLeasedSlot = { playbackEngine.acquireSlot(0).stop() },
                 initialDirProvider = { WindowsRecordingStorage.resolveConfiguredRootDir(paths, prefs) },
                 demoRoot = paths.downloadsDir,
                 prefs = prefs,

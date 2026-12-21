@@ -154,6 +154,13 @@ class DesktopOsBridgesHardeningTest {
         assertFalse(WindowsSessionLockMonitor.isSessionLockEvent(msg, WindowsSessionLockMonitor.WTS_SESSION_UNLOCK.toLong()))
 
         // Linux gdbus monitor single-line formats
+        val scoped = WindowsSessionLockMonitor.LinuxDbusEventParser("/org/freedesktop/login1/session/_1")
+        assertNull(scoped.feedLine("/org/freedesktop/login1/session/_2: org.freedesktop.login1.Session.Lock ()"))
+        assertNull(scoped.feedLine("signal path=/org/freedesktop/login1/session/_2; member=PropertiesChanged"))
+        assertNull(scoped.feedLine("string \"LockedHint\""))
+        assertNull(scoped.feedLine("variant boolean true"))
+        assertEquals(WindowsSessionLockMonitor.SessionEvent.UNLOCKED,
+            scoped.feedLine("/org/freedesktop/login1/session/_1: org.freedesktop.login1.Session.Unlock ()"))
         val parser = WindowsSessionLockMonitor.LinuxDbusEventParser()
         assertEquals(
             WindowsSessionLockMonitor.SessionEvent.LOCKED,
@@ -225,6 +232,7 @@ class DesktopOsBridgesHardeningTest {
         val spawned = CopyOnWriteArrayList<ControllableProcess>()
 
         val backend = WindowsSessionLockMonitor.LinuxDbusLockBackend(
+            resolveSessionPath = { "/org/freedesktop/login1/session/_1" },
             onSessionLocked = { lockLatch.countDown() },
             onSessionUnlocked = { unlockLatch.countDown() },
             processStarter = { cmd ->

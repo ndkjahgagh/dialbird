@@ -265,6 +265,7 @@ internal class ProxyManifestRewriter(
         session: OriginBoundPlaybackProxy.ProxySession,
         parentLeftLanZone: Boolean,
         parentStillSameOrigin: Boolean,
+        inheritedUrls: Map<String, String> = emptyMap(),
     ) {
         val childElements = ArrayList<Element>()
         val childNodes = element.childNodes
@@ -273,6 +274,27 @@ internal class ProxyManifestRewriter(
             if (node.nodeType == Node.ELEMENT_NODE && node is Element) {
                 childElements.add(node)
             }
+        }
+
+        // Capture unmodified templates before walking siblings. Resolving media on
+        // the AdaptationSet alone would discard each Representation's BaseURL.
+        val template = childElements.firstOrNull { localXmlName(it) == "SegmentTemplate" }
+        val rawUrls = inheritedUrls.toMutableMap()
+        if (template != null) {
+            for (name in DASH_URL_ATTR_NAMES) {
+                if (template.hasAttribute(name)) rawUrls[name] = template.getAttribute(name)
+            }
+        }
+        if (localXmlName(element) == "Representation" && inheritedUrls.isNotEmpty() &&
+            childElements.none { localXmlName(it) == "SegmentList" || localXmlName(it) == "SegmentBase" }
+        ) {
+            val local = template ?: element.ownerDocument.createElementNS(element.namespaceURI, "SegmentTemplate").also {
+                element.appendChild(it)
+                childElements.add(it)
+            }
+            // Inherit timing and SegmentTimeline via DASH itself. Copy URL attributes
+            // only, so a large shared timeline is never cloned per rendition.
+            for ((name, url) in inheritedUrls) if (!local.hasAttribute(name)) local.setAttribute(name, url)
         }
 
         var effectiveBaseUrl = parentBaseUrl
@@ -375,6 +397,7 @@ internal class ProxyManifestRewriter(
                     session = session,
                     parentLeftLanZone = effectiveLeftLanZone,
                     parentStillSameOrigin = effectiveStillSameOrigin,
+                    inheritedUrls = rawUrls,
                 )
             }
         }

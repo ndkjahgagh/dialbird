@@ -269,7 +269,21 @@ class V343DesktopLifecycleSyncTest {
     }
 
     @Test
-    fun desktopReminderAlarmsDispatchesAsynchronouslyWhenScopeProvided() {
+    fun rejectedTrayDeliveryIsReportedToWatcher() = kotlinx.coroutines.runBlocking {
+        val alarms = DesktopReminderAlarms(
+            parental = ParentalControls(InMemoryPreferencesStore()),
+            languageTagProvider = { "en" },
+            notifier = { _, _, _ -> false },
+            notificationScope = this,
+        )
+        val reminder = ReminderEntity(reminderId = "denied", title = "Subject",
+            subtitle = "", channelId = "ch1", triggerEpochSec = 1L)
+        assertTrue(!alarms.postNotificationConfirmed(reminder))
+        assertTrue(!alarms.postNotificationNow(reminder))
+    }
+
+    @Test
+    fun desktopReminderAlarmsDispatchesWhenScopeProvided() {
         val latch = java.util.concurrent.CountDownLatch(1)
         val received = java.util.concurrent.atomic.AtomicReference<Pair<String, String>?>(null)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

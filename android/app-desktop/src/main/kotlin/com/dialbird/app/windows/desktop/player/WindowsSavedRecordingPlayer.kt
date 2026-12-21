@@ -674,6 +674,26 @@ class WindowsSavedRecordingPlayer(
     private fun measurePartBytes(rawUri: String?): Long {
         partByteMeasurerForTest?.let { return it(rawUri) }
         if (rawUri.isNullOrBlank()) return 0L
+        if (rawUri.toHttpUrlOrNull() != null) {
+            // Use the same pinned origin and header policy as playback, including
+            // redirects. Only the process-local proxy receives the probe.
+            return runCatching {
+                val proxy = engine.sharedOrOwnedPlaybackProxy()
+                val local = proxy.registerSession(
+                    rawUri, StreamUrlResolver.DEFAULT_USER_AGENT,
+                    if (matchesHttpOrigin(rawUri, allowedHttpOriginBaseUrl)) httpHeaders else emptyMap(),
+                    resolveAllowPrivateLan(allowPrivateLan, rawUri, allowedHttpOriginBaseUrl),
+                )
+                try {
+                    val probe = okhttp3.Request.Builder().url(local).head().build()
+                    sizeProbeClient.newCall(probe).execute().use { response ->
+                        if (response.isSuccessful) response.header("Content-Length")?.toLongOrNull() ?: 0L else 0L
+                    }
+                } finally {
+                    proxy.unregisterSession(local)
+                }
+            }.getOrDefault(0L)
+        }
         if (rawUri.startsWith("smb://", ignoreCase = true)) {
             val rel = SmbRecordingStorage.parseSmbRelativePathString(rawUri)
                 ?: smbRelativePath.takeIf { it.isNotBlank() }
@@ -799,7 +819,8 @@ class WindowsSavedRecordingPlayer(
                         }
                         return@launch
                     }
-                    if (!stillGrowing) {
+                    val snapshotExpired = isRemoteOrHttp && !isSmbPart && elapsedWaitMs >= HTTP_IDLE_LIMIT_MS
+                    if (!stillGrowing || snapshotExpired) {
                         // Recheck tail bytes and parts one final time after capture transitions to terminal status.
                         val finalNext = synchronized(jobLock) {
                             if (released.get() || openSeq != expectedSeq) null else advancePartLocked()
@@ -1049,6 +1070,13 @@ class WindowsSavedRecordingPlayer(
         ).apply { allowCoreThreadTimeOut(true) }
 
         /** M249: Pure cushion check so HTTP/SMB live-edge chase-play batches growth before reopening. */
+        private const val HTTP_IDLE_LIMIT_MS = 60_000L
+        private val sizeProbeClient by lazy {
+            okhttp3.OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY)
+                .followRedirects(false).followSslRedirects(false)
+                .callTimeout(4L, TimeUnit.SECONDS).build()
+        }
+
         internal const val CHASE_REOPEN_TARGET_BUFFER_MS: Long = 6_000L
         internal const val CHASE_REOPEN_MAX_HOLD_MS: Long = 10_000L
         internal const val CHASE_REOPEN_MIN_CUSHION_BYTES: Long = 64L * 1024L

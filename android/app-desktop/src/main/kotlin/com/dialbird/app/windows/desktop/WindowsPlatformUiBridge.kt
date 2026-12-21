@@ -267,6 +267,7 @@ class WindowsPlatformUiBridge(
     private val initialDirProvider: () -> File,
     private val prefs: PreferencesStore? = null,
     private val demoRoot: File? = null,
+    private val stopLeasedSlot: () -> Unit = { playbackEngine.acquireSlot(0).stop() },
 ) : PlatformUiBridge, AutoCloseable {
     override fun createDemoClipFile(): File? = demoRoot?.let { root ->
         root.mkdirs()
@@ -504,7 +505,7 @@ class WindowsPlatformUiBridge(
                 if (store.uiState.value.singlePlayer.errorMessage == null) toast(store, unresolved)
                 return@launch
             }
-            handOffToExternalPlayer(store, resolved.first, resolved.second, unresolved) {
+            handOffToExternalPlayer(store, resolved.first, resolved.second, unresolved, { store.activeTarget == target }) {
                 store.pauseSinglePlayerIfPlaying()
             }
         }
@@ -512,6 +513,7 @@ class WindowsPlatformUiBridge(
 
     override fun openChannelInExternalPlayer(store: DialbirdStore, channel: ChannelEntity) {
         val gate = externalHandOffGateMessage(store)
+        val target = store.activeTarget
         diagnosticsScope.launch {
             if (gate != null) {
                 toast(store, gate())
@@ -538,7 +540,7 @@ class WindowsPlatformUiBridge(
                 toast(store, unableToOpen)
                 return@launch
             }
-            handOffToExternalPlayer(store, candidates.first, candidates.second, unableToOpen) {}
+            handOffToExternalPlayer(store, candidates.first, candidates.second, unableToOpen, { store.activeTarget == target }) {}
         }
     }
 
@@ -573,6 +575,7 @@ class WindowsPlatformUiBridge(
         candidates: List<ResolvedPlaybackRequest>,
         title: String,
         unresolvedMessage: String,
+        targetStillCurrent: () -> Boolean,
         onLaunched: () -> Unit,
     ) {
         var selected: ResolvedPlaybackRequest? = null
@@ -604,6 +607,13 @@ class WindowsPlatformUiBridge(
             return
         }
         val player = DesktopExternalPlayer.discover(DesktopExternalPlayer.configuredPath(prefs))
+        var restorePlayback: Boolean? = null
+        suspend fun restoreLocalSession() = withContext(Dispatchers.Main) {
+            val resume = restorePlayback ?: return@withContext
+            if (targetStillCurrent() && canHandOffExternally(store) && store.uiState.value.singlePlayer.isSinglePlayerOpen) {
+                store.retryCurrentStream(resumePlayback = resume)
+            }
+        }
         val launched = if (player != null) {
             val quota = selected.quota
             val prepared = DesktopExternalPlayer.prepareLaunchCommand(
@@ -612,38 +622,42 @@ class WindowsPlatformUiBridge(
                 title = title,
                 proxy = runCatching { playbackEngine.sharedOrOwnedPlaybackProxy() }.getOrNull(),
             )
-            // M116: Account external-player HTTP sessions in StreamCapacity and free slot 0 on contention.
-            if (quota != null && prepared.proxySessionUrl != null) {
-                val capacity = StreamCapacity.device
-                val sameSlot0 = playbackEngine.hasSlot(0) &&
-                    store.uiState.value.singlePlayer.isSinglePlayerOpen
-                if (sameSlot0) {
-                    withContext(Dispatchers.Main) {
-                        runCatching { onLaunched() }
-                        runCatching { playbackEngine.acquireSlot(0).stop() }
-                    }
+            // Release and acquire on the same owner thread. Stopping the raw mpv
+            // slot alone would keep its watch lease on a one-stream subscription.
+            val admitted = withContext(Dispatchers.Main) {
+                if (!targetStillCurrent() || externalHandOffGateMessage(store) != null) return@withContext false
+                if (quota == null || prepared.proxySessionUrl == null) return@withContext true
+                val single = store.uiState.value.singlePlayer
+                if (playbackEngine.hasSlot(0) && single.isSinglePlayerOpen) {
+                    restorePlayback = !single.isPaused
+                    onLaunched()
+                    stopLeasedSlot()
                 }
+                val capacity = StreamCapacity.device
                 val acquired = capacity.watch(
                     owner = prepared,
                     quota = quota,
                     isAudible = { true },
                     pause = prepared.unregisterProxySession,
                 )
-                if (!acquired) {
-                    runCatching { prepared.unregisterProxySession() }
-                    toast(store, uiString(Res.string.err_external_unavailable))
-                    return
-                }
-                prepared.onUnregistered { capacity.release(prepared) }
+                if (acquired) prepared.onUnregistered { capacity.release(prepared) }
+                acquired
+            }
+            if (!admitted || !targetStillCurrent()) {
+                prepared.unregisterProxySession()
+                restoreLocalSession()
+                if (targetStillCurrent()) toast(store, uiString(Res.string.err_external_unavailable))
+                return
             }
             DesktopExternalPlayer.launchPrepared(prepared)
         } else {
             false
         }
         if (launched) {
-            withContext(Dispatchers.Main) { onLaunched() }
+            withContext(Dispatchers.Main) { if (targetStillCurrent()) onLaunched() }
             return
         }
+        restoreLocalSession()
         val streamUrl = selected.url.trim()
         val copiedMessage = uiString(Res.string.external_player_url_copied)
         val parentalRequiredMessage = store.strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
@@ -792,6 +806,14 @@ class WindowsPlatformUiBridge(
                 listOf(clean)
             } else {
                 listOf(clean, SHARED_ASSET_PREFIX + clean)
+            }
+            // Packagers write platform-specific native inventory and replacement
+            // instructions next to the executable. The shared JAR has Windows defaults.
+            if (clean == "licenses/THIRD-PARTY-NOTICES.txt") {
+                for (base in baseDirs) {
+                    val staged = readContainedRegularFile(base, clean.split('/'))
+                    if (!staged.isNullOrEmpty()) return staged
+                }
             }
             if (allowClasspath) {
                 val loader = WindowsPlatformUiBridge::class.java.classLoader

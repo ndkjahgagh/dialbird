@@ -38,6 +38,31 @@ import org.junit.Test
 class WaveP34BDesktopTest {
 
     @Test
+    fun dashSharedTemplateUsesEachRepresentationBase() {
+        val session = OriginBoundPlaybackProxy.ProxySession(
+            sessionId = "s1", allowedOrigin = OriginBoundPlaybackProxy.OriginKey.fromUrl("https://media.example.com/")!!,
+            userAgent = "Test", headers = emptyMap(), allowPrivateLan = false, allowLoopback = false,
+        )
+        val rewrite = ProxyManifestRewriter(
+            buildQueryFetchUrl = { _, url, _ -> "proxy:$url" },
+            buildDashTemplateFetchUrl = { _, base, suffix, _ -> "proxy:$base$suffix" },
+            onManifestTarget = { _, _ -> },
+        )
+        val manifest = """<MPD><Period><AdaptationSet>
+            <SegmentTemplate media="seg-${'$'}Number${'$'}.m4s" initialization="start.mp4" duration="1"/>
+            <Representation id="a"><BaseURL>low/</BaseURL></Representation>
+            <Representation id="b"><BaseURL>high/</BaseURL></Representation>
+        </AdaptationSet></Period></MPD>"""
+        val result = requireNotNull(rewrite.rewriteDashManifestForProxy(
+            manifest, "https://media.example.com/video/index.mpd".toParsedHttpUrlOrNull()!!, session,
+        ))
+        for (dir in listOf("low", "high")) {
+            assertTrue(result.contains("/video/$dir/seg-"))
+            assertTrue(result.contains("/video/$dir/start.mp4"))
+        }
+    }
+
+    @Test
     fun m03_plsRewrittenAndBlockedMpvPlaylistsDetected() {
         val session = OriginBoundPlaybackProxy.ProxySession(
             sessionId = "s1",
@@ -131,6 +156,39 @@ class WaveP34BDesktopTest {
         )
         assertEquals("vlc.exe", cmd[0])
         assertEquals("--no-one-instance", cmd[1])
+    }
+
+    @Test
+    fun previousMonitorIsRestoredOnlyAfterItsCapabilityCanBeQueried() {
+        val marker = Files.createTempFile("dialbird-hdr-a-", ".txt").toFile()
+        try {
+            marker.writeText("A")
+            var readable = false
+            var restored = ""
+            val backend = object : WindowsDisplayHdrBackend {
+                override fun queryDisplayCapability(targetHwnd: Long) =
+                    DisplayHdrCapability(supported = true, currentlyEnabled = false, displayName = "B")
+                override fun queryMonitorCapability(monitorKey: String, targetHwnd: Long) =
+                    if (readable && monitorKey == "A") DisplayHdrCapability(
+                        supported = true, currentlyEnabled = true, displayName = "A",
+                    ) else null
+                override fun setAdvancedColorEnabled(targetHwnd: Long, enabled: Boolean) = false
+                override fun setAdvancedColorEnabledForMonitor(monitorKey: String, targetHwnd: Long, enabled: Boolean): Boolean {
+                    if (!enabled) restored = monitorKey
+                    return !enabled
+                }
+            }
+            val controller = WindowsDisplayHdrController(backend = backend, markerFile = marker)
+            controller.onSlotStoppedOrReleased(0)
+            assertEquals("A", marker.readText())
+            readable = true
+            controller.onSlotStoppedOrReleased(0)
+            assertEquals("A", restored)
+            assertFalse(marker.exists())
+            controller.close()
+        } finally {
+            marker.delete()
+        }
     }
 
     @Test

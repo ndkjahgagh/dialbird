@@ -83,6 +83,10 @@ interface WindowsDisplayHdrBackend {
         queryDisplayCapability(targetHwnd)?.displayName?.trim()?.takeIf { it.isNotEmpty() }
             ?: if (targetHwnd != 0L) "hwnd:$targetHwnd" else null
 
+    fun queryMonitorCapability(monitorKey: String, targetHwnd: Long): DisplayHdrCapability? =
+        if (monitorKey.equals(resolveMonitorKey(targetHwnd), ignoreCase = true)) queryDisplayCapability(targetHwnd)
+        else null
+
     fun setAdvancedColorEnabledForMonitor(monitorKey: String, targetHwnd: Long = 0L, enabled: Boolean): Boolean =
         setAdvancedColorEnabled(targetHwnd, enabled)
 }
@@ -200,6 +204,12 @@ class WindowsDisplayHdrController(
             targetHwnd = targetHwnd,
         )
         scheduleCoalescedAsyncReconcile()
+    }
+
+    fun onDisplayTopologyChanged() {
+        if (!closed.get() && (toggledToHdrByDialbird || synchronized(stateLock) { activeSlotHdr.isNotEmpty() })) {
+            scheduleCoalescedAsyncReconcile()
+        }
     }
 
     fun onSlotStoppedOrReleased(slotId: Int): HdrToggleDecision {
@@ -349,14 +359,21 @@ class WindowsDisplayHdrController(
         val file = markerFile ?: return
         if (!file.isFile) return
         val savedKey = runCatching { file.readText(StandardCharsets.UTF_8).trim() }.getOrNull()
-        if (savedKey.isNullOrEmpty()) {
+        if (savedKey == null) {
+            crashMarkerChecked.set(false)
+            return
+        }
+        if (savedKey.isEmpty()) {
             deleteCrashMarker()
             return
         }
-        val cap = runCatching { backend.queryDisplayCapability(activeTargetHwnd) }.getOrNull()
-        val liveKey = runCatching { backend.resolveMonitorKey(activeTargetHwnd) }.getOrNull()
-            ?: cap?.displayName?.trim()?.takeIf { it.isNotEmpty() }
-        if (cap != null && cap.currentlyEnabled && (liveKey == null || liveKey.equals(savedKey, ignoreCase = true))) {
+        val cap = runCatching { backend.queryMonitorCapability(savedKey, activeTargetHwnd) }.getOrNull()
+        if (cap == null) {
+            // A detached monitor or transient query failure must not discard restoration ownership.
+            crashMarkerChecked.set(false)
+            return
+        }
+        if (cap.currentlyEnabled) {
             toggledToHdrByDialbird = true
             activeMonitorKey = savedKey
             registerShutdownHookLocked()
@@ -386,6 +403,7 @@ class WindowsDisplayHdrController(
 
     private fun reconcileFromCurrentStateLocked(): HdrToggleDecision {
         adoptOrClearCrashMarkerLocked()
+        if (!crashMarkerChecked.get()) return HdrToggleDecision.NO_OP
         val (autoEnabled, anyHdrActive, targetHwnd) = synchronized(stateLock) {
             Triple(autoToggleEnabled, activeSlotHdr.values.any { it }, activeTargetHwnd)
         }
@@ -494,6 +512,11 @@ class WindowsDisplayHdrController(
             }.getOrNull()
         }
 
+        override fun queryMonitorCapability(monitorKey: String, targetHwnd: Long): DisplayHdrCapability? {
+            if (!Platform.isWindows()) return null
+            return resolveTargetDisplayPath(targetHwnd, explicitDeviceName = monitorKey)?.capability
+        }
+
         override fun setAdvancedColorEnabled(targetHwnd: Long, enabled: Boolean): Boolean =
             setAdvancedColorInternal(monitorKey = null, targetHwnd = targetHwnd, enabled = enabled)
 
@@ -511,8 +534,8 @@ class WindowsDisplayHdrController(
             if (!Platform.isWindows()) return false
             val normalizedKey = monitorKey?.trim()?.takeIf { it.isNotEmpty() }?.uppercase(Locale.ROOT)
             return runCatching {
-                val cached = if (!enabled) {
-                    normalizedKey?.let { switchedTargetsByMonitorKey[it] } ?: switchedTargetsByHwnd[targetHwnd]
+                val cached = if (!enabled && normalizedKey == null) {
+                    switchedTargetsByHwnd[targetHwnd]
                 } else {
                     null
                 }
@@ -535,6 +558,9 @@ class WindowsDisplayHdrController(
                 } finally {
                     java.lang.ref.Reference.reachabilityFence(setState)
                 }
+                if (ok && !enabled && monitorKey != null &&
+                    queryMonitorCapability(monitorKey, targetHwnd)?.currentlyEnabled != false
+                ) return false
                 if (ok) {
                     val effectiveKey = (normalizedKey ?: target.monitorKey).uppercase(Locale.ROOT)
                     if (enabled) {
@@ -649,7 +675,7 @@ class WindowsDisplayHdrController(
                     return candidate
                 }
                 if (desiredDeviceName != null &&
-                    (desiredDeviceName.equals(targetDevicePath, ignoreCase = true) ||
+                    (desiredDeviceName.equals(candidate.monitorKey, ignoreCase = true) ||
                         desiredDeviceName.equals(srcName, ignoreCase = true))
                 ) {
                     return candidate
