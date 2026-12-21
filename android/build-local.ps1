@@ -221,9 +221,7 @@ Write-Host "[3/4] Running APK + AAB binary, signer, 16KB ELF, and manifest verif
 Write-Host "--- apksigner verify ---"
 $signOut = Invoke-NativeChecked { & $Apksigner verify --print-certs --verbose $ApkOut } "apksigner verify failed"
 $signOut | Write-Host
-$shaLine = $signOut | Select-String -Pattern "Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]+)" | Select-Object -First 1
-if (-not $shaLine) { throw "Could not extract signer SHA-256 digest" }
-$actualSha = $shaLine.Matches[0].Groups[1].Value.ToLowerInvariant()
+$actualSha = Get-ApkSignerSha256 -Lines $signOut
 if ($ExpectedSignerSha256 -and $actualSha -ne $ExpectedSignerSha256) {
     throw "Signer SHA-256 mismatch! actual=$actualSha expected=$ExpectedSignerSha256"
 }
@@ -587,8 +585,7 @@ try {
         $splitApk = Get-ChildItem $releaseApkDir -Filter "*$abi*-release.apk" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         if (-not $splitApk) { throw "Expected per-ABI release APK for $abi not found" }
         $splitSignOut = Invoke-NativeChecked { & $Apksigner verify --print-certs --verbose $splitApk.FullName } "apksigner verify failed for $($splitApk.Name)"
-        $splitShaLine = $splitSignOut | Select-String -Pattern "Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]+)" | Select-Object -First 1
-        if (-not $splitShaLine -or ($ExpectedSignerSha256 -and $splitShaLine.Matches[0].Groups[1].Value.ToLowerInvariant() -ne $actualSha)) {
+        if ((Get-ApkSignerSha256 -Lines $splitSignOut) -ne $actualSha) {
             throw "Per-ABI APK signer SHA-256 mismatch on $($splitApk.Name)"
         }
         [void](Invoke-NativeChecked { & $Zipalign -c -P 16 4 $splitApk.FullName } "zipalign -c -P 16 4 failed for $($splitApk.Name)")

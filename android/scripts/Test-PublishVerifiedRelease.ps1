@@ -45,6 +45,26 @@ function Assert-Text {
 }
 
 try {
+    $digest = "ab" * 32
+    $legacy = "Signer #1 certificate SHA-256 digest: $($digest.ToUpperInvariant())"
+    $modern = "V3.0 Signer: certificate SHA-256 digest: $digest"
+    $keyLine = "V3.0 Signer: public key SHA-256 digest: $('cd' * 32)"
+    foreach ($line in @($legacy, $modern)) {
+        if ((Get-ApkSignerSha256 -Lines @("Number of signers: 1", $keyLine, $line)) -cne $digest) {
+            throw "Failed to read apksigner certificate fingerprint"
+        }
+    }
+    foreach ($lines in @(
+        @($keyLine),
+        @("Signer #1 certificate SHA-256 digest: abc"),
+        @("Number of signers: 2", $modern),
+        @($modern, "V2 Signer: certificate SHA-256 digest: $('cd' * 32)")
+    )) {
+        $rejectedSigner = $false
+        try { Get-ApkSignerSha256 -Lines $lines | Out-Null } catch { $rejectedSigner = $true }
+        if (-not $rejectedSigner) { throw "Accepted invalid APK signer output" }
+    }
+
     $rejected = New-StagedArtifact -Name "rejected" -RejectedComment
     [IO.File]::WriteAllText($rejected.DestPath, "previous")
     # This marker is in archive metadata, which the Python verifier checks separately.

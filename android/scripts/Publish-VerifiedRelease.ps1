@@ -3,6 +3,25 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "Verify-ReleaseMedia.ps1")
 $script:ReleaseMediaVerifier = Join-Path $PSScriptRoot "verify-release-media.py"
 
+function Get-ApkSignerSha256 {
+    param([string[]]$Lines)
+
+    # Build Tools 37 labels certificates by signature scheme instead of signer index.
+    $digest = $null
+    foreach ($line in $Lines) {
+        if ($line -match '^Number of signers:' -and $line -notmatch '^Number of signers:\s*1\s*$') {
+            throw "Expected a single APK signer"
+        }
+        if ($line -match '^(?:Signer #\d+|V\d+(?:\.\d+)? Signer:) certificate SHA-256 digest:\s*([0-9a-f]{64})\s*$') {
+            $value = $Matches[1].ToLowerInvariant()
+            if ($digest -and $value -ne $digest) { throw "Conflicting APK signer certificates" }
+            $digest = $value
+        }
+    }
+    if (-not $digest) { throw "Could not extract signer SHA-256 digest" }
+    return $digest
+}
+
 function Invoke-ReleaseNativeCommand {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
