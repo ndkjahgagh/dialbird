@@ -21,6 +21,8 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -33,6 +35,9 @@ import androidx.compose.ui.unit.dp
 import com.dialbird.app.MainUiState
 import com.dialbird.app.SmbDvrUiState
 import com.dialbird.app.UserSyncStatus
+import com.dialbird.app.data.config.SyncParentalRelaxation
+import com.dialbird.app.data.config.SyncParentalRelaxationKind
+import com.dialbird.app.data.config.UserSyncResult
 import com.dialbird.app.data.config.UserSyncBackend
 import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.db.ChannelEntity
@@ -67,6 +72,10 @@ import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.a11y_next_part
 import com.dialbird.shared.ui.generated.resources.a11y_previous_part
 import com.dialbird.shared.ui.generated.resources.common_off
+import com.dialbird.shared.ui.generated.resources.common_confirm
+import com.dialbird.shared.ui.generated.resources.common_dismiss
+import com.dialbird.shared.ui.generated.resources.parental_pin_label
+import com.dialbird.shared.ui.generated.resources.sync_review_title
 import com.dialbird.shared.ui.generated.resources.common_offline
 import com.dialbird.shared.ui.generated.resources.player_lookback_15m
 import com.dialbird.shared.ui.generated.resources.player_lookback_1h
@@ -601,6 +610,71 @@ class SharedUiRemediationTest {
         waitForIdle()
         assertEquals(1, testClicks)
         assertEquals(1, syncClicks)
+    }
+
+    @Test
+    fun protectedSyncApprovesOnlyTheDisplayedReviewAndClearsOldPinDrafts() = runComposeUiTest {
+        val title = runBlocking { getString(Res.string.sync_review_title) }
+        val pin = runBlocking { getString(Res.string.parental_pin_label) }
+        val confirm = runBlocking { getString(Res.string.common_confirm) }
+        val dismiss = runBlocking { getString(Res.string.common_dismiss) }
+        val approval = mutableListOf<Pair<String?, Long>>()
+        val dismissals = mutableListOf<Long>()
+        var reviewId by mutableStateOf(11L)
+        setContent {
+            CompositionLocalProvider(LocalIsTvDevice provides false) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    ProvidePlatformBackHost {
+                        Box(Modifier.size(960.dp, 900.dp).verticalScroll(rememberScrollState())) {
+                            UserSyncSettingsCard(
+                                syncConfig = UserSyncConfig(),
+                                syncStatus = UserSyncStatus(
+                                    isConfigured = true,
+                                    pendingParentalReviewId = reviewId,
+                                    pendingParentalRelaxations = listOf(
+                                        SyncParentalRelaxation("kids", "Junior", SyncParentalRelaxationKind.DELETE_KIDS_PROFILE),
+                                    ),
+                                ),
+                                smbDvr = SmbDvrUiState(),
+                                activeTimeZone = TimeZone.getTimeZone("UTC"),
+                                use24HourTime = true,
+                                activeLocale = Locale.ENGLISH,
+                                onConfigureSmbDvr = {},
+                                onSaveSyncConfig = { _, _, _ -> false },
+                                onTestConnection = {},
+                                onSyncNow = { error("Approval is separate from Sync Now") },
+                                syncPinOwner = null,
+                                hasParentOrAdminPin = true,
+                                onConfirmProfileSync = { submitted, id ->
+                                    approval += submitted to id
+                                    UserSyncResult.Failed("Try a different PIN")
+                                },
+                                onDismissProfileSync = { dismissals += it },
+                                onClearSync = { error("Dismiss must leave the configuration intact") },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        waitForIdle()
+        onNodeWithText(title).performScrollTo().assertIsDisplayed()
+        onNodeWithText("Junior", substring = true).performScrollTo().assertIsDisplayed()
+        onNodeWithText(confirm).assertIsNotEnabled()
+        onNodeWithText(pin).performScrollTo().performTextInput("4321")
+        onNodeWithText(confirm).assertIsEnabled()
+        runOnIdle { reviewId = 12L }
+        waitForIdle()
+        onNodeWithText(confirm).assertIsNotEnabled()
+        onNodeWithText(pin).performScrollTo().performTextInput("0012")
+        onNodeWithText(confirm).performScrollTo().performClick()
+        waitForIdle()
+        assertEquals(listOf("0012" to 12L), approval)
+        onNodeWithText("Try a different PIN").performScrollTo().assertIsDisplayed()
+        onNodeWithText(confirm).assertIsNotEnabled()
+        onNodeWithText(dismiss).performScrollTo().performClick()
+        waitForIdle()
+        assertEquals(listOf(12L), dismissals)
     }
 
     @Test

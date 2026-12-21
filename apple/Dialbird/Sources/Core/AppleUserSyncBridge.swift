@@ -103,8 +103,8 @@ final class AppleUserSyncBridge {
         }
     }
 
-    func dismissPendingParentalRelaxationSync() {
-        container?.dismissPendingParentalRelaxationSync()
+    func dismissPendingParentalRelaxationSync(reviewId: Int64) {
+        container?.dismissPendingParentalRelaxationSync(reviewId: reviewId)
     }
 
     // MARK: - WebDAV Validation & Error Redaction Helpers

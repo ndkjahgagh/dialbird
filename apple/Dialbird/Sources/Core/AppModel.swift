@@ -1077,8 +1077,8 @@ final class AppModel {
         await userSyncBridge.confirmPendingParentalRelaxationSync(authPin: authPin, reviewId: reviewId)
     }
 
-    func dismissPendingParentalRelaxationSync() {
-        userSyncBridge.dismissPendingParentalRelaxationSync()
+    func dismissPendingParentalRelaxationSync(reviewId: Int64) {
+        userSyncBridge.dismissPendingParentalRelaxationSync(reviewId: reviewId)
     }
 
     private func startObservers() {

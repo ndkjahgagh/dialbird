@@ -388,7 +388,7 @@ private struct UserSyncProfileReview: View {
             }
             Button(model.loc("common_dismiss")) {
                 pin = ""
-                model.dismissPendingParentalRelaxationSync()
+                model.dismissPendingParentalRelaxationSync(reviewId: reviewId)
             }
         }
         .disabled(busy || status.isTesting || status.isSyncing)

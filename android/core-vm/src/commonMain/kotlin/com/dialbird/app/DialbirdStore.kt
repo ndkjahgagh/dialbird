@@ -2320,7 +2320,7 @@ class DialbirdStore(
         authPin: String? = null,
         reviewId: Long = uiState.value.userSyncStatus.pendingParentalReviewId,
     ): UserSyncResult = userSync.confirmPendingParentalRelaxationSync(authPin, reviewId)
-    fun dismissPendingParentalRelaxationSync() = userSync.dismissPendingParentalRelaxationSync()
+    fun dismissPendingParentalRelaxationSync(reviewId: Long) = userSync.dismissPendingParentalRelaxationSync(reviewId)
 
     fun setShowFormatBadges(enabled: Boolean) = uxPersonalization.setShowFormatBadges(enabled)
     fun setSubUseMargins(enabled: Boolean) = uxPersonalization.setSubUseMargins(enabled)

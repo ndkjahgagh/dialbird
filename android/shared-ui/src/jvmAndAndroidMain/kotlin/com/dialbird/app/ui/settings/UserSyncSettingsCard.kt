@@ -64,7 +64,7 @@ internal fun UserSyncSettingsCard(
     syncPinOwner: String?,
     hasParentOrAdminPin: Boolean,
     onConfirmProfileSync: suspend (String?, Long) -> UserSyncResult,
-    onDismissProfileSync: () -> Unit,
+    onDismissProfileSync: (Long) -> Unit,
     onClearSync: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -295,6 +295,7 @@ internal fun UserSyncSettingsCard(
             var pin by remember(reviewId) { mutableStateOf("") }
             var approvalError by remember(reviewId) { mutableStateOf<String?>(null) }
             val canApprove = hasParentOrAdminPin || syncPinOwner != null
+            val canSubmit = !busy && reviewId > 0L && pin.length in 4..8 && pin.all { it in '0'..'9' }
             Text(
                 text = stringResource(Res.string.sync_review_title),
                 color = DialbirdGold,
@@ -322,7 +323,9 @@ internal fun UserSyncSettingsCard(
             if (canApprove) {
                 ClubhouseTextField(
                     value = pin,
-                    onValueChange = { pin = it.filter(Char::isDigit).take(8) },
+                    // Keep one excess character to reject overlong input without
+                    // silently approving the first eight digits of a pasted value.
+                    onValueChange = { pin = it.take(9) },
                     label = { Text(stringResource(Res.string.parental_pin_label)) },
                     enabled = !busy,
                     singleLine = true,
@@ -337,10 +340,10 @@ internal fun UserSyncSettingsCard(
                 if (canApprove) {
                     DialbirdActionPill(
                         label = stringResource(Res.string.common_confirm),
-                        enabled = !busy && pin.length >= 4,
+                        enabled = canSubmit,
                         accentTint = DialbirdGold,
                         onClick = {
-                            if (isSaving || pin.length < 4) return@DialbirdActionPill
+                            if (isSaving || !canSubmit) return@DialbirdActionPill
                             isSaving = true
                             val submitted = pin
                             pin = ""
@@ -360,7 +363,11 @@ internal fun UserSyncSettingsCard(
                     label = stringResource(Res.string.common_dismiss),
                     enabled = !busy,
                     accentTint = DialbirdAccentText,
-                    onClick = onDismissProfileSync,
+                    onClick = {
+                        pin = ""
+                        approvalError = null
+                        onDismissProfileSync(reviewId)
+                    },
                 )
             }
         }

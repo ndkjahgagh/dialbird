@@ -415,9 +415,12 @@ class UserSyncController(
         performUserSync(reviewId, authPin)
     }
 
-    fun dismissPendingParentalRelaxationSync() {
+    fun dismissPendingParentalRelaxationSync(reviewId: Long = ui.value.userSyncStatus.pendingParentalReviewId) {
         ui.update { cur ->
-            if (cur.userSyncStatus.pendingParentalRelaxations.isEmpty()) cur
+            // A delayed tap belongs only to the review that was on screen when it happened.
+            if (cur.userSyncStatus.pendingParentalReviewId != reviewId ||
+                cur.userSyncStatus.pendingParentalRelaxations.isEmpty()
+            ) cur
             else cur.copy(
                 userSyncStatus = cur.userSyncStatus.copy(
                     pendingParentalRelaxations = emptyList(),

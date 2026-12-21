@@ -240,6 +240,20 @@ class ProfileSyncApprovalTest {
     }
 
     @Test
+    fun aQueuedDismissCannotDiscardAReplacementReview() = fixture {
+        seed()
+        val first = pause(clearAdultPin)
+        val next = pause(turnOffKids)
+        sync.dismissPendingParentalRelaxationSync(first.reviewId)
+        assertEquals(next.reviewId, value.userSyncStatus.pendingParentalReviewId)
+        assertEquals(next.relaxations, value.userSyncStatus.pendingParentalRelaxations)
+        sync.dismissPendingParentalRelaxationSync(next.reviewId)
+        assertEquals(0L, value.userSyncStatus.pendingParentalReviewId)
+        assertEquals(emptyList(), value.userSyncStatus.pendingParentalRelaxations)
+        assertEquals(0, uploads.get())
+    }
+
+    @Test
     fun dismissAndRelockInvalidateOutstandingApprovals() = fixture {
         parentControls.setPin("4567")
         seed()

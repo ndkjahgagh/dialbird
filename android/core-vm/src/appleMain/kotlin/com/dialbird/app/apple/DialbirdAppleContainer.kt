@@ -2038,7 +2038,7 @@ class DialbirdAppleContainer(
     @Throws(Exception::class)
     suspend fun confirmPendingParentalRelaxationSync(authPin: String, reviewId: Long): UserSyncResult =
         store.confirmPendingParentalRelaxationSync(authPin, reviewId)
-    fun dismissPendingParentalRelaxationSync() = store.dismissPendingParentalRelaxationSync()
+    fun dismissPendingParentalRelaxationSync(reviewId: Long) = store.dismissPendingParentalRelaxationSync(reviewId)
 
     @Throws(Exception::class)
     suspend fun reconcileCompanionRecordings(items: List<Recording>) =

@@ -27,7 +27,7 @@ final class AppleUserSyncReviewTests: XCTestCase {
 
     func testDisconnectedReviewCannotReportSuccess() async {
         let bridge = AppleUserSyncBridge()
-        bridge.dismissPendingParentalRelaxationSync()
+        bridge.dismissPendingParentalRelaxationSync(reviewId: 1)
         let result = await bridge.confirmPendingParentalRelaxationSync(authPin: "1234", reviewId: 1)
         XCTAssertTrue(result is UserSyncResult.NotConfigured)
     }
