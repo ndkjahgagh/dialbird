@@ -52,6 +52,8 @@ internal class LazyCredentialStoreProxy(
     override fun markPendingDeletion(id: String) = withStore { markPendingDeletion(id) }
     override fun pendingDeletions(): Set<String> = withStore { pendingDeletions() }
     override fun clearPendingDeletion(id: String) = withStore { clearPendingDeletion(id) }
+    override fun readBackupExtensions(): String? = withStore { readBackupExtensions() }
+    override fun writeBackupExtensions(value: String?) = withStore { writeBackupExtensions(value) }
     override fun readSeedRecovery(): String? = withStore { readSeedRecovery() }
     override fun writeSeedRecovery(value: String?) = withStore { writeSeedRecovery(value) }
 }
