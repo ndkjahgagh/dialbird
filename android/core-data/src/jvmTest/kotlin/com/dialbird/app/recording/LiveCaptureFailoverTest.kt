@@ -128,7 +128,14 @@ class LiveCaptureFailoverTest {
     }
 
     @Test
-    fun signedPlaylistRetryResumesAtFailedSequenceAndKeepsTheOriginalPrefix() {
+    fun signedPlaylistRetryResumesAtFailedSequenceAndKeepsTheOriginalPrefix() =
+        verifyFiniteRetry(resetSequence = false)
+
+    @Test
+    fun renumberedEndListResumesAfterTheLastWrittenSegment() =
+        verifyFiniteRetry(resetSequence = true)
+
+    private fun verifyFiniteRetry(resetSequence: Boolean) {
         val clock = VirtualClock()
         val dir = scratch.newFolder()
         var manifests = 0
@@ -144,14 +151,16 @@ class LiveCaptureFailoverTest {
                     when (path) {
                         "/guide.m3u8" -> {
                             manifests++
+                            val sequence = if (resetSequence && manifests > 1) 0 else 40
+                            val revision = if (resetSequence) 1 else manifests
                             200 to """
                                 #EXTM3U
                                 #EXT-X-TARGETDURATION:2
-                                #EXT-X-MEDIA-SEQUENCE:40
+                                #EXT-X-MEDIA-SEQUENCE:$sequence
                                 #EXTINF:2,
-                                first.ts?v=$manifests
+                                first.ts?v=$revision
                                 #EXTINF:2,
-                                last.ts?v=$manifests
+                                last.ts?v=$revision
                                 #EXT-X-ENDLIST
                             """.trimIndent().encodeToByteArray()
                         }

@@ -642,8 +642,10 @@ class LiveCapture(
             missedSegments = true
             return playlist.mediaSequence
         }
-        // M37: On REOPEN_ORIGIN, resume right after persistedLastKey if still in the live playlist window.
-        if (persistedLastKey != null && !playlist.hasEndTag) {
+        // A retry can return a renumbered ENDLIST. If the saved sequence is
+        // outside the new window, locate the last written URL and byte range
+        // before choosing a fresh start, even for a finished playlist.
+        if (persistedLastKey != null) {
             val base = playlist.baseUri.toHttpUrlOrNull()
             if (base != null) {
                 val idx = playlist.segments.indexOfFirst { seg ->
