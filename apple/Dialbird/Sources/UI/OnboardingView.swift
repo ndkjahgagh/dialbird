@@ -3,6 +3,10 @@ import AVFoundation
 import AVKit
 import DialbirdCore
 
+private extension DiscoveredCloneTv {
+    var endpointKey: String { "\(hostIp):\(port)" }
+}
+
 enum AppleOnboardingStepKind: Equatable, Hashable {
     case welcomeLanguage
     case modules
@@ -546,7 +550,7 @@ struct OnboardingView: View {
                 .buttonStyle(.bordered)
                 .disabled(isWorking)
 
-                ForEach(discoveredTvs, id: \.hostIp) { tv in
+                ForEach(discoveredTvs, id: \.endpointKey) { tv in
                     Button {
                         selectedCloneTv = tv
                         probedCloneFingerprint = nil
@@ -555,7 +559,7 @@ struct OnboardingView: View {
                     } label: {
                         DialbirdPill(
                             title: "\(tv.deviceLabel) (\(tv.hostIp):\(tv.port))",
-                            isSelected: selectedCloneTv?.hostIp == tv.hostIp
+                            isSelected: selectedCloneTv?.endpointKey == tv.endpointKey
                         )
                     }
                     .buttonStyle(.dialbirdPillFocus)

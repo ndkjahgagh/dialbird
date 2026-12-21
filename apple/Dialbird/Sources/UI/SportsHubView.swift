@@ -92,7 +92,13 @@ struct SportsHubView: View {
             if st.activeSportsTab == .gameHub {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(st.availableLeagues, id: \.key) { league in
+                        Button {
+                            model.store.selectLeague(leagueKey: "all")
+                        } label: {
+                            DialbirdPill(title: model.loc("sports_all_events"), isSelected: st.selectedLeague == "all")
+                        }
+                        .buttonStyle(.dialbirdPillFocus)
+                        ForEach(st.availableLeagues.filter { $0.key != "all" }, id: \.key) { league in
                             Button {
                                 model.store.selectLeague(leagueKey: league.key)
                             } label: {
@@ -191,7 +197,15 @@ struct SportsHubView: View {
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        if !game.feeds.isEmpty {
+                        let allowReplay = !(st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays)
+                        let hasReplay = game.matchedReplay != nil || (game.catchupChannelId != nil && game.catchupProgram != nil)
+                        if allowReplay && hasReplay && (game.isCompleted || game.feeds.isEmpty) {
+                            Button(model.loc("sports_action_watch_replay")) {
+                                model.store.openGameReplayIfAvailable(game: game, originTeamKey: nil)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(theme.accent)
+                        } else if !game.feeds.isEmpty {
                             Button(game.isLive ? model.loc("sports_action_watch_live") : model.loc("sports_action_open_channel")) {
                                 model.store.openGameInSinglePlayer(game: game, feedIndex: 0, originTeamKey: nil)
                             }
@@ -202,13 +216,6 @@ struct SportsHubView: View {
                                 model.store.addGameToMultiView(game: game, feedIndex: 0)
                             }
                             .buttonStyle(.bordered)
-                        } else if !(st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays),
-                                  (game.matchedReplay != nil || game.catchupProgram != nil) {
-                            Button(model.loc("sports_action_watch_replay")) {
-                                model.store.openGameReplayIfAvailable(game: game, originTeamKey: nil)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(theme.accent)
                         }
 
                         if isUpcoming, let chId = reminderChannelId, !chId.isEmpty {
@@ -301,7 +308,9 @@ struct SportsHubView: View {
     @ViewBuilder
     private func replaysContent(_ st: MainUiState) -> some View {
         let q = replayQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered = q.isEmpty ? st.sportsReplays : st.sportsReplays.filter {
+        let locked = st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays
+        let catchups = availableCatchups(st, query: q)
+        let filtered = locked ? [] : q.isEmpty ? st.sportsReplays : st.sportsReplays.filter {
             $0.title.lowercased().contains(q) || $0.categoryName.lowercased().contains(q)
         }
         VStack(spacing: 12) {
@@ -312,6 +321,17 @@ struct SportsHubView: View {
 
             ScrollView {
                 LazyVStack(spacing: 10) {
+                    ForEach(catchups, id: \.gameId) { game in
+                        Button {
+                            model.store.openGameReplayIfAvailable(game: game, originTeamKey: nil)
+                        } label: {
+                            DialbirdSurfaceCard {
+                                Label(game.title, systemImage: "play.circle")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
                     ForEach(filtered, id: \.replayId) { replay in
                         Button {
                             model.store.openSportsReplay(
@@ -562,6 +582,17 @@ struct SportsHubView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func availableCatchups(_ st: MainUiState, query: String) -> [GameEventItem] {
+        guard !(st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays) else { return [] }
+        var seen = Set<String>()
+        return (st.games + st.providerEvents).filter { game in
+            game.isCompleted && game.matchedReplay == nil &&
+                game.catchupChannelId != nil && game.catchupProgram != nil &&
+                (query.isEmpty || game.title.lowercased().contains(query) || game.leagueLabel.lowercased().contains(query)) &&
+                seen.insert(game.gameId).inserted
         }
     }
 

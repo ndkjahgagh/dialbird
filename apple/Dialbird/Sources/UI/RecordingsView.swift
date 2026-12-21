@@ -958,17 +958,16 @@ private struct SavedRecordingPlayerSheet: View {
         } else {
             // M139: Persist Companion and Dispatcharr recording progress so resume & Continue Watching work.
             let channelId = target.companionItem?.channelId ?? target.dispatcharrRecording.map { String($0.channelId) }
-            let completed = dur > 0 && pos >= Int64(Double(dur) * 0.92)
-            model.store.recordExternalWatchProgress(
+            ApplePlaybackState.shared.saveRemotePart(
+                store: model.store,
                 profileId: target.ownerProfileId,
-                itemType: "recording",
                 itemId: target.id,
                 title: target.title,
                 channelId: channelId,
                 positionMs: pos,
                 durationMs: dur,
-                completed: completed,
-                legacyKey: nil
+                partIndex: Int32(currentPartIndex),
+                isLastPart: currentPartIndex >= max(0, target.urls.count - 1)
             )
         }
     }

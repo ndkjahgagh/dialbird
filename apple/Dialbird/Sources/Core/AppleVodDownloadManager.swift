@@ -264,28 +264,12 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @uncheck
         }
     }
 
-    /// Enqueues a Plex offline download (`ORIGINAL` direct range or server-transcoded QSV `TRANSCODED_*`)
-    /// through KMP `DialbirdStore`, persisting local markers/sidecar metadata and syncing Smart Next-N rules.
+    /// Shared enqueue owns validation, server-scoped IDs, subtitles and marker persistence.
     func enqueuePlexDownload(
         container: DialbirdAppleContainer,
         item: PlexMediaItem,
-        mode: PlexDownloadMode,
-        markers: [PlexMarker]? = nil,
-        sidecars: [PlexExternalSubtitle]? = nil
+        mode: PlexDownloadMode
     ) {
-        let downloadId = container.store.vodDownloadController.buildDownloadId(
-            profileId: container.activeProfile.id,
-            itemKind: item.type.caseInsensitiveCompare("episode") == .orderedSame ? "plex_episode" : "plex_movie",
-            itemId: item.ratingKey
-        )
-        if let markers, !markers.isEmpty {
-            _ = try? savePlexMarkers(downloadId: downloadId, markers: markers)
-        } else if !item.markers.isEmpty {
-            _ = try? savePlexMarkers(downloadId: downloadId, markers: item.markers)
-        }
-        if let sidecars, !sidecars.isEmpty {
-            _ = try? savePlexSubtitleSidecarsManifest(downloadId: downloadId, sidecars: sidecars)
-        }
         container.store.enqueuePlexDownload(item: item, mode: mode)
     }
 

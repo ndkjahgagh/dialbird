@@ -2190,7 +2190,7 @@ struct LiveGuideView: View {
             favoriteIds: st.favoriteChannelIds,
             section: st.activeSection.name,
             favoritesOnly: st.tvGuideFavoritesOnly,
-            replaysOnly: st.tvGuideReplaysOnly,
+            replaysOnly: st.activeSection == .tvGuide && st.tvGuideReplaysOnly,
             bucket: st.selectedBucket,
             query: query.trimmingCharacters(in: .whitespacesAndNewlines),
             ftsIds: ftsIds
@@ -2210,7 +2210,7 @@ struct LiveGuideView: View {
                 favoriteIds: st.favoriteChannelIds,
                 section: st.activeSection.name,
                 favoritesOnly: st.tvGuideFavoritesOnly,
-                replaysOnly: st.tvGuideReplaysOnly,
+                replaysOnly: st.activeSection == .tvGuide && st.tvGuideReplaysOnly,
                 bucket: st.selectedBucket
             )
         )
@@ -2220,7 +2220,7 @@ struct LiveGuideView: View {
         // P04: Hoist bridged Kotlin Set/Map once outside the per-channel loop and check cancellation periodically.
         let visible = st.visibleChannels
         let favoritesOnly = (st.activeSection == .favorites || st.tvGuideFavoritesOnly)
-        let replaysOnly = st.tvGuideReplaysOnly
+        let replaysOnly = st.activeSection == .tvGuide && st.tvGuideReplaysOnly
         let selectedBucket = st.selectedBucket
         let lowerQuery = query.lowercased()
         let hasQuery = !lowerQuery.isEmpty
@@ -2287,7 +2287,7 @@ struct LiveGuideView: View {
                       activeSection: st.activeSection,
                       favoriteChannelIds: favs,
                       tvGuideFavoritesOnly: st.tvGuideFavoritesOnly,
-                      tvGuideReplaysOnly: st.tvGuideReplaysOnly,
+                      tvGuideReplaysOnly: st.activeSection == .tvGuide && st.tvGuideReplaysOnly,
                       selectedBucket: st.selectedBucket,
                       channelPrefs: prefs
                   ) else {
@@ -2311,7 +2311,7 @@ struct LiveGuideView: View {
             activeSection: st.activeSection,
             favoriteChannelIds: (st.activeSection == .favorites || st.tvGuideFavoritesOnly) ? st.favoriteChannelIds : [],
             tvGuideFavoritesOnly: st.tvGuideFavoritesOnly,
-            tvGuideReplaysOnly: st.tvGuideReplaysOnly,
+            tvGuideReplaysOnly: st.activeSection == .tvGuide && st.tvGuideReplaysOnly,
             selectedBucket: st.selectedBucket,
             channelPrefs: st.selectedBucket != nil ? st.channelPrefs : [:]
         )

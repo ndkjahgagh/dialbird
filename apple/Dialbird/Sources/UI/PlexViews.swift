@@ -1009,6 +1009,7 @@ struct PlexDetailSheet: View {
 
     @State private var selectedAudioId: Int64?
     @State private var selectedSubId: Int64?
+    @State private var automaticSubtitleTarget: String?
     @State private var selectedMode: PlexPlaybackMode = .auto
     @State private var initializedTargetKey = ""
     @State private var activeSeasonTitle: String?
@@ -1105,7 +1106,8 @@ struct PlexDetailSheet: View {
                                         startOver: false,
                                         modeOverride: selectedMode,
                                         selectedAudioStreamId: selectedAudioId,
-                                        selectedSubtitleStreamId: selectedSubId
+                                        selectedSubtitleStreamId: selectedSubId,
+                                        automaticSubtitles: automaticSubtitleTarget == target.ratingKey
                                     )
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -1123,7 +1125,8 @@ struct PlexDetailSheet: View {
                                             startOver: true,
                                             modeOverride: selectedMode,
                                             selectedAudioStreamId: selectedAudioId,
-                                            selectedSubtitleStreamId: selectedSubId
+                                            selectedSubtitleStreamId: selectedSubId,
+                                            automaticSubtitles: automaticSubtitleTarget == target.ratingKey
                                         )
                                     }
                                     .buttonStyle(.bordered)
@@ -1176,6 +1179,7 @@ struct PlexDetailSheet: View {
                                     HStack(spacing: 6) {
                                         Button {
                                             selectedSubId = nil
+                                            automaticSubtitleTarget = target.ratingKey
                                         } label: {
                                             DialbirdPill(title: model.loc("common_auto"), isSelected: selectedSubId == nil)
                                         }
@@ -1183,6 +1187,7 @@ struct PlexDetailSheet: View {
 
                                         Button {
                                             selectedSubId = 0
+                                            automaticSubtitleTarget = nil
                                             if let partId = target.primaryPart?.id {
                                                 Task {
                                                     _ = await model.persistSelectedPartStreams(
@@ -1207,6 +1212,7 @@ struct PlexDetailSheet: View {
                                             ].compactMap { $0 }.joined(separator: " · ")
                                             Button {
                                                 selectedSubId = stream.id
+                                                automaticSubtitleTarget = nil
                                                 if let partId = target.primaryPart?.id {
                                                     Task {
                                                         _ = await model.persistSelectedPartStreams(
@@ -1287,7 +1293,8 @@ struct PlexDetailSheet: View {
                                     activeSeasonTitle = nil
                                     selectedAudioId = nil
                                     selectedSubId = nil
-                                    initializedTargetKey = ""
+                                    initializedTargetKey = \"\"
+                                    automaticSubtitleTarget = nil
                                     model.loadPlexChildren(ratingKey: item.ratingKey)
                                 } label: {
                                     DialbirdPill(
@@ -1307,7 +1314,8 @@ struct PlexDetailSheet: View {
                                         activeSeasonTitle = child.title
                                         selectedAudioId = nil
                                         selectedSubId = nil
-                                        initializedTargetKey = ""
+                                        initializedTargetKey = \"\"
+                                        automaticSubtitleTarget = nil
                                         model.loadPlexChildren(ratingKey: child.ratingKey)
                                     } else {
                                         let nextEp = (idx + 1 < children.count) ? children[idx + 1] : nil
@@ -1322,7 +1330,8 @@ struct PlexDetailSheet: View {
                                             startOver: false,
                                             modeOverride: selectedMode,
                                             selectedAudioStreamId: epAudioId,
-                                            selectedSubtitleStreamId: epSubId
+                                            selectedSubtitleStreamId: epSubId,
+                                            automaticSubtitles: matchesSelectedTarget && automaticSubtitleTarget == child.ratingKey
                                         )
                                     }
                                 } label: {
@@ -1376,7 +1385,8 @@ struct PlexDetailSheet: View {
                 activeSeasonTitle = nil
                 selectedAudioId = nil
                 selectedSubId = nil
-                initializedTargetKey = ""
+                initializedTargetKey = \"\"
+                automaticSubtitleTarget = nil
             }
             .onChange(of: playableTarget?.ratingKey) { _, _ in
                 syncStreamSelection(target: playableTarget)
@@ -1387,6 +1397,7 @@ struct PlexDetailSheet: View {
     private func syncStreamSelection(target: PlexMediaItem?) {
         guard let target, target.ratingKey != initializedTargetKey else { return }
         initializedTargetKey = target.ratingKey
+        automaticSubtitleTarget = nil
         let streams = target.primaryPart?.streams ?? []
         let audio = streams.filter { $0.isAudio }
         let subs = streams.filter { $0.isSubtitle }

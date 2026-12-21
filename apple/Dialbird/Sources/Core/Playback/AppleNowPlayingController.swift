@@ -67,12 +67,11 @@ extension ApplePlaybackEngine {
 
         handlesLock.lock()
         let allHandles = Array(handles.values)
-        let primary = handles[0]
         handlesLock.unlock()
 
         if reason == .oldDeviceUnavailable {
             // Pause playback when headphones / AirPods / Bluetooth audio disconnect (Apple HIG).
-            primary?.pause()
+            allHandles.forEach { $0.pause() }
         }
 
         let isHdmi = AppleMpvOptionBuilder.isHdmiRouteActive()

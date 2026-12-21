@@ -150,12 +150,15 @@ extension SettingsView {
                     }
 
                     if diag.isRunning {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ProgressView(value: Double(diag.elapsedSec), total: Double(max(1, diag.totalDurationSec)))
-                                .tint(theme.accent)
-                            Text(model.loc("settings_diagnostics_30s_progress", Int64(diag.elapsedSec), Int64(diag.totalDurationSec)))
-                                .font(DialbirdTheme.font(12))
-                                .foregroundStyle(theme.textMuted)
+                        TimelineView(.periodic(from: .now, by: 1)) { _ in
+                            let progress = ApplePlaybackState.shared.diagnostics(store: model.store)
+                            VStack(alignment: .leading, spacing: 4) {
+                                ProgressView(value: Double(progress.elapsedSec), total: Double(max(1, progress.totalDurationSec)))
+                                    .tint(theme.accent)
+                                Text(model.loc("settings_diagnostics_30s_progress", Int64(progress.elapsedSec), Int64(progress.totalDurationSec)))
+                                    .font(DialbirdTheme.font(12))
+                                    .foregroundStyle(theme.textMuted)
+                            }
                         }
                     } else if let report = diag.report {
                         VStack(alignment: .leading, spacing: 4) {
