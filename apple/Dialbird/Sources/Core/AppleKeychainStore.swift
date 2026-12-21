@@ -95,7 +95,18 @@ final class AppleKeychainStore: NSObject, AppleKeychainStringStore, @unchecked S
         }
     }
 
-    func writeString(_ value: String, forKey key: String) throws {
+    func readCredential(key: String) -> AppleCredentialRead {
+        switch readStringResult(forKey: key) {
+        case let .found(text):
+            return AppleCredentialRead(value: text, failed: false)
+        case .notFound:
+            return AppleCredentialRead(value: nil, failed: false)
+        case .failure:
+            return AppleCredentialRead(value: nil, failed: true)
+        }
+    }
+
+    func writeString(_ value: String, forKey key: String, replaceCorrupt: Bool = true) throws {
         lock.lock()
         defer { lock.unlock() }
         let encoded = Data(value.utf8)
@@ -125,6 +136,10 @@ final class AppleKeychainStore: NSObject, AppleKeychainStringStore, @unchecked S
             // Only replace the item when Keychain reports actual decode/data corruption.
             if Self.isCorruptionStatus(status) {
                 corruptionDetected = true
+                // Checked edits cannot risk deleting the old credential before a failed add.
+                guard replaceCorrupt else {
+                    throw AppleKeychainError.unexpectedStatus(operation: "update", status: status)
+                }
                 let delStatus = SecItemDelete(findQuery as CFDictionary)
                 if delStatus != errSecSuccess && delStatus != errSecItemNotFound {
                     throw AppleKeychainError.unexpectedStatus(operation: "delete_corrupt", status: delStatus)
@@ -156,15 +171,25 @@ final class AppleKeychainStore: NSObject, AppleKeychainStringStore, @unchecked S
     }
 
     func setString(key: String, value: String?) {
+        _ = applyChange(key: key, value: value, replaceCorrupt: true)
+    }
+
+    func updateCredential(key: String, value: String?) -> Bool {
+        applyChange(key: key, value: value, replaceCorrupt: false)
+    }
+
+    private func applyChange(key: String, value: String?, replaceCorrupt: Bool) -> Bool {
         do {
             if let value {
-                try writeString(value, forKey: key)
+                try writeString(value, forKey: key, replaceCorrupt: replaceCorrupt)
             } else {
                 try deleteValue(forKey: key)
             }
+            return true
         } catch {
             let desc = error.localizedDescription
             Self.logger.error("Keychain \(value == nil ? "delete" : "write", privacy: .public) failed for key=\(key, privacy: .private): \(desc, privacy: .public)")
+            return false
         }
     }
 

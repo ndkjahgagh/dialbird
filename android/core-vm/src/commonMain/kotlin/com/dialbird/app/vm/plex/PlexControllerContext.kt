@@ -322,9 +322,12 @@ internal class PlexControllerContext(
                     activeHomeUserTitle = "",
                     homeSessionLocked = true,
                 )
-                runCatching { secretStore.setPlexConfig(next) }
-                host.refreshActiveConfiguredSecrets()
-                plexCredentialGen.incrementAndGet()
+                runCatching { secretStore.setPlexConfig(next) }.onSuccess {
+                    host.refreshActiveConfiguredSecrets()
+                    plexCredentialGen.incrementAndGet()
+                }.onFailure {
+                    withContext(mainImmediate) { showToast(str(VmStringKey.ERR_SOURCE_CHANGE_FAILED)) }
+                }
                 next
             } else {
                 current ?: cfg

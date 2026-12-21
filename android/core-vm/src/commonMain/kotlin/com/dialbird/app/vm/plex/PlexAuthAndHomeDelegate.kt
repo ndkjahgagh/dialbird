@@ -9,6 +9,7 @@ import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
+import com.dialbird.app.data.config.PlexSecretStore
 import com.dialbird.app.data.config.PlexSmbPathMapping
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.UserProfileEntity
@@ -34,6 +35,12 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.time.Instant
 
+/** The playback getter must remain non-throwing across Swift. Mutations need to
+ * distinguish an unavailable credential from a genuinely new connection. */
+internal interface CheckedPlexSecretStore : PlexSecretStore {
+    fun readPlexConfigOrNull(): PlexConfig?
+}
+
 /**
  * Handles Plex OAuth PIN sign-in, Home user switching & PIN locking, Dialbird profile rebinding,
  * manual server/SMB configuration, serialized `mutatePlexConfig`, and account disconnect.
@@ -53,6 +60,31 @@ internal class PlexAuthAndHomeDelegate(
     private var rosterRequestSession: Long? = null
     private var rosterJob: Job? = null
     private var rosterRequestGen: Long = 0L
+
+    private suspend fun readCredentials(pinAttempt: Long? = null): PlexConfig? {
+        val store = ctx.secretStore
+        val config = runSuspendCatching {
+            if (store is CheckedPlexSecretStore) store.readPlexConfigOrNull() else store.getPlexConfig()
+        }.getOrNull()
+        if (config == null) reportCredentialFailure(pinAttempt)
+        return config
+    }
+
+    private suspend fun saveCredentials(config: PlexConfig, pinAttempt: Long? = null): Boolean {
+        val saved = runSuspendCatching { ctx.secretStore.setPlexConfig(config) }.isSuccess
+        if (!saved) reportCredentialFailure(pinAttempt)
+        return saved
+    }
+
+    private suspend fun reportCredentialFailure(pinAttempt: Long? = null) = withContext(ctx.mainImmediate) {
+        if (pinAttempt != null && ctx.plexAuthAttemptGen.get() != pinAttempt) return@withContext
+        val message = ctx.str(VmStringKey.ERR_SOURCE_CHANGE_FAILED)
+        ctx.ui.update { current ->
+            val plex = current.plex.copy(errorMessage = message)
+            current.copy(plex = if (pinAttempt == null) plex else plex.copy(isSigningIn = false, pinCode = "", pinId = 0L))
+        }
+        ctx.showToast(message)
+    }
 
     fun cancelAllJobs() {
         pinAuthJob?.cancel()
@@ -97,12 +129,12 @@ internal class PlexAuthAndHomeDelegate(
         val expectedSession = ctx.plexSessionGen.get()
         val profile = ctx.ui.value.activeProfile
         val (cfg, smartRules) = withContext(ctx.ioDispatcher) {
-            val loadedCfg = runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
+            val loadedCfg = readCredentials() ?: return@withContext null
             val rules = runSuspendCatching {
                 ctx.db.plexDownloadRuleDao().getForProfile(profile.id)
             }.getOrDefault(emptyList())
             loadedCfg to rules
-        }
+        } ?: return
         val sessionValid = withContext(ctx.mainImmediate) {
             val state = ctx.ui.value
             if (!ctx.isPlexModuleEnabled(state) || ctx.plexCredentialGen.get() != expectedCredGen ||
@@ -110,7 +142,7 @@ internal class PlexAuthAndHomeDelegate(
             ) {
                 return@withContext null
             }
-            val initialPlex = ctx.plexConfigToStartupUiState(cfg, state.plex).copy(smartRules = smartRules)
+            val initialPlex = ctx.plexConfigToStartupUiState(cfg, state.plex).copy(smartRules = smartRules, errorMessage = null)
             val needsLock = initialPlex.homeSessionLocked
             ctx.ui.update { cur ->
                 val loaded = cur.copy(plex = initialPlex)
@@ -163,9 +195,7 @@ internal class PlexAuthAndHomeDelegate(
             )
         }
         pinAuthJob = ctx.scope.launch {
-            val existingCfg = withContext(ctx.ioDispatcher) {
-                runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
-            }
+            val existingCfg = withContext(ctx.ioDispatcher) { readCredentials(attemptGen) } ?: return@launch
             val clientId = existingCfg.clientIdentifier.ifBlank { PlexClient.generateClientIdentifier() }
             val plexClient = ctx.getOrCreateClient()
             val pinRes = withContext(ctx.ioDispatcher) {
@@ -329,7 +359,7 @@ internal class PlexAuthAndHomeDelegate(
                             ) {
                                 return@withLock null
                             }
-                            val prev = runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
+                            val prev = readCredentials(attemptGen) ?: return@withLock null
                             val oauthResetSmb = prev.isConfigured && (
                                 prev.accountToken.trim() != polled.authToken.trim() ||
                                     (prev.serverMachineId.isNotBlank() && !prev.serverMachineId.equals(primaryServer.clientIdentifier, ignoreCase = true))
@@ -363,7 +393,7 @@ internal class PlexAuthAndHomeDelegate(
                                 smbDomain = if (oauthResetSmb) "" else prev.smbDomain,
                                 smbAllowUnencryptedSmb2Fallback = if (oauthResetSmb) false else prev.smbAllowUnencryptedSmb2Fallback,
                             )
-                            ctx.secretStore.setPlexConfig(updated)
+                            if (!saveCredentials(updated, attemptGen)) return@withLock null
                             ctx.host.refreshActiveConfiguredSecrets()
                             val committedCredGen = ctx.plexCredentialGen.incrementAndGet()
                             ctx.interactiveHomeSession = PlexControllerContext.InteractiveHomeSession(
@@ -490,7 +520,7 @@ internal class PlexAuthAndHomeDelegate(
                 val cfg = if (users.isNotEmpty() && ctx.plexSessionGen.get() == sessionGen) {
                     withContext(NonCancellable + ctx.ioDispatcher) {
                         ctx.configMutex.withLock {
-                            val latest = runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
+                            val latest = readCredentials() ?: return@withLock null
                             if (latest.isConfigured) {
                                 val owner = latest.ownerUserUuid.trim()
                                 val singleUser = users.singleOrNull()
@@ -502,9 +532,8 @@ internal class PlexAuthAndHomeDelegate(
                                     latest.homeUserTokens.keys.all { it.equals(owner, ignoreCase = true) }
                                 ) owner else ""
                                 if (latest.verifiedSingleUnprotectedOwnerUuid != verifiedOwner) {
-                                    latest.copy(verifiedSingleUnprotectedOwnerUuid = verifiedOwner).also {
-                                        runCatching { ctx.secretStore.setPlexConfig(it) }
-                                    }
+                                    val updated = latest.copy(verifiedSingleUnprotectedOwnerUuid = verifiedOwner)
+                                    if (saveCredentials(updated)) updated else latest
                                 } else {
                                     latest
                                 }
@@ -516,7 +545,7 @@ internal class PlexAuthAndHomeDelegate(
                 } else {
                     withContext(ctx.ioDispatcher) { runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig()) }
                 }
-                if (!ctx.isPlexModuleEnabled() || ctx.plexSessionGen.get() != sessionGen) return@launch
+                if (cfg == null || !ctx.isPlexModuleEnabled() || ctx.plexSessionGen.get() != sessionGen) return@launch
                 var reevaluateProfile: UserProfileEntity? = null
                 withContext(ctx.mainImmediate) {
                     ctx.ui.update { cur ->
@@ -612,7 +641,7 @@ internal class PlexAuthAndHomeDelegate(
         val (savedCfg, committedSession) = try {
             val switchRes = withContext(ctx.ioDispatcher) {
                 runSuspendCatching {
-                    val cfg = ctx.secretStore.getPlexConfig()
+                    val cfg = readCredentials() ?: return@runSuspendCatching null
                     if (!cfg.isConfigured) throw IllegalStateException(ctx.str(VmStringKey.PLEX_NOT_CONNECTED))
                     val (switchedUser, userToken) = plexClient.switchHomeUser(
                         accountToken = cfg.accountToken,
@@ -631,7 +660,7 @@ internal class PlexAuthAndHomeDelegate(
                         if (ctx.plexSessionGen.get() != sessionGen || !ctx.isPlexModuleEnabled() || !switchAllowed()) {
                             return@withLock null
                         }
-                        val latest = ctx.secretStore.getPlexConfig()
+                        val latest = readCredentials() ?: return@withLock null
                         val resolvedOwner = if (switchedUser.admin && latest.ownerUserUuid.isBlank()) switchedUser.uuid else latest.ownerUserUuid
                         val updatedTokens = latest.homeUserTokens + (switchedUser.uuid to userToken)
                         val clearVerifiedOwner = !switchedUser.uuid.equals(resolvedOwner.trim(), ignoreCase = true) ||
@@ -648,7 +677,7 @@ internal class PlexAuthAndHomeDelegate(
                             verifiedSingleUnprotectedOwnerUuid = if (clearVerifiedOwner) "" else latest.verifiedSingleUnprotectedOwnerUuid,
                             homeSessionLocked = false,
                         )
-                        ctx.secretStore.setPlexConfig(next)
+                        if (!saveCredentials(next)) return@withLock null
                         ctx.host.refreshActiveConfiguredSecrets()
                         ctx.plexCredentialGen.incrementAndGet()
                         val committed = ctx.plexSessionGen.incrementAndGet()
@@ -752,9 +781,7 @@ internal class PlexAuthAndHomeDelegate(
                 )
             }
         }
-        val cfg = withContext(ctx.ioDispatcher) {
-            runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
-        }
+        val cfg = withContext(ctx.ioDispatcher) { readCredentials() } ?: return
         if (!cfg.isConfigured || isProfileSwitchSuperseded()) return
 
         val targetHomeUuid = next.plexHomeUserUuid?.trim()?.takeIf { it.isNotEmpty() }
@@ -831,7 +858,7 @@ internal class PlexAuthAndHomeDelegate(
             val restoredResult = withContext(NonCancellable + ctx.ioDispatcher) {
                 ctx.configMutex.withLock {
                     if (isProfileSwitchSuperseded()) return@withLock null
-                    val latest = ctx.secretStore.getPlexConfig()
+                    val latest = readCredentials() ?: return@withLock null
                     val cleanOwnerUuid = latest.ownerUserUuid.trim()
                     val latestActive = latest.activeHomeUserUuid.trim()
                     val nextCfg = if (cleanOwnerUuid.isNotEmpty() &&
@@ -842,7 +869,7 @@ internal class PlexAuthAndHomeDelegate(
                             activeHomeUserTitle = latest.activeHomeUserTitle.ifBlank { latest.username },
                             homeSessionLocked = false,
                         ).also {
-                            ctx.secretStore.setPlexConfig(it)
+                            if (!saveCredentials(it)) return@withLock null
                             ctx.host.refreshActiveConfiguredSecrets()
                             ctx.plexCredentialGen.incrementAndGet()
                         }
@@ -922,14 +949,22 @@ internal class PlexAuthAndHomeDelegate(
         val clearedResult = withContext(NonCancellable + ctx.ioDispatcher) {
             ctx.configMutex.withLock {
                 if (isProfileSwitchSuperseded()) return@withLock null
-                val latest = ctx.secretStore.getPlexConfig()
+                val latest = readCredentials() ?: return@withLock null
                 val nextCleared = latest.copy(
                     activeHomeUserUuid = "",
                     activeHomeUserTitle = "",
                     homeSessionLocked = shouldLockUnbound,
                 )
                 if (nextCleared != latest) {
-                    ctx.secretStore.setPlexConfig(nextCleared)
+                    if (!saveCredentials(nextCleared)) {
+                        // A profile change must still revoke the previous user's access.
+                        ctx.plexSessionGen.incrementAndGet()
+                        withContext(ctx.mainImmediate) {
+                            ctx.platform.clearPlexArtworkAuth()
+                            ctx.ui.update { with(ctx) { it.lockPlexHome() } }
+                        }
+                        return@withLock null
+                    }
                     ctx.host.refreshActiveConfiguredSecrets()
                     ctx.plexCredentialGen.incrementAndGet()
                 }
@@ -992,7 +1027,7 @@ internal class PlexAuthAndHomeDelegate(
                         if (isProfileSwitchSuperseded() || ctx.plexSessionGen.get() != expectedSessionGen) {
                             return@withLock null
                         }
-                        val latest = ctx.secretStore.getPlexConfig()
+                        val latest = readCredentials() ?: return@withLock null
                         val matchedTitle = ctx.ui.value.plex.homeUsers
                             .firstOrNull { it.uuid.equals(targetHomeUuid, ignoreCase = true) }
                             ?.title
@@ -1005,7 +1040,7 @@ internal class PlexAuthAndHomeDelegate(
                             activeHomeUserTitle = matchedTitle.ifBlank { latest.activeHomeUserTitle },
                             homeSessionLocked = false,
                         )
-                        ctx.secretStore.setPlexConfig(nextCfg)
+                        if (!saveCredentials(nextCfg)) return@withLock null
                         ctx.host.refreshActiveConfiguredSecrets()
                         ctx.plexCredentialGen.incrementAndGet()
                         ctx.plexSessionGen.incrementAndGet()
@@ -1100,9 +1135,7 @@ internal class PlexAuthAndHomeDelegate(
         )
         // M87: When already configured and the change would reset identity/routes, verify reachability AND
         // token authentication BEFORE overwriting the working Plex configuration and SMB credentials.
-        val preCheckPrev = withContext(ctx.ioDispatcher) {
-            runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
-        }
+        val preCheckPrev = withContext(ctx.ioDispatcher) { readCredentials() } ?: return false
         if (preCheckPrev.isConfigured) {
             val preTokenChanged = cleanToken != preCheckPrev.accountToken.trim() &&
                 (preCheckPrev.serverAccessToken.trim().isEmpty() || cleanToken != preCheckPrev.serverAccessToken.trim())
@@ -1140,8 +1173,11 @@ internal class PlexAuthAndHomeDelegate(
         }
         val saveResult = withContext(NonCancellable + ctx.ioDispatcher) {
             ctx.configMutex.withLock {
-                if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@withLock null
-                val prev = runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
+                if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+                    withContext(ctx.mainImmediate) { ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED)) }
+                    return@withLock null
+                }
+                val prev = readCredentials() ?: return@withLock null
                 val clientId = prev.clientIdentifier.ifBlank { PlexClient.generateClientIdentifier() }
                 val prevAcctTok = prev.accountToken.trim()
                 val prevSrvTok = prev.serverAccessToken.trim()
@@ -1207,7 +1243,7 @@ internal class PlexAuthAndHomeDelegate(
                     smbDomain = if (clearSmbCredsAndMappings) "" else prev.smbDomain,
                     smbAllowUnencryptedSmb2Fallback = if (clearSmbCredsAndMappings) false else prev.smbAllowUnencryptedSmb2Fallback,
                 )
-                ctx.secretStore.setPlexConfig(updated)
+                if (!saveCredentials(updated)) return@withLock null
                 ctx.host.refreshActiveConfiguredSecrets()
                 ctx.plexCredentialGen.incrementAndGet()
                 // P1-22: preserve interactiveHomeSession generation when identity/routes did not reset; clear on reset.
@@ -1220,10 +1256,7 @@ internal class PlexAuthAndHomeDelegate(
                 ctx.interactiveHomeSession = preservedSession?.copy(generation = newGen)
                 updated to resetIdentityAndRoutes
             }
-        } ?: run {
-            ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
-            return false
-        }
+        } ?: return false
         val (savedCfg, resetIdentityAndRoutes) = saveResult
         plexClient.clearCache()
         if (resetIdentityAndRoutes) {
@@ -1285,22 +1318,10 @@ internal class PlexAuthAndHomeDelegate(
                 if (requireMutationAllowed && ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
                     return@withLock null
                 }
-                val cur = try {
-                    ctx.secretStore.getPlexConfig()
-                } catch (c: CancellationException) {
-                    throw c
-                } catch (_: Throwable) {
-                    return@withLock null
-                }
+                val cur = readCredentials() ?: return@withLock null
                 val next = transform(cur)
                 if (next != cur) {
-                    try {
-                        ctx.secretStore.setPlexConfig(next)
-                    } catch (c: CancellationException) {
-                        throw c
-                    } catch (_: Throwable) {
-                        return@withLock null
-                    }
+                    if (!saveCredentials(next)) return@withLock null
                     if (refreshSecrets) {
                         ctx.host.refreshActiveConfiguredSecrets()
                     }
@@ -1515,8 +1536,8 @@ internal class PlexAuthAndHomeDelegate(
                     ) {
                         return@withLock Result.success(null)
                     }
-                    val cur = runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
-                    runCatching { ctx.secretStore.clearPlexConfig() }
+                    val cur = readCredentials() ?: return@withLock Result.success(null)
+                    runSuspendCatching { ctx.secretStore.clearPlexConfig() }
                         .map { cur }
                         .also { res ->
                             if (res.isSuccess) {
@@ -1530,9 +1551,7 @@ internal class PlexAuthAndHomeDelegate(
                 }
             }
             val prevCfg = clearOutcome.getOrElse {
-                withContext(ctx.mainImmediate) {
-                    ctx.showToast(ctx.str(VmStringKey.ERR_SOURCE_CHANGE_FAILED))
-                }
+                reportCredentialFailure()
                 return@launch
             } ?: return@launch
 

@@ -92,6 +92,7 @@ import com.dialbird.app.vm.core.VmAtomicReference
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import com.dialbird.app.vm.core.platformOsBootCount
 import com.dialbird.app.vm.core.platformOsElapsedRealtimeMs
+import com.dialbird.app.vm.plex.CheckedPlexSecretStore
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
@@ -133,10 +134,15 @@ import platform.Foundation.numberWithLongLong
 import platform.Foundation.stringWithContentsOfFile
 import platform.Foundation.writeToFile
 
+/** Only an error-free null means that the item is absent. Never print a credential. */
+class AppleCredentialRead(val value: String?, val failed: Boolean)
+
 /** Swift Keychain-backed key/value store bridged to KMP [AppleSecretStore]. */
 interface AppleKeychainStringStore {
     fun getString(key: String): String?
     fun setString(key: String, value: String?)
+    fun readCredential(key: String): AppleCredentialRead
+    fun updateCredential(key: String, value: String?): Boolean
     fun allKeys(): List<String>
     fun consumeCorruptionFlag(): Boolean
 }
@@ -317,9 +323,9 @@ class AppleUserDefaultsPreferencesStore(
 }
 
 /** Fail-closed Apple Keychain-backed credential store for playlist secrets, SMB DVR, Jellyfin, Plex, TMDB, and User Sync. */
-class AppleSecretStore(
+internal class AppleSecretStore(
     private val keychain: AppleKeychainStringStore,
-) : SourceSecretProvider, SmbDvrSecretStore, JellyfinSecretStore, PlexSecretStore, TmdbSecretStore, UserSyncSecretStore {
+) : SourceSecretProvider, SmbDvrSecretStore, JellyfinSecretStore, CheckedPlexSecretStore, TmdbSecretStore, UserSyncSecretStore {
     private val lock = SynchronizedObject()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -433,21 +439,44 @@ class AppleSecretStore(
     }
 
     private var cachedPlexConfig: PlexConfig? = null
+    private var plexReadFailed = false
 
-    override fun getPlexConfig(): PlexConfig = synchronized(lock) {
-        cachedPlexConfig?.let { return@synchronized it }
-        val raw = keychain.getString(PLEX_KEY) ?: return@synchronized PlexConfig().also { cachedPlexConfig = it }
-        runCatching { json.decodeFromString(PlexConfig.serializer(), raw) }.getOrDefault(PlexConfig())
-            .also { cachedPlexConfig = it }
+    private fun readPlexLocked(): PlexConfig? {
+        cachedPlexConfig?.let { return it }
+        val result = keychain.readCredential(PLEX_KEY)
+        if (result.failed) return null
+        val raw = result.value
+        val config = if (raw == null) PlexConfig() else runCatching {
+            json.decodeFromString(PlexConfig.serializer(), raw)
+        }.getOrNull() ?: return null
+        cachedPlexConfig = config
+        return config
     }
 
+    override fun readPlexConfigOrNull(): PlexConfig? = synchronized(lock) {
+        readPlexLocked().also { plexReadFailed = it == null }
+    }
+
+    // A caller may have prepared a change from the locked fallback. Require a
+    // successful fresh read before accepting edits, even if storage has recovered.
+    private fun requireReadablePlexItem() {
+        check(!plexReadFailed && readPlexLocked() != null) { "Plex credentials unavailable" }
+    }
+
+    // Swift playback callbacks require a non-throwing, non-null getter. Never cache
+    // this locked fallback or use it to prepare an edit.
+    override fun getPlexConfig(): PlexConfig = readPlexConfigOrNull() ?: PlexConfig(homeSessionLocked = true)
+
     override fun setPlexConfig(config: PlexConfig) = synchronized(lock) {
-        keychain.setString(PLEX_KEY, json.encodeToString(PlexConfig.serializer(), config))
+        requireReadablePlexItem()
+        val raw = json.encodeToString(PlexConfig.serializer(), config)
+        check(keychain.updateCredential(PLEX_KEY, raw)) { "Plex credential write failed" }
         cachedPlexConfig = config
     }
 
     override fun clearPlexConfig() = synchronized(lock) {
-        keychain.setString(PLEX_KEY, null)
+        requireReadablePlexItem()
+        check(keychain.updateCredential(PLEX_KEY, null)) { "Plex credential delete failed" }
         cachedPlexConfig = null
     }
 

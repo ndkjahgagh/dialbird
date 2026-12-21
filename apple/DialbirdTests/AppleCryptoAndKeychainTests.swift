@@ -271,6 +271,13 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
     func testApplePlexSecretStoreSerializationAndRedaction() throws {
         final class InMemoryTestKeychain: NSObject, AppleKeychainStringStore {
             private var storage: [String: String] = [:]
+            func readCredential(key: String) -> AppleCredentialRead {
+                AppleCredentialRead(value: storage[key], failed: false)
+            }
+            func updateCredential(key: String, value: String?) -> Bool {
+                setString(key: key, value: value)
+                return true
+            }
             func getString(key: String) -> String? { storage[key] }
             func setString(key: String, value: String?) {
                 if let value { storage[key] = value } else { storage.removeValue(forKey: key) }
@@ -563,6 +570,13 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
         final class RecordingTestKeychain: NSObject, AppleKeychainStringStore {
             var storage: [String: String] = [:]
             var writeCount = 0
+            func readCredential(key: String) -> AppleCredentialRead {
+                AppleCredentialRead(value: storage[key], failed: false)
+            }
+            func updateCredential(key: String, value: String?) -> Bool {
+                setString(key: key, value: value)
+                return true
+            }
             func getString(key: String) -> String? { storage[key] }
             func setString(key: String, value: String?) {
                 writeCount += 1

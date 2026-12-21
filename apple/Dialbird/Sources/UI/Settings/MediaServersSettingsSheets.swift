@@ -260,7 +260,7 @@ struct PlexSmbSettingsSheet: View {
 
         // M140: Await credential persistence before testing so the test never runs against stale keychain data.
         Task { @MainActor in
-            let savedCfg = (try? await model.store.updatePlexSmbCredentialsAndGet(
+            guard let savedCfg = try? await model.store.updatePlexSmbCredentialsAndGet(
                 allowSmbDirectPath: allowDirectSnap,
                 smbHostOverride: hostOverrideSnap,
                 smbUsername: usernameSnap,
@@ -268,7 +268,12 @@ struct PlexSmbSettingsSheet: View {
                 keepExistingPassword: keepExisting,
                 smbDomain: domainSnap,
                 smbAllowUnencryptedSmb2Fallback: allowUnencryptedSnap
-            )) ?? model.store.plexSecretStore.getPlexConfig()
+            ) else {
+                isTesting = false
+                testSucceeded = false
+                testResultMessage = model.loc("err_source_change_failed")
+                return
+            }
             guard !shareToTest.isEmpty else {
                 isTesting = false
                 testSucceeded = true

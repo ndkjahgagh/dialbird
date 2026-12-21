@@ -5,6 +5,7 @@ import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ModulePreferenceKeys
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.data.config.PlexSecretStore
 import com.dialbird.app.data.config.PlexSmbPathMapping
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.UserProfileEntity
@@ -20,6 +21,7 @@ import com.dialbird.app.plex.PlexExternalSubtitle
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.vm.core.PlexPlatform
 import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.plex.CheckedPlexSecretStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -89,6 +91,7 @@ class Wave3BRemediationTest {
 
     private fun withTestStore(
         secretStore: InMemorySecretStore = InMemorySecretStore(),
+        plexSecrets: PlexSecretStore = secretStore,
         httpClient: IptvHttpClient = IptvHttpClient(OkHttpClient()),
         plexPlatform: PlexPlatform = RecordingPlexPlatform(),
         autoStartStartupLoads: Boolean = false,
@@ -107,7 +110,7 @@ class Wave3BRemediationTest {
             parentScope = scope,
             prefs = prefs,
             secretStore = secretStore,
-            plexSecretStore = secretStore,
+            plexSecretStore = plexSecrets,
             jellyfinSecretStore = secretStore,
             dbProvider = { db },
             playbackEngine = NoOpPlaybackEngine(),
@@ -273,6 +276,56 @@ class Wave3BRemediationTest {
                 store.uiState.first { it.plex.homeUsersHydrated && !it.plex.homeSessionLocked }
             }
             assertEquals("owner-1", secretsUnverified.getPlexConfig().verifiedSingleUnprotectedOwnerUuid)
+        }
+    }
+
+    @Test
+    fun f109_failedCredentialOperationsKeepTheConnectionAndReportAnError() {
+        val original = PlexConfig(enabled = true, accountToken = "original", serverName = "Original", smbUsername = "saved")
+        val credentials = object : CheckedPlexSecretStore {
+            var readable = false
+            var writeAttempts = 0
+            var deleteAttempts = 0
+            override fun getPlexConfig() = readPlexConfigOrNull() ?: PlexConfig(homeSessionLocked = true)
+            override fun readPlexConfigOrNull() = original.takeIf { readable }
+            override fun setPlexConfig(config: PlexConfig) {
+                writeAttempts++
+                error("Write rejected")
+            }
+            override fun clearPlexConfig() {
+                deleteAttempts++
+                error("Delete rejected")
+            }
+        }
+        val platform = RecordingPlexPlatform()
+        withTestStore(plexSecrets = credentials, plexPlatform = platform) { store, _ ->
+            store.uiStateAccess.update { state ->
+                state.copy(
+                    enabledModules = state.enabledModules.copy(plex = true),
+                    plex = state.plex.copy(isConfigured = true, serverName = "Original", smbUsername = "saved"),
+                )
+            }
+            val before = store.uiStateAccess.value.plex
+            store.plexController.initializeFromStore()
+            assertNotNull(store.uiStateAccess.value.plex.errorMessage)
+            assertEquals(before, store.uiStateAccess.value.plex.copy(errorMessage = null))
+            assertNull(store.updatePlexSmbCredentialsAndGet(true, smbUsername = "new"))
+            assertEquals(0, credentials.writeAttempts)
+
+            credentials.readable = true
+            store.uiStateAccess.update { it.copy(plex = before) }
+            assertNull(store.updatePlexSmbCredentialsAndGet(true, smbUsername = "new"))
+            assertEquals(1, credentials.writeAttempts)
+            assertNotNull(store.uiStateAccess.value.plex.errorMessage)
+            assertEquals(before, store.uiStateAccess.value.plex.copy(errorMessage = null))
+
+            store.uiStateAccess.update { it.copy(plex = before) }
+            platform.watchNextCalls.clear()
+            store.disconnectPlex()
+            val after = withTimeout(5_000) { store.uiState.first { it.plex.errorMessage != null } }
+            assertEquals(1, credentials.deleteAttempts)
+            assertEquals(before, after.plex.copy(errorMessage = null))
+            assertTrue(platform.watchNextCalls.isEmpty())
         }
     }
 
