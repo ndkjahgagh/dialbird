@@ -30,8 +30,9 @@ class WindowsSavedRecordingPlayerTest {
             ?.takeIf { it.isFile }
             ?: File("windows/.tools/test-media/test_1080p60_ch1.ts").takeIf { it.isFile }
             ?: File("../windows/.tools/test-media/test_1080p60_ch1.ts").takeIf { it.isFile }
-        assumeTrue("Test TS media available", mediaFile != null)
-        val stagedMediaFile = File(paths.recordingsDir, mediaFile!!.name).also {
+            ?: File(requireNotNull(System.getProperty("dialbird.testMedia.ts")))
+        check(mediaFile.isFile) { "Missing saved recording fixture: $mediaFile" }
+        val stagedMediaFile = File(paths.recordingsDir, mediaFile.name).also {
             mediaFile.copyTo(it, overwrite = true)
         }
 

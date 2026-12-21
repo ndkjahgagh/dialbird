@@ -48,7 +48,7 @@ class LibMpvPlaybackEngineIntegrationTest {
         }
     }
 
-    private fun resolveTestMediaFiles(tempDir: File): List<File> {
+    private fun resolveTestMediaFiles(): List<File> {
         val mediaDir = System.getProperty("dialbird.testMedia.dir")?.let(::File)
             ?: File("windows/.tools/test-media").takeIf { it.isDirectory }
             ?: File("../windows/.tools/test-media").takeIf { it.isDirectory }
@@ -58,42 +58,9 @@ class LibMpvPlaybackEngineIntegrationTest {
             }
             if (found.size == 4) return found
         }
-        // Fallback: look for cached FFmpeg next to mpv tool dir or synthesize short testsrc clip if absent.
-        val mpvDir = LibMpvNative.findLibMpvDirectory()
-        fun findFfmpegExe(baseDir: File): File? {
-            val ffmpegRoot = File(baseDir, "ffmpeg")
-            if (!ffmpegRoot.isDirectory) return null
-            val preferred = File(ffmpegRoot, "ffmpeg-n8.1.4-win64-lgpl-shared-8.1/bin/ffmpeg.exe")
-            if (preferred.isFile) return preferred
-            return ffmpegRoot.walkTopDown().maxDepth(4).firstOrNull {
-                it.isFile && it.name.equals("ffmpeg.exe", ignoreCase = true)
-            }
-        }
-        val ffmpeg = mpvDir?.parentFile?.let(::findFfmpegExe)
-            ?: File("windows/.tools").takeIf { it.isDirectory }?.let(::findFfmpegExe)
-            ?: File("../windows/.tools").takeIf { it.isDirectory }?.let(::findFfmpegExe)
-        require(ffmpeg != null) { "Neither test-media/*.ts nor cached ffmpeg.exe found" }
-        val clip = File(tempDir, "synth_720p.ts")
-        val proc = ProcessBuilder(
-            ffmpeg.absolutePath,
-            "-y", "-v", "error",
-            "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=30",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-            "-t", "6",
-            "-c:v", "mpeg2video", "-q:v", "5",
-            "-c:a", "mp2",
-            clip.absolutePath,
-        ).redirectErrorStream(true).start()
-        val output = proc.inputStream.use { it.bufferedReader().readText() }
-        val finished = proc.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)
-        if (!finished) {
-            proc.destroyForcibly()
-        }
-        val rc = if (finished) proc.exitValue() else -1
-        check(finished && rc == 0 && clip.isFile && clip.length() > 10_000L) {
-            "ffmpeg failed creating synthetic clip (finished=$finished rc=$rc): $output"
-        }
-        return listOf(clip, clip, clip, clip)
+        val demo = File(requireNotNull(System.getProperty("dialbird.testMedia.demo")))
+        check(demo.isFile && demo.length() > 10_000L) { "Missing bundled playback fixture: $demo" }
+        return List(4) { demo }
     }
 
     @Test
@@ -104,11 +71,11 @@ class LibMpvPlaybackEngineIntegrationTest {
         var engineRef: LibMpvPlaybackEngine? = null
         try {
             val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
-            val clips = resolveTestMediaFiles(paths.recordingsDir).mapIndexed { index, src ->
+            val clips = resolveTestMediaFiles().mapIndexed { index, src ->
                 if (src.canonicalFile.parentFile == paths.recordingsDir.canonicalFile) {
                     src
                 } else {
-                    File(paths.recordingsDir, "integ_clip_$index.ts").also { src.copyTo(it, overwrite = true) }
+                    File(paths.recordingsDir, "integ_clip_$index.${src.extension}").also { src.copyTo(it, overwrite = true) }
                 }
             }
             val engine = LibMpvPlaybackEngine(paths = paths).also { engineRef = it }

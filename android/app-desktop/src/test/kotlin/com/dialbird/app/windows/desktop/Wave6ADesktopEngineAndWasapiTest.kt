@@ -476,6 +476,7 @@ class Wave6ADesktopEngineAndWasapiTest {
             mpvRoot?.resolve("test-media/test_1080p60_ch1.ts"),
             File("windows/.tools/test-media/test_1080p60_ch1.ts"),
             File("../windows/.tools/test-media/test_1080p60_ch1.ts"),
+            System.getProperty("dialbird.testMedia.ts")?.let(::File),
         )
         return candidates.firstOrNull { it.isFile && it.length() > 1024L }
     }

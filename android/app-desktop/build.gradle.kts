@@ -1397,7 +1397,15 @@ tasks.withType<Test>().configureEach {
     resolveCachedMpvDir()?.let { dir ->
         systemProperty("dialbird.mpv.dir", dir.absolutePath)
     }
+    // The release runner provisions the pinned DLL on a clean checkout. Always
+    // supply real video without depending on a developer's FFmpeg installation.
+    val demo = rootProject.file("shared-ui/src/commonMain/composeResources/files/dialbird-demo.mp4")
+    val transportStream = rootProject.file("app/src/androidTest/assets/multiview-av.ts")
+    inputs.files(demo, transportStream)
+    systemProperty("dialbird.testMedia.demo", demo.absolutePath)
+    systemProperty("dialbird.testMedia.ts", transportStream.absolutePath)
     resolveCachedTestMediaDir()?.let { dir ->
+        inputs.files(dir.listFiles().orEmpty().filter { it.name.matches(Regex("test_1080p60_ch[1-4]\\.ts")) })
         systemProperty("dialbird.testMedia.dir", dir.absolutePath)
     }
 }
