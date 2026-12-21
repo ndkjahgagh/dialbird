@@ -146,6 +146,20 @@ class GuideRemediationPolicyTest {
                 ch.copy(streamRef = "https://fixture.invalid/live/u/p/8.ts"), future, emptyList(), listOf(serverRec),
             ),
         )
+        val duplicateName = serverRec.copy(id = 43L, channelId = 8)
+        assertEquals(
+            GuideProgramRecordingStatus.NONE,
+            findMatchingGuideRecordingStatus(ch, future, emptyList(), listOf(serverRec, duplicateName)),
+        )
+        val compact = ch.copy(
+            streamRef = "",
+            channelId = com.dialbird.app.data.mapping.SmartChannelMapper.makeDeterministicChannelId(ch.sourceId, "dsp:xc:7"),
+            title = "Renamed by viewer",
+        )
+        assertEquals(
+            GuideProgramRecordingStatus.RECORDING,
+            findMatchingGuideRecordingStatus(compact, future, emptyList(), listOf(serverRec, duplicateName)),
+        )
     }
 
     @Test

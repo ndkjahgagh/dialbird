@@ -257,9 +257,21 @@ internal fun findMatchingGuideRecordingStatus(
             Recording.SCHEDULED -> hasScheduled = true
         }
     }
+    if (dispatcharrRecordings.isEmpty()) {
+        return if (hasScheduled) GuideProgramRecordingStatus.SCHEDULED else GuideProgramRecordingStatus.NONE
+    }
     val sourceRows = dispatcharrRecordings.filter { it.sourceId == channel.sourceId }
-    val mappedId = com.dialbird.app.data.ingest.DispatcharrUrls.channelKeyFromStreamUrl(channel.streamRef)
-        ?.takeIf { it.startsWith("xc:") }?.removePrefix("xc:")?.toIntOrNull()
+    val streamKey = com.dialbird.app.data.ingest.DispatcharrUrls.channelKeyFromStreamUrl(channel.streamRef)
+    val mappedId = streamKey?.takeIf { it.startsWith("xc:") }?.removePrefix("xc:")?.toIntOrNull()
+        ?: if (streamKey == null && channel.channelId.startsWith("ch_")) {
+            // Compact guide rows may omit streamRef. Reproduce the ingest identity for
+            // recorded numeric streams before considering ambiguous display names.
+            sourceRows.asSequence().map { it.channelId }.distinct().firstOrNull { id ->
+                com.dialbird.app.data.mapping.SmartChannelMapper.makeDeterministicChannelId(
+                    channel.sourceId, "dsp:xc:$id",
+                ) == channel.channelId
+            }
+        } else null
     val sameNameId = if (mappedId == null) sourceRows.asSequence()
         .filter { it.channelName.isNotBlank() && it.channelName.trim().equals(channel.title.trim(), ignoreCase = true) }
         .map { it.channelId }.distinct().singleOrNull() else null
