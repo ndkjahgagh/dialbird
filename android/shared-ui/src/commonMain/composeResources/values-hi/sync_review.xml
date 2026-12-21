@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sync_review_title">सिंक करने से पहले प्रोफ़ाइल में बदलाव देखें</string>
+    <string name="sync_review_kids_off">%1$s के लिए किड्स मोड बंद करें।</string>
+    <string name="sync_review_pin">%1$s का पिन बदलें या हटाएँ।</string>
+    <string name="sync_review_scope">%1$s के लिए और चैनलों या देशों की अनुमति दें।</string>
+    <string name="sync_review_authorize">पुष्टि करने के लिए अभिभावक या एडमिन का पिन डालें।</string>
+    <string name="sync_review_setup">इन बदलावों की मंज़ूरी देने से पहले अभिभावक या एडमिन का पिन सेट करें।</string>
+</resources>

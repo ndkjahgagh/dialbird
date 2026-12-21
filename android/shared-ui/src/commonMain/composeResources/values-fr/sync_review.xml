@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sync_review_title">Vérifiez les modifications des profils avant la synchronisation</string>
+    <string name="sync_review_kids_off">Désactiver le mode Enfants pour %1$s.</string>
+    <string name="sync_review_pin">Modifier ou supprimer le code PIN de %1$s.</string>
+    <string name="sync_review_scope">Autoriser plus de chaînes ou de pays pour %1$s.</string>
+    <string name="sync_review_authorize">Saisissez le code PIN parental ou administrateur pour confirmer.</string>
+    <string name="sync_review_setup">Définissez un code PIN parental ou administrateur avant de valider ces modifications.</string>
+</resources>

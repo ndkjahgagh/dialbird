@@ -21,7 +21,7 @@ internal object ChannelIdRemapper {
         db.recentChannelDao().getAllAcrossProfiles(1000).forEach { ids.add(it.channelId) }
         db.channelPrefDao().getAll().forEach { pref ->
             ids.add(pref.channelId)
-            pref.backupChannelId?.takeIf { it.isNotEmpty() }?.let(ids::add)
+            ids.addAll(pref.effectiveBackupChannelIds())
         }
         db.reminderDao().getAll().forEach { if (it.channelId.isNotEmpty()) ids.add(it.channelId) }
         db.playbackProgressDao().getAllWithChannelId().forEach { it.channelId?.takeIf(String::isNotEmpty)?.let(ids::add) }
@@ -137,13 +137,20 @@ internal object ChannelIdRemapper {
             val targetId = nextId ?: pref.channelId
             val remappedBackup = pref.backupChannelId?.let { oldToNew[it] ?: it }
                 ?.takeIf { it.isNotEmpty() && it != targetId }
-            if (nextId != null || remappedBackup != pref.backupChannelId) {
+            val slots = pref.backupSlots()
+            val remappedSlots = slots.map { oldToNew[it] ?: it }.filterNot { it == targetId }.distinct()
+            if (nextId != null || remappedBackup != pref.backupChannelId || slots != remappedSlots) {
+                val candidate = pref.copy(
+                    channelId = targetId,
+                    backupChannelId = remappedBackup,
+                    backupChannelIdsJson = if (slots == remappedSlots) pref.backupChannelIdsJson
+                        else Json.encodeToString(remappedSlots),
+                )
                 if (nextId == null) {
                     // Surviving pref whose backupChannelId changed takes precedence over any remapped collision.
-                    prefsToUpsertById[targetId] = pref.copy(channelId = targetId, backupChannelId = remappedBackup)
+                    prefsToUpsertById[targetId] = candidate
                 } else if (targetId !in survivingExistingIds) {
                     val existing = prefsToUpsertById[targetId]
-                    val candidate = pref.copy(channelId = targetId, backupChannelId = remappedBackup)
                     // Deduplicate colliding targets deterministically (preferring non-default prefs).
                     if (existing == null || (existing.isDefault() && !candidate.isDefault())) {
                         prefsToUpsertById[targetId] = candidate

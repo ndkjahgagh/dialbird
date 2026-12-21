@@ -203,6 +203,15 @@ class WaveP32A1CoreDataTest {
             assertTrue(dbA.userProfileDao().getById("kids1")!!.isKidsProfile)
             assertEquals("""["Cartoons"]""", dbA.userProfileDao().getById("kids1")!!.allowedGroupsJson)
 
+            // Approval without the matching review must leave the local and remote copies untouched.
+            val repeated = repoA.syncNow(
+                configOverride = cfg, smbConfigOverride = smbCfg, deviceId = "dev-a",
+                localParentalProtected = true, allowParentalRelaxations = true,
+            ) as UserSyncResult.ParentalConfirmationRequired
+            assertTrue(repeated.reviewId != blocked.reviewId)
+            assertEquals(writesBeforeBlockedSync, transport.writeCount.get())
+            assertTrue(dbA.userProfileDao().getById("kids1")!!.isKidsProfile)
+
             // Explicit approval applies the change.
             val approved = repoA.syncNow(
                 configOverride = cfg,
@@ -210,6 +219,7 @@ class WaveP32A1CoreDataTest {
                 deviceId = "dev-a",
                 localParentalProtected = true,
                 allowParentalRelaxations = true,
+                displayedReviewId = repeated.reviewId,
             )
             assertTrue(approved is UserSyncResult.Success)
             assertFalse(dbA.userProfileDao().getById("kids1")!!.isKidsProfile)

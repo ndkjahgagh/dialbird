@@ -218,11 +218,16 @@ struct UserSyncSheet: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    if let err = status.lastSyncError, !err.isEmpty {
+                    if status.pendingParentalRelaxations.isEmpty, let err = status.lastSyncError, !err.isEmpty {
                         Text(err)
                             .font(.caption)
                             .foregroundStyle(.red)
                     }
+                }
+
+                if !status.pendingParentalRelaxations.isEmpty && !st.isProfileSelectionRequired && !st.isKidsModeRestricted {
+                    UserSyncProfileReview(status: status, busy: $busy)
+                        .id(status.pendingParentalReviewId)
                 }
 
                 Section {
@@ -249,6 +254,7 @@ struct UserSyncSheet: View {
                         }
                     }
                 }
+                .disabled(busy || status.isSyncing || status.isTesting)
             }
             .navigationTitle(model.loc("settings_user_sync_title"))
             .toolbar {
@@ -304,5 +310,75 @@ struct UserSyncSheet: View {
             }
             busy = false
         }
+    }
+}
+
+private struct UserSyncProfileReview: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
+    let status: UserSyncStatus
+    @Binding var busy: Bool
+    @State private var pin = ""
+    @State private var errorMessage = ""
+
+    var body: some View {
+        let st = model.uiState
+        let changes = status.pendingParentalRelaxations
+        let owner = ProfileController.Companion.shared.syncPinOwner(profiles: st.profiles, changes: changes)
+        let hasAdmin = st.parent.enabled || st.profiles.contains {
+            $0.id == UserProfileEntity.companion.DEFAULT_ID && !$0.isKidsProfile && !$0.pinHash.isEmpty
+        }
+        let knownChanges = changes.allSatisfy { AppleUserSyncBridge.reviewMessageKey(for: $0.kind) != nil }
+        let reviewId = status.pendingParentalReviewId
+
+        Section(model.loc("sync_review_title")) {
+            ForEach(changes.indices, id: \.self) { index in
+                let change = changes[index]
+                if let key = AppleUserSyncBridge.reviewMessageKey(for: change.kind) {
+                    Text(model.loc(key, change.profileName))
+                }
+            }
+            if knownChanges && (hasAdmin || owner != nil) {
+                if let owner {
+                    Text(model.loc("sync_review_owner", owner.name))
+                } else {
+                    Text(model.loc("sync_review_authorize"))
+                }
+                SecureField(model.loc("parental_pin_label"), text: $pin)
+                if !errorMessage.isEmpty {
+                    Text(errorMessage).foregroundStyle(.red)
+                }
+                Button(model.loc("common_confirm")) {
+                    guard !busy, AppleUserSyncBridge.canSubmitReview(pin: pin, reviewId: reviewId) else { return }
+                    let submitted = pin
+                    pin = ""
+                    errorMessage = ""
+                    busy = true
+                    Task {
+                        defer { busy = false }
+                        let result = await model.confirmPendingParentalRelaxationSync(authPin: submitted, reviewId: reviewId)
+                        if let failure = result as? UserSyncResult.Failed {
+                            errorMessage = failure.reason
+                        } else if result is UserSyncResult.NotConfigured {
+                            errorMessage = model.loc("settings_user_sync_not_configured")
+                        }
+                    }
+                }
+                .disabled(!AppleUserSyncBridge.canSubmitReview(pin: pin, reviewId: reviewId))
+            } else if knownChanges {
+                Text(model.loc("sync_review_setup"))
+            } else {
+                Text(model.loc("parental_access_required"))
+            }
+            Button(model.loc("common_dismiss")) {
+                pin = ""
+                model.dismissPendingParentalRelaxationSync()
+            }
+        }
+        .disabled(busy || status.isTesting || status.isSyncing)
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { pin = "" }
+        }
+        .onDisappear { pin = "" }
     }
 }

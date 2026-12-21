@@ -580,6 +580,10 @@ class SharedUiRemediationTest {
                                 onSaveSyncConfig = { _, _, _ -> true },
                                 onTestConnection = { testClicks++ },
                                 onSyncNow = { syncClicks++ },
+                                syncPinOwner = null,
+                                hasParentOrAdminPin = false,
+                                onConfirmProfileSync = { _, _ -> error("No profile changes pending") },
+                                onDismissProfileSync = {},
                                 onClearSync = {},
                             )
                         }
@@ -629,6 +633,10 @@ class SharedUiRemediationTest {
                                 },
                                 onTestConnection = {},
                                 onSyncNow = {},
+                                syncPinOwner = null,
+                                hasParentOrAdminPin = false,
+                                onConfirmProfileSync = { _, _ -> error("No profile changes pending") },
+                                onDismissProfileSync = {},
                                 onClearSync = {},
                             )
                         }

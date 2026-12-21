@@ -17,6 +17,8 @@ import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.PreferencesEditor
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.StartupCatalogCache
+import com.dialbird.app.data.config.SyncParentalRelaxation
+import com.dialbird.app.data.config.SyncParentalRelaxationKind
 import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
@@ -254,6 +256,8 @@ class ProfileController(
         if (activeProfile == next) return this
         return copy(
             activeProfile = next,
+            userSyncStatus = if (userSyncStatus.pendingParentalRelaxations.isEmpty()) userSyncStatus else
+                userSyncStatus.copy(pendingParentalRelaxations = emptyList(), pendingParentalReviewId = 0L, lastSyncError = null),
             // Publish no outgoing guide rows while the new profile's filters are being applied.
             allEnabledChannels = emptyList(),
             visibleChannels = emptyList(),
@@ -845,6 +849,38 @@ class ProfileController(
             ?.pinHash
             .orEmpty()
 
+    internal val profileSessionGeneration: Long get() = kidsLockGen.get()
+
+    /** A single adult may authorize their own change. Kids and multi-profile edits require a parent or admin. */
+    internal suspend fun syncApprovalError(pin: String?, changes: List<SyncParentalRelaxation>): String? =
+        pinVerifyMutex.withLock {
+            val profiles = withContext(ioDispatcher) { db.userProfileDao().getAll() }
+            withContext(defaultDispatcher) {
+                val state = ui.value
+                val denied = strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
+                if (changes.isEmpty() || state.isProfileSelectionRequired || state.isKidsModeRestricted ||
+                    parental.integrityFailed()
+                ) return@withContext denied
+                val parentEnabled = parental.rules().enabled
+                val admin = adminPinHashOf(profiles)
+                val target = syncPinOwner(profiles, changes)?.pinHash.orEmpty()
+                if (!parentEnabled && admin.isBlank() && target.isBlank()) return@withContext denied
+
+                // A locked parent must never fall through to the admin comparator or vice versa.
+                val wait = maxOf(
+                    if (parentEnabled) parental.lockoutRemainingSeconds() ?: 0 else 0,
+                    if (admin.isNotBlank() || target.isNotBlank()) checkProfilePinLockoutSeconds() ?: 0 else 0,
+                )
+                if (wait > 0) return@withContext formatTryAgainSeconds(wait)
+                if (pin.isNullOrBlank()) {
+                    // Unlocking Kids settings without a configured PIN is not proof of parent access.
+                    return@withContext if (parentEnabled && state.parent.enabled && state.parent.unlocked) null else denied
+                }
+                val outcome = verifyManageGate(pin, target, admin, allowTargetPin = target.isNotBlank())
+                if (outcome.ok) null else outcome.lockoutMessage ?: strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN)
+            }
+        }
+
     suspend fun unlockKidsSettings(pinInput: String?): Boolean {
         val cur = ui.value
         // The locked cold-start placeholder (D-17) never unlocks Kids settings: a profile must be picked first.
@@ -1214,6 +1250,17 @@ class ProfileController(
     }
 
     companion object {
+        fun syncPinOwner(
+            profiles: List<UserProfileEntity>,
+            changes: List<SyncParentalRelaxation>,
+        ): UserProfileEntity? {
+            val id = changes.firstOrNull()?.profileId ?: return null
+            if (changes.any { it.profileId != id || (it.kind != SyncParentalRelaxationKind.CHANGE_PROFILE_PIN &&
+                    it.kind != SyncParentalRelaxationKind.DELETE_PROTECTED_PROFILE) }
+            ) return null
+            return profiles.singleOrNull { it.id == id && !it.isKidsProfile && it.pinHash.isNotBlank() }
+        }
+
         const val PREF_ACTIVE_PROFILE_ID = "active_profile_id"
         const val PREF_ACTIVE_PROFILE_REQUIRES_PIN = "startup_cache_profile_requires_pin"
 

@@ -8,7 +8,6 @@ import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.SyncParentalRelaxation
-import com.dialbird.app.data.config.SyncParentalRelaxationKind
 import com.dialbird.app.data.config.UserSyncBackend
 import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.config.UserSyncRepository
@@ -63,7 +62,9 @@ class UserSyncController(
     },
     private val strings: Strings = KeyTokenStrings,
     private val deleteDownloadFile: (String) -> Boolean = { false },
-    private val verifyAdminOrParentPin: suspend (String?) -> Boolean = { ui.value.isParentPinVerified },
+    private val syncApprovalError: suspend (String?, List<SyncParentalRelaxation>) -> String? =
+        { _, _ -> strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) },
+    private val profileSessionGeneration: () -> Long = { 0L },
 ) : DomainController(parent) {
     private val syncMutex = Mutex()
     private val configMutex = Mutex()
@@ -406,23 +407,13 @@ class UserSyncController(
 
     suspend fun syncNowWithUserRemoteAsync(): UserSyncResult = withContext(ioDispatcher) { performUserSync() }
 
-    /**
-     * M09 (D-18): Explicitly confirms and applies pending incoming sync parental/Kids relaxations
-     * after parent/admin authorization (verified session or supplied [authPin]).
-     */
-    suspend fun confirmPendingParentalRelaxationSync(authPin: String? = null): UserSyncResult =
-        withContext(ioDispatcher) {
-            if (ui.value.userSyncStatus.pendingParentalRelaxations.isEmpty()) {
-                return@withContext performUserSync(allowParentalRelaxations = false)
-            }
-            if (!verifyAdminOrParentPin(authPin)) {
-                withContext(mainImmediate) {
-                    toasts.showToast(strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN))
-                }
-                return@withContext UserSyncResult.Failed(strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN))
-            }
-            performUserSync(allowParentalRelaxations = true)
-        }
+    /** Keep the displayed review identity across queued taps and concurrent sync attempts. */
+    suspend fun confirmPendingParentalRelaxationSync(
+        authPin: String? = null,
+        reviewId: Long = ui.value.userSyncStatus.pendingParentalReviewId,
+    ): UserSyncResult = withContext(ioDispatcher) {
+        performUserSync(reviewId, authPin)
+    }
 
     fun dismissPendingParentalRelaxationSync() {
         ui.update { cur ->
@@ -430,12 +421,14 @@ class UserSyncController(
             else cur.copy(
                 userSyncStatus = cur.userSyncStatus.copy(
                     pendingParentalRelaxations = emptyList(),
+                    pendingParentalReviewId = 0L,
+                    lastSyncError = null,
                 ),
             )
         }
     }
 
-    private suspend fun performUserSync(allowParentalRelaxations: Boolean = false): UserSyncResult = syncMutex.withLock {
+    private suspend fun performUserSync(reviewId: Long? = null, authPin: String? = null): UserSyncResult = syncMutex.withLock {
         val (startConfigGen, cfg) = configMutex.withLock {
             configGen.get() to runCatching { userSyncSecretStore.getUserSyncConfig() }.getOrDefault(UserSyncConfig())
         }
@@ -444,6 +437,30 @@ class UserSyncController(
                 publishConfigAndStatus(cfg, clearError = true)
             }
             return@withLock UserSyncResult.NotConfigured
+        }
+
+        val startState = ui.value
+        val session = profileSessionGeneration()
+        val reliesOnParentSession = authPin.isNullOrBlank()
+        fun isApprovalCurrent(): Boolean {
+            val state = ui.value
+            return reviewId != null && reviewId != 0L && state.userSyncStatus.pendingParentalReviewId == reviewId &&
+                state.userSyncStatus.pendingParentalRelaxations.isNotEmpty() && configGen.get() == startConfigGen &&
+                profileSessionGeneration() == session && state.activeProfile.id == startState.activeProfile.id &&
+                !state.isProfileSelectionRequired && !state.isKidsModeRestricted &&
+                (!reliesOnParentSession || (state.parent.enabled && state.parent.unlocked))
+        }
+        if (reviewId != null) {
+            val error = if (isApprovalCurrent()) {
+                syncApprovalError(authPin, startState.userSyncStatus.pendingParentalRelaxations)
+            } else {
+                strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
+            }
+            if (error != null || !isApprovalCurrent()) {
+                val reason = error ?: strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
+                withContext(mainImmediate) { toasts.showToast(reason) }
+                return@withLock UserSyncResult.Failed(reason)
+            }
         }
 
         val smbCfg = if (cfg.backend == UserSyncBackend.SMB_NAS) {
@@ -461,11 +478,8 @@ class UserSyncController(
             }
         }
 
-        val localParentalProtected = ui.value.parent.enabled || ui.value.profiles.any {
-            it.id == com.dialbird.app.data.db.UserProfileEntity.DEFAULT_ID &&
-                !it.isKidsProfile &&
-                it.pinHash.isNotBlank()
-        }
+        val localParentalProtected = startState.parent.enabled ||
+            startState.profiles.any { it.isKidsProfile || it.pinHash.isNotBlank() }
 
         val result = try {
             repository.syncNow(
@@ -473,7 +487,9 @@ class UserSyncController(
                 smbConfigOverride = smbCfg,
                 deviceId = deviceIdProvider(),
                 localParentalProtected = localParentalProtected,
-                allowParentalRelaxations = allowParentalRelaxations,
+                allowParentalRelaxations = reviewId != null,
+                displayedReviewId = reviewId,
+                isApprovalCurrent = ::isApprovalCurrent,
             )
         } catch (c: CancellationException) {
             withContext(NonCancellable + mainImmediate) {
@@ -558,6 +574,7 @@ class UserSyncController(
                                         testOk = null,
                                         testMessage = null,
                                         pendingParentalRelaxations = emptyList(),
+                                        pendingParentalReviewId = 0L,
                                     ),
                                 )
                                 updatedCfg != null -> cur.copy(
@@ -575,6 +592,7 @@ class UserSyncController(
                                         lastSyncSummary = if (sameRemote) summary else cur.userSyncStatus.lastSyncSummary,
                                         lastSyncError = null,
                                         pendingParentalRelaxations = emptyList(),
+                                        pendingParentalReviewId = 0L,
                                     ),
                                 )
                                 else -> cur.copy(
@@ -584,6 +602,7 @@ class UserSyncController(
                                         lastSyncSummary = summary,
                                         lastSyncError = null,
                                         pendingParentalRelaxations = emptyList(),
+                                        pendingParentalReviewId = 0L,
                                     ),
                                 )
                             }
@@ -591,14 +610,20 @@ class UserSyncController(
                     }
                 }
                 is UserSyncResult.ParentalConfirmationRequired -> {
-                    val detail = formatParentalRelaxationSummary(result.relaxations)
+                    val detail = strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
                     withContext(mainImmediate) {
+                        if (configGen.get() != startConfigGen || profileSessionGeneration() != session ||
+                            ui.value.activeProfile.id != startState.activeProfile.id
+                        ) return@withContext
                         ui.update { cur ->
+                            // A dismissed review must not reappear after a delayed confirmation.
+                            if (reviewId != null && cur.userSyncStatus.pendingParentalReviewId != reviewId) return@update cur
                             cur.copy(
                                 userSyncStatus = cur.userSyncStatus.copy(
                                     isSyncing = false,
                                     lastSyncError = detail,
                                     pendingParentalRelaxations = result.relaxations,
+                                    pendingParentalReviewId = result.reviewId,
                                 ),
                             )
                         }
@@ -669,19 +694,6 @@ class UserSyncController(
     fun hasSyncedBefore(): Boolean {
         if (ui.value.userSyncStatus.lastSyncEpochMs > 0L) return true
         return runCatching { repository.loadTombstones().lastSuccessfulUploadEpochMs > 0L }.getOrDefault(false)
-    }
-
-    private fun formatParentalRelaxationSummary(relaxations: List<SyncParentalRelaxation>): String {
-        val parts = relaxations.take(3).map { r ->
-            when (r.kind) {
-                SyncParentalRelaxationKind.DELETE_KIDS_PROFILE -> "delete Kids profile '${r.profileName}'"
-                SyncParentalRelaxationKind.TURN_OFF_KIDS_MODE -> "turn off Kids Mode on '${r.profileName}'"
-                SyncParentalRelaxationKind.CHANGE_PROFILE_PIN -> "change PIN on '${r.profileName}'"
-                SyncParentalRelaxationKind.WIDEN_KIDS_SCOPE -> "widen Kids scope on '${r.profileName}'"
-            }
-        }
-        val extra = if (relaxations.size > 3) " (+${relaxations.size - 3} more)" else ""
-        return "Sync paused: remote changes would ${parts.joinToString(", ")}$extra. Confirm with parent/admin PIN to apply."
     }
 
     fun recordProgressDeleted(profileId: String, itemKey: String) {
@@ -762,6 +774,8 @@ class UserSyncController(
                         lastSyncEpochMs = 0L,
                         lastSyncSummary = "",
                         lastSyncError = null,
+                        pendingParentalRelaxations = emptyList(),
+                        pendingParentalReviewId = 0L,
                         testOk = null,
                         testMessage = null,
                     )
@@ -772,6 +786,8 @@ class UserSyncController(
                         hasPassphrase = config.syncPassphrase.isNotEmpty(),
                         lastSyncEpochMs = maxOf(cur.userSyncStatus.lastSyncEpochMs, config.lastSyncEpochMs),
                         lastSyncError = if (clearError) null else cur.userSyncStatus.lastSyncError,
+                        pendingParentalRelaxations = if (clearError) emptyList() else cur.userSyncStatus.pendingParentalRelaxations,
+                        pendingParentalReviewId = if (clearError) 0L else cur.userSyncStatus.pendingParentalReviewId,
                         testOk = if (clearError) null else cur.userSyncStatus.testOk,
                         testMessage = if (clearError) null else cur.userSyncStatus.testMessage,
                     )

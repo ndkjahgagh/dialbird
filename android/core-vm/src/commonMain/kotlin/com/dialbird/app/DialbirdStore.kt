@@ -2301,8 +2301,10 @@ class DialbirdStore(
     suspend fun testUserSyncConnectionNow(): Boolean = userSync.testUserSyncConnectionNow()
     fun syncNowWithUserRemote() = userSync.syncNowWithUserRemote()
     suspend fun syncNowWithUserRemoteAsync(): UserSyncResult = userSync.syncNowWithUserRemoteAsync()
-    suspend fun confirmPendingParentalRelaxationSync(authPin: String? = null): UserSyncResult =
-        userSync.confirmPendingParentalRelaxationSync(authPin)
+    suspend fun confirmPendingParentalRelaxationSync(
+        authPin: String? = null,
+        reviewId: Long = uiState.value.userSyncStatus.pendingParentalReviewId,
+    ): UserSyncResult = userSync.confirmPendingParentalRelaxationSync(authPin, reviewId)
     fun dismissPendingParentalRelaxationSync() = userSync.dismissPendingParentalRelaxationSync()
 
     fun setShowFormatBadges(enabled: Boolean) = uxPersonalization.setShowFormatBadges(enabled)

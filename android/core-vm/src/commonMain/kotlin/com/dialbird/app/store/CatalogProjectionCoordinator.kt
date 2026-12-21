@@ -1851,7 +1851,7 @@ internal class CatalogProjectionCoordinator(
         if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
         val clean = backupChannelId?.trim()?.takeIf { it.isNotEmpty() && it != channelId }
         if (clean != null && !store.parentalSession.allowsChannelIdWithPrefs(clean)) return
-        updateChannelPrefAsync(channelId) { it.copy(backupChannelId = clean) }
+        updateChannelPrefAsync(channelId) { it.withPrimaryBackup(clean) }
         if (clean == null) {
             store.showToast(store.str(VmStringKey.GUIDE_CTX_BACKUP_CLEARED))
         } else {

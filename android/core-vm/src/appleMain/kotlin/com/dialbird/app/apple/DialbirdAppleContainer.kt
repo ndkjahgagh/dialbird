@@ -1987,6 +1987,10 @@ class DialbirdAppleContainer(
     fun syncNowWithUserRemote() = store.syncNowWithUserRemote()
     @Throws(Exception::class)
     suspend fun syncNowWithUserRemoteAsync(): UserSyncResult = store.syncNowWithUserRemoteAsync()
+    @Throws(Exception::class)
+    suspend fun confirmPendingParentalRelaxationSync(authPin: String, reviewId: Long): UserSyncResult =
+        store.confirmPendingParentalRelaxationSync(authPin, reviewId)
+    fun dismissPendingParentalRelaxationSync() = store.dismissPendingParentalRelaxationSync()
 
     @Throws(Exception::class)
     suspend fun reconcileCompanionRecordings(items: List<Recording>) =

@@ -174,21 +174,8 @@ internal fun DialbirdStore.createUserSync(): UserSyncController = UserSyncContro
         applyUserSyncModuleInference()
         bootstrap.applySyncedModules()
     },
-    verifyAdminOrParentPin = { authPin ->
-        val st = uiStateHolder.value
-        val clean = authPin?.trim().orEmpty()
-        when {
-            clean.isNotEmpty() -> {
-                val parentOk = st.parent.enabled && runCatching { parental.verify(clean) }.getOrDefault(false)
-                val defaultAdminHash = st.profiles.firstOrNull {
-                    it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile
-                }?.pinHash.orEmpty()
-                val adminOk = defaultAdminHash.isNotBlank() && ProfileController.verifyPinHash(clean, defaultAdminHash)
-                parentOk || adminOk
-            }
-            else -> st.isParentPinVerified
-        }
-    },
+    syncApprovalError = { pin, changes -> profileController.syncApprovalError(pin, changes) },
+    profileSessionGeneration = { profileController.profileSessionGeneration },
     ioDispatcher = ioDispatcher,
     mainImmediate = mainImmediate,
 )

@@ -79,7 +79,7 @@ internal class LanEditorCoordinator(
                         customTitle = cp?.customTitle.orEmpty(),
                         customGroup = cp?.customGroup.orEmpty(),
                         customTvgId = cp?.customEpgTvgId.orEmpty(),
-                        backupChannelId = cp?.backupChannelId.orEmpty(),
+                        backupChannelId = cp?.effectiveBackupChannelIds()?.firstOrNull().orEmpty(),
                         heightPx = ch.heightPx,
                         fpsTier = ch.fpsTier,
                         verifiedBadge = badge,
@@ -141,15 +141,15 @@ internal class LanEditorCoordinator(
                                 ?: ChannelPrefEntity(channelId = p.channelId)
                             val updatedTvg = p.customTvgId?.trim()?.take(160) ?: existing.customEpgTvgId
                             if (updatedTvg != existing.customEpgTvgId) epgTouched = true
-                            accumulatedPrefs[p.channelId] = existing.copy(
+                            val withBackup = p.backupChannelId?.let { existing.withPrimaryBackup(it.trim().take(128)) }
+                                ?: existing
+                            accumulatedPrefs[p.channelId] = withBackup.copy(
                                 hidden = p.hidden ?: existing.hidden,
                                 customTitle = p.customTitle?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_TITLE_LENGTH)?.takeIf { it.isNotEmpty() }
                                     ?: if (p.customTitle != null) null else existing.customTitle,
                                 customGroup = p.customGroup?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_GROUP_LENGTH)?.takeIf { it.isNotEmpty() }
                                     ?: if (p.customGroup != null) null else existing.customGroup,
                                 customEpgTvgId = updatedTvg,
-                                backupChannelId = p.backupChannelId?.trim()?.take(128)?.takeIf { it.isNotEmpty() }
-                                    ?: if (p.backupChannelId != null) null else existing.backupChannelId,
                             )
                             updatedPrefChannelIds.add(p.channelId)
                             if (p.favorite == true && p.channelId !in curFavIds) {

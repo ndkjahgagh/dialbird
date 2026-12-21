@@ -161,7 +161,7 @@ final class AppModel {
         let syncBridge = AppleUserSyncBridge()
         self.userSyncBridge = syncBridge
 
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.3"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.6.4"
         #if os(tvOS)
         let dbBaseDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -1071,6 +1071,14 @@ final class AppModel {
 
     func syncNowWithUserRemoteAsync() async -> UserSyncResult {
         await userSyncBridge.syncNowAsync()
+    }
+
+    func confirmPendingParentalRelaxationSync(authPin: String, reviewId: Int64) async -> UserSyncResult {
+        await userSyncBridge.confirmPendingParentalRelaxationSync(authPin: authPin, reviewId: reviewId)
+    }
+
+    func dismissPendingParentalRelaxationSync() {
+        userSyncBridge.dismissPendingParentalRelaxationSync()
     }
 
     private func startObservers() {

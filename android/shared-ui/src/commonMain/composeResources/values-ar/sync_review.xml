@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sync_review_title">راجع تغييرات الملفات الشخصية قبل المزامنة</string>
+    <string name="sync_review_kids_off">إيقاف وضع الأطفال للملف الشخصي %1$s.</string>
+    <string name="sync_review_pin">تغيير رمز PIN للملف الشخصي %1$s أو إزالته.</string>
+    <string name="sync_review_scope">السماح بمزيد من القنوات أو البلدان للملف الشخصي %1$s.</string>
+    <string name="sync_review_authorize">أدخل رمز PIN الخاص بالوالد أو المسؤول للتأكيد.</string>
+    <string name="sync_review_setup">عيّن رمز PIN للوالد أو المسؤول قبل الموافقة على هذه التغييرات.</string>
+</resources>

@@ -64,6 +64,8 @@ data class SyncedChannelPref(
     val audioGainPercent: Int = 100,
     val updatedAtEpochMs: Long = 0L,
     val deleted: Boolean = false,
+    // Older peers omit this field. An explicit empty list clears the additional slots.
+    val backupChannelIds: List<String>? = null,
 )
 
 @Serializable
@@ -196,6 +198,7 @@ enum class SyncParentalRelaxationKind {
     TURN_OFF_KIDS_MODE,
     CHANGE_PROFILE_PIN,
     WIDEN_KIDS_SCOPE,
+    DELETE_PROTECTED_PROFILE,
 }
 
 @Serializable
@@ -217,6 +220,7 @@ sealed class UserSyncResult {
         val mergedPayload: UserSyncPayload,
         val hadRemoteSnapshot: Boolean,
         val syncedAtEpochMs: Long,
+        val reviewId: Long,
     ) : UserSyncResult()
 
     data object NotConfigured : UserSyncResult()

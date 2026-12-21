@@ -7,6 +7,8 @@ import androidx.room.FtsOptions
 import androidx.room.Ignore
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 enum class SourceType {
     M3U_PLAYLIST,
@@ -501,6 +503,19 @@ data class ChannelPrefEntity(
             preferredEngine == "AUTO" &&
             audioGainPercent == 100 &&
             (backupChannelIdsJson.isBlank() || backupChannelIdsJson == "[]")
+
+    /** A clear from the single-backup editor must clear the whole chain. */
+    fun withPrimaryBackup(id: String?): ChannelPrefEntity {
+        val next = id?.trim()?.takeIf { it.isNotEmpty() && it != channelId }
+            ?: return copy(backupChannelId = null, backupChannelIdsJson = "[]")
+        if (next == backupChannelId) return this
+        val rest = effectiveBackupChannelIds().drop(1).filterNot { it == next }
+        return copy(backupChannelId = next, backupChannelIdsJson = Json.encodeToString(rest))
+    }
+
+    internal fun backupSlots(): List<String> =
+        if (backupChannelIdsJson == "[]") emptyList()
+        else copy(backupChannelId = null).effectiveBackupChannelIds()
 
     /** Returns ordered unique backup channel IDs (max 3), excluding self, merging legacy [backupChannelId]. */
     fun effectiveBackupChannelIds(): List<String> {

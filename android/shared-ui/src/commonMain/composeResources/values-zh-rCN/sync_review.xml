@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sync_review_title">同步前请查看个人资料更改</string>
+    <string name="sync_review_kids_off">为 %1$s 关闭儿童模式。</string>
+    <string name="sync_review_pin">更改或移除 %1$s 的 PIN 码。</string>
+    <string name="sync_review_scope">允许 %1$s 访问更多频道或国家/地区。</string>
+    <string name="sync_review_authorize">请输入家长或管理员 PIN 码以确认。</string>
+    <string name="sync_review_setup">批准这些更改前请先设置家长或管理员 PIN 码。</string>
+</resources>

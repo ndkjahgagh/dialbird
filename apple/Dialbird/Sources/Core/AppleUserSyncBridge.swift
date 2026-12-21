@@ -78,6 +78,35 @@ final class AppleUserSyncBridge {
         }
     }
 
+    static func canSubmitReview(pin: String, reviewId: Int64) -> Bool {
+        reviewId > 0 && (4...8).contains(pin.utf8.count) && pin.utf8.allSatisfy { (48...57).contains($0) }
+    }
+
+    static func reviewMessageKey(for kind: SyncParentalRelaxationKind) -> String? {
+        switch kind {
+        case .deleteKidsProfile, .deleteProtectedProfile: return "profiles_delete_confirm_body"
+        case .changeProfilePin: return "sync_review_pin"
+        case .turnOffKidsMode: return "sync_review_kids_off"
+        case .widenKidsScope: return "sync_review_scope"
+        default: return nil
+        }
+    }
+
+    func confirmPendingParentalRelaxationSync(authPin: String, reviewId: Int64) async -> UserSyncResult {
+        guard let container, Self.canSubmitReview(pin: authPin, reviewId: reviewId) else {
+            return UserSyncResult.NotConfigured.shared
+        }
+        do {
+            return try await container.confirmPendingParentalRelaxationSync(authPin: authPin, reviewId: reviewId)
+        } catch {
+            return UserSyncResult.Failed(reason: Self.redactSyncError(error.localizedDescription, password: authPin))
+        }
+    }
+
+    func dismissPendingParentalRelaxationSync() {
+        container?.dismissPendingParentalRelaxationSync()
+    }
+
     // MARK: - WebDAV Validation & Error Redaction Helpers
 
     static func validateWebDavBaseUrl(

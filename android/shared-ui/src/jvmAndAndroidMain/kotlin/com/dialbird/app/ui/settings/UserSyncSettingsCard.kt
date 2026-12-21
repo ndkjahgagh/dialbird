@@ -26,8 +26,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.SmbDvrUiState
 import com.dialbird.app.UserSyncStatus
+import com.dialbird.app.data.config.SyncParentalRelaxationKind
 import com.dialbird.app.data.config.UserSyncBackend
 import com.dialbird.app.data.config.UserSyncConfig
+import com.dialbird.app.data.config.UserSyncResult
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.DialbirdConfirmDialog
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
@@ -59,6 +61,10 @@ internal fun UserSyncSettingsCard(
     onSaveSyncConfig: suspend (config: UserSyncConfig, passwordOrToken: String?, passphrase: String?) -> Boolean,
     onTestConnection: () -> Unit,
     onSyncNow: () -> Unit,
+    syncPinOwner: String?,
+    hasParentOrAdminPin: Boolean,
+    onConfirmProfileSync: suspend (String?, Long) -> UserSyncResult,
+    onDismissProfileSync: () -> Unit,
     onClearSync: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -284,6 +290,81 @@ internal fun UserSyncSettingsCard(
             }
         }
 
+        if (syncStatus.pendingParentalRelaxations.isNotEmpty()) {
+            val reviewId = syncStatus.pendingParentalReviewId
+            var pin by remember(reviewId) { mutableStateOf("") }
+            var approvalError by remember(reviewId) { mutableStateOf<String?>(null) }
+            val canApprove = hasParentOrAdminPin || syncPinOwner != null
+            Text(
+                text = stringResource(Res.string.sync_review_title),
+                color = DialbirdGold,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+            for (change in syncStatus.pendingParentalRelaxations) {
+                val action = when (change.kind) {
+                    SyncParentalRelaxationKind.DELETE_KIDS_PROFILE,
+                    SyncParentalRelaxationKind.DELETE_PROTECTED_PROFILE -> Res.string.profiles_delete_confirm_body
+                    SyncParentalRelaxationKind.TURN_OFF_KIDS_MODE -> Res.string.sync_review_kids_off
+                    SyncParentalRelaxationKind.CHANGE_PROFILE_PIN -> Res.string.sync_review_pin
+                    SyncParentalRelaxationKind.WIDEN_KIDS_SCOPE -> Res.string.sync_review_scope
+                }
+                Text(stringResource(action, LocaleFormatters.bidiWrap(change.profileName, isRtl)))
+            }
+            Text(
+                when {
+                    syncPinOwner != null -> stringResource(Res.string.profiles_auth_pin_body, LocaleFormatters.bidiWrap(syncPinOwner, isRtl))
+                    hasParentOrAdminPin -> stringResource(Res.string.sync_review_authorize)
+                    else -> stringResource(Res.string.sync_review_setup)
+                },
+                color = DialbirdTextMuted,
+            )
+            if (canApprove) {
+                ClubhouseTextField(
+                    value = pin,
+                    onValueChange = { pin = it.filter(Char::isDigit).take(8) },
+                    label = { Text(stringResource(Res.string.parental_pin_label)) },
+                    enabled = !busy,
+                    singleLine = true,
+                    forceLtr = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, autoCorrectEnabled = false),
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                approvalError?.let { Text(it, color = DialbirdRose) }
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (canApprove) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.common_confirm),
+                        enabled = !busy && pin.length >= 4,
+                        accentTint = DialbirdGold,
+                        onClick = {
+                            if (isSaving || pin.length < 4) return@DialbirdActionPill
+                            isSaving = true
+                            val submitted = pin
+                            pin = ""
+                            approvalError = null
+                            scope.launch {
+                                try {
+                                    val result = onConfirmProfileSync(submitted, reviewId)
+                                    if (result is UserSyncResult.Failed) approvalError = result.reason
+                                } finally {
+                                    isSaving = false
+                                }
+                            }
+                        },
+                    )
+                }
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_dismiss),
+                    enabled = !busy,
+                    accentTint = DialbirdAccentText,
+                    onClick = onDismissProfileSync,
+                )
+            }
+        }
+
         if (confirmClearSync) {
             DialbirdConfirmDialog(
                 title = stringResource(Res.string.settings_user_sync_clear_btn),
@@ -327,7 +408,7 @@ internal fun UserSyncSettingsCard(
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             )
         }
-        syncStatus.lastSyncError?.takeIf { it.isNotBlank() }?.let { err ->
+        syncStatus.lastSyncError?.takeIf { it.isNotBlank() && syncStatus.pendingParentalRelaxations.isEmpty() }?.let { err ->
             Text(
                 text = err,
                 color = DialbirdRose,

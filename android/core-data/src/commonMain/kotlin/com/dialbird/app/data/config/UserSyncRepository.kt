@@ -29,6 +29,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import okio.ByteString
+import okio.ByteString.Companion.encodeUtf8
 import okio.IOException
 import kotlin.concurrent.Volatile
 
@@ -50,6 +52,18 @@ class UserSyncRepository(
     private val tombstoneLock = SynchronizedObject()
     private val applyMutex = Mutex()
     private val syncMutex = Mutex()
+
+    // Kept only in memory under syncMutex. A confirmation covers this exact remote snapshot
+    // and these local/merged profiles, including PIN hashes and Kids restrictions.
+    private class ProfileReview(
+        val id: Long,
+        val remoteDigest: ByteString?,
+        val local: Map<String, UserProfileEntity>,
+        val incoming: List<SyncedProfile>,
+    )
+
+    private var pendingReview: ProfileReview? = null
+    private var reviewSequence = 0L
 
     @Volatile
     private var syncConfiguredHint: Boolean? = null
@@ -499,6 +513,7 @@ class UserSyncRepository(
                 customTitle = cp.customTitle,
                 customGroup = cp.customGroup,
                 backupChannelId = cp.backupChannelId,
+                backupChannelIds = cp.backupSlots(),
                 preferredEngine = cp.preferredEngine,
                 audioGainPercent = cp.audioGainPercent,
                 updatedAtEpochMs = effectiveTs,
@@ -597,6 +612,7 @@ class UserSyncRepository(
         snapshotTimestampMs: Long? = null,
         localParentalProtected: Boolean = false,
         allowParentalRelaxations: Boolean = false,
+        approvalStillValid: ((Map<String, UserProfileEntity>) -> Boolean)? = null,
     ) = applyMutex.withLock {
         requireCompatiblePayload(merged)
         val nextFavTombstones = LinkedHashMap<String, Long>()
@@ -689,19 +705,23 @@ class UserSyncRepository(
             // Read tombstones INSIDE the write transaction so concurrent local mutations right before tx lock are captured (P1-41).
             latestTombstonesBeforeTx = loadTombstones()
             val existingProfilesById = db.userProfileDao().getAll().associateBy { it.id }
-            val protectedLocal = localParentalProtected || existingProfilesById.values.any {
-                it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile && it.pinHash.isNotBlank()
-            }
-            val blockedRelaxations = if (protectedLocal && !allowParentalRelaxations) {
+            val protectedLocal = localParentalProtected || existingProfilesById.values.any { it.isKidsProfile || it.pinHash.isNotBlank() }
+            val approved = allowParentalRelaxations && approvalStillValid?.invoke(existingProfilesById) == true
+            val blockedRelaxations = if (protectedLocal && !approved) {
                 detectIncomingParentalRelaxations(existingProfilesById.values.toList(), merged)
             } else {
                 emptyList()
             }
+            // Sync must not report success after a switch, revocation or concurrent PIN edit.
+            // Direct callers without an approval retain the existing field-preserving behavior.
+            check(approvalStillValid == null || blockedRelaxations.isEmpty()) {
+                "Profile protection changed during sync. Review the changes again."
+            }
             val blockedDeleteIds = blockedRelaxations
-                .filter { it.kind == SyncParentalRelaxationKind.DELETE_KIDS_PROFILE }
+                .filter { it.kind == SyncParentalRelaxationKind.DELETE_KIDS_PROFILE ||
+                    it.kind == SyncParentalRelaxationKind.DELETE_PROTECTED_PROFILE }
                 .mapTo(HashSet()) { it.profileId }
             val blockedRelaxationIds = blockedRelaxations
-                .filter { it.kind != SyncParentalRelaxationKind.DELETE_KIDS_PROFILE }
                 .mapTo(HashSet()) { it.profileId }
             val preSyncProfileIds = preSyncLocal?.profiles
                 ?.filterNot { it.deleted }
@@ -950,7 +970,7 @@ class UserSyncRepository(
                         cpDeletes.add(cp.channelId)
                     }
                 } else {
-                    cpUpserts[cp.channelId] = cp.toEntity()
+                    cpUpserts[cp.channelId] = cp.toEntity(currentLocal)
                 }
             }
             if (preSyncLocal != null) {
@@ -1032,6 +1052,11 @@ class UserSyncRepository(
                 }
             } else if (finalGpMap.isNotEmpty()) {
                 db.groupPrefDao().upsertAll(finalGpMap.values.toList())
+            }
+            // A relock or profile switch during suspended writes invalidates the approval.
+            // Compare the reviewed snapshot, not the profiles modified by this transaction.
+            check(!approved || approvalStillValid?.invoke(existingProfilesById) == true) {
+                "Profile protection changed during sync. Review the changes again."
             }
         }
 
@@ -1233,6 +1258,8 @@ class UserSyncRepository(
         deviceId: String = "dialbird",
         localParentalProtected: Boolean = false,
         allowParentalRelaxations: Boolean = false,
+        displayedReviewId: Long? = null,
+        isApprovalCurrent: () -> Boolean = { true },
     ): UserSyncResult = withContext(ioDispatcher) {
         // Serialize concurrent sync callers on the same device to avoid lost-update races (P1-41).
         syncMutex.withLock {
@@ -1247,8 +1274,30 @@ class UserSyncRepository(
                 while (true) {
                     val timestamp = nowMs()
                     val localProfilesSnapshot = db.userProfileDao().getAll()
-                    val protectedLocal = localParentalProtected || localProfilesSnapshot.any {
-                        it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile && it.pinHash.isNotBlank()
+                    val protectedLocal = localParentalProtected || localProfilesSnapshot.any { it.isKidsProfile || it.pinHash.isNotBlank() }
+                    var approvedReview: ProfileReview? = null
+                    fun reviewRequired(merged: UserSyncPayload, envelope: String?): UserSyncResult.ParentalConfirmationRequired? {
+                        if (!protectedLocal) return null
+                        val changes = detectIncomingParentalRelaxations(localProfilesSnapshot, merged)
+                        if (changes.isEmpty()) return null
+                        val digest = envelope?.encodeUtf8()?.sha256()
+                        val local = localProfilesSnapshot.associateBy { it.id }
+                        val review = pendingReview
+                        if (allowParentalRelaxations && review != null && review.remoteDigest == digest &&
+                            displayedReviewId == review.id &&
+                            review.local == local && review.incoming == merged.profiles && isApprovalCurrent()
+                        ) {
+                            approvedReview = review
+                            return null
+                        }
+                        // Allocate the ID with the snapshot, even if cancellation prevents the UI
+                        // from seeing this result. An older prompt can never approve the new file.
+                        val id = ++reviewSequence
+                        pendingReview = ProfileReview(id, digest, local, merged.profiles.toList())
+                        return UserSyncResult.ParentalConfirmationRequired(changes, merged, envelope != null, timestamp, id)
+                    }
+                    val approvalStillValid: (Map<String, UserProfileEntity>) -> Boolean = { current ->
+                        approvedReview?.local == current && isApprovalCurrent()
                     }
                     val localPayload = exportLocalPayload(deviceId = deviceId, exportedAtMs = timestamp)
                     if (config.backend == UserSyncBackend.NONE) return@withLock UserSyncResult.NotConfigured
@@ -1303,24 +1352,17 @@ class UserSyncRepository(
                                         } else {
                                             localPayload
                                         }
-                                        if (protectedLocal && !allowParentalRelaxations) {
-                                            val relaxations = detectIncomingParentalRelaxations(localProfilesSnapshot, merged)
-                                            if (relaxations.isNotEmpty()) {
-                                                pendingConfirmation = UserSyncResult.ParentalConfirmationRequired(
-                                                    relaxations = relaxations,
-                                                    mergedPayload = merged,
-                                                    hadRemoteSnapshot = hadRemote,
-                                                    syncedAtEpochMs = timestamp,
-                                                )
-                                                return@withExclusiveIndexLockSession true
-                                            }
-                                        }
+                                        pendingConfirmation = reviewRequired(merged, remoteEnvelope)
+                                        if (pendingConfirmation != null) return@withExclusiveIndexLockSession true
                                         lastAttemptedPayload = merged
                                         val encodedMerged = syncPayloadJson.encodeToString(merged)
                                         val encryptedEnvelope = keySession?.let {
                                             ConfigBackupCodec.encryptCompressedBackupJsonWithKey(encodedMerged, it, config.syncPassphrase)
                                         } ?: ConfigBackupCodec.encryptCompressedBackupJson(encodedMerged, config.syncPassphrase)
                                         ConfigBackupCodec.requireBackupEnvelopeSize(encryptedEnvelope)
+                                        check(approvedReview == null || isApprovalCurrent()) {
+                                            "Profile approval expired before upload."
+                                        }
                                         if (!session.writeTextFileAtomic(cleanSyncPath, encryptedEnvelope)) {
                                             throw IOException("Failed to write encrypted sync file to SMB NAS")
                                         }
@@ -1347,7 +1389,9 @@ class UserSyncRepository(
                             snapshotTimestampMs = timestamp,
                             localParentalProtected = localParentalProtected,
                             allowParentalRelaxations = allowParentalRelaxations,
+                            approvalStillValid = approvalStillValid,
                         )
+                        pendingReview = null
                         updateTombstones { cur ->
                             cur.copy(lastSuccessfulUploadEpochMs = maxOf(cur.lastSuccessfulUploadEpochMs, timestamp))
                         }
@@ -1382,17 +1426,7 @@ class UserSyncRepository(
                         } else {
                             localPayload
                         }
-                        if (protectedLocal && !allowParentalRelaxations) {
-                            val relaxations = detectIncomingParentalRelaxations(localProfilesSnapshot, merged)
-                            if (relaxations.isNotEmpty()) {
-                                return@withLock UserSyncResult.ParentalConfirmationRequired(
-                                    relaxations = relaxations,
-                                    mergedPayload = merged,
-                                    hadRemoteSnapshot = remotePayload != null,
-                                    syncedAtEpochMs = timestamp,
-                                )
-                            }
-                        }
+                        reviewRequired(merged, remoteEnvelope)?.let { return@withLock it }
                         lastAttemptedPayload = merged
 
                         val encodedMerged = syncPayloadJson.encodeToString(merged)
@@ -1406,6 +1440,9 @@ class UserSyncRepository(
                     val merged = lastAttemptedPayload!!
 
                     try {
+                        check(approvedReview == null || isApprovalCurrent()) {
+                            "Profile approval expired before upload."
+                        }
                         webDavTransport.writeText(
                             config = config,
                             relativePath = DEFAULT_WEBDAV_SYNC_FILE,
@@ -1428,7 +1465,9 @@ class UserSyncRepository(
                         snapshotTimestampMs = timestamp,
                         localParentalProtected = localParentalProtected,
                         allowParentalRelaxations = allowParentalRelaxations,
+                        approvalStillValid = approvalStillValid,
                     )
+                    pendingReview = null
                     updateTombstones { cur ->
                         cur.copy(lastSuccessfulUploadEpochMs = maxOf(cur.lastSuccessfulUploadEpochMs, timestamp))
                     }
@@ -1632,9 +1671,13 @@ class UserSyncRepository(
                 if (pid.isEmpty()) continue
                 val local = localById[pid] ?: continue
                 val label = local.name.ifBlank { p.name.ifBlank { pid } }
-                if (p.deleted) {
-                    if (local.isKidsProfile && pid != UserProfileEntity.DEFAULT_ID) {
+                // Default tombstones are treated as upserts by applyMergedPayload. Inspect
+                // their fields too, or a malformed tombstone can silently clear the admin PIN.
+                if (p.deleted && pid != UserProfileEntity.DEFAULT_ID) {
+                    if (local.isKidsProfile) {
                         out.add(SyncParentalRelaxation(pid, label, SyncParentalRelaxationKind.DELETE_KIDS_PROFILE))
+                    } else if (local.pinHash.isNotBlank()) {
+                        out.add(SyncParentalRelaxation(pid, label, SyncParentalRelaxationKind.DELETE_PROTECTED_PROFILE))
                     }
                     continue
                 }
@@ -1702,7 +1745,7 @@ class UserSyncRepository(
             }
         }
 
-        private fun SyncedChannelPref.toEntity(): ChannelPrefEntity = ChannelPrefEntity(
+        private fun SyncedChannelPref.toEntity(current: ChannelPrefEntity? = null): ChannelPrefEntity = ChannelPrefEntity(
             channelId = channelId,
             hidden = hidden,
             customEpgTvgId = customEpgTvgId,
@@ -1714,6 +1757,11 @@ class UserSyncRepository(
             customTitle = customTitle?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_TITLE_LENGTH)?.takeIf { it.isNotEmpty() },
             customGroup = customGroup?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_GROUP_LENGTH)?.takeIf { it.isNotEmpty() },
             backupChannelId = backupChannelId?.trim()?.takeIf { it.isNotEmpty() && it != channelId },
+            backupChannelIdsJson = Json.encodeToString(
+                (backupChannelIds ?: current?.backupSlots().orEmpty()).asSequence()
+                    .map { it.trim() }.filter { it.isNotEmpty() && it != channelId }
+                    .distinct().take(ChannelPrefEntity.MAX_BACKUP_SLOTS).toList(),
+            ),
             preferredEngine = preferredEngine.ifBlank { "AUTO" },
             // Preserve -100 as the explicit 100% per-channel override sentinel (P2-07 / #140).
             audioGainPercent = if (audioGainPercent == -100) -100 else audioGainPercent.coerceIn(100, 200),
@@ -1731,6 +1779,7 @@ class UserSyncRepository(
             customTitle = customTitle?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_TITLE_LENGTH)?.takeIf { it.isNotEmpty() },
             customGroup = customGroup?.trim()?.take(ChannelPrefEntity.MAX_CUSTOM_GROUP_LENGTH)?.takeIf { it.isNotEmpty() },
             backupChannelId = backupChannelId?.trim()?.takeIf { it.isNotEmpty() && it != channelId },
+            backupChannelIdsJson = Json.encodeToString(backupSlots()),
             preferredEngine = preferredEngine.ifBlank { "AUTO" },
             audioGainPercent = if (audioGainPercent == -100) -100 else audioGainPercent.coerceIn(100, 200),
         )
@@ -1807,6 +1856,11 @@ class UserSyncRepository(
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b -> if (a.deleted != b.deleted) (if (a.deleted) a else b) else if (a.positionMs >= b.positionMs) a else b },
             )
+            // A newer edit from a legacy peer cannot express a change to the chain.
+            // Preserve it in the published payload too, so fresh devices receive it.
+            val knownSlots = (local.channelPrefs.asSequence() + remote.channelPrefs.asSequence())
+                .filter { !it.deleted && it.backupChannelIds != null }
+                .associate { it.channelId to it.backupChannelIds }
             val mergedChannelPrefs = mergeByKey(
                 local = local.channelPrefs,
                 remote = remote.channelPrefs,
@@ -1814,9 +1868,16 @@ class UserSyncRepository(
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b ->
                     if (a.deleted != b.deleted) (if (a.deleted) a else b)
-                    else if (a.channelId <= b.channelId) a else b
+                    // Both devices may have imported an untracked preference (timestamp 1).
+                    // Preserve the more complete chain. Break equal-length ties consistently.
+                    else if (a.backupChannelIds.orEmpty().size != b.backupChannelIds.orEmpty().size) {
+                        if (a.backupChannelIds.orEmpty().size > b.backupChannelIds.orEmpty().size) a else b
+                    } else if (a == b || syncPayloadJson.encodeToString(a) <= syncPayloadJson.encodeToString(b)) a else b
                 },
-            )
+            ).map { pref ->
+                if (pref.deleted || pref.backupChannelIds != null) pref
+                else pref.copy(backupChannelIds = knownSlots[pref.channelId])
+            }
             val mergedGroupPrefs = mergeByKey(
                 local = local.groupPrefs,
                 remote = remote.groupPrefs,

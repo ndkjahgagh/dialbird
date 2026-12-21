@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sync_review_title">Review profile changes before syncing</string>
+    <string name="sync_review_kids_off">Turn off Kids Mode for %1$s.</string>
+    <string name="sync_review_pin">Change or remove the PIN for %1$s.</string>
+    <string name="sync_review_scope">Allow more channels or countries for %1$s.</string>
+    <string name="sync_review_authorize">Enter the parent or admin PIN to confirm.</string>
+    <string name="sync_review_setup">Set a parent or admin PIN before approving these changes.</string>
+</resources>

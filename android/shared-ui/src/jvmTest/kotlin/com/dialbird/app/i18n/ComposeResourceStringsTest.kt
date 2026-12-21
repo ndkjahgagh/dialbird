@@ -308,7 +308,7 @@ class ComposeResourceStringsTest {
             setOf(
                 "strings.xml", "channel_grouping.xml", "demo.xml", "guide_library.xml",
                 "guide_search.xml", "playback_output.xml", "plex_history.xml", "provider_health.xml",
-                "recording_trash.xml", "reimagined.xml", "saved_guide_search.xml",
+                "recording_trash.xml", "reimagined.xml", "saved_guide_search.xml", "sync_review.xml",
             ),
             en.fileNames.toSet(),
         )

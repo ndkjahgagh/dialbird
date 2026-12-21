@@ -659,6 +659,14 @@ fun SettingsScreen(
                             },
                             onTestConnection = viewModel::testUserSyncConnection,
                             onSyncNow = viewModel::syncNowWithUserRemote,
+                            syncPinOwner = ProfileController.syncPinOwner(
+                                state.profiles, state.userSyncStatus.pendingParentalRelaxations,
+                            )?.name,
+                            hasParentOrAdminPin = state.parent.enabled || state.profiles.any {
+                                it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile && it.pinHash.isNotBlank()
+                            },
+                            onConfirmProfileSync = viewModel::confirmPendingParentalRelaxationSync,
+                            onDismissProfileSync = viewModel::dismissPendingParentalRelaxationSync,
                             onClearSync = { jumpScope.launch { viewModel.clearUserSyncConfigOnIo() } },
                         )
                     }

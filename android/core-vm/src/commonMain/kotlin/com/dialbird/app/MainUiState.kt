@@ -472,6 +472,7 @@ data class UserSyncStatus(
     val testOk: Boolean? = null,
     val testMessage: String? = null,
     val pendingParentalRelaxations: List<com.dialbird.app.data.config.SyncParentalRelaxation> = emptyList(),
+    val pendingParentalReviewId: Long = 0L,
 )
 
 data class MultiViewUiState(
