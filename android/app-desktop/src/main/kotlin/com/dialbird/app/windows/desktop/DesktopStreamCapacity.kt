@@ -101,11 +101,15 @@ class DesktopViewerCapacityLeases(
         val newlyRequired = leaseRequired.add(slotId)
         val token = capacityOwner(slotId) as ViewerLease
         held.add(slotId)
-        // watch() drops this slot's previous lease first, so switching channels never counts the slot twice.
+        // watch() restores the previous lease on rejection. A failed desktop open stops this
+        // slot, so release that restored lease before losing track of its owner.
         val acquired = capacity.watch(token, quota, isAudible) {
             if (held.remove(slotId)) onPreempted()
         }
-        if (!acquired) held.remove(slotId)
+        if (!acquired) {
+            held.remove(slotId)
+            capacity.release(token)
+        }
         // A forget/stop/newer open from another thread may have landed between the check above and the watch (its
         // held.remove() found nothing to release yet): it wins, so undo the lease this open just took.
         if (!isCurrent(slotId, generation)) {

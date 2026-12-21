@@ -37,9 +37,16 @@ class DesktopPlatformPaths internal constructor(
     val isPackaged: Boolean,
     val packageFullName: String?,
     val packageFamilyName: String?,
-    val rootDir: File,
+    rootDir: File,
     private val defaultUserMediaBaseDir: File? = null,
 ) {
+    // Legacy desktop callers pass the resolved File itself back to WindowsPlatformPaths.detect.
+    // Carry its original media selection in-process only. Path text (including an explicit
+    // override equal to LocalState) cannot tell us whether the user chose the directory.
+    internal class PackagedRoot(root: File, @Transient val origin: DesktopPlatformPaths?) : File(root.path)
+
+    val rootDir: File = if (usesPackagedMediaDefaults) PackagedRoot(rootDir, this) else rootDir
+
     val databaseFile: File get() = File(rootDir, "dialbird.db")
     val parentalPrefsFile: File get() = File(rootDir, "parental-prefs.json")
     val prefsFile: File get() = File(rootDir, "prefs.json")

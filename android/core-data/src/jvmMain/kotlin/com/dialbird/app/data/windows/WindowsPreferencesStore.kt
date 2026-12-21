@@ -433,7 +433,8 @@ class WindowsPreferencesStore internal constructor(
     override fun getInt(key: String, defaultValue: Int): Int = synchronized(inProcessLock) {
         refreshBeforeReadLocked()
         val e = entries[key] ?: return defaultValue
-        e.intVal ?: e.longVal?.toInt() ?: e.strVal?.toIntOrNull() ?: defaultValue
+        e.intVal ?: e.longVal?.takeIf { it in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong() }?.toInt()
+            ?: e.strVal?.toIntOrNull() ?: defaultValue
     }
 
     override fun getLong(key: String, defaultValue: Long): Long = synchronized(inProcessLock) {

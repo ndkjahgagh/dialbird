@@ -9,6 +9,32 @@ import java.nio.file.Files
 
 class WindowsPreferencesStoreTest {
     @Test
+    fun getIntAcceptsOnlyRepresentableLongValuesAcrossReopen() {
+        val dir = Files.createTempDirectory("dialbird-pref-range-").toFile()
+        try {
+            val paths = WindowsPlatformPaths.detect(dir).ensureDirectories()
+            val store = WindowsPreferencesStore(paths)
+            store.edit(commit = true) {
+                putLong("timestamp", 5_000_000_000L)
+                putLong("below", Int.MIN_VALUE.toLong() - 1)
+                putLong("above", Int.MAX_VALUE.toLong() + 1)
+                putLong("min", Int.MIN_VALUE.toLong())
+                putLong("max", Int.MAX_VALUE.toLong())
+            }
+            for (reader in listOf(store, WindowsPreferencesStore(paths))) {
+                assertEquals(-1, reader.getInt("timestamp", -1))
+                assertEquals(5_000_000_000L, reader.getLong("timestamp", -1))
+                assertEquals(7, reader.getInt("below", 7))
+                assertEquals(8, reader.getInt("above", 8))
+                assertEquals(Int.MIN_VALUE, reader.getInt("min", 0))
+                assertEquals(Int.MAX_VALUE, reader.getInt("max", 0))
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun disablingMigratedParentalControlsPreservesGeneralPreferencesAcrossReopen() {
         val dir = Files.createTempDirectory("dialbird-parental-").toFile()
         try {

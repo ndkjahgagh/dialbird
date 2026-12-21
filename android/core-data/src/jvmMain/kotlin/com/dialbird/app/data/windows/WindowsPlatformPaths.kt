@@ -63,6 +63,7 @@ class WindowsPlatformPaths private constructor(
             WindowsPlatformPaths(paths)
 
         fun detect(overrideRootDir: File? = null): WindowsPlatformPaths {
+            (overrideRootDir as? DesktopPlatformPaths.PackagedRoot)?.origin?.let { return fromDesktopPaths(it) }
             val hasFamilyProp = !System.getProperty(PROP_PACKAGE_FAMILY).isNullOrBlank()
             val effectiveOs = if (Platform.isWindows() || hasFamilyProp) {
                 DesktopOs.WINDOWS

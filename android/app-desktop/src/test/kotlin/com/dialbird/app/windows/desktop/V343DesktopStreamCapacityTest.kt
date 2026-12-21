@@ -205,6 +205,27 @@ class V343DesktopStreamCapacityTest {
     }
 
     @Test
+    fun rejectedProviderSwitchReleasesTheOldLeaseAndKeepsTheOtherRecorder() = runBlocking {
+        val capacity = StreamCapacity()
+        val leases = DesktopViewerCapacityLeases(capacity, Dispatchers.Unconfined)
+        val quotaB = ProviderQuota(account = "acct-b", limit = 1)
+        val recorder = Any()
+        val first = leases.beginOpen(0)
+        assertEquals(DesktopViewerCapacityLeases.AcquireResult.ACQUIRED, leases.acquire(0, first, quotaA, { true }) {})
+        assertTrue(capacity.record(recorder, quotaB))
+        val second = leases.beginOpen(0)
+        assertEquals(DesktopViewerCapacityLeases.AcquireResult.LIMIT_REACHED, leases.acquire(0, second, quotaB, { true }) {})
+        assertEquals(0, capacity.accountUsage(quotaA.account))
+        assertFalse(leases.ownsLease(0))
+        leases.releaseIfCurrent(0, second)
+        leases.forget(0)
+        leases.releaseAll()
+        assertTrue(capacity.owns(recorder))
+        assertEquals(1, capacity.accountUsage(quotaB.account))
+        assertTrue(capacity.watch(Any(), quotaA) {})
+    }
+
+    @Test
     fun failedOrCancelledOpenNeverLeaksItsViewerLease() = runBlocking {
         val tempDir = Files.createTempDirectory("dialbird-v343-capacity-leak-").toFile()
         val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
