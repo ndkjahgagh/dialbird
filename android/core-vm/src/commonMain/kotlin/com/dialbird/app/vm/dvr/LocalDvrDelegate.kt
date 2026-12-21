@@ -161,7 +161,7 @@ internal class LocalDvrDelegate(
         }
         ctx.launchDvr(ctx.ioDispatcher) {
             val writable = ctx.platform.isSafTreeWritable(cleanUri) ||
-                ctx.platform.persistSafTreeUri(cleanUri)
+                (ctx.platform.persistSafTreeUri(cleanUri) && ctx.platform.isSafTreeWritable(cleanUri))
             if (!writable) {
                 ctx.showToast(ctx.str(VmStringKey.ERR_DVR_FOLDER_NOT_WRITABLE))
                 return@launchDvr

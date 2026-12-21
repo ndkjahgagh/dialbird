@@ -58,7 +58,8 @@ object RecordingStorage {
             true
         }.getOrDefault(false)
         if (!taken) return false
-        saveSafTreeUri(context, treeUri)
+        // Only persist the permission here. The settings controller must verify
+        // creation support off the main thread before changing the selected folder.
         return true
     }
 
@@ -94,7 +95,7 @@ object RecordingStorage {
             )?.use { cursor ->
                 if (!cursor.moveToFirst()) return@use false
                 val flagsIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
-                if (flagsIndex < 0 || cursor.isNull(flagsIndex)) true
+                if (flagsIndex < 0 || cursor.isNull(flagsIndex)) false
                 else (cursor.getInt(flagsIndex) and DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE) != 0
             } ?: false
         }.getOrDefault(false)
@@ -417,10 +418,11 @@ fun Recording.resolvePlaybackUris(context: Context): List<Uri> {
                                     else size >= RecordingStorage.MIN_VALID_TS_BYTES &&
                                         maxOf(size + internalMediaBytes(context), activeBytes) >= minBytes
                                 } else {
-                                    internalParts.isEmpty() && activeBytes >= minBytes
+                                    maxOf(activeBytes, internalMediaBytes(context)) >= minBytes
                                 }
                             }
-                            else -> size >= RecordingStorage.MIN_VALID_TS_BYTES || (size < 0L && internalParts.isEmpty())
+                            // A pipe with unknown size still represents the first saved part.
+                        else -> size >= RecordingStorage.MIN_VALID_TS_BYTES || size < 0L
                         }
                         if (ready) primaryExternalUri = uri
                     }

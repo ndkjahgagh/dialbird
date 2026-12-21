@@ -122,8 +122,15 @@ class SmbMedia3DataSource(
             // re-running full TCP/SMB handshake on every seek.
             val routeKey = "${SmbRecordingStorage.computeTargetId(cfg).orEmpty()}|$targetPath"
             val lease = sessionPool.acquire(routeKey, cfg, targetPath)
-            val len = if (lease.reused && isGrowingProvider()) {
-                lease.session.refreshFileLength()
+            val len = if (lease.reused) {
+                // A capture may have finished while this session was idle.
+                try {
+                    lease.session.refreshFileLength()
+                } catch (failure: Throwable) {
+                    lease.markBroken()
+                    lease.close()
+                    throw failure
+                }
             } else {
                 lease.session.fileLength
             }
