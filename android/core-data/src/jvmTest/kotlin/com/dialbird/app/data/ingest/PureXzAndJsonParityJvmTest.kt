@@ -13,6 +13,25 @@ import java.io.ByteArrayOutputStream
 
 class PureXzAndJsonParityJvmTest {
     @Test
+    fun stateOnlyResetAfterRawChunkRestartsLiteralProbabilities() {
+        fun entries(range: IntRange) = range.joinToString("") { i ->
+            """<programme channel="ch.$i" start="20261204000000 +0000" stop="20261204010000 +0000"><title>Match #$i Highlights</title></programme>"""
+        }
+        val first = """<?xml version="1.0" encoding="UTF-8"?><tv>""" + entries(0 until 600)
+        val second = entries(600 until 1200) + "</tv>"
+        val out = ByteArrayOutputStream()
+        XZOutputStream(out, LZMA2Options(3), XZ.CHECK_CRC64).use { xz ->
+            xz.write(first.encodeToByteArray())
+            xz.flush()
+            xz.write(10)
+            xz.flush()
+            xz.write(second.encodeToByteArray())
+        }
+        val decoded = PureXzSource(Buffer().write(out.toByteArray())).buffer().use { it.readUtf8() }
+        assertEquals("$first\n$second", decoded)
+    }
+
+    @Test
     fun pureXzSourceMatchesTukaaniXzAcrossLzma2AndUncompressedChunks() {
         val sampleXml = buildString {
             append("""<?xml version="1.0" encoding="UTF-8"?><tv>""")

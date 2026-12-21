@@ -208,7 +208,7 @@ internal class PureXzSource(
         }
         dictSize = effectiveDict
         resetDictionary()
-        resetLzmaState(resetProps = true)
+        resetLzmaState()
         propsSet = false
         blockCompressedBytes = 0L
         crc32Acc = 0
@@ -253,7 +253,7 @@ internal class PureXzSource(
 
         val resetMode = (ctrl ushr 5) and 0x03
         when (resetMode) {
-            1 -> resetLzmaState(resetProps = false)
+            1 -> resetLzmaState()
             2, 3 -> {
                 if (resetMode == 3) resetDictionary()
                 val propByte = upstream.readByte().toInt() and 0xFF
@@ -267,7 +267,7 @@ internal class PureXzSource(
                 lc = lcNew
                 lp = lpNew
                 pb = pbNew
-                resetLzmaState(resetProps = true)
+                resetLzmaState()
                 propsSet = true
             }
         }
@@ -395,7 +395,7 @@ internal class PureXzSource(
         }
     }
 
-    private fun resetLzmaState(resetProps: Boolean) {
+    private fun resetLzmaState() {
         lzState = 0
         rep0 = 0
         rep1 = 0
@@ -412,11 +412,11 @@ internal class PureXzSource(
         alignDecoder.fill(1024)
         lenDecoder.reset()
         repLenDecoder.reset()
-        if (resetProps) {
-            val numLitStates = 0x300 shl (lc + lp)
-            if (literalProbs.size != numLitStates) literalProbs = ShortArray(numLitStates)
-            literalProbs.fill(1024)
-        }
+        // A state-only reset keeps the dictionary and lc/lp properties, but every
+        // probability model, including literals, starts again at the midpoint.
+        val numLitStates = 0x300 shl (lc + lp)
+        if (literalProbs.size != numLitStates) literalProbs = ShortArray(numLitStates)
+        literalProbs.fill(1024)
     }
 
     private fun emitByte(b: Byte) {
