@@ -250,7 +250,36 @@ class CrossProcessRecordingInvalidatorTest {
     }
 
     @Test
-    fun selfNudgeRefreshesDataVersionWithoutTriggeringFollowUpRescan() = runBlocking {
+    fun finalCommitDuringNudgeStillChangesTheNextPoll() = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-xproc-race-").toFile()
+        val file = dir.resolve("dialbird.db")
+        val gui = DialbirdDatabase.buildJvmDatabase(file)
+        val agent = DialbirdDatabase.buildJvmDatabase(file)
+        var calls = 0
+        val invalidator = CrossProcessRecordingInvalidator(gui, file, pollIntervalMs = 60_000L,
+            driver = androidx.sqlite.driver.bundled.BundledSQLiteDriver(), nudgeOverride = {
+            if (++calls == 1) {
+                assertEquals(1, agent.recordingDao().transitionWithCode("race", Recording.ACTIVE, Recording.COMPLETE))
+            }
+        })
+        try {
+            gui.recordingDao().insert(recording("race"))
+            assertFalse(invalidator.pollOnce())
+            agent.recordingDao().transitionWithCode("race", Recording.SCHEDULED, Recording.ACTIVE)
+            assertTrue(invalidator.pollOnce())
+            assertTrue(invalidator.pollOnce())
+            assertFalse(invalidator.pollOnce())
+            assertEquals(2, calls)
+        } finally {
+            invalidator.close()
+            gui.close()
+            agent.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun selfNudgeDoesNotTriggerFollowUpNotification() = runBlocking {
         val dir = Files.createTempDirectory("dialbird-xproc-self-").toFile()
         val dbFile = dir.resolve("dialbird.db")
         val gui = DialbirdDatabase.buildJvmDatabase(dbFile)
@@ -261,7 +290,7 @@ class CrossProcessRecordingInvalidatorTest {
             assertFalse(invalidator.pollOnce(), "baseline")
             assertEquals(1, agent.recordingDao().transitionWithCode("rec-self", Recording.SCHEDULED, Recording.ACTIVE))
             assertTrue(invalidator.pollOnce(), "external change detected and nudged")
-            // Immediately following poll should see updated data_version from post-nudge refresh and return false.
+            // A self-nudge changes data_version but preserves the signature.
             assertFalse(invalidator.pollOnce(), "self-nudge must update cached data_version and not trigger a second nudge")
         } finally {
             invalidator.close()

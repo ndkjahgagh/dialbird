@@ -526,7 +526,7 @@ object WindowsRecordingStorage {
         val existing = prefs.getString(Recording.PREF_DVR_PRIOR_ROOT_URIS)
             ?.lineSequence()
             ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() && !it.equals(normalized, ignoreCase = true) }
+            ?.filter { it.isNotEmpty() && parseLocalDirectoryPath(it)?.toPath()?.normalize() != dir.toPath().normalize() }
             ?.toList()
             .orEmpty()
         val updated = (listOf(normalized) + existing).take(MAX_PRIOR_ROOTS)

@@ -110,13 +110,9 @@ class CrossProcessRecordingInvalidator internal constructor(
                     val override = nudgeOverride
                     if (override != null) override() else nudgeRoomObservers()
                 }
-                // Re-read PRAGMA data_version after our own sentinel nudge commits so we don't re-scan recordings
-                // on the very next poll solely because of our own in-process sentinel transaction.
-                lastDataVersion = if (changed) {
-                    runCatching { readDataVersion(conn) }.getOrNull() ?: version
-                } else {
-                    version
-                }
+                // Commits racing with the nudge must still trigger the next scan.
+                // A self-nudge has the same signature and will not recurse.
+                lastDataVersion = version
                 lastSignature = signature
                 return changed
             } finally {

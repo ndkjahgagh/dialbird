@@ -151,7 +151,16 @@ class PlatformShellRemediationTest {
             val target = File(tempDir, "backup.json")
             writeOwnerOnlyTextFile(target, """{"ok":true}""")
             assertEquals("""{"ok":true}""", target.readText(Charsets.UTF_8))
-            // Overwriting an existing file must truncate and preserve owner-only permissions.
+            val failed = runCatching {
+                writeOwnerOnlyTextFile(target, "replacement") { channel, bytes ->
+                    channel.write(java.nio.ByteBuffer.wrap(bytes, 0, 3))
+                    throw java.io.IOException("Synthetic full disk")
+                }
+            }
+            assertTrue(failed.isFailure)
+            assertEquals("""{"ok":true}""", target.readText())
+            assertEquals(listOf(target), tempDir.listFiles()?.toList())
+            // A complete export replaces the prior backup.
             writeOwnerOnlyTextFile(target, """{"v":2}""")
             assertEquals("""{"v":2}""", target.readText(Charsets.UTF_8))
         } finally {

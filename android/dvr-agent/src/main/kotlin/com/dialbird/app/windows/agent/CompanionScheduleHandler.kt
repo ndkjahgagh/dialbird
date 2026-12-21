@@ -1132,7 +1132,14 @@ internal class CompanionScheduleHandler(
         if (title.isEmpty()) return null
         val enabled = channelDao.getAllEnabledChannels()
         if (enabled.isEmpty()) return null
-        enabled.firstOrNull { it.title.trim().equals(title, ignoreCase = true) }?.let { return it }
+        val exact = enabled.filter { it.title.trim().equals(title, ignoreCase = true) }
+        if (exact.isNotEmpty()) {
+            val preferred = exact.filter { it.sourceId == body.sourceId }.ifEmpty { exact }
+            // Source priority breaks ties only among copies of the same feed.
+            return preferred.first().takeIf {
+                preferred.distinctBy { row -> row.canonicalKey.ifBlank { row.channelId } }.size == 1
+            }
+        }
         val norm = normalizeTitle(title)
         if (norm.isNotEmpty()) {
             val fuzzy = enabled.filter { normalizeTitle(it.title) == norm }

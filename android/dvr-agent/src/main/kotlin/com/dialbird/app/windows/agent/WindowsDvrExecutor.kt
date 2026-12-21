@@ -407,8 +407,8 @@ class WindowsDvrExecutor(
                                 prefs.getString(DvrToastStrings.PREF_APP_LANGUAGE_TAG),
                             )
                             WindowsToastNotifier.notifyAsync(
-                                toastStrings.titleForStatus(Recording.PARTIAL),
                                 toastStrings.redactedBody,
+                                toastStrings.lowSpaceWarning,
                             )
                         },
                     )

@@ -668,6 +668,11 @@ class V354DvrAgentHardeningAndOptTest {
             )
             assertEquals(null, resolver.resolveMatchedChannel(ambRec, db))
 
+            db.channelDao().insertBatch(listOf(
+                ChannelEntity("exact-a", "src-1", "a", title = "Shared", canonicalKey = "a"),
+                ChannelEntity("exact-b", "src-1", "b", title = "Shared", canonicalKey = "b"),
+            ))
+            assertEquals(null, resolver.resolveMatchedChannel(ambRec.copy(channelTitle = "Shared"), db))
             val sameCanonRec = ambRec.copy(id = "r-same", channelTitle = "News 24")
             assertEquals("ch-dup-1", resolver.resolveMatchedChannel(sameCanonRec, db)?.channelId)
         } finally {

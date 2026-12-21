@@ -36,7 +36,7 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
 import java.io.File
 import java.io.FilenameFilter
-import java.nio.file.FileAlreadyExistsException
+import java.nio.file.StandardCopyOption
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.AclEntry
@@ -411,43 +411,33 @@ private fun restrictNonPosixOwnerOnly(path: java.nio.file.Path, target: File) {
     }
 }
 
-internal fun writeOwnerOnlyTextFile(target: File, content: String) {
-    val path = target.toPath()
-    val absParent = path.toAbsolutePath().parent
-    if (absParent != null && !Files.exists(absParent)) {
-        Files.createDirectories(absParent)
-    }
-    val ownerOnlyPosix = PosixFilePermissions.fromString("rw-------")
-    val posixSupported = runCatching {
-        val storeAnchor = absParent ?: path.toAbsolutePath()
-        Files.getFileStore(storeAnchor).supportsFileAttributeView("posix")
-    }.getOrDefault(false)
-
-    val bytes = content.toByteArray(Charsets.UTF_8)
-    if (posixSupported) {
-        // Atomically create with 0600 permissions before writing any content (no TOCTOU window).
-        if (!Files.exists(path)) {
-            try {
-                Files.createFile(path, PosixFilePermissions.asFileAttribute(ownerOnlyPosix))
-            } catch (_: FileAlreadyExistsException) {
-                // Concurrent creation: harden below before writing any bytes.
-            }
+internal fun writeOwnerOnlyTextFile(
+    target: File,
+    content: String,
+    write: (java.nio.channels.FileChannel, ByteArray) -> Unit = { channel, bytes ->
+        val buffer = java.nio.ByteBuffer.wrap(bytes)
+        while (buffer.hasRemaining()) channel.write(buffer)
+    },
+) {
+    val destination = target.toPath().toAbsolutePath()
+    val parent = requireNotNull(destination.parent)
+    Files.createDirectories(parent)
+    val posix = Files.getFileStore(parent).supportsFileAttributeView("posix")
+    val staged = if (posix) {
+        Files.createTempFile(parent, ".dialbird-", ".tmp",
+            PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+    } else Files.createTempFile(parent, ".dialbird-", ".tmp")
+    try {
+        if (!posix) restrictNonPosixOwnerOnly(staged, staged.toFile())
+        java.nio.channels.FileChannel.open(staged, StandardOpenOption.WRITE, java.nio.file.LinkOption.NOFOLLOW_LINKS).use {
+            write(it, content.toByteArray(Charsets.UTF_8))
+            it.force(true)
         }
-        Files.setPosixFilePermissions(path, ownerOnlyPosix)
-        Files.write(path, bytes, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)
-        return
+        // A filesystem without atomic replacement must leave the last backup untouched.
+        Files.move(staged, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    } finally {
+        Files.deleteIfExists(staged)
     }
-
-    // Non-POSIX (e.g., Windows NTFS): create empty file and lock ACLs BEFORE writing content.
-    if (!Files.exists(path)) {
-        try {
-            Files.createFile(path)
-        } catch (_: FileAlreadyExistsException) {
-            // File already exists; restrict ACL before truncating and writing.
-        }
-    }
-    restrictNonPosixOwnerOnly(path, target)
-    Files.write(path, bytes, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)
 }
 
 private suspend fun chooseDocument(

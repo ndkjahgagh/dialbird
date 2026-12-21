@@ -49,7 +49,14 @@ internal class DvrStreamRequestResolver(
         if (title.isEmpty()) return null
         val enabled = db.channelDao().getAllEnabledChannels()
         if (enabled.isEmpty()) return null
-        enabled.firstOrNull { it.title.trim().equals(title, ignoreCase = true) }?.let { return it }
+        val exact = enabled.filter { it.title.trim().equals(title, ignoreCase = true) }
+        if (exact.isNotEmpty()) {
+            val preferred = exact.filter { it.sourceId == rec.sourceId }.ifEmpty { exact }
+            // Source priority breaks ties only among copies of the same feed.
+            return preferred.first().takeIf {
+                preferred.distinctBy { row -> row.canonicalKey.ifBlank { row.channelId } }.size == 1
+            }
+        }
         val normTarget = normalizeChannelTitle(title)
         if (normTarget.isNotEmpty()) {
             val fuzzy = enabled.filter { normalizeChannelTitle(it.title) == normTarget }

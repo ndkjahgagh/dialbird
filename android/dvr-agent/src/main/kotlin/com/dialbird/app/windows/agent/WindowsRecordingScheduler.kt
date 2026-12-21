@@ -631,7 +631,8 @@ class WindowsRecordingScheduler(
     override fun saveSafTreeUri(treeUri: String) {
         val prev = prefs.getString(Recording.PREF_DVR_SAF_TREE_URI)
         val normalized = WindowsRecordingStorage.parseLocalDirectoryPath(treeUri)?.toURI()?.toString() ?: treeUri
-        if (!prev.isNullOrBlank() && !prev.equals(normalized, ignoreCase = true)) {
+        if (!prev.isNullOrBlank() && WindowsRecordingStorage.parseLocalDirectoryPath(prev)?.toPath()?.normalize() !=
+            WindowsRecordingStorage.parseLocalDirectoryPath(normalized)?.toPath()?.normalize()) {
             WindowsRecordingStorage.recordPriorRootUri(prefs, prev)
         }
         prefs.edit { putString(Recording.PREF_DVR_SAF_TREE_URI, normalized) }
