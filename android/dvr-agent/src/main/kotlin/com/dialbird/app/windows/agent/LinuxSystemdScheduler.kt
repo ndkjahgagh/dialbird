@@ -43,6 +43,32 @@ class LinuxSystemdScheduler(
 
     override fun scheduleHashCacheDir(): File = paths.dvrLogsDir
 
+    override fun scheduleCommandVersion(): String {
+        val resolved = resolveAgentCommand()
+        return (listOf(resolved.command) + resolved.baseArguments).joinToString("\u0000", prefix = "|")
+    }
+
+    override fun reusableRecordingIds(candidates: Set<String>): Set<String> {
+        val timers = candidates.mapNotNull { id ->
+            val task = recordingTaskName(id)
+            completeUnit(task)?.name?.let { it to id }
+        }.toMap()
+        val reusable = mutableSetOf<String>()
+        // Keep each listing below the process runner's output limit. Name-based matching also
+        // handles units that disappear between the file checks and systemd's response.
+        for (batch in timers.keys.chunked(128)) {
+            val listing = runSystemctl(
+                "systemctl", "--user", "list-unit-files", "--type=timer", "--no-legend", "--no-pager",
+                *batch.toTypedArray(),
+            ).getOrNull() ?: continue
+            for (line in listing.lineSequence()) {
+                val columns = line.trim().split(WHITESPACE_RE, limit = 3)
+                if (columns.getOrNull(1) == "enabled") timers[columns[0]]?.let(reusable::add)
+            }
+        }
+        return reusable
+    }
+
     override fun recordingTaskName(recordingId: String, prefix: String): String {
         require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
         require(VALID_PREFIX_RE.matches(prefix)) { "Invalid task prefix: $prefix" }
@@ -338,11 +364,17 @@ class LinuxSystemdScheduler(
         return runSystemctl("systemctl", "--user", "start", "--no-block", "$taskName.service").map { Unit }
     }
 
-    override fun queryTaskExists(taskName: String): Boolean {
+    private fun completeUnit(taskName: String): File? {
         validateUnitName(taskName)
-        val hasLocalUnit = timerUnitFile(taskName).isFile || serviceUnitFile(taskName).isFile
-        if (!hasLocalUnit) return false
-        return runSystemctl("systemctl", "--user", "cat", "$taskName.timer").isSuccess
+        val service = serviceUnitFile(taskName)
+        if (!service.isFile || service.length() == 0L) return null
+        if (taskName == logonRecoveryTaskName()) return service
+        return timerUnitFile(taskName).takeIf { it.isFile && it.length() > 0L }
+    }
+
+    override fun queryTaskExists(taskName: String): Boolean {
+        val unit = completeUnit(taskName) ?: return false
+        return runSystemctl("systemctl", "--user", "is-enabled", "--quiet", unit.name).isSuccess
     }
 
     override fun deleteTask(taskName: String): Boolean {

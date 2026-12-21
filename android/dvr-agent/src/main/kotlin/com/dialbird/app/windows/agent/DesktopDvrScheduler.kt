@@ -127,6 +127,9 @@ interface DesktopDvrScheduler {
     /** Changes when an unchanged schedule needs a different agent command line. */
     fun scheduleCommandVersion(): String = ""
 
+    /** An orphan inventory may include partial registrations that need repair before reuse. */
+    fun reusableRecordingIds(candidates: Set<String>): Set<String> = candidates
+
     /**
      * P58: Optional batch install hook (used by [LinuxSystemdScheduler] to write all changed unit
      * files first and issue a single `daemon-reload` + `enable`). Returns `null` to fall back to
@@ -212,6 +215,8 @@ interface DesktopDvrScheduler {
         }
 
         val toCreate = ArrayList<ScheduledTaskRequest>()
+        val commandVersion by lazy { scheduleCommandVersion() }
+        val reusableIds by lazy { reusableRecordingIds(existingIds.intersect(effectiveSchedules.keys)) }
         for ((recId, startMs) in effectiveSchedules) {
             if (!WindowsTaskScheduler.isValidRecordingId(recId)) {
                 failed.add(recId)
@@ -219,9 +224,9 @@ interface DesktopDvrScheduler {
             }
             val endMs = desiredEnds[recId]
             val taskName = recordingTaskName(recId)
-            val hash = computeScheduleHash(taskName, startMs, endMs, wakeToRun, allowLoopback)
+            val hash = computeScheduleHash(taskName, startMs, endMs, wakeToRun, allowLoopback, commandVersion)
             // P58: Skip re-registering OS tasks whose schedule/options hash matches and task still exists.
-            if (recId in existingIds && prevHashes[recId] == hash) {
+            if (recId in existingIds && prevHashes[recId] == hash && recId in reusableIds) {
                 nextHashes[recId] = hash
                 continue
             }
@@ -283,8 +288,8 @@ interface DesktopDvrScheduler {
         endMs: Long?,
         wakeToRun: Boolean,
         allowLoopback: Boolean,
+        commandVersion: String,
     ): String {
-        val commandVersion = scheduleCommandVersion()
         val raw = "$taskName|$startMs|${endMs ?: -1L}|$wakeToRun|$allowLoopback$commandVersion"
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
         return digest.take(8).joinToString("") { "%02x".format(it) }

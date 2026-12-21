@@ -121,19 +121,79 @@ class WaveP34ASchedulersTest {
     // ==================== P58: Hash-skip unchanged tasks & Linux single batched reload/enable ====================
 
     @Test
+    fun linuxReconciliationRepairsPartialDisabledAndRelocatedUnits() {
+        val paths = WindowsPlatformPaths.detect(tempFolder.newFolder("data")).ensureDirectories()
+        val units = tempFolder.newFolder("units")
+        val oldAgent = tempFolder.newFile("old-agent")
+        val desired = mapOf("rec1" to System.currentTimeMillis() + 600_000L)
+        var enabled = true
+        var listedTimer = ""
+        val commands = mutableListOf<List<String>>()
+        fun scheduler(agent: File) = LinuxSystemdScheduler(
+            paths, unitDirOverride = units, agentExeOverride = agent,
+            commandRunner = { cmd ->
+                commands.add(cmd)
+                when {
+                    "list-units" in cmd -> Result.success(listedTimer)
+                    "list-unit-files" in cmd -> Result.success("$listedTimer " + if (enabled) "enabled" else "disabled")
+                    else -> Result.success("")
+                }
+            },
+        )
+        val original = scheduler(oldAgent)
+        val name = original.recordingTaskName("rec1")
+        val service = original.serviceUnitFile(name)
+        val timer = original.timerUnitFile(name)
+        fun verifyRepair(current: LinuxSystemdScheduler) {
+            commands.clear()
+            val result = current.reconcileRecordingTasks(desired)
+            assertTrue(result.failedTaskIds.isEmpty())
+            assertEquals(listOf("rec1"), result.updatedTaskIds)
+            assertTrue(service.isFile && timer.isFile)
+            assertEquals(1, commands.count { "daemon-reload" in it })
+            assertEquals(1, commands.count { "enable" in it && timer.name in it })
+        }
+        verifyRepair(original)
+        assertTrue(service.readText().contains("old-agent"))
+        assertTrue(timer.delete())
+        verifyRepair(original)
+        assertTrue(service.delete())
+        verifyRepair(original)
+        assertTrue(timer.delete() && service.delete())
+        verifyRepair(original)
+        listedTimer = timer.name
+        assertTrue(timer.delete() && service.delete())
+        verifyRepair(original)
+        enabled = false
+        verifyRepair(original)
+        enabled = true
+        assertTrue(oldAgent.delete())
+        val moved = scheduler(tempFolder.newFile("new-agent"))
+        verifyRepair(moved)
+        assertTrue(service.readText().contains("new-agent"))
+        assertFalse(service.readText().contains("old-agent"))
+        assertTrue(moved.reconcileRecordingTasks(desired).updatedTaskIds.isEmpty())
+    }
+
+    @Test
     fun p58_reconcileSkipsUnchangedSchedules_andLinuxBatchesDaemonReloadAndEnable() {
         val root = tempFolder.newFolder("p58-linux")
         val unitDir = tempFolder.newFolder("p58-units")
         val paths = WindowsPlatformPaths.detect(root).ensureDirectories()
         val fakeAgent = File(tempFolder.root, "dialbird-dvr-agent").apply { writeText("stub") }
         val commands = ArrayList<List<String>>()
+        var disabledTimer: String? = null
         val linux = LinuxSystemdScheduler(
             paths = paths,
             unitDirOverride = unitDir,
             agentExeOverride = fakeAgent,
             commandRunner = { cmd ->
                 commands.add(cmd)
-                Result.success("OK")
+                if ("list-unit-files" in cmd) {
+                    Result.success(cmd.filter { it.endsWith(".timer") }.reversed().joinToString("\n") {
+                        if (it == disabledTimer) "$it disabled enabled" else "$it enabled disabled"
+                    })
+                } else Result.success("OK")
             },
         )
         val start1 = System.currentTimeMillis() + 600_000L
@@ -150,5 +210,15 @@ class WaveP34ASchedulersTest {
         assertTrue("Second reconcile with identical hashes must skip OS task writes", second.updatedTaskIds.isEmpty())
         assertFalse(commands.any { "daemon-reload" in it })
         assertFalse(commands.any { "enable" in it })
+        val listing = commands.single { "list-unit-files" in it }
+        assertEquals(2, listing.count { it.endsWith(".timer") })
+        assertFalse(commands.any { "is-enabled" in it })
+
+        commands.clear()
+        disabledTimer = linux.timerUnitFile(linux.recordingTaskName("rec_2")).name
+        val repaired = linux.reconcileRecordingTasks(desiredSchedules = desired)
+        assertEquals(listOf("rec_2"), repaired.updatedTaskIds)
+        assertEquals(1, commands.count { "list-unit-files" in it })
+        assertFalse(commands.any { "is-enabled" in it })
     }
 }
