@@ -418,6 +418,70 @@ class JellyfinControllerTest {
         assertEquals(0, unconfigured.clientsCreated())
     }
 
+    @Test fun returnHomeDiscardsInFlightLibrarySuccessAndFailure() = runTest(dispatcher) {
+        for (code in listOf(200, 500)) {
+            val started = java.util.concurrent.CountDownLatch(1)
+            val finish = java.util.concurrent.CountDownLatch(1)
+            val done = java.util.concurrent.CountDownLatch(1)
+            val e = mockEnv(
+                initial = configuredUi { it.copy(views = listOf(JellyfinLibraryView("v1", "Movies"))) },
+                ioDispatcher = Dispatchers.IO,
+            ) { req, _ ->
+                started.countDown()
+                try {
+                    finish.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                    Response.Builder().request(req).protocol(Protocol.HTTP_1_1).message("fixture").code(code)
+                        .body("""{"TotalRecordCount":1,"Items":[{"Id":"old","Name":"Old","Type":"Movie"}]}""".toResponseBody(null))
+                        .build()
+                } finally { done.countDown() }
+            }
+            try {
+                e.c.selectJellyfinView("v1")
+                awaitCondition { started.count == 0L }
+                assertEquals(0L, started.count)
+                e.c.selectJellyfinView(null)
+            } finally { finish.countDown() }
+            awaitCondition { done.count == 0L }
+            assertEquals(0L, done.count)
+            runCurrent()
+            val jf = e.ui.value.jellyfin
+            assertNull(jf.homeError)
+            assertNull(jf.selectedViewId)
+            assertFalse(jf.isLoadingItems)
+            assertTrue(jf.browseItems.isEmpty())
+        }
+    }
+
+    @Test fun gatedSearchVisitsNinthLibraryAndRetainsPartialFailure() = runTest(dispatcher) {
+        val views = (1..9).map { JellyfinLibraryView("v$it", "Movies") }
+        val ui = configuredUi { it.copy(views = views) }
+        val seen = CopyOnWriteArrayList<String>()
+        val e = mockEnv(
+            initial = ui.copy(activeProfile = ui.activeProfile.copy(allowedGroupsJson = """["Movies"]""")),
+            ioDispatcher = Dispatchers.IO,
+        ) { req, _ ->
+            val view = req.url.queryParameter("ParentId")
+            val offset = req.url.queryParameter("StartIndex")
+            seen.add("$view/$offset")
+            val total = if (view == "v1") 2 else 1
+            val result = """{"TotalRecordCount":$total,"Items":[{"Id":"$view-$offset","Name":"Film","Type":"Movie"}]}"""
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).message("fixture")
+                .code(if (view == "v2") 500 else 200).body(result.toResponseBody(null)).build()
+        }
+        e.c.updateJellyfinSearchQuery("Film")
+        advanceTimeBy(1000)
+        awaitCondition { !e.ui.value.jellyfin.isLoadingItems }
+        assertTrue(e.ui.value.jellyfin.browseHasMore)
+        assertNotNull(e.ui.value.jellyfin.homeError)
+        e.c.loadMoreJellyfinBrowseItems()
+        awaitCondition { !e.ui.value.jellyfin.isLoadingItems }
+        assertTrue("v9/0" in seen)
+        assertTrue("v1/1" in seen)
+        assertTrue(e.ui.value.jellyfin.browseItems.any { it.id == "v9-0" })
+        assertNotNull(e.ui.value.jellyfin.homeError)
+        assertFalse(e.ui.value.jellyfin.browseHasMore)
+    }
+
     @Test fun selectView_nullClearsBrowseWithoutReloadWhenViewsKnown() = runTest(dispatcher) {
         val e = env(configuredUi {
             it.copy(

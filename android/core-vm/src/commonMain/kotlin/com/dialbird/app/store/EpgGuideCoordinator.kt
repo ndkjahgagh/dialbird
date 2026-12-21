@@ -106,6 +106,13 @@ internal class EpgGuideCoordinator(
             channelPrefs = currentState.channelPrefs,
             profile = currentState.activeProfile,
         )
+        // Never leave cards from a previous profile or guide mapping on screen
+        // during the deferred cold sports sweep.
+        if (currentState.providerEvents.isNotEmpty() &&
+            synchronized(pastEventsCacheLock) { eventsScope?.copy(epgRev = currentRebuildKey.epgRev) != currentRebuildKey }
+        ) {
+            store.uiStateHolder.update { it.copy(providerEvents = emptyList()) }
+        }
         val nowWallMs = store.storePlatform.currentTimeMs()
         val isFreshForegroundReturn = fromForeground &&
             lastCompletedRebuildKey == currentRebuildKey &&
@@ -130,6 +137,9 @@ internal class EpgGuideCoordinator(
         val expectedEpgGen = epgIndexGen.incrementAndGet()
         store.jobs.launchKeyed(store.parentScope, ParentalSessionCoordinator.JOB_EPG_RELOAD, store.ioDispatcher) {
             val state = store.uiStateHolder.value
+            if (state.activeProfile != currentRebuildKey.profile || state.effectiveParentRules != currentRebuildKey.parentRules ||
+                state.channelPrefs != currentRebuildKey.channelPrefs || state.catalogRevision != currentRebuildKey.catalogRev
+            ) return@launchKeyed
             val effParent = state.effectiveParentRules
             val enabledSources = state.sources.filter { it.enabled }
             val sourcesById = enabledSources.associateBy { it.id }
