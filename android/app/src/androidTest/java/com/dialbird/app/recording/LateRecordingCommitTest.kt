@@ -66,7 +66,15 @@ class LateRecordingCommitTest {
                         feedKey = source, title = "Late commit", startMs = start, endMs = start + 5_000L,
                     )
                     try {
-                        val committed = enqueueBehindWriter(db, item)
+                        // The default run controls delivery so CI need not race a vendor-specific
+                        // minimum alarm interval. The opt-in run uses the actual platform timer.
+                        val realAlarm = InstrumentationRegistry.getArguments().getString("lateCommitRealAlarm") == "true"
+                        val committed = enqueueBehindWriter(db, item, if (realAlarm) 1_500L else 4_000L)
+                        if (!realAlarm) {
+                            RecordingScheduler.cancelAlarmForRecording(context, item.id)
+                            delay((item.endMs + 500L - System.currentTimeMillis()).coerceAtLeast(0L))
+                            deliverRecordingAlarm(context, item.id)
+                        }
                         val timing = "key=${item.id.hashCode()} start=$start committed=$committed end=${item.endMs}"
                         android.util.Log.i("DialbirdDvrTiming", timing)
                         assertTrue("No recording time remained at commit. $timing", committed in start until item.endMs)
@@ -97,7 +105,7 @@ class LateRecordingCommitTest {
         }
     }
 
-    private suspend fun enqueueBehindWriter(db: DialbirdDatabase, item: Recording): Long = coroutineScope {
+    private suspend fun enqueueBehindWriter(db: DialbirdDatabase, item: Recording, remainingMs: Long): Long = coroutineScope {
         val acquired = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         // Use a sibling coroutine so add() cannot inherit the writer's Room transaction.
@@ -114,8 +122,7 @@ class LateRecordingCommitTest {
             RecordingScheduler.add(context, item)
             System.currentTimeMillis()
         }
-        // Leave less time than this device's minimum alarm delivery delay.
-        delay(item.endMs - 1_500L - System.currentTimeMillis())
+        delay(item.endMs - remainingMs - System.currentTimeMillis())
         assertFalse("The writer did not hold the insert", enqueue.isCompleted)
         release.complete(Unit)
         enqueue.await()

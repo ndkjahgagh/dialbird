@@ -1,6 +1,8 @@
 package com.dialbird.app.recording
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
 import android.graphics.SurfaceTexture
 import android.media.MediaExtractor
 import android.net.Uri
@@ -160,9 +162,7 @@ class RecorderDeviceTest {
                     // to check both continuity and idempotence of the late delivery.
                     RecordingScheduler.cancelAlarmForRecording(context, next.id)
                     delay((next.endMs + 500L - System.currentTimeMillis()).coerceAtLeast(0L))
-                    context.sendBroadcast(android.content.Intent(context, RecordingAlarmReceiver::class.java)
-                        .setAction(RecordingScheduler.START).putExtra("id", next.id))
-                    instrument.waitForIdleSync()
+                    deliverRecordingAlarm(context, next.id)
                 }
                 withTimeout(45_000) {
                     for (item in scheduled)
@@ -315,4 +315,15 @@ class RecorderDeviceTest {
             }
         } finally { dir.deleteRecursively() }
     }
+}
+
+/** Wait for the receiver's goAsync() work, including the expiry decision. */
+internal fun deliverRecordingAlarm(context: Context, id: String) {
+    val finished = CountDownLatch(1)
+    val alarm = Intent(context, RecordingAlarmReceiver::class.java)
+        .setAction(RecordingScheduler.START).putExtra("id", id)
+    context.sendOrderedBroadcast(alarm, null, object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) { finished.countDown() }
+    }, null, 0, null, null)
+    assertTrue("Late alarm did not finish", finished.await(12, TimeUnit.SECONDS))
 }

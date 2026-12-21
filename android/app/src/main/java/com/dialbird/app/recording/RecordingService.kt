@@ -211,12 +211,15 @@ class RecordingService : Service() {
         }
         stopFinalized.set(false)
         isTimeoutShutdown.set(false)
-        beginTask(id, hasBridge)
+        val adjacentStart = if (flags and START_FLAG_REDELIVERY == 0) {
+            intent?.getLongExtra(EXTRA_ADJACENT_START, -1L)?.takeIf { it >= 0L }
+        } else null // Redelivery can resume the ACTIVE row after an interrupted handoff.
+        beginTask(id, hasBridge, adjacentStart)
         return START_REDELIVER_INTENT
     }
 
     // Both alarm deliveries and local handoffs serialize on the main thread.
-    private fun beginTask(id: String, hasBridge: Boolean, adjacentStart: Long? = null) {
+    private fun beginTask(id: String, hasBridge: Boolean, adjacentStart: Long?) {
         if (tasks.containsKey(id)) {
             if (hasBridge) RecordingScheduler.releaseStartBridgeWakeLock()
             return
@@ -239,7 +242,13 @@ class RecordingService : Service() {
         for (item in adjacent) {
             if (item.endMs <= System.currentTimeMillis() || RecordingScheduler.isAfterBoot(item) || isRunning(item.id)) continue
             RecordingScheduler.traceStart(this, item.id, "handoff", boundary)
-            beginTask(item.id, hasBridge = false, adjacentStart = boundary)
+            // A separate start ID lets Android redeliver this booking after process
+            // death. A rejected handoff must leave the alarm and row untouched.
+            val next = RecordingScheduler.service(this, RecordingScheduler.START, item.id)
+                .putExtra(EXTRA_ADJACENT_START, boundary)
+            runCatching { startService(next) }.onFailure {
+                RecordingScheduler.traceStart(this, item.id, "handoff_denied", boundary)
+            }
         }
     }
 
@@ -1216,6 +1225,7 @@ class RecordingService : Service() {
 
     companion object {
         const val OPEN_LIBRARY = "com.dialbird.app.OPEN_RECORDINGS"
+        private const val EXTRA_ADJACENT_START = "dialbird.extra.ADJACENT_START"
         private const val EXTRA_NOTIFICATION_STOP = "notification_stop"
         private const val NOTIFICATION = 2801
         private const val CHANNEL = "dialbird_recordings"
