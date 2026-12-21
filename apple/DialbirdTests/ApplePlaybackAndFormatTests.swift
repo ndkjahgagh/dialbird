@@ -1410,6 +1410,20 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertNil(coordinator.handleStartFile())
     }
 
+    func testSkipClockWaitsForASampleAndConvertsMultipartTimeOnce() {
+        var converted: [Int64] = []
+        let titleTime: (Int64) -> Int64 = { local in
+            converted.append(local)
+            return 60_000 + local
+        }
+        XCTAssertNil(PlayerOverlayView.sampledTitlePosition(localMs: nil, toTitle: titleTime))
+        XCTAssertNil(PlayerOverlayView.sampledTitlePosition(localMs: -1, toTitle: titleTime))
+        XCTAssertTrue(converted.isEmpty)
+        XCTAssertEqual(PlayerOverlayView.sampledTitlePosition(localMs: 0, toTitle: { $0 }), 0)
+        XCTAssertEqual(PlayerOverlayView.sampledTitlePosition(localMs: 5_000, toTitle: titleTime), 65_000)
+        XCTAssertEqual(converted, [5_000])
+    }
+
     func testMpvTrackChannelCountsDistinguishMonoFromStereoAndUnknown() {
         XCTAssertEqual(ApplePlayerSlotHandle.mpvAudioChannelCount(-1), 0)
         XCTAssertEqual(ApplePlayerSlotHandle.mpvAudioChannelCount(0), 0)

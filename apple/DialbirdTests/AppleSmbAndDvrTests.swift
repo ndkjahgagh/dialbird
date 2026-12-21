@@ -450,6 +450,45 @@ final class AppleSmbAndDvrTests: XCTestCase {
         XCTAssertEqual(resumed.startPositionMs?.int64Value, 42_000)
     }
 
+    func testCompanionRemovalDoesNotOverruleRefusalWithFilteredList() async throws {
+        for status in [400, 401, 403, 404, 409, 429] {
+            do {
+                try await LanDvrCompanionClient.confirmRemoval(
+                    id: "hidden", removal: RemoteRemovalDeadline(seconds: 10),
+                    submit: { _ in throw NSError(domain: "LanCompanion", code: status) },
+                    readBack: {
+                        XCTFail("A filtered listing cannot override a definite response")
+                        return []
+                    }
+                )
+                XCTAssertEqual(status, 404)
+            } catch {
+                XCTAssertNotEqual(status, 404)
+                XCTAssertEqual((error as NSError).domain, "LanCompanion")
+                XCTAssertEqual((error as NSError).code, status)
+            }
+        }
+    }
+
+    func testScheduledCompanionRemovalRequiresVisibleKnownStatus() {
+        var row = CompanionRecordingItem(
+            id: "visible", channelId: "ch", sourceId: "source", channelTitle: "Channel",
+            title: "Game", startMs: 200, endMs: 300, status: Recording.Companion.shared.SCHEDULED, detail: ""
+        )
+        XCTAssertEqual(AppleDvrBridge.scheduledRemovalAction(id: "hidden", rows: [row]), .unconfirmed)
+        XCTAssertEqual(AppleDvrBridge.scheduledRemovalAction(id: row.id, rows: [row]), .cancel)
+        row.status = Recording.Companion.shared.ACTIVE
+        XCTAssertEqual(AppleDvrBridge.scheduledRemovalAction(id: row.id, rows: [row]), .cancel)
+        row.status = Recording.Companion.shared.COMPLETE
+        XCTAssertEqual(AppleDvrBridge.scheduledRemovalAction(id: row.id, rows: [row]), .preserve)
+        row.status = Recording.Companion.shared.PARTIAL
+        XCTAssertEqual(AppleDvrBridge.scheduledRemovalAction(id: row.id, rows: [row]), .preserve)
+        row.status = Recording.Companion.shared.FAILED
+        XCTAssertEqual(AppleDvrBridge.scheduledRemovalAction(id: row.id, rows: [row]), .delete)
+        row.status = "UNKNOWN"
+        XCTAssertEqual(AppleDvrBridge.scheduledRemovalAction(id: row.id, rows: [row]), .unconfirmed)
+    }
+
     func testCompanionRemovalReadbackConfirmsOnlyAbsentIdWithoutRepeatingWrite() async throws {
         var writes = 0
         var reads = 0

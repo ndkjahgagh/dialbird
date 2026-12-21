@@ -215,6 +215,19 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         }
     }
 
+    enum ScheduledRemovalAction: Equatable { case cancel, delete, preserve, unconfirmed }
+
+    static func scheduledRemovalAction(id: String, rows: [CompanionRecordingItem]) -> ScheduledRemovalAction {
+        // A profile-filtered listing can omit a recording that still exists.
+        guard let row = rows.first(where: { $0.id == id }) else { return .unconfirmed }
+        switch row.status {
+        case Recording.Companion.shared.SCHEDULED, Recording.Companion.shared.ACTIVE: return .cancel
+        case Recording.Companion.shared.COMPLETE, Recording.Companion.shared.PARTIAL: return .preserve
+        case Recording.Companion.shared.FAILED: return .delete
+        default: return .unconfirmed
+        }
+    }
+
     func removeRecording(item: Recording, forceRemoveRowOnly: Bool) -> RecordingRemoveResult {
         if forceRemoveRowOnly {
             return AppleResultFactories.shared.recordingRemoved()
@@ -236,7 +249,7 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
             }
             if let server = companion.currentServer, let safeId = Self.sanitizedRecordingId(item.id) {
                 let errBox = LockedBox<Error>()
-                let blockedCompletedBox = LockedBox<Bool>()
+                let blockedRemoval = LockedBox<String>()
                 let semaphore = DispatchSemaphore(value: 0)
                 let localWasScheduled = (item.status == Recording.Companion.shared.SCHEDULED)
                 let removal = RemoteRemovalDeadline(seconds: 10)
@@ -254,18 +267,16 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
                             let lookupBudget = removal.remaining
                             guard lookupBudget >= 0.5 else { throw URLError(.timedOut) }
                             let remoteItems = try await self.companion.fetchRecordings(server: server, resourceTimeout: lookupBudget)
-                            if let remote = remoteItems.first(where: { $0.id == safeId }) {
-                                if remote.status == Recording.Companion.shared.SCHEDULED ||
-                                    remote.status == Recording.Companion.shared.ACTIVE {
-                                    try await self.companion.removeRecording(id: safeId, server: server, cancelOnly: true, removal: removal)
-                                } else if remote.status == Recording.Companion.shared.COMPLETE ||
-                                    remote.status == Recording.Companion.shared.PARTIAL {
-                                    blockedCompletedBox.set(true)
-                                } else {
-                                    try await self.companion.removeRecording(id: safeId, server: server, cancelOnly: false, removal: removal)
-                                }
+                            switch Self.scheduledRemovalAction(id: safeId, rows: remoteItems) {
+                            case .cancel:
+                                try await self.companion.removeRecording(id: safeId, server: server, cancelOnly: true, removal: removal)
+                            case .delete:
+                                try await self.companion.removeRecording(id: safeId, server: server, cancelOnly: false, removal: removal)
+                            case .preserve:
+                                blockedRemoval.set("Recording already completed on LAN DVR Companion. Refresh before deleting.")
+                            case .unconfirmed:
+                                blockedRemoval.set("Recording status unavailable. Refresh Companion recordings before deleting.")
                             }
-                            // If absent on Companion, treat as already removed so local row cleans up cleanly.
                         } else {
                             try await self.companion.removeRecording(id: safeId, server: server, cancelOnly: false, removal: removal)
                         }
@@ -280,10 +291,10 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
                             reason: "Timed out deleting recording on LAN DVR Companion."
                         )
                     }
-                } else if blockedCompletedBox.get() == true {
+                } else if let reason = blockedRemoval.get() {
                     return AppleResultFactories.shared.recordingStorageDeleteFailed(
                         storage: "Companion",
-                        reason: "Recording already completed on LAN DVR Companion; refresh before deleting."
+                        reason: reason
                     )
                 } else if isCompanionManaged, let err = errBox.get() {
                     return AppleResultFactories.shared.recordingStorageDeleteFailed(

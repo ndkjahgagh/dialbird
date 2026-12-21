@@ -2198,22 +2198,31 @@ struct PlayerOverlayView: View {
         }
     }
 
+    // A missing playback clock must not consume a marker starting at zero.
+    // Plex segment boundaries are in title time, even on a later part.
+    nonisolated static func sampledTitlePosition(
+        localMs: Int64?, toTitle: (Int64) -> Int64
+    ) -> Int64? {
+        guard let localMs, localMs >= 0 else { return nil }
+        return toTitle(localMs)
+    }
+
     private func startPositionPolling() {
         pollTask?.cancel()
         pollTask = Task { @MainActor in
             while !Task.isCancelled {
                 if model.playbackEngine.hasSlot(slotId: 0) {
                     let handle = model.playbackEngine.acquireSlot(slotId: 0)
-                    let sample = handle.currentPositionMs()?.int64Value
-                    let rawPos = sample ?? 0
                     let rawDur = handle.durationMs()?.int64Value ?? 0
                     // M138: Convert stacked multi-part Plex positions/durations into title time.
-                    let pos = model.store.playerTitlePosition(local: rawPos)
+                    let titlePosition = Self.sampledTitlePosition(localMs: handle.currentPositionMs()?.int64Value) {
+                        model.store.playerTitlePosition(local: $0)
+                    }
                     let dur = model.store.playerTitleDuration(local: rawDur)
                     let st = model.uiState
                     let sp = st.singlePlayer
                     var prompt: SkipPrompt?
-                    if sample != nil, !isScrubbing, st.jellyfinSkipMode != .off,
+                    if let pos = titlePosition, !isScrubbing, st.jellyfinSkipMode != .off,
                        let slot = handle as? ApplePlayerSlotHandle,
                        let segment = sp.activeMediaSegments.first(where: {
                            ($0.type == .intro || $0.type == .outro || $0.type == .commercial) &&
@@ -2227,7 +2236,7 @@ struct PlayerOverlayView: View {
                     // P66: Avoid invalidating the full overlay twice per second while chrome is hidden.
                     if showControls || isScrubbing {
                         if totalDurMs != dur { totalDurMs = dur }
-                        if !isScrubbing && currentPosMs != pos {
+                        if let pos = titlePosition, !isScrubbing, currentPosMs != pos {
                             currentPosMs = pos
                             scrubPosMs = Double(pos)
                         }
@@ -2241,10 +2250,10 @@ struct PlayerOverlayView: View {
                             liveBehindMs = 0
                         }
                     }
-                    if st.jellyfinSkipMode == .autoSkip && !isScrubbing {
+                    if let pos = titlePosition, st.jellyfinSkipMode == .autoSkip, !isScrubbing {
                         if sp.isJellyfinPlayback || sp.isPlexPlayback,
-                           let skipped = model.evaluateJellyfinAutoSkipAtPosition(positionMs: rawPos) {
-                            currentPosMs = model.store.playerTitlePosition(local: skipped.endMs)
+                           let skipped = model.evaluateJellyfinAutoSkipAtPosition(positionMs: pos) {
+                            currentPosMs = skipped.endMs
                             triggerAutoSkipBanner(for: skipped)
                         } else if sp.isIptvVodPlayback && st.introDbEnabled,
                                   let seg = sp.activeMediaSegments.first(where: {

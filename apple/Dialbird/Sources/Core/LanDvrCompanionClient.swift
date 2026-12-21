@@ -619,6 +619,11 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         } catch let requestError {
             let ns = requestError as NSError
             if ns.domain == "LanCompanion", ns.code == 404 { return }
+            // The listing is filtered by profile. A hidden row must never turn
+            // an explicit refusal (in particular a 403) into a successful delete.
+            if ns.domain == "LanCompanion", (400..<500).contains(ns.code) {
+                throw requestError
+            }
             // Check the same ID before declaring a retry safe. A completed/partial
             // item must survive an ambiguous cancellation, just like the initial lookup.
             guard let rows = try? await readBack() else {
