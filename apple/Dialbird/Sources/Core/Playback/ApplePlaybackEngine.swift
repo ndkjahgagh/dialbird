@@ -1729,6 +1729,13 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         currentLiveOffsetMs()?.int64Value ?? 0
     }
 
+    static func liveEdgeTarget(range: CMTimeRange?) -> CMTime? {
+        guard let range, range.start.isNumeric, range.duration.isNumeric, range.duration.seconds > 0 else { return nil }
+        let end = CMTimeAdd(range.start, range.duration)
+        guard end.isNumeric else { return nil }
+        return CMTimeMaximum(range.start, CMTimeSubtract(end, CMTime(seconds: 1.5, preferredTimescale: 1000)))
+    }
+
     override func jumpToLiveEdge() -> Bool {
         stateLock.lock()
         let generation = openGeneration
@@ -1739,12 +1746,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         switch activeBackend {
         case .avPlayer:
             guard let item = playerRef?.currentItem else { return false }
-            if let range = item.seekableTimeRanges.last?.timeRangeValue,
-               range.start.isNumeric, range.duration.isNumeric, range.duration.seconds > 0 {
-                let liveEdge = CMTimeAdd(range.start, range.duration)
-                let target = CMTimeSubtract(liveEdge, CMTime(seconds: 1.5, preferredTimescale: 1000))
-                let clamped = CMTimeMaximum(range.start, target)
-                seekAvPlayer(to: clamped, generation: generation)
+            if let target = Self.liveEdgeTarget(range: item.seekableTimeRanges.last?.timeRangeValue) {
+                seekAvPlayer(to: target, generation: generation)
                 return true
             }
             if let dur = durationMs()?.int64Value, dur > 0 {

@@ -1129,6 +1129,15 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         slot.setVideoDecoderOverride(mode: .software)
         slot.setVideoDecoderOverride(mode: nil)
         engine.setSlotVolume(0.45, slotId: 0)
+        engine.setFocusedAudioSlot(slotId: 1)
+        XCTAssertEqual(slot.currentVolume, 0)
+        engine.setFocusedAudioSlot(slotId: 0)
+        XCTAssertEqual(slot.currentVolume, 0.45)
+        engine.setSlotVolume(0, slotId: 0)
+        slot.stop()
+        engine.setFocusedAudioSlot(slotId: 0)
+        XCTAssertEqual(slot.currentVolume, 0)
+        XCTAssertEqual(engine.singlePlayerVolume, 0)
 
         // M09: pause() must clear playWhenReady in currentConfig so subsequent reloads (e.g. audio boost) stay paused.
         slot.currentConfig = AppleModelBuilders.shared.makeRecordingPlaybackConfig(
@@ -1399,6 +1408,29 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertTrue(coordinator.prepareForReuse(expectedOpenGeneration: 4))
         XCTAssertTrue(coordinator.handleLoadCommandReply(replyGeneration: 4, status: -1).matched)
         XCTAssertNil(coordinator.handleStartFile())
+    }
+
+    func testMpvTrackChannelCountsDistinguishMonoFromStereoAndUnknown() {
+        XCTAssertEqual(ApplePlayerSlotHandle.mpvAudioChannelCount(-1), 0)
+        XCTAssertEqual(ApplePlayerSlotHandle.mpvAudioChannelCount(0), 0)
+        XCTAssertEqual(ApplePlayerSlotHandle.mpvAudioChannelCount(1), 1)
+        XCTAssertEqual(ApplePlayerSlotHandle.mpvAudioChannelCount(2), 2)
+    }
+
+    func testLiveEdgeRejectsUnavailableRangesAndClampsShortWindows() throws {
+        let engine = ApplePlaybackEngine()
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        defer { engine.releaseSlot(slotId: 0) }
+        slot.backend = .avPlayer
+        XCTAssertFalse(slot.jumpToLiveEdge())
+        XCTAssertNil(ApplePlayerSlotHandle.liveEdgeTarget(range: nil))
+        XCTAssertNil(ApplePlayerSlotHandle.liveEdgeTarget(range: CMTimeRange(start: .zero, duration: .indefinite)))
+        XCTAssertNil(ApplePlayerSlotHandle.liveEdgeTarget(range: CMTimeRange(start: .zero, duration: .zero)))
+        let start = CMTime(seconds: 30, preferredTimescale: 1000)
+        let short = CMTimeRange(start: start, duration: CMTime(seconds: 1, preferredTimescale: 1000))
+        let normal = CMTimeRange(start: start, duration: CMTime(seconds: 10, preferredTimescale: 1000))
+        XCTAssertEqual(ApplePlayerSlotHandle.liveEdgeTarget(range: short)?.seconds, 30)
+        XCTAssertEqual(ApplePlayerSlotHandle.liveEdgeTarget(range: normal)?.seconds, 38.5)
     }
 
     @MainActor

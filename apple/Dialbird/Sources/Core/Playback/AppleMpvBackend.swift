@@ -319,6 +319,11 @@ struct AppleMpvStructuralKey: Equatable {
 }
 
 extension ApplePlayerSlotHandle {
+    static func mpvAudioChannelCount(_ reported: Int64) -> Int32 {
+        // Zero means unavailable to the shared stream matcher. Mono must remain distinct.
+        Int32(clamping: max(0, reported))
+    }
+
     func refreshAudioOutputRoute(isHdmi: Bool) {
         #if canImport(Libmpv) || canImport(MPVKit)
         stateLock.lock()
@@ -1339,7 +1344,7 @@ extension ApplePlayerSlotHandle {
             let isDefault = mpvGetFlag(mpv, "track-list/\(idx)/default")
             let isForced = mpvGetFlag(mpv, "track-list/\(idx)/forced")
             let isHearingImpaired = mpvGetFlag(mpv, "track-list/\(idx)/hearing-impaired")
-            let channels = Int32(clamping: max(0, mpvGetInt64(mpv, "track-list/\(idx)/demux-channel-count")))
+            let channels = Self.mpvAudioChannelCount(mpvGetInt64(mpv, "track-list/\(idx)/demux-channel-count"))
             let label = !title.isEmpty ? title : (!lang.isEmpty ? lang.uppercased() : "Track \(idVal)")
             if typeStr == "audio" {
                 audioOpts.append(

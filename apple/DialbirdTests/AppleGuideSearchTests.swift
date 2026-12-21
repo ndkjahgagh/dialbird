@@ -68,6 +68,16 @@ final class AppleGuideSearchTests: XCTestCase {
             tvGuideFavoritesOnly: false, tvGuideReplaysOnly: false, selectedBucket: nil, channelPrefs: [:]
         ).count, 1)
 
+        // Leaving Guide preserves its hidden filter for the next visit only.
+        XCTAssertFalse(current.hasCatchup)
+        for section in [NavSection.tvGuide, NavSection.favorites, NavSection.allChannels] {
+            let matches = LiveGuideView.eligibleProgramResults(
+                [hit], visibleChannels: [current], activeSection: section, favoriteChannelIds: [current.channelId],
+                tvGuideFavoritesOnly: false, tvGuideReplaysOnly: true, selectedBucket: nil, channelPrefs: [:]
+            )
+            XCTAssertEqual(matches.count, section == .tvGuide ? 0 : 1)
+        }
+
         // M17: EPG-only match resolves against eligibleProgramResults even when displayed station list is empty.
         let resolved = LiveGuideView.resolveInspectedChannel(
             inspectedChannel: current,

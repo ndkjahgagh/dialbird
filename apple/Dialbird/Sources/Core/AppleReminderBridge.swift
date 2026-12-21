@@ -13,16 +13,9 @@ final class AppleReminderBridge: AppleReminderDelegate, @unchecked Sendable {
     #if !os(tvOS)
     private let lock = NSLock()
     private var pending: [String: UUID] = [:]
+    private var submissions: [String: Task<Void, Never>] = [:]
 
     private init() {}
-
-    private func begin(_ id: String) -> UUID {
-        lock.lock()
-        defer { lock.unlock() }
-        let token = UUID()
-        pending[id] = token
-        return token
-    }
 
     private func isCurrent(_ id: String, _ token: UUID) -> Bool {
         lock.lock()
@@ -34,12 +27,16 @@ final class AppleReminderBridge: AppleReminderDelegate, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard pending[id] == token else {
-            if accepted && pending[id] == nil {
-                UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id])
+            if pending[id] == nil {
+                submissions[id] = nil
+                if accepted {
+                    UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id])
+                }
             }
             return false
         }
         pending[id] = nil
+        submissions[id] = nil
         return accepted
     }
 
@@ -63,13 +60,21 @@ final class AppleReminderBridge: AppleReminderDelegate, @unchecked Sendable {
 
     func submit(reminder: ReminderEntity, immediate: Bool, result: AppleReminderCompletion) {
         let id = notificationIdentifier(reminder.reminderId)
-        let token = begin(id)
+        let token = UUID()
         let center = UNUserNotificationCenter.current()
         let content = buildContent(for: reminder)
         let triggerTime = Double(reminder.triggerEpochSec)
-        Task {
+        // Serialize re-submissions for this identifier. A late completion must
+        // never overwrite or cancel an already accepted newer request.
+        lock.lock()
+        defer { lock.unlock() }
+        let previous = submissions[id]
+        pending[id] = token
+        submissions[id] = Task {
+            await previous?.value
             var accepted = false
             defer { result.complete(accepted: finish(id, token, accepted: accepted)) }
+            guard isCurrent(id, token) else { return }
             do {
                 let settings = await center.notificationSettings()
                 switch settings.authorizationStatus {

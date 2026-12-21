@@ -2368,7 +2368,7 @@ struct LiveGuideView: View {
         if (activeSection == .favorites || tvGuideFavoritesOnly) && !favoriteChannelIds.contains(ch.channelId) {
             return false
         }
-        if tvGuideReplaysOnly && !ch.hasCatchup {
+        if activeSection == .tvGuide && tvGuideReplaysOnly && !ch.hasCatchup {
             return false
         }
         if let bucket = selectedBucket {
