@@ -87,6 +87,7 @@ data class EditorGroupPatch(
     val groupKey: String,
     val hidden: Boolean? = null,
     val sortOrder: Int? = null,
+    val renameTo: String? = null,
 )
 
 @Serializable
@@ -245,6 +246,9 @@ class LanPlaylistEditorHandler internal constructor(
             ?: return 400 to errJson("Malformed group edit request")
         if (req.patches.isEmpty()) return 200 to json.encodeToString(EditorApplyResult(ok = true, updated = 0))
         if (req.patches.size > MAX_PATCH_BATCH) return 400 to errJson("Batch size limit exceeded")
+        if (req.patches.size != 1 && req.patches.any { it.renameTo != null }) {
+            return 400 to errJson("Group renames must be submitted separately")
+        }
         return runCatching {
             val res = applyGroupEdits(req.patches)
             200 to json.encodeToString(res)

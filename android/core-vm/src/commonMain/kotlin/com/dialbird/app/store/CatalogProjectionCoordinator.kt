@@ -726,6 +726,9 @@ internal class CatalogProjectionCoordinator(
                 channelGroupingProfileId = effProfile.id,
                 allEnabledChannels = computed.allowed,
                 visibleChannels = computed.visible,
+                ftsSearchChannelIds = null,
+                epgSearchResults = emptyList(),
+                liveNowSearchResults = emptyList(),
                 catalogRevision = cur.catalogRevision + 1L,
                 buckets = computed.buckets,
                 selectedBucket = cur.selectedBucket?.takeIf { it in computed.buckets },
@@ -738,6 +741,10 @@ internal class CatalogProjectionCoordinator(
             ).withLatestWatchProgress(effContinueWatching)
         }
         if (!published) return false
+        // A nonempty previous result may still omit a newly visible group.
+        store.uiStateHolder.value.directorySearchQuery.takeIf { it.isNotBlank() }?.let {
+            store.epgGuide.setDirectorySearchQuery(it)
+        }
         store.diagnostics.retainSources(enabled.mapTo(mutableSetOf()) { it.id })
         store.sports.invalidateMatchCache()
         if (!store.uiStateHolder.value.isSyncing) {
@@ -783,13 +790,6 @@ internal class CatalogProjectionCoordinator(
 
     private fun maybeRestoreProcessDeathState(allowedChannels: List<ChannelEntity>) {
         if (allowedChannels.isEmpty()) return
-        val restoredSearch = store.uiStateHolder.value.directorySearchQuery
-        if (restoredSearch.isNotBlank() &&
-            store.uiStateHolder.value.ftsSearchChannelIds == null &&
-            !store.jobs.isActive(ParentalSessionCoordinator.JOB_SEARCH)
-        ) {
-            store.epgGuide.setDirectorySearchQuery(restoredSearch)
-        }
         // D-17: keep restored Multi-View tiles pending until a PIN-verified profile replaces the locked placeholder.
         if (store.uiStateHolder.value.isProfileSelectionRequired) {
             store.hostLifecycle.multiViewRestoreDeferredByProfilePicker = true

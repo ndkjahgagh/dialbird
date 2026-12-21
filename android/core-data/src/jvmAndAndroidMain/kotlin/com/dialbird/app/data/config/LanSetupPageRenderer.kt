@@ -310,6 +310,12 @@ function toggleFields() {
   document.getElementById('m3uFields').style.display = (p==='m3u')?'block':'none';
   document.getElementById('hdhrFields').style.display = (p==='hdhomerun')?'block':'none';
   document.getElementById('dispatcharrFields').style.display = dsp?'block':'none';
+  ['xtreamFields','portalFields','m3uFields','hdhrFields','dispatcharrFields'].forEach(function(id) {
+    var group = document.getElementById(id);
+    group.querySelectorAll('input,select,textarea').forEach(function(input) {
+      input.disabled = group.style.display === 'none';
+    });
+  });
   document.getElementById('replayWrap').style.display = (p==='hdhomerun' || dsp)?'none':'block';
   document.getElementById('modeWrap').style.display = dsp?'none':'block';
   var serverManaged = dsp && document.getElementById('dspAuto').checked;

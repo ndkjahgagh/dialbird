@@ -69,6 +69,7 @@ internal class EpgGuideCoordinator(
     private val pastEventsCacheLock = SynchronizedObject()
     private var cachedPastEventsEpgRev: Long = Long.MIN_VALUE
     private var cachedPastEventsSourcesSig: Int = 0
+    private var eventsScope: EpgRebuildKey? = null
     private var cachedPastEventsReady: Boolean = false
     private val cachedPastEventsByChannelId = HashMap<String, List<EpgProgramEntity>>()
     private var cachedFutureEventsReady: Boolean = false
@@ -83,6 +84,8 @@ internal class EpgGuideCoordinator(
         val profileId: String,
         val parentRules: ParentRules,
         val sourcesSig: Int,
+        val channelPrefs: Map<String, ChannelPrefEntity>,
+        val profile: com.dialbird.app.data.db.UserProfileEntity,
     )
     private var lastCompletedRebuildKey: EpgRebuildKey? = null
     private var lastCompletedRebuildAtMs: Long = Long.MIN_VALUE
@@ -100,6 +103,8 @@ internal class EpgGuideCoordinator(
             profileId = currentState.activeProfile.id,
             parentRules = currentState.effectiveParentRules,
             sourcesSig = preSourcesSig,
+            channelPrefs = currentState.channelPrefs,
+            profile = currentState.activeProfile,
         )
         val nowWallMs = store.storePlatform.currentTimeMs()
         val isFreshForegroundReturn = fromForeground &&
@@ -410,7 +415,8 @@ internal class EpgGuideCoordinator(
                 var sportsWaitMs: Long? = null
                 if (now >= nextEventRefresh) {
                     val (usePastCache, useFutureCache) = synchronized(pastEventsCacheLock) {
-                        if (cachedPastEventsEpgRev != revision || cachedPastEventsSourcesSig != sourcesSig) {
+                        if (eventsScope != currentRebuildKey || cachedPastEventsEpgRev != revision || cachedPastEventsSourcesSig != sourcesSig) {
+                        eventsScope = currentRebuildKey
                             cachedPastEventsByChannelId.clear()
                             cachedFutureEventsByChannelId.clear()
                             cachedPastEventsEpgRev = revision
@@ -494,7 +500,8 @@ internal class EpgGuideCoordinator(
                                             if (freshRelevant.isNotEmpty()) programs[channelId] = freshRelevant
                                         } else {
                                             val mergedForChannel = synchronized(pastEventsCacheLock) {
-                                                val prevCached = if (usePastCache) {
+                                                if (eventsScope != currentRebuildKey || epgIndexGen.get() != expectedEpgGen) return@launchKeyed
+                                        val prevCached = if (usePastCache) {
                                                     cachedPastEventsByChannelId[channelId].orEmpty()
                                                         .filter { it.endEpochSec >= pastCutoffSec }
                                                 } else {
@@ -521,7 +528,7 @@ internal class EpgGuideCoordinator(
                                 }
                             }
                             synchronized(pastEventsCacheLock) {
-                                if (cachedPastEventsEpgRev == revision && cachedPastEventsSourcesSig == sourcesSig) {
+                                if (eventsScope == currentRebuildKey && cachedPastEventsEpgRev == revision && cachedPastEventsSourcesSig == sourcesSig) {
                                     cachedPastEventsReady = true
                                     cachedFutureEventsByChannelId.clear()
                                     cachedFutureEventsByChannelId.putAll(nextFutureMap)
@@ -531,13 +538,20 @@ internal class EpgGuideCoordinator(
                                 }
                             }
                         }
-                        val listings = ProviderEvents.discover(sportsChannels, programs, now)
+                        val allowedPrograms = if (!effParent.restricted) programs else programs.mapValues { (_, rows) ->
+                            rows.filter { com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(it.contentRating, effParent) }
+                        }
+                        val listings = ProviderEvents.discover(sportsChannels, allowedPrograms, now)
                         withContext(store.mainImmediate) {
                             if (epgIndexGen.get() == expectedEpgGen &&
                                 store.uiStateHolder.value.activeProfile.id == state.activeProfile.id &&
                                 store.uiStateHolder.value.effectiveParentRules == effParent
                             ) {
-                                store.uiStateHolder.update { it.copy(providerEvents = listings) }
+                                store.uiStateHolder.update {
+                                    if (it.activeProfile == state.activeProfile && it.channelPrefs == state.channelPrefs &&
+                                        it.effectiveParentRules == effParent && it.catalogRevision == state.catalogRevision
+                                    ) it.copy(providerEvents = listings) else it
+                                }
                             }
                         }
                         deferredSportsSweepDueAtMs = Long.MIN_VALUE
@@ -938,7 +952,7 @@ internal class EpgGuideCoordinator(
             )
             ensureActive()
             store.uiStateHolder.update { current ->
-                if (current.directorySearchQuery == q) {
+                if (current.directorySearchQuery == q && current.catalogRevision == stSnap.catalogRevision) {
                     current.copy(
                         ftsSearchChannelIds = mergedHits,
                         epgSearchResults = epgMatched,

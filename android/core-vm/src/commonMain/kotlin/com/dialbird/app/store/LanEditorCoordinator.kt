@@ -91,7 +91,7 @@ internal class LanEditorCoordinator(
                     if (gk.isNotBlank()) groupCounts[gk] = (groupCounts[gk] ?: 0) + 1
                 }
                 val bucketIndexByKey = store.uiStateHolder.value.buckets.withIndex().associate { it.value to it.index }
-                val allGroupKeys = (groupCounts.keys + groupPrefsByKey.keys).sorted()
+                val allGroupKeys = groupCounts.keys.sorted()
                 val editorGroups = allGroupKeys.map { gk ->
                     val gp = groupPrefsByKey[gk]
                     EditorGroupItem(
@@ -206,29 +206,59 @@ internal class LanEditorCoordinator(
             withContext(store.ioDispatcher) {
                 check(!store.uiStateHolder.value.isMutationRestricted) { store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
                 var updatedGroupKeys: List<String> = emptyList()
-                store.groupPrefMutex.withLock {
-                    store.db.runInWriteTransaction {
-                        check(!store.uiStateHolder.value.isMutationRestricted) { store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
-                        val dao = store.db.groupPrefDao()
-                        val accumulated = LinkedHashMap<String, GroupPrefEntity>()
-                        val existingByKey = dao.getAll().associateBy { it.groupKey }
-                        for (p in patches) {
-                            val key = p.groupKey.trim().take(120)
-                            if (key.isEmpty()) continue
-                            val cur = accumulated[key] ?: existingByKey[key]
-                            accumulated[key] = GroupPrefEntity(
-                                groupKey = key,
-                                hidden = p.hidden ?: cur?.hidden ?: false,
-                                sortOrder = p.sortOrder ?: cur?.sortOrder ?: (Int.MAX_VALUE / 2),
-                            )
-                        }
-                        if (accumulated.isNotEmpty()) {
-                            val list = accumulated.values.toList()
-                            dao.upsertAll(list)
-                            updatedGroupKeys = list.map { it.groupKey }
+                val movedIds = linkedSetOf<String>()
+                store.channelPrefMutex.withLock {
+                    store.groupPrefMutex.withLock {
+                        store.db.runInWriteTransaction {
+                            check(!store.uiStateHolder.value.isMutationRestricted) { store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
+                            val dao = store.db.groupPrefDao()
+                            val accumulated = LinkedHashMap<String, GroupPrefEntity>()
+                            val existingByKey = dao.getAll().associateBy { it.groupKey }
+                            for (p in patches) {
+                                val key = p.groupKey.trim().take(120)
+                                if (key.isEmpty()) continue
+                                val cur = accumulated[key] ?: existingByKey[key]
+                                val destination = p.renameTo?.trim()
+                                if (destination != null && destination != key) {
+                                    require(destination.length in 1..ChannelPrefEntity.MAX_CUSTOM_GROUP_LENGTH)
+                                    val prefDao = store.db.channelPrefDao()
+                                    val prefs = prefDao.getAll().associateBy { it.channelId }
+                                    val channels = store.db.channelDao().getAllEnabledChannels()
+                                    fun group(ch: com.dialbird.app.data.db.ChannelEntity): String =
+                                        prefs[ch.channelId]?.customGroup?.takeIf { it.isNotBlank() }
+                                            ?: ch.bucket.ifBlank { ch.rawGroup }
+                                    val moved = channels.filter { group(it) == key }.map { ch ->
+                                        (prefs[ch.channelId] ?: ChannelPrefEntity(channelId = ch.channelId)).copy(customGroup = destination)
+                                    }
+                                    require(moved.isNotEmpty())
+                                    prefDao.upsertAll(moved)
+                                    moved.mapTo(movedIds) { it.channelId }
+                                    // Existing groups keep their ordering and visibility. For a new
+                                    // destination, move both settings in the same Room transaction.
+                                    if (channels.none { group(it) == destination }) {
+                                        accumulated[destination] = GroupPrefEntity(
+                                            groupKey = destination,
+                                            hidden = p.hidden ?: cur?.hidden ?: false,
+                                            sortOrder = p.sortOrder ?: cur?.sortOrder ?: (Int.MAX_VALUE / 2),
+                                        )
+                                    }
+                                    continue
+                                }
+                                accumulated[key] = GroupPrefEntity(
+                                    groupKey = key,
+                                    hidden = p.hidden ?: cur?.hidden ?: false,
+                                    sortOrder = p.sortOrder ?: cur?.sortOrder ?: (Int.MAX_VALUE / 2),
+                                )
+                            }
+                            if (accumulated.isNotEmpty()) {
+                                val list = accumulated.values.toList()
+                                dao.upsertAll(list)
+                                updatedGroupKeys = list.map { it.groupKey }
+                            }
                         }
                     }
                 }
+                if (movedIds.isNotEmpty()) store.userSync.recordChannelPrefsUpdated(movedIds)
                 if (updatedGroupKeys.isNotEmpty()) store.userSync.recordGroupPrefsUpdated(updatedGroupKeys)
                 SyncRepository.bumpCatalogRevision()
                 EditorApplyResult(ok = true, updated = patches.size, message = store.str(VmStringKey.COMMON_DONE))

@@ -417,7 +417,7 @@ async function saveChannelRow(btn){
 }
 async function bulkHide(hideVal,btn){
   if(busy)return;
-  var list=filteredChannels();
+  var list=filteredChannels().slice(chPage*PG_SIZE,(chPage+1)*PG_SIZE);
   if(!list.length)return;
   var prev=[],patches=[];
   list.forEach(function(c){
@@ -457,7 +457,7 @@ async function refreshAfterFailure(err){
 function renderGroups(){
   document.getElementById('grpBody').innerHTML=CAT.groups.map(function(g){
     return'<tr data-gk="'+esc(g.groupKey)+'"><td><b>'+esc(g.groupKey)+'</b></td><td>'+esc(g.channelCount)+'</td>'+
-      '<td><input class="rn" placeholder="'+esc(T.renamePlaceholder)+'"/></td>'+
+      '<td><input class="rn" maxlength="60" placeholder="'+esc(T.renamePlaceholder)+'"/></td>'+
       '<td><input class="gvis" type="checkbox"'+(!g.hidden?' checked':'')+' style="width:auto"/></td>'+
       '<td><button class="sec" onclick="moveGrp(this,-1)">↑</button> <button class="sec" onclick="moveGrp(this,1)">↓</button></td>'+
       '<td><button class="sec" onclick="saveGroupRow(this)">'+esc(T.colSave)+'</button></td></tr>';
@@ -511,33 +511,22 @@ async function saveGroupRow(btn){
   if(!g)return;
   var prevHid=g.hidden,hid=!tr.querySelector('.gvis').checked,rn=tr.querySelector('.rn').value.trim();
   busy=true;btn.disabled=true;
-  var undoEntry=null;
   try{
-    await api('/api/editor/groups','POST',{patches:[{groupKey:gk,hidden:hid}]});
-    g.hidden=hid;
-    undoEntry=upsertPendingUndoTop(undoEntry,T.groupPrefix+gk,[],[{groupKey:gk,hidden:prevHid}]);
-    var chPrev=[],chP=[];
     if(rn&&rn!==gk){
-      var byId=Object.create(null);CAT.channels.forEach(function(c){byId[c.channelId]=c;});
-      CAT.channels.forEach(function(c){
-        if((c.customGroup||c.bucket||c.rawGroup)===gk){
-          chPrev.push({channelId:c.channelId,customGroup:c.customGroup||''});
-          chP.push({channelId:c.channelId,customGroup:rn});
-        }
-      });
-      if(chP.length){
-        await postChunks('/api/editor/channels',chP,function(s,e){
-          for(var k=s;k<e;k++){
-            if(byId[chP[k].channelId])byId[chP[k].channelId].customGroup=chP[k].customGroup;
-          }
-          undoEntry=upsertPendingUndoTop(undoEntry,T.groupPrefix+gk,chPrev.slice(s,e),[]);
-        });
-      }
-    }
-    if(rn&&rn!==gk){
+      var dest=CAT.groups.find(function(x){return x.groupKey===rn;});
+      var moved=CAT.channels.filter(function(c){return (c.customGroup||c.bucket||c.rawGroup)===gk;});
+      var prev=moved.map(function(c){return {channelId:c.channelId,customGroup:c.customGroup||''};});
+      await api('/api/editor/groups','POST',{patches:[{groupKey:gk,renameTo:rn,hidden:hid,sortOrder:g.sortOrder}]});
+      // Merge into an existing group without changing that group's visibility or order.
+      if(!dest)CAT.groups.push({groupKey:rn,hidden:hid,sortOrder:g.sortOrder});
+      moved.forEach(function(c){c.customGroup=rn;});
+      pushUndo(T.groupPrefix+gk,prev,[{groupKey:gk,hidden:prevHid,sortOrder:g.sortOrder}]);
       rebuildGroupsFromChannels();
       fillFilters();renderChannels();renderGroups();renderDups();
     }else{
+      await api('/api/editor/groups','POST',{patches:[{groupKey:gk,hidden:hid}]});
+      g.hidden=hid;
+      pushUndo(T.groupPrefix+gk,[],[{groupKey:gk,hidden:prevHid}]);
       renderGroups();
     }
     showStatus(true,T.savedGroupPrefix+gk);
@@ -667,7 +656,7 @@ async function undoLast(){
       var grpBatch=u.groupPatches.slice(0,250);
       await api('/api/editor/groups','POST',{patches:grpBatch});
       grpBatch.forEach(function(p){
-        var g=grpByKey[p.groupKey];if(!g)return;
+        var g=grpByKey[p.groupKey];if(!g){g={groupKey:p.groupKey};CAT.groups.push(g);}
         if(p.hidden!=null)g.hidden=!!p.hidden;
         if(p.sortOrder!=null)g.sortOrder=p.sortOrder;
       });
