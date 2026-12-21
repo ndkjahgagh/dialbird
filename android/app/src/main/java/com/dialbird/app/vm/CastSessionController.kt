@@ -6,6 +6,8 @@ import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
+import com.dialbird.app.cast.CastArchiveWindow
+import com.dialbird.app.cast.CastPlexPosition
 import com.dialbird.app.cast.CastErrorReason
 import com.dialbird.app.cast.CastPlaybackProgress
 import com.dialbird.app.cast.CastTargetRef
@@ -15,7 +17,6 @@ import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
-import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.sync.PlaybackActivityGate
 import com.dialbird.app.jellyfin.JellyfinItem
@@ -251,6 +252,13 @@ class CastSessionController(
             channelId = target.channel.channelId,
             sourceId = target.channel.sourceId,
             programStartEpochSec = target.program.providerStartEpochSec(),
+            localArchive = CastArchiveWindow(
+                endEpochSec = target.program.providerEndEpochSec(),
+                catchupId = target.program.catchupId,
+                contentRating = target.program.contentRating,
+                displayOffsetSec = target.program.startEpochSec - target.program.providerStartEpochSec(),
+                manual = target.isManualArchive,
+            ),
             gameId = target.gameId,
             originTeamKey = target.originTeamKey,
         )
@@ -276,6 +284,14 @@ class CastSessionController(
             type = "plex",
             sourceId = "plex",
             vodItemId = target.item.ratingKey,
+            localPlexPosition = ui.value.plex.let { px ->
+                CastPlexPosition(
+                    serverId = px.serverMachineId,
+                    user = px.activeHomeUserUuid.ifBlank { px.username },
+                    partId = target.plan.partSpan?.partId ?: target.plan.activePartId,
+                    span = target.plan.partSpan,
+                )
+            },
         )
     }
 
@@ -296,20 +312,15 @@ class CastSessionController(
                 )
             }
             "catchup" -> {
-                val ch = byId[ref.channelId] ?: return null
-                val startSec = ref.programStartEpochSec.takeIf { it > 0L } ?: return null
-                val title = st.cast.activeTitle.ifBlank { ch.title }
+                val ch = byId[ref.channelId]?.takeIf { it.sourceId == ref.sourceId } ?: return null
+                val program = ref.restoreProgram(
+                    guide = st.epgByChannelId[ch.channelId].orEmpty(),
+                    tvgIdLower = ch.tvgIdLower,
+                    title = st.cast.activeTitle.ifBlank { ch.title },
+                ) ?: return null
                 ActivePlaybackTarget.CatchupProgram(
                     channel = ch,
-                    program = EpgProgramEntity(
-                        sourceId = ch.sourceId,
-                        tvgIdLower = ch.tvgIdLower,
-                        startEpochSec = startSec,
-                        endEpochSec = startSec + 3600L,
-                        title = title,
-                        subtitle = "",
-                        description = "",
-                    ),
+                    program = program,
                     gameId = ref.gameId,
                     originTeamKey = ref.originTeamKey,
                 )
@@ -406,6 +417,21 @@ class CastSessionController(
                             title = st.cast.activeTitle.ifBlank { ref.vodItemId },
                         )
                     }
+                val position = ref.localPlexPosition ?: return null
+                if (ref.localOwnerProfileId != st.activeProfile.id ||
+                    !position.isValidFor(px.serverMachineId, px.activeHomeUserUuid.ifBlank { px.username })
+                ) return null
+                // A full library entry can reject a stale or replaced version. Sparse
+                // search results can instead use the verified sender clock until playback replans.
+                val span = position.span
+                val parts = matched.media.flatMap { it.parts }
+                if (parts.isNotEmpty()) {
+                    val part = parts.firstOrNull { it.id == position.partId }
+                    if (position.partId != null && part == null) return null
+                    val resolved = com.dialbird.app.plex.PlexPartSpan.resolve(matched, part, null)
+                    if (resolved != null && resolved != span) return null
+                    if (span == null && matched.media.any { it.parts.size > 1 && (part == null || part in it.parts) }) return null
+                }
                 ActivePlaybackTarget.PlexItemTarget(
                     item = matched,
                     plan = PlexPlaybackPlan(
@@ -415,6 +441,8 @@ class CastSessionController(
                         routeTier = px.activeRouteTier ?: PlexRouteTier.LAN_HTTP,
                         primaryUrl = "",
                         apiBaseUrl = px.activeBaseUrl,
+                        activePartId = position.partId,
+                        partSpan = span,
                     ),
                 )
             }
@@ -451,11 +479,7 @@ class CastSessionController(
         } else {
             null
         }
-        val ref = (directRef ?: localRef)?.let { verified ->
-            verified.copy(localOwnerProfileId = localRef?.takeIf {
-                it.loadNonce.isNotEmpty() && it.loadNonce == verified.loadNonce
-            }?.localOwnerProfileId)
-        }
+        val ref = (directRef ?: localRef)?.withVerifiedLocalData(localRef)
         if (ref == null) {
             // Receiver is playing unverified/external media: clear any stale Dialbird ref & capacity lease,
             // and fail closed under parental controls.
@@ -475,12 +499,12 @@ class CastSessionController(
         // still matches the verified receiver ref (loadNonce + contentHash), keep the rich target
         // instead of overwriting it with a blank-id stub from resolveCastTargetFromRef().
         val existingTarget = activeCastTarget
-        val existingRef = activeCastTargetRef ?: localRef
+        val existingRef = activeCastTargetRef
         val sameInMemoryTarget = existingTarget != null &&
             existingRef != null &&
             ref.loadNonce.isNotEmpty() &&
             existingRef.loadNonce == ref.loadNonce &&
-            existingRef.contentHash == ref.contentHash
+            existingRef.receiverRef() == ref.receiverRef()
         val resolved = if (sameInMemoryTarget) {
             existingTarget
         } else {

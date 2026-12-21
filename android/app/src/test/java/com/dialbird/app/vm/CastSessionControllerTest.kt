@@ -369,6 +369,62 @@ class CastSessionControllerTest {
     }
 
     @Test
+    fun restartedSenderRestoresPlexPartWithoutCompletingTheTitle() = runTest(dispatcher) {
+        val initial = MainUiState()
+        val e = env(initial.copy(
+            enabledModules = initial.enabledModules.copy(plex = true),
+            plex = initial.plex.copy(isConfigured = true, serverMachineId = "server", activeHomeUserUuid = "home"),
+        ))
+        e.cast.wireCastControllerIfNeeded()
+        e.device.connect()
+        e.device.remoteHash = "hash"
+        val span = com.dialbird.app.plex.PlexPartSpan(1L, 2L, 600_000L, 900_000L, 2_400_000L)
+        val saved = CastTargetRef(
+            type = "plex", sourceId = "plex", vodItemId = "101", loadNonce = "nonce", contentHash = "hash",
+            localOwnerProfileId = initial.activeProfile.id,
+            localPlexPosition = com.dialbird.app.cast.CastPlexPosition("server", "home", 2L, span),
+        )
+        e.cast.persistActiveCastRef(saved)
+        val wire = saved.receiverRef()
+        assertNull(wire.localPlexPosition)
+        assertNull(wire.copy(loadNonce = "other").withVerifiedLocalData(saved).localPlexPosition)
+        assertFalse(saved.localPlexPosition!!.isValidFor("other-server", "home"))
+        e.device.onRemoteMediaHydrated!!.invoke(wire)
+        val resumed = e.cast.activeCastTarget as ActivePlaybackTarget.PlexItemTarget
+        assertEquals(900_000L, resumed.plan.partSpan?.titleTime(300_000L))
+        e.device.onMediaEnded!!.invoke()
+        assertTrue(e.host.progressCalls.isNotEmpty())
+        assertTrue(e.host.progressCalls.none { it.startsWith("true:") })
+    }
+
+    @Test
+    fun restartedCatchupUsesTheProviderWindowAndPrefersAnUpdatedGuide() = runTest(dispatcher) {
+        val e = env()
+        val ch = channel()
+        e.host.channels = mapOf(ch.channelId to ch)
+        e.cast.wireCastControllerIfNeeded()
+        e.device.connect()
+        e.device.remoteHash = "hash"
+        val start = 1_700_000_000L
+        val saved = CastTargetRef(
+            type = "catchup", sourceId = ch.sourceId, channelId = ch.channelId,
+            programStartEpochSec = start, loadNonce = "nonce", contentHash = "hash",
+            localArchive = com.dialbird.app.cast.CastArchiveWindow(start + 7200L, "archive", "TV-G", 3600L, false),
+        )
+        e.cast.persistActiveCastRef(saved)
+        val wire = saved.receiverRef()
+        assertNull(wire.restoreProgram(emptyList(), "", ""))
+        assertFalse(wire.toWireMap().containsKey("localArchive"))
+        e.device.onRemoteMediaHydrated!!.invoke(wire)
+        val resumed = e.cast.activeCastTarget as ActivePlaybackTarget.CatchupProgram
+        assertEquals(start + 7200L, resumed.program.providerEndEpochSec())
+        assertEquals(start + 3600L, resumed.program.startEpochSec)
+        assertEquals("archive", resumed.program.catchupId)
+        val guide = resumed.program.copy(startEpochSec = start, endEpochSec = start + 7300L)
+        assertSame(guide, saved.restoreProgram(listOf(guide.copy(sourceId = "other"), guide), "", ""))
+    }
+
+    @Test
     fun resumeRehydratesLiveTargetAndCommitsWhenPlayerOpen() = runTest(dispatcher) {
         val e = env(MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true)))
         e.cast.wireCastControllerIfNeeded()

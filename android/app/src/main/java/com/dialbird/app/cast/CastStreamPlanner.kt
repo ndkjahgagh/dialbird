@@ -2,11 +2,37 @@ package com.dialbird.app.cast
 
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.plex.PlexPartSpan
 import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import java.net.InetAddress
 import java.util.Locale
+
+@Serializable
+data class CastArchiveWindow(
+    val endEpochSec: Long,
+    val catchupId: String,
+    val contentRating: String,
+    val displayOffsetSec: Long,
+    val manual: Boolean,
+)
+
+@Serializable
+data class CastPlexPosition(
+    val serverId: String,
+    val user: String,
+    val partId: Long?,
+    val span: PlexPartSpan?,
+) {
+    fun isValidFor(machineId: String, currentUser: String): Boolean {
+        if (serverId.isBlank() || serverId != machineId || user != currentUser) return false
+        val part = span ?: return true
+        return part.partId == partId && part.partId > 0L && part.startMs >= 0L && part.durationMs > 0L &&
+            part.totalMs >= part.durationMs && part.startMs <= part.totalMs - part.durationMs
+    }
+}
 
 @Serializable
 data class CastTargetRef(
@@ -23,8 +49,43 @@ data class CastTargetRef(
     val contentHash: String = "",
     // Only serialized in local Cast preferences. A receiver cannot supply the owner of local history.
     val localOwnerProfileId: String? = null,
+    val localPlexPosition: CastPlexPosition? = null,
+    val localArchive: CastArchiveWindow? = null,
 ) {
-    /** Pure-Kotlin wire representation serialized into Chromecast `customData` (omits `localOwnerProfileId`). */
+    internal fun receiverRef() = copy(localOwnerProfileId = null, localPlexPosition = null, localArchive = null)
+
+    /** Session ID and content hash are checked by the caller before joining local metadata. */
+    internal fun withVerifiedLocalData(local: CastTargetRef?): CastTargetRef {
+        val wire = receiverRef()
+        return if (loadNonce.isNotBlank() && contentHash.isNotBlank() && local != null && local.receiverRef() == wire) local else wire
+    }
+
+    internal fun restoreProgram(
+        guide: List<EpgProgramEntity>,
+        tvgIdLower: String,
+        title: String,
+    ): EpgProgramEntity? {
+        val start = programStartEpochSec
+        if (type != "catchup" || start <= 0L) return null
+        val saved = localArchive
+        if (saved?.manual != true) {
+            guide.firstOrNull {
+                it.sourceId == sourceId && it.providerStartEpochSec() == start && it.providerEndEpochSec() > start
+            }?.let { return it }
+        }
+        if (saved == null || saved.endEpochSec <= start) return null
+        return EpgProgramEntity(
+            sourceId = sourceId,
+            tvgIdLower = if (saved.manual) "__manual_archive__" else tvgIdLower,
+            startEpochSec = start,
+            endEpochSec = saved.endEpochSec,
+            title = title,
+            catchupId = saved.catchupId,
+            contentRating = saved.contentRating,
+        ).withDisplayOffsetSeconds(saved.displayOffsetSec)
+    }
+
+    /** Only this allowlist goes on the receiver wire. */
     internal fun toWireMap(): Map<String, Any> = buildMap {
         put("dialbirdCastRef", 1)
         put("type", type)

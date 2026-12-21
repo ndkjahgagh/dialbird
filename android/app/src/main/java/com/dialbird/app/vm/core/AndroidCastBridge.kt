@@ -138,7 +138,11 @@ class AndroidCastBridge(
             val baseUrl = plan.apiBaseUrl.trim()
                 .ifEmpty { ops.currentPlexEndpointBaseUrl().trim() }
                 .ifEmpty { ops.ui.value.plex.activeBaseUrl.trim() }
-            val partKey = target.item.primaryPart?.key?.trim().orEmpty()
+            val activePart = plan.partSpan?.partId ?: plan.activePartId
+            val part = if (activePart == null) target.item.primaryPart else {
+                target.item.media.asSequence().flatMap { it.parts.asSequence() }.firstOrNull { it.id == activePart }
+            }
+            val partKey = part?.key?.trim().orEmpty()
             if (baseUrl.isNotEmpty() && partKey.isNotEmpty()) {
                 candidateUrl = PlexClient.buildDirectFileUrl(baseUrl, partKey, token)
             }
@@ -574,7 +578,51 @@ class AndroidCastBridge(
 
     override fun playCastTargetLocally() {
         val prevCastTarget = controller.activeCastTarget
+        val pending = controller.pendingResumedCastRef
+        if (prevCastTarget == null && pending != null && (pending.type == "catchup" || pending.type == "plex")) {
+            // No verified local clock yet. Leave the receiver playing.
+            val key = if (pending.type == "catchup") VmStringKey.ERR_ARCHIVE_UNAVAILABLE else VmStringKey.CAST_ERR_LOAD_FAILED
+            ops.toasts.showToast(ops.strings.str(key))
+            return
+        }
         val target = prevCastTarget ?: ops.activeTarget
+        if (target is ActivePlaybackTarget.CatchupProgram) {
+            val sessionId = castDevice.currentSessionId()
+            val profileId = ops.ui.value.activeProfile.id
+            val channel = ops.resolveAuthoritativeChannel(target.channel)
+            controller.castToLocalHandoffJob?.cancel()
+            controller.castToLocalHandoffJob = ops.scope.launch {
+                val hydrated = withContext(Dispatchers.IO) {
+                    runSuspendCatching {
+                        val row = if (channel.streamRef.isEmpty()) {
+                            ops.dbProvider().channelDao().getById(channel.channelId)
+                        } else channel
+                        row?.takeIf {
+                            it.sourceId == target.channel.sourceId &&
+                                !ops.archiveRequest(it, target.program)?.materializeAsync()?.url.isNullOrBlank()
+                        }
+                    }.getOrNull()
+                }
+                val current = ops.ui.value
+                if (!castDevice.state.value.isConnected || castDevice.currentSessionId() != sessionId ||
+                    current.activeProfile.id != profileId || controller.activeCastTarget !== prevCastTarget ||
+                    (prevCastTarget == null && ops.activeTarget !== target)
+                ) return@launch
+                if (hydrated == null || !isTargetAllowedByRules(target, current.parent) ||
+                    !ParentalGate.allowsEpgProgramRating(target.program.contentRating, current.effectiveParentRules)
+                ) {
+                    ops.toasts.showToast(ops.strings.str(VmStringKey.ERR_ARCHIVE_UNAVAILABLE))
+                    return@launch
+                }
+                controller.castToLocalHandoffJob = null
+                handOffVerifiedTarget(prevCastTarget, target.copy(channel = hydrated))
+            }
+            return
+        }
+        handOffVerifiedTarget(prevCastTarget, target)
+    }
+
+    private fun handOffVerifiedTarget(prevCastTarget: ActivePlaybackTarget?, target: ActivePlaybackTarget?) {
         val resumePosMs = castDevice.progress.value.positionMs
         val durMs = castDevice.progress.value.durationMs
         val prevAccount = castAccountForTarget(prevCastTarget)
@@ -709,11 +757,11 @@ class AndroidCastBridge(
                     )
                     is ActivePlaybackTarget.PlexItemTarget -> {
                         // M55: Convert part-local receiver position back to title time before reopening locally.
-                        val plexTitleStartMs = if (safeOverrideStartMs > 0L) {
-                            target.plan.partSpan?.titleTime(safeOverrideStartMs) ?: safeOverrideStartMs
-                        } else {
-                            safeOverrideStartMs
-                        }
+                        val plexTitleStartMs = target.plan.partSpan?.let { span ->
+                            if (resumePosMs >= 0L && span.titleTime(resumePosMs) < span.totalMs) {
+                                span.titleTime(resumePosMs)
+                            } else safeOverrideStartMs
+                        } ?: safeOverrideStartMs
                         ops.openPlexPlayback(
                             item = target.item,
                             nextEpisode = target.nextEpisode,
@@ -1105,7 +1153,7 @@ class AndroidCastBridge(
                         contentHash = CastTargetRef.computeContentHash(verifiedPayload.url),
                         localOwnerProfileId = requestProfileId,
                     )
-                    val stampedPayload = verifiedPayload.copy(targetRef = stampedRef.copy(localOwnerProfileId = null))
+                    val stampedPayload = verifiedPayload.copy(targetRef = stampedRef.receiverRef())
                     controller.updateActiveCastTarget(resolvedTarget, stampedRef)
                     commitCastSinglePlayerState(resolvedTarget, recordRecents = false)
                     val loaded = castDevice.load(stampedPayload)
