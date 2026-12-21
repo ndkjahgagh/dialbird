@@ -13,6 +13,21 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
     }
 
 
+    func testShelfRejectsUnroutableResumeTargetsAndExpiresUnrefreshedGames() throws {
+        XCTAssertNil(TopShelfDeepLink.deepLinkUrl(forItemKey: "offline_vod:123"))
+        XCTAssertNil(TopShelfDeepLink.deepLinkUrl(forItemKey: "iptv_vod:123"))
+        XCTAssertNotNil(TopShelfDeepLink.deepLinkUrl(forItemKey: "recording:123"))
+        let suite = "shelf-expiry-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let game = TopShelfSportsEntry(gameId: "g", title: "Fixture", leagueLabel: "League", statusDetail: "Q1")
+        for now in [Int64(1_000), Int64(1_600)] {
+            TopShelfSportsStore.sync(sportsEnabled: true, parentalRestricted: false, games: [game], suiteName: suite, now: now)
+        }
+        XCTAssertEqual(TopShelfSportsStore.load(from: defaults, now: 2_000)?.liveGames, [game])
+        XCTAssertEqual(TopShelfSportsStore.load(from: defaults, now: 2_500)?.liveGames, [])
+    }
+
     func testFailedOrEmptyGroupDiscoveryRequiresExplicitImportAllForASavedFilter() {
         for phase in [SourceGroupPhase.failed, .empty] {
             for filter in [#"["News"]"#, "invalid JSON"] {

@@ -19,6 +19,10 @@ struct TopShelfSportsSnapshot: Codable, Equatable, Sendable {
     var parentalRestricted: Bool
     var liveGames: [TopShelfSportsEntry]
     var updatedAtEpochSec: Int64
+
+    func expired(at now: Int64) -> Bool {
+        updatedAtEpochSec <= 0 || updatedAtEpochSec > now || now - updatedAtEpochSec >= 15 * 60
+    }
 }
 
 enum TopShelfSportsStore {
@@ -29,14 +33,15 @@ enum TopShelfSportsStore {
         sportsEnabled: Bool,
         parentalRestricted: Bool,
         games: [TopShelfSportsEntry],
-        suiteName: String = appGroupId
+        suiteName: String = appGroupId,
+        now: Int64 = Int64(Date().timeIntervalSince1970)
     ) {
         let gatedGames = (sportsEnabled && !parentalRestricted) ? Array(games.prefix(8)) : []
         let snapshot = TopShelfSportsSnapshot(
             sportsEnabled: sportsEnabled && !parentalRestricted,
             parentalRestricted: parentalRestricted,
             liveGames: gatedGames,
-            updatedAtEpochSec: Int64(Date().timeIntervalSince1970)
+            updatedAtEpochSec: now
         )
         guard let defaults = UserDefaults(suiteName: suiteName),
               let data = try? JSONEncoder().encode(snapshot) else {
@@ -46,7 +51,10 @@ enum TopShelfSportsStore {
            let prev = try? JSONDecoder().decode(TopShelfSportsSnapshot.self, from: existing),
            prev.sportsEnabled == snapshot.sportsEnabled,
            prev.parentalRestricted == snapshot.parentalRestricted,
-           prev.liveGames == snapshot.liveGames {
+           prev.liveGames == snapshot.liveGames,
+           !prev.expired(at: now) {
+            // A successful poll can leave the score unchanged.
+            if prev.updatedAtEpochSec != now { defaults.set(data, forKey: sportsDefaultsKey) }
             return
         }
         defaults.set(data, forKey: sportsDefaultsKey)
@@ -55,9 +63,14 @@ enum TopShelfSportsStore {
         #endif
     }
 
-    static func load(from defaults: UserDefaults) -> TopShelfSportsSnapshot? {
-        guard let data = defaults.data(forKey: sportsDefaultsKey) else { return nil }
-        return try? JSONDecoder().decode(TopShelfSportsSnapshot.self, from: data)
+    static func load(
+        from defaults: UserDefaults,
+        now: Int64 = Int64(Date().timeIntervalSince1970)
+    ) -> TopShelfSportsSnapshot? {
+        guard let data = defaults.data(forKey: sportsDefaultsKey),
+              var snapshot = try? JSONDecoder().decode(TopShelfSportsSnapshot.self, from: data) else { return nil }
+        if snapshot.expired(at: now) { snapshot.liveGames = [] }
+        return snapshot
     }
 }
 
@@ -89,7 +102,7 @@ enum TopShelfDeepLink {
 
     static func deepLinkUrl(forItemKey itemKey: String) -> URL? {
         let parts = itemKey.split(separator: ":", maxSplits: 1).map(String.init)
-        guard parts.count == 2 else { return URL(string: "dialbird://home") }
+        guard parts.count == 2 else { return nil }
         let kind = parts[0]
         let payload = parts[1]
         let encodedSegment = payload.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? payload
@@ -100,12 +113,12 @@ enum TopShelfDeepLink {
             return URL(string: "dialbird://replay/\(encodedSegment)")
         case "catchup":
             guard let lastColon = payload.lastIndex(of: ":") else {
-                return URL(string: "dialbird://home")
+                return nil
             }
             let channelId = String(payload[..<lastColon])
             let startSec = String(payload[payload.index(after: lastColon)...])
             guard !channelId.isEmpty, Int64(startSec) != nil else {
-                return URL(string: "dialbird://home")
+                return nil
             }
             var comps = URLComponents()
             comps.scheme = "dialbird"
@@ -114,9 +127,9 @@ enum TopShelfDeepLink {
                 URLQueryItem(name: "channelId", value: channelId),
                 URLQueryItem(name: "startSec", value: startSec),
             ]
-            return comps.url ?? URL(string: "dialbird://home")
+            return comps.url
         default:
-            return URL(string: "dialbird://home")
+            return nil
         }
     }
 }

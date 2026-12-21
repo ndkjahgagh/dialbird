@@ -68,7 +68,8 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
         }
 
         if let snapshot, !snapshot.continueWatching.isEmpty {
-            let items = snapshot.continueWatching.map { entry in
+            let items = snapshot.continueWatching.compactMap { entry -> TVTopShelfSectionedItem? in
+                guard let url = TopShelfDeepLink.deepLinkUrl(forItemKey: entry.itemKey) else { return nil }
                 let item = TVTopShelfSectionedItem(identifier: "cw:\(entry.itemKey)")
                 item.title = entry.title
                 item.imageShape = .poster
@@ -78,21 +79,21 @@ final class TopShelfContentProvider: TVTopShelfContentProvider {
                     item.setImageURL(imageUrl, for: .screenScale1x)
                     item.setImageURL(imageUrl, for: .screenScale2x)
                 }
-                if let url = TopShelfDeepLink.deepLinkUrl(forItemKey: entry.itemKey) {
-                    item.displayAction = TVTopShelfAction(url: url)
-                    item.playAction = TVTopShelfAction(url: url)
-                }
+                item.displayAction = TVTopShelfAction(url: url)
+                item.playAction = TVTopShelfAction(url: url)
                 return item
             }
-            let section = TVTopShelfItemCollection(items: items)
-            section.title = Self.localized("home_continue_watching_title")
-            sections.append(section)
+            if !items.isEmpty {
+                let section = TVTopShelfItemCollection(items: items)
+                section.title = Self.localized("home_continue_watching_title")
+                sections.append(section)
+            }
         }
 
         let sportsAllowed = (sportsSnapshot?.sportsEnabled ?? snapshot?.sportsEnabled ?? false)
             && !(sportsSnapshot?.parentalRestricted ?? false)
             && !(snapshot?.parentalRestricted ?? false)
-        let liveSports = sportsAllowed ? (sportsSnapshot?.liveGames ?? snapshot?.liveGames ?? []) : []
+        let liveSports = sportsAllowed ? (sportsSnapshot?.liveGames ?? []) : []
         if !liveSports.isEmpty {
             let items = liveSports.map { game in
                 let item = TVTopShelfSectionedItem(identifier: "sport:\(game.gameId)")

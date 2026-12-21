@@ -1166,7 +1166,8 @@ final class AppModel {
         let restricted = ParentalGate.shared.forExternalLauncher(rules: state.effectiveParentRules).restricted
         let mods = state.enabledModules
         let favIds = mods.iptvLive ? Array(state.favoriteOrderIds.prefix(8)) : []
-        let cwKeys = state.continueWatching.prefix(6).map { "\($0.itemKey):\($0.positionMs)" }
+        let supported = state.continueWatching.lazy.filter { TopShelfDeepLink.deepLinkUrl(forItemKey: $0.itemKey) != nil }.prefix(6)
+        let cwKeys = supported.map { "\($0.itemKey):\($0.positionMs)" }
         let fallbackIds = (mods.iptvLive && favIds.isEmpty) ? state.visibleChannels.prefix(8).map(\.channelId) : []
         let sig = "\(restricted)|\(mods.iptvLive)|\(favIds.joined(separator: ","))|\(fallbackIds.joined(separator: ","))|\(cwKeys.joined(separator: ","))|\(state.epgRevision)"
         guard sig != lastTopShelfKey else { return }
@@ -1213,7 +1214,7 @@ final class AppModel {
                     }
                 }
             }
-            resumeEntries = state.continueWatching.prefix(6).map { item in
+            resumeEntries = Array(supported).map { item in
                 let fraction = item.durationMs > 0 ? min(1.0, max(0.0, Double(item.positionMs) / Double(item.durationMs))) : 0.0
                 return TopShelfResumeEntry(
                     itemKey: item.itemKey,
