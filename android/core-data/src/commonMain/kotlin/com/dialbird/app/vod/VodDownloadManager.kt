@@ -130,7 +130,12 @@ class VodDownloadManager(
         val cleanId = if (itemKind.startsWith("iptv_") &&
             requestedId == buildScopedIptvDownloadId(owner, sourceId, itemKind, itemId)
         ) {
-            resolveIptvDownloadId(owner, sourceId, itemKind, itemId, dao.findAllByItem(itemKind, itemId, owner))
+            // Older rows may own this numeric ID even when their original item ID
+            // or profile differs. Short IDs are also used verbatim in filenames.
+            val sameItem = dao.findAllByItem(itemKind, itemId, owner)
+            val candidates = if (requestedId == iptvIdentityKey(owner, sourceId, itemKind, itemId)) sameItem
+                else sameItem + listOfNotNull(dao.findDownloadIdIgnoringCase(requestedId))
+            resolveIptvDownloadId(owner, sourceId, itemKind, itemId, candidates)
         } else {
             requestedId
         }
@@ -816,6 +821,11 @@ class VodDownloadManager(
                 profileId.isSimpleScope() && sourceId.isSimpleScope() &&
                 itemId.isNotEmpty() && itemId.all { it in '0'..'9' }
             ) return raw
+            return iptvIdentityKey(profileId, sourceId, itemKind, itemId)
+        }
+
+        /** Independent of the legacy filename, including when an old download is resumed. */
+        fun iptvIdentityKey(profileId: String, sourceId: String, itemKind: String, itemId: String): String {
             val identity = Buffer()
             for (field in listOf(profileId, sourceId, itemKind, itemId)) {
                 identity.writeInt(field.length)
@@ -840,11 +850,15 @@ class VodDownloadManager(
             val owned = candidates.filter {
                 it.profileId == profileId && it.sourceId == sourceId && it.itemKind == itemKind && it.itemId == itemId
             }
-            if (owned.isEmpty() || owned.any { it.downloadId == current }) return current
+            if (owned.any { it.downloadId == current }) return current
+            val distinct = iptvIdentityKey(profileId, sourceId, itemKind, itemId)
+            if (owned.any { it.downloadId == distinct }) return distinct
             val previous = sanitizeIdComponent("${profileId}_${sourceId}_${itemKind}_$itemId")
             if (owned.any { it.downloadId == previous }) return previous
             val legacy = buildLegacyDownloadId(profileId, itemKind, itemId)
-            return if (owned.any { it.downloadId == legacy }) legacy else current
+            if (owned.any { it.downloadId == legacy }) return legacy
+            // Case-only differences alias short filenames on Windows and macOS.
+            return if (candidates.any { it.downloadId.equals(current, ignoreCase = true) }) distinct else current
         }
 
         fun buildScopedPlexDownloadId(

@@ -70,6 +70,9 @@ private class FakeVodDownloadDao : VodDownloadDao {
     override suspend fun findByItem(itemKind: String, itemId: String, profileId: String): VodDownloadEntity? =
         rows.value.values.firstOrNull { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId }
 
+    override suspend fun findDownloadIdIgnoringCase(downloadId: String): VodDownloadEntity? =
+        getAll().firstOrNull { it.downloadId.equals(downloadId, ignoreCase = true) }
+
     override suspend fun findAllByItem(itemKind: String, itemId: String, profileId: String): List<VodDownloadEntity> =
         rows.value.values
             .filter { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId }

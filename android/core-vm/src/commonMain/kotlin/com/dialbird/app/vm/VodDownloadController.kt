@@ -88,6 +88,15 @@ class VodDownloadController(
     private val iptvResumeRequestResolver: (suspend (VodDownloadEntity) -> ResolvedPlaybackRequest?)? = null,
 ) : DomainController(parent) {
     private val db: DialbirdDatabase get() = dbProvider()
+    // The visible snapshot may omit a legacy row. Address jobs by their owner
+    // throughout enqueue, resume and cancellation, independent of the chosen file ID.
+    private class IptvTransfer(val key: String, var rowId: String? = null)
+
+    private fun VodDownloadEntity.iptvTransfer(): IptvTransfer? =
+        if (itemKind.startsWith("iptv_")) {
+            IptvTransfer(VodDownloadManager.iptvIdentityKey(profileId, sourceId, itemKind, itemId), downloadId)
+        } else null
+
     private val activeJobs = SynchronizedVmMap<String, Job>()
     private val pendingControls = SynchronizedVmMap<String, CompletableDeferred<Unit>>()
     private val activeSmartTransferIds = SynchronizedVmMap<String, String>()
@@ -411,7 +420,10 @@ class VodDownloadController(
             serverIdentity = serverIdentity,
             userIdentity = userIdentity,
         )
-        startDownloadJob(downloadId) {
+        val transfer = if (itemKind.startsWith("iptv_")) {
+            IptvTransfer(VodDownloadManager.iptvIdentityKey(profileId, sourceId, itemKind, itemId))
+        } else null
+        startDownloadJob(downloadId, transfer) {
             val enqueued = withContext(ioDispatcher) {
                 manager.enqueue(
                     downloadId = downloadId,
@@ -430,6 +442,7 @@ class VodDownloadController(
                     markersJson = encodedMarkersJson,
                 )
             }
+            transfer?.rowId = enqueued.downloadId
             refreshDownloadsSnapshotForProfile(profileId)
             notifyActiveDownloads(enqueued.title)
             // H14: IPTV VOD downloads consume a provider connection and must hold a StreamCapacity watch lease.
@@ -1029,7 +1042,7 @@ class VodDownloadController(
                 if (existing.profileId != initiatingProfile || !OfflineDownloadPolicy.canDeleteOrPause(existing, ui.value)) {
                     return@withContext false
                 }
-                val wasManualActive = cancelAndJoinActiveJob(cleanId)
+                val wasManualActive = cancelAndJoinActiveJob(existing.iptvTransfer()?.key ?: cleanId)
                 val wasSmartActive = activeSmartTransferIds.remove(cleanId) != null ||
                     (!wasManualActive && smartSyncJob?.isActive == true && existing.sourceId == "plex" &&
                         (existing.status == VodDownloadEntity.STATUS_DOWNLOADING || existing.status == VodDownloadEntity.STATUS_QUEUED))
@@ -1079,7 +1092,7 @@ class VodDownloadController(
                 toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
                 return@launchDownloadControl
             }
-            startDownloadJob(cleanId) {
+            startDownloadJob(cleanId, existing.iptvTransfer()) {
                 if (!OfflineDownloadPolicy.canMutate(existing, ui.value)) return@startDownloadJob
                 notifyActiveDownloads(existing.title)
                 val mode = PlexDownloadMode.fromString(existing.downloadMode)
@@ -1263,7 +1276,7 @@ class VodDownloadController(
                         playback.closeSinglePlayer()
                     }
                 }
-                val wasManualActive = cancelAndJoinActiveJob(cleanId)
+                val wasManualActive = cancelAndJoinActiveJob(entry.iptvTransfer()?.key ?: cleanId)
                 val wasSmartActive = activeSmartTransferIds.remove(cleanId) != null ||
                     (!wasManualActive && smartSyncJob?.isActive == true && entry.sourceId == "plex" &&
                         (entry.status == VodDownloadEntity.STATUS_DOWNLOADING || entry.status == VodDownloadEntity.STATUS_QUEUED))
@@ -1311,7 +1324,7 @@ class VodDownloadController(
                 val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(entry.downloadId) }.getOrNull()
                 if (cleanId != null) {
                     activeSmartTransferIds.remove(cleanId)
-                    cancelAndJoinActiveJob(cleanId)
+                    cancelAndJoinActiveJob(entry.iptvTransfer()?.key ?: cleanId)
                     if (!cancelEntryOrFallback(cleanId, entry, manager, transcoder)) {
                         throw OfflineMediaRemovalFailed()
                     }
@@ -1386,11 +1399,15 @@ class VodDownloadController(
         }
     }
 
-    internal fun activeJobForTest(downloadId: String): Job? =
-        activeJobs[VodDownloadManager.sanitizeIdComponent(downloadId)]
+    internal fun activeJobForTest(downloadId: String): Job? {
+        val id = VodDownloadManager.sanitizeIdComponent(downloadId)
+        val row = ui.value.vodDownloads.firstOrNull { it.downloadId == id }
+        return activeJobs[row?.iptvTransfer()?.key ?: id]
+    }
 
-    private fun startDownloadJob(downloadId: String, block: suspend () -> Unit) {
+    private fun startDownloadJob(downloadId: String, iptv: IptvTransfer? = null, block: suspend () -> Unit) {
         val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(downloadId) }.getOrDefault(downloadId)
+        val jobKey = iptv?.key ?: cleanId
         lateinit var job: Job
         var priorJob: Job? = null
         job = scope.launch(start = CoroutineStart.LAZY) {
@@ -1409,7 +1426,11 @@ class VodDownloadController(
             } catch (t: Throwable) {
                 val safeDetail = scrubErrorDetail(t.message)
                 val targetProfileId = withContext(NonCancellable + ioDispatcher) {
-                    val existing = runSuspendCatching { db.vodDownloadDao().getById(cleanId) }.getOrNull()
+                    // Failed ownership checks must never mark another item's row failed.
+                    val rowId = if (iptv == null) cleanId else iptv.rowId
+                    val existing = rowId?.let { id ->
+                        runSuspendCatching { db.vodDownloadDao().getById(id) }.getOrNull()
+                    }?.takeIf { iptv == null || it.iptvTransfer()?.key == jobKey }
                     if (existing != null &&
                         existing.status != VodDownloadEntity.STATUS_COMPLETED &&
                         existing.status != VodDownloadEntity.STATUS_CANCELLED &&
@@ -1417,7 +1438,7 @@ class VodDownloadController(
                     ) {
                         runSuspendCatching {
                             db.vodDownloadDao().updateProgress(
-                                downloadId = cleanId,
+                                downloadId = existing.downloadId,
                                 bytesDownloaded = existing.bytesDownloaded,
                                 totalBytes = existing.totalBytes,
                                 status = VodDownloadEntity.STATUS_FAILED,
@@ -1435,14 +1456,14 @@ class VodDownloadController(
                 }
                 toasts.showToast(safeDetail)
             } finally {
-                activeJobs.remove(cleanId, job)
+                activeJobs.remove(jobKey, job)
                 notifyActiveDownloads(null)
             }
         }
-        priorJob = activeJobs.replace(cleanId, job)
+        priorJob = activeJobs.replace(jobKey, job)
         priorJob?.cancel()
         if (!job.start() && job.isCancelled) {
-            activeJobs.remove(cleanId, job)
+            activeJobs.remove(jobKey, job)
         }
     }
 

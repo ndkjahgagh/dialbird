@@ -81,6 +81,44 @@ class IptvDownloadIdentityTest {
     }
 
     @Test
+    fun numericTitleGetsIndependentStorageWhenAnOlderIdLostItsPunctuation() = runBlocking {
+        val legacy = VodDownloadManager.sanitizeIdComponent("default_source_iptv_movie_123?")
+        assertEquals(id("123"), legacy)
+        val original = complete("123?", legacy)
+        val numeric = complete("123")
+        assertNotEquals(original.downloadId, numeric.downloadId)
+        assertNotEquals(original.localPath.lowercase(), numeric.localPath.lowercase())
+        assertEquals(numeric, enqueue("123"))
+        assertEquals(original, enqueue("123?"))
+        assertEquals(numeric.downloadId, VodDownloadManager.resolveIptvDownloadId(
+            "default", "source", "iptv_movie", "123", listOf(original),
+        ))
+        manager.cancel(original.downloadId, deleteRecord = true)
+        assertEquals(numeric, enqueue("123"))
+        assertEquals("bbbbbb", fs.read(numeric.localPath.toPath()) { readUtf8() })
+    }
+
+    @Test
+    fun caseOnlyAliasAcrossOwnersCannotBorrowAPartialOrCheckpoint() = runBlocking {
+        val legacy = VodDownloadManager.sanitizeIdComponent("default_Source_iptv_movie_441?")
+        assertEquals(id("441"), legacy.lowercase())
+        val original = manager.enqueue(
+            downloadId = legacy, sourceId = "Source", itemKind = "iptv_movie", itemId = "441?",
+            title = "Same title", streamRef = "https://fixture.invalid/video.mp4",
+        )
+        val part = manager.partPathFor(original.localPath.toPath())
+        val checkpoint = manager.checkpointPathFor(original.localPath.toPath())
+        fs.write(part) { writeUtf8("old") }
+        fs.write(checkpoint) { writeUtf8("resume") }
+        val numeric = complete("441")
+        assertNotEquals(original.localPath.lowercase(), numeric.localPath.lowercase())
+        manager.cancel(numeric.downloadId, deleteRecord = true)
+        assertEquals(original, db.vodDownloadDao().getById(original.downloadId))
+        assertEquals("old", fs.read(part) { readUtf8() })
+        assertEquals("resume", fs.read(checkpoint) { readUtf8() })
+    }
+
+    @Test
     fun legacyPartialAndCheckpointStayWithTheirOriginalItem() = runBlocking {
         val old = VodDownloadManager.buildLegacyDownloadId("default", "iptv_movie", first)
         val row = enqueue(first, old)

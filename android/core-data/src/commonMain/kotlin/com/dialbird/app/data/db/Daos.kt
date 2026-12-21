@@ -2081,6 +2081,9 @@ interface VodDownloadDao {
     @Query("SELECT * FROM vod_downloads WHERE downloadId = :downloadId LIMIT 1")
     suspend fun getById(downloadId: String): VodDownloadEntity?
 
+    @Query("SELECT * FROM vod_downloads WHERE downloadId = :downloadId COLLATE NOCASE LIMIT 1")
+    suspend fun findDownloadIdIgnoringCase(downloadId: String): VodDownloadEntity?
+
     @Query("SELECT * FROM vod_downloads WHERE profileId = :profileId AND itemKind = :itemKind AND itemId = :itemId ORDER BY updatedAtEpochMs DESC LIMIT 1")
     suspend fun findByItem(
         itemKind: String,

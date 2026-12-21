@@ -2091,6 +2091,9 @@ private class V340FakeVodDownloadDao : VodDownloadDao {
     override suspend fun findByItem(itemKind: String, itemId: String, profileId: String): VodDownloadEntity? =
         synchronized(lock) { map.values.firstOrNull { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId } }
 
+    override suspend fun findDownloadIdIgnoringCase(downloadId: String): VodDownloadEntity? =
+        getAll().firstOrNull { it.downloadId.equals(downloadId, ignoreCase = true) }
+
     override suspend fun findAllByItem(itemKind: String, itemId: String, profileId: String): List<VodDownloadEntity> =
         synchronized(lock) { map.values.filter { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId } }
 
