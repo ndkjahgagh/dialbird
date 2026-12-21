@@ -456,12 +456,17 @@ typealias BackupChannelPref = BackupChannelPrefEntry
 expect open class ConfigBackupCodecBase()
 
 object ConfigBackupCodec : ConfigBackupCodecBase() {
-    const val CURRENT_SCHEMA_VERSION = 9
+    // Only a catalog exceeding the original limit requires a new reader. Continue to
+    // produce the oldest compatible version for ordinary exports.
+    const val CURRENT_SCHEMA_VERSION = 10
+    private const val EXTENDED_CATALOG_SCHEMA_VERSION = 10
+    private const val CHANNEL_BACKUPS_SCHEMA_VERSION = 9
     const val DISPATCHARR_SCHEMA_VERSION = 8
     const val PRE_DISPATCHARR_SCHEMA_VERSION = 7
 
     fun exportSchemaVersion(sourceTypes: Collection<String>, usesV9Features: Boolean = false): Int = when {
-        usesV9Features -> CURRENT_SCHEMA_VERSION
+        sourceTypes.size > LEGACY_MAX_PLAYLIST_SOURCES -> EXTENDED_CATALOG_SCHEMA_VERSION
+        usesV9Features -> CHANNEL_BACKUPS_SCHEMA_VERSION
         sourceTypes.any { SourceType.fromString(it) == SourceType.DISPATCHARR } -> DISPATCHARR_SCHEMA_VERSION
         else -> PRE_DISPATCHARR_SCHEMA_VERSION
     }
@@ -484,7 +489,9 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
     const val PBKDF2_ALGORITHM = "PBKDF2WithHmacSHA256"
     const val PBKDF2_ITERATIONS = 600_000
     const val MIN_PASSPHRASE_LENGTH = 8
-    const val MAX_PLAYLIST_SOURCES = 25
+    private const val LEGACY_MAX_PLAYLIST_SOURCES = 25
+    // Two full historical catalogs can be combined without losing export or restore.
+    const val MAX_PLAYLIST_SOURCES = 2 * LEGACY_MAX_PLAYLIST_SOURCES
     const val MAX_AUTO_DVR_RULES = 200
     const val MAX_MULTI_VIEW_PRESETS = 100
     const val MAX_EXTRA_EPG_SOURCES = 50
@@ -1197,6 +1204,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             throw BackupValidationException(BackupValidationError.INCOMPLETE, "Incomplete Dialbird backup")
         }
         enforceCollectionCaps(
+            schemaVersion = version,
             sourcesCount = (root["sources"] as? JsonArray)?.size ?: 0,
             autoDvrCount = (root["autoDvrRules"] as? JsonArray)?.size ?: 0,
             presetsCount = (root["multiViewPresets"] as? JsonArray)?.size ?: 0,
@@ -1220,6 +1228,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
 
     private fun validatePayload(payload: DialbirdBackupPayload, allowCredentials: Boolean) {
         enforceCollectionCaps(
+            schemaVersion = payload.schemaVersion,
             sourcesCount = payload.sources.size,
             autoDvrCount = payload.autoDvrRules.size,
             presetsCount = payload.multiViewPresets.size,
@@ -1333,6 +1342,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
     }
 
     private fun enforceCollectionCaps(
+        schemaVersion: Int,
         sourcesCount: Int,
         autoDvrCount: Int,
         presetsCount: Int,
@@ -1347,8 +1357,10 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         watchlistCount: Int = 0,
         followedCount: Int = 0,
     ) {
-        if (sourcesCount > MAX_PLAYLIST_SOURCES) {
-            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $MAX_PLAYLIST_SOURCES playlist sources")
+        val sourceLimit = if (schemaVersion >= EXTENDED_CATALOG_SCHEMA_VERSION) MAX_PLAYLIST_SOURCES
+            else LEGACY_MAX_PLAYLIST_SOURCES
+        if (sourcesCount > sourceLimit) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $sourceLimit playlist sources")
         }
         if (autoDvrCount > MAX_AUTO_DVR_RULES) {
             throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $MAX_AUTO_DVR_RULES Auto-DVR rules")

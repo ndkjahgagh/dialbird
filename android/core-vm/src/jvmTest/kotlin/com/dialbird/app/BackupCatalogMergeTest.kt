@@ -31,6 +31,18 @@ class BackupCatalogMergeTest {
     }
 
     @Test
+    fun mergeAndRestoreTwoFullLegacyCatalogs() = runIsolatedStoreTest { store, db, _, _, _, _ ->
+        for (index in 1..25) db.playlistSourceDao().upsert(source(index))
+        store.importBackupJson(incoming(*(26..50).toList().toIntArray()), passphrase = "test-only")
+        val exported = store.exportBackupJson(includeCredentials = false)
+        val decoded = ConfigBackupCodec.decodeJson(exported, allowPlaintextCredentials = false)
+        assertEquals(10, decoded.schemaVersion)
+        assertEquals((1..50).map { source(it).id }.toSet(), decoded.sources.map { it.id }.toSet())
+        store.importBackupJson(exported)
+        assertEquals(50, db.playlistSourceDao().getAll().size)
+    }
+
+    @Test
     fun updatesToTwoExistingProvidersAtCapacityStillRoundTrip() = runIsolatedStoreTest { store, db, _, _, _, _ ->
         val limit = ConfigBackupCodec.MAX_PLAYLIST_SOURCES
         for (index in 1..limit) db.playlistSourceDao().upsert(source(index))

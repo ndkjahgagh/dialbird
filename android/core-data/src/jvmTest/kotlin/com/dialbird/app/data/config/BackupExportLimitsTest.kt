@@ -23,6 +23,18 @@ class BackupExportLimitsTest {
     )
 
     @Test
+    fun extendedCatalogUsesANewerSchemaOnlyWhenNecessary() {
+        val legacy = ConfigBackupCodec.decodeJson(export(sources.take(25)))
+        assertEquals(7, legacy.schemaVersion)
+        val extended = ConfigBackupCodec.decodeJson(export(sources.take(26)))
+        assertEquals(10, extended.schemaVersion)
+        assertEquals(sources.take(26).map { it.id }, extended.sources.map { it.id })
+        val legacyJson = kotlinx.serialization.json.Json.encodeToString(extended.copy(schemaVersion = 9))
+        val error = assertFailsWith<BackupValidationException> { ConfigBackupCodec.decodeJson(legacyJson) }
+        assertEquals(BackupValidationError.TOO_LARGE, error.code)
+    }
+
+    @Test
     fun fullCatalogSurvivesTheRoundTrip() {
         val decoded = ConfigBackupCodec.decodeJson(export(sources), allowPlaintextCredentials = false)
         assertEquals(sources.map { it.id }, decoded.sources.map { it.id })
