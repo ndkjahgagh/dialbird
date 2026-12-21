@@ -261,7 +261,9 @@ class WaveP32A2CoreVmTest {
             healthBySourceId = health,
         )
         assertEquals(LaunchSyncAction.FULL_SYNC, plan.action)
-        assertEquals(setOf("src-stale", "src-fail-ready"), plan.duePlaylistIds)
+        assertEquals(setOf("src-fail-ready"), plan.duePlaylistIds)
+        assertEquals(setOf("src-stale"), plan.guideOnlyPlaylistIds)
+        assertEquals(setOf("src-stale", "src-fail-ready"), plan.duePlaylistIds.orEmpty() + plan.guideOnlyPlaylistIds)
         assertEquals(setOf("extra-stale"), plan.dueExtraEpgIds)
         assertFalse("src-fresh" in plan.duePlaylistIds.orEmpty())
         assertFalse("src-fail-recent" in plan.duePlaylistIds.orEmpty())
