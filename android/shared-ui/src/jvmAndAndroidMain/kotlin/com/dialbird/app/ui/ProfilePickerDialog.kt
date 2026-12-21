@@ -742,12 +742,11 @@ fun ProfileEditorDialog(
         }
     }
     val groupCandidates = remember(availableGroups, selectedGroups) {
-        (availableGroups + listOf("Kids", "Movies", "Sports", "News", "Documentary", "Entertainment") + selectedGroups)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinctBy { it.lowercase() }
-            .sorted()
+        profileGroupCandidates(availableGroups, selectedGroups)
     }
+    val groupLabels = mutableMapOf<String, String>()
+    groupCandidates.forEach { group -> groupLabels[group] = DialbirdStringMappers.localizedBucketLabel(group) }
+    val labelCounts = groupLabels.values.groupingBy { it }.eachCount()
     val countryPresets = remember { CountryChannelFilter.POPULAR_COUNTRIES.take(12) }
 
     AdaptiveDialogScaffold(
@@ -924,7 +923,9 @@ fun ProfileEditorDialog(
                     groupCandidates.forEach { group ->
                         val active = selectedGroups.any { it.equals(group, ignoreCase = true) }
                         DialbirdActionPill(
-                            label = DialbirdStringMappers.localizedBucketLabel(group),
+                            label = groupLabels.getValue(group).let { label ->
+                                if (labelCounts[label] == 1 || label == group) label else "$label ($group)"
+                            },
                             selected = active,
                             accentTint = DialbirdLiveGreen,
                             onClick = {
@@ -972,4 +973,13 @@ fun ProfileEditorDialog(
             }
         }
     }
+}
+
+internal fun profileGroupCandidates(available: List<String>, selected: Collection<String>): List<String> {
+    // A preset is useful before import. Once the lineup exists, offer its real keys
+    // and keep saved selections visible so they can be removed.
+    val groups = if (available.none { it.isNotBlank() }) {
+        listOf("Kids", "Movies", "Sports", "News", "Documentary", "Entertainment")
+    } else available
+    return (groups + selected).map { it.trim() }.filter { it.isNotEmpty() }.distinctBy { it.lowercase() }.sorted()
 }

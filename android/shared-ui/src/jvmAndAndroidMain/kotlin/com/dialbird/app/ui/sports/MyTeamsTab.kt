@@ -157,8 +157,11 @@ internal fun MyTeamsTab(
                 ?: state.myTeams.firstOrNull()?.key
                 ?: ""
         }
-        if (spotlightState.focusedGameId.isBlank() || allScheduledGames.none { it.game.gameId == spotlightState.focusedGameId }) {
-            spotlightState.focusedGameId = allScheduledGames.firstOrNull()?.game?.gameId.orEmpty()
+        if (allScheduledGames.none { entry ->
+                entry.game.gameId == spotlightState.focusedGameId &&
+                    entry.matchedTeams.any { it.key == spotlightState.focusedTeamKey }
+            }) {
+            spotlightState.focusedGameId = ""
         }
     }
 
@@ -440,6 +443,7 @@ internal fun MyTeamsTab(
                                     focusRestore.record(if (idx == 0) fallbackFocus else teamFocus)
                                     onRecordFocusForBoxScore(if (idx == 0) fallbackFocus else teamFocus)
                                     spotlightState.focusedTeamKey = team.key
+                                    spotlightState.focusedGameId = ""
                                 },
                                 onClick = {
                                     focusRestore.record(if (idx == 0) fallbackFocus else teamFocus)
@@ -589,8 +593,9 @@ private fun MyTeamsSpotlightBanner(
         myTeams.firstOrNull { it.key == focusedTeamKey } ?: myTeams.firstOrNull()
     }
     val focusedGame = remember(allScheduledGames, focusedGameId, activeTeam, nowSec / 60L, replaysLocked) {
-        val raw = allScheduledGames.firstOrNull { it.game.gameId == focusedGameId }?.game
-            ?: activeTeam?.let { MyTeamsSchedulePolicy.collectTeamUpcomingGames(it, nowSec).firstOrNull() }
+        val raw = allScheduledGames.firstOrNull { entry ->
+            entry.game.gameId == focusedGameId && entry.matchedTeams.any { it.key == activeTeam?.key }
+        }?.game ?: activeTeam?.let { MyTeamsSchedulePolicy.collectTeamUpcomingGames(it, nowSec).firstOrNull() }
         if (raw != null && replaysLocked && raw.isCompleted) {
             raw.copy(matchedReplay = null, catchupChannelId = null, catchupProgram = null)
         } else {

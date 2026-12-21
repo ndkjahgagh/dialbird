@@ -12,6 +12,13 @@ import org.junit.Test
 
 class ReimaginedThemeTest {
     @Test
+    fun sportsProfilesKeepOnlyTheRealAndSavedGroupKeys() {
+        assertEquals(listOf("US Sports"), com.dialbird.app.ui.profileGroupCandidates(listOf("US Sports"), emptySet()))
+        assertEquals(listOf("Sports", "US Sports"), com.dialbird.app.ui.profileGroupCandidates(listOf("US Sports", "Sports"), emptySet()))
+        assertEquals(listOf("Sports", "US Sports"), com.dialbird.app.ui.profileGroupCandidates(listOf("US Sports"), setOf("Sports")))
+    }
+
+    @Test
     fun browseBackspaceDeletesWholeClustersAndRespectsTheCursor() {
         fun delete(text: String, start: Int, end: Int = start) = browseBackspace(
             androidx.compose.ui.text.input.TextFieldValue(text, androidx.compose.ui.text.TextRange(start, end))

@@ -616,26 +616,29 @@ internal fun GameScorecard(
             }
 
             if (isTv && awayName.isNotBlank() && homeName.isNotBlank()) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    MatchupTeam(awayName, game.awayTeam.abbreviation, Modifier.weight(1f))
-                    Text(
-                        // UI-PB-P2-6: Preserve LTR numeric score ordering inside RTL locales via bidiWrap.
-                        text = if (awayNum != null && homeNum != null) {
-                            LocaleFormatters.bidiWrap("$awayScore – $homeScore", isRtl)
-                        } else {
-                            stringResource(Res.string.common_vs)
-                        },
-                        color = DialbirdWhite,
-                        style = TabularTextStyle,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                    )
-                    MatchupTeam(homeName, game.homeTeam.abbreviation, Modifier.weight(1f))
+                // Keep both teams in the same visual order as the LTR score pair.
+                androidx.compose.runtime.CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        MatchupTeam(awayName, game.awayTeam.abbreviation, Modifier.weight(1f))
+                        Text(
+                            // UI-PB-P2-6: Preserve LTR numeric score ordering inside RTL locales via bidiWrap.
+                            text = if (awayNum != null && homeNum != null) {
+                                LocaleFormatters.bidiWrap("$awayScore – $homeScore", isRtl)
+                            } else {
+                                stringResource(Res.string.common_vs)
+                            },
+                            color = DialbirdWhite,
+                            style = TabularTextStyle,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                        MatchupTeam(homeName, game.homeTeam.abbreviation, Modifier.weight(1f))
+                    }
                 }
             } else Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (homeName.isBlank() && awayName.isBlank()) {
