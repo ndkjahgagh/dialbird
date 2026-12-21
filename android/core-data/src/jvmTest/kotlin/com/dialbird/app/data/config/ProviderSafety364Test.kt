@@ -38,6 +38,17 @@ class ProviderSafety364Test {
         assertNotEquals(fallback("BBC +1"), fallback("BBC 1"))
     }
 
+    @Test fun simultaneousCollegeGamesRejectExplicitlyConflictingListings() {
+        fun conflicting(text: String, league: String) =
+            com.dialbird.app.sports.SportsChannelMatcher.hasConflictingSportOrGender(" $text ", league)
+        val teams = "DUKE VS NORTH CAROLINA"
+        assertTrue(conflicting("WOMENS BASKETBALL $teams", "ncaab"))
+        assertTrue(conflicting("MENS BASKETBALL $teams", "ncaaw"))
+        assertTrue(conflicting("BASEBALL $teams", "ncaab"))
+        assertFalse(conflicting("MENS BASKETBALL $teams", "ncaab"))
+        assertFalse(conflicting("WOMENS BASKETBALL $teams", "ncaaw"))
+    }
+
     @Test fun jellyfinResolvesSubdirectoriesExactlyOnce() {
         val base = "https://media.example/jellyfin"
         for (path in listOf("Videos/a", "/Videos/a", "/jellyfin/Videos/a", "jellyfin/Videos/a", "$base/Videos/a")) {

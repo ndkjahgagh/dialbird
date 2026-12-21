@@ -835,6 +835,20 @@ class JellyfinControllerTest {
         assertEquals(JellyfinSkipSegmentMode.AUTO_SKIP, second.ui.value.jellyfinSkipMode)
     }
 
+    @Test fun shutdownBeforeResumeSeekPreservesRequestedPosition() = runTest(dispatcher) {
+        val bodies = CopyOnWriteArrayList<String>()
+        val e = mockEnv(initial = configuredUi(), ioDispatcher = Dispatchers.IO) { req, body ->
+            if (req.url.encodedPath.endsWith("/Sessions/Playing/Stopped")) bodies.add(body)
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(204)
+                .message("No Content").body(ByteArray(0).toResponseBody(null)).build()
+        }
+        e.c.getOrCreateJellyfinClient()
+        e.c.recordSessionStartPosition("resume", 120_000L)
+        e.c.flushActiveSessionStops(isCasting = false, activeTarget = target("resume"), slot0PositionMs = 0L)
+        val payload = Json.parseToJsonElement(bodies.single()).jsonObject
+        assertEquals(1_200_000_000L, payload["PositionTicks"]?.jsonPrimitive?.content?.toLong())
+    }
+
     @Test fun flushActiveSessionStops_deliversStoppedReportAndClearsClient() = runTest(dispatcher) {
         val requests = CopyOnWriteArrayList<Pair<String, String>>()
         // The stop report goes through OkHttp's own enqueue thread; on the virtual-time test dispatcher the

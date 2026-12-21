@@ -106,6 +106,27 @@ class PlexSubtitlePolicyTest {
     }
 
     @Test
+    fun finalServerRefusalAbortsEvenWhenTheSubtitleFallbackWasAcceptedLocally() = runTest {
+        decision = PlexTranscodeDecision(generalDecisionCode = 2001, videoDecision = "copy")
+        for (mode in listOf(PlexPlaybackMode.FORCE_DIRECT_STREAM, PlexPlaybackMode.CONTROLLED_TRANSCODE)) {
+            val error = assertFailsWith<okio.IOException> { plan(0L, mode) }
+            assertEquals("Plex declined this playback request", error.message)
+        }
+        var decisions = 0
+        val refusals = PlexPlaybackPlanner { _, _, _ ->
+            if (++decisions == 1) PlexTranscodeDecision(subtitleDecision = "none")
+            else PlexTranscodeDecision(generalDecisionCode = 2001)
+        }
+        assertFailsWith<okio.IOException> {
+            refusals.planPlayback(
+                cfg, item, route = route, modeOverride = PlexPlaybackMode.CONTROLLED_TRANSCODE,
+                selectedSubtitleStreamId = 22L, subtitlePolicy = PlexSubtitlePolicy.ALLOW_BURN_IF_FORCED,
+            )
+        }
+        assertEquals(2, decisions)
+    }
+
+    @Test
     fun rejectedOrUnavailableDecisionLeavesClientSidecarEnabled() = runTest {
         decision = PlexTranscodeDecision(subtitleDecision = "none")
         val rejected = plan(22L)

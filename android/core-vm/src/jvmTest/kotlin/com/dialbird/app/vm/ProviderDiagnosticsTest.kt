@@ -34,6 +34,7 @@ class ProviderDiagnosticsTest {
                     """{"user_info":{"auth":1,"status":"Active"}}"""
                 }
                 "/guide.m3u" -> "\uFEFF#EXTM3U x-tvg-url=\"guide.xml\"\n#EXTINF:-1,Demo\nhttps://example.invalid/stream.ts\n"
+                "/tab.m3u" -> "#EXTM3U\tx-tvg-url=\"guide.xml\"\n"
                 "/bad.m3u" -> "<html>Not a playlist</html>\n"
                 else -> throw IOException("Request failed at a private address")
             }
@@ -61,7 +62,8 @@ class ProviderDiagnosticsTest {
         check("c", SourceType.M3U_PLAYLIST, "https://example.invalid/bad.m3u", ProviderCheckStatus.FAILED)
         check("d", SourceType.M3U_PLAYLIST, "https://example.invalid/offline", ProviderCheckStatus.FAILED)
         check("e", SourceType.M3U_PLAYLIST, "content://private/list", ProviderCheckStatus.UNSUPPORTED)
-        assertEquals(listOf("/player_api.php", "/guide.m3u", "/bad.m3u", "/offline"), requests.toList())
+        check("tab", SourceType.M3U_PLAYLIST, "https://example.invalid/tab.m3u", ProviderCheckStatus.PLAYLIST)
+        assertEquals(listOf("/player_api.php", "/guide.m3u", "/bad.m3u", "/offline", "/tab.m3u"), requests.toList())
         diagnostics.clear()
         assertTrue(tracker.snapshots.value.isEmpty())
     }
