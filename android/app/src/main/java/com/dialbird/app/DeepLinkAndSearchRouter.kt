@@ -44,7 +44,7 @@ internal class DeepLinkAndSearchRouter(
     private val viewModelProvider: () -> MainViewModel,
     private val isTvDeviceProvider: () -> Boolean,
 ) {
-    private sealed interface ExternalPlayerTargetSnapshot {
+    internal sealed interface ExternalPlayerTargetSnapshot {
         data class ActiveTarget(
             val target: ActivePlaybackTarget,
             val profileId: String,
@@ -63,7 +63,9 @@ internal class DeepLinkAndSearchRouter(
     }
 
     private var mediaSearchJob: Job? = null
-    private var pendingExternalPlayerTarget: ExternalPlayerTargetSnapshot? = null
+    private var pendingExternalPlayerTarget: ExternalPlayerTargetSnapshot?
+        get() = viewModelProvider().pendingExternalPlayerTarget
+        set(value) { viewModelProvider().pendingExternalPlayerTarget = value }
     private var pendingVoiceSearchCallback: ((String) -> Unit)? = null
     private var pendingDvrFolderCallback: ((String?) -> Unit)? = null
     private var voiceSearchPendingAcrossRestart: Boolean = false

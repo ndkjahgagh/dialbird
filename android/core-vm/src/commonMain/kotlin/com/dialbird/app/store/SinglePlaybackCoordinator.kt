@@ -2427,7 +2427,13 @@ internal class SinglePlaybackCoordinator(
 
     fun getActiveChannelNavigationList(): List<ChannelEntity> {
         val st = store.uiStateHolder.value
-        val base = if (st.tvGuideFavoritesOnly || st.activeSection == NavSection.FAVORITES) {
+        val favoritesOnly = when (st.activeSection) {
+            NavSection.ALL_CHANNELS -> st.directoryFavoritesOnly
+            NavSection.FAVORITES -> true
+            NavSection.TV_GUIDE -> st.tvGuideFavoritesOnly
+            else -> false
+        }
+        val base = if (favoritesOnly) {
             store.catalogProjection.favoriteNavigationChannelsFor(st)
         } else {
             val bucket = st.selectedBucket

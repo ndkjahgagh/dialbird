@@ -786,7 +786,10 @@ class MultiViewController(
         ui.update { cur ->
             val mv = if (cur.multiView.layout == effective) cur.multiView else cur.multiView.copy(zoomedTileIndex = null)
             if (canAssignNow || fitted.isEmpty()) {
-                cur.copy(multiView = mv.copy(layout = effective))
+                // The foreground assignment sees the new layout. Apply the PiP
+                // transition now, while both old layout and audible ID are available.
+                val primary = remapTileIndices(mv, mv.tileChannels, effective, mv.audioPlayingTileIndex).first
+                cur.copy(multiView = mv.copy(layout = effective, primaryTileIndex = primary))
             } else {
                 val maxIdx = fitted.lastIndex.coerceAtLeast(0)
                 val audibleId = current.tileChannels.getOrNull(current.audioPlayingTileIndex)?.channelId

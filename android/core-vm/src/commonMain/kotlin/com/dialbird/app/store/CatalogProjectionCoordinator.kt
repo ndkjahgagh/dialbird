@@ -1170,7 +1170,6 @@ internal class CatalogProjectionCoordinator(
                         kotlinx.coroutines.delay(450L - elapsed)
                     }
                 }
-                hasLoadedVodDownloads = true
                 rawVodDownloads = downloads
                 val snap = store.uiStateHolder.value
                 val progress = rawContinueWatching
@@ -1208,6 +1207,8 @@ internal class CatalogProjectionCoordinator(
                         unifiedContinueWatching = projection.unifiedCw,
                     ).withLatestWatchProgress(progress)
                 }
+                hasLoadedVodDownloads = true
+                store.deepLinks.maybeExecutePendingDeepLink()
             }
         }
         observed += store.jobs.launchTracked(store.parentScope) {
@@ -1552,19 +1553,26 @@ internal class CatalogProjectionCoordinator(
     fun moveFavoriteOrder(channelId: String, delta: Int) {
         if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
         val profileId = store.uiStateHolder.value.activeProfile.id
-        val visibleIds = store.uiStateHolder.value.visibleChannels.mapTo(HashSet()) { it.channelId }
+        val state = store.uiStateHolder.value
+        val visibleIds = state.visibleChannels.asSequence()
+            .filter { state.showUnhealthyFeeds || it.channelId !in state.unhealthyChannelIds }
+            .mapTo(HashSet()) { it.channelId }
         store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
             var changedIds: List<String> = emptyList()
             store.db.runInWriteTransaction {
                 val all = store.db.favoriteDao().getAll(profileId)
                 val visibleFavs = all.filter { it.channelId in visibleIds }.toMutableList()
-                val hiddenFavs = all.filterNot { it.channelId in visibleIds }
+                // Preserve the slots belonging to hidden favorites during reordering.
                 val idx = visibleFavs.indexOfFirst { it.channelId == channelId }
                 val targetIdx = idx + delta
                 if (idx < 0 || targetIdx !in visibleFavs.indices) return@runInWriteTransaction
                 val item = visibleFavs.removeAt(idx)
                 visibleFavs.add(targetIdx, item)
-                val renumbered = (visibleFavs + hiddenFavs).mapIndexed { i, fav -> fav.copy(sortOrder = i) }
+                val reordered = visibleFavs.iterator()
+                val renumbered = all.mapIndexed { i, fav ->
+                    val next = if (fav.channelId in visibleIds) reordered.next() else fav
+                    next.copy(sortOrder = i)
+                }
                 store.db.favoriteDao().upsertAll(renumbered)
                 val beforeOrderById = all.associate { it.channelId to it.sortOrder }
                 changedIds = renumbered

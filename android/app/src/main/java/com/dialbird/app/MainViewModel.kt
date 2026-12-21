@@ -117,6 +117,10 @@ class MainViewModel(
     private val androidStrings = AndroidStrings(app)
     private lateinit var androidCastBridge: AndroidCastBridge
 
+    // Retained across Activity recreation, never serialized to a saved-state
+    // Bundle (the playback plan may contain credentials).
+    internal var pendingExternalPlayerTarget: DeepLinkAndSearchRouter.ExternalPlayerTargetSnapshot? = null
+
     sealed interface ExternalPlayerLaunchEvent {
         data class Launch(
             val request: com.dialbird.app.data.config.ResolvedPlaybackRequest,

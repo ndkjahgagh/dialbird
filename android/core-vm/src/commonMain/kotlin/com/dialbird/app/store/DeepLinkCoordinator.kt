@@ -74,6 +74,7 @@ internal class DeepLinkCoordinator(
     /** AND-1: the pending deep link waited behind the mandatory (D-17) profile picker; its age restarts once released. */
     var deepLinkHeldByProfilePicker: Boolean = false
     var deepLinkHeldByStartupHydration: Boolean = false
+    private var awaitingCatalog: PendingDeepLink? = null
 
     fun handleReminderDeepLink(reminderId: String, channelId: String, gameId: String = "") {
         store.reminders.acknowledgeFromDeepLink(reminderId)
@@ -178,15 +179,28 @@ internal class DeepLinkCoordinator(
             deepLinkHeldByProfilePicker = true
             return false
         }
+        // A cold link may arrive before the first Room emission for its target.
+        // Cached targets may open immediately. Only suspend expiry for this link,
+        // never for a later request or an already published but missing item.
+        val catalog = store.catalogProjection
+        val waiting = when (queued) {
+            is PendingDeepLink.Channel, is PendingDeepLink.Catchup -> catalog.catalogProjectionGen.get() == 0L
+            is PendingDeepLink.Recording -> !catalog.hasLoadedRecordings
+            is PendingDeepLink.Replay -> !catalog.hasLoadedReplays
+            is PendingDeepLink.OfflineVod -> !catalog.hasLoadedVodDownloads
+            is PendingDeepLink.Plex -> !store.startupStateHydrated
+        }
+        val released = awaitingCatalog === queued && !waiting
         // AND-1 / H37: the 15 s freshness window must not count time spent picking a profile or awaiting cold-start hydration.
-        val pending = if (deepLinkHeldByProfilePicker || (deepLinkHeldByStartupHydration && store.startupStateHydrated)) {
+        val pending = if (released || deepLinkHeldByProfilePicker || (deepLinkHeldByStartupHydration && store.startupStateHydrated)) {
             deepLinkHeldByProfilePicker = false
             if (store.startupStateHydrated) deepLinkHeldByStartupHydration = false
             queued.withCreatedAt(store.storePlatform.elapsedRealtimeMs()).also { pendingDeepLink = it }
         } else {
             queued
         }
-        if (store.storePlatform.elapsedRealtimeMs() - pending.createdAtMs > 15_000L) {
+        awaitingCatalog = pending.takeIf { waiting }
+        if (!waiting && store.storePlatform.elapsedRealtimeMs() - pending.createdAtMs > 15_000L) {
             pendingDeepLink = null
             store.showToast(store.str(VmStringKey.ERR_CHANNEL_NO_LONGER_AVAILABLE))
             return false
