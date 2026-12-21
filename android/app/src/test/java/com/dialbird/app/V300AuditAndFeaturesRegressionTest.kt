@@ -344,6 +344,10 @@ class V300AuditAndFeaturesRegressionTest {
             val stat = loaded["ch_4k"]
             assertNotNull(stat)
             assertEquals("4K60 \u2713 \u00B7 DV", VerifiedStreamStatsStore.formatBadge(stat!!))
+            assertEquals("1440p \u2713", VerifiedStreamStatsStore.formatBadge(
+                stat.copy(width = 2560, height = 1440, fps = 30, hdrFormat = "SDR")))
+            assertEquals("8K60 \u2713", VerifiedStreamStatsStore.formatBadge(
+                stat.copy(width = 7680, height = 4320, hdrFormat = "SDR")))
             assertTrue(statsFile.length() < 25 * 1024L)
 
             // Valid match while title unchanged, then invalidation & removal on channel title rename

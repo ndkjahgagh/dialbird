@@ -30,18 +30,9 @@ object VerifiedStreamStatsFormatter {
     }
 
     fun formatBadge(stats: VerifiedStreamStats): String {
-        val fps50Plus = stats.fps >= 48
-        val base = when {
-            stats.height >= 2160 && fps50Plus -> "4K${stats.fps} \u2713"
-            stats.height >= 2160 -> "4K \u2713"
-            stats.height >= 1080 && fps50Plus -> "1080p${stats.fps} \u2713"
-            stats.height >= 1080 -> "1080p \u2713"
-            stats.height >= 720 && fps50Plus -> "720p${stats.fps} \u2713"
-            stats.height >= 720 -> "720p \u2713"
-            stats.height > 0 && fps50Plus -> "${stats.height}p${stats.fps} \u2713"
-            stats.height > 0 -> "${stats.height}p \u2713"
-            else -> "\u2713"
-        }
+        val resolution = PremiumFormatFormatter.formatResolutionPill(stats.width, stats.height)
+        val suffix = if (stats.fps >= 48) stats.fps.toString() else ""
+        val base = if (resolution == null) "\u2713" else "$resolution$suffix \u2713"
         val hdr = normalizeHdrLabel(stats.hdrFormat)
         return if (hdr == "SDR") base else "$base \u00B7 $hdr"
     }

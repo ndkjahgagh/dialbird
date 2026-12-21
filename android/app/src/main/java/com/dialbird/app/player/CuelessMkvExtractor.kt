@@ -24,10 +24,7 @@ internal object CuelessMkvSeekPolicy {
     const val CLUSTER_ID_2 = 0xB6.toByte()
     const val CLUSTER_ID_3 = 0x75.toByte()
 
-    private const val INFO_ID_0 = 0x15.toByte()
-    private const val INFO_ID_1 = 0x49.toByte()
-    private const val INFO_ID_2 = 0xA9.toByte()
-    private const val INFO_ID_3 = 0x66.toByte()
+
 
     const val DEFAULT_TIMECODE_SCALE_NS = 1_000_000L
 
@@ -127,26 +124,34 @@ internal object CuelessMkvSeekPolicy {
      */
     fun parseInfoTimecodeScaleNs(buf: ByteArray, length: Int = buf.size): Long? {
         val safeLen = length.coerceIn(0, buf.size)
-        val limit = safeLen - 4
-        var infoOffset = -1
-        for (i in 0..limit) {
-            if (buf[i] == INFO_ID_0 &&
-                buf[i + 1] == INFO_ID_1 &&
-                buf[i + 2] == INFO_ID_2 &&
-                buf[i + 3] == INFO_ID_3
-            ) {
-                infoOffset = i
-                break
+        // Walk only top-level elements and direct Segment children. SeekHead
+        // contains Info's ID in a SeekID payload, not an Info element.
+        var header = 0
+        var limit = safeLen
+        var inSegment = false
+        var childrenStart = -1
+        while (header < limit) {
+            val id = readElementIdVint(buf, header, limit) ?: return null
+            val size = readDataSizeVint(buf, header + id.length, limit) ?: return null
+            val payload = header + id.length + size.length
+            val end = if (size.isUnknownSize) limit else minOf(limit.toLong(), payload + size.value).toInt()
+            when (id.value) {
+                0x18538067L -> {
+                    if (inSegment) return null
+                    inSegment = true
+                    header = payload
+                    limit = end
+                }
+                0x1549A966L -> {
+                    childrenStart = payload
+                    limit = end
+                    break
+                }
+                else -> header = end
             }
         }
-        if (infoOffset < 0) return null
-        val sizeVint = readDataSizeVint(buf, infoOffset + 4, safeLen) ?: return null
-        val childrenStart = infoOffset + 4 + sizeVint.length
-        val infoEnd = if (sizeVint.isUnknownSize) {
-            safeLen
-        } else {
-            minOf(safeLen.toLong(), childrenStart.toLong() + sizeVint.value).toInt()
-        }
+        if (childrenStart < 0) return null
+        val infoEnd = limit
         var cursor = childrenStart
         var childrenScanned = 0
         while (cursor < infoEnd && childrenScanned < MAX_INFO_CHILDREN_TO_SCAN) {

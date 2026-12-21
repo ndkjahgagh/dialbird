@@ -1436,7 +1436,7 @@ class SyncRepository(
                         ids = activeTvgIdsLower,
                         displayNameToTvgLower = displayNameToTvgIdLower,
                         fallbackTargets = fallbackTargets,
-                    )
+                    ) + ":retention=$clampedRetentionHours"
                     val feedKey = GuideFeedKeys.forSource(src.id, listOf(url)).getValue(url)
                     val reuseEtag = existingCount > 0 && readExtraEpgScope(src.id) == scope
                     val stagingId = "${src.id}__staging"

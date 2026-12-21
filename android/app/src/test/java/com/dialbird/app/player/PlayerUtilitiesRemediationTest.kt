@@ -108,6 +108,24 @@ class PlayerUtilitiesRemediationTest {
     }
 
     @Test
+    fun seekHeadReferenceCannotShadowRealInfo() {
+        val segment = byteArrayOf(0x18, 0x53, 0x80.toByte(), 0x67, 0xff.toByte())
+        val seekHead = byteArrayOf(
+            0x11, 0x4d, 0x9b.toByte(), 0x74, 0x8e.toByte(),
+            0x4d, 0xbb.toByte(), 0x8b.toByte(),
+            0x53, 0xab.toByte(), 0x84.toByte(), 0x15, 0x49, 0xa9.toByte(), 0x66,
+            0x53, 0xac.toByte(), 0x81.toByte(), 0x13,
+        )
+        val scale = CuelessMkvSeekPolicy.parseInfoTimecodeScaleNs(
+            segment + seekHead + buildSyntheticInfoWithTimecodeScale(100_000L),
+        )
+        assertEquals(100_000L, scale)
+        assertEquals(1_000_000L, CuelessMkvSeekPolicy.parseClusterTimecodeUs(
+            buildSyntheticCluster(timecodeMs = 10_000L), 0, timecodeScaleNs = scale!!,
+        ))
+    }
+
+    @Test
     fun cuelessMkvParsesActualClusterTimecodeWithDefaultAndCustomScale() {
         val cluster = buildSyntheticCluster(timecodeMs = 42_500L, prependVoidBytes = 3)
         val prefixed = byteArrayOf(0x00, 0x01, 0x02) + cluster
