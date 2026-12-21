@@ -44,22 +44,55 @@ internal class DeepLinkAndSearchRouter(
     private val viewModelProvider: () -> MainViewModel,
     private val isTvDeviceProvider: () -> Boolean,
 ) {
-    internal sealed interface ExternalPlayerTargetSnapshot {
-        data class ActiveTarget(
-            val target: ActivePlaybackTarget,
-            val profileId: String,
-            val plexServerMachineId: String = "",
-            val plexUserUuid: String = "",
-            val jellyfinUserId: String = "",
-            val jellyfinServerUrl: String = "",
-            val launchPositionMs: Long = 0L,
-            val launchedAtElapsedMs: Long = 0L,
-        ) : ExternalPlayerTargetSnapshot
+    /** Only retain identity and timing. Never retain a playback request, stream URL or auth headers. */
+    internal data class ExternalPlayerTargetSnapshot(
+        val kind: Kind,
+        val sourceId: String,
+        val itemId: String,
+        val profileId: String,
+        val sessionId: String = "",
+        val plexServerMachineId: String = "",
+        val plexUserUuid: String = "",
+        val jellyfinUserId: String = "",
+        val jellyfinServerUrl: String = "",
+        val launchPositionMs: Long = 0L,
+        val launchedAtElapsedMs: Long = 0L,
+    ) {
+        enum class Kind { REPLAY, CATCHUP, VOD, JELLYFIN, PLEX }
 
-        data class ChannelTarget(
-            val channel: ChannelEntity,
-            val profileId: String,
-        ) : ExternalPlayerTargetSnapshot
+        fun matches(target: ActivePlaybackTarget, state: MainUiState): Boolean =
+            !state.isProfileSelectionRequired && copy(launchPositionMs = 0L, launchedAtElapsedMs = 0L) == capture(target, state)
+
+        companion object {
+            fun capture(target: ActivePlaybackTarget, state: MainUiState): ExternalPlayerTargetSnapshot? {
+                val profile = state.activeProfile.id
+                return when (target) {
+                    is ActivePlaybackTarget.LiveChannel -> null
+                    is ActivePlaybackTarget.ReplayVod -> ExternalPlayerTargetSnapshot(
+                        Kind.REPLAY, target.replay.sourceId, target.replay.replayId, profile,
+                    )
+                    is ActivePlaybackTarget.CatchupProgram -> ExternalPlayerTargetSnapshot(
+                        Kind.CATCHUP, target.channel.sourceId,
+                        "${target.channel.channelId}:${target.program.providerStartEpochSec()}", profile,
+                    )
+                    is ActivePlaybackTarget.IptvVodItem -> ExternalPlayerTargetSnapshot(
+                        Kind.VOD, target.item.sourceId, target.episode?.id ?: target.item.id, profile,
+                    )
+                    is ActivePlaybackTarget.JellyfinItemTarget -> ExternalPlayerTargetSnapshot(
+                        Kind.JELLYFIN, "jellyfin", target.item.id, profile,
+                        sessionId = target.plan.playSessionId,
+                        jellyfinUserId = state.jellyfin.userId,
+                        jellyfinServerUrl = state.jellyfin.serverUrl,
+                    )
+                    is ActivePlaybackTarget.PlexItemTarget -> ExternalPlayerTargetSnapshot(
+                        Kind.PLEX, "plex", target.item.ratingKey, profile,
+                        sessionId = target.plan.sessionIdentifier,
+                        plexServerMachineId = state.plex.serverMachineId,
+                        plexUserUuid = state.plex.activeHomeUserUuid,
+                    )
+                }
+            }
+        }
     }
 
     private var mediaSearchJob: Job? = null
@@ -153,7 +186,7 @@ internal class DeepLinkAndSearchRouter(
                                 return@collect
                             }
                             val curPending = pendingExternalPlayerTarget
-                            if (curPending is ExternalPlayerTargetSnapshot.ActiveTarget) {
+                            if (curPending != null) {
                                 pendingExternalPlayerTarget = curPending.copy(
                                     launchPositionMs = event.startPositionMs.coerceAtLeast(0L),
                                     launchedAtElapsedMs = android.os.SystemClock.elapsedRealtime(),
@@ -183,21 +216,9 @@ internal class DeepLinkAndSearchRouter(
     }.getOrDefault(false)
 
     fun captureExternalPlayerLaunchTarget(store: DialbirdStore, channel: ChannelEntity? = null) {
-        val st = store.uiState.value
-        val profileId = st.activeProfile.id
-        val target = store.activeTarget
-        pendingExternalPlayerTarget = when {
-            channel != null -> ExternalPlayerTargetSnapshot.ChannelTarget(channel, profileId)
-            target != null -> ExternalPlayerTargetSnapshot.ActiveTarget(
-                target = target,
-                profileId = profileId,
-                plexServerMachineId = st.plex.serverMachineId,
-                plexUserUuid = st.plex.activeHomeUserUuid,
-                jellyfinUserId = st.jellyfin.userId,
-                jellyfinServerUrl = st.jellyfin.serverUrl,
-            )
-            else -> null
-        }
+        pendingExternalPlayerTarget = if (channel == null) {
+            store.activeTarget?.let { ExternalPlayerTargetSnapshot.capture(it, store.uiState.value) }
+        } else null
     }
 
     fun clearPendingExternalPlayerTarget() {
@@ -440,10 +461,12 @@ internal class DeepLinkAndSearchRouter(
     private fun handleExternalPlayerActivityResult(resultCode: Int, data: Intent?) {
         val snapshot = pendingExternalPlayerTarget
         pendingExternalPlayerTarget = null
-        if (snapshot !is ExternalPlayerTargetSnapshot.ActiveTarget) return
+        if (snapshot == null) return
         val parsed = ExternalPlayerLauncher.parseActivityResult(resultCode, data) ?: return
         val vm = viewModelProvider()
-        val target = snapshot.target
+        val current = vm.uiState.value
+        val target = vm.store.activeTarget ?: return
+        if (!snapshot.matches(target, current)) return
         val profileId = snapshot.profileId
         val effectivePosMs = parsed.positionMs.coerceAtLeast(0L)
         val effectiveDurMs = parsed.durationMs.coerceAtLeast(0L)

@@ -117,8 +117,8 @@ class MainViewModel(
     private val androidStrings = AndroidStrings(app)
     private lateinit var androidCastBridge: AndroidCastBridge
 
-    // Retained across Activity recreation, never serialized to a saved-state
-    // Bundle (the playback plan may contain credentials).
+    // Retain only launch identity and timing across Activity recreation. The router
+    // resolves a return against the current player, account and profile.
     internal var pendingExternalPlayerTarget: DeepLinkAndSearchRouter.ExternalPlayerTargetSnapshot? = null
 
     sealed interface ExternalPlayerLaunchEvent {

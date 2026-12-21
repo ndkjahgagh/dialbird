@@ -191,6 +191,26 @@ class WaveP33B2aAppServicesTest {
     // ---- M47: External player return position guard ----
 
     @Test
+    fun retainedExternalReturnMatchesOnlyItsOriginalAccountSessionAndItem() {
+        val state = MainUiState()
+        val target = ActivePlaybackTarget.JellyfinItemTarget(
+            item = com.dialbird.app.jellyfin.JellyfinItem(id = "video", name = "Movie", type = "Movie"),
+            plan = com.dialbird.app.jellyfin.JellyfinPlaybackPlan(
+                itemId = "video", mediaSourceId = "source", playSessionId = "session",
+                directPlayUrl = "https://example.invalid/media", authHeaderValue = "transient-header",
+            ),
+        )
+        val snapshot = requireNotNull(DeepLinkAndSearchRouter.ExternalPlayerTargetSnapshot.capture(target, state))
+            .copy(launchPositionMs = 600L, launchedAtElapsedMs = 900L)
+        assertTrue(snapshot.matches(target.copy(plan = target.plan.copy(directPlayUrl = "")), state))
+        assertFalse(snapshot.toString().contains("transient-header"))
+        assertFalse(snapshot.toString().contains("example.invalid"))
+        assertFalse(snapshot.matches(target.copy(plan = target.plan.copy(playSessionId = "new")), state))
+        assertFalse(snapshot.matches(target, state.copy(jellyfin = state.jellyfin.copy(userId = "other"))))
+        assertFalse(snapshot.matches(target, state.copy(activeProfile = state.activeProfile.copy(id = "other"))))
+    }
+
+    @Test
     fun m47_externalPlayerReturnPositionGuardProtectsDeepResumePointFromShortReset() {
         val fortyMin = 40L * 60_000L
         val twoMin = 2L * 60_000L
