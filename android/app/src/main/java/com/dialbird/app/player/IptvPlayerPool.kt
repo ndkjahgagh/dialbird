@@ -525,6 +525,7 @@ class IptvPlayerPool(
     fun bindAssOverlayController(controller: AssOverlayController?) {
         boundAssOverlayController = controller
         if (controller != null) {
+            controller.updateCaptionOffsetMs(captionOffsetUs.get() / 1_000L)
             slots[0]?.assHandler?.let { handler ->
                 controller.bindAssHandler(handler)
             }
@@ -996,7 +997,9 @@ class IptvPlayerPool(
         ext_applyLoudnessEnhancerForSlot(slot, audioSessionId)
 
     fun updateCaptionOffsetMs(offsetMs: Long) {
-        captionOffsetUs.set(offsetMs.coerceIn(-10_000L, 10_000L) * 1_000L)
+        val bounded = offsetMs.coerceIn(-10_000L, 10_000L)
+        captionOffsetUs.set(bounded * 1_000L)
+        boundAssOverlayController?.updateCaptionOffsetMs(bounded)
     }
 
     internal fun buildRenderersFactory(

@@ -876,6 +876,10 @@ class PlayerUtilitiesRemediationTest {
 
     @Test
     fun assOverlayConvertsNativeVideoTimeMicrosToMillisAndIgnoresNegative() {
+        assertEquals(10_000L, AssOverlayController.subtitleTimeMs(12_000L, 2_000L))
+        assertEquals(10_000L, AssOverlayController.subtitleTimeMs(8_000L, -2_000L))
+        assertNull(AssOverlayController.subtitleTimeMs(1_999L, 2_000L))
+        assertEquals(0L, AssOverlayController.subtitleTimeMs(2_000L, 2_000L))
         assertNull(AssOverlayController.nativeVideoTimeUsToMs(C.TIME_UNSET))
         assertNull(AssOverlayController.nativeVideoTimeUsToMs(-1L))
         assertEquals(0L, AssOverlayController.nativeVideoTimeUsToMs(0L))

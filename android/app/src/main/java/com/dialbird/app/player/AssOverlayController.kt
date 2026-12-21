@@ -60,6 +60,15 @@ class AssOverlayController {
     @Volatile
     private var hasReceivedNativeVideoTimeCallback: Boolean = false
     private var hasDrawnFrame: Boolean = false
+    private var captionOffsetMs = 0L
+
+    fun updateCaptionOffsetMs(value: Long) {
+        synchronized(lock) {
+            if (captionOffsetMs == value) return
+            captionOffsetMs = value
+        }
+        _renderRevision.update { it + 1 }
+    }
     private var released: Boolean = false
     private var hdrBrightnessPercent: Int = PgsMergeSubtitleParserFactory.MAX_BRIGHTNESS_PERCENT
     private var drawPaint: Paint? = null
@@ -419,8 +428,14 @@ class AssOverlayController {
         val holder = surfaceView?.holder ?: return false
         if (holder.surface?.isValid != true) return false
 
+        val subtitleTime = subtitleTimeMs(timeMs, captionOffsetMs)
+        if (subtitleTime == null) {
+            if (hasDrawnFrame) clearCanvasLocked(holder)
+            hasDrawnFrame = false
+            return true
+        }
         val frame = try {
-            render.renderFrame(timeMs.coerceAtLeast(0L), AssTexType.BITMAP_RGBA)
+            render.renderFrame(subtitleTime, AssTexType.BITMAP_RGBA)
         } catch (_: Throwable) {
             return false
         }
@@ -602,6 +617,13 @@ class AssOverlayController {
                 fallback
             }
             return PgsMergeSubtitleParserFactory(base, useDisplaySetReplacement = true)
+        }
+
+        // Both native callbacks and fallback paints enter here with the original video time.
+        internal fun subtitleTimeMs(videoMs: Long, offsetMs: Long): Long? = when {
+            videoMs < 0L || videoMs < offsetMs -> null
+            offsetMs < 0L && videoMs > Long.MAX_VALUE + offsetMs -> Long.MAX_VALUE
+            else -> videoMs - offsetMs
         }
 
         /** H23: Converts `ass-media` microsecond video-time callback to `libass` milliseconds, rejecting negative sentinels. */

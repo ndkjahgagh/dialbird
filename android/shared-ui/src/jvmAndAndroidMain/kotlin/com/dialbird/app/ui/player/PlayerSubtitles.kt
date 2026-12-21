@@ -102,10 +102,12 @@ private class SubtitleDelayQueueState(
     var pausedAtMs: Long? = if (initialPaused) initialNowMs else null
     var appliedDelayMs: Long = initialDelayMs
     var appliedSeekGen: Int = initialSeekGen
+    private var refreshOnResume: List<TextCue>? = null
 
     fun syncSeekGeneration(seekGeneration: Int) {
         if (seekGeneration != appliedSeekGen) {
             appliedSeekGen = seekGeneration
+            refreshOnResume = null
             queue.clear()
             displayedCues = emptyList()
             wakeup.trySend(Unit)
@@ -119,6 +121,8 @@ private class SubtitleDelayQueueState(
             wakeup.trySend(Unit)
         } else if (!paused && appliedPaused) {
             appliedPaused = false
+            refreshOnResume?.let { displayedCues = it }
+            refreshOnResume = null
             val started = pausedAtMs
             pausedAtMs = null
             if (started != null) {
@@ -137,6 +141,7 @@ private class SubtitleDelayQueueState(
         if (nextDelayMs == appliedDelayMs) return
         val previousDelayMs = appliedDelayMs
         appliedDelayMs = nextDelayMs
+        refreshOnResume = if (paused && nextDelayMs <= 0L) currentFlowCues else null
         if (nextDelayMs <= 0L) {
             queue.clear()
             if (!paused) {
@@ -160,7 +165,7 @@ private class SubtitleDelayQueueState(
         syncDelayMs(delayMs, paused, incoming)
         if (delayMs <= 0L) {
             queue.clear()
-            displayedCues = incoming
+            if (paused && refreshOnResume != null) refreshOnResume = incoming else displayedCues = incoming
             return
         }
         val baseMs = if (appliedPaused) (pausedAtMs ?: nowMs) else nowMs

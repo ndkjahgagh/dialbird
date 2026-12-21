@@ -804,6 +804,9 @@ class PlayerScreenRemediationTest {
         advanceBoth(600L) // t=8100
         assertEquals(listOf("Line One"), latestRenderedCues.map { it.text })
 
+        // Queue the clear before pausing. The flow will stay silent through resume.
+        cuesFlow.value = emptyList()
+        waitForIdle()
         // 2. While paused with a cue displayed, adjusting delayMs must preserve the displayed cue.
         isPaused = true
         waitForIdle()
@@ -822,8 +825,11 @@ class PlayerScreenRemediationTest {
             latestRenderedCues.map { it.text },
         )
 
-        // 3. Seek discontinuity must flush queued cues immediately and prevent stale flashes.
         isPaused = false
+        waitForIdle()
+        assertTrue("Resume must apply the queued clear without a new emission", latestRenderedCues.isEmpty())
+
+        // 3. Seek discontinuity must flush queued cues immediately and prevent stale flashes.
         captionStyle = CaptionStylePrefs(offsetMs = 2_000L)
         waitForIdle()
 
