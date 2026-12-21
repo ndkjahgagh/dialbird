@@ -600,6 +600,20 @@ class CredentialStore(context: Context) :
         clearCached = { tmdbConfigCache = null; tmdbConfigLoaded = true },
     )
 
+    override fun readBackupExtensions(): String? {
+        val storage = prefs()
+        return synchronized(sharedPrefsLock) { storage.getString("backup_extensions_v9", null) }
+    }
+
+    override fun writeBackupExtensions(value: String?) {
+        val storage = prefs()
+        synchronized(sharedPrefsLock) {
+            if (!storage.edit().putString("backup_extensions_v9", value).commit()) {
+                throw IOException("Could not persist backup extensions")
+            }
+        }
+    }
+
     override fun getUserSyncConfig(): UserSyncConfig = readJsonConfig(
         prefKey = USER_SYNC_CONFIG_KEY,
         isLoaded = { userSyncConfigLoaded },

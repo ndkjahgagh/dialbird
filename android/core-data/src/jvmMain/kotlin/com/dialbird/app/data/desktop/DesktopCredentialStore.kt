@@ -56,6 +56,7 @@ class DesktopCredentialStore internal constructor(
         val plexConfig: PlexConfig? = null,
         val tmdbConfig: TmdbConfig? = null,
         val userSyncConfig: UserSyncConfig? = null,
+        val backupExtensions: String? = null,
         val pendingDeletions: List<String> = emptyList(),
     )
 
@@ -351,6 +352,12 @@ class DesktopCredentialStore internal constructor(
 
     override fun clearTmdbConfig() {
         mutateVault { vault -> vault.copy(tmdbConfig = null) }
+    }
+
+    override fun readBackupExtensions(): String? = readVault { it.backupExtensions }
+
+    override fun writeBackupExtensions(value: String?) {
+        mutateVault { it.copy(backupExtensions = value) }
     }
 
     override fun getUserSyncConfig(): UserSyncConfig = readVault { vault ->

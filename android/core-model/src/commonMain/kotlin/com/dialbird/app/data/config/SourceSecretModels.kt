@@ -75,6 +75,11 @@ data class JellyfinConfig(
 }
 
 interface SourceSecretProvider {
+    /** Opaque backup-only fields. May contain relay credentials, so use only the vault. */
+    fun readBackupExtensions(): String? = null
+    fun writeBackupExtensions(value: String?) {
+        check(value == null) { "This store cannot securely preserve backup extensions" }
+    }
     fun getSecrets(sourceId: String): SourceSecrets
     fun setSecrets(sourceId: String, secrets: SourceSecrets)
     /**

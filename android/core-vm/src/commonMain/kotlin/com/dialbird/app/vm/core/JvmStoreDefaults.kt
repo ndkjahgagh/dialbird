@@ -288,6 +288,9 @@ class InMemorySecretStore :
     override fun getTmdbConfig(): TmdbConfig = tmdbConfig
     override fun setTmdbConfig(config: TmdbConfig) { tmdbConfig = config }
     override fun clearTmdbConfig() { tmdbConfig = TmdbConfig() }
+    @kotlin.concurrent.Volatile private var backupExtensions: String? = null
+    override fun readBackupExtensions(): String? = backupExtensions
+    override fun writeBackupExtensions(value: String?) { backupExtensions = value }
     override fun getUserSyncConfig(): UserSyncConfig = userSyncConfig
     override fun setUserSyncConfig(config: UserSyncConfig) { userSyncConfig = config }
     override fun clearUserSyncConfig() { userSyncConfig = UserSyncConfig() }

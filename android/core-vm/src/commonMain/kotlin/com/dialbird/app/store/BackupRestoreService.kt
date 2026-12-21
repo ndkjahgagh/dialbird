@@ -24,6 +24,9 @@ import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.config.CommercialSkipMode
 import com.dialbird.app.data.config.CommercialSkipPolicy
 import com.dialbird.app.data.config.ConfigBackupCodec
+import com.dialbird.app.data.config.FavoriteChannelFolder
+import com.dialbird.app.data.config.VodCollection
+import com.dialbird.app.data.config.BackupNetworkRelaySettings
 import com.dialbird.app.data.mapping.CountryChannelFilter
 import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.data.config.DialbirdBackupPayload
@@ -104,6 +107,21 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+
+// Preserve externally authored metadata. Restoring this record never activates a relay.
+@kotlinx.serialization.Serializable
+private data class BackupExtensions(
+    val favoriteFolders: Map<String, List<FavoriteChannelFolder>> = emptyMap(),
+    val vodCollections: Map<String, List<VodCollection>> = emptyMap(),
+    val networkRelay: BackupNetworkRelaySettings? = null,
+) {
+    override fun toString(): String = "BackupExtensions([redacted])"
+
+    companion object {
+        fun read(raw: String?): BackupExtensions =
+            if (raw == null) BackupExtensions() else Json.decodeFromString<BackupExtensions>(raw)
+    }
+}
 
 /**
  * Backup export, validation, atomic restore commit, and post-commit reconciliation service.
@@ -286,6 +304,7 @@ internal class BackupRestoreService(
                 }
             }
         }
+        val extensions = BackupExtensions.read(store.secretStore.readBackupExtensions())
         val scoreAlertsEnabledForBackup = st.scoreAlertsEnabled
         val scoreAlertsSpoilerSafeForBackup = st.scoreAlertsSpoilerSafe
         return if (includeCredentials && !passphrase.isNullOrBlank()) {
@@ -317,6 +336,9 @@ internal class BackupRestoreService(
                 guideSearches = guideSearchesForBackup,
                 scoreAlertsEnabled = scoreAlertsEnabledForBackup,
                 scoreAlertsSpoilerSafe = scoreAlertsSpoilerSafeForBackup,
+                favoriteFolders = extensions.favoriteFolders,
+                vodCollections = extensions.vodCollections,
+                networkRelay = extensions.networkRelay,
             )
         } else {
             if (includeCredentials) {
@@ -352,6 +374,9 @@ internal class BackupRestoreService(
                 guideSearches = guideSearchesForBackup,
                 scoreAlertsEnabled = scoreAlertsEnabledForBackup,
                 scoreAlertsSpoilerSafe = scoreAlertsSpoilerSafeForBackup,
+                favoriteFolders = extensions.favoriteFolders,
+                vodCollections = extensions.vodCollections,
+                networkRelay = extensions.networkRelay,
             )
         }
     }
@@ -916,6 +941,22 @@ internal class BackupRestoreService(
                         )
                     } else null
 
+                    val previousExtensions = store.secretStore.readBackupExtensions()
+                    val nextExtensions = if (payload.favoriteFolders.isNotEmpty() ||
+                        payload.vodCollections.isNotEmpty() || payload.networkRelay != null
+                    ) {
+                        val old = BackupExtensions.read(previousExtensions)
+                        Json.encodeToString(
+                            BackupExtensions(
+                                favoriteFolders = old.favoriteFolders + payload.favoriteFolders,
+                                vodCollections = old.vodCollections + payload.vodCollections,
+                                // A redacted export cannot overwrite an existing authenticated relay.
+                                networkRelay = if (payload.includesCredentials) payload.networkRelay ?: old.networkRelay
+                                    else old.networkRelay ?: payload.networkRelay,
+                            ),
+                        ).also { require(it.encodeToByteArray().size <= ConfigBackupCodec.MAX_BACKUP_BYTES) }
+                    } else null
+
                     preparedCommit = {
                         check(!store.uiStateHolder.value.isMutationRestricted) { store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
                         var restoredFavCount = 0
@@ -929,6 +970,7 @@ internal class BackupRestoreService(
                             if (nextPlex != null) store.plexSecretStore.setPlexConfig(nextPlex)
                             if (nextTmdb != null) store.tmdbSecretStoreInternal.setTmdbConfig(nextTmdb)
                             if (nextUserSync != null) store.userSyncSecretStoreInternal.setUserSyncConfig(nextUserSync)
+                            if (nextExtensions != null) store.secretStore.writeBackupExtensions(nextExtensions)
                             restoredFavCount = store.db.runInWriteTransaction {
                                 restoreDatabaseRows(payload, existingExtraUrls, preserveMetaAndValidatorsIds)
                             }
@@ -939,6 +981,10 @@ internal class BackupRestoreService(
                             }
                             updatedExtraHosts = store.sync.buildExtraEpgDisplayHosts()
                         } catch (failure: Exception) {
+                            if (nextExtensions != null) {
+                                runCatching { store.secretStore.writeBackupExtensions(previousExtensions) }
+                                    .onFailure { failure.addSuppressed(it) }
+                            }
                             if (failure is CancellationException) throw failure
                             if (rawSecretSnapshotBefore.isNotEmpty()) {
                                 runCatching { store.secretStore.restoreRawSecretSnapshot(rawSecretSnapshotBefore) }.onFailure { failure.addSuppressed(it) }

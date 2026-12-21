@@ -1018,6 +1018,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             includeCredentials -> networkRelay
             else -> networkRelay.copy(
                 proxyUrl = sanitizeWebDavBaseUrl(networkRelay.proxyUrl, knownSecrets),
+                udpxyBaseUrl = sanitizeWebDavBaseUrl(networkRelay.udpxyBaseUrl, knownSecrets),
             ).takeIf { it.proxyUrl.isNotBlank() || it.udpxyBaseUrl.isNotBlank() }
         }
         val usesV9Features = favoriteFolders.values.any { it.isNotEmpty() } ||
@@ -1321,7 +1322,9 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                     u.webDavPassword.isNotBlank() ||
                     u.syncPassphrase.isNotBlank()
             } == true ||
-            payload.networkRelay?.proxyUrl?.let { urlMayContainCredentials(it) || '@' in it } == true
+            payload.networkRelay?.let { relay ->
+                listOf(relay.proxyUrl, relay.udpxyBaseUrl).any { urlMayContainCredentials(it) || '@' in it }
+            } == true
 
     private fun sanitizeServerUrlList(urls: List<String>, knownSecrets: Collection<String>): List<String> =
         urls.mapNotNull { raw ->

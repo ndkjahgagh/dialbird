@@ -510,6 +510,12 @@ internal class AppleSecretStore(
         keychain.setString(TMDB_KEY, null)
     }
 
+    override fun readBackupExtensions(): String? = synchronized(lock) { keychain.getString("backup_extensions_v9") }
+
+    override fun writeBackupExtensions(value: String?) = synchronized(lock) {
+        keychain.setString("backup_extensions_v9", value)
+    }
+
     override fun getUserSyncConfig(): UserSyncConfig = synchronized(lock) {
         val raw = keychain.getString(USER_SYNC_KEY) ?: return@synchronized UserSyncConfig()
         runCatching { json.decodeFromString(UserSyncConfig.serializer(), raw) }.getOrDefault(UserSyncConfig())

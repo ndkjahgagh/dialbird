@@ -106,6 +106,9 @@ class InMemorySecretStore : SourceSecretProvider, SmbDvrSecretStore, JellyfinSec
     override fun setTmdbConfig(config: TmdbConfig) { synchronized(lock) { tmdbConfig = config } }
     override fun clearTmdbConfig() { synchronized(lock) { tmdbConfig = TmdbConfig() } }
 
+    @kotlin.concurrent.Volatile private var backupExtensions: String? = null
+    override fun readBackupExtensions(): String? = backupExtensions
+    override fun writeBackupExtensions(value: String?) { backupExtensions = value }
     override fun getUserSyncConfig(): UserSyncConfig = synchronized(lock) { userSyncConfig }
     override fun setUserSyncConfig(config: UserSyncConfig) { synchronized(lock) { userSyncConfig = config } }
     override fun clearUserSyncConfig() { synchronized(lock) { userSyncConfig = UserSyncConfig() } }
