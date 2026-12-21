@@ -124,6 +124,7 @@ internal fun AutoDvrRulesCard(
                     val typeLabelRes = when (AutoDvrRuleTypes.normalize(rule.ruleType)) {
                         AutoDvrRuleTypes.TEAM -> Res.string.recordings_auto_dvr_type_team
                         AutoDvrRuleTypes.CHANNEL_SHOW -> Res.string.recordings_auto_dvr_type_channel_show
+                        AutoDvrRuleTypes.RECURRING -> Res.string.recordings_status_scheduled
                         else -> Res.string.recordings_auto_dvr_type_keyword
                     }
                     val channelTitle = rule.channelId?.let { channelsById[it]?.title }
@@ -396,7 +397,12 @@ internal fun AddAutoDvrRuleDialog(
                             validationError = errQuery
                             return@DialbirdActionPill
                         }
-                        val chosenChId = if (ruleType == AutoDvrRuleTypes.CHANNEL_SHOW) selectedChannel?.channelId else null
+                        val chosenChId = when {
+                            ruleType == AutoDvrRuleTypes.CHANNEL_SHOW -> selectedChannel?.channelId
+                            ruleType == AutoDvrRuleTypes.RECURRING -> selectedChannel?.channelId ?: initialRule?.channelId
+                            initialRule != null && ruleType == AutoDvrRuleTypes.normalize(initialRule.ruleType) -> initialRule.channelId
+                            else -> null
+                        }
                         if (ruleType == AutoDvrRuleTypes.CHANNEL_SHOW && chosenChId.isNullOrBlank()) {
                             validationError = errChannel
                             return@DialbirdActionPill
@@ -447,7 +453,12 @@ internal fun AddAutoDvrRuleDialog(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        AUTO_DVR_TYPE_OPTIONS.forEachIndexed { idx, (typeKey, resId) ->
+                        val options = if (initialRule?.ruleType.equals(AutoDvrRuleTypes.RECURRING, ignoreCase = true)) {
+                            AUTO_DVR_TYPE_OPTIONS + (AutoDvrRuleTypes.RECURRING to Res.string.recordings_status_scheduled)
+                        } else {
+                            AUTO_DVR_TYPE_OPTIONS
+                        }
+                        options.forEachIndexed { idx, (typeKey, resId) ->
                             DialbirdActionPill(
                                 label = stringResource(resId),
                                 selected = ruleType == typeKey,
@@ -486,7 +497,7 @@ internal fun AddAutoDvrRuleDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                if (ruleType == AutoDvrRuleTypes.CHANNEL_SHOW) {
+                if (ruleType == AutoDvrRuleTypes.CHANNEL_SHOW || ruleType == AutoDvrRuleTypes.RECURRING) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             text = selectedChannel?.let {

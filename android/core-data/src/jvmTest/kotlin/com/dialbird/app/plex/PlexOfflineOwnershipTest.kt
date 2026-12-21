@@ -1,0 +1,157 @@
+package com.dialbird.app.plex
+
+import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlexDownloadRuleEntity
+import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
+import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.vod.VodDownloadManager
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Path.Companion.toPath
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+
+class PlexOfflineOwnershipTest {
+    private val base = "https://fixture.invalid"
+    private val config = PlexConfig(
+        enabled = true, serverMachineId = "B", accountToken = "synthetic", ownerUserUuid = "owner",
+        activeHomeUserUuid = "owner", clientIdentifier = "fixture", wanBaseUrls = listOf(base),
+    )
+    private val requests = CopyOnWriteArrayList<Request>()
+    private val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+    private val dir = Files.createTempDirectory("plex-offline-").toFile()
+    private val outbox = db.plexOfflineProgressOutboxDao()
+    private val client = PlexClient(IptvHttpClient(OkHttpClient.Builder().addInterceptor { chain ->
+        val req = chain.request()
+        requests.add(req)
+        val status = if (req.header("X-Plex-Token") == "expired") 401 else 200
+        val body = when (req.url.encodedPath) {
+            "/library/metadata/100/allLeaves" -> """{"MediaContainer":{"Metadata":[
+                {"type":"episode","ratingKey":"101","title":"Watched","viewCount":1,"grandparentRatingKey":"100"}
+            ]}}"""
+            "/library/metadata/replay" -> """{"MediaContainer":{"Metadata":[
+                {"type":"episode","ratingKey":"replay","title":"Unwatched","viewCount":0}
+            ]}}"""
+            else -> """{"MediaContainer":{"size":0,"Metadata":[]}}"""
+        }
+        Response.Builder().request(req).code(status).message("Fixture").protocol(Protocol.HTTP_1_1)
+            .body(body.toResponseBody()).build()
+    }.build()))
+    private val manager = PlexSmartDownloadManager(db, client, dir.absolutePath.toPath())
+
+    @After
+    fun close() {
+        db.close()
+        dir.deleteRecursively()
+    }
+
+    private suspend fun episode(server: String, user: String = "owner"): VodDownloadEntity {
+        val rule = PlexDownloadRuleEntity(serverMachineId = server, seriesRatingKey = "100")
+        db.plexDownloadRuleDao().upsert(rule)
+        val id = VodDownloadManager.buildScopedPlexDownloadId("default", server, user, "plex_episode", "101")
+        val media = File(dir, "episode-${server}-${user}.mp4").apply { writeText("fixture-${server}-${user}") }
+        val row = VodDownloadEntity(
+            downloadId = id, sourceId = "plex", itemKind = "plex_episode", itemId = "101", seriesId = "100",
+            title = "Fixture", streamRef = "", localPath = media.absolutePath,
+            status = VodDownloadEntity.STATUS_COMPLETED, plexServerMachineId = server, plexUserUuid = user,
+        )
+        db.vodDownloadDao().upsert(row)
+        manager.markSmartOwnedDownload(id, PlexSmartDownloadManager.ruleOwnershipKey(rule))
+        return row
+    }
+
+    private suspend fun assertIntact(row: VodDownloadEntity) {
+        assertEquals(row, db.vodDownloadDao().getById(row.downloadId))
+        assertEquals("fixture-${row.plexServerMachineId}-${row.plexUserUuid}", File(row.localPath).readText())
+    }
+
+    private fun pending(user: String, key: String, timestamp: Long) = PlexOfflineProgressOutboxEntity(
+        plexUserUuid = user, serverMachineId = "B", ratingKey = key, positionMs = 10L,
+        durationMs = 100L, updatedAtEpochMs = timestamp,
+    )
+
+    @Test
+    fun serverWithoutRulesAndUnscopedFlushPreserveOtherServersWatchedFile() = runBlocking {
+        val other = episode("A")
+        outbox.upsert(pending("owner", "101", 100L).copy(
+            serverMachineId = "A", markedWatched = true, syncedAtEpochMs = 102L,
+        ))
+        assertEquals(0, manager.evaluateAndSync(config, base, profileTokenResolver = { _, _ -> null }).prunedCount)
+        assertEquals(0, manager.pruneWatchedAndSynced(profileId = "default"))
+        assertEquals(0, manager.evaluateAndSync(config.copy(serverMachineId = ""), base).prunedCount)
+        assertTrue(requests.isEmpty())
+        assertIntact(other)
+    }
+
+    @Test
+    fun matchingWatchedEpisodeIsRemovedOnlyForTheCurrentServerAndUser() = runBlocking {
+        val otherServer = episode("A")
+        val otherUser = episode("B", "other")
+        val current = episode("B")
+        assertEquals(0, manager.pruneWatchedAndSynced(profileId = "default", watchedRatingKeys = setOf("101")))
+        assertEquals(1, manager.evaluateAndSync(config, base).prunedCount)
+        assertFalse(File(current.localPath).exists())
+        assertNull(db.vodDownloadDao().getById(current.downloadId))
+        assertIntact(otherServer)
+        assertIntact(otherUser)
+    }
+
+    @Test
+    fun legacyOwnershipAndManualMarkersCannotAuthorizeDeletion() = runBlocking {
+        val current = episode("B")
+        db.plexDownloadRuleDao().deleteByKey("default", "B", "100")
+        val legacy = PlexDownloadRuleEntity(serverMachineId = "", seriesRatingKey = "100")
+        db.plexDownloadRuleDao().upsert(legacy)
+        manager.markSmartOwnedDownload(current.downloadId, PlexSmartDownloadManager.ruleOwnershipKey(legacy))
+        assertEquals(0, manager.evaluateAndSync(config, base).prunedCount)
+        assertIntact(current)
+        manager.markManualDownload(current.downloadId)
+        assertEquals(0, manager.evaluateAndSync(config, base).prunedCount)
+        assertIntact(current)
+    }
+
+    @Test
+    fun pendingProgressBeyondFirstPageProtectsTheFileUntilSynced() = runBlocking {
+        val current = episode("B")
+        repeat(200) { outbox.upsert(pending("absent", "old-$it", it.toLong())) }
+        outbox.upsert(pending("", "101", 501L))
+        assertEquals(0, manager.evaluateAndSync(config, base).prunedCount)
+        assertIntact(current)
+        outbox.markSynced("default", "", "B", "101", 502L)
+        assertEquals(1, manager.evaluateAndSync(config, base).prunedCount)
+        assertFalse(File(current.localPath).exists())
+    }
+
+    private fun checkQueue(blocked: Int, rejected: Boolean = false) = runBlocking {
+        repeat(blocked) { outbox.upsert(pending("absent", it.toString(), 1_000L + it)) }
+        outbox.upsert(pending("owner", "replay", 1_000L + blocked))
+        val cfg = if (rejected) config.copy(homeUserTokens = mapOf("absent" to "expired")) else config
+        val flushed = PlexOfflineOutboxSyncer.flushPending(db, client, cfg, base, "Family TV", { 2_000L })
+        assertEquals(1, flushed)
+        assertNotNull(outbox.getByKey("default", "owner", "B", "replay")?.syncedAtEpochMs)
+        assertEquals(blocked, outbox.getPendingForServer("B", "absent").size)
+        val timeline = requests.single { it.url.encodedPath == "/:/timeline" }
+        assertEquals("synthetic", timeline.header("X-Plex-Token"))
+        assertEquals("Family TV", timeline.header("X-Plex-Device-Name"))
+        assertEquals(PlexClient.PLEX_PLATFORM, timeline.header("X-Plex-Platform"))
+        if (rejected) assertTrue(requests.any { it.header("X-Plex-Token") == "expired" })
+    }
+
+    @Test fun availableOwnerAtPosition200Control() = checkQueue(199)
+    @Test fun availableOwnerAtPosition201StillSyncs() = checkQueue(200)
+    @Test fun unauthorizedOwnerCannotStarveAnotherOwner() = checkQueue(200, rejected = true)
+}

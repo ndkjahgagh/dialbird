@@ -15,6 +15,7 @@ import okio.IOException
  */
 object PlexOfflineOutboxSyncer {
     private const val SCROBBLE_THRESHOLD_RATIO = 0.90
+    private const val TARGETS_PER_FLUSH = 200
     const val MAX_RETRY_ATTEMPTS = 10
     const val MAX_TRANSIENT_AGE_MS = 30L * 24L * 60L * 60L * 1000L
 
@@ -34,16 +35,22 @@ object PlexOfflineOutboxSyncer {
         shouldContinue: () -> Boolean = { true },
         expectedServerMachineId: String = config.serverMachineId,
     ): Int {
-        if (!config.isConfigured || baseUrl.isBlank()) return 0
+        if (!config.isConfigured || config.homeSessionLocked || baseUrl.isBlank()) return 0
         val targetServerId = expectedServerMachineId.trim().ifBlank { config.serverMachineId.trim() }
         // Strict serverMachineId gate: never replay outbox actions without a verified target server ID.
         if (targetServerId.isEmpty()) return 0
+        if (config.serverMachineId.isNotBlank() && targetServerId != config.serverMachineId.trim()) return 0
 
         val dao = db.plexOfflineProgressOutboxDao()
         // M38: Prune synced historical outbox rows older than 30 days even when no new rows are pending.
         runSuspendCatching { dao.pruneSyncedOlderThan(nowEpochMs() - 30L * 86_400_000L) }
+        // Reserve a slice for each owner before applying the page limit. A missing token
+        // or rejected Home account must not monopolize the oldest page on every flush.
+        val owners = runSuspendCatching { dao.getPendingOwners(targetServerId) }.getOrDefault(emptyList())
+        if (owners.isEmpty()) return 0
+        val perOwner = (TARGETS_PER_FLUSH / owners.size).coerceAtLeast(1)
         val rawPending = runSuspendCatching {
-            dao.getPendingForServerMachine(serverMachineId = targetServerId, limit = 200)
+            owners.flatMap { owner -> dao.getPendingOwnerBatch(targetServerId, owner, perOwner) }
         }.getOrDefault(emptyList())
         if (rawPending.isEmpty()) return 0
 
@@ -65,8 +72,14 @@ object PlexOfflineOutboxSyncer {
             }
             .sortedWith(compareBy<Pair<List<PlexOfflineProgressOutboxEntity>, PlexOfflineProgressOutboxEntity>> { it.second.updatedAtEpochMs }.thenBy { it.second.ratingKey })
 
+        val byOwner = deduplicatedGroups.groupBy { it.second.plexUserUuid }.values
+        val roundRobin = sequence {
+            for (index in 0 until perOwner) {
+                for (batch in byOwner) yield(batch.getOrNull(index) ?: continue)
+            }
+        }
         var flushedCount = 0
-        for ((groupMembers, entry) in deduplicatedGroups) {
+        for ((groupMembers, entry) in roundRobin) {
             if (!shouldContinue()) break
             val checkNow = nowEpochMs()
             val expiredByAge = entry.updatedAtEpochMs > 0L && (checkNow - entry.updatedAtEpochMs) >= MAX_TRANSIENT_AGE_MS
@@ -165,7 +178,7 @@ object PlexOfflineOutboxSyncer {
                     state = "stopped",
                     timeMs = entry.positionMs,
                     durationMs = entry.durationMs,
-                    platform = deviceName,
+                    deviceName = deviceName,
                 )
                 val shouldScrobble = entry.markedWatched ||
                     (entry.durationMs > 0L && entry.positionMs >= (entry.durationMs * SCROBBLE_THRESHOLD_RATIO).toLong())

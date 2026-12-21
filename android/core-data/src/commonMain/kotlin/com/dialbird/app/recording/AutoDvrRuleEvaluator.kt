@@ -162,6 +162,25 @@ object AutoDvrRuleEvaluator {
         if (activeRules.isEmpty() || channels.isEmpty()) return emptyList<EpgProgramEntity>() to emptyMap()
 
         val epgDao = db.epgProgramDao()
+        fun effectiveTvg(ch: ChannelEntity): String =
+            channelPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase().orEmpty()
+                .ifEmpty { ch.tvgIdLower.trim().lowercase() }
+        val channelsByTvg = channels.groupBy(::effectiveTvg)
+        val resolvedTvgs = HashSet<String>()
+        val winners = HashMap<String, String>()
+        suspend fun resolveSources(rows: List<EpgProgramEntity>) {
+            val needed = rows.mapNotNull { row ->
+                row.tvgIdLower.takeIf { it.isNotEmpty() && it in channelsByTvg && resolvedTvgs.add(it) }
+            }
+            for (chunk in needed.chunked(SQLITE_IN_CHUNK_SIZE)) {
+                winners.putAll(com.dialbird.app.sports.GuideSummaryCache.resolveWinningSourceByChannel(
+                    channels = chunk.flatMap { channelsByTvg.getValue(it) },
+                    availableTvgSources = epgDao.getAvailableTvgSourcePairs(chunk, windowStartSec),
+                    channelPrefs = channelPrefs,
+                    sourcesById = allSourcesById,
+                ))
+            }
+        }
         val dedup = LinkedHashMap<String, EpgProgramEntity>()
         fun acceptAll(rows: List<EpgProgramEntity>) {
             for (p in rows) {
@@ -176,8 +195,7 @@ object AutoDvrRuleEvaluator {
             val query = rule.matchQuery.trim()
             if (type == AutoDvrRuleTypes.CHANNEL_SHOW || !rule.channelId.isNullOrBlank()) {
                 val ch = rule.channelId?.let { chById[it] } ?: continue
-                val customTvg = channelPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase().orEmpty()
-                val effTvg = customTvg.ifEmpty { ch.tvgIdLower.trim().lowercase() }
+                val effTvg = effectiveTvg(ch)
                 if (effTvg.isNotEmpty()) channelTvgs.add(effTvg)
                 continue
             }
@@ -188,96 +206,63 @@ object AutoDvrRuleEvaluator {
             }
             for (term in searchTerms.take(6)) {
                 val clean = term.trim()
-                if (clean.length < 2) continue
-                val tokens = UnicodeTextUtils.splitAlnum(clean).filter { it.length >= 2 }
-                val ftsExpr = if (tokens.isNotEmpty() && tokens.size == clean.trim().split(WHITESPACE_SPLIT_RE).size) {
+                if (clean.isEmpty() || (type == AutoDvrRuleTypes.TEAM && clean.length < 2)) continue
+                // Full-text prefixes suit team names, but can never exhaust a keyword's infix hits.
+                val tokens = if (type == AutoDvrRuleTypes.TEAM) {
+                    UnicodeTextUtils.splitAlnum(clean).filter { it.length >= 2 }
+                } else {
+                    emptyList()
+                }
+                var ftsExpr = if (tokens.isNotEmpty() && tokens.size == clean.split(WHITESPACE_SPLIT_RE).size) {
                     tokens.joinToString(" ") { "${it.lowercase()}*" }
                 } else {
                     null
                 }
-                var pageStartSec = windowStartSec
-                var fetchedForTerm = 0
-                var pages = 0
-                var useFts = ftsExpr != null
-                while (pageStartSec < windowEndSec && fetchedForTerm < MAX_AUTO_DVR_TERM_ROWS && pages < 4) {
-                    pages++
-                    val pageLimit = minOf(AUTO_DVR_TERM_PAGE_LIMIT, MAX_AUTO_DVR_TERM_ROWS - fetchedForTerm)
-                    val ftsHits = if (useFts && ftsExpr != null) {
+                var afterStartSec = Long.MIN_VALUE
+                var afterId = Long.MIN_VALUE
+                var remaining = MAX_AUTO_DVR_TERM_ROWS
+                while (windowStartSec < windowEndSec && remaining > 0) {
+                    val pageLimit = AUTO_DVR_TERM_PAGE_LIMIT
+                    val ftsHits = ftsExpr?.let { expression ->
                         runSuspendCatching {
-                            epgDao.searchProgramsForAutoDvrFts(ftsExpr, pageStartSec, windowEndSec, limit = pageLimit)
+                            epgDao.searchProgramsForAutoDvrFts(
+                                expression, windowStartSec, windowEndSec, pageLimit, afterStartSec, afterId,
+                            )
                         }.getOrNull()
-                    } else {
-                        null
                     }
-                    val rows = if (ftsHits != null) {
-                        // P13: FTS query succeeded. Do not fall back to an unindexed LIKE scan on empty TEAM results;
-                        // for KEYWORD rules only, allow a single substring LIKE pass if FTS found nothing on page 1.
-                        if (ftsHits.isNotEmpty() || type != AutoDvrRuleTypes.KEYWORD || fetchedForTerm > 0 || clean.length < 3) {
-                            ftsHits
-                        } else {
-                            useFts = false
-                            epgDao.searchProgramsForAutoDvrLike(clean, pageStartSec, windowEndSec, limit = pageLimit)
-                        }
-                    } else {
-                        if (useFts && fetchedForTerm > 0) {
-                            emptyList()
-                        } else {
-                            useFts = false
-                            epgDao.searchProgramsForAutoDvrLike(clean, pageStartSec, windowEndSec, limit = pageLimit)
-                        }
+                    val rows = ftsHits ?: run {
+                        ftsExpr = null
+                        epgDao.searchProgramsForAutoDvrLike(
+                            clean, windowStartSec, windowEndSec, pageLimit, afterStartSec, afterId,
+                        )
                     }
-                    if (rows.isEmpty()) break
-                    val beforeDedup = dedup.size
-                    acceptAll(rows)
-                    val newlyAdded = dedup.size - beforeDedup
-                    fetchedForTerm += newlyAdded
+                    // Advance over every raw hit, but only spend the bounded candidate budget on
+                    // programs the selected channels can actually use. Do not shrink the query
+                    // to one row at a time when only one candidate slot remains.
+                    resolveSources(rows)
+                    val eligible = rows.asSequence().filter { p ->
+                        (!rule.newOnly || !p.isPreviouslyShown) &&
+                            channelsByTvg[p.tvgIdLower]?.any { winners[it.channelId] == p.sourceId } == true
+                    }.take(remaining).toList()
+                    acceptAll(eligible)
+                    remaining -= eligible.size
                     if (rows.size < pageLimit) break
-                    val maxStart = rows.maxOf { it.startEpochSec }
-                    val minEnd = rows.minOf { it.endEpochSec }
-                    val nextStartSec = when {
-                        newlyAdded == 0 -> maxOf(pageStartSec + 1L, rows.maxOf { it.endEpochSec })
-                        maxStart >= minEnd -> maxOf(pageStartSec + 1L, maxStart)
-                        else -> maxOf(pageStartSec + 1L, minEnd)
-                    }
-                    if (nextStartSec >= windowEndSec) break
-                    pageStartSec = nextStartSec
+                    afterStartSec = rows.last().startEpochSec
+                    afterId = rows.last().id
                 }
             }
         }
         if (channelTvgs.isNotEmpty()) {
             for (chunk in channelTvgs.toList().chunked(SQLITE_IN_CHUNK_SIZE)) {
-                acceptAll(epgDao.getProgramsForTvgsInWindow(chunk, windowStartSec, windowEndSec))
+                val rows = epgDao.getProgramsForTvgsInWindow(chunk, windowStartSec, windowEndSec)
+                resolveSources(rows)
+                acceptAll(rows)
             }
         }
         val matchedPrograms = dedup.values.map { prog ->
             val srcOff = enabledSourcesById[prog.sourceId]?.epgOffsetMinutes ?: 0
             if (srcOff != 0) prog.withDisplayOffset(srcOff) else prog
         }
-        val matchedTvgs = matchedPrograms.mapTo(HashSet()) { it.tvgIdLower }
-        val relevantChannels = if (matchedTvgs.isEmpty()) {
-            emptyList()
-        } else {
-            channels.filter { ch ->
-                val customTvg = channelPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase().orEmpty()
-                val effTvg = customTvg.ifEmpty { ch.tvgIdLower.trim().lowercase() }
-                effTvg in matchedTvgs
-            }
-        }
-        val availPairs = if (matchedTvgs.isEmpty()) {
-            emptyList()
-        } else {
-            buildList {
-                for (chunk in matchedTvgs.toList().chunked(SQLITE_IN_CHUNK_SIZE)) {
-                    addAll(epgDao.getAvailableTvgSourcePairs(chunk, windowStartSec))
-                }
-            }
-        }
-        val winners = com.dialbird.app.sports.GuideSummaryCache.resolveWinningSourceByChannel(
-            channels = relevantChannels,
-            availableTvgSources = availPairs,
-            channelPrefs = channelPrefs,
-            sourcesById = allSourcesById,
-        )
         return matchedPrograms to winners
     }
 
@@ -1040,7 +1025,8 @@ object AutoDvrRuleEvaluator {
         val minute = startMin % 60
         val today = Instant.fromEpochSeconds(nowSec).toLocalDateTime(timeZone).date
         val out = ArrayList<Pair<Long, Long>>(maxOccurrences)
-        for (offset in 0..horizonDays.coerceIn(0, 31)) {
+        // An occurrence that began yesterday can still be on air after local midnight.
+        for (offset in -1..horizonDays.coerceIn(0, 31)) {
             if (out.size >= maxOccurrences) break
             val day = today.plus(offset, DateTimeUnit.DAY)
             val matches = when {

@@ -80,7 +80,10 @@ class PlexSmartDownloadManager(
         isItemAllowed: (suspend (PlexDownloadRuleEntity, PlexMediaItem) -> Boolean)? = null,
         onTransferStateChanged: ((downloadId: String, activeTitle: String?) -> Unit)? = null,
     ): SmartSyncResult {
-        if (!config.isConfigured || baseUrl.isBlank()) return SmartSyncResult()
+        val serverMachineId = config.serverMachineId.trim()
+        if (!config.isConfigured || baseUrl.isBlank() || serverMachineId.isEmpty() || config.homeSessionLocked) {
+            return SmartSyncResult()
+        }
         val cleanBase = PlexClient.normalizeServerBaseUrl(baseUrl)
         val clientId = config.clientIdentifier.ifBlank { "dialbird" }
         val hasAnyToken = config.accountToken.isNotBlank() ||
@@ -90,15 +93,11 @@ class PlexSmartDownloadManager(
 
         val allEnabledRules = syncMutex.withLock {
             db.plexDownloadRuleDao().getEnabled().filter { rule ->
-                rule.serverMachineId.isBlank() ||
-                    config.serverMachineId.isBlank() ||
-                    rule.serverMachineId == config.serverMachineId
+                rule.serverMachineId.isBlank() || rule.serverMachineId.trim() == serverMachineId
             }
         }
-        if (allEnabledRules.isEmpty()) {
-            val pruned = syncMutex.withLock { pruneWatchedAndSyncedInternal() }
-            return SmartSyncResult(prunedCount = pruned)
-        }
+        // A sync on a server with no rules has no authority over another server's files.
+        if (allEnabledRules.isEmpty()) return SmartSyncResult()
 
         val normalizedDir = downloadsDir.normalized()
         fileSystem.createDirectories(normalizedDir)
@@ -111,7 +110,6 @@ class PlexSmartDownloadManager(
 
         for (rule in allEnabledRules) {
             if (!shouldContinue() || stopAllRules) break
-            val serverMachineId = rule.serverMachineId.trim().ifBlank { config.serverMachineId.trim() }
             val resolvedAuth = resolveRuleAuth(
                 config = config,
                 rule = rule,
@@ -130,6 +128,7 @@ class PlexSmartDownloadManager(
             val episodes = runSuspendCatching {
                 fetchSortedShowEpisodes(cleanBase, ruleToken, clientId, rule.seriesRatingKey)
             }.getOrNull() ?: continue
+            if (!shouldContinue()) break
 
             if (rule.autoDeleteWatchedAndSynced) {
                 val watchedKeys = episodes
@@ -443,84 +442,48 @@ class PlexSmartDownloadManager(
         plexUserUuid: String? = null,
         serverAuthoritative: Boolean = false,
     ): Int {
-        val allRules = if (profileId != null) {
-            db.plexDownloadRuleDao().getForProfile(profileId)
-        } else {
-            db.plexDownloadRuleDao().getEnabled()
-        }
-        val autoDeleteRules = allRules.filter { it.enabled && it.autoDeleteWatchedAndSynced }
-        if (autoDeleteRules.isEmpty()) return 0
-
-        val downloads = (if (profileId != null) {
-            db.vodDownloadDao().getForProfile(profileId)
-        } else {
-            db.vodDownloadDao().getAll()
-        }).filter { dl ->
+        // A profile-wide outbox flush is not a watched event for every server.
+        if (profileId.isNullOrBlank() || serverMachineId?.isBlank() == true) return 0
+        if (watchedRatingKeys.isEmpty() && (serverMachineId == null || plexUserUuid == null)) return 0
+        val rules = db.plexDownloadRuleDao().getForProfile(profileId)
+        // Legacy callers can supply explicit watched keys for a single known server only.
+        val targetServer = serverMachineId?.trim()
+            ?: rules.map { it.serverMachineId.trim() }.distinct().singleOrNull()?.takeIf { it.isNotEmpty() }
+            ?: return 0
+        val downloads = db.vodDownloadDao().getForProfile(profileId).filter { dl ->
             dl.sourceId == "plex" &&
                 dl.status == VodDownloadEntity.STATUS_COMPLETED &&
                 dl.itemKind == "plex_episode" &&
                 (seriesRatingKey == null || dl.seriesId == seriesRatingKey) &&
-                (serverMachineId == null ||
-                    (serverMachineId.isNotBlank() && dl.plexServerMachineId == serverMachineId) ||
-                    (serverMachineId.isBlank() && dl.plexServerMachineId.isBlank())) &&
-                (plexUserUuid.isNullOrBlank() || dl.plexUserUuid == plexUserUuid)
+                dl.plexServerMachineId == targetServer &&
+                (plexUserUuid == null || dl.plexUserUuid == plexUserUuid)
         }
 
         if (downloads.isEmpty()) return 0
+        if (plexUserUuid == null && downloads.map { it.plexUserUuid }.distinct().size > 1) return 0
 
         val smartOwnedMap = readSmartOwnedMap(downloadsDir, fileSystem) ?: return 0
         val manualIds = readManualDownloadIds(downloadsDir, fileSystem) ?: return 0
         val outboxDao = db.plexOfflineProgressOutboxDao()
-        val pending = outboxDao.getPending()
         var deleted = 0
         for (dl in downloads) {
             if (dl.downloadId in manualIds) continue
 
-            val seriesRule = allRules.firstOrNull { rule ->
-                ruleMatchesDownload(rule, dl, smartOwnedMap, fallbackServerMachineId = serverMachineId.orEmpty())
-            }
-            if (seriesRule != null && (!seriesRule.enabled || !seriesRule.autoDeleteWatchedAndSynced)) {
-                continue
-            }
-            val matchedAutoDeleteRule = autoDeleteRules.firstOrNull { rule ->
-                ruleMatchesDownload(rule, dl, smartOwnedMap, fallbackServerMachineId = serverMachineId.orEmpty())
-            } ?: continue
+            val series = dl.seriesId?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            val rule = rules.firstOrNull { it.seriesRatingKey == series && it.serverMachineId.trim() == targetServer }
+                ?: rules.firstOrNull { it.seriesRatingKey == series && it.serverMachineId.isBlank() }
+                ?: continue
+            if (!rule.enabled || !rule.autoDeleteWatchedAndSynced) continue
+            // Even a legacy rule must have recorded this server when it created the download.
+            if (smartOwnedMap[dl.downloadId] != ruleOwnershipKey(rule, targetServer)) continue
 
-            val ownedValue = smartOwnedMap[dl.downloadId]
-            val expectedResolvedKey = ruleOwnershipKey(matchedAutoDeleteRule, dl.plexServerMachineId)
-            val expectedLegacyKey = ruleOwnershipKey(matchedAutoDeleteRule, "")
-            val isSmartOwned = ownedValue == expectedResolvedKey ||
-                (matchedAutoDeleteRule.serverMachineId.isBlank() && ownedValue == expectedLegacyKey)
-            if (!isSmartOwned) continue
-
-            val serverId = dl.plexServerMachineId
-            val exactOutbox = if (serverId.isNotBlank() || dl.plexUserUuid.isNotBlank()) {
-                outboxDao.getByKey(
-                    profileId = dl.profileId,
-                    plexUserUuid = dl.plexUserUuid,
-                    serverMachineId = dl.plexServerMachineId,
-                    ratingKey = dl.itemId,
-                )
-            } else {
-                null
+            if (dl.itemId !in watchedRatingKeys) {
+                // A fresh server listing wins over historical progress on a rewatch.
+                if (serverAuthoritative || serverMachineId == null || plexUserUuid == null) continue
+                val exact = outboxDao.getByKey(profileId, plexUserUuid, targetServer, dl.itemId)
+                if (exact?.syncedAtEpochMs == null || !exact.markedWatched) continue
             }
-            if (exactOutbox != null && exactOutbox.syncedAtEpochMs == null) continue
-            val hasPending = pending.any {
-                it.profileId == dl.profileId &&
-                    it.serverMachineId == dl.plexServerMachineId &&
-                    (dl.plexUserUuid.isBlank() || it.plexUserUuid.isBlank() || it.plexUserUuid == dl.plexUserUuid) &&
-                    it.ratingKey == dl.itemId
-            }
-            if (hasPending) continue
-
-            // M38: When evaluating against a fresh server episode listing, trust server watchedRatingKeys
-            // rather than historical synced outbox rows (prevents download-then-delete loop on rewatch).
-            val isWatched = if (serverAuthoritative) {
-                dl.itemId in watchedRatingKeys
-            } else {
-                dl.itemId in watchedRatingKeys || exactOutbox?.markedWatched == true
-            }
-            if (!isWatched) continue
+            if (outboxDao.hasPendingForDownload(profileId, dl.plexUserUuid, targetServer, dl.itemId)) continue
 
             if (!vodDownloadManager.cancel(dl.downloadId, deleteRecord = true)) continue
             removeSmartOwnedDownload(downloadsDir, dl.downloadId, fileSystem)
@@ -771,31 +734,6 @@ class PlexSmartDownloadManager(
             }.onFailure {
                 runCatching { fileSystem.write(targetPath) { writeUtf8(content) } }
             }
-        }
-
-        private fun ruleMatchesDownload(
-            rule: PlexDownloadRuleEntity,
-            dl: VodDownloadEntity,
-            smartOwnedMap: Map<String, String>,
-            fallbackServerMachineId: String = "",
-        ): Boolean {
-            if (rule.profileId != dl.profileId) return false
-            val dlSeries = dl.seriesId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
-            if (rule.seriesRatingKey != dlSeries) return false
-            val ruleServer = rule.serverMachineId.trim()
-            val dlServer = dl.plexServerMachineId.trim()
-            if (ruleServer.isNotEmpty() && dlServer.isNotEmpty()) {
-                return ruleServer == dlServer
-            }
-            if (ruleServer.isEmpty() && dlServer.isNotEmpty()) {
-                val fallback = fallbackServerMachineId.trim()
-                if (fallback.isNotEmpty() && dlServer != fallback) return false
-                val ownedValue = smartOwnedMap[dl.downloadId] ?: return false
-                return ownedValue == ruleOwnershipKey(rule, dlServer) ||
-                    ownedValue == ruleOwnershipKey(rule, "")
-            }
-            if (ruleServer.isNotEmpty()) return false
-            return smartOwnedMap[dl.downloadId] == ruleOwnershipKey(rule, "")
         }
 
         private fun inferRouteTier(baseUrl: String): PlexRouteTier {

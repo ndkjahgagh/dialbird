@@ -1036,12 +1036,15 @@ private struct EditAutoDvrRuleSheet: View {
                         Text(model.loc("recordings_auto_dvr_type_team")).tag("TEAM")
                         Text(model.loc("recordings_auto_dvr_type_keyword")).tag("KEYWORD")
                         Text(model.loc("recordings_auto_dvr_type_channel_show")).tag("CHANNEL_SHOW")
+                        if rule.ruleType.uppercased() == "RECURRING" {
+                            Text(model.loc("recordings_status_scheduled")).tag("RECURRING")
+                        }
                     }
                     TextField(model.loc("recordings_auto_dvr_label_field"), text: $label)
                     TextField(model.loc("recordings_auto_dvr_query_keyword"), text: $matchQuery)
                 }
 
-                if ruleType == "CHANNEL_SHOW" {
+                if ruleType == "CHANNEL_SHOW" || ruleType == "RECURRING" {
                     Section(model.loc("recordings_choose_channel")) {
                         Picker(model.loc("recordings_choose_channel"), selection: Binding(
                             get: { selectedChannelId ?? "" },
@@ -1096,12 +1099,13 @@ private struct EditAutoDvrRuleSheet: View {
                     Button(model.loc("common_save")) {
                         let cleanQuery = matchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !isRestricted, !cleanQuery.isEmpty else { return }
-                        if ruleType == "CHANNEL_SHOW", (selectedChannelId ?? "").isEmpty { return }
+                        let requiresChannel = ruleType == "CHANNEL_SHOW" || ruleType == "RECURRING"
+                        if requiresChannel, (selectedChannelId ?? "").isEmpty { return }
                         onSave(
                             label.trimmingCharacters(in: .whitespacesAndNewlines),
                             ruleType,
                             cleanQuery,
-                            ruleType == "CHANNEL_SHOW" ? selectedChannelId : nil,
+                            requiresChannel ? selectedChannelId : (ruleType == rule.ruleType.uppercased() ? rule.channelId : nil),
                             prePad,
                             postPad
                         )
@@ -1109,7 +1113,7 @@ private struct EditAutoDvrRuleSheet: View {
                     .disabled(
                         isRestricted ||
                             matchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                            (ruleType == "CHANNEL_SHOW" && (selectedChannelId ?? "").isEmpty)
+                            ((ruleType == "CHANNEL_SHOW" || ruleType == "RECURRING") && (selectedChannelId ?? "").isEmpty)
                     )
                 }
             }

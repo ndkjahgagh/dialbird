@@ -1,0 +1,152 @@
+package audit
+
+import com.dialbird.app.data.db.AutoDvrRuleEntity
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ClassificationMode
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.runInWriteTransaction
+import com.dialbird.app.recording.AutoDvrRuleEvaluator
+import com.dialbird.app.recording.AutoDvrRuleTypes
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Before
+import org.junit.Test
+import java.nio.file.Files
+
+class AuditAutoDvrRetrievalTest {
+    private val dir = Files.createTempDirectory("dialbird-auto-dvr-").toFile()
+    private val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("epg.db"))
+    private val source = PlaylistSourceEntity(
+        id = "s", name = "Station", sourceType = SourceType.M3U_PLAYLIST.name,
+        classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+    )
+    private val sources = mapOf(source.id to source)
+    private val channels = (1..501).map {
+        ChannelEntity(
+            channelId = "ch$it", sourceId = source.id, tvgIdLower = "t$it",
+            title = "Channel $it", streamRef = "https://example.test/$it.ts",
+        )
+    }
+    private val episode = EpgProgramEntity(
+        sourceId = source.id, tvgIdLower = "t1", title = "Concert", startEpochSec = 100L, endEpochSec = 1200L,
+    )
+
+    @Before
+    fun seed() {
+        runBlocking {
+            db.runInWriteTransaction {
+                db.playlistSourceDao().upsert(source)
+                db.channelDao().insertBatch(channels)
+            }
+        }
+    }
+
+    @After
+    fun cleanup() {
+        db.close()
+        dir.deleteRecursively()
+    }
+
+    private fun rule(term: String, type: String = AutoDvrRuleTypes.KEYWORD) =
+        AutoDvrRuleEntity(id = "r", label = term, ruleType = type, matchQuery = term)
+
+    private suspend fun load(rule: AutoDvrRuleEntity, eligible: List<ChannelEntity> = channels) =
+        AutoDvrRuleEvaluator.loadBoundedProgramsAndWinners(
+            db, listOf(rule), eligible, emptyMap(), sources, sources, emptyMap(), 0L, 2000L,
+        )
+
+    @Test
+    fun sameTimePageBoundaryPreservesAllRows() = runBlocking {
+        val data = channels.map { episode.copy(tvgIdLower = it.tvgIdLower) }
+        db.epgProgramDao().insertBatch(data)
+        for (type in listOf(AutoDvrRuleTypes.KEYWORD, AutoDvrRuleTypes.TEAM)) {
+            val fetched = load(rule("Concert", type)).first
+            assertEquals(501, fetched.size)
+            assertEquals(data.map { it.tvgIdLower }, fetched.map { it.tvgIdLower })
+        }
+    }
+
+    @Test
+    fun overlappingAutoDvrPages() = runBlocking {
+        val data = channels.mapIndexed { index, ch ->
+            episode.copy(
+                tvgIdLower = ch.tvgIdLower, title = "News ${index + 1}",
+                startEpochSec = if (index == 500) 200 else 100, endEpochSec = if (index == 500) 400 else 1200,
+            )
+        }
+        db.epgProgramDao().insertBatch(data)
+        assertEquals(501, db.epgProgramDao().searchProgramsForAutoDvrFts("news*", 0L, 2000L, 550).size)
+        val eligible = channels.takeLast(1)
+        val rule = rule("News")
+        fun plan(rows: List<EpgProgramEntity>) = AutoDvrRuleEvaluator.planNewProgramsToSchedule(
+            listOf(rule), rows, eligible, emptyList(), 0L,
+        ).candidates.map { it.title }
+        assertEquals(listOf("News 501"), plan(data))
+        assertEquals(listOf("News 501"), plan(load(rule, eligible).first))
+    }
+
+    @Test
+    fun unrelatedExactHitMustNotHideKeywordMatch() = runBlocking {
+        val rule = rule("Night")
+        suspend fun schedule(): List<String> {
+            val (rows, winners) = load(rule)
+            return AutoDvrRuleEvaluator.planNewProgramsToSchedule(
+                listOf(rule), rows, channels, emptyList(), 0L, winningSourceByChannelId = winners,
+            ).candidates.map { it.title }
+        }
+        db.epgProgramDao().insertBatch(listOf(episode.copy(title = "Midnight")))
+        assertEquals(listOf("Midnight"), schedule())
+        db.epgProgramDao().insertBatch(listOf(episode.copy(tvgIdLower = "other", title = "Night News")))
+        assertEquals(listOf("Midnight"), schedule())
+        db.epgProgramDao().insertBatch(listOf(episode.copy(startEpochSec = 1300, endEpochSec = 1800, category = "Night")))
+        assertEquals(listOf("Midnight"), schedule())
+    }
+
+    @Test
+    fun punctuationInDescriptionIsFound() = runBlocking {
+        db.epgProgramDao().insertBatch(listOf(episode.copy(description = "Featuring AC/DC at Café [A]*? 100%_")))
+        for (query in listOf("AC/DC", "CAFÉ", "[A]*?", "100%_")) {
+            assertEquals(listOf("Concert"), load(rule(query)).first.map { it.title })
+        }
+        assertEquals(0, load(rule("C*f?")).first.size)
+    }
+
+    @Test
+    fun earlierUnavailableChannelsDoNotExhaustTheKeywordBudget() = runBlocking {
+        checkKeywordBudget(available = false, newOnly = false)
+    }
+
+    @Test
+    fun earlierRerunsDoNotExhaustTheNewOnlyKeywordBudget() = runBlocking {
+        checkKeywordBudget(available = true, newOnly = true)
+    }
+
+    private suspend fun checkKeywordBudget(available: Boolean, newOnly: Boolean) {
+        val hits = (1..2000).map {
+            episode.copy(
+                tvgIdLower = if (available) "t1" else "unavailable",
+                title = "Contest $it", isPreviouslyShown = newOnly,
+            )
+        }
+        db.epgProgramDao().insertBatch(hits + episode.copy(title = "Test", startEpochSec = 200L))
+        val rule = rule("test").copy(newOnly = newOnly)
+        val (rows, winners) = load(rule)
+        assertEquals(listOf("Test"), rows.map { it.title })
+        val plan = AutoDvrRuleEvaluator.planNewProgramsToSchedule(
+            listOf(rule), rows, channels, emptyList(), 0L, winningSourceByChannelId = winners,
+        )
+        assertEquals(listOf("Test"), plan.candidates.map { it.title })
+    }
+
+    @Test
+    fun fixedOverlapWindowIncludesEarlierStartsAndCapsEachTerm() = runBlocking {
+        db.epgProgramDao().insertBatch((1..2001).map { episode.copy(title = "Concert $it", startEpochSec = -1) })
+        val results = load(rule("Concert")).first
+        assertEquals(2000, results.size)
+        assertEquals("Concert 2000", results.last().title)
+    }
+}

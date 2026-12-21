@@ -1044,13 +1044,16 @@ interface EpgProgramDao {
             "WHERE (s.enabled = 1 OR x.enabled = 1) " +
             "AND e.endEpochSec > :windowStartSec AND e.startEpochSec < :windowEndSec " +
             "AND e.id IN (SELECT docid FROM epg_programs_fts WHERE epg_programs_fts MATCH :ftsQuery) " +
-            "ORDER BY e.startEpochSec ASC LIMIT :limit"
+            "AND (e.startEpochSec > :afterStartSec OR (e.startEpochSec = :afterStartSec AND e.id > :afterId)) " +
+            "ORDER BY e.startEpochSec, e.id LIMIT :limit"
     )
     suspend fun searchProgramsForAutoDvrFtsRaw(
         ftsQuery: String,
         windowStartSec: Long,
         windowEndSec: Long,
         limit: Int = 250,
+        afterStartSec: Long = Long.MIN_VALUE,
+        afterId: Long = Long.MIN_VALUE,
     ): List<EpgProgramEntity>
 
     suspend fun searchProgramsForAutoDvrFts(
@@ -1058,9 +1061,11 @@ interface EpgProgramDao {
         windowStartSec: Long,
         windowEndSec: Long,
         limit: Int = 250,
+        afterStartSec: Long = Long.MIN_VALUE,
+        afterId: Long = Long.MIN_VALUE,
     ): List<EpgProgramEntity> {
         val safe = FtsQuerySanitizer.sanitize(ftsQuery) ?: return emptyList()
-        return searchProgramsForAutoDvrFtsRaw(safe, windowStartSec, windowEndSec, limit)
+        return searchProgramsForAutoDvrFtsRaw(safe, windowStartSec, windowEndSec, limit, afterStartSec, afterId)
     }
 
     @Query(
@@ -1068,18 +1073,45 @@ interface EpgProgramDao {
             "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
             "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
             "WHERE (s.enabled = 1 OR x.enabled = 1) " +
-            "AND e.endEpochSec > :windowStartSec AND e.startEpochSec < :windowEndSec AND (" +
-            "e.title LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\' OR " +
-            "e.subtitle LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\'" +
-            ") " +
-            "ORDER BY e.startEpochSec ASC LIMIT :limit"
+            "AND e.endEpochSec > :windowStartSec AND e.startEpochSec < :windowEndSec " +
+            "AND (e.startEpochSec > :afterStartSec OR (e.startEpochSec = :afterStartSec AND e.id > :afterId)) " +
+            "AND (e.title GLOB :pattern OR e.subtitle GLOB :pattern OR e.description GLOB :pattern) " +
+            "ORDER BY e.startEpochSec, e.id LIMIT :limit"
     )
+    suspend fun searchProgramsForAutoDvrGlob(
+        pattern: String,
+        windowStartSec: Long,
+        windowEndSec: Long,
+        limit: Int,
+        afterStartSec: Long,
+        afterId: Long,
+    ): List<EpgProgramEntity>
+
     suspend fun searchProgramsForAutoDvrLike(
         query: String,
         windowStartSec: Long,
         windowEndSec: Long,
         limit: Int = 250,
-    ): List<EpgProgramEntity>
+        afterStartSec: Long = Long.MIN_VALUE,
+        afterId: Long = Long.MIN_VALUE,
+    ): List<EpgProgramEntity> {
+        // SQLite LIKE only folds ASCII. Use literal GLOB character classes for mixed-case
+        // Unicode keywords, and escape every pattern operator supplied by the user.
+        val pattern = buildString {
+            append('*')
+            for (c in query) {
+                val upper = c.uppercaseChar()
+                val lower = c.lowercaseChar()
+                when {
+                    c == '*' || c == '?' || c == '[' -> append('[').append(c).append(']')
+                    upper != lower -> append('[').append(c).append(upper).append(lower).append(']')
+                    else -> append(c)
+                }
+            }
+            append('*')
+        }
+        return searchProgramsForAutoDvrGlob(pattern, windowStartSec, windowEndSec, limit, afterStartSec, afterId)
+    }
 
     @Query(
         "SELECT e.* FROM epg_programs e " +
@@ -1961,9 +1993,11 @@ interface AutoDvrRuleDao {
 
     @Query(
         "UPDATE auto_dvr_rules SET label = :label, ruleType = :ruleType, matchQuery = :matchQuery, " +
-            "channelId = :channelId, prePaddingMinutes = :prePaddingMinutes, postPaddingMinutes = :postPaddingMinutes, " +
-            "newOnly = :newOnly, recurrenceRule = :recurrenceRule, " +
-            "recurrenceStartMinutes = :recurrenceStartMinutes, recurrenceDurationMinutes = :recurrenceDurationMinutes " +
+            "channelId = CASE WHEN :ruleType = 'RECURRING' THEN COALESCE(:channelId, channelId) ELSE :channelId END, " +
+            "prePaddingMinutes = :prePaddingMinutes, postPaddingMinutes = :postPaddingMinutes, " +
+            "newOnly = COALESCE(:newOnly, newOnly), recurrenceRule = COALESCE(:recurrenceRule, recurrenceRule), " +
+            "recurrenceStartMinutes = COALESCE(:recurrenceStartMinutes, recurrenceStartMinutes), " +
+            "recurrenceDurationMinutes = COALESCE(:recurrenceDurationMinutes, recurrenceDurationMinutes) " +
             "WHERE id = :id"
     )
     suspend fun updateRule(
@@ -1974,10 +2008,10 @@ interface AutoDvrRuleDao {
         channelId: String?,
         prePaddingMinutes: Int,
         postPaddingMinutes: Int,
-        newOnly: Boolean = false,
-        recurrenceRule: String = "",
-        recurrenceStartMinutes: Int = -1,
-        recurrenceDurationMinutes: Int = 0,
+        newOnly: Boolean? = null,
+        recurrenceRule: String? = null,
+        recurrenceStartMinutes: Int? = null,
+        recurrenceDurationMinutes: Int? = null,
     ): Int
 
     @Query("DELETE FROM auto_dvr_rules WHERE id = :id")
@@ -2095,6 +2129,40 @@ interface PlexOfflineProgressOutboxDao {
             "ORDER BY updatedAtEpochMs ASC"
     )
     suspend fun getPendingForServer(serverMachineId: String, plexUserUuid: String): List<PlexOfflineProgressOutboxEntity>
+
+    @Query(
+        "SELECT plexUserUuid FROM plex_offline_progress_outbox " +
+            "WHERE serverMachineId = :serverMachineId AND syncedAtEpochMs IS NULL " +
+            "GROUP BY plexUserUuid ORDER BY MIN(updatedAtEpochMs), plexUserUuid"
+    )
+    suspend fun getPendingOwners(serverMachineId: String): List<String>
+
+    // Limit distinct targets, keeping revisions across profiles together for reconciliation.
+    @Query(
+        "SELECT * FROM plex_offline_progress_outbox " +
+            "WHERE serverMachineId = :serverMachineId AND plexUserUuid = :plexUserUuid AND syncedAtEpochMs IS NULL " +
+            "AND ratingKey IN (SELECT ratingKey FROM plex_offline_progress_outbox " +
+            "WHERE serverMachineId = :serverMachineId AND plexUserUuid = :plexUserUuid AND syncedAtEpochMs IS NULL " +
+            "AND TRIM(ratingKey) != '' GROUP BY ratingKey ORDER BY MIN(updatedAtEpochMs), ratingKey LIMIT :limit) " +
+            "ORDER BY updatedAtEpochMs, ratingKey, profileId"
+    )
+    suspend fun getPendingOwnerBatch(
+        serverMachineId: String,
+        plexUserUuid: String,
+        limit: Int,
+    ): List<PlexOfflineProgressOutboxEntity>
+
+    @Query(
+        "SELECT EXISTS(SELECT 1 FROM plex_offline_progress_outbox " +
+            "WHERE profileId = :profileId AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
+            "AND (:plexUserUuid = '' OR plexUserUuid = '' OR plexUserUuid = :plexUserUuid) AND syncedAtEpochMs IS NULL)"
+    )
+    suspend fun hasPendingForDownload(
+        profileId: String,
+        plexUserUuid: String,
+        serverMachineId: String,
+        ratingKey: String,
+    ): Boolean
 
     @Query(
         "SELECT * FROM plex_offline_progress_outbox " +
