@@ -37,7 +37,14 @@ struct PlayerOverlayView: View {
     @State private var gestureHudTask: Task<Void, Never>?
     @State private var osdAutoHideTask: Task<Void, Never>?
     @State private var dragStartBrightness: CGFloat?
-    @State private var currentSlotVolume: Float = 1.0
+    private struct SkipPrompt: Equatable {
+        let slot: ObjectIdentifier
+        let generation: UInt64
+        let segment: String
+        let startMs: Int64
+        let endMs: Int64
+    }
+    @State private var skipPrompt: SkipPrompt?
     @State private var dragStartVolume: Float?
     #if os(tvOS)
     @FocusState private var tvTimelineFocused: Bool
@@ -168,7 +175,7 @@ struct PlayerOverlayView: View {
             }
 
             // Non-obscuring edge subtitle sync bar
-            if showSubSyncBar {
+            if showSubSyncBar && model.isMpvActiveOnPrimarySlot {
                 VStack {
                     Spacer()
                     HStack {
@@ -280,10 +287,9 @@ struct PlayerOverlayView: View {
 
             if (sp.isJellyfinPlayback || sp.isPlexPlayback || (sp.isIptvVodPlayback && st.introDbEnabled)),
                st.jellyfinSkipMode != .off,
+               let prompt = skipPrompt,
                let skipSeg = sp.activeMediaSegments.first(where: { seg in
-                   (seg.type == .intro || seg.type == .outro || seg.type == .commercial) &&
-                   currentPosMs >= seg.startMs &&
-                   currentPosMs < seg.endMs
+                   seg.id == prompt.segment && seg.startMs == prompt.startMs && seg.endMs == prompt.endMs
                }) {
                 let skipTitle: String = {
                     switch skipSeg.type {
@@ -297,12 +303,21 @@ struct PlayerOverlayView: View {
                     HStack {
                         Spacer()
                         Button {
+                            guard let handle = model.playbackEngine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle,
+                                  ObjectIdentifier(handle) == prompt.slot,
+                                  handle.isCurrentGeneration(prompt.generation),
+                                  let raw = handle.currentPositionMs()?.int64Value,
+                                  model.uiState.singlePlayer.activeMediaSegments.contains(where: {
+                                      $0.id == prompt.segment && $0.startMs == prompt.startMs && $0.endMs == prompt.endMs
+                                  }) else { return }
+                            let now = model.store.playerTitlePosition(local: raw)
+                            guard now >= prompt.startMs && now < prompt.endMs else { return }
+                            skipPrompt = nil
                             if sp.isJellyfinPlayback {
                                 model.skipActiveMediaSegment()
                             } else {
-                                let target = max(currentPosMs, skipSeg.endMs)
-                                currentPosMs = target
-                                model.store.seekToSinglePlayer(positionMs: target)
+                                currentPosMs = prompt.endMs
+                                model.store.seekToSinglePlayer(positionMs: prompt.endMs)
                             }
                         } label: {
                             DialbirdPill(
@@ -957,7 +972,7 @@ struct PlayerOverlayView: View {
                             #endif
                         }
 
-                        if !sp.subtitleTracks.isEmpty || !sp.isLiveStream {
+                        if model.isMpvActiveOnPrimarySlot && (!sp.subtitleTracks.isEmpty || !sp.isLiveStream) {
                             Button {
                                 withAnimation(.easeInOut(duration: 0.18)) {
                                     showSubSyncBar.toggle()
@@ -1415,18 +1430,23 @@ struct PlayerOverlayView: View {
                         }
                     }
 
-                    Button {
-                        showTracksSheet = false
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            showSubSyncBar = true
+                    if model.isMpvActiveOnPrimarySlot {
+                        Button {
+                            showTracksSheet = false
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                showSubSyncBar = true
+                            }
+                        } label: {
+                            HStack {
+                                Text(model.loc("player_sub_sync_title"))
+                                Spacer()
+                                Text("\(st.captionStyle.offsetMs >= 0 ? "+" : "")\(st.captionStyle.offsetMs)ms")
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                    } label: {
-                        HStack {
-                            Text(model.loc("player_sub_sync_title"))
-                            Spacer()
-                            Text("\(st.captionStyle.offsetMs >= 0 ? "+" : "")\(st.captionStyle.offsetMs)ms")
-                                .foregroundStyle(.secondary)
-                        }
+                    } else {
+                        Text("Subtitle timing adjustment requires the mpv player.")
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -2030,11 +2050,10 @@ struct PlayerOverlayView: View {
                                 }
                             } else {
                                 if dragStartVolume == nil {
-                                    dragStartVolume = currentSlotVolume
+                                    dragStartVolume = model.playbackEngine.singlePlayerVolume
                                 }
-                                let base = dragStartVolume ?? currentSlotVolume
+                                let base = dragStartVolume ?? model.playbackEngine.singlePlayerVolume
                                 let next = max(0.0, min(1.0, base + Float(deltaFraction)))
-                                currentSlotVolume = next
                                 model.setPrimarySlotVolume(next)
                                 showGestureHud(model.loc("player_volume_hud", Int64((next * 100).rounded())))
                             }
@@ -2185,13 +2204,26 @@ struct PlayerOverlayView: View {
             while !Task.isCancelled {
                 if model.playbackEngine.hasSlot(slotId: 0) {
                     let handle = model.playbackEngine.acquireSlot(slotId: 0)
-                    let rawPos = handle.currentPositionMs()?.int64Value ?? 0
+                    let sample = handle.currentPositionMs()?.int64Value
+                    let rawPos = sample ?? 0
                     let rawDur = handle.durationMs()?.int64Value ?? 0
                     // M138: Convert stacked multi-part Plex positions/durations into title time.
                     let pos = model.store.playerTitlePosition(local: rawPos)
                     let dur = model.store.playerTitleDuration(local: rawDur)
                     let st = model.uiState
                     let sp = st.singlePlayer
+                    var prompt: SkipPrompt?
+                    if sample != nil, !isScrubbing, st.jellyfinSkipMode != .off,
+                       let slot = handle as? ApplePlayerSlotHandle,
+                       let segment = sp.activeMediaSegments.first(where: {
+                           ($0.type == .intro || $0.type == .outro || $0.type == .commercial) &&
+                           pos >= $0.startMs && pos < $0.endMs
+                       }) {
+                        prompt = SkipPrompt(slot: ObjectIdentifier(slot), generation: slot.currentOpenGeneration(),
+                                            segment: segment.id, startMs: segment.startMs, endMs: segment.endMs)
+                    }
+                    if skipPrompt != prompt { skipPrompt = prompt }
+                    if showSubSyncBar && !model.isMpvActiveOnPrimarySlot { showSubSyncBar = false }
                     // P66: Avoid invalidating the full overlay twice per second while chrome is hidden.
                     if showControls || isScrubbing {
                         if totalDurMs != dur { totalDurMs = dur }
@@ -2226,6 +2258,8 @@ struct PlayerOverlayView: View {
                             triggerAutoSkipBanner(for: seg)
                         }
                     }
+                } else if skipPrompt != nil {
+                    skipPrompt = nil
                 }
                 refreshFormatTelemetry(showFormatBadges: model.uiState.showFormatBadges)
                 try? await Task.sleep(nanoseconds: 500_000_000)

@@ -1390,6 +1390,28 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertEqual(coordinator.handleStartFile(), 3)
         XCTAssertTrue(coordinator.acceptedGenerationMatches(3))
         XCTAssertFalse(coordinator.acceptedGenerationMatches(1))
+
+        XCTAssertFalse(coordinator.handleLoadCommandReply(replyGeneration: 2, status: -1).matched)
+        XCTAssertTrue(coordinator.acceptedGenerationMatches(3))
+        XCTAssertTrue(coordinator.handleLoadCommandReply(replyGeneration: 3, status: -1).matched)
+        XCTAssertNil(coordinator.handleStartFile())
+        XCTAssertNil(coordinator.acceptedOpenGenerationValue())
+        XCTAssertTrue(coordinator.prepareForReuse(expectedOpenGeneration: 4))
+        XCTAssertTrue(coordinator.handleLoadCommandReply(replyGeneration: 4, status: -1).matched)
+        XCTAssertNil(coordinator.handleStartFile())
+    }
+
+    @MainActor
+    func testForcedAspectPreservesCenteredFrameOnReattach() {
+        let wide = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let narrow = CGRect(x: 0, y: 0, width: 1440, height: 1080)
+        XCTAssertEqual(AppleSlotRenderView.videoFrame(in: wide, mode: .fit), wide)
+        XCTAssertEqual(AppleSlotRenderView.videoFrame(in: wide, mode: .ratio43),
+                       CGRect(x: 240, y: 0, width: 1440, height: 1080))
+        XCTAssertEqual(AppleSlotRenderView.videoFrame(in: narrow, mode: .ratio169),
+                       CGRect(x: 0, y: 135, width: 1440, height: 810))
+        XCTAssertEqual(ApplePlayerSlotHandle.videoGravity(for: .ratio43), .resize)
+        XCTAssertEqual(ApplePlayerSlotHandle.videoGravity(for: .ratio169), .resize)
     }
 
     func testAvPlayerBufferingPolicyAndNonSensitiveHeaderBypass() throws {

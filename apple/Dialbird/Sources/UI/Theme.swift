@@ -633,6 +633,7 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
             // Opt #8: stream artwork bytes with upfront declared-length rejection and incremental 16 MiB cap
             // so oversized responses are aborted before buffering in RAM.
             let (asyncBytes, resp) = try await session.bytes(for: req)
+            defer { asyncBytes.task.cancel() }
             guard !Task.isCancelled,
                   let http = resp as? HTTPURLResponse,
                   (200...299).contains(http.statusCode) else {
@@ -641,7 +642,7 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
             if http.expectedContentLength > Int64(Self.maxArtworkBytes) {
                 return
             }
-            let dataOpt: Data? = try await Task.detached(priority: .utility) {
+            let reader = Task.detached(priority: .utility) { () throws -> Data? in
                 var buf = Data()
                 if http.expectedContentLength > 0 {
                     buf.reserveCapacity(min(Int(http.expectedContentLength), 262_144))
@@ -664,7 +665,13 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
                     return nil
                 }
                 return buf
-            }.value
+            }
+            let dataOpt = try await withTaskCancellationHandler {
+                try await reader.value
+            } onCancel: {
+                reader.cancel()
+                asyncBytes.task.cancel()
+            }
             guard let data = dataOpt, !Task.isCancelled else {
                 return
             }

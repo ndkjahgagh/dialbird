@@ -362,7 +362,7 @@ extension ApplePlayerSlotHandle {
             if renderView.avPlayerLayer.player !== desiredPlayer {
                 renderView.avPlayerLayer.player = desiredPlayer
             }
-            renderView.avPlayerLayer.videoGravity = Self.videoGravity(for: aspectSnapshot)
+            renderView.setAvAspect(aspectSnapshot)
             setupPipIfSupported(layer: renderView.avPlayerLayer)
         }
 
@@ -807,27 +807,41 @@ extension ApplePlayerSlotHandle {
         // M149: Cache last applied AFR key so identical rate/dynamic range never triggers a redundant HDMI mode switch.
         let afrKey = "\(Int32((fps * 100.0).rounded()))|\(normalizedHdr)"
         stateLock.lock()
-        let alreadyApplied = (lastAppliedAfrKey == afrKey)
-        if !alreadyApplied {
-            lastAppliedAfrKey = afrKey
+        let expectedGen = openGeneration
+        if lastAppliedAfrKey == afrKey {
+            pendingAfr = nil
+            stateLock.unlock()
+            return
         }
+        if pendingAfr?.generation == expectedGen && pendingAfr?.key == afrKey {
+            stateLock.unlock()
+            return
+        }
+        pendingAfr = (expectedGen, afrKey)
         stateLock.unlock()
-        if alreadyApplied { return }
-
         let switchDelayMs = max(0, Int(engine?.afrSwitchDelayMsProvider?() ?? 0))
-        let expectedGen = currentOpenGeneration()
         Self.runOnMainAsync { [weak self] in
             guard let self, self.isCurrentGeneration(expectedGen) else { return }
-            guard let window = UIApplication.shared.connectedScenes
-                .compactMap({ $0 as? UIWindowScene })
-                .flatMap({ $0.windows })
-                .first(where: { $0.isKeyWindow }) else { return }
             let applyCriteria = {
-                guard self.isCurrentGeneration(expectedGen) else { return }
+                self.stateLock.lock()
+                guard self.openGeneration == expectedGen, self.pendingAfr?.generation == expectedGen,
+                      self.pendingAfr?.key == afrKey else {
+                    self.stateLock.unlock()
+                    return
+                }
+                self.pendingAfr = nil
+                self.stateLock.unlock()
+                guard let window = UIApplication.shared.connectedScenes
+                    .compactMap({ $0 as? UIWindowScene })
+                    .flatMap({ $0.windows })
+                    .first(where: { $0.isKeyWindow }) else { return }
                 window.avDisplayManager.preferredDisplayCriteria = AVDisplayCriteria(
                     refreshRate: fps,
                     formatDescription: desc
                 )
+                self.stateLock.lock()
+                if self.openGeneration == expectedGen { self.lastAppliedAfrKey = afrKey }
+                self.stateLock.unlock()
             }
             if switchDelayMs > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(switchDelayMs), execute: applyCriteria)
@@ -845,6 +859,7 @@ extension ApplePlayerSlotHandle {
         guard cachedSlotId == 0 else { return }
         stateLock.lock()
         lastAppliedAfrKey = nil
+        pendingAfr = nil
         stateLock.unlock()
         Self.runOnMainAsync {
             for scene in UIApplication.shared.connectedScenes {
@@ -860,6 +875,7 @@ extension ApplePlayerSlotHandle {
     static func videoGravity(for mode: VideoAspectMode) -> AVLayerVideoGravity {
         switch mode {
         case .fill: return .resizeAspectFill
+        case .ratio169, .ratio43: return .resize
         default: return .resizeAspect
         }
     }

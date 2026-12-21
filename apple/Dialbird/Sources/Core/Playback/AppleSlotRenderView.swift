@@ -20,6 +20,25 @@ final class AppleSlotRenderView: UIView {
     }
 
     let avPlayerLayer = AVPlayerLayer()
+    private var avAspect: VideoAspectMode = .fit
+
+    static func videoFrame(in bounds: CGRect, mode: VideoAspectMode) -> CGRect {
+        let ratio: CGFloat
+        switch mode {
+        case .ratio169: ratio = 16.0 / 9
+        case .ratio43: ratio = 4.0 / 3
+        default: return bounds
+        }
+        let width = min(bounds.width, bounds.height * ratio)
+        let height = width / ratio
+        return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
+    }
+
+    func setAvAspect(_ mode: VideoAspectMode) {
+        avAspect = mode
+        avPlayerLayer.videoGravity = ApplePlayerSlotHandle.videoGravity(for: mode)
+        setNeedsLayout()
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -61,7 +80,7 @@ final class AppleSlotRenderView: UIView {
             width: max(1, bounds.width * scale),
             height: max(1, bounds.height * scale)
         )
-        avPlayerLayer.frame = bounds
+        avPlayerLayer.frame = Self.videoFrame(in: bounds, mode: avAspect)
     }
 }
 

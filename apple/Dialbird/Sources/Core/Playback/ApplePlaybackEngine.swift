@@ -23,6 +23,13 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
     private var slotRenderViews: [Int32: AppleSlotRenderView] = [:]
     private var surfaceLock = NSLock()
     private var _focusedAudioSlotId: Int32 = 0
+    private var _singlePlayerVolume: Float = 1
+
+    var singlePlayerVolume: Float {
+        telemetryLock.lock()
+        defer { telemetryLock.unlock() }
+        return _singlePlayerVolume
+    }
     private var _backgroundAudioOnly: Bool = false
     private var _captionOffsetMs: Int64 = 0
     private var _pictureAdjustments: PictureAdjustments = PictureAdjustments.companion.DEFAULT
@@ -263,7 +270,7 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         let copy = Array(handles.values)
         handlesLock.unlock()
         for handle in copy {
-            handle.setVolume(volume: handle.slotId == slotId ? 1.0 : 0.0)
+            handle.applyAudioFocus(focused: handle.slotId == slotId, singleVolume: singlePlayerVolume)
         }
     }
 
@@ -427,6 +434,11 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
     }
 
     func setSlotVolume(_ volume: Float, slotId: Int32 = 0) {
+        if slotId == 0 {
+            telemetryLock.lock()
+            _singlePlayerVolume = max(0.0, min(1.0, volume))
+            telemetryLock.unlock()
+        }
         handlesLock.lock()
         let handle = handles[slotId]
         handlesLock.unlock()
@@ -571,6 +583,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     var tracksObserver: NSKeyValueObservation?
     var lastAvPresentationSize: CGSize = .zero
     var lastAppliedAfrKey: String? = nil
+    var pendingAfr: (generation: UInt64, key: String)?
     var rateObserver: NSKeyValueObservation?
     var endObserver: NSObjectProtocol?
     var stallObserver: NSObjectProtocol?
@@ -738,7 +751,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         activeSmbFallbackUrl = ApplePlexSmbPlaybackPlanner.isSmbUrl(resolved.url) ? fallbackCandidate : nil
         smbFallbackAttempted = false
         // H31: Respect the engine's focused audio slot at Multi-View open instead of muting all tiles.
-        currentVolume = config.isMultiView ? (engine?.focusedAudioSlotId == slotId ? 1.0 : 0.0) : 1.0
+        currentVolume = config.isMultiView ? (engine?.focusedAudioSlotId == slotId ? 1.0 : 0.0) : (engine?.singlePlayerVolume ?? 1.0)
         currentAudioGainPercent = config.engineConfig.clampedAudioGainPercent
         currentAspectMode = config.aspectMode
         currentDecoderOverride = config.videoDecoderOverride
@@ -941,7 +954,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             let bgOnly = (engine?.backgroundAudioOnly == true)
             renderView.avPlayerLayer.isHidden = bgOnly
             renderView.avPlayerLayer.player = bgOnly ? nil : player
-            renderView.avPlayerLayer.videoGravity = Self.videoGravity(for: aspectMode)
+            renderView.setAvAspect(aspectMode)
             setupPipIfSupported(layer: renderView.avPlayerLayer)
         case .mpv:
             renderView.avPlayerLayer.isHidden = true
@@ -996,8 +1009,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         stateLock.unlock()
         Self.runOnMainAsync { [weak self] in
             guard let self else { return }
-            let gravity = Self.videoGravity(for: mode)
-            self.currentBoundRenderView()?.avPlayerLayer.videoGravity = gravity
+            self.currentBoundRenderView()?.setAvAspect(mode)
             #if canImport(Libmpv) || canImport(MPVKit)
             let applied = lifecycle?.withActiveHandle { mpv -> Bool in
                 self.applyMpvAspect(mpv, aspectMode: mode)
@@ -1252,6 +1264,13 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         AppleSmbClient.shared.revokeStreamingLoopbackUrl(loopbackToRevoke)
         uninstallRemoteCommands(syncMain: syncMain)
         teardownBackends(syncMain: syncMain)
+    }
+
+    func applyAudioFocus(focused: Bool, singleVolume: Float) {
+        stateLock.lock()
+        currentVolume = focused ? (currentConfig?.isMultiView == true ? 1 : singleVolume) : 0
+        stateLock.unlock()
+        applyEffectiveVolume()
     }
 
     override func setVolume(volume: Float) {
@@ -1719,8 +1738,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         stateLock.unlock()
         switch activeBackend {
         case .avPlayer:
-            guard let item = playerRef?.currentItem else { return true }
-            if let range = item.seekableTimeRanges.last?.timeRangeValue {
+            guard let item = playerRef?.currentItem else { return false }
+            if let range = item.seekableTimeRanges.last?.timeRangeValue,
+               range.start.isNumeric, range.duration.isNumeric, range.duration.seconds > 0 {
                 let liveEdge = CMTimeAdd(range.start, range.duration)
                 let target = CMTimeSubtract(liveEdge, CMTime(seconds: 1.5, preferredTimescale: 1000))
                 let clamped = CMTimeMaximum(range.start, target)
@@ -1729,8 +1749,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             }
             if let dur = durationMs()?.int64Value, dur > 0 {
                 seekTo(positionMs: max(0, dur - 1500))
+                return true
             }
-            return true
+            return false
         case .mpv:
             #if canImport(Libmpv) || canImport(MPVKit)
             if let dur = durationMs()?.int64Value, dur > 0 {

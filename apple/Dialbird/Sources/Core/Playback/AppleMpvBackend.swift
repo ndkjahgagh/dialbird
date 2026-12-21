@@ -122,13 +122,18 @@ final class AppleMpvLifecycleCoordinator: @unchecked Sendable {
         return true
     }
 
-    func handleLoadCommandReply(replyGeneration: UInt64) -> (matched: Bool, activeGen: UInt64) {
+    func handleLoadCommandReply(replyGeneration: UInt64, status: Int32 = 0) -> (matched: Bool, activeGen: UInt64) {
         condition.lock()
         defer { condition.unlock() }
         guard state == .active, replyGeneration != 0, replyGeneration == activeOpenGeneration else {
             return (false, activeOpenGeneration)
         }
-        lastRepliedLoadGeneration = replyGeneration
+        if status < 0 {
+            lastRepliedLoadGeneration = 0
+            acceptedOpenGeneration = 0
+        } else {
+            lastRepliedLoadGeneration = replyGeneration
+        }
         return (true, replyGeneration)
     }
 
@@ -579,8 +584,12 @@ extension ApplePlayerSlotHandle {
                 engine?.updateSlotEngineBackend(slotId: slotId, backendName: "libmpv")
                 applyEffectiveVolume()
                 setLoudnessMode(mode: loudnessSnapshot)
-                existingLifecycle.withActiveHandle { handle in
+                let status = existingLifecycle.withActiveHandle { handle in
                     mpvCommand(handle, args: ["loadfile", loadUrl.absoluteString, "replace"], replyUserdata: expectedGeneration)
+                } ?? -1
+                if status < 0 {
+                    handleLoadStatus(status, generation: expectedGeneration, coordinator: existingLifecycle)
+                    return
                 }
                 updateNowPlayingInfo(isPlaying: config.playWhenReady)
                 return
@@ -745,8 +754,12 @@ extension ApplePlayerSlotHandle {
             coordinator: coordinator,
             lifecycleGeneration: lifecycleGeneration
         )
-        coordinator.withActiveHandle { handle in
+        let status = coordinator.withActiveHandle { handle in
             mpvCommand(handle, args: ["loadfile", loadUrl.absoluteString, "replace"], replyUserdata: expectedGeneration)
+        } ?? -1
+        if status < 0 {
+            handleLoadStatus(status, generation: expectedGeneration, coordinator: coordinator)
+            return
         }
         updateNowPlayingInfo(isPlaying: config.playWhenReady)
     }
@@ -922,7 +935,30 @@ extension ApplePlayerSlotHandle {
         }
     }
 
-    func mpvCommand(_ mpv: OpaquePointer, args: [String], replyUserdata: UInt64 = 0) {
+    private func handleLoadStatus(_ status: Int32, generation: UInt64, coordinator: AppleMpvLifecycleCoordinator) {
+        let reply = coordinator.handleLoadCommandReply(replyGeneration: generation, status: status)
+        guard reply.matched, status < 0 else { return }
+        let message = String(cString: mpv_error_string(status))
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self, self.isCurrentGeneration(generation) else { return }
+            self.engine?.emitSlotError(
+                slotId: self.slotId,
+                errorCode: .unavailable,
+                localizedMessage: message,
+                httpStatusCode: nil,
+                transportErrorMessage: nil,
+                isBehindLiveWindow: false,
+                isUnrecognizedFormat: false,
+                isAudioDecoderError: false,
+                isDecoderFailure: false,
+                isCodecResourceExhausted: false,
+                retryAfterHeader: nil
+            )
+        }
+    }
+
+    @discardableResult
+    func mpvCommand(_ mpv: OpaquePointer, args: [String], replyUserdata: UInt64 = 0) -> Int32 {
         var cStrings = args.map { strdup($0) }
         cStrings.append(nil)
         defer {
@@ -931,7 +967,7 @@ extension ApplePlayerSlotHandle {
             }
         }
         var constPtrs = cStrings.map { UnsafePointer($0) }
-        mpv_command_async(mpv, replyUserdata, &constPtrs)
+        return mpv_command_async(mpv, replyUserdata, &constPtrs)
     }
 
     private func startMpvEventLoop(
@@ -965,28 +1001,7 @@ extension ApplePlayerSlotHandle {
                     continue
                 case MPV_EVENT_COMMAND_REPLY:
                     guard event.pointee.reply_userdata != 0 else { break }
-                    let reply = coordinator.handleLoadCommandReply(replyGeneration: event.pointee.reply_userdata)
-                    if reply.matched && event.pointee.error < 0 {
-                        let errCode = event.pointee.error
-                        let msg = String(cString: mpv_error_string(errCode))
-                        let activeGen = reply.activeGen
-                        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                            guard let self, self.isCurrentGeneration(activeGen) else { return }
-                            self.engine?.emitSlotError(
-                                slotId: self.slotId,
-                                errorCode: .unavailable,
-                                localizedMessage: msg,
-                                httpStatusCode: nil,
-                                transportErrorMessage: nil,
-                                isBehindLiveWindow: false,
-                                isUnrecognizedFormat: false,
-                                isAudioDecoderError: false,
-                                isDecoderFailure: false,
-                                isCodecResourceExhausted: false,
-                                retryAfterHeader: nil
-                            )
-                        }
-                    }
+                    self.handleLoadStatus(event.pointee.error, generation: event.pointee.reply_userdata, coordinator: coordinator)
                 case MPV_EVENT_START_FILE:
                     _ = coordinator.handleStartFile()
                 case MPV_EVENT_SEEK:
@@ -1324,7 +1339,7 @@ extension ApplePlayerSlotHandle {
             let isDefault = mpvGetFlag(mpv, "track-list/\(idx)/default")
             let isForced = mpvGetFlag(mpv, "track-list/\(idx)/forced")
             let isHearingImpaired = mpvGetFlag(mpv, "track-list/\(idx)/hearing-impaired")
-            let channels = Int32(max(2, mpvGetInt64(mpv, "track-list/\(idx)/demux-channel-count")))
+            let channels = Int32(clamping: max(0, mpvGetInt64(mpv, "track-list/\(idx)/demux-channel-count")))
             let label = !title.isEmpty ? title : (!lang.isEmpty ? lang.uppercased() : "Track \(idVal)")
             if typeStr == "audio" {
                 audioOpts.append(
