@@ -317,7 +317,7 @@ class WindowsDvrExecutor(
                         // The row can point to one local capture directory. Keep the original
                         // location recoverable if its volume disappeared between sessions.
                         val original = WindowsRecordingStorage.parseLocalDirectoryPath(activeRec.safDocumentUri)
-                        if (original?.parentFile?.isDirectory == false) {
+                        if (original != null && (!original.isDirectory || !original.canRead())) {
                             throw java.io.IOException("Prior recording volume unavailable")
                         }
                         WindowsRecordingStorage.candidateRecordingDirs(activeRec, paths, prefs).firstOrNull()

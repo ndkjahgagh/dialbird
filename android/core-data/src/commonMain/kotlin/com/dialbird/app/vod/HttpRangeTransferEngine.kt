@@ -357,13 +357,12 @@ internal class HttpRangeTransferEngine(
                                         val isPartial = !outcome.resetPartial && resp.code == 206 && effectiveExistingBytes > 0L
                                         val rangeSpec = if (resp.code == 206) parseContentRangeSpec(resp.contentRangeHeader) else null
                                         val rangeTotal = rangeSpec?.totalBytes?.takeIf { it > 0L }
-                                        if (resp.code == 206 && !isPartial && rangeSpec != null && rangeSpec.start != 0L) {
-                                            throw IOException("Unexpected non-zero 206 range start at offset 0 (${rangeSpec.start})")
-                                        }
-                                        if (entry.itemKind == VodDownloadManager.CATCHUP && resp.code == 206 &&
+                                        // Content-Length describes this slice only. A missing, malformed
+                                        // or unknown total cannot prove that a 206 reached the file end.
+                                        if (resp.code == 206 &&
                                             (rangeSpec?.start != effectiveExistingBytes || rangeTotal == null)
                                         ) {
-                                            throw IOException("Unknown archive range")
+                                            throw IOException("Unknown or inconsistent media range")
                                         }
                                         val expectedChunkEndBytes: Long = when {
                                             rangeSpec != null -> (rangeSpec.end + 1L)
@@ -471,7 +470,7 @@ internal class HttpRangeTransferEngine(
                                         val prevCkpt = if (isPartial) readDownloadCheckpoint(fileSystem, ckptPath) else null
                                         val respEtag = resp.etagHeader?.trim().orEmpty().ifEmpty { prevCkpt?.etag.orEmpty() }
                                         val respLm = resp.lastModifiedHeader?.trim().orEmpty().ifEmpty { prevCkpt?.lastModified.orEmpty() }
-                                        val hasResumeValidator = CatchupTransfer.strongTag(respEtag) != null || respLm.isNotEmpty()
+                                        val hasResumeValidator = CatchupTransfer.strongTag(respEtag) != null
                                         if (respEtag.isNotEmpty() || respLm.isNotEmpty() || totalBytes > 0L) {
                                             writeDownloadCheckpoint(
                                                 fileSystem = fileSystem,
@@ -706,7 +705,8 @@ internal class HttpRangeTransferEngine(
                                             )
                                         }
 
-                                        val truncatedStream = (expectedChunkEndBytes > 0L && currentDownloaded < expectedChunkEndBytes) ||
+                                        val truncatedStream = (rangeSpec != null && currentDownloaded != expectedChunkEndBytes) ||
+                                            (expectedChunkEndBytes > 0L && currentDownloaded < expectedChunkEndBytes) ||
                                             (totalBytes > 0L && currentDownloaded < totalBytes && rangeSpec == null)
                                         if (truncatedStream) {
                                             return@use persistProgress(
@@ -1451,8 +1451,9 @@ internal class HttpRangeTransferEngine(
             val savedEtag = saved.etag.trim()
             val savedTag = CatchupTransfer.strongTag(savedEtag)
             val savedLastModified = saved.lastModified.trim()
-            if (savedTag == null && savedLastModified.isEmpty()) return false
-            if (saved.totalBytes > 0L && spec.totalBytes != null && spec.totalBytes != saved.totalBytes) {
+            // Same-size media can be replaced within a timestamp's one-second precision.
+            if (savedTag == null || spec.totalBytes == null) return false
+            if (saved.totalBytes > 0L && spec.totalBytes != saved.totalBytes) {
                 return false
             }
             if (savedEtag.isNotEmpty() && responseEtag?.trim() != savedEtag) return false
@@ -1475,8 +1476,7 @@ internal class HttpRangeTransferEngine(
             if (saved.totalBytes > 0L && saved.totalBytes != total) return false
             if (savedEtag.isNotEmpty() && probeEtag?.trim() != savedEtag) return false
             if (savedLastModified.isNotEmpty() && probeLastModified?.trim() != savedLastModified) return false
-            val strongEtag = savedEtag.length >= 2 && savedEtag.startsWith('"') && savedEtag.endsWith('"')
-            return strongEtag || savedLastModified.isNotEmpty()
+            return CatchupTransfer.strongTag(savedEtag) != null
         }
 
         fun readDownloadCheckpoint(

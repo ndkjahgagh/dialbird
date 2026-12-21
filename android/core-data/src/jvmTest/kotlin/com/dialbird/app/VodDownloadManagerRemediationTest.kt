@@ -456,6 +456,30 @@ class VodDownloadManagerRemediationTest {
     }
 
     @Test
+    fun freshPartialResponseCannotCompleteWithoutProofOfTotalMediaLength() = runTest {
+        val url = "https://cdn.example.org/video.mp4"
+        for (range in listOf("bytes 0-9/*", null, "invalid", "bytes 0-9/10")) {
+            val fs = FakeFileSystem()
+            val dir = "/fresh".toPath().also { fs.createDirectories(it) }
+            val manager = VodDownloadManager(
+                dao = ThreadSafeVodDownloadDao(), downloadsDir = dir, fileSystem = fs,
+                minHostRequestIntervalMs = 0L,
+                streamOpener = { _, _, _, _ ->
+                    HttpBufferedResponse(
+                        source = Buffer().writeUtf8("0123456789"), code = 206, finalUrl = url,
+                        contentLength = 10L, contentRangeHeader = range,
+                    )
+                },
+            )
+            val entry = manager.enqueue("fresh", sourceId = "iptv", itemKind = "iptv_movie", itemId = "1", title = "Movie", streamRef = url)
+            val result = manager.download(entry.downloadId, ResolvedPlaybackRequest(url, "UA"))
+            val complete = range == "bytes 0-9/10"
+            assertEquals(if (complete) VodDownloadEntity.STATUS_COMPLETED else VodDownloadEntity.STATUS_FAILED, result.status, range)
+            assertEquals(complete, fs.exists(entry.localPath.toPath()), range)
+        }
+    }
+
+    @Test
     fun p137StrictHttp206RequiresContentRangeAndCheckpointAndHttp200DeletesStaleCkpt() = runTest {
         val fs = FakeFileSystem()
         val dir = "/p137_206".toPath().also { fs.createDirectories(it) }
@@ -594,7 +618,11 @@ class VodDownloadManagerRemediationTest {
             checkpoint = VodDownloadManager.Companion.VodDownloadCheckpoint(etag = "W/\"same\"", totalBytes = 20L),
         ))
         val lastModified = "Wed, 09 Dec 2026 10:00:00 GMT"
-        assertTrue(VodDownloadManager.validatePartial206Response(
+        assertFalse(VodDownloadManager.validateComplete416Response(
+            existingPartBytes = 20L, probeTotalBytes = 20L, probeEtag = null, probeLastModified = lastModified,
+            checkpoint = VodDownloadManager.Companion.VodDownloadCheckpoint(lastModified = lastModified, totalBytes = 20L),
+        ))
+        assertFalse(VodDownloadManager.validatePartial206Response(
             resumeFromBytes = 10L,
             contentRangeHeader = "bytes 10-19/20",
             responseEtag = null,

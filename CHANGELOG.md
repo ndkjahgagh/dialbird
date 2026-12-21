@@ -20,7 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
-- Offline transfers restart when the server cannot confirm that a partial download belongs to the same file. A server that only returns partial ranges must supply a strong ETag or Last-Modified value for the app to join them.
+- Offline transfers restart when the server cannot confirm that a partial download belongs to the same file. Partial responses must identify the full file size. A server that only returns partial ranges must supply a strong ETag for the app to join them.
 
 ## [3.6.3] - 2026-12-21 (`versionCode 363`)
 

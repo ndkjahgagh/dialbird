@@ -381,8 +381,13 @@ class V343DvrSchedulerRecoveryTest {
             channelId = "gone", detailCode = RecordingDetailCodes.INTERRUPTED_RESUMED)
         val detached = missing.copy(id = "detached", channelId = "gone-local",
             safDocumentUri = File(paths.rootDir, "detached-disk/detached").toURI().toString())
+        val mountPoint = File(paths.rootDir, "empty-mount").apply { mkdirs() }
+        val unmounted = missing.copy(id = "unmounted", channelId = "gone-usb",
+            safDocumentUri = File(mountPoint, "unmounted").toURI().toString())
         val nas = missing.copy(id = "nas", channelId = "gone-nas", smbRelativePath = "prior.ts")
-        for ((row, expected) in listOf(missing to Recording.FAILED, detached to Recording.PARTIAL, nas to Recording.PARTIAL)) {
+        for ((row, expected) in listOf(
+            missing to Recording.FAILED, detached to Recording.PARTIAL, unmounted to Recording.PARTIAL, nas to Recording.PARTIAL,
+        )) {
             dao.upsert(row)
             val result = executor.executeRecording(row.id, showToast = false, scheduler = scheduler, dbOverride = db)
             assertEquals(expected, result.finalStatus)

@@ -124,8 +124,10 @@ object DesktopRecordingRecovery {
         val root = recordedDir?.parentFile ?: WindowsRecordingStorage.parseLocalDirectoryPath(
             prefs.getString(Recording.PREF_DVR_SAF_TREE_URI),
         ) ?: paths.recordingsDir
+        // A removable filesystem can leave a readable empty mount point behind.
+        // When a specific capture directory was recorded, inspect that directory.
         val localResult = if (root.isDirectory && root.canRead() &&
-            (recordedDir == null || !recordedDir.exists() || recordedDir.canRead())
+            (recordedDir == null || (recordedDir.isDirectory && recordedDir.canRead()))
         ) MediaCheck.ABSENT else MediaCheck.UNKNOWN
         val rel = rec.smbRelativePath?.takeIf { it.isNotBlank() } ?: return localResult
         val smbCfg = runCatching { smbConfigProvider() }.getOrNull() ?: return MediaCheck.UNKNOWN
