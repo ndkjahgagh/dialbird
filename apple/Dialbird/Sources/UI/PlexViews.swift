@@ -1293,7 +1293,7 @@ struct PlexDetailSheet: View {
                                     activeSeasonTitle = nil
                                     selectedAudioId = nil
                                     selectedSubId = nil
-                                    initializedTargetKey = \"\"
+                                    initializedTargetKey = ""
                                     automaticSubtitleTarget = nil
                                     model.loadPlexChildren(ratingKey: item.ratingKey)
                                 } label: {
@@ -1314,7 +1314,7 @@ struct PlexDetailSheet: View {
                                         activeSeasonTitle = child.title
                                         selectedAudioId = nil
                                         selectedSubId = nil
-                                        initializedTargetKey = \"\"
+                                        initializedTargetKey = ""
                                         automaticSubtitleTarget = nil
                                         model.loadPlexChildren(ratingKey: child.ratingKey)
                                     } else {
@@ -1385,7 +1385,7 @@ struct PlexDetailSheet: View {
                 activeSeasonTitle = nil
                 selectedAudioId = nil
                 selectedSubId = nil
-                initializedTargetKey = \"\"
+                initializedTargetKey = ""
                 automaticSubtitleTarget = nil
             }
             .onChange(of: playableTarget?.ratingKey) { _, _ in
