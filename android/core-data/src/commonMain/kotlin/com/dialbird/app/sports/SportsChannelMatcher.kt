@@ -343,7 +343,7 @@ class SportsChannelMatcher(
             if (ch.channelId in candById) continue
             if (!index.queryProgramsOnDemand) {
                 val cachedProgs = index.getPrograms(ch)
-                if (epgStatusForChannel(cachedProgs, game.startTs, eventTitle, epgMatchupPairs) == "confirmed") {
+                if (epgStatusForChannel(cachedProgs, game.startTs, eventTitle, epgMatchupPairs, game.league) == "confirmed") {
                     candById[ch.channelId] = ch
                 }
             } else {
@@ -400,7 +400,7 @@ class SportsChannelMatcher(
 
         val isCollegeLeague = league.trim().lowercase() in COLLEGE_LEAGUES
         for (ch in candById.values) {
-            val epgState = epgStatusForChannel(programsFor(ch), game.startTs, eventTitle, epgMatchupPairs, isCollegeLeague)
+            val epgState = epgStatusForChannel(programsFor(ch), game.startTs, eventTitle, epgMatchupPairs, league)
             var confidence: String? = null
             var rankTier = 99
             var badge = ""
@@ -616,7 +616,7 @@ class SportsChannelMatcher(
                     programsFor(peer)
                 }
                 resolvedPeerPrograms[peer.channelId] = peerProgs
-                val peerEpg = epgStatusForChannel(peerProgs, game.startTs, eventTitle, epgMatchupPairs)
+                val peerEpg = epgStatusForChannel(peerProgs, game.startTs, eventTitle, epgMatchupPairs, league)
                 if (peerEpg == "contradicted") continue
                 seenAltKeys.add(pKey)
                 val baseFeed = baseScored.feed
@@ -678,6 +678,7 @@ class SportsChannelMatcher(
                 val progs = chProgs.filter { it.endEpochSec > winStart && it.startEpochSec < winEnd }
                 val hit = progs.firstOrNull { prog ->
                     StreamUrlResolver.isCatchupAvailable(ch, prog, nowSec) &&
+                    !hasConflictingSportOrGender(" ${prog.normBlob} ", league) &&
                         matchesEvent(" ${prog.normBlob} ", eventTitle, epgMatchupPairs, isCollegeLeague)
                 }
                 if (hit != null) {
@@ -751,6 +752,7 @@ class SportsChannelMatcher(
                 if (delta > 6L * 86_400L) continue
             }
             val padded = " ${rep.normBlob} "
+            if (hasConflictingSportOrGender(padded, game.league)) continue
             val teamMatch = if (homePadded.isNotEmpty() && awayPadded.isNotEmpty()) {
                 homePadded.any { containsTeamToken(padded, it, isCollegeLeague) } &&
                     awayPadded.any { containsTeamToken(padded, it, isCollegeLeague) }
@@ -820,15 +822,16 @@ class SportsChannelMatcher(
         gameStartTs: Long,
         eventTitle: String?,
         matchupPairs: Pair<List<String>, List<String>>,
-        isCollegeLeague: Boolean = false,
+        league: String,
     ): String {
+        val isCollegeLeague = league.trim().lowercase() in COLLEGE_LEAGUES
         if (gameStartTs <= 0L || progs.isEmpty()) return "blank"
         val winStart = gameStartTs - 1800L
         val winEnd = gameStartTs + 12_600L
         val overlapping = progs.filter { it.endEpochSec > winStart && it.startEpochSec < winEnd }
         if (overlapping.isEmpty()) return "blank"
 
-        if (overlapping.any { matchesEvent(" ${it.normBlob} ", eventTitle, matchupPairs, isCollegeLeague) }) return "confirmed"
+        if (overlapping.any { !hasConflictingSportOrGender(" ${it.normBlob} ", league) && matchesEvent(" ${it.normBlob} ", eventTitle, matchupPairs, isCollegeLeague) }) return "confirmed"
         val startWinStart = gameStartTs - 600L
         val startWinEnd = gameStartTs + 2400L
         for (p in overlapping) {

@@ -130,6 +130,12 @@ class PlexTranscodeDownloader(
         val normalizedDir = downloadsDir.normalized()
         // Controlled transcode streams request container=mpegts, so persist as .ts.
         val existing = dao.getById(cleanId)
+        if (existing != null) {
+            require(existing.profileId == profileId.ifBlank { UserProfileEntity.DEFAULT_ID } &&
+                existing.itemId == item.ratingKey && existing.itemKind == itemKind &&
+                existing.plexServerMachineId == plexServerMachineId && existing.plexUserUuid == plexUserUuid &&
+                existing.downloadMode == mode.name) { "A different Plex download owns this file" }
+        }
         val existingPath = existing?.let {
             OfflineSidecarFetcher.rebasePathIntoDir(
                 rawPath = it.localPath,
@@ -138,6 +144,8 @@ class PlexTranscodeDownloader(
                 checkPartSuffix = true,
             )
         }
+        if (existing != null && existing.status == VodDownloadEntity.STATUS_COMPLETED &&
+            existingPath != null && fileSystem.exists(existingPath)) return existing
         val desiredTargetPath = resolveSafeTargetPath(cleanId, title, "ts")
         // M26: Reuse existing non-completed .ts targetPath on title rename so .part/.ckpt are never orphaned.
         val targetPath = if (existing != null &&
@@ -214,7 +222,7 @@ class PlexTranscodeDownloader(
             title = title,
             subtitle = resolvedSubtitle,
             posterUrl = safePoster,
-            streamRef = existing?.streamRef.orEmpty(),
+            streamRef = "",
             localPath = targetPath.toString(),
             bytesDownloaded = partSize,
             totalBytes = existing?.totalBytes ?: -1L,
@@ -856,6 +864,9 @@ class PlexTranscodeDownloader(
                 for (keyUri in nextParsed.keyUris) {
                     validatePlaylistOrSegmentUrl(keyUri, cleanBase, allowPrivateLan)
                 }
+                if (nextParsed.segmentUris.size < completedCount || (0 until completedCount).any { index ->
+                        nextParsed.segmentUris[index] != parsedPlaylist.segmentUris[index]
+                    }) throw IOException("Plex changed the downloaded segment sequence")
                 val grew = nextParsed.segmentUris.size > parsedPlaylist.segmentUris.size ||
                     (nextParsed.hasEndList && !parsedPlaylist.hasEndList)
                 parsedPlaylist = nextParsed
@@ -1473,6 +1484,10 @@ class PlexTranscodeDownloader(
                         totalWritten += read
                         onProgressBytes(totalWritten)
                     }
+                }
+                val received = totalWritten - currentDownloaded
+                if (received <= 0L || (resp.contentLength >= 0L && received != resp.contentLength)) {
+                    throw IOException("Empty or incomplete Plex media segment")
                 }
             } finally {
                 synchronized(lock) {

@@ -111,6 +111,7 @@ internal class SlicedUiStateHolder(initial: MainUiState) {
     private fun catalogChanged(a: MainUiState, b: MainUiState): Boolean =
         a.sources !== b.sources ||
             a.visibleChannels !== b.visibleChannels ||
+            a.catalogRevision != b.catalogRevision ||
             a.allEnabledChannels !== b.allEnabledChannels ||
             a.buckets !== b.buckets ||
             a.selectedBucket != b.selectedBucket ||
@@ -149,6 +150,7 @@ internal class SlicedUiStateHolder(initial: MainUiState) {
             a.epgRevision != b.epgRevision ||
             a.epgSummaryEpochSec != b.epgSummaryEpochSec ||
             a.replayWindowProgramsByChannelId !== b.replayWindowProgramsByChannelId ||
+            a.liveNowSearchResults !== b.liveNowSearchResults ||
             a.epgSearchResults !== b.epgSearchResults ||
             a.guideSearchQuery != b.guideSearchQuery ||
             a.tvGuideGridMode != b.tvGuideGridMode ||

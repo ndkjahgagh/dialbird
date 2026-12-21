@@ -83,7 +83,7 @@ internal class ProviderDiagnostics(
                     headers = StreamUrlResolver.safeCustomHeadersForUrl(url, credentials),
                     allowPrivateLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, credentials),
                 ).use { it.source.readUtf8LineStrict(1024L).removePrefix("\uFEFF").trim() }
-                if (header.substringBefore(' ').equals("#EXTM3U", true)) {
+                if (header.takeWhile { !it.isWhitespace() }.equals("#EXTM3U", true)) {
                     ProviderCheckStatus.PLAYLIST
                 } else ProviderCheckStatus.FAILED
             }

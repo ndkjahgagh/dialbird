@@ -25,7 +25,7 @@ internal class CompositeJobRegistry {
 
     // H35: Prevent uncaught exceptions in background store jobs on SupervisorJob scopes from terminating the process.
     private val defaultExceptionHandler = CoroutineExceptionHandler { _, throwable ->
-        println("DialbirdStore background coroutine error: ${throwable::class.simpleName}: ${throwable.message}")
+        println("DialbirdStore background coroutine error: ${throwable::class.simpleName}")
     }
 
     private fun withDefaultHandler(context: CoroutineContext): CoroutineContext =

@@ -88,7 +88,7 @@ class VodMetadataEnricher(
                 // Non-JSON / truncated proxy error page is transient — never poison the 24h negative cache.
                 return cached
             }
-            var results = searchObj["results"] as? JsonArray
+            var results = searchObj["results"] as? JsonArray ?: return cached
             var fallbackTransientFailure = false
             // Clean fallback: if year-constrained search yields no results, retry without year constraint once.
             if (results.isNullOrEmpty() && yearParam.isNotEmpty()) {
@@ -111,7 +111,7 @@ class VodMetadataEnricher(
                         if (fbObj == null) {
                             fallbackTransientFailure = true
                         } else {
-                            val fbResults = fbObj["results"] as? JsonArray
+                            val fbResults = fbObj["results"] as? JsonArray ?: return cached
                             if (!fbResults.isNullOrEmpty()) {
                                 searchObj = fbObj
                                 results = fbResults
@@ -123,7 +123,7 @@ class VodMetadataEnricher(
             val top = results?.firstOrNull() as? JsonObject
             val tmdbId = (top?.get("id") as? JsonPrimitive)?.intOrNull
             if (top == null || tmdbId == null) {
-                if (fallbackTransientFailure) {
+                if (fallbackTransientFailure || results.isNotEmpty()) {
                     return cached
                 }
                 recordNegativeCache(cacheKey, cleanTitle, cleanYear, nowSec)
@@ -406,7 +406,8 @@ class VodMetadataEnricher(
         private fun parseCreditsOrNull(rawJson: String): Pair<List<String>, List<String>>? {
             val obj = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
                 ?: return null
-            val cast = (obj["cast"] as? JsonArray)
+            if (obj["cast"] !is JsonArray || obj["crew"] !is JsonArray) return null
+        val cast = (obj["cast"] as? JsonArray)
                 ?.mapNotNull { el ->
                     val c = el as? JsonObject ?: return@mapNotNull null
                     val name = (c["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()

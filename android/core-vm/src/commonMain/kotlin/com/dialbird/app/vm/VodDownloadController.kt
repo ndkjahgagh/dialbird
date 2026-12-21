@@ -659,7 +659,7 @@ class VodDownloadController(
         val itemKind = if (isEpisode) "plex_episode" else "plex_movie"
         val resolvedMachineId = serverMachineId.ifBlank { st.plex.serverMachineId }
         val resolvedUserUuid = plexUserUuid.ifBlank { st.plex.activeHomeUserUuid }
-        val downloadId = buildScopedPlexDownloadId(
+        val baseDownloadId = buildScopedPlexDownloadId(
             profileId = profileId,
             serverMachineId = resolvedMachineId,
             plexUserUuid = resolvedUserUuid,
@@ -700,6 +700,11 @@ class VodDownloadController(
                 "/video/:/transcode/universal/start" in resolvedRequest.url ||
                 resolvedRequest.url.contains(".m3u8", ignoreCase = true))
 
+        // An independent row keeps the playable original and all other qualities
+        // available across quota failure, cancellation, app restart and retry.
+        val downloadId = if (useHlsTranscoder) {
+            VodDownloadManager.iptvIdentityKey(profileId, baseDownloadId, "plex_hls", mode.name)
+        } else baseDownloadId
         val streamRef = resolvedRequest?.url ?: item.primaryPart?.key.orEmpty()
 
         val dlDirPath = platform.downloadsDirPath()?.trim()?.takeIf { it.isNotEmpty() }?.toPath()
@@ -1104,11 +1109,7 @@ class VodDownloadController(
                     return@startDownloadJob
                 }
                 val isPlexTranscode = existing.sourceId == "plex" &&
-                    mode != PlexDownloadMode.ORIGINAL &&
-                    resolvedRequest == null &&
-                    (existing.streamRef.isBlank() ||
-                        "/video/:/transcode/universal/start" in existing.streamRef ||
-                        existing.streamRef.contains(".m3u8", ignoreCase = true))
+                    mode != PlexDownloadMode.ORIGINAL && resolvedRequest == null
                 val done = if (existing.itemKind == VodDownloadManager.CATCHUP) {
                     transferArchive(manager, existing)
                 } else if (isPlexTranscode) {
@@ -1179,7 +1180,7 @@ class VodDownloadController(
                         val effectiveReq = resolvedRequest ?: withContext(ioDispatcher) {
                             runSuspendCatching { iptvResumeRequestResolver?.invoke(existing) }.getOrNull()
                         }
-                        if (effectiveReq == null && existing.streamRef.isBlank()) {
+                        if (effectiveReq == null && (existing.streamRef.isBlank() || iptvResumeRequestResolver != null)) {
                             val msg = "Open the title in On Demand to resume this download"
                             withContext(ioDispatcher) {
                                 db.vodDownloadDao().updateProgress(
@@ -1507,7 +1508,8 @@ class VodDownloadController(
             running.values.forEach { it.join() }
             // Cancellation between enqueue and engine startup has no engine
             // checkpoint. Mark only those owned rows that still need pausing.
-            for (row in db.vodDownloadDao().getAll()) {
+            val rows = runSuspendCatching { db.vodDownloadDao().getAll() }.getOrElse { return@launch }
+            for (row in rows) {
                 val key = row.iptvTransfer()?.key ?: row.downloadId
                 if (key !in running || activeJobs[key] != null) continue
                 if (row.status != VodDownloadEntity.STATUS_QUEUED &&

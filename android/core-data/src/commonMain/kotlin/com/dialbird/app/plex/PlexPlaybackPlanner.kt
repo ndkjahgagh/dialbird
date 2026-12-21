@@ -512,6 +512,7 @@ class PlexPlaybackPlanner(
                     .ifBlank { decision.transcodeDecisionText },
             )
         }
+        if (decision.generalDecisionCode >= 2000) throw IOException("Plex declined this playback request")
         val queryToken = if (includeTokenInQuery) token else ""
         val startUrl = PlexClient.buildTranscodeStartUrl(
             deviceCapabilities = deviceCapabilities,
@@ -662,6 +663,7 @@ class PlexPlaybackPlanner(
                 includeTokenInQuery = includeTokenInQuery,
             ) ?: throw IOException("Plex transcode /decision returned no response after subtitle fallback")
         }
+        if (decision.generalDecisionCode >= 2000) throw IOException("Plex declined this playback request")
         val queryToken = if (includeTokenInQuery) token else ""
         val startUrl = PlexClient.buildTranscodeStartUrl(
             deviceCapabilities = deviceCapabilities,

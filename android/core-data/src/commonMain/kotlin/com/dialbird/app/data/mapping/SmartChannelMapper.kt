@@ -1197,7 +1197,10 @@ object SmartChannelMapper {
             cs = inferLocalCallSign(title, rawGroup, marketMatcher)
         }
         if (cs.isNotEmpty() && isAffiliateEligibleBucket) {
-            return "cs:$cs" to ""
+            val digital = CALL_SIGN_RE.findAll(title.uppercase()).firstOrNull {
+                it.groupValues[1] == cs && it.value.substringAfterLast("-D", "").toIntOrNull() != null
+            }?.value?.substringAfterLast("-D")
+            return (if (digital == null) "cs:$cs" else "cs:$cs-D$digital") to ""
         }
 
         var cleaned = LINEAR_PREFIX_RE.replace(normalizeProviderText(title).uppercase(), "")
@@ -1877,6 +1880,7 @@ object SmartChannelMapper {
         clean = COPY_PREFIX_RE.replace(clean, "")
         clean = COPY_BRACKET_RE.replace(clean, " ")
         clean = COPY_NOISE_WORD_RE.replace(clean, " ")
+        clean = TIMESHIFT_PLUS_RE.replace(clean, " PLUS$1 ").replace("+", " PLUS ")
         clean = UnicodeTextUtils.replaceNonAlnumWithSpace(clean.lowercase()).trim()
         val alnumCount = clean.count { it.isLetterOrDigit() }
         return if (clean.any(Char::isLetter) && alnumCount >= 2) clean else ""
@@ -1909,6 +1913,9 @@ object SmartChannelMapper {
         for (cand in filtered) {
             val isExact = cand.canonicalKey.isNotEmpty() && cand.canonicalKey == target.canonicalKey
             val sameSrc = cand.sourceId == target.sourceId
+            // A base feed and its + subscription or time-shift variant are not interchangeable.
+            if (!isExact && ("plus" in targetCopyKey.split(' ')) !=
+                ("plus" in normalizeCopyFallbackKey(cand.title).split(' '))) continue
             val isCopy = !isExact && targetCopyKey.isNotEmpty() && normalizeCopyFallbackKey(cand.title) == targetCopyKey
             val isNet = !isExact && !isCopy &&
                 target.secondaryNetworkKey.isNotEmpty() &&
