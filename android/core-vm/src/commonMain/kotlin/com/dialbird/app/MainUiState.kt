@@ -534,6 +534,8 @@ data class SmbDvrUiState(
     val testResultOk: Boolean? = null,
     val domain: String = "",
     val allowUnencryptedSmb2Fallback: Boolean = false,
+    // Advances after persistence even if only the concealed password changed.
+    val saveRevision: Long = 0L,
 )
 
 data class JellyfinUiState(

@@ -33,6 +33,7 @@ internal class SmbDvrDelegate(
         testResultMessage: String? = null,
         testResultOk: Boolean? = null,
     ): SmbDvrUiState = SmbDvrUiState(
+        saveRevision = ctx.ui.value.smbDvr.saveRevision,
         enabled = cfg.enabled,
         host = cfg.host,
         share = cfg.share,
@@ -150,7 +151,7 @@ internal class SmbDvrDelegate(
                 .onSuccess { nextCfg ->
                     withContext(ctx.mainImmediate) {
                         ctx.ui.update {
-                            it.copy(smbDvr = smbConfigToUiState(nextCfg, testing = false, testResultMessage = null, testResultOk = null))
+                            it.copy(smbDvr = smbConfigToUiState(nextCfg).copy(saveRevision = it.smbDvr.saveRevision + 1))
                         }
                     }
                 }
@@ -362,7 +363,7 @@ internal class SmbDvrDelegate(
         }
         withContext(ctx.mainImmediate) {
             ctx.ui.update {
-                it.copy(smbDvr = smbConfigToUiState(nextCfg, testing = false, testResultMessage = null, testResultOk = null))
+                it.copy(smbDvr = smbConfigToUiState(nextCfg).copy(saveRevision = it.smbDvr.saveRevision + 1))
             }
         }
         return ctx.str(VmStringKey.SETTINGS_SMB_SAVED_TOAST)

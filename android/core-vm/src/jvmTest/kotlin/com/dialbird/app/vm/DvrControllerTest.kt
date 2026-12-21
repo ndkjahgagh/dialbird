@@ -502,6 +502,21 @@ class DvrControllerTest {
     }
 
     @Test
+    fun passwordReplacementPublishesANewSaveEvenWhenTheVisibleFieldsAreIdentical() = runTest(dispatcher) {
+        val e = env()
+        fun save(password: String) {
+            e.c.saveSmbDvrConfig(true, "192.168.1.10", "Media", "", "u", password, false)
+        }
+        save("before")
+        runCurrent()
+        val original = e.ui.value.smbDvr
+        save("after")
+        runCurrent()
+        assertEquals("after", e.secrets.cfg.password)
+        assertEquals(original.copy(saveRevision = original.saveRevision + 1), e.ui.value.smbDvr)
+    }
+
+    @Test
     fun saveSmbKeepsExistingPasswordForSameEndpoint() = runTest(dispatcher) {
         val existing = SmbDvrConfig(enabled = true, host = "192.168.1.10", share = "Media", username = "u", password = "secret")
         val e = env(secrets = FakeSecrets(existing))

@@ -249,7 +249,6 @@ internal fun SmbDvrConfigDialog(
                                 s.testResultOk == null &&
                                 (!passwordModified || s.hasPassword == passwordSnapshot.isNotEmpty())
 
-                        val alreadyMatchesPrior = matchesTarget(priorState) && !passwordModified
                         saving = true
                         localError = null
                         scope.launch {
@@ -278,7 +277,7 @@ internal fun SmbDvrConfigDialog(
                                         val isError = current.testResultOk == false &&
                                             !current.testResultMessage.isNullOrBlank() &&
                                             current != priorState
-                                        val isSaved = matchesTarget(current) && (current != priorState || alreadyMatchesPrior)
+                                        val isSaved = matchesTarget(current) && current.saveRevision > priorState.saveRevision
                                         isError || isSaved
                                     }
                                 }
@@ -287,9 +286,6 @@ internal fun SmbDvrConfigDialog(
                                         localError = outcome.testResultMessage?.takeIf { it.isNotBlank() } ?: errSaveFailed
                                     }
                                     outcome != null && matchesTarget(outcome) -> {
-                                        onDismiss()
-                                    }
-                                    alreadyMatchesPrior && latestSmbState.testResultOk != false -> {
                                         onDismiss()
                                     }
                                     else -> {
