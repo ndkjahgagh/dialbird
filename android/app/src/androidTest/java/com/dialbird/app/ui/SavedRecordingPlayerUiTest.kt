@@ -74,16 +74,23 @@ class SavedRecordingPlayerUiTest {
                 EnabledAppModules(iptvLive = true, sportsHub = true, dvrRecordings = true),
                 configured = true,
             )
+            var activeModel: MainViewModel? = null
             compose.setTvContent {
                 val model = viewModel<MainViewModel>()
+                activeModel = model
                 LaunchedEffect(model) {
                     model.configureDeviceFormFactor(isTv = true, pipSupported = false)
                     model.finishOnboarding()
-                    model.selectSection(NavSection.RECORDINGS)
                 }
                 DialbirdRootApp(viewModel = model)
             }
 
+            // Startup can still choose the initial section after finishing onboarding.
+            // Navigate through the real store only once startup navigation has settled.
+            compose.waitUntil(timeoutMillis = 10_000) {
+                activeModel?.let { it.uiState.value.onboardingCompleted && !it.store.isBackgroundInitActive } == true
+            }
+            compose.runOnUiThread { requireNotNull(activeModel).selectSection(NavSection.RECORDINGS) }
             compose.waitUntil(timeoutMillis = 10_000) {
                 compose.onAllNodesWithText(uniqueTitle, substring = true)
                     .fetchSemanticsNodes().isNotEmpty()

@@ -305,12 +305,14 @@ class Phase0aTvComposeTest {
         // Verify D-pad chain from UA preset chip -> User-Agent Override -> EPG Offset / Save
         compose.onNode(hasText("Global Default") and hasClickAction() and inEditorDialog).performScrollTo().requestFocus()
         compose.waitForIdle()
-        pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
-        compose.waitUntil(timeoutMillis = 2_000L) {
-            val cur = focusedText()
-            cur.contains("TiviMate/4.7.0") || cur.contains("User-Agent Override")
+        // A platform dialog measures against its own window. In portrait the
+        // preset FlowRow may wrap. Traverse only actual preset rows, once each.
+        val visitedPresets = mutableSetOf<String>()
+        val labels = com.dialbird.app.data.config.UserAgentPresets.PRESETS.map { it.label }
+        var afterPresetDown = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        while (afterPresetDown in labels && visitedPresets.add(afterPresetDown)) {
+            afterPresetDown = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
         }
-        val afterPresetDown = focusedText()
         assertTrue(
             "Expected focus on User-Agent Override field, got: $afterPresetDown",
             afterPresetDown.contains("TiviMate/4.7.0") || afterPresetDown.contains("User-Agent Override"),
