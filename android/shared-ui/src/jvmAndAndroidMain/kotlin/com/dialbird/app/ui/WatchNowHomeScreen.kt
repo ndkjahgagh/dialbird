@@ -18,12 +18,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -39,37 +37,25 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import coil3.ImageLoader
-import coil3.compose.AsyncImage
 import com.dialbird.app.ContinueWatchingSource
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.ParentalGate
-import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.config.VodWatchlistItem
 import com.dialbird.app.i18n.DialbirdStringMappers
-import com.dialbird.app.jellyfin.JellyfinClient
-import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.sports.ChannelDirectoryPolicy
-import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
-import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
@@ -80,7 +66,6 @@ import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.rememberEpgNowBucketSecState
-import com.dialbird.app.ui.vod.JellyfinPosterCard
 import com.dialbird.app.ui.vod.PlexPosterCard
 import com.dialbird.app.ui.vod.PlexShelfKind
 import com.dialbird.app.ui.vod.VodPosterCardBase
@@ -309,7 +294,6 @@ fun WatchNowHomeScreen(
     val featuredChannel = if (showIptv && plexResume == null && resume == null && localResume == null) {
         favorites.firstOrNull()
     } else null
-    val hasHero = plexResume != null || resume != null || localResume != null || featuredChannel != null
     val hasEnabledSource = showIptv && state.sources.any { it.enabled }
 
     val artworkHost = rememberPlatformArtworkHost()
@@ -419,6 +403,7 @@ fun WatchNowHomeScreen(
         state.sources.filter { it.enabled && it.lastSyncError.isNotBlank() }
     }
     val topGames = remember(state.games) { state.games.take(10) }
+    val plexHistory = remember(plexShelves) { plexShelves.filter { it.kind == PlexShelfKind.HISTORY } }
     val topRecordings = remember(state.recordings, state.trashedRecordingIds) {
         state.recordings
             .filterNot { it.id in state.trashedRecordingIds }
@@ -453,17 +438,12 @@ fun WatchNowHomeScreen(
         canShowVod,
         smartContinueItems,
         activeWatchlist,
-        hasHero,
         showPlex,
         state.plex.isConfigured,
         plexShelves,
         plexDownloads,
         showSports,
         state.games,
-        showDvr,
-        state.recordings,
-        jellyfinItems,
-        otherProgress,
     ) {
         if (state.simpleTvMode) {
             when {
@@ -476,16 +456,11 @@ fun WatchNowHomeScreen(
         } else {
             when {
                 newHomeHasEntry -> null // The redesigned hero or first row owns the entry requester.
-                hasHero -> "hero"
                 showPlex && !state.plex.isConfigured -> "home_plex_setup"
-                plexShelves.isNotEmpty() -> plexShelves.first().let { it.cardKey(it.items.first()) }
+                plexHistory.isNotEmpty() -> plexHistory.first().let { it.cardKey(it.items.first()) }
                 showPlex && plexDownloads.isNotEmpty() -> "plex_dl:${plexDownloads.first().downloadId}"
                 showIptv -> "guide"
                 showSports && state.games.isNotEmpty() -> "sports_nav"
-                showDvr && state.recordings.isNotEmpty() -> "rec_nav"
-                smartContinueItems.isNotEmpty() -> "ucw:${smartContinueItems.first().key}"
-                jellyfinItems.isNotEmpty() -> "jellyfin:${jellyfinItems.first().id}"
-                otherProgress.isNotEmpty() -> "progress:${otherProgress.first().itemKey}"
                 activeWatchlist.isNotEmpty() -> "wl:${activeWatchlist.first().itemKey}"
                 else -> null
             }
@@ -694,78 +669,6 @@ fun WatchNowHomeScreen(
                     )
                 }
             }
-        } else if (hasHero) {
-            item(key = "home_featured") {
-                val featuredPrograms = featuredChannel?.let { state.epgByChannelId[it.channelId].orEmpty() }.orEmpty()
-                val featuredProgram by remember(featuredChannel?.channelId, featuredPrograms, nowSecState) {
-                    derivedStateOf {
-                        if (featuredChannel == null) null
-                        else EpgSelectionPolicy.selectCurrentAndNext(featuredPrograms, nowSecState.value).first
-                    }
-                }
-                val hasResume = plexResume != null || resume != null || localResume != null
-                val heroBackdrop = remember(plexResume, state.plex.activeBaseUrl, resume, server, jfImageLoader) {
-                    when {
-                        plexResume != null && state.plex.activeBaseUrl.isNotBlank() -> {
-                            val artPath = plexResume.art.ifBlank { plexResume.grandparentArt }.ifBlank { plexResume.thumb }
-                            if (artPath.isNotBlank()) {
-                                PlexClient.buildImageUrl(
-                                    baseUrl = state.plex.activeBaseUrl,
-                                    thumbOrArtPath = artPath,
-                                    token = "",
-                                    maxWidth = 960,
-                                    maxHeight = 540,
-                                )
-                            } else ""
-                        }
-                        resume != null && jfImageLoader != null && resume.backdropImageTag.isNotBlank() -> {
-                            JellyfinClient.buildItemImageUrl(
-                                serverUrl = server,
-                                itemId = resume.id,
-                                imageType = "Backdrop",
-                                tag = resume.backdropImageTag,
-                                maxWidth = 720,
-                            )
-                        }
-                        else -> ""
-                    }
-                }
-                val heroImageLoader = if (plexResume != null) defaultImageLoader else jfImageLoader
-                val episode = plexResume?.episodeCaption()
-                CinemaHomeHero(
-                    title = episode?.title ?: plexResume?.title ?: resume?.name ?: localResume?.title
-                        ?: featuredProgram?.title?.ifBlank { featuredChannel?.title.orEmpty() }
-                        ?: featuredChannel?.title.orEmpty(),
-                    subtitle = when {
-                        episode != null && episode.subtitle.isNotBlank() -> episode.subtitle
-                        plexResume != null -> plexResume.grandparentTitle.ifBlank {
-                            stringResource(Res.string.home_plex_continue_watching)
-                        }
-                        resume != null || localResume != null ->
-                            resume?.seriesName?.takeIf { it.isNotBlank() } ?: stringResource(Res.string.vod_continue_watching)
-                        else -> featuredChannel?.title.orEmpty()
-                    },
-                    actionLabel = stringResource(
-                        when {
-                            !hasResume && featuredChannel != null -> Res.string.guide_watch_live
-                            plexResume != null && !plexResume.hasResumePosition(state.watchedThresholdPercent) -> Res.string.common_play
-                            else -> Res.string.common_resume
-                        },
-                    ),
-                    backdropUrl = heroBackdrop,
-                    channel = if (hasResume) null else featuredChannel,
-                    imageLoader = heroImageLoader,
-                    modifier = Modifier.assignEntryFocusIfFirst("hero"),
-                    onClick = {
-                        when {
-                            plexResume != null -> viewModel.openPlexPlayback(plexResume)
-                            resume != null -> viewModel.openJellyfinPlayback(resume)
-                            localResume != null -> viewModel.openContinueWatchingItem(localResume)
-                            featuredChannel != null -> viewModel.openChannelInSinglePlayer(featuredChannel)
-                        }
-                    },
-                )
-            }
         }
 
         // Plex Shelves (when Plex module enabled)
@@ -794,7 +697,7 @@ fun WatchNowHomeScreen(
                     }
                 }
             }
-            items(if (reimagined) plexShelves.filter { it.kind == PlexShelfKind.HISTORY } else plexShelves,
+            items(plexHistory,
                 key = { "home_${it.kind.key}" }) { shelf ->
                 val headingRes = when (shelf.kind) {
                     PlexShelfKind.CONTINUE -> Res.string.home_plex_continue_watching
@@ -894,7 +797,7 @@ fun WatchNowHomeScreen(
         }
 
         // IPTV Live Shelves (strictly gated by enabledModules.iptvLive)
-        if (showIptv && (!reimagined || available.isEmpty())) {
+        if (showIptv && available.isEmpty()) {
             item(key = "home_live_heading") {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 4.dp),
@@ -908,106 +811,47 @@ fun WatchNowHomeScreen(
                         style = MaterialTheme.typography.titleLarge,
                     )
                     DialbirdActionPill(
-                        label = stringResource(if (hasEnabledSource || live.isNotEmpty()) Res.string.nav_tv_guide else Res.string.guide_add_source),
+                        label = stringResource(if (hasEnabledSource) Res.string.nav_tv_guide else Res.string.guide_add_source),
                         modifier = Modifier.assignEntryFocusIfFirst("guide"),
-                        onClick = { viewModel.selectSection(if (hasEnabledSource || live.isNotEmpty()) NavSection.TV_GUIDE else NavSection.SETTINGS) },
+                        onClick = { viewModel.selectSection(if (hasEnabledSource) NavSection.TV_GUIDE else NavSection.SETTINGS) },
                     )
-                    if (live.isNotEmpty()) {
-                        DialbirdActionPill(
-                            label = stringResource(Res.string.nav_all_channels),
-                            modifier = Modifier.homeFocus("channels"),
-                            onClick = { viewModel.selectSection(NavSection.ALL_CHANNELS) },
-                        )
-                    }
                 }
             }
-            if (live.isNotEmpty()) {
-                item(key = "home_live_shelf") {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+            item(key = "home_live_empty") {
+                if (!state.isSyncing && hasEnabledSource && failingSources.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(DialbirdRose.copy(alpha = 0.10f))
+                            .border(1.dp, DialbirdRose.copy(alpha = 0.38f), RoundedCornerShape(10.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        items(live, key = { it.channelId }) { channel ->
-                            val channelPrograms = state.epgByChannelId[channel.channelId].orEmpty()
-                            val program by remember(channel.channelId, channelPrograms, nowSecState) {
-                                derivedStateOf {
-                                    EpgSelectionPolicy.selectCurrentAndNext(channelPrograms, nowSecState.value).first
-                                }
-                            }
-                            DialbirdDoubleRingCard(
-                                modifier = Modifier.width(192.dp).homeFocus("live:${channel.channelId}"),
-                                onClick = { viewModel.openChannelInSinglePlayer(channel) },
-                            ) {
-                                Column {
-                                    Box(
-                                        Modifier.fillMaxWidth().aspectRatio(16f / 7).background(
-                                            Brush.linearGradient(listOf(palette.cardFocused, palette.drawer)),
-                                        ),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        ChannelBadgeOrLogo(channel, size = 47.dp)
-                                    }
-                                    Column(
-                                        Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                                    ) {
-                                        Text(
-                                            program?.title?.ifBlank { channel.title } ?: channel.title,
-                                            color = palette.textPrimary,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            if (program != null) channel.title else stringResource(Res.string.bucket_live_tv),
-                                            color = palette.textMuted,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                item(key = "home_live_empty") {
-                    if (!state.isSyncing && hasEnabledSource && failingSources.isNotEmpty()) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 4.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(DialbirdRose.copy(alpha = 0.10f))
-                                .border(1.dp, DialbirdRose.copy(alpha = 0.38f), RoundedCornerShape(10.dp))
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = failingSources.joinToString("\n") { "${it.name}: ${it.lastSyncError}" },
-                                color = DialbirdRose,
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 4,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            DialbirdActionPill(
-                                label = stringResource(Res.string.common_open_settings),
-                                accentTint = DialbirdGold,
-                                onClick = { viewModel.selectSection(NavSection.SETTINGS) },
-                            )
-                        }
-                    } else {
                         Text(
-                            stringResource(when {
-                                state.isSyncing -> Res.string.guide_loading_channels_title
-                                !hasEnabledSource -> Res.string.common_no_sources_configured
-                                else -> Res.string.guide_no_group_channels_title
-                            }),
-                            Modifier.padding(horizontal = 4.dp),
-                            color = palette.textMuted,
+                            text = failingSources.joinToString("\n") { "${it.name}: ${it.lastSyncError}" },
+                            color = DialbirdRose,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.common_open_settings),
+                            accentTint = DialbirdGold,
+                            onClick = { viewModel.selectSection(NavSection.SETTINGS) },
                         )
                     }
+                } else {
+                    Text(
+                        stringResource(when {
+                            state.isSyncing -> Res.string.guide_loading_channels_title
+                            !hasEnabledSource -> Res.string.common_no_sources_configured
+                            else -> Res.string.guide_no_group_channels_title
+                        }),
+                        Modifier.padding(horizontal = 4.dp),
+                        color = palette.textMuted,
+                    )
                 }
             }
         }
@@ -1070,175 +914,6 @@ fun WatchNowHomeScreen(
             }
         }
 
-        // Recordings Shelf (gated by effectiveDvr)
-        if (!reimagined && showDvr && topRecordings.isNotEmpty()) {
-            item(key = "home_recordings_shelf") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            stringResource(Res.string.home_recordings_heading),
-                            Modifier.weight(1f).semantics { heading() },
-                            style = MaterialTheme.typography.titleLarge,
-                            color = palette.textPrimary,
-                        )
-                        DialbirdActionPill(
-                            label = stringResource(Res.string.nav_recordings),
-                            modifier = Modifier.assignEntryFocusIfFirst("rec_nav"),
-                            onClick = { viewModel.selectSection(NavSection.RECORDINGS) },
-                        )
-                    }
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        items(topRecordings, key = { "rec:${it.id}" }) { rec ->
-                            DialbirdDoubleRingCard(
-                                modifier = Modifier.width(188.dp).homeFocus("rec:${rec.id}"),
-                                onClick = { viewModel.openRecording(rec.id) },
-                            ) {
-                                Column(
-                                    Modifier.fillMaxWidth().padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Text(
-                                        rec.title,
-                                        color = palette.textPrimary,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    val recStatus = stringResource(DialbirdStringMappers.recordingStatusLabelRes(rec))
-                                    Text(
-                                        listOf(recStatus, rec.channelTitle).filter(String::isNotBlank).joinToString(" · "),
-                                        color = palette.textMuted,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Smart Continue Watching Shelf (unified across IPTV VOD, Plex, Jellyfin, DVR, Offline)
-        if (!reimagined && smartContinueItems.isNotEmpty()) {
-            item(key = "home_smart_continue_watching") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        stringResource(Res.string.vod_smart_continue_watching),
-                        Modifier.padding(horizontal = 4.dp).semantics { heading() },
-                        style = MaterialTheme.typography.titleLarge,
-                        color = palette.textPrimary,
-                    )
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        items(smartContinuePreview15, key = { "ucw:${it.key}" }) { item ->
-                            val episode = item.plexItem?.episodeCaption()
-                            val (resolvedPosterUrl, resolvedCacheKey) = rememberUnifiedContinueArtwork(item, state.plex)
-                            VodPosterCardBase(
-                                title = episode?.title ?: item.title,
-                                subtitle = episode?.subtitle ?: item.subtitle,
-                                rating = "",
-                                posterUrl = resolvedPosterUrl,
-                                imageLoader = if (item.source == ContinueWatchingSource.JELLYFIN) jfImageLoader ?: defaultImageLoader else defaultImageLoader,
-                                cacheKey = resolvedCacheKey,
-                                retryGeneration = 0,
-                                progressFraction = (item.completionPercent / 100f).coerceIn(0f, 1f),
-                                modifier = Modifier.width(124.dp).assignEntryFocusIfFirst("ucw:${item.key}"),
-                                onClick = { viewModel.openUnifiedContinueWatchingItem(item) },
-                            )
-                        }
-                    }
-                }
-            }
-        } else if (!reimagined && (jellyfinItems.isNotEmpty() || otherProgress.isNotEmpty())) {
-            item(key = "home_continue_watching") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        stringResource(Res.string.vod_continue_watching),
-                        Modifier.padding(horizontal = 4.dp).semantics { heading() },
-                        style = MaterialTheme.typography.titleLarge,
-                        color = palette.textPrimary,
-                    )
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        items(jellyfinItems, key = { "jellyfin:${it.id}" }) { item ->
-                            val itemKind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
-                            val inWatchlist = remember(item.id, itemKind, state.vodWatchlist) {
-                                viewModel.isInVodWatchlist(item.id, itemKind, "jellyfin")
-                            }
-                            JellyfinPosterCard(
-                                item = item,
-                                serverUrl = server,
-                                cacheAccountKey = "${server.hashCode()}:${state.jellyfin.username.hashCode()}",
-                                imageLoader = jfImageLoader,
-                                retryGeneration = 0,
-                                isInWatchlist = inWatchlist,
-                                onToggleWatchlist = {
-                                    val posterUrl = com.dialbird.app.ui.vod.jellyfinWatchlistPosterUrl(server, item)
-                                    viewModel.toggleVodWatchlist(
-                                        itemId = item.id,
-                                        itemKind = itemKind,
-                                        sourceId = "jellyfin",
-                                        title = item.seriesName.ifBlank { item.name },
-                                        posterUrl = posterUrl,
-                                        year = item.productionYear?.toString().orEmpty(),
-                                    )
-                                },
-                                modifier = Modifier.width(116.dp).assignEntryFocusIfFirst("jellyfin:${item.id}"),
-                                onClick = { viewModel.openJellyfinPlayback(item) },
-                            )
-                        }
-                        items(otherProgress, key = { "progress:${it.itemKey}" }) { item ->
-                            DialbirdDoubleRingCard(
-                                modifier = Modifier.width(160.dp).assignEntryFocusIfFirst("progress:${item.itemKey}"),
-                                onClick = { viewModel.openContinueWatchingItem(item) },
-                            ) {
-                                Column(
-                                    Modifier.fillMaxWidth().heightIn(min = 105.dp).padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom),
-                                ) {
-                                    Text(
-                                        item.title,
-                                        color = palette.textPrimary,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (item.durationMs > 0L) {
-                                        val progress = (item.positionMs.toFloat() / item.durationMs).coerceIn(0f, 1f)
-                                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                            Box(
-                                                Modifier
-                                                    .fillMaxWidth()
-                                                    .height(4.dp)
-                                                    .clip(CircleShape)
-                                                    .background(CinemaGlassDarkPalette.overlayCard)
-                                                    .semantics { progressBarRangeInfo = ProgressBarRangeInfo(progress, 0f..1f) },
-                                            ) {
-                                                Box(Modifier.fillMaxWidth(progress).height(4.dp).background(CinemaGlassDarkPalette.accent))
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         // Synced VOD Watchlist Shelf
         if (activeWatchlist.isNotEmpty()) {
             item(key = "home_vod_watchlist") {
@@ -1283,66 +958,6 @@ fun WatchNowHomeScreen(
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun CinemaHomeHero(
-    title: String,
-    subtitle: String,
-    actionLabel: String,
-    backdropUrl: String,
-    channel: ChannelEntity?,
-    imageLoader: ImageLoader?,
-    modifier: Modifier,
-    onClick: () -> Unit,
-) {
-    val palette = LocalDialbirdColors.current
-    DialbirdDoubleRingCard(modifier.fillMaxWidth(), onClick = onClick) {
-        Box(
-            Modifier.fillMaxWidth().heightIn(min = 132.dp).clip(RoundedCornerShape(12.dp)),
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            if (backdropUrl.isNotBlank() && imageLoader != null) {
-                AsyncImage(
-                    model = backdropUrl,
-                    contentDescription = null,
-                    imageLoader = imageLoader,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.matchParentSize(),
-                )
-                Box(Modifier.matchParentSize().background(Color(0xC9081322)))
-            } else {
-                Box(Modifier.matchParentSize().background(Brush.linearGradient(listOf(palette.card, palette.cardFocused))))
-            }
-            val textColor = if (backdropUrl.isBlank()) palette.textPrimary else Color(0xFFF2F6FB)
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    if (subtitle.isNotBlank() && subtitle != title) {
-                        Text(subtitle, color = textColor, style = MaterialTheme.typography.titleSmall, maxLines = 1)
-                    }
-                    Text(
-                        title,
-                        color = textColor,
-                        style = MaterialTheme.typography.headlineMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        actionLabel,
-                        Modifier.clip(CircleShape).background(palette.accent).padding(horizontal = 12.dp, vertical = 4.dp),
-                        color = palette.onAccent,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-                if (channel != null) ChannelBadgeOrLogo(channel, size = 65.dp)
             }
         }
     }

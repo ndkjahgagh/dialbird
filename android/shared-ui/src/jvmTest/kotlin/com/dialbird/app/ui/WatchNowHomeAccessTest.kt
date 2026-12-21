@@ -79,6 +79,38 @@ class WatchNowHomeAccessTest {
     }
 
     @Test
+    fun simpleModeRendersItsLiveShortcutWithoutStartingPlayback() = runComposeUiTest {
+        val first = ChannelEntity("one", "src-ui", "https://example.invalid/one.ts", title = "Local TV")
+        val favorite = first.copy(channelId = "two", title = "Game Night", streamRef = "https://example.invalid/two.ts")
+        withTestDialbirdStore(
+            listOf(first, favorite),
+            favorites = listOf(favorite.channelId),
+            startForeground = true,
+        ) { store, engine ->
+            val state = store.uiState.value.copy(
+                simpleTvMode = true,
+                visibleChannels = listOf(first, favorite),
+                favoriteChannelIds = setOf(favorite.channelId), lastChannelId = first.channelId,
+                enabledModules = allModules.copy(plex = false, jellyfin = false),
+            )
+            setContent {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    CompositionLocalProvider(
+                        LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
+                    ) {
+                        Box(Modifier.size(380.dp, 700.dp)) {
+                            WatchNowHomeScreen(state, store, remember { FocusRequester() })
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            assertTrue(engine.openedChannelIds.isEmpty())
+            onNodeWithText("Live TV").assertIsDisplayed()
+        }
+    }
+
+    @Test
     fun compactModernHomeLetsViewerStartFavoriteWithoutAutoplay() = runComposeUiTest {
         val first = ChannelEntity("one", "src-ui", "https://example.invalid/one.ts", title = "Local TV")
         val favorite = first.copy(channelId = "two", title = "Game Night", streamRef = "https://example.invalid/two.ts")
