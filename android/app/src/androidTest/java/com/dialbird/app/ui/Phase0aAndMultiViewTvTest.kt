@@ -548,6 +548,9 @@ class MultiViewPlaybackSmokeTest {
     private fun withPlayingQuad(progressive: Boolean = false, verify: (MainViewModel) -> Unit) {
         val instrument = InstrumentationRegistry.getInstrumentation()
         val ctx: Context = instrument.targetContext
+        val runtime = Runtime.getRuntime()
+        android.util.Log.i("DialbirdPipTest", "Quad start progressive=$progressive " +
+            "maxHeap=${runtime.maxMemory()} usedHeap=${runtime.totalMemory() - runtime.freeMemory()}")
         // The continuous transport stream matches the Dispatcharr input and carries audio.
         // The existing rolling HLS startup test uses a one-second video-only segment.
         val asset = if (progressive) "multiview-av.ts" else "one-second.ts"

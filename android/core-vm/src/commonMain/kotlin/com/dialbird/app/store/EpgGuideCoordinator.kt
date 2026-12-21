@@ -426,7 +426,7 @@ internal class EpgGuideCoordinator(
                 if (now >= nextEventRefresh) {
                     val (usePastCache, useFutureCache) = synchronized(pastEventsCacheLock) {
                         if (eventsScope != currentRebuildKey || cachedPastEventsEpgRev != revision || cachedPastEventsSourcesSig != sourcesSig) {
-                        eventsScope = currentRebuildKey
+                            eventsScope = currentRebuildKey
                             cachedPastEventsByChannelId.clear()
                             cachedFutureEventsByChannelId.clear()
                             cachedPastEventsEpgRev = revision
