@@ -22,7 +22,6 @@ import com.dialbird.app.data.ingest.PublicDohResolver
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.i18n.AppLocaleContext
-import com.dialbird.app.player.MultiViewBudgetPolicy
 import kotlinx.coroutines.*
 import java.io.OutputStream
 import java.util.concurrent.ArrayBlockingQueue
@@ -310,24 +309,31 @@ class RecordingService : Service() {
                 CustomSeedApplier.recoverPendingIfNeeded(applicationContext)
             }
             val sources = db.playlistSourceDao().getEnabled()
-            val source = sources.firstOrNull { it.id == item.sourceId } ?: run {
+            if (sources.none { it.id == item.sourceId }) {
                 disabled = true
                 detailCode = RecordingDetailCodes.SOURCE_DISABLED
                 throw CaptureError(locStr(R.string.recordings_detail_source_disabled_removed), RecordingDetailCodes.SOURCE_DISABLED)
             }
-            // M51: Fall back to canonical feedKey and source-scoped exact title if a channel ID transitioned
-            // after a source auth-mode or tuner swap, mirroring DvrStreamRequestResolver.resolveMatchedChannel.
-            val channel = db.channelDao().getById(item.channelId)
-                ?: item.feedKey.takeIf { it.isNotBlank() }?.let { db.channelDao().getFirstEnabledByCanonicalKey(it) }
-                ?: item.channelTitle.takeIf { it.isNotBlank() }?.let { wantedTitle ->
-                    db.channelDao().getBySource(item.sourceId).firstOrNull {
-                        it.title.equals(wantedTitle, ignoreCase = true)
-                    }
-                }
-                ?: run {
-                    detailCode = RecordingDetailCodes.STREAM_ERROR
-                    throw CaptureError(locStr(R.string.recordings_detail_channel_removed), RecordingDetailCodes.STREAM_ERROR)
-                }
+            val channel = withContext(Dispatchers.IO) {
+                val channels = db.channelDao()
+                var policy: ExternalProfilePolicy? = null
+                resolveRecordingChannel(
+                    booking = item,
+                    sources = sources,
+                    direct = channels.getById(item.channelId),
+                    replacements = {
+                        if (item.feedKey.isBlank()) channels.getBySource(item.sourceId)
+                        else channels.getRecordingFeedCandidates(item.feedKey, item.sourceId)
+                    },
+                    allowed = { candidate ->
+                        val current = policy ?: externalPolicy().also { policy = it }
+                        current.allowsChannel(candidate)
+                    },
+                )
+            } ?: run {
+                detailCode = RecordingDetailCodes.STREAM_ERROR
+                throw CaptureError(locStr(R.string.recordings_detail_channel_removed), RecordingDetailCodes.STREAM_ERROR)
+            }
             val store = withContext(Dispatchers.IO) {
                 val cs = CredentialStore.getInstance(this@RecordingService)
                 runCatching {
@@ -341,8 +347,8 @@ class RecordingService : Service() {
                 }
                 cs
             }
-            val groups = withContext(Dispatchers.IO) { MultiViewBudgetPolicy.groupAccounts(sources, store::getSecrets) }
-            val quota = ProviderQuota.forSource(source.id, sources, groups)
+            val provider = withContext(Dispatchers.IO) { RecordingProvider(channel, sources, store::getSecrets) }
+            val quota = provider.quota
             activeQuotaRef.set(quota)
             claimed = StreamCapacity.device.record(task, quota)
             // Exact alarms may deliver the next programme slightly before the boundary while
@@ -372,7 +378,7 @@ class RecordingService : Service() {
             val req = coroutineScope {
                 val link = async(Dispatchers.IO) {
                     com.dialbird.app.data.ingest.SyncRequests.run {
-                        StreamUrlResolver.resolveLivePlayback(channel, source, store.getSecrets(source.id), uaPref).materialize()
+                        provider.playbackRequest(uaPref).materialize()
                     }
                 }
                 task.linkJob = link
@@ -398,20 +404,11 @@ class RecordingService : Service() {
                     }
                 }
                 if (channel.canonicalKey.isNotBlank()) {
-                    val candidateIds = db.channelDao().getBackupCandidateIdsByCanonicalKey(
-                        canonicalKey = channel.canonicalKey,
+                    val canonicalPeers = db.channelDao().recordingBackupCandidates(
+                        feed = channel.canonicalKey,
                         excludeSourceId = channel.sourceId,
                         limit = 16,
-                    ).filter { it !in seenBackupIds }
-                    val candidatesById = if (candidateIds.isEmpty()) {
-                        emptyMap()
-                    } else {
-                        db.channelDao().getByIds(candidateIds).associateBy { it.channelId }
-                    }
-                    val canonicalPeers = candidateIds.mapNotNull { candidatesById[it] }
-                        .filter {
-                            policy.allowsChannel(it)
-                        }
+                    ).filter { it.channelId !in seenBackupIds && policy.allowsChannel(it) }
                         .take(2)
                     for (peer in canonicalPeers) {
                         val peerSrc = enabledById[peer.sourceId] ?: continue
@@ -420,14 +417,13 @@ class RecordingService : Service() {
                         }
                     }
                 }
-                val primarySecrets = store.getSecrets(source.id)
                 failoverQueue.addAll(
                     LiveCapture.buildOrderedDvrFailoverTargets(
                         primaryChannel = channel,
-                        primarySource = source,
-                        primarySecrets = primarySecrets,
+                        primarySource = provider.source,
+                        primarySecrets = provider.secrets,
                         peers = peers,
-                        secretsForSource = { sid -> store.getSecrets(sid) },
+                        secretsForSource = provider::secretsFor,
                         primaryDnsIndex = 0,
                     ),
                 )
@@ -462,7 +458,7 @@ class RecordingService : Service() {
                     var quotaTransferred = false
                     try {
                         if (!nextTarget.isSamePrimarySource) {
-                            val bQuota = ProviderQuota.forSource(bSrc.id, sources, groups)
+                            val bQuota = ProviderQuota.forSource(bSrc.id, sources, provider.groups)
                             if (bQuota.account != currentQuota.account) {
                                 val transferred = runBoundedFailoverStep(
                                     parentScope = scope,
@@ -525,7 +521,7 @@ class RecordingService : Service() {
                                 StreamUrlResolver.resolveLivePlaybackAtDnsIndex(
                                     bCh,
                                     bSrc,
-                                    store.getSecrets(bSrc.id),
+                                    provider.secretsFor(bSrc.id),
                                     uaPref,
                                     nextTarget.dnsIndex,
                                 ).materialize()

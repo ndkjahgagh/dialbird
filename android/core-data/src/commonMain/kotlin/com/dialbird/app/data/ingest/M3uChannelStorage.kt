@@ -15,10 +15,14 @@ class M3uChannelStorage(
 ) {
     private data class OpenedIdentity(val stored: StoredStreamIdentity, val openedRef: String)
     private val cipher = StreamFieldCipher(secrets.streamStorageKey)
+    private val unreadableIds = HashSet<String>()
     private val openedRows = previous.mapNotNull { row ->
         val opened = runCatching {
             cipher.open(row.streamRef, allowLegacyPlaintext = true)
-        }.getOrNull() ?: return@mapNotNull null
+        }.getOrNull() ?: run {
+            unreadableIds.add(row.channelId)
+            return@mapNotNull null
+        }
         OpenedIdentity(row, opened)
     }
     private val existing = openedRows.groupBy {
@@ -27,7 +31,9 @@ class M3uChannelStorage(
     private val existingByMeta = previous
         .filter { it.tvgId.isNotBlank() || it.title.isNotBlank() }
         .groupBy { Triple(it.tvgId, it.title, it.rawGroup) }
+    private val reserved = previous.mapTo(HashSet()) { it.channelId }
     private val claimed = HashSet<String>()
+    private val pendingMoves = mutableMapOf<String, String>()
     private val filteredMoves = mutableMapOf<String, String>()
     internal val hasInstalledRows = previous.isNotEmpty()
 
@@ -41,8 +47,10 @@ class M3uChannelStorage(
         val stable = stableId(channel, key)
         candidates?.remove(stable)
         existing[key]?.forEach { candidates?.remove(it.stored.channelId) }
-        val old = installedId(channel, key) ?: return
+        val old = installedId(channel, key) ?: uniqueMetadataId(channel) ?: return
         candidates?.remove(old)
+        // A filtered sibling must also count when deciding whether a move is unique.
+        noteMove(old, stable)
         // When a moved feed disappears behind Smart, the next refresh cannot infer
         // its former path. Migrate only an unambiguous saved identity to its current ID.
         if (old != stable) {
@@ -72,27 +80,66 @@ class M3uChannelStorage(
         val present = db.channelDao().getByIds(filteredMoves.keys.toList() + filteredMoves.values).mapTo(hashSetOf()) { it.channelId }
         val counts = filteredMoves.values.groupingBy { it }.eachCount()
         return filteredMoves.filter { (old, next) ->
-            next.isNotEmpty() && counts[next] == 1 && old in saved && next !in saved && old !in present && next !in present
+            next.isNotEmpty() && pendingMoves[old] != "" && counts[next] == 1 &&
+                old in saved && next !in saved && old !in present && next !in present
         }
     }
 
     private fun installedId(channel: ChannelEntity, key: List<String>): String? {
-        val options = existing[key].orEmpty()
-        return options.firstOrNull {
+        val options = existing[key] ?: return null
+        options.firstOrNull {
             it.stored.channelId == channel.channelId || it.openedRef == channel.streamRef
-        }?.stored?.channelId
-            ?: options.singleOrNull()?.stored?.channelId
-            ?: if (channel.tvgId.isNotBlank() || channel.title.isNotBlank()) {
-                existingByMeta[Triple(channel.tvgId, channel.title, channel.rawGroup)]?.singleOrNull()?.channelId
-            } else {
-                null
-            }
+        }?.let { return it.stored.channelId }
+        // Stable path hashes may intentionally omit the CDN host. A second host
+        // is a possible move, while rotating a signature on one endpoint is not.
+        val endpoint = channel.streamRef.substringBefore('?')
+        return options.singleOrNull { it.openedRef.substringBefore('?') == endpoint }?.stored?.channelId
     }
 
-    fun prepare(channel: ChannelEntity): ChannelEntity {
+    private fun uniqueMetadataId(channel: ChannelEntity): String? =
+        existingByMeta[Triple(channel.tvgId, channel.title, channel.rawGroup)]?.singleOrNull()?.channelId
+
+    private fun noteMove(old: String, next: String) {
+        val prior = pendingMoves[old]
+        pendingMoves[old] = if (prior == null || prior == next) next else ""
+    }
+
+    // Only the complete feed can distinguish a relocated station from a new sibling
+    // listed before the original. Retain just the IDs while streaming, not whole rows.
+    internal suspend fun resolveStagedMoves(db: DialbirdDatabase, stagingId: String) {
+        for ((old, next) in pendingMoves) {
+            if (old in claimed || next.isEmpty() || next !in claimed) continue
+            if (db.channelDao().retainStagedM3uId(stagingId, next, old) == 1) claimed.add(old)
+        }
+    }
+
+    /** A standalone import can recover an unreadable legacy ID from unique stored metadata. */
+    fun prepare(channel: ChannelEntity): ChannelEntity = prepare(channel, staged = false)
+
+    /** Playlist imports defer metadata-only recovery until [resolveStagedMoves] sees all siblings. */
+    internal fun prepareForStaging(channel: ChannelEntity): ChannelEntity = prepare(channel, staged = true)
+
+    private fun prepare(channel: ChannelEntity, staged: Boolean): ChannelEntity {
         val key = identity(channel.streamRef, channel.tvgId, channel.title, channel.rawGroup)
-        val suggested = installedId(channel, key) ?: stableId(channel, key)
-        val id = claimUniqueId(suggested, channel.channelId, channel.sourceId)
+        val matched = installedId(channel, key)
+        val stable = if (matched == null) stableId(channel, key) else null
+        // The old secret may be gone, but a deterministic ID still identifies its feed.
+        val installed = when {
+            matched != null -> matched
+            unreadableIds.isEmpty() -> null
+            stable != null && stable in unreadableIds -> stable
+            channel.channelId in unreadableIds -> channel.channelId
+            !staged -> uniqueMetadataId(channel)?.takeIf { it in unreadableIds }
+            else -> null
+        }
+        val id = if (installed != null && claimed.add(installed)) {
+            installed
+        } else {
+            claimUniqueId(stable ?: stableId(channel, key), channel.channelId, channel.sourceId)
+        }
+        if (installed == null && hasInstalledRows) {
+            uniqueMetadataId(channel)?.let { old -> if (old !in claimed) noteMove(old, id) }
+        }
         return channel.copy(
             channelId = id,
             tvgIdLower = if (channel.tvgId.isBlank()) "dialbird-name:$id" else channel.tvgIdLower,
@@ -105,12 +152,12 @@ class M3uChannelStorage(
     }
 
     private fun claimUniqueId(suggested: String, fallbackId: String, sourceId: String): String {
-        if (claimed.add(suggested)) return suggested
-        if (claimed.add(fallbackId)) return fallbackId
+        if (suggested !in reserved && claimed.add(suggested)) return suggested
+        if (fallbackId !in reserved && claimed.add(fallbackId)) return fallbackId
         var suffix = 2
         while (true) {
             val candidate = SmartChannelMapper.makeDeterministicChannelId(sourceId, "$fallbackId#$suffix")
-            if (claimed.add(candidate)) return candidate
+            if (candidate !in reserved && claimed.add(candidate)) return candidate
             suffix++
         }
     }

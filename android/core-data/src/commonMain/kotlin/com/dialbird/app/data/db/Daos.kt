@@ -198,6 +198,14 @@ interface ChannelDao {
     suspend fun discardStagingFallback(sourceId: String)
 
     @Query(
+        "UPDATE channels_staging SET channelId = :installedId, " +
+            "tvgIdLower = CASE WHEN tvgIdLower = 'dialbird-name:' || :stagedId " +
+            "THEN 'dialbird-name:' || :installedId ELSE tvgIdLower END " +
+            "WHERE sourceId = :stagingSourceId AND channelId = :stagedId"
+    )
+    suspend fun retainStagedM3uId(stagingSourceId: String, stagedId: String, installedId: String): Int
+
+    @Query(
         "SELECT rawGroup, MAX(visibility = 'visible') AS hasVisible FROM channels_staging " +
             "WHERE sourceId = :sourceId GROUP BY rawGroup"
     )
@@ -254,6 +262,15 @@ interface ChannelDao {
             "ORDER BY s.priority ASC, c.sortOrder ASC LIMIT 1"
     )
     suspend fun getFirstEnabledByCanonicalKey(canonicalKey: String): ChannelEntity?
+
+    // DVR replacements must prefer the booked provider before applying the backup search bound.
+    @Query(
+        "SELECT c.* FROM channels c INNER JOIN playlist_sources s ON c.sourceId = s.id " +
+            "WHERE s.enabled = 1 AND c.canonicalKey = :canonicalKey " +
+            "ORDER BY CASE WHEN c.sourceId = :preferredSourceId THEN 0 ELSE 1 END, " +
+            "s.priority, c.sortOrder, c.channelId LIMIT 32"
+    )
+    suspend fun getRecordingFeedCandidates(canonicalKey: String, preferredSourceId: String): List<ChannelEntity>
 
     @Query(
         "SELECT c.* FROM channels c INNER JOIN playlist_sources s ON c.sourceId = s.id " +

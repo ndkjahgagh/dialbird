@@ -509,7 +509,7 @@ internal class SourcePlaylistIngest(
                     tryCaptureXtreamProbe(candidate.streamRef)
                     val mapped = ctx.mapChannel(candidate, storage)
                     if (mapped != null && seenIds.add(mapped.channelId)) {
-                        val row = storage.prepare(mapped)
+                        val row = storage.prepareForStaging(mapped)
                         if (row.visibility == "visible") {
                             ctx.sawVisible = true
                             visible++
@@ -535,6 +535,7 @@ internal class SourcePlaylistIngest(
                         throw IOException(msg(SyncStringKey.ERR_INVALID_PLAYLIST, "Invalid playlist. Existing catalog retained."))
                     }
                     val replays = stats.discoveredReplays.map { it.copy(streamRef = cipher.seal(it.streamRef)) }
+                    storage.resolveStagedMoves(db, stagingId)
                     // Stage 2: Durably persist streamStorageKey BEFORE atomic Room commit so published
                     // sealed rows never reference a lost key (while failed fetches/parses never mutate Keystore).
                     persistStreamStorageKeyPreCommit(
