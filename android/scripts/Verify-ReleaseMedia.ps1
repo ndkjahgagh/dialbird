@@ -123,7 +123,7 @@ function Test-ReleaseArchiveMedia {
                 $ms.Write($Prefix, 0, $PrefixCount)
             }
             $Stream.CopyTo($ms)
-            return $ms.ToArray()
+            return ,$ms.ToArray()
         } finally {
             $ms.Dispose()
         }
@@ -309,9 +309,15 @@ function Test-ReleaseArchiveMedia {
                 }
 
                 if ($ext -in @(".jar", ".zip", ".aar")) {
-                    $nestedBytes = Read-AllEntryBytes -Prefix $prefix -PrefixCount $prefixCount -Stream $stream
-                    $nestedMs = New-Object System.IO.MemoryStream(, $nestedBytes)
+                    # ZipArchive requires seeking. Spool nested archives to disk without
+                    # enumerating bytes into the PowerShell object pipeline.
+                    $nestedPath = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
+                    $nestedMs = [IO.FileStream]::new($nestedPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite,
+                        [IO.FileShare]::None, 65536, [IO.FileOptions]::DeleteOnClose)
                     try {
+                        $nestedMs.Write($prefix, 0, $prefixCount)
+                        $stream.CopyTo($nestedMs)
+                        $nestedMs.Position = 0
                         $nestedZip = New-Object System.IO.Compression.ZipArchive($nestedMs, [System.IO.Compression.ZipArchiveMode]::Read, $false)
                         try {
                             Invoke-ScanZipArchive -Archive $nestedZip -Label $location -State $State
@@ -324,6 +330,7 @@ function Test-ReleaseArchiveMedia {
                 } elseif ((Test-IsNativePrefix -Prefix $prefix -Count $prefixCount) -or ($ext -in @(".jnilib", ".dylib", ".dll", ".exe", ".so"))) {
                     $nativeBytes = Read-AllEntryBytes -Prefix $prefix -PrefixCount $prefixCount -Stream $stream
                     Test-NativePayload -Data $nativeBytes -FileName $fileName -Location $location -Metadata $State.Metadata
+                    $nativeBytes = $null
                     $State.NativeCount++
                 } elseif ($ext -eq ".cvr") {
                     $cvrBytes = Read-AllEntryBytes -Prefix $prefix -PrefixCount $prefixCount -Stream $stream

@@ -515,6 +515,64 @@ $txId = [System.Guid]::NewGuid().ToString("N")
 $stagedMsixPath = Join-Path $buildDir "DialbirdDesktop.staged.$txId.msix"
 $outputFullPath = [System.IO.Path]::GetFullPath($OutputMsixPath)
 $outputParent = Split-Path -Parent $outputFullPath
+function Publish-VerifiedOutputs {
+    param([object[]]$Outputs, [string]$Transaction)
+    $locks = @()
+    $changes = @()
+    try {
+        $directories = $Outputs | ForEach-Object { Split-Path -Parent $_.Destination } | Sort-Object -Unique
+        foreach ($directory in $directories) {
+            $locks += Enter-ReleasePublishLock -Directory $directory
+        }
+        foreach ($product in $Outputs) {
+            $dest = $product.Destination
+            $source = $product.Source
+            if ((Get-FileHash -LiteralPath $source -Algorithm SHA256 -ErrorAction Stop).Hash -ne $product.Hash) {
+                throw "Staged product changed before promotion: $source"
+            }
+            $backup = "$dest.bak.$Transaction"
+            $change = [pscustomobject]@{ Destination = $dest; Backup = $backup; New = $false }
+            if ([IO.File]::Exists($dest)) {
+                $changes += $change
+                [IO.File]::Replace($source, $dest, $backup)
+            } else {
+                [IO.File]::Move($source, $dest)
+                $change.New = $true
+                $changes += $change
+            }
+            if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256 -ErrorAction Stop).Hash -ne $product.Hash) {
+                throw "Promoted product hash mismatch: $dest"
+            }
+        }
+    } catch {
+        $failure = $_
+        foreach ($change in $changes) {
+            try {
+                if ($change.New) {
+                    [IO.File]::Delete($change.Destination)
+                } elseif ([IO.File]::Exists($change.Backup)) {
+                    if ([IO.File]::Exists($change.Destination)) {
+                        [IO.File]::Replace($change.Backup, $change.Destination, [NullString]::Value)
+                    } else {
+                        [IO.File]::Move($change.Backup, $change.Destination)
+                    }
+                }
+            } catch {
+                Write-Warning "Rollback requires manual recovery for $($change.Destination) from $($change.Backup): $_"
+            }
+        }
+        throw $failure
+    } finally {
+        foreach ($heldLock in $locks) { $heldLock.Dispose() }
+    }
+    foreach ($change in $changes) {
+        try { [IO.File]::Delete($change.Backup) } catch {
+            Write-Warning "Verified outputs published. Could not remove $($change.Backup): $_"
+        }
+        Write-Host "SUCCESS: Built $($change.Destination)"
+    }
+}
+$pendingOutputs = @()
 $promoteTempPath = Join-Path $outputParent ".DialbirdDesktop.$txId.tmp.msix"
 $stagedPortablePath = Join-Path $buildDir "DialbirdDesktop.staged.$txId.portable.zip"
 $portableLayoutDir = Join-Path $buildDir "portable-stage.$txId"
@@ -668,6 +726,11 @@ try {
         if (-not [string]::IsNullOrWhiteSpace($portableParent)) {
             New-Item -ItemType Directory -Path $portableParent -Force | Out-Null
         }
+        if (-not $SkipMsixPack -and $portableFullPath -eq $outputFullPath) {
+            throw "Portable and MSIX output paths must be different"
+        }
+        # Staging beside the destination keeps each promotion on one volume.
+        $stagedPortablePath = Join-Path $portableParent ".DialbirdDesktop.$txId.staged.zip"
         $portableRootDir = Join-Path $portableLayoutDir "DialbirdDesktop"
         New-Item -ItemType Directory -Path $portableRootDir -Force | Out-Null
         Copy-Item "$msixLayout\*" -Destination $portableRootDir -Recurse -Force
@@ -701,9 +764,11 @@ try {
                 $zipHandle.Dispose()
             }
         }
-        Move-Item -LiteralPath $stagedPortablePath -Destination $portableFullPath -Force
-        $portableSize = (Get-Item -LiteralPath $portableFullPath).Length
-        Write-Host "SUCCESS: Built Portable ZIP $portableFullPath ($portableSize bytes)"
+        $pendingOutputs += [pscustomobject]@{
+            Source = $stagedPortablePath
+            Destination = $portableFullPath
+            Hash = (Get-FileHash -LiteralPath $stagedPortablePath -Algorithm SHA256).Hash
+        }
     }
 
     if (-not $SkipMsixPack) {
@@ -843,57 +908,9 @@ try {
             Write-Host $msixLgplResult.Output
         }
 
-        $publishLock = Enter-ReleasePublishLock -Directory (Split-Path -Parent $outputFullPath)
-        $backupPath = $null
-        try {
-            $prePromoteHash = (Get-FileHash -LiteralPath $promoteTempPath -Algorithm SHA256).Hash
-            if ($prePromoteHash -ne $stagedHash) {
-                throw "Staged MSIX changed before promotion ($prePromoteHash != $stagedHash)"
-            }
-            if ([IO.File]::Exists($outputFullPath)) {
-                $backupPath = "$outputFullPath.bak.$txId"
-                try {
-                    [IO.File]::Replace($promoteTempPath, $outputFullPath, $backupPath)
-                    $promotedHash = (Get-FileHash -LiteralPath $outputFullPath -Algorithm SHA256).Hash
-                    if ($promotedHash -ne $stagedHash) {
-                        throw "Promoted MSIX hash mismatch ($promotedHash != $stagedHash)"
-                    }
-                } catch {
-                    $replaceError = $_
-                    if ([IO.File]::Exists($backupPath)) {
-                        try {
-                            if ([IO.File]::Exists($outputFullPath)) {
-                                [IO.File]::Replace($backupPath, $outputFullPath, [NullString]::Value)
-                            } else {
-                                [IO.File]::Move($backupPath, $outputFullPath)
-                            }
-                        } catch {
-                            throw "MSIX promotion failed ($replaceError) and rollback from $backupPath failed: $_"
-                        }
-                    }
-                    throw $replaceError
-                }
-            } else {
-                [IO.File]::Move($promoteTempPath, $outputFullPath)
-                $promotedHash = (Get-FileHash -LiteralPath $outputFullPath -Algorithm SHA256).Hash
-                if ($promotedHash -ne $stagedHash) {
-                    [IO.File]::Delete($outputFullPath)
-                    throw "Promoted MSIX hash mismatch ($promotedHash != $stagedHash)"
-                }
-            }
-            if ($backupPath -and [IO.File]::Exists($backupPath)) {
-                try {
-                    Remove-Item -LiteralPath $backupPath -Force -ErrorAction Stop
-                } catch {
-                    Write-Warning "MSIX promoted successfully, but backup cleanup failed for ${backupPath}: $_"
-                }
-            }
-        } finally {
-            $publishLock.Dispose()
-        }
-        $msixSize = (Get-Item -LiteralPath $outputFullPath).Length
-        Write-Host "SUCCESS: Built $outputFullPath ($msixSize bytes)"
+        $pendingOutputs += [pscustomobject]@{ Source = $promoteTempPath; Destination = $outputFullPath; Hash = $stagedHash }
     }
+    Publish-VerifiedOutputs -Outputs $pendingOutputs -Transaction $txId
 } finally {
     if ($tempCertCreated -and -not $KeepTempCert) {
         Remove-Item "Cert:\CurrentUser\My\$($tempCertCreated.Thumbprint)" -Force -ErrorAction SilentlyContinue

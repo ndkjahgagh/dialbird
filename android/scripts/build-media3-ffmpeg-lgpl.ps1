@@ -266,11 +266,6 @@ try {
             }
         }
 
-        foreach ($p in $backedUp) {
-            if (Test-Path -LiteralPath $p.BakPath -PathType Leaf) {
-                Remove-Item -LiteralPath $p.BakPath -Force
-            }
-        }
     } catch {
         foreach ($p in $prepared) {
             if (Test-Path -LiteralPath $p.NewPath -PathType Leaf) {
@@ -293,6 +288,16 @@ try {
             }
         }
         throw
+    }
+
+    # All final hashes passed. Cleanup failures cannot safely roll back after
+    # any one backup has already been removed.
+    foreach ($p in $backedUp) {
+        try {
+            Remove-Item -LiteralPath $p.BakPath -Force -ErrorAction Stop
+        } catch {
+            Write-Warning "JNI libraries promoted. Previous copy retained at $($p.BakPath): $_"
+        }
     }
 
     Write-Host "Successfully rebuilt, verified, and atomically promoted LGPL libffmpegJNI.so for all $($stagedArtifacts.Count) ABIs."
