@@ -38,13 +38,15 @@
 > [!NOTE]
 > **Bring Your Own Playlist:** Dialbird is a standalone media player only. It does **not** supply, bundle, host, or link to any TV channels, playlists, or video streams. Connect your own legally authorized sources directly on the device: **M3U / M3U8 + XMLTV**, **Xtream Codes**, **Stalker Portal**, a local **HDHomeRun OTA network tuner**, a self-hosted **[Dispatcharr](docs/DISPATCHARR.md)** server, or your own **Plex** / **Jellyfin** media libraries — or explore the interface right away with the built-in **Demo Mode**.
 
+**Dialbird is free and will never have paywalls.** You can use Multi-View, DVR, guide search and playlist tools without buying a premium tier. You bring your own sources, and any third-party service costs are separate.
+
 No companion cloud server or Dialbird account is required. Playlist ingestion, XMLTV guide parsing, sports matching, encrypted credential storage, DVR recording, and multi-stream playback all run natively on your device.
 
 ---
 
 ## Screenshots
 
-All screenshots below were captured in **Built-In Demo Mode** (zero external accounts or playlists required to preview the interface).
+Explore these screens in **Demo Mode** without connecting an account. The title cleanup example uses a sample playlist.
 
 <table>
   <tr>
@@ -84,15 +86,24 @@ All screenshots below were captured in **Built-In Demo Mode** (zero external acc
     </td>
   </tr>
   <tr>
-    <td align="center" colspan="2">
-      <img src="docs/screenshots/onboarding.png" alt="7-Language First-Run Onboarding & Demo Mode" width="50%" /><br />
+    <td align="center" width="50%">
+      <img src="docs/screenshots/onboarding.png" alt="7-Language First-Run Onboarding & Demo Mode" /><br />
       <strong>7-Language Onboarding &amp; Demo Mode</strong><br />
       <sub>Instant language switching (incl. Arabic RTL), guided DMA/sports setup &amp; one-tap demo</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/channel-title-cleanup.png" alt="Channel title cleanup preview showing US| ESPN HD (HEVC) [VIP] displayed as ESPN" /><br />
+      <strong>Channel Filter &amp; Title Cleanup</strong><br />
+      <sub>Preview a shorter display name, keep country tags or edit the list of words to hide.</sub>
     </td>
   </tr>
 </table>
 
 ---
+
+### Playlist changes on main
+
+The [unreleased changes](CHANGELOG.md#unreleased) let you choose groups before importing and clear a saved selection even when the provider's group list fails to load. In **Settings → Clean Up Channel Titles**, `VIP - ESPN 4K` becomes `ESPN`, while `BBC One +1 [HEVC]` keeps its time shift. The cleaner preserves the original title, stream identity and guide mapping. Turn it off to restore provider names without importing again.
 
 ## Downloads (`v3.6.2`)
 
