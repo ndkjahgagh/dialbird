@@ -573,13 +573,14 @@ class V290OptimizationRegressionTest {
         assertFalse(StalkerPortal.validMac("00:1A:79:12:34"))
 
         // Stalker VOD pagination edge cases
+        assertFalse(StalkerPortal.computeVodHasMore(page = 3, rowCount = 5, pageSize = 10, total = 25))
         assertFalse(StalkerPortal.computeVodHasMore(page = 1, rowCount = 0, pageSize = 14, total = 50))
         assertTrue(StalkerPortal.computeVodHasMore(page = 1, rowCount = 14, pageSize = 14, total = 28))
         assertFalse(StalkerPortal.computeVodHasMore(page = 2, rowCount = 14, pageSize = 14, total = 28))
         assertTrue(StalkerPortal.computeVodHasMore(page = 1, rowCount = 14, pageSize = 14, total = null))
         assertFalse(StalkerPortal.computeVodHasMore(page = 1, rowCount = 5, pageSize = 14, total = null))
         assertTrue(StalkerPortal.computeVodHasMore(page = 1, rowCount = 10, pageSize = null, total = 25))
-        assertFalse(StalkerPortal.computeVodHasMore(page = 2, rowCount = 10, pageSize = null, total = 25))
+        assertTrue(StalkerPortal.computeVodHasMore(page = 2, rowCount = 10, pageSize = null, total = 25))
 
         // Jellyfin URL normalization with explicit requireHttps & credential rejection
         assertEquals(

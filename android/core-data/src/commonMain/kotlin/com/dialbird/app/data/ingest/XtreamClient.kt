@@ -932,7 +932,7 @@ class XtreamClient(
                 reader.skipValue()
                 return null
             }
-            var streamId = 0
+            var streamId = ""
             var num: Int? = null
             var name = ""
             var catId = ""
@@ -947,7 +947,7 @@ class XtreamClient(
             reader.beginObject()
             while (reader.hasNext()) {
                 when (reader.nextName()) {
-                    "stream_id" -> streamId = readFlexibleInt(reader, 0)
+                    "stream_id" -> streamId = readProviderId(reader)
                     "num" -> num = readFlexibleInt(reader, -1).takeIf { it >= 1 }
                     "name" -> name = IngestRegexes.CR_LF_RE.replace(readFlexibleString(reader, ""), " ").trim()
                     "category_id" -> catId = readFlexibleString(reader, "").trim()
@@ -963,7 +963,7 @@ class XtreamClient(
             }
             reader.endObject()
 
-            if (streamId < 1 || name.isEmpty()) return null
+            if (streamId.isEmpty() || name.isEmpty()) return null
 
             val groupName = categoriesById[catId] ?: ""
             val safeIcon = StreamUrlResolver.sanitizeSourceScopedLogoUrl(icon, lanOrigin)
@@ -1120,7 +1120,7 @@ class XtreamClient(
                         reader.skipValue()
                         return@forEachArrayOrObjectItem
                     }
-                    var vodId = 0
+                    var vodId = ""
                     var episodic = false
                     var name = ""
                     var ext = "mp4"
@@ -1131,7 +1131,7 @@ class XtreamClient(
                     reader.beginObject()
                     while (reader.hasNext()) {
                         when (reader.nextName()) {
-                            "stream_id" -> vodId = readFlexibleInt(reader, 0)
+                            "stream_id" -> vodId = readProviderId(reader)
                             "stream_type" -> {
                                 if (readFlexibleString(reader, "").lowercase() in setOf("series", "episode", "tv_series")) {
                                     episodic = true
@@ -1153,7 +1153,7 @@ class XtreamClient(
                     }
                     reader.endObject()
 
-                    if (isAdult || episodic || vodId < 1 || !SportsReplayFilter.isReplayItem(categoryName, name)) return@forEachArrayOrObjectItem
+                    if (isAdult || episodic || vodId.isEmpty() || !SportsReplayFilter.isReplayItem(categoryName, name)) return@forEachArrayOrObjectItem
                     val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(name))
                     val streamRef = "xtream:vod:${vodId}.$ext"
                     val replayId = makeReplayId(sourceId, streamRef)
@@ -1189,7 +1189,10 @@ class XtreamClient(
             var truncated = false
             val bounded = BoundedBufferedSource(source, MAX_JSON_STREAM_BYTES).buffer()
             PureJsonReader(bounded, lenient = true).use { reader ->
-                val ok = forEachArrayOrObjectItemWhile(reader) {
+                val ok = forEachArrayOrObjectItemWhile(reader, handleObjectEntry = { key ->
+                if (key.equals("error", ignoreCase = true)) throw IOException("Xtream catalog request failed")
+                false
+            }) {
                     if (out.size >= maxItems) {
                         truncated = true
                         return@forEachArrayOrObjectItemWhile false
@@ -1198,7 +1201,7 @@ class XtreamClient(
                         reader.skipValue()
                         return@forEachArrayOrObjectItemWhile true
                     }
-                    var streamId = 0
+                    var streamId = ""
                     var name = ""
                     var icon = ""
                     var rating = ""
@@ -1211,7 +1214,7 @@ class XtreamClient(
                     reader.beginObject()
                     while (reader.hasNext()) {
                         when (reader.nextName()) {
-                            "stream_id" -> streamId = readFlexibleInt(reader, 0)
+                            "stream_id" -> streamId = readProviderId(reader)
                             "name" -> name = IngestRegexes.CR_LF_RE.replace(readFlexibleString(reader, ""), " ").trim()
                             "stream_icon" -> icon = readFlexibleString(reader, "").trim()
                             "rating" -> {
@@ -1241,7 +1244,7 @@ class XtreamClient(
                     }
                     reader.endObject()
 
-                    if (streamId < 1 || name.isEmpty()) return@forEachArrayOrObjectItemWhile true
+                    if (streamId.isEmpty() || name.isEmpty()) return@forEachArrayOrObjectItemWhile true
                     val id = "xc_vod:$sourceId:$streamId"
                     if (!seenIds.add(id)) return@forEachArrayOrObjectItemWhile true
                     val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(name))
@@ -1266,7 +1269,7 @@ class XtreamClient(
                     )
                     true
                 }
-                if (!ok) return VodCategoryPageResult(emptyList())
+                if (!ok) throw IOException("Invalid Xtream on-demand catalog response")
             }
             return VodCategoryPageResult(items = out, hasMore = false, truncated = truncated)
         }
@@ -1284,7 +1287,10 @@ class XtreamClient(
             var truncated = false
             val bounded = BoundedBufferedSource(source, MAX_JSON_STREAM_BYTES).buffer()
             PureJsonReader(bounded, lenient = true).use { reader ->
-                val ok = forEachArrayOrObjectItemWhile(reader) {
+                val ok = forEachArrayOrObjectItemWhile(reader, handleObjectEntry = { key ->
+                if (key.equals("error", ignoreCase = true)) throw IOException("Xtream catalog request failed")
+                false
+            }) {
                     if (out.size >= maxItems) {
                         truncated = true
                         return@forEachArrayOrObjectItemWhile false
@@ -1293,7 +1299,7 @@ class XtreamClient(
                         reader.skipValue()
                         return@forEachArrayOrObjectItemWhile true
                     }
-                    var seriesId = 0
+                    var seriesId = ""
                     var name = ""
                     var cover = ""
                     var rating = ""
@@ -1305,7 +1311,7 @@ class XtreamClient(
                     reader.beginObject()
                     while (reader.hasNext()) {
                         when (reader.nextName()) {
-                            "series_id" -> seriesId = readFlexibleInt(reader, 0)
+                            "series_id" -> seriesId = readProviderId(reader)
                             "name" -> name = IngestRegexes.CR_LF_RE.replace(readFlexibleString(reader, ""), " ").trim()
                             "cover" -> cover = readFlexibleString(reader, "").trim()
                             "rating" -> {
@@ -1331,7 +1337,7 @@ class XtreamClient(
                     }
                     reader.endObject()
 
-                    if (seriesId < 1 || name.isEmpty()) return@forEachArrayOrObjectItemWhile true
+                    if (seriesId.isEmpty() || name.isEmpty()) return@forEachArrayOrObjectItemWhile true
                     val id = "xc_ser:$sourceId:$seriesId"
                     if (!seenIds.add(id)) return@forEachArrayOrObjectItemWhile true
                     val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(name))
@@ -1356,7 +1362,7 @@ class XtreamClient(
                     )
                     true
                 }
-                if (!ok) return VodCategoryPageResult(emptyList())
+                if (!ok) throw IOException("Invalid Xtream on-demand catalog response")
             }
             return VodCategoryPageResult(items = out, hasMore = false, truncated = truncated)
         }
@@ -1714,6 +1720,20 @@ class XtreamClient(
                     defaultValue
                 }
             }
+        }
+
+        // IDs are opaque decimal strings. A saturating number conversion aliases
+        // distinct provider rows, so only bounded decimal tokens are accepted.
+        private fun readProviderId(reader: PureJsonReader): String {
+            if (reader.peek() != PureJsonToken.NUMBER && reader.peek() != PureJsonToken.STRING) {
+                reader.skipValue()
+                return ""
+            }
+            val raw = reader.nextStringTruncated(65)
+            if (raw.length > 64) return ""
+            return raw.trim().takeIf { value ->
+                value.all { it in '0'..'9' } && value.any { it != '0' }
+            }.orEmpty()
         }
 
         private fun readFlexibleInt(reader: PureJsonReader, defaultValue: Int): Int {

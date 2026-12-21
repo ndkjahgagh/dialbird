@@ -432,7 +432,7 @@ struct OnDemandView: View {
                 Spacer()
                 ProgressView()
                 Spacer()
-            } else if displayItems.isEmpty {
+            } else if displayItems.isEmpty && !vod.hasMorePages {
                 Spacer()
                 Text(vod.errorMessage ?? model.loc("vod_no_items_found"))
                     .font(DialbirdTheme.font(14))
@@ -709,8 +709,13 @@ struct OnDemandView: View {
                         Text(plotText).font(DialbirdTheme.font(13)).foregroundStyle(.secondary)
                     }
 
-                    personChipsSection(directors: directors, cast: cast) {
-                        model.store.dismissIptvVodDetail()
+                    if let meta {
+                        personChipsSection(
+                            directors: VodMetadataEnricher.Companion.shared.directorNames(entry: meta),
+                            cast: VodMetadataEnricher.Companion.shared.castNames(entry: meta)
+                        ) { model.store.dismissIptvVodDetail() }
+                    } else if !directors.isEmpty || !cast.isEmpty {
+                        Text((directors + cast).joined(separator: ", ")).foregroundStyle(.secondary)
                     }
 
                     let inWatchlist = model.store.isInVodWatchlist(

@@ -508,7 +508,10 @@ internal fun DialbirdStore.createVodDownloadController(): VodDownloadController 
         } else {
             val source = dbProvider().playlistSourceDao().getById(entry.sourceId)
             val secrets = secretStore.getSecrets(entry.sourceId)
-            if (source?.enabled == true && source.sourceType == com.dialbird.app.data.db.SourceType.M3U_PLAYLIST.name) {
+            // Standalone direct downloads have no playlist entry to rehydrate.
+            if (source?.enabled == true && source.sourceType == com.dialbird.app.data.db.SourceType.M3U_PLAYLIST.name &&
+                secrets.playlistUrl.isNotBlank()
+            ) {
                 val repo = vod.getOrCreateIptvVodRepo()
                 val ua = prefs.getString("default_user_agent").orEmpty().ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
                 repo.getCategoriesAsync(source, secrets, com.dialbird.app.vod.VodKind.MOVIE, ua)

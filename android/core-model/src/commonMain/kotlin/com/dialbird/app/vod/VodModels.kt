@@ -67,6 +67,8 @@ data class VodCategoryPageResult(
     val items: List<VodCatalogItem>,
     val hasMore: Boolean = false,
     val truncated: Boolean = false,
+    val rowsConsumed: Long = 0,
+    val firstProviderId: String = "",
 )
 
 data class M3uVodCatalog(

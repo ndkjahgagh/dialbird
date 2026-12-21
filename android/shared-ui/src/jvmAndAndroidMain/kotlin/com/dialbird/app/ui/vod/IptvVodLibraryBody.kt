@@ -372,7 +372,7 @@ internal fun IptvVodLibraryBody(
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = DialbirdAccentText)
             }
-        } else if (visibleVodItems.isEmpty() && !vod.isLoadingCategories) {
+        } else if (visibleVodItems.isEmpty() && !vod.isLoadingCategories && !vod.hasMorePages) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Box(Modifier.widthIn(max = 520.dp)) {
                     DialbirdInfoCard(

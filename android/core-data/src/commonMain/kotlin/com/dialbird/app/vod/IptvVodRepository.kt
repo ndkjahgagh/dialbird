@@ -235,15 +235,21 @@ class IptvVodRepository(
                 if (!forceRefresh) {
                     synchronized(lock) { itemsCache[cacheKey] }?.let { return it }
                 }
-                stalkerSessionAsync(source.id, secrets, ua, forceReconnect = false).vodItemsPageAsync(
+                val previous = if (page <= 1) null else synchronized(lock) {
+                    itemsCache["${source.id}|STALKER|$categoryId|${page - 1}|$cleanQuery"]
+                }
+                val raw = stalkerSessionAsync(source.id, secrets, ua, forceReconnect = false).vodItemsPageAsync(
                     sourceId = source.id,
                     categoryId = categoryId,
                     categoryName = categoryName,
                     page = page,
                     searchQuery = cleanQuery,
-                ).also { fetched ->
-                    synchronized(lock) { itemsCache[cacheKey] = fetched }
-                }
+                    rowsBefore = previous?.rowsConsumed,
+                )
+                val repeating = raw.firstProviderId.isNotBlank() && previous?.firstProviderId == raw.firstProviderId
+                val fetched = if (repeating) raw.copy(items = emptyList(), hasMore = false, truncated = true) else raw
+                synchronized(lock) { itemsCache[cacheKey] = fetched }
+                fetched
             }
             SourceType.M3U_PLAYLIST -> {
                 val catalog = loadM3uVodCatalogAsync(source, secrets, ua, forceRefresh = forceRefresh)

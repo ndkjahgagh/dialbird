@@ -446,6 +446,7 @@ class StalkerPortal(
         page: Int = 1,
         searchQuery: String = "",
         lanOrigin: LanArtworkOriginPolicy.Pin? = null,
+        rowsBefore: Long? = null,
     ): VodCategoryPageResult {
         val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
         val effectiveLanPin = lanOrigin ?: lanPinForEndpoint(currentEndpoint)
@@ -490,8 +491,11 @@ class StalkerPortal(
                 ),
             )
         }
-        val hasMore = computeVodHasMore(page = page, rowCount = rows.size, pageSize = pageSize, total = total)
-        return VodCategoryPageResult(items = items, hasMore = hasMore)
+        val consumed = (rowsBefore ?: (page - 1).coerceAtLeast(0).toLong() * (pageSize ?: rows.size)) + rows.size
+        val more = if (total != null && rowsBefore != null) rows.isNotEmpty() && consumed < total
+            else computeVodHasMore(page = page, rowCount = rows.size, pageSize = pageSize, total = total)
+        return VodCategoryPageResult(items, hasMore = more && page < 1000, truncated = more && page >= 1000,
+            rowsConsumed = consumed, firstProviderId = rows.firstOrNull()?.string("id").orEmpty())
     }
 
     /** Fetches Stalker series seasons/episodes lazily when a user opens a series item. */
@@ -519,7 +523,7 @@ class StalkerPortal(
 
             for (row in rows) {
                 if (seenEpisodeIds.size >= MAX_SERIES_EPISODES) break
-                val epId = row.string("id").ifBlank { "${item.providerItemId}_${epCounter++}" }
+                val epId = row.string("id").ifBlank { "${item.providerItemId}_${page}_${seenEpisodeIds.size}" }
                 val epCmd = row.string("cmd").ifBlank { item.stalkerCmd }
                 val seriesNums = (row["series"] as? JsonArray)
                     ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
@@ -545,18 +549,20 @@ class StalkerPortal(
                         )
                     }
                 } else {
-                    val epNum = row.string("series_number").toIntOrNull() ?: epCounter++
+                    val declared = row.string("series_number").trim().takeIf { it.toIntOrNull() != null }
+                    val seasonNum = row.string("season_number").toIntOrNull()?.coerceAtLeast(0) ?: 1
+                    val epNum = declared?.toInt() ?: (seasonsMap[seasonNum].orEmpty().size + 1)
                     val fullId = "st_ep:${item.sourceId}:$epId"
                     if (!seenEpisodeIds.add(fullId)) continue
                     val epTitle = SmartChannelMapper.sanitizeMetadataField(row.string("name")).ifBlank { "Episode $epNum" }
-                    seasonsMap.getOrPut(1) { ArrayList() }.add(
+                    seasonsMap.getOrPut(seasonNum) { ArrayList() }.add(
                         VodEpisodeItem(
                             id = fullId,
-                            seasonNumber = 1,
+                            seasonNumber = seasonNum,
                             episodeNumber = epNum,
                             title = epTitle,
                             stalkerCmd = epCmd,
-                            stalkerSeriesNum = epNum.toString(),
+                            stalkerSeriesNum = declared.orEmpty(),
                         ),
                     )
                 }
@@ -942,9 +948,9 @@ class StalkerPortal(
 
         fun computeVodHasMore(page: Int, rowCount: Int, pageSize: Int?, total: Int?): Boolean = when {
             rowCount <= 0 -> false
-            pageSize != null && total != null -> (page * pageSize) < total
+            pageSize != null && total != null -> (page.toLong() * pageSize) < total
             pageSize != null -> rowCount >= pageSize
-            page == 1 && total != null -> rowCount < total
+            total != null -> page.toLong() * rowCount < total
             else -> false
         }
 

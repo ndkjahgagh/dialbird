@@ -403,11 +403,15 @@ internal fun IptvVodDetailDialog(
                     onFilterPerson = onFilterPerson,
                     fallbackPeopleContent = if (fallbackDirectors.isNotEmpty() || fallbackCast.isNotEmpty()) {
                         {
-                            VodPersonChipsGroup(
-                                directors = fallbackDirectors,
-                                cast = fallbackCast,
-                                onSelectPerson = onFilterPerson,
-                            )
+                            // Only indexed metadata can drive the library's person filter.
+                            if (fallbackDirectors.isNotEmpty()) {
+                                Text(stringResource(Res.string.vod_director_label), color = DialbirdTextMuted, fontSize = 11.sp)
+                                Text(fallbackDirectors.joinToString(", "))
+                            }
+                            if (fallbackCast.isNotEmpty()) {
+                                Text(stringResource(Res.string.vod_cast_label), color = DialbirdTextMuted, fontSize = 11.sp)
+                                Text(fallbackCast.joinToString(", "))
+                            }
                         }
                     } else {
                         null
