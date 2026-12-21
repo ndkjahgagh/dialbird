@@ -198,6 +198,7 @@ class SourceSyncControllerTest {
         initial: MainUiState = MainUiState(),
         checker: DispatcharrChangeChecker? = null,
         database: DialbirdDatabase? = null,
+        provider: com.dialbird.app.data.config.SourceSecretProvider? = null,
     ): Env {
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
         val ui = FakeUi(initial); val host = FakeHost(); val platform = FakePlatform(); val prefs = FakePrefs()
@@ -211,11 +212,12 @@ class SourceSyncControllerTest {
             playback = FakePlayback(),
             platform = platform,
             prefs = prefs,
-            secretStore = secrets,
+            secretStore = provider ?: secrets,
             dbProvider = { database ?: error("Room must not be touched by these paths") },
             syncRepositoryFactory = {
                 repoCalls++
-                throw IllegalStateException("no SyncRepository in JVM tests")
+                if (provider != null && database != null) SyncRepository(database, provider)
+                else throw IllegalStateException("no SyncRepository in JVM tests")
             },
             configMutex = Mutex(),
             toasts = toasts,
@@ -791,6 +793,68 @@ class SourceSyncControllerTest {
 
     private fun synced(id: String, lastSyncSec: Long) = source(id).copy(lastSyncEpochSec = lastSyncSec)
     private fun extra(id: String, lastSyncSec: Long) = ExtraEpgSourceEntity(id = id, name = id, epgUrl = "", lastSyncEpochSec = lastSyncSec)
+
+    @Test
+    fun guideOnlyMixedLaunchKeepsExistingCatalogOutOfFirstSync() {
+        val plan = LaunchSyncPolicy.planDueSources(
+            listOf(synced("new", 0L), synced("old", NOW_SEC - 12 * 3600L), synced("fresh", NOW_SEC)),
+            listOf(extra("external", 0)), NOW_SEC, 12, BackgroundSyncScope.EPG_ONLY,
+        )
+        assertEquals(LaunchSyncAction.FULL_SYNC, plan.action)
+        assertEquals(setOf("new"), plan.duePlaylistIds)
+        assertEquals(setOf("old"), plan.guideOnlyPlaylistIds)
+        assertEquals(setOf("external"), plan.dueExtraEpgIds)
+    }
+
+    @Test
+    fun rejectedSourceRestartsTheRefreshItInterrupted() = runTest(dispatcher) {
+        val dir = Files.createTempDirectory("dialbird-rejected-source").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
+        try {
+            repeat(com.dialbird.app.data.config.ConfigBackupCodec.MAX_PLAYLIST_SOURCES) {
+                db.playlistSourceDao().upsert(source("existing-$it"))
+            }
+            val e = env(database = db)
+            e.c.syncSingleSource("existing-0")
+            try {
+                e.c.persistSource(source("overflow"), SourceSecrets())
+                fail("source limit should reject the new source")
+            } catch (expected: IllegalStateException) {
+                assertTrue(expected.message.orEmpty().contains(VmStringKey.ERR_BACKUP_TOO_MANY_SOURCES.name))
+            }
+            runCurrent()
+            assertEquals(1, e.repoFactoryCalls())
+            assertNull(db.playlistSourceDao().getById("overflow"))
+        } finally {
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun unreadableExtraGuideRetainsCachedMetadataAndReportsFailure() = runTest(dispatcher) {
+        val dir = Files.createTempDirectory("dialbird-extra-guide").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
+        try {
+            val provider = object : com.dialbird.app.data.config.SourceSecretProvider by InMemorySecretStore() {
+                override fun getExtraEpgUrl(id: String): String = error("private storage failure")
+            }
+            val e = env(database = db, provider = provider)
+            val prev = extra("opaque", 123).copy(etag = "original", programCount = 42)
+            db.extraEpgSourceDao().upsert(prev)
+            val warning = e.c.syncExtraEpgSourcesLocked(listOf(prev)).orEmpty()
+            assertTrue(warning.startsWith("opaque: "))
+            assertFalse(warning.contains("private storage failure"))
+            val row = requireNotNull(db.extraEpgSourceDao().getById(prev.id))
+            assertEquals(prev.lastSyncEpochSec, row.lastSyncEpochSec)
+            assertEquals(prev.programCount, row.programCount)
+            assertEquals(prev.etag, row.etag)
+            assertFalse(row.lastError.isNullOrBlank())
+        } finally {
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
 
     @Test
     fun launchSyncPolicyFreshSourcesNeedNothing() {
