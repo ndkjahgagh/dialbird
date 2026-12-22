@@ -17,10 +17,13 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalWindowInfo
 import coil3.request.ImageRequest
 import com.dialbird.shared.ui.generated.resources.Res
@@ -150,6 +153,25 @@ actual fun Modifier.dialbirdPlatformBackDispatch(): Modifier = composed {
                 }
                 else -> false
             }
+        }
+    }
+}
+
+internal actual fun Modifier.desktopTvDpadFocusFallback(enabled: Boolean): Modifier = composed {
+    if (!enabled) {
+        this
+    } else {
+        val focusManager = LocalFocusManager.current
+        onKeyEvent { ev ->
+            if (ev.type != KeyEventType.KeyDown) return@onKeyEvent false
+            val dir = when {
+                ev.isDpadUpKey() -> FocusDirection.Up
+                ev.isDpadDownKey() -> FocusDirection.Down
+                ev.isDpadLeftKey() -> FocusDirection.Left
+                ev.isDpadRightKey() -> FocusDirection.Right
+                else -> null
+            } ?: return@onKeyEvent false
+            focusManager.moveFocus(dir)
         }
     }
 }

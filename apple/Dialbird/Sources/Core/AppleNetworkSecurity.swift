@@ -608,8 +608,16 @@ enum AppleNetworkAddressPolicy {
     /// Resolves `host` via `getaddrinfo` (or returns the literal IP if already canonical) and filters
     /// addresses according to `allowPrivateLan`, rejecting loopback/metadata always and rejecting
     /// private LAN IPs when `allowPrivateLan == false`.
-    static func resolveAndValidateUpstreamIPs(host: String, allowPrivateLan: Bool) -> [String]? {
-        guard case .approved(let ips) = resolveUpstream(host: host, allowPrivateLan: allowPrivateLan) else { return nil }
+    static func resolveAndValidateUpstreamIPs(
+        host: String,
+        allowPrivateLan: Bool,
+        cache: AppleDnsCache = .shared
+    ) -> [String]? {
+        guard case .approved(let ips) = resolveUpstream(
+            host: host,
+            allowPrivateLan: allowPrivateLan,
+            cache: cache
+        ) else { return nil }
         return ips
     }
 
@@ -739,6 +747,8 @@ final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
     private let allowRedirects: Bool
     private let maxRedirects: Int
     private let blockHttpsDowngrade: Bool
+    private let validateResolvedDns: Bool
+    private let explicitInitialTargetIsLan: Bool?
     private let lock = NSLock()
     private final class TaskState {
         weak var task: URLSessionTask?
@@ -754,19 +764,24 @@ final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
         customAuthHeaderNames: Set<String> = [],
         allowRedirects: Bool = true,
         maxRedirects: Int = 10,
-        blockHttpsDowngrade: Bool = true
+        blockHttpsDowngrade: Bool = true,
+        validateResolvedDns: Bool = true,
+        explicitInitialTargetIsLan: Bool? = nil
     ) {
         self.customAuthHeaderNames = customAuthHeaderNames
         self.allowRedirects = allowRedirects
         self.maxRedirects = max(0, maxRedirects)
         self.blockHttpsDowngrade = blockHttpsDowngrade
+        self.validateResolvedDns = validateResolvedDns
+        self.explicitInitialTargetIsLan = explicitInitialTargetIsLan
         super.init()
     }
 
     static func makeEphemeralSession(
         timeoutIntervalForRequest: TimeInterval = 12,
         customAuthHeaderNames: Set<String> = [],
-        allowRedirects: Bool = true
+        allowRedirects: Bool = true,
+        initialTargetIsLan: Bool? = nil
     ) -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCache = nil
@@ -775,15 +790,20 @@ final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = timeoutIntervalForRequest
         let delegate: OriginScopedRedirectDelegate
-        if customAuthHeaderNames.isEmpty && allowRedirects {
+        if customAuthHeaderNames.isEmpty && allowRedirects && initialTargetIsLan == nil {
             delegate = OriginScopedRedirectDelegate.shared
         } else {
             delegate = OriginScopedRedirectDelegate(
                 customAuthHeaderNames: customAuthHeaderNames,
-                allowRedirects: allowRedirects
+                allowRedirects: allowRedirects,
+                explicitInitialTargetIsLan: initialTargetIsLan
             )
         }
         return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+    }
+
+    private static func lanPortKey(_ port: Int) -> Int {
+        (port == 80 || port == 443) ? 0 : port
     }
 
     static func evaluateRedirect(
@@ -823,7 +843,7 @@ final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
             return RedirectEvaluation(request: nil, nextSameOrigin: false, nextLeftLanZone: true)
         }
 
-        let targetIsLan = AppleNetworkAddressPolicy.isPrivateOrLanHost(targetHost)
+        let targetIsLan = AppleStreamSecurity.isPrivateOrLanHostOrTunnel(targetHost)
         // Block public -> LAN pivot AND LAN -> public -> LAN re-entry.
         if !initialTargetIsLan && targetIsLan {
             return RedirectEvaluation(request: nil, nextSameOrigin: false, nextLeftLanZone: true)
@@ -831,9 +851,19 @@ final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
         if initialTargetIsLan && leftLanZone && targetIsLan {
             return RedirectEvaluation(request: nil, nextSameOrigin: false, nextLeftLanZone: true)
         }
+        let targetOrigin = AppleStreamSecurity.NormalizedOrigin(url: targetUrl)
+        // Pin LAN redirects strictly to the initial LAN host + portKey so one LAN target
+        // cannot pivot to another RFC1918 / LAN host or service port.
+        if initialTargetIsLan && targetIsLan,
+           let initialOrigin, let targetOrigin {
+            let sameLanEndpoint = (initialOrigin.host == targetOrigin.host)
+                && (lanPortKey(initialOrigin.port) == lanPortKey(targetOrigin.port))
+            if !sameLanEndpoint {
+                return RedirectEvaluation(request: nil, nextSameOrigin: false, nextLeftLanZone: true)
+            }
+        }
         let nextLeftLanZone = leftLanZone || (initialTargetIsLan && !targetIsLan)
 
-        let targetOrigin = AppleStreamSecurity.NormalizedOrigin(url: targetUrl)
         let nextSameOrigin = stillSameOrigin && (initialOrigin != nil) && (targetOrigin == initialOrigin)
         if nextSameOrigin {
             return RedirectEvaluation(
@@ -885,7 +915,8 @@ final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
         } else {
             let origUrl = task.originalRequest?.url
             let origOrigin = origUrl.flatMap(AppleStreamSecurity.NormalizedOrigin.init(url:))
-            let origIsLan = origUrl?.host.map(AppleNetworkAddressPolicy.isPrivateOrLanHost) ?? false
+            let origIsLan = explicitInitialTargetIsLan
+                ?? (origUrl?.host.map(AppleStreamSecurity.isPrivateOrLanHostOrTunnel) ?? false)
             state = HopState(
                 initialOrigin: origOrigin,
                 initialTargetIsLan: origIsLan,
@@ -915,6 +946,22 @@ final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
             blockHttpsDowngrade: blockHttpsDowngrade
         )
 
+        if validateResolvedDns,
+           let sanitized = eval.request,
+           let targetHost = sanitized.url?.host {
+            let allowPrivateForHop = snapshot.initialTargetIsLan && !eval.nextLeftLanZone
+            guard AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(
+                host: targetHost,
+                allowPrivateLan: allowPrivateForHop
+            ) != nil else {
+                lock.lock()
+                hopStates.removeValue(forKey: taskKey)
+                lock.unlock()
+                completionHandler(nil)
+                return
+            }
+        }
+
         lock.lock()
         if eval.request != nil {
             state.stillSameOrigin = eval.nextSameOrigin
@@ -933,5 +980,248 @@ final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
         lock.lock()
         hopStates.removeValue(forKey: ObjectIdentifier(task))
         lock.unlock()
+    }
+}
+
+/// Single-resolution IP-pinned HTTP(S) fetcher backed by `ApplePinnedHttpProvider` and manual
+/// hop-by-hop redirect validation (`OriginScopedRedirectDelegate.evaluateRedirect`) so neither
+/// initial requests nor redirect hops perform unpinned `URLSession` DNS lookups (preventing
+/// TTL=0 DNS rebinding TOCTOU).
+enum ApplePinnedHttpFetcher {
+    private final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        static let shared = RedirectBlockingDelegate()
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    private static func lanPortKey(_ port: Int) -> Int {
+        (port == 80 || port == 443) ? 0 : port
+    }
+
+    static func fetch(
+        request initialRequest: URLRequest,
+        allowPrivateLan: Bool,
+        maxBytes: Int,
+        timeoutInterval: TimeInterval = 12,
+        maxRedirects: Int = 10,
+        customAuthHeaderNames: Set<String> = [],
+        provider: ApplePinnedHttpProvider = .shared,
+        resolveUpstream: @escaping @Sendable (String, Bool) -> AppleNetworkAddressPolicy.UpstreamResolution = { host, allowLan in
+            AppleNetworkAddressPolicy.resolveUpstream(host: host, allowPrivateLan: allowLan)
+        }
+    ) async -> (data: Data, response: HTTPURLResponse)? {
+        guard maxBytes > 0,
+              let initialUrl = initialRequest.url,
+              initialUrl.user == nil,
+              initialUrl.password == nil,
+              let initialOrigin = AppleStreamSecurity.NormalizedOrigin(url: initialUrl),
+              !AppleNetworkAddressPolicy.isLoopbackOrMetadataHost(initialOrigin.host) else {
+            return nil
+        }
+        let initialIsLanHost = AppleStreamSecurity.isPrivateOrLanHostOrTunnel(initialOrigin.host)
+        if !allowPrivateLan && initialIsLanHost {
+            return nil
+        }
+
+        var effectiveInitialTargetIsLan: Bool? = nil
+        var stillSameOrigin = true
+        var leftLanZone = false
+        var currentRequest = initialRequest
+        var redirectCount = 0
+
+        while !Task.isCancelled {
+            guard let hopUrl = currentRequest.url,
+                  hopUrl.user == nil,
+                  hopUrl.password == nil,
+                  let hopOrigin = AppleStreamSecurity.NormalizedOrigin(url: hopUrl),
+                  !AppleNetworkAddressPolicy.isLoopbackOrMetadataHost(hopOrigin.host) else {
+                return nil
+            }
+            let allowPrivateForHop = allowPrivateLan && !leftLanZone
+            let resolution = await Task.detached(priority: .utility) {
+                resolveUpstream(hopOrigin.host, allowPrivateForHop)
+            }.value
+            guard !Task.isCancelled, case .approved(let resolvedIps) = resolution else {
+                return nil
+            }
+            let safeIps = resolvedIps.filter { ip in
+                let bare = AppleNetworkAddressPolicy.stripIpv6Zone(AppleNetworkAddressPolicy.stripBrackets(ip))
+                guard !bare.isEmpty,
+                      !AppleNetworkAddressPolicy.isLoopbackOrMetadataHost(bare),
+                      (AppleNetworkAddressPolicy.parseCanonicalIpv4(bare) != nil
+                          || AppleNetworkAddressPolicy.parseIpv6Bytes(bare) != nil) else {
+                    return false
+                }
+                if !allowPrivateForHop && AppleNetworkAddressPolicy.isPrivateOrLanHost(bare) {
+                    return false
+                }
+                return true
+            }
+            guard !safeIps.isEmpty else { return nil }
+
+            let approvedIps: [String]
+            if let expectedPlexIp = ApplePlexSmbPathHelper.extractPlexDirectIpv4(fromHost: hopOrigin.host) {
+                let matched = safeIps.filter { $0 == expectedPlexIp }
+                guard !matched.isEmpty else { return nil }
+                approvedIps = matched
+            } else {
+                approvedIps = safeIps
+            }
+
+            let resolvedIsPrivate = approvedIps.contains(where: { AppleNetworkAddressPolicy.isPrivateOrLanHost($0) })
+            let hopIsLan = resolvedIsPrivate || AppleStreamSecurity.isPrivateOrLanHostOrTunnel(hopOrigin.host)
+            if redirectCount == 0 {
+                if resolvedIsPrivate && !allowPrivateLan {
+                    return nil
+                }
+                effectiveInitialTargetIsLan = allowPrivateLan && (initialIsLanHost || resolvedIsPrivate)
+            } else {
+                let initialIsLan = effectiveInitialTargetIsLan ?? false
+                if hopIsLan {
+                    guard allowPrivateForHop, initialIsLan, !leftLanZone else { return nil }
+                    let sameLanEndpoint = (hopOrigin.host == initialOrigin.host)
+                        && (lanPortKey(hopOrigin.port) == lanPortKey(initialOrigin.port))
+                    guard sameLanEndpoint else { return nil }
+                }
+            }
+
+            let routeHost = AppleNetworkAddressPolicy.stripBrackets(hopOrigin.host)
+            guard let route = provider.createRoute(
+                host: routeHost,
+                port: Int32(hopOrigin.port),
+                approvedAddressLiterals: Array(approvedIps.prefix(4))
+            ) else {
+                return nil
+            }
+
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.urlCache = nil
+            cfg.httpCookieStorage = nil
+            cfg.httpShouldSetCookies = false
+            cfg.urlCredentialStorage = nil
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            cfg.timeoutIntervalForRequest = timeoutInterval
+            cfg.timeoutIntervalForResource = max(timeoutInterval, 24)
+            guard route.configure(configuration: cfg) else {
+                route.close()
+                return nil
+            }
+            let session = URLSession(configuration: cfg, delegate: RedirectBlockingDelegate.shared, delegateQueue: nil)
+
+            enum HopOutcome {
+                case redirect(URLRequest)
+                case success(Data, HTTPURLResponse)
+                case stop
+            }
+
+            let outcome: HopOutcome
+            do {
+                let (asyncBytes, resp) = try await session.bytes(for: currentRequest)
+                guard !Task.isCancelled, let http = resp as? HTTPURLResponse else {
+                    asyncBytes.task.cancel()
+                    session.invalidateAndCancel()
+                    route.close()
+                    return nil
+                }
+
+                if [301, 302, 303, 307, 308].contains(http.statusCode),
+                   let locationRaw = http.value(forHTTPHeaderField: "Location")?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !locationRaw.isEmpty {
+                    asyncBytes.task.cancel()
+                    session.invalidateAndCancel()
+                    route.close()
+
+                    guard redirectCount < maxRedirects,
+                          let nextUrl = URL(string: locationRaw, relativeTo: hopUrl)?.absoluteURL else {
+                        return nil
+                    }
+                    var candidateReq = currentRequest
+                    candidateReq.url = nextUrl
+                    if http.statusCode == 303 && candidateReq.httpMethod?.uppercased() != "HEAD" {
+                        candidateReq.httpMethod = "GET"
+                    }
+                    let eval = OriginScopedRedirectDelegate.evaluateRedirect(
+                        from: http.url ?? hopUrl,
+                        initialOrigin: initialOrigin,
+                        initialTargetIsLan: effectiveInitialTargetIsLan ?? false,
+                        stillSameOrigin: stillSameOrigin,
+                        leftLanZone: leftLanZone,
+                        newRequest: candidateReq,
+                        customAuthHeaderNames: customAuthHeaderNames,
+                        blockHttpsDowngrade: true
+                    )
+                    guard let sanitizedNext = eval.request else {
+                        return nil
+                    }
+                    stillSameOrigin = eval.nextSameOrigin
+                    leftLanZone = eval.nextLeftLanZone
+                    outcome = .redirect(sanitizedNext)
+                } else if (200...299).contains(http.statusCode),
+                          http.expectedContentLength <= Int64(maxBytes) {
+                    let taskBox = UncheckedSendable(value: asyncBytes.task)
+                    let dataOpt = try await withTaskCancellationHandler {
+                        var buf = Data()
+                        if http.expectedContentLength > 0 {
+                            buf.reserveCapacity(min(Int(http.expectedContentLength), 262_144))
+                        }
+                        var chunk = [UInt8]()
+                        chunk.reserveCapacity(16_384)
+                        for try await byte in asyncBytes {
+                            if Task.isCancelled { return Data?.none }
+                            chunk.append(byte)
+                            if chunk.count >= 16_384 {
+                                buf.append(contentsOf: chunk)
+                                chunk.removeAll(keepingCapacity: true)
+                                if buf.count > maxBytes { return Data?.none }
+                            }
+                        }
+                        if !chunk.isEmpty {
+                            buf.append(contentsOf: chunk)
+                        }
+                        if Task.isCancelled || buf.isEmpty || buf.count > maxBytes {
+                            return Data?.none
+                        }
+                        return buf
+                    } onCancel: {
+                        taskBox.value.cancel()
+                    }
+                    asyncBytes.task.cancel()
+                    session.invalidateAndCancel()
+                    route.close()
+                    if let data = dataOpt {
+                        outcome = .success(data, http)
+                    } else {
+                        outcome = .stop
+                    }
+                } else {
+                    asyncBytes.task.cancel()
+                    session.invalidateAndCancel()
+                    route.close()
+                    outcome = .stop
+                }
+            } catch {
+                session.invalidateAndCancel()
+                route.close()
+                return nil
+            }
+
+            switch outcome {
+            case .redirect(let nextReq):
+                currentRequest = nextReq
+                redirectCount += 1
+            case .success(let data, let http):
+                return (data, http)
+            case .stop:
+                return nil
+            }
+        }
+        return nil
     }
 }

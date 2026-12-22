@@ -2297,11 +2297,10 @@ struct PlayerOverlayView: View {
 
 /// In-memory sprite-sheet cache & redirect-safe non-disk-caching URLSession for Jellyfin Trickplay
 /// and Plex seek previews. Private Plex frames (`spec.sessionOnly == true`) bypass shared memory/disk caches.
-private final class TrickplaySpriteCache: @unchecked Sendable {
+final class TrickplaySpriteCache: @unchecked Sendable {
     static let shared = TrickplaySpriteCache()
     private static let maxSheetBytes = 16 * 1024 * 1024
 
-    let session: URLSession = OriginScopedRedirectDelegate.makeEphemeralSession(timeoutIntervalForRequest: 8)
     private let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 16
@@ -2326,6 +2325,60 @@ private final class TrickplaySpriteCache: @unchecked Sendable {
 
     static func maxAllowedBytes() -> Int {
         maxSheetBytes
+    }
+
+    static func isSafeTrickplayUrl(_ url: URL, allowPrivateLan: Bool) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.user == nil,
+              url.password == nil,
+              let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty else {
+            return false
+        }
+        if AppleNetworkAddressPolicy.isLoopbackOrMetadataHost(host) {
+            return false
+        }
+        if !allowPrivateLan && AppleNetworkAddressPolicy.isPrivateOrLanHost(host) {
+            return false
+        }
+        return true
+    }
+
+    /// M004: Validates initial-hop resolved upstream IPs off-main before issuing trickplay `URLSession` requests.
+    static func allowsInitialTrickplayRequest(
+        url: URL,
+        allowPrivateLan: Bool,
+        resolveUpstreamIPs: (String, Bool) -> [String]? = { host, allowLan in
+            AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: host, allowPrivateLan: allowLan)
+        }
+    ) -> Bool {
+        guard isSafeTrickplayUrl(url, allowPrivateLan: allowPrivateLan),
+              let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty else {
+            return false
+        }
+        return resolveUpstreamIPs(host, allowPrivateLan) != nil
+    }
+
+    /// M004: Single-resolution IP-pinned trickplay fetch (no second unpinned DNS lookup).
+    static func fetchSheetData(
+        for request: URLRequest,
+        allowPrivateLan: Bool,
+        timeoutInterval: TimeInterval = 8,
+        provider: ApplePinnedHttpProvider = .shared
+    ) async -> Data? {
+        guard let url = request.url,
+              isSafeTrickplayUrl(url, allowPrivateLan: allowPrivateLan) else {
+            return nil
+        }
+        return await ApplePinnedHttpFetcher.fetch(
+            request: request,
+            allowPrivateLan: allowPrivateLan,
+            maxBytes: maxAllowedBytes(),
+            timeoutInterval: timeoutInterval,
+            provider: provider
+        )?.data
     }
 }
 
@@ -2380,16 +2433,7 @@ private struct TrickplayTilePreviewView: View {
     private func loadCroppedTile() async {
         let trimmed = spec.imageUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = url.host,
-              !host.isEmpty else {
-            return
-        }
-        if AppleNetworkAddressPolicy.isLoopbackOrMetadataHost(host) {
-            return
-        }
-        if !spec.allowPrivateLan && AppleNetworkAddressPolicy.isPrivateOrLanHost(host) {
+              TrickplaySpriteCache.isSafeTrickplayUrl(url, allowPrivateLan: spec.allowPrivateLan) else {
             return
         }
 
@@ -2421,11 +2465,10 @@ private struct TrickplayTilePreviewView: View {
                     req.setValue(plexAuth.token, forHTTPHeaderField: "X-Plex-Token")
                 }
             }
-            guard let (data, resp) = try? await TrickplaySpriteCache.shared.session.data(for: req),
-                  !Task.isCancelled,
-                  let http = resp as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
-                  data.count <= TrickplaySpriteCache.maxAllowedBytes() else {
+            guard let data = await TrickplaySpriteCache.fetchSheetData(
+                for: req,
+                allowPrivateLan: spec.allowPrivateLan
+            ), !Task.isCancelled else {
                 return
             }
             let decoded: UIImage? = await Task.detached(priority: .utility) {

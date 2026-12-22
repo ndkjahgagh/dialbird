@@ -655,6 +655,10 @@ enum RecordingTimeline {
         let total = durations.count == partCount ? durations.values.reduce(0, +) : scheduled
         return (cumulative, total > cumulative ? total : 0)
     }
+
+    static func isLastPart(index: Int, partCount: Int, isActiveRecording: Bool) -> Bool {
+        !isActiveRecording && index >= max(0, partCount - 1)
+    }
 }
 
 private struct SavedRecordingPlayerSheet: View {
@@ -1020,7 +1024,11 @@ private struct SavedRecordingPlayerSheet: View {
             durations: knownDurations, offset: knownOffsets[currentPartIndex], scheduled: scheduled
         )
         if let rec = target.recording {
-            let isLast = currentPartIndex >= max(0, target.urls.count - 1)
+            let isLast = RecordingTimeline.isLastPart(
+                index: currentPartIndex,
+                partCount: target.urls.count,
+                isActiveRecording: rec.status == Recording.Companion.shared.ACTIVE
+            )
             model.store.saveRecordingWatchProgress(
                 recording: rec,
                 positionMs: totals.position,
@@ -1033,6 +1041,8 @@ private struct SavedRecordingPlayerSheet: View {
         } else {
             // M139: Persist Companion and Dispatcharr recording progress so resume & Continue Watching work.
             let channelId = target.companionItem?.channelId ?? target.dispatcharrRecording.map { String($0.channelId) }
+            let isRemoteActive = target.companionItem?.status == Recording.Companion.shared.ACTIVE
+                || target.dispatcharrRecording?.status == .recording
             ApplePlaybackState.shared.saveRemotePart(
                 store: model.store,
                 profileId: target.ownerProfileId,
@@ -1043,7 +1053,11 @@ private struct SavedRecordingPlayerSheet: View {
                 durationMs: totals.duration,
                 partIndex: Int32(currentPartIndex),
                 partPositionMs: pos,
-                isLastPart: currentPartIndex >= max(0, target.urls.count - 1)
+                isLastPart: RecordingTimeline.isLastPart(
+                    index: currentPartIndex,
+                    partCount: target.urls.count,
+                    isActiveRecording: isRemoteActive
+                )
             )
         }
     }

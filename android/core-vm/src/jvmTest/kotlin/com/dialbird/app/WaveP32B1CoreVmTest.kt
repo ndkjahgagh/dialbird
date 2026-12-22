@@ -4,6 +4,7 @@ import androidx.room.Room
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
@@ -16,6 +17,7 @@ import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.SportsReplayEntity
+import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackErrorCode
@@ -696,6 +698,171 @@ class WaveP32B1CoreVmTest {
             withTimeout(2_000L) { while (publishCalls.get() < 2) delay(20L) }
             assertEquals(2, publishCalls.get())
             assertFalse(store.catalogProjection.pendingWatchNextDeferred)
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // M092: >30 progress rows preserved in progressByKey across recordings, downloads, catalog & parentRules
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun m092_progressByKeyPreservesAll35RowsAcrossRecordingsDownloadsCatalogAndParentRules() = runBlocking {
+        val db = newInMemoryDb()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val nowMs = System.currentTimeMillis()
+            val src = source(id = "s1", type = SourceType.M3U_PLAYLIST)
+            val ch = ChannelEntity(
+                channelId = "ch-m092",
+                sourceId = src.id,
+                streamRef = "https://example.invalid/live.ts",
+                title = "News 1",
+                rawGroup = "News",
+                visibility = "visible",
+            )
+            db.playlistSourceDao().upsert(src)
+            db.channelDao().insertBatch(listOf(ch))
+            val rows = (1..35).map { idx ->
+                PlaybackProgressEntity(
+                    profileId = "default",
+                    itemKey = PlaybackProgressEntity.buildKey("iptv_vod", "vod-$idx"),
+                    itemType = "iptv_vod",
+                    itemId = "vod-$idx",
+                    title = "Movie $idx",
+                    positionMs = 600_000L + idx * 1_000L,
+                    durationMs = 3_600_000L,
+                    updatedAtEpochMs = nowMs - (idx * 60_000L),
+                )
+            }
+            db.playbackProgressDao().upsertAll(rows)
+
+            val store = createStore(db, scope)
+            store.catalogProjection.observeDatabase()
+            store.catalogProjection.reloadProfileScopedState("default")
+            val oldestKey = PlaybackProgressEntity.buildKey("iptv_vod", "vod-35")
+            withTimeout(5_000L) {
+                while (store.uiState.value.progressByKey.size < 35) delay(15L)
+            }
+            assertEquals(30, store.uiState.value.continueWatching.size)
+            assertTrue(oldestKey in store.uiState.value.progressByKey)
+
+            // Trigger recording observer projection
+            db.recordingDao().insert(
+                Recording(
+                    id = "rec-m092",
+                    channelId = ch.channelId,
+                    sourceId = src.id,
+                    channelTitle = ch.title,
+                    groupKey = "News",
+                    feedKey = ch.canonicalKey,
+                    title = "Recorded Show",
+                    startMs = nowMs - 3_600_000L,
+                    endMs = nowMs - 1_800_000L,
+                    status = Recording.COMPLETE,
+                ),
+            )
+            withTimeout(5_000L) { while (store.uiState.value.recordings.isEmpty()) delay(15L) }
+            assertEquals(30, store.uiState.value.continueWatching.size)
+            assertEquals(35, store.uiState.value.progressByKey.size)
+            assertTrue(oldestKey in store.uiState.value.progressByKey)
+
+            // Trigger download observer projection
+            db.vodDownloadDao().upsert(
+                VodDownloadEntity(
+                    downloadId = "dl-m092",
+                    profileId = "default",
+                    sourceId = src.id,
+                    itemKind = "iptv_movie",
+                    itemId = "vod-1",
+                    title = "Movie 1",
+                    streamRef = "https://example.invalid/m1.mp4",
+                    localPath = "/tmp/m1.mp4",
+                    status = VodDownloadEntity.STATUS_COMPLETED,
+                ),
+            )
+            withTimeout(5_000L) { while (store.uiState.value.vodDownloads.isEmpty()) delay(15L) }
+            assertEquals(30, store.uiState.value.continueWatching.size)
+            assertEquals(35, store.uiState.value.progressByKey.size)
+
+            // Trigger catalog projection & applyParentRules
+            store.catalogProjection.reloadCatalogFromDb(force = true)
+            assertEquals(30, store.uiState.value.continueWatching.size)
+            assertEquals(35, store.uiState.value.progressByKey.size)
+
+            store.parentalSession.applyParentRules(ParentRules(enabled = true, unlocked = true))
+            assertEquals(30, store.uiState.value.continueWatching.size)
+            assertEquals(35, store.uiState.value.progressByKey.size)
+            assertTrue(store.singlePlayback.resolveResumablePositionMs(oldestKey) > 0L)
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // M097: Live tune checks unfiltered EPG rating even when filtered UI EPG hides over-rated row
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun m097_liveTuneBlocksOverRatedBroadcastExcludedFromFilteredUiEpg() = runBlocking {
+        val db = newInMemoryDb()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val nowSec = System.currentTimeMillis() / 1000L
+            val engine = RecordingEngine()
+            val src = source(id = "s1", type = SourceType.M3U_PLAYLIST)
+            val ch = ChannelEntity(
+                channelId = "ch-rated",
+                sourceId = src.id,
+                streamRef = "https://example.invalid/live/rated.ts",
+                tvgId = "drama.epg",
+                tvgIdLower = "drama.epg",
+                title = "Drama HD",
+                rawGroup = "Entertainment",
+                visibility = "visible",
+            )
+            val overRatedProg = EpgProgramEntity(
+                sourceId = src.id,
+                tvgIdLower = "drama.epg",
+                startEpochSec = nowSec - 600L,
+                endEpochSec = nowSec + 1_800L,
+                title = "Mature Late Drama",
+                contentRating = "TV-MA",
+            )
+            db.playlistSourceDao().upsert(src)
+            db.channelDao().insertBatch(listOf(ch))
+            db.epgProgramDao().insertBatch(listOf(overRatedProg))
+
+            val prefs = InMemoryPreferencesStore()
+            val parental = ParentalControls(prefs).apply {
+                setPin("1234")
+                save(ParentRules(enabled = true, unlocked = false, maxRating = "PG"))
+            }
+            val store = createStore(db, scope, engine = engine, prefs = prefs)
+            store.hostLifecycle.isHostForeground = true
+            store.parentalSession.applyParentRules(parental.rules())
+            store.catalogProjection.reloadCatalogFromDb(force = true)
+            withTimeout(5_000L) { while (store.uiState.value.visibleChannels.isEmpty()) delay(15L) }
+
+            // Filtered UI EPG omits the TV-MA programme, yet live tune MUST still inspect unfiltered EPG and block!
+            val filteredUiPrograms = store.epgGuide.queryChannelPrograms(listOf(ch), nowSec - 1_800L, nowSec + 3_600L)[ch.channelId].orEmpty()
+            assertTrue("Filtered guide query must omit over-rated programme", filteredUiPrograms.isEmpty())
+            assertTrue("UI EPG summary must omit over-rated programme", store.uiState.value.epgByChannelId[ch.channelId].isNullOrEmpty())
+
+            store.openChannelInSinglePlayer(ch)
+            delay(150L)
+            assertTrue("Over-rated live broadcast must NOT open in player", engine.opens.isEmpty())
+            assertFalse(store.uiState.value.singlePlayer.isSinglePlayerOpen)
+            assertEquals(NavSection.SETTINGS, store.uiState.value.activeSection)
+
+            // Unlocking parental rules allows live tune to proceed.
+            store.parentalSession.applyParentRules(ParentRules(enabled = true, unlocked = true, maxRating = "PG"))
+            store.openChannelInSinglePlayer(ch)
+            withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
+            assertEquals(1, engine.opens.size)
         } finally {
             scope.cancel()
             db.close()

@@ -146,6 +146,11 @@ enum AppleStreamSecurity {
         return allowedPlaybackSchemes.contains(scheme)
     }
 
+    static func isPrivateOrLanHostOrTunnel(_ host: String) -> Bool {
+        AppleNetworkAddressPolicy.isPrivateOrLanHost(host)
+            || StreamUrlResolver.shared.isPrivateLanHostString(rawHost: host)
+    }
+
     static func isSameOrigin(_ lhs: URL, _ rhs: URL) -> Bool {
         guard let originA = NormalizedOrigin(url: lhs),
               let originB = NormalizedOrigin(url: rhs) else {
@@ -1484,14 +1489,23 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
             && !StreamUrlResolver.shared.isPrivateLanHostString(rawHost: origin.host)
     }
 
-    // The iOS/tvOS libmpv build has no system CA store. Validate HTTPS with URLSession.
+    // The iOS/tvOS libmpv build has no system CA store. Validate HTTPS with URLSession, and proxy
+    // non-LAN-literal http:// URLs (including public URLs on LAN sources and loopback/metadata hosts)
+    // so http -> https redirects validate TLS and http -> LAN/metadata redirects stay zone-gated.
     static func shouldProxyForMpv(
         url: URL, headers: [String: String], allowPrivateLan: Bool = false,
         dohEnabled: Bool = IptvHttpClient.Companion.shared.isDohEnabled()
     ) -> Bool {
-        url.scheme?.lowercased() == "https" || shouldProxyForPlayback(
+        guard let origin = AppleStreamSecurity.NormalizedOrigin(url: url) else { return false }
+        if origin.scheme == "https" || shouldProxyForPlayback(
             url: url, headers: headers, allowPrivateLan: allowPrivateLan, dohEnabled: dohEnabled
-        )
+        ) {
+            return true
+        }
+        let isAuthorizedLanHost = allowPrivateLan
+            && AppleNetworkAddressPolicy.isPrivateOrLanHost(origin.host)
+            && !AppleNetworkAddressPolicy.isLoopbackOrMetadataHost(origin.host)
+        return !isAuthorizedLanHost
     }
 
     static func isDashManifest(contentType: String, url: URL) -> Bool {
@@ -1541,9 +1555,11 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
             targetUrl: targetUrl,
             initialTail: tail,
             initialOrigin: origin,
-            // H27: Honor ResolvedPlaybackRequest.allowPrivateLan so *.plex.direct, *.ts.net, and split-DNS
-            // LAN hosts are allowed through the pinned hop instead of failing with HTTP 403.
-            initialTargetIsLan: AppleStreamSecurity.isPrivateOrLanUrl(targetUrl) || allowPrivateLan,
+            // H27 / H06: Only treat the initial route as LAN-authorized when allowPrivateLan is true
+            // AND the initial origin is a private/LAN/tunnel host (not loopback/metadata or a public URL).
+            initialTargetIsLan: allowPrivateLan
+                && AppleStreamSecurity.isPrivateOrLanHostOrTunnel(origin.host)
+                && !AppleNetworkAddressPolicy.isLoopbackOrMetadataHost(origin.host),
             headers: headers,
             customAuthHeaderNames: customAuthHeaderNames
         )

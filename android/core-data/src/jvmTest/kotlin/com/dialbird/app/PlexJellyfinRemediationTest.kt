@@ -1127,6 +1127,134 @@ class PlexJellyfinRemediationTest {
         }
     }
 
+    @Test
+    fun l286_l287_plexOfflineOutboxAgedRowAttemptedBeforeAbandonmentAndNewerOfflineRewindReplayed() = runTest {
+        val (db, dir) = createTempDb()
+        val baseUrl = "https://203-0-113-42.abc.plex.direct:32400"
+        val metadataRequests = CopyOnWriteArrayList<String>()
+        val timelineRequests = CopyOnWriteArrayList<String>()
+        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakePublicDns(), defaultAllowPrivateLan = false)
+            .newBuilder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val url = req.url.toString()
+                when {
+                    "/library/metadata/aged-500" in url -> {
+                        metadataRequests.add("aged-500")
+                        jsonResponse(req, 500, "{}")
+                    }
+                    "/library/metadata/aged-ok" in url -> {
+                        metadataRequests.add("aged-ok")
+                        jsonResponse(req, 200, """{"MediaContainer":{"Metadata":[{"ratingKey":"aged-ok","title":"Aged OK","type":"movie","duration":100000,"viewOffset":0,"viewCount":0}]}}""")
+                    }
+                    "/library/metadata/rewind-newer" in url -> {
+                        metadataRequests.add("rewind-newer")
+                        jsonResponse(req, 200, """{"MediaContainer":{"Metadata":[{"ratingKey":"rewind-newer","title":"Rewind Newer","type":"movie","duration":100000,"viewOffset":50000,"lastViewedAt":1500,"viewCount":0}]}}""")
+                    }
+                    "/library/metadata/server-newer" in url -> {
+                        metadataRequests.add("server-newer")
+                        jsonResponse(req, 200, """{"MediaContainer":{"Metadata":[{"ratingKey":"server-newer","title":"Server Newer","type":"movie","duration":100000,"viewOffset":5000,"lastViewedAt":2500,"viewCount":0}]}}""")
+                    }
+                    "/:/timeline" in url -> {
+                        timelineRequests.add(url)
+                        jsonResponse(req, 200, "{}")
+                    }
+                    else -> jsonResponse(req, 200, "{}")
+                }
+            }
+            .build()
+
+        try {
+            val dao = db.plexOfflineProgressOutboxDao()
+            val cfg = PlexConfig(
+                enabled = true,
+                accountToken = "acct",
+                serverAccessToken = "tok",
+                serverMachineId = "srv-1",
+                clientIdentifier = "cid",
+                ownerUserUuid = "u1",
+            )
+            val nowFlushMs = 1_000L + PlexOfflineOutboxSyncer.MAX_TRANSIENT_AGE_MS + 60_000L
+            // L286: Aged >30d rows are attempted once before abandonment (not skipped or falsely marked synced)
+            dao.upsert(
+                PlexOfflineProgressOutboxEntity(
+                    profileId = "default", plexUserUuid = "u1", serverMachineId = "srv-1",
+                    ratingKey = "aged-ok", positionMs = 25_000L, durationMs = 100_000L,
+                    markedWatched = false, updatedAtEpochMs = 1_000L,
+                ),
+            )
+            dao.upsert(
+                PlexOfflineProgressOutboxEntity(
+                    profileId = "default", plexUserUuid = "u1", serverMachineId = "srv-1",
+                    ratingKey = "aged-500", positionMs = 25_000L, durationMs = 100_000L,
+                    markedWatched = true, updatedAtEpochMs = 1_000L,
+                ),
+            )
+            val flushedAged = PlexOfflineOutboxSyncer.flushPending(
+                db = db,
+                plexClient = PlexClient(IptvHttpClient(okClient)),
+                config = cfg,
+                baseUrl = baseUrl,
+                deviceName = "Test",
+                nowEpochMs = { nowFlushMs },
+            )
+            assertEquals(1, flushedAged)
+            assertTrue("aged-ok" in metadataRequests)
+            assertTrue("aged-500" in metadataRequests)
+            assertNotNull(dao.getByKey("default", "u1", "srv-1", "aged-ok")?.syncedAtEpochMs)
+            val abandonedRow = assertNotNull(dao.getByKey("default", "u1", "srv-1", "aged-500"))
+            assertNull(abandonedRow.syncedAtEpochMs)
+            assertEquals("abandoned", abandonedRow.lastError)
+            assertTrue(dao.getPendingForServerMachine("srv-1").isEmpty())
+
+            // Re-queuing after abandonment must NOT carry over sticky markedWatched from the abandoned row (Daos.kt:2288)
+            assertTrue(
+                dao.upsertIfNewer(
+                    PlexOfflineProgressOutboxEntity(
+                        profileId = "default", plexUserUuid = "u1", serverMachineId = "srv-1",
+                        ratingKey = "aged-500", positionMs = 12_000L, durationMs = 100_000L,
+                        markedWatched = false, updatedAtEpochMs = nowFlushMs,
+                    ),
+                ),
+            )
+            assertFalse(assertNotNull(dao.getByKey("default", "u1", "srv-1", "aged-500")).markedWatched)
+
+            // L287: Newer offline rewind (updatedAt = 2000s > server lastViewedAt = 1500s) is replayed even though viewOffsetMs > positionMs
+            timelineRequests.clear()
+            dao.upsert(
+                PlexOfflineProgressOutboxEntity(
+                    profileId = "default", plexUserUuid = "u1", serverMachineId = "srv-1",
+                    ratingKey = "rewind-newer", positionMs = 10_000L, durationMs = 100_000L,
+                    markedWatched = false, updatedAtEpochMs = 2_000_000L,
+                ),
+            )
+            dao.upsert(
+                PlexOfflineProgressOutboxEntity(
+                    profileId = "default", plexUserUuid = "u1", serverMachineId = "srv-1",
+                    ratingKey = "server-newer", positionMs = 10_000L, durationMs = 100_000L,
+                    markedWatched = false, updatedAtEpochMs = 2_000_000L,
+                ),
+            )
+            val flushedL287 = PlexOfflineOutboxSyncer.flushPending(
+                db = db,
+                plexClient = PlexClient(IptvHttpClient(okClient)),
+                config = cfg,
+                baseUrl = baseUrl,
+                deviceName = "Test",
+                nowEpochMs = { 2_500_000L },
+            )
+            assertEquals(2, flushedL287)
+            assertEquals(1, timelineRequests.size)
+            assertTrue("ratingKey=rewind-newer" in timelineRequests.single())
+            assertTrue("time=10000" in timelineRequests.single())
+            assertNotNull(dao.getByKey("default", "u1", "srv-1", "rewind-newer")?.syncedAtEpochMs)
+            assertNotNull(dao.getByKey("default", "u1", "srv-1", "server-newer")?.syncedAtEpochMs)
+        } finally {
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
+
     // =========================================================================
     // P1-33: PlexEndpointRacer LAN priority, smbShare validation, Windows paths
     // =========================================================================

@@ -477,12 +477,20 @@ class IptvVodRepository(
             }
             val redactionCtx = StreamUrlResolver.buildRedactionContext(source.id, secrets)
             val allowPrivateLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, secrets)
+            val lanOrigin = if (allowPrivateLan) XtreamClient.lanPinForUrl(playlistUrl) else null
             val parsedRaw = if (LocalPlaylistReference.isLocal(playlistUrl)) {
                 val opener = localSourceOpenerInternal
                     ?: throw IOException("Local M3U playlist access is unavailable on this device")
                 val stream = opener(playlistUrl)
                     ?: throw IOException("Could not open local M3U playlist")
-                stream.use { M3uStreamParser.parseVodOnDemand(it, redactionCtx, allowPrivateLan = allowPrivateLan) }
+                stream.use {
+                    M3uStreamParser.parseVodOnDemand(
+                        it,
+                        redactionCtx,
+                        allowPrivateLan = allowPrivateLan,
+                        lanOrigin = lanOrigin,
+                    )
+                }
             } else {
                 val headers = StreamUrlResolver.safeCustomHeadersForUrl(playlistUrl, secrets)
                 httpClient.openStreamBufferedAsync(
@@ -492,7 +500,12 @@ class IptvVodRepository(
                     longCatalogImport = true,
                     allowPrivateLan = allowPrivateLan,
                 ).use { resp ->
-                    M3uStreamParser.parseVodOnDemand(resp.source, redactionCtx, allowPrivateLan = allowPrivateLan)
+                    M3uStreamParser.parseVodOnDemand(
+                        resp.source,
+                        redactionCtx,
+                        allowPrivateLan = allowPrivateLan,
+                        lanOrigin = lanOrigin,
+                    )
                 }
             }
             val parsed = sealM3uVodCatalog(parsedRaw, secrets.streamStorageKey.trim())

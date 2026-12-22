@@ -1,7 +1,10 @@
 package com.dialbird.app
 
+import com.dialbird.app.data.config.BackupPlaybackSettings
+import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.ModulePreferenceKeys
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.PlexConfig
@@ -11,10 +14,18 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.net.ParsedHttpUrl
+import com.dialbird.app.jellyfin.JellyfinItem
+import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
+import com.dialbird.app.player.BroadcastLoudnessMode
+import com.dialbird.app.player.StreamDiagnosticsSnapshot
+import com.dialbird.app.player.TrackType
+import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.api.SlotPlaybackConfig
+import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexEndpointRacer
 import com.dialbird.app.plex.PlexExternalSubtitle
@@ -27,18 +38,24 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -142,6 +159,137 @@ class Wave3BRemediationTest {
         // Once playback reaches startPos - 2s, real positions (including scrubbing back to 0) are accepted.
         assertEquals(119_000L, store.jellyfin.resolveSafeReportPositionMs("sess-1", 119_000L))
         assertEquals(5_000L, store.jellyfin.resolveSafeReportPositionMs("sess-1", 5_000L))
+    }
+
+    @Test
+    fun dec17_h09_backupRestoreStopPreservesRequestedStartPositionOverZero() = runBlocking {
+        val stopBodies = CopyOnWriteArrayList<String>()
+        val okClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                if (req.url.encodedPath.endsWith("/Sessions/Playing/Stopped")) {
+                    val buf = Buffer()
+                    req.body?.writeTo(buf)
+                    stopBodies.add(buf.readUtf8())
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(204)
+                    .message("No Content")
+                    .body(ByteArray(0).toResponseBody(null))
+                    .build()
+            }
+            .build()
+        val secrets = InMemorySecretStore().apply {
+            setJellyfinConfig(
+                JellyfinConfig(
+                    enabled = true,
+                    serverUrl = "http://192.168.1.20:8096",
+                    serverName = "Old Den",
+                    userId = "u1",
+                    username = "tester",
+                    accessToken = "tok-old",
+                    deviceId = "dev-1",
+                ),
+            )
+        }
+        val tmpDir = Files.createTempDirectory("dialbird-wave3b-h09-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(File(tmpDir, "test.db"))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val prefs = InMemoryPreferencesStore().apply {
+            edit(commit = true) {
+                putBoolean("onboarding_completed", true)
+                putBoolean(ModulePreferenceKeys.PREF_MODULE_JELLYFIN, true)
+            }
+        }
+        val zeroSlotEngine = object : PlaybackEngine {
+            override val slots: StateFlow<Map<Int, PlayerSlotState>> = MutableStateFlow(
+                mapOf(0 to PlayerSlotState(slotId = 0, channelId = "jf-1", status = SlotPlaybackStatus.READY)),
+            ).asStateFlow()
+            override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
+                override suspend fun open(request: com.dialbird.app.data.config.ResolvedPlaybackRequest, config: SlotPlaybackConfig) = Unit
+                override fun play() = Unit
+                override fun pause() = Unit
+                override fun seekTo(positionMs: Long) = Unit
+                override fun stop() = Unit
+                override fun setVolume(volume: Float) = Unit
+                override fun setPlaybackSpeed(speed: Float) = Unit
+                override fun setAudioDelayMs(delayMs: Long) = Unit
+                override fun setLoudnessMode(mode: BroadcastLoudnessMode) = Unit
+                override fun selectTrack(type: TrackType, trackId: String?) = Unit
+                override fun setVideoDecoderOverride(mode: VideoDecoderMode?) = Unit
+                override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
+                override fun currentPositionMs(): Long = 0L
+            }
+            override fun releaseSlot(slotId: Int) = Unit
+            override fun setFocusedAudioSlot(slotId: Int) = Unit
+            override fun supportsSoftwareVideoDecoder(): Boolean = false
+            override fun recommendedMaxMultiViewSlots(): Int = 2
+            override fun addListener(listener: PlaybackEngineListener) = Unit
+            override fun removeListener(listener: PlaybackEngineListener) = Unit
+            override fun releaseAll() = Unit
+        }
+        val store = DialbirdStore(
+            parentScope = scope,
+            prefs = prefs,
+            secretStore = secrets,
+            plexSecretStore = secrets,
+            jellyfinSecretStore = secrets,
+            dbProvider = { db },
+            playbackEngine = zeroSlotEngine,
+            httpClient = IptvHttpClient(okClient),
+            autoStartStartupLoads = false,
+            mainImmediate = Dispatchers.Unconfined,
+            ioDispatcher = Dispatchers.IO,
+            defaultDispatcher = Dispatchers.Default,
+        )
+        try {
+            store.jellyfin.getOrCreateJellyfinClient()
+            val plan = JellyfinPlaybackPlan(
+                itemId = "m1",
+                mediaSourceId = "ms1",
+                playSessionId = "sess-h09-restore",
+                directPlayUrl = "http://192.168.1.20:8096/v",
+            )
+            store.activeTarget = ActivePlaybackTarget.JellyfinItemTarget(
+                item = JellyfinItem(id = "m1", name = "Film", type = "Movie"),
+                plan = plan,
+            )
+            store.mutableUiState.update { it.copy(singlePlayer = it.singlePlayer.copy(isSinglePlayerOpen = true)) }
+            store.jellyfin.recordSessionStartPosition("sess-h09-restore", 120_000L)
+
+            val backupJson = ConfigBackupCodec.exportEncryptedJson(
+                sources = emptyList(),
+                secretProvider = InMemorySecretStore(),
+                favoriteIds = emptyList(),
+                groupPrefs = emptyList(),
+                myTeams = emptyList(),
+                settings = BackupPlaybackSettings(),
+                passphrase = "test-only",
+                jellyfinConfig = JellyfinConfig(
+                    enabled = true,
+                    serverUrl = "http://192.168.1.21:8096",
+                    serverName = "New Den",
+                    userId = "u2",
+                    username = "tester2",
+                    accessToken = "tok-new",
+                    deviceId = "dev-2",
+                ),
+            )
+            store.importBackupJson(backupJson, passphrase = "test-only")
+            withTimeout(5_000L) {
+                while (stopBodies.isEmpty()) delay(15L)
+            }
+            val payload = Json.parseToJsonElement(stopBodies.single()).jsonObject
+            assertEquals(1_200_000_000L, payload["PositionTicks"]?.jsonPrimitive?.content?.toLong())
+        } finally {
+            store.onCleared()
+            scope.cancel()
+            okClient.dispatcher.executorService.shutdownNow()
+            runCatching { db.close() }
+            tmpDir.deleteRecursively()
+        }
     }
 
     @Test

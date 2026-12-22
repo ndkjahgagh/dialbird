@@ -89,6 +89,8 @@ actual fun ProvidePlatformBackHost(content: @Composable () -> Unit) {
 
 actual fun Modifier.dialbirdPlatformBackDispatch(): Modifier = this
 
+internal actual fun Modifier.desktopTvDpadFocusFallback(enabled: Boolean): Modifier = this
+
 @Composable
 actual fun PlatformDialogWindowEffect(
     secure: Boolean,

@@ -42,6 +42,53 @@ class Tier1EnhancementsTest {
     }
 
     @Test
+    fun backupSuggestionsRejectNumericOnlyMatchesAndSupportNonLatinTitles() {
+        // Numeric-only titles (even with noise tags stripped) must never match on digits alone
+        val numTarget = ch("n1", "srcA", "101 HD")
+        val numCandidates = listOf(
+            ch("n2", "srcB", "101 FHD"),
+            ch("n3", "srcB", "1"),
+        )
+        assertTrue(
+            BackupSuggestionEngine.suggestBackups(numTarget, numCandidates, minScore = 0.0).isEmpty(),
+        )
+        assertTrue(
+            BackupSuggestionEngine.suggestBackups(ch("n0", "srcA", "1"), numCandidates, minScore = 0.0).isEmpty(),
+        )
+        // Shared digit token without any shared letter-containing token is also rejected
+        assertTrue(
+            BackupSuggestionEngine.suggestBackups(
+                ch("n4", "srcA", "101 Alpha"),
+                listOf(ch("n5", "srcB", "101 Beta")),
+                minScore = 0.1,
+            ).isEmpty(),
+        )
+
+        // Non-Latin titles (Arabic, Cyrillic, CJK) tokenize and match via letter-containing tokens
+        val arabicTarget = ch("ar1", "srcA", "الجزيرة HD")
+        val arabicMatch = ch("ar2", "srcB", "الجزيرة Live")
+        val arabicOther = ch("ar3", "srcB", "العربية HD")
+        assertEquals(
+            listOf("ar2"),
+            BackupSuggestionEngine.suggestBackups(arabicTarget, listOf(arabicMatch, arabicOther)).map { it.channel.channelId },
+        )
+
+        val cyrillicTarget = ch("ru1", "srcA", "Первый Канал")
+        val cyrillicMatch = ch("ru2", "srcB", "Первый Канал HD")
+        assertEquals(
+            listOf("ru2"),
+            BackupSuggestionEngine.suggestBackups(cyrillicTarget, listOf(cyrillicMatch)).map { it.channel.channelId },
+        )
+
+        val cjkTarget = ch("jp1", "srcA", "日本テレビ")
+        val cjkMatch = ch("jp2", "srcB", "日本テレビ 4K")
+        assertEquals(
+            listOf("jp2"),
+            BackupSuggestionEngine.suggestBackups(cjkTarget, listOf(cjkMatch)).map { it.channel.channelId },
+        )
+    }
+
+    @Test
     fun diskSpacePolicyAndEpgRatingCeilingBehaveSafely() {
         assertEquals(RecordingDiskSpacePolicy.Status.OK, RecordingDiskSpacePolicy.evaluate(-1L))
         assertEquals(RecordingDiskSpacePolicy.Status.OK, RecordingDiskSpacePolicy.evaluate(2L * 1024 * 1024 * 1024))

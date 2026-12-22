@@ -240,4 +240,34 @@ class V343DesktopGuiSyncLeaseTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun closeCancelsActiveJobDeterministicallyAcrossTightStartCloseLoop() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            repeat(150) { i ->
+                val mutex = Mutex()
+                val attempt = if (i % 2 == 0) {
+                    EpgRefreshLease.Attempt.Unavailable(IOException("ENOLCK"))
+                } else {
+                    EpgRefreshLease.Attempt.Busy
+                }
+                val lease = DesktopGuiSyncLease(
+                    tryAcquire = { attempt },
+                    syncMutex = mutex,
+                    waitTimeoutMs = 60_000L,
+                    pollMs = 20L,
+                    retryMs = 60_000L,
+                )
+                val job = lease.start(scope)!!
+                lease.close()
+                runBlocking { withTimeout(2_000L) { job.join() } }
+                assertTrue("iteration $i ($attempt): close() must cancel job", job.isCancelled)
+                assertFalse("iteration $i ($attempt): syncMutex must be unlocked after close()", mutex.isLocked)
+                assertFalse("iteration $i ($attempt): lease must not be held after close()", lease.isHeld)
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
 }

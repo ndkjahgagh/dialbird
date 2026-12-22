@@ -1232,4 +1232,79 @@ class PlayerScreenRemediationTest {
         )
         assertEquals(listOf("ch-3", "ch-1"), recents.map { it.channelId })
     }
+
+    /**
+     * H11: After OSD auto-hides and the progress poller sleeps, FF/RW media keys must refresh
+     * slot(0) position/duration in title time on the first press rather than seeking from stale HUD state.
+     */
+    @Test
+    fun h11_mediaFastForwardAndRewindAfterOsdAutoHideSeekFromLiveSlot0Position() = runComposeUiTest {
+        createStoreFixture().use { fixture ->
+            openTestVodSession(fixture)
+            fixture.engine.currentPosMs = 10_000L
+            fixture.engine.streamDurationMs = 300_000L
+            val pauseLabel = runBlocking { getString(Res.string.common_pause) }
+
+            setContent {
+                val st by fixture.store.uiState.collectAsStateMultiplatform()
+                val bridge = remember { object : PlatformUiBridge {} }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalDialbirdPlatformUi provides bridge,
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                                PlayerScreen(viewModel = fixture.store, state = st.copy(isTvDevice = true))
+                            }
+                        }
+                    }
+                }
+            }
+
+            waitForIdle()
+            mainClock.advanceTimeBy(120L)
+            waitForIdle()
+            onNodeWithText(pauseLabel).assertIsDisplayed()
+
+            // Let OSD auto-hide past 5,500ms so PlayerProgressPollerLeaf sleeps at ~10,000ms.
+            mainClock.advanceTimeBy(7_500L)
+            waitForIdle()
+            mainClock.advanceTimeBy(120L)
+            waitForIdle()
+            assertTrue(
+                "OSD must auto-hide before hidden-OSD media key test",
+                onAllNodesWithText(pauseLabel).fetchSemanticsNodes().isEmpty(),
+            )
+
+            // Playback advances silently on slot 0 while OSD is hidden.
+            fixture.engine.currentPosMs = 95_000L
+            onNode(isFocused()).performKeyInput {
+                pressKey(Key.MediaFastForward)
+            }
+            waitForIdle()
+            assertEquals(
+                "MediaFastForward must anchor from slot(0)=95_000ms (+15_000ms), not stale 10_000ms",
+                listOf(110_000L),
+                fixture.engine.seekTargets.toList(),
+            )
+
+            // Let OSD auto-hide again, advance slot 0 further, and verify MediaRewind anchors from 180_000ms.
+            mainClock.advanceTimeBy(7_500L)
+            waitForIdle()
+            mainClock.advanceTimeBy(120L)
+            waitForIdle()
+            assertTrue(onAllNodesWithText(pauseLabel).fetchSemanticsNodes().isEmpty())
+            fixture.engine.currentPosMs = 180_000L
+            onNode(isFocused()).performKeyInput {
+                pressKey(Key.MediaRewind)
+            }
+            waitForIdle()
+            assertEquals(
+                "MediaRewind must anchor from slot(0)=180_000ms (-15_000ms), not stale 110_000ms",
+                listOf(110_000L, 165_000L),
+                fixture.engine.seekTargets.toList(),
+            )
+        }
+    }
 }

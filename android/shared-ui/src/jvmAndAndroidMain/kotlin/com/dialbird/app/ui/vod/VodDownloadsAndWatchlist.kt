@@ -300,17 +300,29 @@ internal fun VodDownloadsBody(
                             )
                         }
                     }
-                    if (dl.status == VodDownloadEntity.STATUS_FAILED && dl.errorDetail.isNotBlank()) {
-                        Text(
-                            text = stringResource(
-                                when (dl.errorDetail) {
+                    val localizedErrorReason = when (dl.status) {
+                        VodDownloadEntity.STATUS_FAILED -> dl.errorDetail.trim().takeIf { it.isNotEmpty() }?.let { detail ->
+                            stringResource(
+                                when (detail) {
                                     com.dialbird.app.vod.VodDownloadManager.ERR_WIFI_REQUIRED -> Res.string.vod_download_wifi
                                     com.dialbird.app.vod.VodDownloadManager.ERR_QUOTA_EXCEEDED -> Res.string.vod_download_quota
                                     com.dialbird.app.vod.VodDownloadManager.ERR_INSUFFICIENT_STORAGE -> Res.string.vod_download_storage
                                     else -> Res.string.vod_download_failed
                                 },
-                            ),
-                            color = DialbirdRose,
+                            )
+                        }
+                        VodDownloadEntity.STATUS_PAUSED -> when (dl.errorDetail.trim()) {
+                            com.dialbird.app.vod.VodDownloadManager.ERR_WIFI_REQUIRED -> stringResource(Res.string.vod_download_wifi)
+                            com.dialbird.app.vod.VodDownloadManager.ERR_QUOTA_EXCEEDED -> stringResource(Res.string.vod_download_quota)
+                            com.dialbird.app.vod.VodDownloadManager.ERR_INSUFFICIENT_STORAGE -> stringResource(Res.string.vod_download_storage)
+                            else -> null
+                        }
+                        else -> null
+                    }
+                    if (!localizedErrorReason.isNullOrBlank()) {
+                        Text(
+                            text = localizedErrorReason,
+                            color = if (dl.status == VodDownloadEntity.STATUS_PAUSED) DialbirdGold else DialbirdRose,
                             fontSize = 12.sp,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,

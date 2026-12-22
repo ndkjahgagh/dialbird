@@ -874,6 +874,24 @@ class JellyfinControllerTest {
         assertEquals(1_200_000_000L, payload["PositionTicks"]?.jsonPrimitive?.content?.toLong())
     }
 
+    @Test fun dec17_h09_disconnectBeforeResumeSeekPreservesRequestedPosition() = runTest(dispatcher) {
+        val bodies = CopyOnWriteArrayList<String>()
+        val e = mockEnv(initial = configuredUi(), ioDispatcher = Dispatchers.IO) { req, body ->
+            if (req.url.encodedPath.endsWith("/Sessions/Playing/Stopped")) bodies.add(body)
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(204)
+                .message("No Content").body(ByteArray(0).toResponseBody(null)).build()
+        }
+        e.c.getOrCreateJellyfinClient()
+        e.playback.activeTarget = target("resume-disconnect")
+        e.playback.position = 0L
+        e.c.recordSessionStartPosition("resume-disconnect", 120_000L)
+        e.c.disconnectJellyfin()
+        awaitCondition { bodies.isNotEmpty() }
+        advanceUntilIdle()
+        val payload = Json.parseToJsonElement(bodies.single()).jsonObject
+        assertEquals(1_200_000_000L, payload["PositionTicks"]?.jsonPrimitive?.content?.toLong())
+    }
+
     @Test fun flushActiveSessionStops_deliversStoppedReportAndClearsClient() = runTest(dispatcher) {
         val requests = CopyOnWriteArrayList<Pair<String, String>>()
         // The stop report goes through OkHttp's own enqueue thread; on the virtual-time test dispatcher the

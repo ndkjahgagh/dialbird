@@ -1158,39 +1158,31 @@ extension ApplePlayerSlotHandle {
         guard !subs.isEmpty else { return }
 
         var newRouteIds: [String] = []
+        var newAttachedByUrl: [String: ExternalSubtitleConfig] = [:]
         for sub in subs where !sub.url.isEmpty {
-            guard let subUrl = URL(string: sub.url) else { continue }
-            let effectiveSubUrlString: String
-            if subUrl.isFileURL {
-                guard let mainUrl, AppleStreamSecurity.isAllowedLocalMediaFileURL(mainUrl),
-                      AppleStreamSecurity.isAllowedLocalMediaFileURL(subUrl) else { continue }
-                effectiveSubUrlString = subUrl.absoluteString
-            } else if !AppleStreamSecurity.isAllowedNetworkMediaURLString(sub.url) {
-                continue
-            } else if AppleOriginBoundAuthProxy.shouldProxyForMpv(
-                url: subUrl, headers: headersSnapshot, allowPrivateLan: allowLanSnapshot
-            ) {
-                guard let registered = AppleOriginBoundAuthProxy.shared.registerRoute(
-                    targetUrl: subUrl,
-                    headers: AppleStreamSecurity.subtitleHeaders(headersSnapshot, main: mainUrl, subtitle: subUrl),
-                    allowPrivateLan: allowLanSnapshot
-                ) else {
-                    continue
-                }
-                newRouteIds.append(registered.routeId)
-                effectiveSubUrlString = registered.proxyUrl.absoluteString
-            } else {
-                effectiveSubUrlString = subUrl.absoluteString
+            guard let resolution = Self.resolveSidecarSubtitle(
+                sub: sub,
+                mainUrl: mainUrl,
+                headers: headersSnapshot,
+                allowPrivateLan: allowLanSnapshot
+            ) else { continue }
+            if let routeId = resolution.routeId {
+                newRouteIds.append(routeId)
             }
+            let effectiveSubUrlString = resolution.effectiveUrlString
+            newAttachedByUrl[effectiveSubUrlString] = sub
             let mode = sub.isDefault ? "select" : "auto"
-            let title = sub.label.isEmpty ? sub.language : sub.label
+            let title = Self.mpvSidecarTitle(for: sub)
             mpvCommand(mpv, args: ["sub-add", effectiveSubUrlString, mode, title, sub.language])
         }
 
-        if !newRouteIds.isEmpty {
+        if !newRouteIds.isEmpty || !newAttachedByUrl.isEmpty {
             stateLock.lock()
             if openGeneration == expectedOpenGeneration {
                 activeSubtitleProxyRouteIds.append(contentsOf: newRouteIds)
+                for (k, v) in newAttachedByUrl {
+                    attachedSidecarsByEffectiveUrl[k] = v
+                }
                 stateLock.unlock()
             } else {
                 stateLock.unlock()
@@ -1347,6 +1339,7 @@ extension ApplePlayerSlotHandle {
         guard mpv_get_property(mpv, "track-list/count", MPV_FORMAT_INT64, &count) >= 0 else { return }
         var audioOpts: [MediaTrackOption] = []
         var subOpts: [MediaTrackOption] = []
+        var externalFilenamesByTrackId: [String: String] = [:]
         for idx in 0..<Int(count) {
             let typeStr = mpvGetString(mpv, "track-list/\(idx)/type") ?? ""
             let idVal = mpvGetInt64(mpv, "track-list/\(idx)/id")
@@ -1399,6 +1392,11 @@ extension ApplePlayerSlotHandle {
                 continue
             }
             let external = mpvGetFlag(mpv, "track-list/\(idx)/external")
+            if external && typeStr == "sub",
+               let extFilename = mpvGetString(mpv, "track-list/\(idx)/external-filename"),
+               !extFilename.isEmpty {
+                externalFilenamesByTrackId["\(idVal)"] = extFilename
+            }
             var ffIndex: Int64 = -1
             _ = mpv_get_property(mpv, "track-list/\(idx)/ff-index", MPV_FORMAT_INT64, &ffIndex)
             let index = Int32(exactly: ffIndex) ?? -1
@@ -1410,8 +1408,14 @@ extension ApplePlayerSlotHandle {
         }
         stateLock.lock()
         let sidecars = currentConfig?.activeSubtitles ?? []
+        let attachedByUrl = attachedSidecarsByEffectiveUrl
         stateLock.unlock()
-        let tagged = AppleModelBuilders.shared.withSidecarRoles(tracks: subOpts, sidecars: sidecars)
+        let tagged = Self.attachSidecarRoles(
+            tracks: subOpts,
+            sidecars: sidecars,
+            attachedByExternalFilename: attachedByUrl,
+            externalFilenamesByTrackId: externalFilenamesByTrackId
+        )
         engine?.updateSlotTracks(slotId: slotId, audioTracks: audioOpts, subtitleTracks: tagged)
     }
 
@@ -1439,6 +1443,102 @@ extension ApplePlayerSlotHandle {
         return val != 0
     }
     #endif
+
+    struct ResolvedSidecarSubtitle {
+        let effectiveUrlString: String
+        let routeId: String?
+    }
+
+    /// M001: Preserve `sub.label` verbatim for `sub-add` title so `MpvTrackList` lookup never
+    /// mismatches an empty label against `sub.language`.
+    static func mpvSidecarTitle(for sub: ExternalSubtitleConfig) -> String {
+        sub.label
+    }
+
+    /// M011 / H06 / M046: Admits sandbox-verified `file://` sidecars alongside local media or
+    /// validates & proxies external network subtitle URLs.
+    static func resolveSidecarSubtitle(
+        sub: ExternalSubtitleConfig,
+        mainUrl: URL?,
+        headers: [String: String],
+        allowPrivateLan: Bool,
+        dohEnabled: Bool = IptvHttpClient.Companion.shared.isDohEnabled(),
+        registerProxyRoute: (URL, [String: String], Bool) -> AppleOriginBoundAuthProxy.RegisteredRoute? = { url, hdrs, allowLan in
+            AppleOriginBoundAuthProxy.shared.registerRoute(targetUrl: url, headers: hdrs, allowPrivateLan: allowLan)
+        }
+    ) -> ResolvedSidecarSubtitle? {
+        guard !sub.url.isEmpty, let subUrl = URL(string: sub.url) else { return nil }
+        if subUrl.isFileURL {
+            guard let mainUrl,
+                  AppleStreamSecurity.isAllowedLocalMediaFileURL(mainUrl),
+                  AppleStreamSecurity.isAllowedLocalMediaFileURL(subUrl) else {
+                return nil
+            }
+            return ResolvedSidecarSubtitle(effectiveUrlString: subUrl.absoluteString, routeId: nil)
+        }
+        guard AppleStreamSecurity.isAllowedNetworkMediaURLString(sub.url) else { return nil }
+        if AppleOriginBoundAuthProxy.shouldProxyForMpv(
+            url: subUrl, headers: headers, allowPrivateLan: allowPrivateLan, dohEnabled: dohEnabled
+        ) {
+            let scopedHeaders = AppleStreamSecurity.subtitleHeaders(headers, main: mainUrl, subtitle: subUrl)
+            guard let registered = registerProxyRoute(subUrl, scopedHeaders, allowPrivateLan) else {
+                return nil
+            }
+            return ResolvedSidecarSubtitle(effectiveUrlString: registered.proxyUrl.absoluteString, routeId: registered.routeId)
+        }
+        return ResolvedSidecarSubtitle(effectiveUrlString: subUrl.absoluteString, routeId: nil)
+    }
+
+    /// M001: Applies `MpvTrackList.attachSidecarRoles` first, then resolves empty-label or duplicate-label
+    /// external sidecars via mpv's `external-filename` or unique empty-label language match.
+    static func attachSidecarRoles(
+        tracks: [MediaTrackOption],
+        sidecars: [ExternalSubtitleConfig],
+        attachedByExternalFilename: [String: ExternalSubtitleConfig] = [:],
+        externalFilenamesByTrackId: [String: String] = [:]
+    ) -> [MediaTrackOption] {
+        let tagged = AppleModelBuilders.shared.withSidecarRoles(tracks: tracks, sidecars: sidecars)
+        guard !sidecars.isEmpty else { return tagged }
+        return tagged.map { track in
+            guard track.isExternal, track.externalStreamId == nil else { return track }
+            let matchedByFilename = externalFilenamesByTrackId[track.trackId].flatMap { attachedByExternalFilename[$0] }
+            let matchedEmptyLabel: ExternalSubtitleConfig?
+            if matchedByFilename == nil,
+               track.rawLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let emptyLabelSidecars = sidecars.filter {
+                    $0.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                let lang = track.language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let langMatches = lang.isEmpty
+                    ? emptyLabelSidecars
+                    : emptyLabelSidecars.filter {
+                        $0.language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lang
+                    }
+                matchedEmptyLabel = langMatches.count == 1 ? langMatches.first : nil
+            } else {
+                matchedEmptyLabel = nil
+            }
+            guard let sidecar = matchedByFilename ?? matchedEmptyLabel else { return track }
+            return track.doCopy(
+                groupIndex: track.groupIndex,
+                trackIndex: track.trackIndex,
+                label: track.label,
+                language: track.language,
+                isSelected: track.isSelected,
+                trackType: track.trackType,
+                rawLabel: track.rawLabel,
+                channelCount: track.channelCount,
+                mimeType: track.mimeType,
+                isDefault: track.isDefault,
+                trackId: track.trackId,
+                isForced: track.isForced || sidecar.isForced,
+                isHearingImpaired: track.isHearingImpaired || sidecar.isHearingImpaired,
+                isExternal: track.isExternal,
+                streamIndex: track.streamIndex,
+                externalStreamId: sidecar.streamId ?? track.externalStreamId
+            )
+        }
+    }
 
     private static let httpStatusRegexes: [NSRegularExpression] = [
         try? NSRegularExpression(

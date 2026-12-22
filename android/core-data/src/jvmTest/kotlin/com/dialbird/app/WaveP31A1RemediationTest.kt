@@ -6,6 +6,7 @@ import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.LanOnboardingI18n
 import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalGate
@@ -22,6 +23,7 @@ import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.ingest.XtreamClient
 import com.dialbird.app.data.mapping.MappedChannelCandidate
+import com.dialbird.app.data.net.DesktopCaBundleExporter
 import com.dialbird.app.data.net.DesktopSystemTrust
 import kotlinx.coroutines.runBlocking
 import okio.Buffer
@@ -430,5 +432,49 @@ class WaveP31A1RemediationTest {
         // Oversized payload message names the largest collection.
         val msg = UserSyncRepository.describeOversizedSyncPayload(payload)
         assertTrue(msg.contains("channel customizations") && msg.contains("5000"))
+    }
+
+    @Test
+    fun m056_macOsTrustSettingsRecognizesAppleX509BasicAndX509BasicPolicies() {
+        val fpAppleBasic = "a1".repeat(32)
+        val fpBasic = "b2".repeat(32)
+        val fpDenied = "c3".repeat(32)
+        val dump = """
+            Cert 0: Corp Root CA
+            SHA-256 Hash: $fpAppleBasic
+            Number of trust settings : 1
+            Trust Setting 0:
+               Policy OID : Apple X509 Basic
+               Result Type: kSecTrustSettingsResultTrustRoot
+            Cert 1: Lab Root CA
+            SHA-256 Hash: $fpBasic
+            Number of trust settings : 1
+            Trust Setting 0:
+               Policy OID : X509 Basic
+               Result Type: kSecTrustSettingsResultTrustAsRoot
+            Cert 2: Revoked Root CA
+            SHA-256 Hash: $fpDenied
+            Number of trust settings : 1
+            Trust Setting 0:
+               Policy OID : Apple X509 Basic
+               Result Type: kSecTrustSettingsResultDeny
+        """.trimIndent()
+        val policy = DesktopCaBundleExporter.parseMacOsTrustSettings(userDump = dump, adminDump = null)
+        assertTrue(fpAppleBasic in policy.explicitSslTrustedFingerprints)
+        assertTrue(fpBasic in policy.explicitSslTrustedFingerprints)
+        assertTrue("corp root ca" in policy.explicitSslTrustedSubjectNames)
+        assertTrue("lab root ca" in policy.explicitSslTrustedSubjectNames)
+        assertTrue(fpDenied in policy.deniedFingerprints)
+        assertFalse(fpDenied in policy.explicitSslTrustedFingerprints)
+    }
+
+    @Test
+    fun l279_lanOnboardingI18nChineseErrSaveFailedHasNoStraySpace() {
+        val zh = LanOnboardingI18n.stringsFor("zh-CN")
+        assertEquals("无法保存源。请解锁设备后重试。", zh.errSaveFailed)
+        for (lang in listOf("en", "es", "zh-CN", "hi", "ar", "pt-BR", "fr")) {
+            val s = LanOnboardingI18n.stringsFor(lang)
+            assertFalse("Unexpected Android mention in $lang errSaveFailed", "Android" in s.errSaveFailed)
+        }
     }
 }

@@ -418,18 +418,6 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
         return c
     }()
 
-    let artworkSession: URLSession = OriginScopedRedirectDelegate.makeEphemeralSession(
-        timeoutIntervalForRequest: 12
-    )
-
-    let publicArtworkSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
-        cfg.httpCookieStorage = nil
-        cfg.httpShouldSetCookies = false
-        cfg.timeoutIntervalForRequest = 12
-        return URLSession(configuration: cfg, delegate: OriginScopedRedirectDelegate.shared, delegateQueue: nil)
-    }()
-
     private init() {}
 
     var currentEpoch: UInt64 {
@@ -527,6 +515,58 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
             return LanArtworkOriginPolicy.shared.isConfiguredLanArtworkUrl(rawUrl: url.absoluteString)
         }
         return true
+    }
+
+    static func allowPrivateLanForArtwork(url: URL, attachMediaServerAuth: Bool) -> Bool {
+        let rawUrl = url.absoluteString
+        if LanArtworkOriginPolicy.shared.isConfiguredLanArtworkUrl(rawUrl: rawUrl) {
+            return true
+        }
+        if attachMediaServerAuth {
+            return shared.tokenHeader(for: url) != nil
+                || !(IptvHttpClient.Companion.shared.resolveJellyfinArtworkAuthHeader(allowedOriginUrl: rawUrl) ?? "").isEmpty
+        }
+        return false
+    }
+
+    /// M004: Validates initial-hop resolved upstream IPs off-main before sending artwork requests via `URLSession`,
+    /// rejecting public DNS names that resolve to private/loopback/metadata IPs when private LAN is not authorized.
+    static func allowsInitialArtworkRequest(
+        url: URL,
+        attachMediaServerAuth: Bool,
+        resolveUpstreamIPs: (String, Bool) -> [String]? = { host, allowPrivateLan in
+            AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: host, allowPrivateLan: allowPrivateLan)
+        }
+    ) -> Bool {
+        guard isSafeImageUrl(url, attachMediaServerAuth: attachMediaServerAuth),
+              let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty else {
+            return false
+        }
+        let allowPrivateLan = allowPrivateLanForArtwork(url: url, attachMediaServerAuth: attachMediaServerAuth)
+        return resolveUpstreamIPs(host, allowPrivateLan) != nil
+    }
+
+    /// M004: Single-resolution IP-pinned artwork fetch (no second unpinned DNS lookup).
+    static func fetchArtworkData(
+        for request: URLRequest,
+        attachMediaServerAuth: Bool,
+        maxBytes: Int,
+        timeoutInterval: TimeInterval = 12,
+        provider: ApplePinnedHttpProvider = .shared
+    ) async -> Data? {
+        guard let url = request.url,
+              isSafeImageUrl(url, attachMediaServerAuth: attachMediaServerAuth) else {
+            return nil
+        }
+        let allowPrivateLan = allowPrivateLanForArtwork(url: url, attachMediaServerAuth: attachMediaServerAuth)
+        return await ApplePinnedHttpFetcher.fetch(
+            request: request,
+            allowPrivateLan: allowPrivateLan,
+            maxBytes: maxBytes,
+            timeoutInterval: timeoutInterval,
+            provider: provider
+        )?.data
     }
 
     private static func normalizedOrigin(for urlString: String) -> String? {
@@ -627,87 +667,42 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
                 req.setValue(plexAuth.token, forHTTPHeaderField: "X-Plex-Token")
             }
         }
-        let session = attachMediaServerAuth
-            ? ApplePlexArtworkAuthStore.shared.artworkSession
-            : ApplePlexArtworkAuthStore.shared.publicArtworkSession
-        do {
-            // Opt #8: stream artwork bytes with upfront declared-length rejection and incremental 16 MiB cap
-            // so oversized responses are aborted before buffering in RAM.
-            let (asyncBytes, resp) = try await session.bytes(for: req)
-            defer { asyncBytes.task.cancel() }
-            guard !Task.isCancelled,
-                  let http = resp as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode) else {
-                return
-            }
-            if http.expectedContentLength > Int64(Self.maxArtworkBytes) {
-                return
-            }
-            let reader = Task.detached(priority: .utility) { () throws -> Data? in
-                var buf = Data()
-                if http.expectedContentLength > 0 {
-                    buf.reserveCapacity(min(Int(http.expectedContentLength), 262_144))
-                }
-                var chunk = [UInt8]()
-                chunk.reserveCapacity(16_384)
-                for try await byte in asyncBytes {
-                    if Task.isCancelled { return nil }
-                    chunk.append(byte)
-                    if chunk.count >= 16_384 {
-                        buf.append(contentsOf: chunk)
-                        chunk.removeAll(keepingCapacity: true)
-                        if buf.count > Self.maxArtworkBytes { return nil }
-                    }
-                }
-                if !chunk.isEmpty {
-                    buf.append(contentsOf: chunk)
-                }
-                if Task.isCancelled || buf.isEmpty || buf.count > Self.maxArtworkBytes {
-                    return nil
-                }
-                return buf
-            }
-            let dataOpt = try await withTaskCancellationHandler {
-                try await reader.value
-            } onCancel: {
-                reader.cancel()
-                asyncBytes.task.cancel()
-            }
-            guard let data = dataOpt, !Task.isCancelled else {
-                return
-            }
-            // P63: Downsample oversized provider posters via ImageIO instead of decoding full-res bitmaps into memory.
-            let decoded: UIImage? = await Task.detached(priority: .utility) {
-                if let src = CGImageSourceCreateWithData(data as CFData, nil) {
-                    let opts: [CFString: Any] = [
-                        kCGImageSourceCreateThumbnailFromImageAlways: true,
-                        kCGImageSourceCreateThumbnailWithTransform: true,
-                        kCGImageSourceShouldCacheImmediately: true,
-                        kCGImageSourceThumbnailMaxPixelSize: 640
-                    ]
-                    if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
-                        return UIImage(cgImage: cg)
-                    }
-                }
-                guard let raw = UIImage(data: data) else { return nil }
-                return raw.preparingForDisplay() ?? raw
-            }.value
-            guard !Task.isCancelled, let uiImg = decoded else {
-                return
-            }
-            if attachMediaServerAuth {
-                guard ApplePlexArtworkAuthStore.shared.currentEpoch == expectedEpoch else {
-                    loadedImage = nil
-                    return
-                }
-                ApplePlexArtworkAuthStore.shared.storeCachedImage(uiImg, forUrl: trimmed, epoch: expectedEpoch)
-            } else {
-                ApplePlexArtworkAuthStore.shared.storeCachedPublicImage(uiImg, forUrl: trimmed)
-            }
-            loadedImage = uiImg
-        } catch {
-            // Keep placeholder on transient image load errors.
+        guard let data = await ApplePlexArtworkAuthStore.fetchArtworkData(
+            for: req,
+            attachMediaServerAuth: attachMediaServerAuth,
+            maxBytes: Self.maxArtworkBytes
+        ), !Task.isCancelled else {
+            return
         }
+        // P63: Downsample oversized provider posters via ImageIO instead of decoding full-res bitmaps into memory.
+        let decoded: UIImage? = await Task.detached(priority: .utility) {
+            if let src = CGImageSourceCreateWithData(data as CFData, nil) {
+                let opts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 640
+                ]
+                if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                    return UIImage(cgImage: cg)
+                }
+            }
+            guard let raw = UIImage(data: data) else { return nil }
+            return raw.preparingForDisplay() ?? raw
+        }.value
+        guard !Task.isCancelled, let uiImg = decoded else {
+            return
+        }
+        if attachMediaServerAuth {
+            guard ApplePlexArtworkAuthStore.shared.currentEpoch == expectedEpoch else {
+                loadedImage = nil
+                return
+            }
+            ApplePlexArtworkAuthStore.shared.storeCachedImage(uiImg, forUrl: trimmed, epoch: expectedEpoch)
+        } else {
+            ApplePlexArtworkAuthStore.shared.storeCachedPublicImage(uiImg, forUrl: trimmed)
+        }
+        loadedImage = uiImg
     }
 }
 

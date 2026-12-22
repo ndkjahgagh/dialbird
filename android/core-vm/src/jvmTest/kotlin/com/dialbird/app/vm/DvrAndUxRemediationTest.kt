@@ -58,6 +58,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.buffer
 import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
@@ -660,6 +661,145 @@ class DvrAndUxRemediationTest {
             controller.onCleared()
         } finally {
             withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
+            runCatching { db.close() }
+            mainExec.shutdownNow()
+            ioExec.shutdownNow()
+            defExec.shutdownNow()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun l231_speedTestHandlesSingleReadUnder64KiBAndExcludesFirstReadTtfbFromMultiReadMbps(): Unit = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-ux-l231-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("test.db"))
+        val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "test-l231-main") }
+        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "test-l231-io") }
+        val defExec = Executors.newSingleThreadExecutor { r -> Thread(r, "test-l231-default") }
+        val mainDisp = mainExec.asCoroutineDispatcher()
+        val ioDisp = ioExec.asCoroutineDispatcher()
+        val defDisp = defExec.asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        var mockHttp: OkHttpClient? = null
+        try {
+            val fakeClockMs = AtomicLong(1_000L)
+            val mode = AtomicInteger(0) // 0 = 32KiB single-read, 1 = 192KiB multi-read, 2 = 0B empty
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                if (req.method == "HEAD") {
+                    fakeClockMs.addAndGet(15L)
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                } else {
+                    when (mode.get()) {
+                        0 -> {
+                            fakeClockMs.addAndGet(20L)
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(ByteArray(32 * 1024).toResponseBody(null))
+                                .build()
+                        }
+                        1 -> {
+                            // 192 KiB streaming response (Okio reads 8 KiB segments): first read incurs 200ms TTFB;
+                            // remaining 184 KiB complete over 100ms (188,416 B / 0.1s = 15.07 Mbps, excluding 200ms TTFB).
+                            val totalBytes = 192L * 1024L
+                            val streamingBody = object : okhttp3.ResponseBody() {
+                                override fun contentType() = null
+                                override fun contentLength() = totalBytes
+                                override fun source(): okio.BufferedSource {
+                                    var remaining = totalBytes
+                                    val src = object : okio.Source {
+                                        override fun read(sink: okio.Buffer, byteCount: Long): Long {
+                                            if (remaining <= 0L) return -1L
+                                            val toRead = minOf(byteCount, remaining)
+                                            val isFirst = remaining == totalBytes
+                                            val isLast = toRead == remaining
+                                            if (isFirst) fakeClockMs.addAndGet(200L)
+                                            if (isLast) fakeClockMs.addAndGet(100L)
+                                            sink.write(ByteArray(toRead.toInt()))
+                                            remaining -= toRead
+                                            return toRead
+                                        }
+                                        override fun timeout() = okio.Timeout.NONE
+                                        override fun close() = Unit
+                                    }
+                                    return src.buffer()
+                                }
+                            }
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(streamingBody)
+                                .build()
+                        }
+                        else -> {
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body(ByteArray(0).toResponseBody(null))
+                                .build()
+                        }
+                    }
+                }
+            }.build().also { mockHttp = it }
+            val ui = FakeUi()
+            val controller = UxPersonalizationAndDiagnosticsController(
+                parent = scope,
+                ui = ui,
+                prefs = InMemoryPreferencesStore(),
+                dbProvider = { db },
+                secretStore = InMemorySecretStore(),
+                tmdbSecretStore = FakeTmdbSecrets(),
+                httpClient = IptvHttpClient(client),
+                host = FakeUxHost(),
+                toasts = ToastController(scope, mainImmediate = mainDisp),
+                strings = KeyTokenStrings,
+                ioDispatcher = ioDisp,
+                mainImmediate = mainDisp,
+                nowMs = { 9_000_000L },
+                elapsedMs = { fakeClockMs.get() },
+                defaultDispatcher = defDisp,
+            )
+
+            // 1. Single-read response <= 64 KiB (32 KiB over 20ms = 13.11 Mbps) must succeed instead of throwing.
+            mode.set(0)
+            controller.runNetworkSpeedTest("https://speed.example.invalid/32k", "Small").join()
+            val small = ui.value.speedTest.lastResult
+            assertNull(ui.value.speedTest.error)
+            assertNotNull(small)
+            assertEquals(15L, small.latencyMs)
+            assertTrue(kotlin.math.abs(13.11 - small.downloadMbps) < 0.01, "Expected ~13.11 Mbps, got ${small.downloadMbps}")
+
+            // 2. Multi-read response (192 KiB): excludes first 8 KiB segment & 200ms TTFB -> 184 KiB / 100ms = 15.07 Mbps.
+            mode.set(1)
+            controller.runNetworkSpeedTest("https://speed.example.invalid/192k", "Large").join()
+            val large = ui.value.speedTest.lastResult
+            assertNull(ui.value.speedTest.error)
+            assertNotNull(large)
+            assertEquals(15L, large.latencyMs)
+            assertTrue(kotlin.math.abs(15.07 - large.downloadMbps) < 0.02, "Expected ~15.07 Mbps, got ${large.downloadMbps}")
+
+            // 3. Empty 0-byte body must still fail cleanly.
+            mode.set(2)
+            controller.runNetworkSpeedTest("https://speed.example.invalid/empty", "Empty").join()
+            assertNotNull(ui.value.speedTest.error)
+
+            controller.onCleared()
+        } finally {
+            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
+            mockHttp?.dispatcher?.executorService?.shutdownNow()
             runCatching { db.close() }
             mainExec.shutdownNow()
             ioExec.shutdownNow()

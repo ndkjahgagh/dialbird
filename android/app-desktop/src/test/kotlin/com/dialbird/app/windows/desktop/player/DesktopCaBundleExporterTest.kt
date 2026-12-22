@@ -219,6 +219,83 @@ class DesktopCaBundleExporterTest {
         )
     }
 
+    @Test
+    fun macOsTrustSettingsAcceptsAppleX509BasicAndOmittedResultType() {
+        val nowMs = System.currentTimeMillis()
+        val now = Date(nowMs)
+        val dayMs = 86_400_000L
+
+        val appleX509BasicCa = generateCert("CN=Apple X509 Basic Root CA", isCa = true, Date(nowMs - dayMs), Date(nowMs + 365 * dayMs))
+        val x509BasicCa = generateCert("CN=X509 Basic Root CA", isCa = true, Date(nowMs - dayMs), Date(nowMs + 365 * dayMs))
+        val omittedResultSslCa = generateCert("CN=Omitted Result SSL CA", isCa = true, Date(nowMs - dayMs), Date(nowMs + 365 * dayMs))
+        val omittedResultBasicCa = generateCert("CN=Omitted Result Apple X509 Basic CA", isCa = true, Date(nowMs - dayMs), Date(nowMs + 365 * dayMs))
+        val omittedResultCodeSignCa = generateCert("CN=Omitted Result Code Signing CA", isCa = true, Date(nowMs - dayMs), Date(nowMs + 365 * dayMs))
+        val deniedAppleX509BasicCa = generateCert("CN=Denied Apple X509 Basic CA", isCa = true, Date(nowMs - dayMs), Date(nowMs + 365 * dayMs))
+
+        val adminDump = """
+            SecTrustSettingsCopyCertificates: found 6 certs
+            Cert 0: Apple X509 Basic Root CA
+               Number of trust settings : 1
+               Trust Setting 0:
+                  Policy OID : Apple X509 Basic
+                  Result Type : kSecTrustSettingsResultTrustRoot
+            Cert 1: X509 Basic Root CA
+               Number of trust settings : 1
+               Trust Setting 0:
+                  Policy OID : X509 Basic
+                  Trust Settings Result : kSecTrustSettingsResultTrustAsRoot
+            Cert 2: Omitted Result SSL CA
+               Number of trust settings : 1
+               Trust Setting 0:
+                  Policy OID : SSL
+            Cert 3: Omitted Result Apple X509 Basic CA
+               Number of trust settings : 1
+               Trust Setting 0:
+                  Policy OID : Apple X509 Basic
+            Cert 4: Omitted Result Code Signing CA
+               Number of trust settings : 1
+               Trust Setting 0:
+                  Policy OID : Code Signing
+            Cert 5: Denied Apple X509 Basic CA
+               Number of trust settings : 1
+               Trust Setting 0:
+                  Policy OID : Apple X509 Basic
+                  Result Type : kSecTrustSettingsResultDeny
+        """.trimIndent()
+
+        val policy = DesktopCaBundleExporter.parseMacOsTrustSettings(userDump = "", adminDump = adminDump)
+        assertTrue(policy.hasExplicitSslRootTrust(appleX509BasicCa))
+        assertTrue(policy.hasExplicitSslRootTrust(x509BasicCa))
+        assertTrue(policy.hasExplicitSslRootTrust(omittedResultSslCa))
+        assertTrue(policy.hasExplicitSslRootTrust(omittedResultBasicCa))
+        assertFalse(policy.hasExplicitSslRootTrust(omittedResultCodeSignCa))
+        assertTrue(policy.isDenied(deniedAppleX509BasicCa))
+        assertFalse(policy.hasExplicitSslRootTrust(deniedAppleX509BasicCa))
+
+        val filtered = DesktopCaBundleExporter.filterMacOsKeychainCertificates(
+            systemRootCerts = emptyList(),
+            systemKeychainCerts = listOf(
+                appleX509BasicCa,
+                x509BasicCa,
+                omittedResultSslCa,
+                omittedResultBasicCa,
+                omittedResultCodeSignCa,
+                deniedAppleX509BasicCa,
+            ),
+            trustPolicy = policy,
+            now = now,
+        )
+        assertEquals(
+            setOf(
+                appleX509BasicCa.subjectX500Principal,
+                x509BasicCa.subjectX500Principal,
+                omittedResultSslCa.subjectX500Principal,
+                omittedResultBasicCa.subjectX500Principal,
+            ),
+            filtered.map { it.subjectX500Principal }.toSet(),
+        )
+    }
+
     // ---------------------------------------------------------------- VP2-DSK-04: Linux env vars & memoization
 
     @Test

@@ -24,6 +24,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -306,9 +307,19 @@ class WindowsRecordingSchedulerIntegrationTest {
             }
             val verifyDeletedDb = DialbirdDatabase.buildJvmDatabase(paths.databaseFile)
             try {
-                assertEquals(null, verifyDeletedDb.recordingDao().find(extraId))
+                // H13: Deleting a future cancelled (FAILED + STOPPED_BY_USER) row writes a Dismissed tombstone
+                // so Auto-DVR cannot re-schedule it while hiding it from normal listings and Companion API.
+                assertEquals(Recording.DISMISSED, verifyDeletedDb.recordingDao().find(extraId)?.status)
+                assertTrue(verifyDeletedDb.recordingDao().getAll().none { it.id == extraId })
             } finally {
                 verifyDeletedDb.close()
+            }
+            tlsClient.newCall(
+                Request.Builder().url("$base/api/dvr/recordings").header("Authorization", "Bearer $bearer").build(),
+            ).execute().use { resp ->
+                assertEquals(200, resp.code)
+                val arr = Json.parseToJsonElement(resp.body!!.string()).jsonArray
+                assertFalse(arr.any { it.jsonObject["id"]?.jsonPrimitive?.content == extraId })
             }
         } catch (t: Throwable) {
             testFailure = t

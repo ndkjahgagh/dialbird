@@ -43,6 +43,7 @@ import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexMediaStream
 import com.dialbird.app.plex.PlexMediaVersion
+import com.dialbird.app.plex.PlexPartSpan
 import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodDownloadManager
@@ -1787,6 +1788,163 @@ class V340CoreVmPlexAndModulesTest {
                 controller.onCleared()
                 scope.coroutineContext[Job]?.cancelAndJoin()
             }
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // L225: disconnectPlex converts multi-part movie position to title time
+    // -------------------------------------------------------------------------
+    @Test
+    fun l225_disconnectPlexReportsTitleTimeAcrossMultiPartMovie() = runBlocking {
+        val (db, dir) = createTempDb()
+        val scope = CoroutineScope(SupervisorJob() + testDispatcher)
+        val recorded = CopyOnWriteArrayList<Triple<String, String, Map<String, String>>>()
+        val fakeDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("192.168.0.51"))
+        }
+        val okClient = IptvHttpClient.createGuardedClient(upstreamDns = fakeDns, defaultAllowPrivateLan = false)
+            .newBuilder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val hdrs = req.headers.names().associateWith { req.header(it).orEmpty() }
+                val urlStr = req.url.toString()
+                recorded.add(Triple(req.method, urlStr, hdrs))
+                val body = when {
+                    "/identity" in urlStr ->
+                        """{"MediaContainer":{"machineIdentifier":"srv-machine-1","version":"1.41.0"}}"""
+                    "/video/:/transcode/universal/decision" in urlStr ->
+                        """{"MediaContainer":{"generalDecisionCode":1001,"mdeDecisionCode":1001,"transcodeDecisionCode":1001,"Metadata":[{"Media":[{"container":"mpegts","bitrate":15000,"Part":[{"Stream":[{"streamType":1,"codec":"hevc","decision":"copy"},{"streamType":2,"codec":"aac","decision":"transcode"}]}]}]}]}}"""
+                    "/library/metadata/777" in urlStr ->
+                        """{"MediaContainer":{"Metadata":[{
+                            "ratingKey":"777","key":"/library/metadata/777","type":"movie","title":"Epic Parted Film","duration":2500000,
+                            "Media":[{"id":101,"bitrate":15000,"container":"mkv","Part":[
+                                {"id":201,"key":"/library/parts/201/file1.mkv","duration":1000000,"container":"mkv"},
+                                {"id":202,"key":"/library/parts/202/file2.mkv","duration":1500000,"container":"mkv"}
+                            ]}]
+                        }]}}"""
+                    else -> """{"MediaContainer":{"size":0}}"""
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val secrets = InMemorySecretStore()
+        secrets.setPlexConfig(
+            PlexConfig(
+                enabled = true,
+                accountToken = "acct-tok",
+                serverName = "HomeNAS",
+                serverMachineId = "srv-machine-1",
+                lanBaseUrls = listOf("https://192-168-0-51.abc.plex.direct:32400"),
+                serverAccessToken = "srv-tok-1",
+                ownerUserUuid = "u-admin",
+                activeHomeUserUuid = "u-admin",
+                clientIdentifier = "dialbird-test",
+                preferredPlaybackMode = PlexPlaybackMode.FORCE_DIRECT_STREAM,
+            ),
+        )
+        val uiFlow = MutableStateFlow(
+            MainUiState(
+                enabledModules = EnabledAppModules(iptvLive = false, plex = true),
+                modulesConfigured = true,
+                activeProfile = UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default", plexHomeUserUuid = "u-admin"),
+            ),
+        )
+        val ui = object : UiStateAccess {
+            override val value: MainUiState get() = uiFlow.value
+            override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
+        }
+        var activeTargetRef: ActivePlaybackTarget? = null
+        val controller = PlexController(
+            parent = scope,
+            ui = ui,
+            host = object : PlexHost {
+                override fun isHostForeground() = true
+                override val activeCastTarget: ActivePlaybackTarget? = null
+                override val pendingCastTarget: ActivePlaybackTarget? = null
+                override fun castPositionMs() = 0L
+                override fun slot0Status(): SlotPlaybackStatus? = SlotPlaybackStatus.READY
+                override fun refreshActiveConfiguredSecrets() = Unit
+                override fun cancelCastCredentialWarning() = Unit
+                override fun disconnectCast() = Unit
+                override fun openPlexPlayback(
+                    item: PlexMediaItem,
+                    nextEpisode: PlexMediaItem?,
+                    episodeQueue: List<PlexMediaItem>,
+                    startOver: Boolean,
+                    modeOverride: PlexPlaybackMode?,
+                    overrideStartPositionMs: Long,
+                ) = Unit
+            },
+            playback = object : PlaybackHost {
+                override val activeTarget: ActivePlaybackTarget? get() = activeTargetRef
+                override fun isSinglePlayerOpen() = activeTargetRef != null
+                override fun closeSinglePlayer() { activeTargetRef = null }
+                override fun openChannelInSinglePlayer(channel: ChannelEntity, gameId: String?) = Unit
+                // Part-local position 200,000 ms inside Part 2 (startMs = 1,000,000 ms) -> title time 1,200,000 ms!
+                override fun slot0PositionMs(): Long? = 200_000L
+                override fun stopCastPlaybackIfMatches(predicate: (ActivePlaybackTarget?) -> Boolean) = Unit
+            },
+            platform = object : PlexPlatform {},
+            secretStore = secrets,
+            dbProvider = { db },
+            configMutex = Mutex(),
+            toasts = ToastController(scope, mainImmediate = testDispatcher),
+            strings = KeyTokenStrings,
+            clientFactory = { PlexClient(IptvHttpClient(okClient)) },
+            ioDispatcher = Dispatchers.IO,
+            mainImmediate = testDispatcher,
+            timelineHeartbeatIntervalMs = 20L,
+        )
+
+        try {
+            controller.initializeFromStore()
+            val multiPartItem = PlexMediaItem(
+                ratingKey = "777",
+                key = "/library/metadata/777",
+                type = "movie",
+                title = "Epic Parted Film",
+                durationMs = 2_500_000L,
+                media = listOf(
+                    PlexMediaVersion(
+                        id = 101L,
+                        parts = listOf(
+                            PlexMediaPart(id = 201L, key = "/library/parts/201/file1.mkv", durationMs = 1_000_000L),
+                            PlexMediaPart(id = 202L, key = "/library/parts/202/file2.mkv", durationMs = 1_500_000L),
+                        ),
+                    ),
+                ),
+            )
+            val (resolvedItem, plan) = controller.planPlayback(
+                multiPartItem,
+                part = multiPartItem.media[0].parts[1],
+                positionForItem = { 1_200_000L },
+            )
+            assertEquals(PlexPartSpan(mediaId = 101L, partId = 202L, startMs = 1_000_000L, durationMs = 1_500_000L, totalMs = 2_500_000L), plan.partSpan)
+            activeTargetRef = ActivePlaybackTarget.PlexItemTarget(item = resolvedItem, plan = plan)
+
+            controller.disconnectPlex()
+            withTimeout(5_000L) {
+                while (recorded.none { "/:/timeline" in it.second && "state=stopped" in it.second }) {
+                    delay(15L)
+                }
+            }
+            val stoppedUrl = recorded.last { "/:/timeline" in it.second && "state=stopped" in it.second }.second
+            assertTrue("Expected title-time time=1200000 in stopped timeline, got: $stoppedUrl", "time=1200000" in stoppedUrl)
+        } finally {
+            withContext(NonCancellable) {
+                controller.shutdownForModuleDisabled()
+                scope.coroutineContext[Job]?.cancelAndJoin()
+            }
+            okClient.dispatcher.executorService.shutdownNow()
             db.close()
             dir.deleteRecursively()
         }

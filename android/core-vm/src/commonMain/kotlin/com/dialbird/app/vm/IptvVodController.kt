@@ -284,6 +284,7 @@ class IptvVodController(
                     currentPage = 1,
                     hasMorePages = false,
                     truncated = false,
+                    isLoadingCategories = false,
                     isLoadingItems = true,
                     errorMessage = null,
                 ),
@@ -437,6 +438,7 @@ class IptvVodController(
         val source = initial.vodCapableSources.singleOrNull { it.id == sourceId } ?: return
         if (isVodRestricted(initial)) return
         val repo = getOrCreateIptvVodRepo()
+        ui.update { cur -> cur.copy(iptvVod = cur.iptvVod.copy(isLoadingDetail = true, errorMessage = null)) }
         launchVodRequest(detail = true) {
             val match = withContext(ioDispatcher) {
                 com.dialbird.app.data.config.runSuspendCatching {
@@ -445,20 +447,41 @@ class IptvVodController(
                         val query = if (source.sourceType == "STALKER") title else ""
                         if (source.sourceType == "XTREAM") {
                             return@run repo.findXtreamItem(source, secrets, kind, itemId, initial.defaultUserAgent)
+                                ?: repo.findCachedItemOrEpisode(
+                                    sourceId = sourceId,
+                                    itemKind = if (kind == VodKind.SERIES) "iptv_series" else "iptv_movie",
+                                    itemId = itemId,
+                                    seriesId = null,
+                                )?.first
                         }
                         repo.getItemsAsync(source, secrets, kind, "*", "", searchQuery = query,
-                            globalDefaultUserAgent = initial.defaultUserAgent).items.singleOrNull {
+                            globalDefaultUserAgent = initial.defaultUserAgent).items.firstOrNull {
                             it.sourceId == sourceId && it.kind == kind && (it.id == itemId || it.providerItemId == itemId)
                         }
                     }
                 }.getOrNull()
             }
             val current = ui.value
-            if (initial.activeProfile != current.activeProfile || current.iptvVod.selectedSourceId != sourceId ||
-                !current.enabledModules.iptvVod || isVodRestricted(current)) return@launchVodRequest
+            val sourceSwitchedAway = current.iptvVod.selectedSourceId != initial.iptvVod.selectedSourceId &&
+                current.iptvVod.selectedSourceId != sourceId
+            if (initial.activeProfile != current.activeProfile || sourceSwitchedAway ||
+                !current.enabledModules.iptvVod || isVodRestricted(current)
+            ) {
+                ui.update { cur ->
+                    if (cur.iptvVod.selectedDetail == null) cur.copy(iptvVod = cur.iptvVod.copy(isLoadingDetail = false)) else cur
+                }
+                return@launchVodRequest
+            }
             if (match == null || !allowsVodCategory(resolveVodCategoryName(match, current), current,
                     contentRating = match.rating, isAdult = match.isAdult)) {
-                ui.update { it.copy(iptvVod = it.iptvVod.copy(errorMessage = strings.str(VmStringKey.VOD_ERR_LOAD_FAILED))) }
+                ui.update { cur ->
+                    cur.copy(
+                        iptvVod = cur.iptvVod.copy(
+                            isLoadingDetail = if (cur.iptvVod.selectedDetail == null) false else cur.iptvVod.isLoadingDetail,
+                            errorMessage = strings.str(VmStringKey.VOD_ERR_LOAD_FAILED),
+                        ),
+                    )
+                }
                 return@launchVodRequest
             }
             openIptvVodDetail(match)

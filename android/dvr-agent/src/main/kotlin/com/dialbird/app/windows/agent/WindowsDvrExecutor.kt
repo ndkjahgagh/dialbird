@@ -77,6 +77,9 @@ class WindowsDvrExecutor(
     /** Test seam: runs right before the claimed recording's stream is resolved (null in production). */
     internal var beforeResolveRequestForTest: (suspend () -> Unit)? = null
 
+    /** Test seam: overrides the HTTP client used by [LiveCapture] (null in production). */
+    internal var httpClientOverrideForTest: OkHttpClient? = null
+
     fun stopRecordingCapture(recordingId: String, reason: CaptureStopReason = CaptureStopReason.NORMAL_END) {
         activeStopReasons[recordingId] = reason
         activeLiveCaptures.remove(recordingId)?.also { capture ->
@@ -377,11 +380,12 @@ class WindowsDvrExecutor(
                         null
                     }
 
-                    val httpClient: OkHttpClient = if (allowLoopbackStreams && resolvedRequests.usesLoopback) {
-                        loopbackHttpClient
-                    } else {
-                        IptvHttpClient.sharedBaseClient
-                    }
+                    val httpClient: OkHttpClient = httpClientOverrideForTest
+                        ?: if (allowLoopbackStreams && resolvedRequests.usesLoopback) {
+                            loopbackHttpClient
+                        } else {
+                            IptvHttpClient.sharedBaseClient
+                        }
 
                     val fanOut = MpegTsRingFanOut(streamKey = recordingId)
                     val capture = LiveCapture(

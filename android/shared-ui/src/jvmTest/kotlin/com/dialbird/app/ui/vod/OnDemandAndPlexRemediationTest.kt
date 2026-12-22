@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -27,6 +28,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.runComposeUiTest
@@ -44,6 +46,7 @@ import com.dialbird.app.JellyfinUiState
 import com.dialbird.app.MainUiState
 import com.dialbird.app.PlexUiState
 import com.dialbird.app.UnifiedContinueWatchingItem
+import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ParentRules
@@ -54,6 +57,7 @@ import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.jellyfin.JellyfinItem
+import com.dialbird.app.jellyfin.JellyfinLibraryView
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.TrackType
@@ -74,6 +78,7 @@ import com.dialbird.app.ui.LocalPlatformArtworkHost
 import com.dialbird.app.ui.PlatformArtworkHost
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.ProvidePlatformBackHost
+import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.rememberSaveableTvFocusRestoreScope
 import com.dialbird.app.ui.resetJvmKeyRepeatState
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
@@ -84,6 +89,7 @@ import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodCategory
 import com.dialbird.app.vod.VodDetailInfo
+import com.dialbird.app.vod.VodDownloadManager
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
 import com.dialbird.shared.ui.generated.resources.*
@@ -99,10 +105,13 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.HttpUrl
 import org.jetbrains.compose.resources.getString
 import org.junit.After
@@ -1126,6 +1135,190 @@ class OnDemandAndPlexRemediationTest {
             assertEquals(listOf(true), vodStartOverCalls)
         } finally {
             Locale.setDefault(prevLocale)
+        }
+    }
+
+    // ==================== M138 & M089 Regressions ====================
+
+    @Test
+    fun m138_vodDownloadsBodyLocalizesErrorCodesForPausedAndFailedDownloads() = runComposeUiTest {
+        val prevLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.ENGLISH)
+            val host = RecordingArtworkHost()
+            val pausedStorage = sampleDownload("dl-p-storage", VodDownloadEntity.STATUS_PAUSED, title = "Paused Disk")
+                .copy(errorDetail = VodDownloadManager.ERR_INSUFFICIENT_STORAGE)
+            val pausedWifi = sampleDownload("dl-p-wifi", VodDownloadEntity.STATUS_PAUSED, title = "Paused Wifi")
+                .copy(errorDetail = VodDownloadManager.ERR_WIFI_REQUIRED)
+            val pausedUser = sampleDownload("dl-p-user", VodDownloadEntity.STATUS_PAUSED, title = "Paused User")
+                .copy(errorDetail = VodDownloadManager.ERR_USER_PAUSED)
+            val failedQuota = sampleDownload("dl-f-quota", VodDownloadEntity.STATUS_FAILED, title = "Failed Quota")
+                .copy(errorDetail = VodDownloadManager.ERR_QUOTA_EXCEEDED)
+            val failedRaw = sampleDownload("dl-f-raw", VodDownloadEntity.STATUS_FAILED, title = "Failed Raw")
+                .copy(errorDetail = "java.io.IOException: raw internal english stack")
+
+            val storageText = runBlocking { getString(Res.string.vod_download_storage) }
+            val wifiText = runBlocking { getString(Res.string.vod_download_wifi) }
+            val quotaText = runBlocking { getString(Res.string.vod_download_quota) }
+            val failedText = runBlocking { getString(Res.string.vod_download_failed) }
+
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalPlatformArtworkHost provides host,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(width = 900.dp, height = 900.dp)) {
+                            VodDownloadsBody(
+                                downloads = listOf(pausedStorage, pausedWifi, pausedUser, failedQuota, failedRaw),
+                                imageLoader = host.defaultImageLoader(),
+                                state = MainUiState(),
+                                onPause = {},
+                                onResume = {},
+                                onPlayOffline = {},
+                                onDelete = {},
+                            )
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithText(storageText).assertIsDisplayed()
+            onNodeWithText(wifiText).assertIsDisplayed()
+            onNodeWithText(quotaText).assertIsDisplayed()
+            assertEquals(1, onAllNodesWithText(failedText).fetchSemanticsNodes().size)
+            assertEquals(0, onAllNodesWithText("INSUFFICIENT_STORAGE", substring = true).fetchSemanticsNodes().size)
+            assertEquals(0, onAllNodesWithText("USER_PAUSED", substring = true).fetchSemanticsNodes().size)
+            assertEquals(0, onAllNodesWithText("raw internal english stack", substring = true).fetchSemanticsNodes().size)
+        } finally {
+            Locale.setDefault(prevLocale)
+        }
+    }
+
+    @Test
+    fun m089_tvDpadUpDownTraversesHeaderPersonFilterBannerAndBodyWithoutSkipping() = withTestStore { store ->
+        runComposeUiTest {
+            val host = RecordingArtworkHost()
+            val clearLabel = runBlocking { getString(Res.string.common_clear) }
+            val homeLabel = runBlocking { getString(Res.string.vod_home) }
+            val filterText = runBlocking { getString(Res.string.vod_person_filter_active, "Nolan") }
+            runBlocking {
+                withTimeout(5_000L) {
+                    store.uiState.first { it.startupCredentialsHydrated }
+                }
+            }
+            store.mutableUiState.update { cur ->
+                cur.copy(
+                    isTvDevice = true,
+                    modulesConfigured = true,
+                    enabledModules = EnabledAppModules(
+                        iptvLive = false,
+                        sportsHub = false,
+                        dvrRecordings = false,
+                        iptvVod = false,
+                        plex = true,
+                        jellyfin = true,
+                    ),
+                    selectedOnDemandSourceKey = "jellyfin",
+                    personFilterQuery = "Nolan",
+                    plex = PlexUiState(isConfigured = true, serverName = "My Plex"),
+                    jellyfin = JellyfinUiState(
+                        enabled = true,
+                        isConfigured = true,
+                        serverUrl = "https://jf.example.com",
+                        serverName = "Home Jellyfin",
+                        username = "alex",
+                        views = listOf(JellyfinLibraryView(id = "v-1", name = "Movies", collectionType = "movies")),
+                        resumeItems = listOf(JellyfinItem(id = "jf-1", name = "Inception", type = "Movie")),
+                    ),
+                )
+            }
+
+            setContent {
+                val st by store.uiState.collectAsStateMultiplatform()
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalInputModeManager provides keyboardInputModeManager,
+                    LocalPlatformArtworkHost provides host,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                                OnDemandScreen(
+                                    state = st,
+                                    viewModel = store,
+                                    isPhoneCompact = false,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithText(filterText).assertIsDisplayed()
+            val clearPill = onNode(hasText(clearLabel) and isFocusable())
+            clearPill.assertIsDisplayed().assertIsFocused()
+            // Switch ComposeScene into keyboard input mode cleanly while verifying Clear's right edge clamps focus.
+            clearPill.performKeyInput { pressKey(Key.DirectionRight) }
+            waitForIdle()
+            clearPill.assertIsFocused()
+
+            // Down from Clear banner enters Jellyfin body (Home tab), then Up returns directly to Clear banner!
+            clearPill.performKeyInput { pressKey(Key.DirectionDown) }
+            waitForIdle()
+            val jfHomePill = onNode(hasText(homeLabel) and isFocusable())
+            jfHomePill.assertIsFocused()
+
+            jfHomePill.performKeyInput { pressKey(Key.DirectionUp) }
+            waitForIdle()
+            clearPill.assertIsFocused()
+
+            // Up from Clear banner reaches source header, then Down returns directly to Clear banner!
+            clearPill.performKeyInput { pressKey(Key.DirectionUp) }
+            waitForIdle()
+            val headerJfTab = onNode(hasText("Home Jellyfin", substring = true) and isFocusable())
+            headerJfTab.assertIsFocused()
+
+            headerJfTab.performKeyInput { pressKey(Key.DirectionDown) }
+            waitForIdle()
+            clearPill.assertIsFocused()
+
+            // L181: Switching to Plex tab hides VodPersonFilterBanner.
+            store.mutableUiState.update { it.copy(selectedOnDemandSourceKey = "plex") }
+            waitForIdle()
+            assertEquals(0, onAllNodesWithText(filterText).fetchSemanticsNodes().size)
+
+            // Switching back to Jellyfin and clicking Clear resets personFilterQuery.
+            store.mutableUiState.update { it.copy(selectedOnDemandSourceKey = "jellyfin") }
+            waitForIdle()
+            onNode(hasText(clearLabel) and isFocusable()).performClick()
+            waitForIdle()
+            assertEquals("", store.uiState.value.personFilterQuery)
+
+            // Regression check: ClubhouseTextField in JellyfinLibraryBody while editing retains focus
+            // when pressing DirectionLeft/DirectionRight at text boundaries instead of outer D-pad fallback stealing focus.
+            val searchField = onNode(editableTextMatcher())
+            searchField.requestFocus()
+            waitForIdle()
+            searchField.performKeyInput { pressKey(Key.Enter) }
+            waitForIdle()
+            searchField.performTextInput("no")
+            waitForIdle()
+            searchField.assertIsFocused()
+            // Cursor is at end of "no" with Search/Clear pills adjacent to the right: Right boundary arrow must stay in field.
+            searchField.performKeyInput { pressKey(Key.DirectionRight) }
+            waitForIdle()
+            searchField.assertIsFocused()
+            // Cursor moves back to start ("|no"), then Left boundary arrow must also stay in field.
+            searchField.performKeyInput {
+                pressKey(Key.DirectionLeft)
+                pressKey(Key.DirectionLeft)
+                pressKey(Key.DirectionLeft)
+            }
+            waitForIdle()
+            searchField.assertIsFocused()
         }
     }
 }

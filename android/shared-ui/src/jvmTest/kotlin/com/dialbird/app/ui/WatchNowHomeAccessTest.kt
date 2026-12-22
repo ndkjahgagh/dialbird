@@ -23,6 +23,7 @@ import com.dialbird.app.data.config.VodWatchlistItem
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
@@ -33,6 +34,7 @@ import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.vod.PlexHomeShelf
 import com.dialbird.app.ui.vod.PlexShelfKind
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Locale
@@ -359,6 +361,148 @@ class WatchNowHomeAccessTest {
             canPromote = { true },
         )
         assertTrue(noDvr.isEmpty())
+    }
+
+    @Test
+    fun l147_l148_localProgressRetainsVodReplayWhenIptvLiveOffAndKeepsJellyfinCatchupDownloadsWhenPlexOff() {
+        val vodProgress = PlaybackProgressEntity(
+            itemKey = "iptv_vod:m1",
+            itemType = "iptv_vod",
+            itemId = "m1",
+            title = "VOD Movie",
+            positionMs = 25_000L,
+            durationMs = 5_000_000L,
+            updatedAtEpochMs = 600L,
+            profileId = "p1",
+        )
+        val replayProgress = PlaybackProgressEntity(
+            itemKey = "replay:r1",
+            itemType = "replay",
+            itemId = "r1",
+            title = "Sports Replay",
+            positionMs = 30_000L,
+            durationMs = 3_600_000L,
+            updatedAtEpochMs = 500L,
+            profileId = "p1",
+        )
+        val jfOfflineProgress = PlaybackProgressEntity(
+            itemKey = "offline_vod:dl-jf",
+            itemType = "offline_vod",
+            itemId = "dl-jf",
+            title = "Offline JF Film",
+            positionMs = 40_000L,
+            durationMs = 4_000_000L,
+            updatedAtEpochMs = 400L,
+            profileId = "p1",
+        )
+        val catchupOfflineProgress = PlaybackProgressEntity(
+            itemKey = "offline_vod:dl-cu",
+            itemType = "offline_vod",
+            itemId = "dl-cu",
+            title = "Offline Catchup Show",
+            positionMs = 50_000L,
+            durationMs = 1_800_000L,
+            updatedAtEpochMs = 300L,
+            profileId = "p1",
+        )
+        val plexOfflineProgress = PlaybackProgressEntity(
+            itemKey = "offline_vod:dl-plex",
+            itemType = "offline_vod",
+            itemId = "dl-plex",
+            title = "Offline Plex Film",
+            positionMs = 60_000L,
+            durationMs = 5_000_000L,
+            updatedAtEpochMs = 200L,
+            profileId = "p1",
+        )
+        val liveCatchupFallbackProgress = PlaybackProgressEntity(
+            itemKey = "catchup:c1",
+            itemType = "catchup",
+            itemId = "c1",
+            title = "Live Channel Catchup",
+            positionMs = 10_000L,
+            durationMs = 1_800_000L,
+            updatedAtEpochMs = 100L,
+            profileId = "p1",
+        )
+        val state = MainUiState(
+            activeProfile = UserProfileEntity(id = "p1", name = "Viewer"),
+            enabledModules = allModules.copy(iptvLive = false, plex = false, iptvVod = true, jellyfin = true, sportsHub = true),
+            modulesConfigured = true,
+            iptvVodEnabled = true,
+            vodDownloads = listOf(
+                VodDownloadEntity(
+                    downloadId = "dl-jf",
+                    profileId = "p1",
+                    sourceId = "jellyfin",
+                    itemKind = "jellyfin_movie",
+                    itemId = "jf-1",
+                    title = "Offline JF Film",
+                    streamRef = "https://jf.example.invalid/1",
+                    localPath = "/tmp/jf.mkv",
+                    status = VodDownloadEntity.STATUS_COMPLETED,
+                ),
+                VodDownloadEntity(
+                    downloadId = "dl-cu",
+                    profileId = "p1",
+                    sourceId = "src-1",
+                    itemKind = "catchup",
+                    itemId = "cu-1",
+                    title = "Offline Catchup Show",
+                    streamRef = "https://iptv.example.invalid/cu.ts",
+                    localPath = "/tmp/cu.ts",
+                    status = VodDownloadEntity.STATUS_COMPLETED,
+                ),
+                VodDownloadEntity(
+                    downloadId = "dl-plex",
+                    profileId = "p1",
+                    sourceId = "plex",
+                    itemKind = "plex_movie",
+                    itemId = "px-1",
+                    title = "Offline Plex Film",
+                    streamRef = "https://plex.example.invalid/1",
+                    localPath = "/tmp/px.mkv",
+                    status = VodDownloadEntity.STATUS_COMPLETED,
+                ),
+            ),
+            continueWatching = listOf(
+                vodProgress,
+                replayProgress,
+                jfOfflineProgress,
+                catchupOfflineProgress,
+                plexOfflineProgress,
+                liveCatchupFallbackProgress,
+            ),
+        )
+
+        val kept = HomeVodAccessPolicy.filterLocalProgress(
+            state = state,
+            showIptv = false,
+            showPlex = false,
+            showJellyfin = true,
+            canPromote = { true },
+        ).map { it.itemId }
+
+        assertEquals(listOf("m1", "dl-jf", "dl-cu"), kept)
+        assertFalse("Replay progress requires effectiveSports (iptvLive && sportsHub)", "r1" in kept)
+        assertFalse("Plex offline download must remain hidden when plex=false", "dl-plex" in kept)
+        assertFalse("Live-only channel progress must remain hidden when iptvLive=false", "c1" in kept)
+
+        val sportsEnabledState = state.copy(
+            enabledModules = allModules.copy(iptvLive = true, plex = false, iptvVod = false, jellyfin = true, sportsHub = true),
+            iptvVodEnabled = false,
+        )
+        val keptWithSports = HomeVodAccessPolicy.filterLocalProgress(
+            state = sportsEnabledState,
+            showIptv = true,
+            showPlex = false,
+            showJellyfin = true,
+            canPromote = { true },
+        ).map { it.itemId }
+
+        assertEquals(listOf("r1", "dl-jf", "dl-cu", "c1"), keptWithSports)
+        assertFalse("IPTV VOD item must be hidden when iptvVod=false", "m1" in keptWithSports)
+        assertFalse("Plex offline download must remain hidden when plex=false", "dl-plex" in keptWithSports)
     }
 
     @Test

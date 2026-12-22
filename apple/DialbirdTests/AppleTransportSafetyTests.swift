@@ -724,9 +724,11 @@ final class AppleTransportSafetyTests: XCTestCase {
             XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxyForMpv(
                 url: url, headers: [:], allowPrivateLan: false, dohEnabled: true
             ))
-            XCTAssertEqual(AppleOriginBoundAuthProxy.shouldProxyForMpv(
+            // H06: External http:// URLs also proxy for libmpv with DoH off so http -> https
+            // redirects validate TLS and http -> LAN redirects remain zone-checked.
+            XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxyForMpv(
                 url: url, headers: [:], allowPrivateLan: false, dohEnabled: false
-            ), url.scheme == "https")
+            ))
             // An explicit split-DNS source can have a public-looking hostname.
             XCTAssertFalse(AppleOriginBoundAuthProxy.shouldProxyForPlayback(
                 url: url, headers: [:], allowPrivateLan: true, dohEnabled: true
@@ -904,6 +906,294 @@ final class AppleTransportSafetyTests: XCTestCase {
         r4.close()
         pool.invalidateAll()
         XCTAssertEqual(pool.pooledRouteCount, 0)
+    }
+
+    func testM004ArtworkAndTrickplayValidateResolvedInitialUpstreamIPs() throws {
+        // Direct upstream IP validation blocks loopback/metadata always and private LAN unless allowed.
+        XCTAssertNil(AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: "192.168.1.50", allowPrivateLan: false))
+        XCTAssertEqual(
+            AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: "192.168.1.50", allowPrivateLan: true),
+            ["192.168.1.50"]
+        )
+        XCTAssertNil(AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: "127.0.0.1", allowPrivateLan: true))
+        XCTAssertNil(AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: "169.254.169.254", allowPrivateLan: true))
+
+        // Public DNS names resolving to private/loopback/metadata IPs must be rejected before URLSession runs.
+        let publicArtworkUrl = try XCTUnwrap(URL(string: "https://evil-rebind.example.invalid/poster.jpg"))
+        var artworkCalls: [(String, Bool)] = []
+        XCTAssertFalse(ApplePlexArtworkAuthStore.allowsInitialArtworkRequest(
+            url: publicArtworkUrl,
+            attachMediaServerAuth: false
+        ) { host, allowLan in
+            artworkCalls.append((host, allowLan))
+            return nil
+        })
+        XCTAssertFalse(ApplePlexArtworkAuthStore.allowsInitialArtworkRequest(
+            url: publicArtworkUrl,
+            attachMediaServerAuth: true
+        ) { host, allowLan in
+            artworkCalls.append((host, allowLan))
+            return nil
+        })
+        XCTAssertEqual(artworkCalls.count, 2)
+        XCTAssertEqual(artworkCalls[0].0, "evil-rebind.example.invalid")
+        XCTAssertFalse(artworkCalls[0].1)
+        XCTAssertFalse(artworkCalls[1].1)
+
+        XCTAssertTrue(ApplePlexArtworkAuthStore.allowsInitialArtworkRequest(
+            url: publicArtworkUrl,
+            attachMediaServerAuth: false
+        ) { _, allowLan in
+            XCTAssertFalse(allowLan)
+            return ["203.0.113.10"]
+        })
+
+        // Active Plex server origin permits private LAN when configured, while still blocking loopback/metadata.
+        ApplePlexArtworkAuthStore.shared.update(baseUrl: "http://192.168.1.50:32400", token: "plex-fixture")
+        defer { ApplePlexArtworkAuthStore.shared.clearAndPurgeCache() }
+        let lanPlexThumb = try XCTUnwrap(URL(string: "http://192.168.1.50:32400/library/metadata/1/thumb"))
+        XCTAssertTrue(ApplePlexArtworkAuthStore.allowsInitialArtworkRequest(
+            url: lanPlexThumb,
+            attachMediaServerAuth: true
+        ) { host, allowLan in
+            XCTAssertTrue(allowLan)
+            return AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: host, allowPrivateLan: allowLan)
+        })
+        let unconfiguredLanThumb = try XCTUnwrap(URL(string: "http://192.168.1.99:8096/Items/1/Images/Primary"))
+        XCTAssertFalse(ApplePlexArtworkAuthStore.allowsInitialArtworkRequest(
+            url: unconfiguredLanThumb,
+            attachMediaServerAuth: true
+        ) { host, allowLan in
+            XCTAssertFalse(allowLan)
+            return AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: host, allowPrivateLan: allowLan)
+        })
+
+        // Trickplay initial requests enforce resolved-IP validation with allowPrivateLan == false for public hosts.
+        let trickplayPublicUrl = try XCTUnwrap(URL(string: "https://trickplay.example.invalid/tiles/0.jpg"))
+        XCTAssertFalse(TrickplaySpriteCache.allowsInitialTrickplayRequest(
+            url: trickplayPublicUrl,
+            allowPrivateLan: false
+        ) { host, allowLan in
+            XCTAssertEqual(host, "trickplay.example.invalid")
+            XCTAssertFalse(allowLan)
+            return nil
+        })
+        XCTAssertTrue(TrickplaySpriteCache.allowsInitialTrickplayRequest(
+            url: trickplayPublicUrl,
+            allowPrivateLan: false
+        ) { _, allowLan in
+            XCTAssertFalse(allowLan)
+            return ["203.0.113.20"]
+        })
+        let trickplayMetaUrl = try XCTUnwrap(URL(string: "http://169.254.169.254/latest/meta-data"))
+        XCTAssertFalse(TrickplaySpriteCache.allowsInitialTrickplayRequest(
+            url: trickplayMetaUrl,
+            allowPrivateLan: true
+        ))
+        let trickplayCredUrl = try XCTUnwrap(URL(string: "https://user:pass@trickplay.example.invalid/tiles/0.jpg"))
+        XCTAssertFalse(TrickplaySpriteCache.allowsInitialTrickplayRequest(
+            url: trickplayCredUrl,
+            allowPrivateLan: false
+        ))
+    }
+
+    func testH06MpvProxyCoversExternalHttpWithoutBreakingFileOrLanRoutes() throws {
+        // External http:// and https:// URLs both route through the proxy even when allowPrivateLan == true
+        // (e.g. a public stream inside a LAN M3U playlist) or dohEnabled == false.
+        let extHttp = try XCTUnwrap(URL(string: "http://stream.example.invalid/live.ts"))
+        let extHttps = try XCTUnwrap(URL(string: "https://stream.example.invalid/live.ts"))
+        XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxyForMpv(
+            url: extHttp, headers: [:], allowPrivateLan: false, dohEnabled: false
+        ))
+        XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxyForMpv(
+            url: extHttp, headers: [:], allowPrivateLan: true, dohEnabled: false
+        ))
+        XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxyForMpv(
+            url: extHttps, headers: [:], allowPrivateLan: false, dohEnabled: false
+        ))
+
+        // Local file:// URLs and authorized LAN plain http:// streams stay unproxied.
+        let fileUrl = try XCTUnwrap(URL(string: "file:///tmp/movie.mp4"))
+        let lanHttp = try XCTUnwrap(URL(string: "http://192.168.1.50:5004/auto/v2.1"))
+        let lanHttps = try XCTUnwrap(URL(string: "https://192.168.1.50:32400/video.mkv"))
+        XCTAssertFalse(AppleOriginBoundAuthProxy.shouldProxyForMpv(
+            url: fileUrl, headers: [:], allowPrivateLan: false, dohEnabled: false
+        ))
+        XCTAssertFalse(AppleOriginBoundAuthProxy.shouldProxyForMpv(
+            url: lanHttp, headers: [:], allowPrivateLan: true, dohEnabled: false
+        ))
+        XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxyForMpv(
+            url: lanHttps, headers: [:], allowPrivateLan: true, dohEnabled: false
+        ))
+
+        // Non-app-owned loopback and cloud metadata HTTP targets are forced into the proxy so they fail closed.
+        let rogueLoopback = try XCTUnwrap(URL(string: "http://127.0.0.1:9999/internal"))
+        let metadataUrl = try XCTUnwrap(URL(string: "http://169.254.169.254/latest/meta-data"))
+        XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxyForMpv(
+            url: rogueLoopback, headers: [:], allowPrivateLan: true, dohEnabled: false
+        ))
+        XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxyForMpv(
+            url: metadataUrl, headers: [:], allowPrivateLan: true, dohEnabled: false
+        ))
+
+        // Private LAN URL literals registered with allowPrivateLan == false remain non-LAN-authorized,
+        // and public URLs registered with allowPrivateLan == true also remain non-LAN-authorized.
+        let proxy = AppleOriginBoundAuthProxy(configuration: .ephemeral)
+        let route = try XCTUnwrap(proxy.registerRoute(targetUrl: lanHttp, headers: [:], allowPrivateLan: false))
+        XCTAssertEqual(proxy.initialTargetIsLan(routeId: route.routeId), false)
+        proxy.revokeRoute(route.routeId)
+        let publicOnLanSourceRoute = try XCTUnwrap(proxy.registerRoute(targetUrl: extHttp, headers: [:], allowPrivateLan: true))
+        XCTAssertEqual(proxy.initialTargetIsLan(routeId: publicOnLanSourceRoute.routeId), false)
+        proxy.revokeRoute(publicOnLanSourceRoute.routeId)
+
+        // External http:// subtitles also route through the proxy when allowPrivateLan == false, dohEnabled == false.
+        var proxiedSubUrl: URL?
+        let extSub = ExternalSubtitleConfig(
+            url: "http://subs.example.invalid/en.vtt",
+            mimeType: "text/vtt",
+            language: "eng",
+            label: "English",
+            isDefault: false,
+            isForced: false,
+            isHearingImpaired: false,
+            streamId: KotlinLong(value: 7)
+        )
+        let resolved = ApplePlayerSlotHandle.resolveSidecarSubtitle(
+            sub: extSub,
+            mainUrl: extHttp,
+            headers: ["Authorization": "Bearer secret", "User-Agent": "Dialbird"],
+            allowPrivateLan: false,
+            dohEnabled: false
+        ) { targetUrl, hdrs, allowLan in
+            proxiedSubUrl = targetUrl
+            XCTAssertFalse(allowLan)
+            XCTAssertNil(hdrs["Authorization"])
+            XCTAssertEqual(hdrs["User-Agent"], "Dialbird")
+            return AppleOriginBoundAuthProxy.RegisteredRoute(
+                routeId: "sub-route-1",
+                proxyUrl: URL(string: "http://127.0.0.1:50001/sec/sub-route-1/u/x/en.vtt")!
+            )
+        }
+        XCTAssertEqual(proxiedSubUrl?.absoluteString, "http://subs.example.invalid/en.vtt")
+        XCTAssertEqual(resolved?.routeId, "sub-route-1")
+    }
+
+    func testM046ResolvePlaybackDohBypassAndProviderMismatch() throws {
+        let wasEnabled = IptvHttpClient.Companion.shared.isDohEnabled()
+        let prevProvider = IptvHttpClient.Companion.shared.currentDohProvider().id
+        defer {
+            IptvHttpClient.Companion.shared.configureDoh(enabled: wasEnabled, providerId: prevProvider)
+        }
+
+        IptvHttpClient.Companion.shared.configureDoh(enabled: false, providerId: "quad9")
+        XCTAssertTrue(try IptvHttpClient.Companion.shared.resolvePlaybackDoh(
+            host: "cdn.example.invalid", providerId: "quad9"
+        ).isEmpty)
+
+        IptvHttpClient.Companion.shared.configureDoh(enabled: true, providerId: "cloudflare")
+        XCTAssertTrue(try IptvHttpClient.Companion.shared.resolvePlaybackDoh(
+            host: "cdn.example.invalid", providerId: "quad9"
+        ).isEmpty)
+        for bypassed in ["192.168.1.10", "127.0.0.1", "nas.local", "dns.google", "cloudflare-dns.com"] {
+            XCTAssertTrue(try IptvHttpClient.Companion.shared.resolvePlaybackDoh(
+                host: bypassed, providerId: "cloudflare"
+            ).isEmpty, bypassed)
+        }
+        XCTAssertTrue(PublicDohPolicy.shared.shouldBypassDoh(rawHost: "localhost"))
+        XCTAssertTrue(PublicDohPolicy.shared.shouldBypassDoh(rawHost: "127.0.0.1"))
+        XCTAssertTrue(PublicDohPolicy.shared.shouldBypassDoh(rawHost: "nas.local"))
+        XCTAssertTrue(PublicDohPolicy.shared.shouldBypassDoh(rawHost: "dns.quad9.net"))
+        XCTAssertFalse(PublicDohPolicy.shared.shouldBypassDoh(rawHost: "cdn.example.invalid"))
+    }
+
+    func testM004PinnedFetcherBlocksDnsRebindingToctouAndCrossLanRedirects() async throws {
+        // 1. ApplePinnedHttpFetcher rejects public hosts resolving to private/loopback/metadata IPs
+        // in a single pinned resolution step without issuing any unpinned URLSession lookup.
+        let provider = ApplePinnedHttpProvider(maxPooledRoutes: 1, idleTtlSeconds: 0, observeNetworkPath: false)
+        let resolveLock = NSLock()
+        var resolveCount = 0
+        let publicReq = URLRequest(url: try XCTUnwrap(URL(string: "https://rebind.example.invalid/poster.jpg")))
+        let blockedPrivate = await ApplePinnedHttpFetcher.fetch(
+            request: publicReq,
+            allowPrivateLan: false,
+            maxBytes: 1024 * 1024,
+            provider: provider
+        ) { _, _ in
+            resolveLock.lock()
+            resolveCount += 1
+            resolveLock.unlock()
+            return .approved(["192.168.1.50"])
+        }
+        XCTAssertNil(blockedPrivate)
+        XCTAssertEqual(resolveCount, 1)
+        XCTAssertEqual(provider.pooledRouteCount, 0)
+
+        let blockedLoopbackEvenWhenLanAllowed = await ApplePinnedHttpFetcher.fetch(
+            request: publicReq,
+            allowPrivateLan: true,
+            maxBytes: 1024 * 1024,
+            provider: provider
+        ) { _, _ in .approved(["127.0.0.1"]) }
+        XCTAssertNil(blockedLoopbackEvenWhenLanAllowed)
+        XCTAssertEqual(provider.pooledRouteCount, 0)
+
+        let blockedMetadata = await ApplePinnedHttpFetcher.fetch(
+            request: publicReq,
+            allowPrivateLan: true,
+            maxBytes: 1024 * 1024,
+            provider: provider
+        ) { _, _ in .approved(["169.254.169.254"]) }
+        XCTAssertNil(blockedMetadata)
+
+        // 2. OriginScopedRedirectDelegate pins LAN redirects to the initial LAN host+portKey
+        // and classifies .ts.net / .plex.direct as private-LAN targets.
+        let lanInitialUrl = try XCTUnwrap(URL(string: "http://192.168.1.50:8096/Items/1/Images/Primary"))
+        let lanInitialOrigin = try XCTUnwrap(AppleStreamSecurity.NormalizedOrigin(url: lanInitialUrl))
+        let otherLanHostReq = URLRequest(url: try XCTUnwrap(URL(string: "http://192.168.1.1/admin")))
+        XCTAssertNil(OriginScopedRedirectDelegate.evaluateRedirect(
+            from: lanInitialUrl,
+            initialOrigin: lanInitialOrigin,
+            initialTargetIsLan: true,
+            stillSameOrigin: true,
+            leftLanZone: false,
+            newRequest: otherLanHostReq
+        ).request)
+
+        let otherLanPortReq = URLRequest(url: try XCTUnwrap(URL(string: "http://192.168.1.50:32400/identity")))
+        XCTAssertNil(OriginScopedRedirectDelegate.evaluateRedirect(
+            from: lanInitialUrl,
+            initialOrigin: lanInitialOrigin,
+            initialTargetIsLan: true,
+            stillSameOrigin: true,
+            leftLanZone: false,
+            newRequest: otherLanPortReq
+        ).request)
+
+        let lanWebUrl = try XCTUnwrap(URL(string: "http://192.168.1.50/logo.png"))
+        let lanWebOrigin = try XCTUnwrap(AppleStreamSecurity.NormalizedOrigin(url: lanWebUrl))
+        let lanHttpsUpgrade = URLRequest(url: try XCTUnwrap(URL(string: "https://192.168.1.50/logo.png")))
+        XCTAssertNotNil(OriginScopedRedirectDelegate.evaluateRedirect(
+            from: lanWebUrl,
+            initialOrigin: lanWebOrigin,
+            initialTargetIsLan: true,
+            stillSameOrigin: true,
+            leftLanZone: false,
+            newRequest: lanHttpsUpgrade
+        ).request)
+
+        let publicOriginUrl = try XCTUnwrap(URL(string: "https://cdn.example/poster.jpg"))
+        let publicOrigin = try XCTUnwrap(AppleStreamSecurity.NormalizedOrigin(url: publicOriginUrl))
+        for tunnelHost in ["https://nas.tail1234.ts.net/secret", "https://192-168-1-50.abc123.plex.direct:32400/thumb"] {
+            let tunnelReq = URLRequest(url: try XCTUnwrap(URL(string: tunnelHost)))
+            XCTAssertNil(OriginScopedRedirectDelegate.evaluateRedirect(
+                from: publicOriginUrl,
+                initialOrigin: publicOrigin,
+                initialTargetIsLan: false,
+                stillSameOrigin: true,
+                leftLanZone: false,
+                newRequest: tunnelReq
+            ).request, tunnelHost)
+        }
     }
 
 }

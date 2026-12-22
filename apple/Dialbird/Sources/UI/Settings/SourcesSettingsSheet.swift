@@ -26,6 +26,23 @@ struct DispatcharrLogin {
         apiPassword = apiPassword.trimmingCharacters(in: .whitespacesAndNewlines)
         token = token.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// M082 parity: Clears the cached JWT when the API username or password changes on an
+    /// existing Dispatcharr source and the token field was not explicitly replaced.
+    func effectiveApiToken(previousSecrets: SourceSecrets?) -> String {
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let previousSecrets else { return trimmedToken }
+        let existingApiUser = previousSecrets.dispatcharrApiUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingApiPassword = previousSecrets.dispatcharrApiPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingToken = previousSecrets.dispatcharrApiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedApiUser = apiUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedApiPassword = apiPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedToken == existingToken &&
+            (trimmedApiUser != existingApiUser || trimmedApiPassword != existingApiPassword) {
+            return ""
+        }
+        return trimmedToken
+    }
 }
 
 struct SourcesManagerSheet: View {
@@ -507,8 +524,10 @@ struct SourcesManagerSheet: View {
         let cleanMac = macField.trimmingCharacters(in: .whitespacesAndNewlines)
         let passwordBlank = passField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let builders = AppleModelBuilders.shared
+        let prevDispatcharrSecrets = editingSource?.sourceType == SourceType.dispatcharr.name ? editingSecrets : nil
         var login = type == .dispatcharr ? dispatcharrLogin : DispatcharrLogin()
         login.trim()
+        login.token = login.effectiveApiToken(previousSecrets: prevDispatcharrSecrets)
         var dispatcharrBase = ""
         var profile = ""
         var hdhrBase = ""

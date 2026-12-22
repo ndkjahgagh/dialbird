@@ -2,13 +2,15 @@ package com.dialbird.app.windows.desktop
 
 import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.windows.agent.EpgRefreshLease
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import java.io.Closeable
@@ -62,7 +64,7 @@ internal class DesktopGuiSyncLease(
             }
             is EpgRefreshLease.Attempt.Unavailable -> {
                 reportUnavailable(first)
-                val job = scope.launch(ioDispatcher) { retryInBackground() }
+                val job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) { retryInBackground() }
                 trackJob(job)
                 return job
             }
@@ -74,7 +76,7 @@ internal class DesktopGuiSyncLease(
         val releaseGate = {
             if (ungated.compareAndSet(false, true)) syncMutex.unlock(this)
         }
-        val job = scope.launch(ioDispatcher) {
+        val job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
             val outcome = try {
                 pollForLease(waitTimeoutMs)
             } finally {
@@ -83,10 +85,15 @@ internal class DesktopGuiSyncLease(
             when (outcome) {
                 is EpgRefreshLease.Attempt.Acquired -> {
                     adopt(outcome.lease)
+                    checkNotClosed()
                     return@launch
                 }
-                is EpgRefreshLease.Attempt.Unavailable -> reportUnavailable(outcome)
-                EpgRefreshLease.Attempt.Busy -> if (!isClosed()) {
+                is EpgRefreshLease.Attempt.Unavailable -> {
+                    checkNotClosed()
+                    reportUnavailable(outcome)
+                }
+                EpgRefreshLease.Attempt.Busy -> {
+                    checkNotClosed()
                     System.err.println(
                         "DialbirdDesktop: the DVR agent still holds the guide refresh lease after ${waitTimeoutMs / 1000L}s; syncing without it.",
                     )
@@ -114,12 +121,17 @@ internal class DesktopGuiSyncLease(
             }
         }
         previous?.cancel()
-        if (shouldCancel) job.cancel()
+        if (shouldCancel) {
+            job.cancel()
+            return
+        }
         job.invokeOnCompletion {
             synchronized(stateLock) {
                 if (activeJob === job) activeJob = null
             }
         }
+        job.start()
+        if (isClosed()) job.cancel()
     }
 
     private fun reportUnavailable(attempt: EpgRefreshLease.Attempt.Unavailable) {
@@ -129,12 +141,19 @@ internal class DesktopGuiSyncLease(
         )
     }
 
+    private suspend fun checkNotClosed() {
+        currentCoroutineContext().ensureActive()
+        if (isClosed()) throw CancellationException("DesktopGuiSyncLease closed")
+    }
+
     private suspend fun retryInBackground() {
-        while (currentCoroutineContext().isActive && !isClosed()) {
+        while (true) {
+            checkNotClosed()
             delay(retryMs)
-            if (isClosed()) return
+            checkNotClosed()
             (tryAcquire() as? EpgRefreshLease.Attempt.Acquired)?.let {
                 adopt(it.lease)
+                checkNotClosed()
                 return
             }
         }
@@ -143,14 +162,14 @@ internal class DesktopGuiSyncLease(
     /** [EpgRefreshLease.Attempt.Busy] when [timeoutMs] elapsed (or the lease was closed) while the lease stayed busy. */
     private suspend fun pollForLease(timeoutMs: Long): EpgRefreshLease.Attempt {
         val deadline = System.nanoTime() + timeoutMs.coerceAtLeast(0L) * 1_000_000L
-        while (!isClosed()) {
+        while (true) {
+            checkNotClosed()
             val attempt = tryAcquire()
             if (attempt !is EpgRefreshLease.Attempt.Busy) return attempt
             val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
             if (remainingMs <= 0L) return attempt
             delay(pollMs.coerceIn(1L, remainingMs))
         }
-        return EpgRefreshLease.Attempt.Busy
     }
 
     private fun isClosed(): Boolean = synchronized(stateLock) { closed }

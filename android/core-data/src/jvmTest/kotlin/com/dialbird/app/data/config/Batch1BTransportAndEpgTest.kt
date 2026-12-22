@@ -1,9 +1,12 @@
 package com.dialbird.app.data.config
 
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.ingest.GuideHealthPolicy
 import com.dialbird.app.data.ingest.GuideHealthStatus
 import com.dialbird.app.data.ingest.GuideHealthStore
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -167,5 +170,73 @@ class Batch1BTransportAndEpgTest {
         val entryRecovered = store.snapshot()["s1"]!!
         assertEquals(tFrozen + 60L, entryRecovered.lastHorizonAdvanceEpochSec)
         assertFalse(GuideHealthPolicy.isHorizonFrozen(entryRecovered, tFrozen + 60L))
+    }
+
+    @Test
+    fun l238_epgHorizonCapsFarFutureOutlierAndAdoptsLoweredHorizonOnNextSync() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val t0 = 1_700_000_000L
+            // Single far-future outlier (e.g. +365 days) must be capped at startEpochSec + 86400
+            db.epgProgramDao().insertBatch(
+                listOf(
+                    EpgProgramEntity(
+                        sourceId = "s1",
+                        tvgIdLower = "news.us",
+                        startEpochSec = t0,
+                        endEpochSec = t0 + 3_600L,
+                        title = "Normal Show",
+                    ),
+                    EpgProgramEntity(
+                        sourceId = "s1",
+                        tvgIdLower = "news.us",
+                        startEpochSec = t0 + 3_600L,
+                        endEpochSec = t0 + 365L * 86_400L,
+                        title = "Far-Future Outlier",
+                    ),
+                ),
+            )
+            val cappedMax = db.epgProgramDao().maxEndEpochSecForSource("s1")
+            assertEquals(t0 + 3_600L + 86_400L, cappedMax)
+
+            // When the outlier disappears on a subsequent sync, GuideHealthStore adopts the lowered horizon
+            // rather than retaining the old high-water mark, so GuideHealthPolicy flags it when expired.
+            val store = GuideHealthStore(storagePath = null)
+            store.recordGuideResult(
+                sourceId = "s1",
+                sourceName = "Provider",
+                attemptEpochSec = t0,
+                succeeded = true,
+                epgConfigured = true,
+                programsParsedRaw = 2,
+                programsUnmatchedChannel = 0,
+                programsKept = 2,
+                emptyFeedReturned = false,
+                errorMessage = "",
+                nowMs = t0 * 1000L,
+                maxProgramEndEpochSec = cappedMax!!,
+            )
+            val loweredHorizon = t0 + 3_600L
+            store.recordGuideResult(
+                sourceId = "s1",
+                sourceName = "Provider",
+                attemptEpochSec = t0 + 1_800L,
+                succeeded = true,
+                epgConfigured = true,
+                programsParsedRaw = 1,
+                programsUnmatchedChannel = 0,
+                programsKept = 1,
+                emptyFeedReturned = false,
+                errorMessage = "",
+                nowMs = (t0 + 1_800L) * 1000L,
+                maxProgramEndEpochSec = loweredHorizon,
+            )
+            val loweredEntry = store.snapshot()["s1"]!!
+            assertEquals(loweredHorizon, loweredEntry.maxProgramEndEpochSec)
+            assertEquals(t0 + 1_800L, loweredEntry.lastHorizonAdvanceEpochSec)
+            assertTrue(GuideHealthPolicy.isHorizonFrozen(loweredEntry, loweredHorizon + 60L))
+        } finally {
+            db.close()
+        }
     }
 }

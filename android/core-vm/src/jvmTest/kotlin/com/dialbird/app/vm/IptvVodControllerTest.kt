@@ -114,10 +114,12 @@ class IptvVodControllerTest {
         iptvVod: IptvVodUiState = IptvVodUiState(),
         activeSection: NavSection = NavSection.TV_GUIDE,
         httpClient: IptvHttpClient? = null,
+        enabledModules: EnabledAppModules = EnabledAppModules(),
     ): Env {
         val ui = FakeUi(
             MainUiState(
                 iptvVodEnabled = enabled,
+                enabledModules = enabledModules,
                 parent = parent,
                 sources = sources.map { it.first },
                 iptvVod = iptvVod,
@@ -650,6 +652,199 @@ class IptvVodControllerTest {
         e.vod.clearSourceCache("s1")
         e.vod.onCleared()
         assertNull(e.vod.repo)
+    }
+
+    // ---- M100 & L207 regressions ----
+
+    @Test fun openSavedItemLoadsXtreamItemPast2500WithoutSelectedSourceAndOpensDetail() = runTest(dispatcher) {
+        val vodCatalogJson = buildString {
+            append('[')
+            for (i in 1..2_600) {
+                if (i > 1) append(',')
+                append("""{"stream_id":$i,"name":"Movie #$i","container_extension":"mp4","category_id":"c1"}""")
+            }
+            append(']')
+        }
+        val mockOkHttp = IptvHttpClient.createGuardedClient(
+            upstreamDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("203.0.113.41"))
+            },
+        ).newBuilder()
+            .addInterceptor { chain ->
+                val action = chain.request().url.queryParameter("action").orEmpty()
+                val body = when (action) {
+                    "get_vod_streams" -> vodCatalogJson
+                    "get_vod_info" -> """{"info":{"plot":"Deep catalog plot"},"movie_data":{"container_extension":"mkv"}}"""
+                    else -> "[]"
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val xtreamSrc = PlaylistSourceEntity(
+            id = "s1",
+            name = "Xtream",
+            sourceType = SourceType.XTREAM.name,
+            classificationMode = "RAW_PROVIDER_SMART_FILTER",
+        ) to SourceSecrets(xtreamBaseUrl = "https://vod.example.invalid", xtreamUsername = "u", xtreamPassword = "p")
+        val otherSrc = source(id = "s2")
+        try {
+            // Cold start: iptvVod.selectedSourceId is null, yet saved item must still open.
+            val cold = env(
+                sources = listOf(xtreamSrc, otherSrc),
+                iptvVod = IptvVodUiState(selectedSourceId = null),
+                httpClient = IptvHttpClient(mockOkHttp),
+                enabledModules = EnabledAppModules(iptvLive = true, iptvVod = true),
+            )
+            cold.vod.openSavedItem("s1", "xc_vod:s1:2600", VodKind.MOVIE, "Movie #2600")
+            awaitUntil { cold.ui.value.iptvVod.selectedDetail != null && !cold.ui.value.iptvVod.isLoadingDetail }
+            val coldDetail = cold.ui.value.iptvVod.selectedDetail
+            assertNotNull(coldDetail)
+            assertEquals("xc_vod:s1:2600", coldDetail!!.item.id)
+            assertEquals("Deep catalog plot", coldDetail.plot)
+            assertEquals("mkv", coldDetail.item.containerExt)
+            assertNull(cold.ui.value.iptvVod.errorMessage)
+
+            // Another VOD source selected: opening saved item from s1 must still succeed.
+            val crossSource = env(
+                sources = listOf(xtreamSrc, otherSrc),
+                iptvVod = IptvVodUiState(selectedSourceId = "s2"),
+                httpClient = IptvHttpClient(mockOkHttp),
+                enabledModules = EnabledAppModules(iptvLive = true, iptvVod = true),
+            )
+            crossSource.vod.openSavedItem("s1", "2600", VodKind.MOVIE, "Movie #2600")
+            awaitUntil { crossSource.ui.value.iptvVod.selectedDetail != null && !crossSource.ui.value.iptvVod.isLoadingDetail }
+            assertEquals("xc_vod:s1:2600", crossSource.ui.value.iptvVod.selectedDetail?.item?.id)
+        } finally {
+            mockOkHttp.dispatcher.executorService.shutdownNow()
+        }
+    }
+
+    @Test fun openSavedItemDropsStaleResultWhenUserSwitchesSourceInFlightAndSurfacesMissingError() = runTest(dispatcher) {
+        val started = CountDownLatch(1)
+        val released = CountDownLatch(1)
+        val returnEmpty = java.util.concurrent.atomic.AtomicBoolean(false)
+        val mockOkHttp = IptvHttpClient.createGuardedClient(
+            upstreamDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("203.0.113.42"))
+            },
+        ).newBuilder()
+            .addInterceptor { chain ->
+                val action = chain.request().url.queryParameter("action").orEmpty()
+                if (action == "get_vod_streams") {
+                    started.countDown()
+                    released.await(5, TimeUnit.SECONDS)
+                }
+                val body = when {
+                    returnEmpty.get() -> "[]"
+                    action == "get_vod_streams" -> """[{"stream_id":77,"name":"Film 77","container_extension":"mp4","category_id":"c1"}]"""
+                    else -> """{"info":{},"movie_data":{}}"""
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val xtreamSrc = PlaylistSourceEntity(
+            id = "s1",
+            name = "Xtream",
+            sourceType = SourceType.XTREAM.name,
+            classificationMode = "RAW_PROVIDER_SMART_FILTER",
+        ) to SourceSecrets(xtreamBaseUrl = "https://vod.example.invalid", xtreamUsername = "u", xtreamPassword = "p")
+        val otherSrc = source(id = "s2")
+        try {
+            val e = env(
+                sources = listOf(xtreamSrc, otherSrc),
+                iptvVod = IptvVodUiState(selectedSourceId = "s1"),
+                httpClient = IptvHttpClient(mockOkHttp),
+                enabledModules = EnabledAppModules(iptvLive = true, iptvVod = true),
+            )
+            e.vod.openSavedItem("s1", "xc_vod:s1:77", VodKind.MOVIE, "Film 77")
+            advanceUntilIdle()
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            // User switches to s2 while s1 lookup is in flight.
+            e.vod.selectIptvVodSource("s2")
+            released.countDown()
+            awaitUntil { !e.ui.value.iptvVod.isLoadingCategories && !e.ui.value.iptvVod.isLoadingDetail }
+            assertNull(e.ui.value.iptvVod.selectedDetail)
+
+            // Missing item surfaces error and clears loading state.
+            returnEmpty.set(true)
+            e.vod.openSavedItem("s1", "xc_vod:s1:999", VodKind.MOVIE, "Missing")
+            awaitUntil { e.ui.value.iptvVod.errorMessage != null }
+            assertFalse(e.ui.value.iptvVod.isLoadingDetail)
+            assertEquals(VmStringKey.VOD_ERR_LOAD_FAILED.name, e.ui.value.iptvVod.errorMessage)
+        } finally {
+            released.countDown()
+            mockOkHttp.dispatcher.executorService.shutdownNow()
+        }
+    }
+
+    @Test fun cancellingCategoryLoadViaCategoryTapClearsIsLoadingCategoriesImmediately() = runTest(dispatcher) {
+        val catStarted = CountDownLatch(1)
+        val catReleased = CountDownLatch(1)
+        val mockOkHttp = IptvHttpClient.createGuardedClient(
+            upstreamDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("203.0.113.43"))
+            },
+        ).newBuilder()
+            .addInterceptor { chain ->
+                val action = chain.request().url.queryParameter("action").orEmpty()
+                if (action == "handshake") {
+                    catStarted.countDown()
+                    catReleased.await(5, TimeUnit.SECONDS)
+                }
+                val body = when (action) {
+                    "handshake" -> """{"js":{"token":"tok-1"}}"""
+                    "get_profile" -> """{"js":{"id":"1","blocked":"0"}}"""
+                    "get_ordered_list" -> """{"js":{"data":[],"total_items":"0","max_page_items":"10"}}"""
+                    else -> """{"js":[]}"""
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val stalkerSrc = PlaylistSourceEntity(
+            id = "s1",
+            name = "Stalker",
+            sourceType = SourceType.STALKER.name,
+            classificationMode = "RAW_PROVIDER_SMART_FILTER",
+        ) to SourceSecrets(portalUrl = "https://vod.example.invalid/portal.php", portalMac = "00:1A:79:12:34:56")
+        try {
+            val e = env(sources = listOf(stalkerSrc), httpClient = IptvHttpClient(mockOkHttp))
+            e.vod.selectIptvVodSource("s1")
+            advanceUntilIdle()
+            assertTrue(catStarted.await(5, TimeUnit.SECONDS))
+            assertTrue(e.ui.value.iptvVod.isLoadingCategories)
+
+            // Tapping a category supersedes the in-flight category load and clears isLoadingCategories synchronously.
+            e.vod.selectIptvVodCategory("c1", "Movies")
+            assertFalse("isLoadingCategories must clear synchronously when superseded", e.ui.value.iptvVod.isLoadingCategories)
+            assertTrue(e.ui.value.iptvVod.isLoadingItems)
+            // Cancelling before the replacement item job completes must still leave both flags false.
+            e.vod.onCleared()
+            catReleased.countDown()
+            advanceUntilIdle()
+            assertFalse(e.ui.value.iptvVod.isLoadingCategories)
+            assertFalse(e.ui.value.iptvVod.isLoadingItems)
+        } finally {
+            catReleased.countDown()
+            mockOkHttp.dispatcher.executorService.shutdownNow()
+        }
     }
 
 }

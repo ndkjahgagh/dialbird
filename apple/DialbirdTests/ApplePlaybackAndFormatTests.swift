@@ -1515,4 +1515,329 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxy(url: streamUrl, headers: ["Referer": "https://portal.example.invalid/"]))
         XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxy(url: streamUrl, headers: ["X-Plex-Token": "secret-tok"]))
     }
+
+    func testRecordingTimelineIsLastPartBlocksActiveChasePlay() {
+        // M080 / M002 parity: ACTIVE chase-play recordings must never report isLastPart == true.
+        XCTAssertFalse(RecordingTimeline.isLastPart(index: 0, partCount: 1, isActiveRecording: true))
+        XCTAssertFalse(RecordingTimeline.isLastPart(index: 2, partCount: 3, isActiveRecording: true))
+        XCTAssertTrue(RecordingTimeline.isLastPart(index: 0, partCount: 1, isActiveRecording: false))
+        XCTAssertFalse(RecordingTimeline.isLastPart(index: 1, partCount: 3, isActiveRecording: false))
+        XCTAssertTrue(RecordingTimeline.isLastPart(index: 2, partCount: 3, isActiveRecording: false))
+        XCTAssertEqual(Recording.Companion.shared.ACTIVE, "Recording")
+    }
+
+    func testDispatcharrStaleJwtClearedOnApiCredentialChangeAndSourceValidation() {
+        let existing = AppleModelBuilders.shared.makeSourceSecrets(
+            playlistUrl: "", epgUrl: "", xtreamBaseUrl: "", xtreamBackupBaseUrl: "",
+            xtreamUsername: "viewer", xtreamPassword: "xc-fixture", portalUrl: "", portalMac: "",
+            portalUser: "", portalPassword: "", hdhomerunHost: "", dispatcharrUrl: "https://tv.invalid/profile",
+            dispatcharrProfile: "", dispatcharrApiUsername: "scheduler", dispatcharrApiPassword: "api-fixture",
+            dispatcharrApiToken: "jwt-old", exportHeaderName: "", exportHeaderValue: "",
+            configuredMaxConnections: nil, sharedConnectionAccount: ""
+        )
+
+        var unchanged = DispatcharrLogin(existing)
+        unchanged.trim()
+        XCTAssertEqual(unchanged.effectiveApiToken(previousSecrets: existing), "jwt-old")
+
+        var userChanged = DispatcharrLogin(existing)
+        userChanged.apiUser = "scheduler-2"
+        XCTAssertEqual(userChanged.effectiveApiToken(previousSecrets: existing), "")
+
+        var passChanged = DispatcharrLogin(existing)
+        passChanged.apiPassword = "api-fixture-2"
+        XCTAssertEqual(passChanged.effectiveApiToken(previousSecrets: existing), "")
+
+        var cleared = DispatcharrLogin(existing)
+        cleared.xcUser = ""
+        cleared.xcPassword = ""
+        cleared.apiUser = ""
+        cleared.apiPassword = ""
+        cleared.token = cleared.effectiveApiToken(previousSecrets: existing)
+        XCTAssertEqual(cleared.token, "")
+        XCTAssertFalse(cleared.hasCredentials)
+
+        var replacedToken = DispatcharrLogin(existing)
+        replacedToken.apiUser = "scheduler-2"
+        replacedToken.token = "jwt-new"
+        XCTAssertEqual(replacedToken.effectiveApiToken(previousSecrets: existing), "jwt-new")
+
+        // L060 / M033: Source editor helpers & validators.
+        XCTAssertEqual(SourcesManagerSheet.parseClampedEpgOffsetMinutes("999"), 720)
+        XCTAssertEqual(SourcesManagerSheet.parseClampedEpgOffsetMinutes("-999"), -720)
+        XCTAssertTrue(AppleModelBuilders.shared.validStalkerSource(url: "http://portal.example.invalid/c/", mac: "00:1A:79:12:34:56"))
+        XCTAssertFalse(AppleModelBuilders.shared.validStalkerSource(url: "http://portal.example.invalid/c/", mac: "bad-mac"))
+        XCTAssertEqual(AppleModelBuilders.shared.hdHomeRunBase(url: "192.168.1.50"), "http://192.168.1.50")
+        XCTAssertNil(AppleModelBuilders.shared.hdHomeRunBase(url: "https://example.com"))
+        XCTAssertEqual(AppleModelBuilders.shared.dispatcharrBase(url: "https://tv.example.invalid/main/"), "https://tv.example.invalid")
+        XCTAssertEqual(AppleModelBuilders.shared.dispatcharrProfileFromUrl(url: "https://tv.example.invalid/main/"), "main")
+        XCTAssertNil(existing.configuredMaxConnections)
+    }
+
+    func testM001MpvTrackIdentityAndSidecarRolesWithEmptyAndDuplicateLabels() {
+        let embedded = AppleModelBuilders.shared.makeMediaTrackOption(
+            groupIndex: 1, trackIndex: 0, label: "English", language: "eng",
+            isSelected: true, trackType: 3, rawLabel: "English",
+            channelCount: 0, mimeType: "subrip", isDefault: true, trackId: "1",
+            isForced: false, isHearingImpaired: false
+        )
+        let embeddedTagged = AppleModelBuilders.shared.withTrackIdentity(track: embedded, external: false, index: 4)
+        XCTAssertFalse(embeddedTagged.isExternal)
+        XCTAssertEqual(embeddedTagged.streamIndex?.intValue, 4)
+
+        let emptyLabelSidecar = ExternalSubtitleConfig(
+            url: "https://plex.example.invalid/library/streams/42",
+            mimeType: "application/x-subrip",
+            language: "eng",
+            label: "",
+            isDefault: false,
+            isForced: true,
+            isHearingImpaired: true,
+            streamId: KotlinLong(value: 42)
+        )
+        XCTAssertEqual(ApplePlayerSlotHandle.mpvSidecarTitle(for: emptyLabelSidecar), "")
+
+        let rawEmptyTrack = AppleModelBuilders.shared.withTrackIdentity(
+            track: AppleModelBuilders.shared.makeMediaTrackOption(
+                groupIndex: 1, trackIndex: 1, label: "ENG", language: "eng",
+                isSelected: false, trackType: 3, rawLabel: "",
+                channelCount: 0, mimeType: "subrip", isDefault: false, trackId: "2",
+                isForced: false, isHearingImpaired: false
+            ),
+            external: true,
+            index: -1
+        )
+        XCTAssertTrue(rawEmptyTrack.isExternal)
+        XCTAssertNil(rawEmptyTrack.streamIndex)
+
+        let resolvedEmpty = ApplePlayerSlotHandle.attachSidecarRoles(
+            tracks: [rawEmptyTrack],
+            sidecars: [emptyLabelSidecar],
+            attachedByExternalFilename: ["http://127.0.0.1:50000/sec/r1/u/x/42": emptyLabelSidecar],
+            externalFilenamesByTrackId: ["2": "http://127.0.0.1:50000/sec/r1/u/x/42"]
+        )
+        XCTAssertEqual(resolvedEmpty.first?.externalStreamId?.int64Value, 42)
+        XCTAssertEqual(resolvedEmpty.first?.isForced, true)
+        XCTAssertEqual(resolvedEmpty.first?.isHearingImpaired, true)
+
+        // Duplicate labels also resolve cleanly when matched via external-filename.
+        let dupA = ExternalSubtitleConfig(
+            url: "https://plex.example.invalid/library/streams/101", mimeType: "text/vtt",
+            language: "eng", label: "English", isDefault: false, isForced: false,
+            isHearingImpaired: false, streamId: KotlinLong(value: 101)
+        )
+        let dupB = ExternalSubtitleConfig(
+            url: "https://plex.example.invalid/library/streams/102", mimeType: "text/vtt",
+            language: "eng", label: "English", isDefault: false, isForced: false,
+            isHearingImpaired: true, streamId: KotlinLong(value: 102)
+        )
+        let dupTrackA = AppleModelBuilders.shared.withTrackIdentity(
+            track: AppleModelBuilders.shared.makeMediaTrackOption(
+                groupIndex: 1, trackIndex: 0, label: "English", language: "eng",
+                isSelected: false, trackType: 3, rawLabel: "English",
+                channelCount: 0, mimeType: "webvtt", isDefault: false, trackId: "10"
+            ),
+            external: true, index: -1
+        )
+        let dupTrackB = AppleModelBuilders.shared.withTrackIdentity(
+            track: AppleModelBuilders.shared.makeMediaTrackOption(
+                groupIndex: 1, trackIndex: 1, label: "English", language: "eng",
+                isSelected: false, trackType: 3, rawLabel: "English",
+                channelCount: 0, mimeType: "webvtt", isDefault: false, trackId: "11"
+            ),
+            external: true, index: -1
+        )
+        let resolvedDup = ApplePlayerSlotHandle.attachSidecarRoles(
+            tracks: [dupTrackA, dupTrackB],
+            sidecars: [dupA, dupB],
+            attachedByExternalFilename: ["http://127.0.0.1:50000/a": dupA, "http://127.0.0.1:50000/b": dupB],
+            externalFilenamesByTrackId: ["10": "http://127.0.0.1:50000/a", "11": "http://127.0.0.1:50000/b"]
+        )
+        XCTAssertEqual(resolvedDup[0].externalStreamId?.int64Value, 101)
+        XCTAssertEqual(resolvedDup[0].isHearingImpaired, false)
+        XCTAssertEqual(resolvedDup[1].externalStreamId?.int64Value, 102)
+        XCTAssertEqual(resolvedDup[1].isHearingImpaired, true)
+    }
+
+    func testM011SidecarSubtitleLocalFileAndSchemeAdmission() {
+        let tempDir = FileManager.default.temporaryDirectory
+        let localVideo = tempDir.appendingPathComponent("movie.mkv")
+        let localSub = tempDir.appendingPathComponent("movie.srt")
+        let localSubConfig = ExternalSubtitleConfig(
+            url: localSub.absoluteString, mimeType: "application/x-subrip",
+            language: "eng", label: "English", isDefault: true, isForced: false,
+            isHearingImpaired: false, streamId: nil
+        )
+        let admitted = ApplePlayerSlotHandle.resolveSidecarSubtitle(
+            sub: localSubConfig, mainUrl: localVideo, headers: [:], allowPrivateLan: false, dohEnabled: false
+        )
+        XCTAssertEqual(admitted?.effectiveUrlString, localSub.absoluteString)
+        XCTAssertNil(admitted?.routeId)
+
+        // file:// sidecar is rejected when main media is remote or outside sandbox roots.
+        let remoteVideo = URL(string: "https://cdn.example.invalid/movie.mkv")!
+        XCTAssertNil(ApplePlayerSlotHandle.resolveSidecarSubtitle(
+            sub: localSubConfig, mainUrl: remoteVideo, headers: [:], allowPrivateLan: false, dohEnabled: false
+        ))
+        let passwdSub = ExternalSubtitleConfig(
+            url: "file:///etc/passwd", mimeType: "text/plain",
+            language: "eng", label: "Bad", isDefault: false, isForced: false,
+            isHearingImpaired: false, streamId: nil
+        )
+        XCTAssertNil(ApplePlayerSlotHandle.resolveSidecarSubtitle(
+            sub: passwdSub, mainUrl: localVideo, headers: [:], allowPrivateLan: false, dohEnabled: false
+        ))
+        let dataSub = ExternalSubtitleConfig(
+            url: "data:text/plain,hello", mimeType: "text/plain",
+            language: "eng", label: "Data", isDefault: false, isForced: false,
+            isHearingImpaired: false, streamId: nil
+        )
+        XCTAssertNil(ApplePlayerSlotHandle.resolveSidecarSubtitle(
+            sub: dataSub, mainUrl: remoteVideo, headers: [:], allowPrivateLan: false, dohEnabled: false
+        ))
+    }
+
+    @MainActor
+    func testM009AirPlayExternalPlaybackGatingAndRevocation() throws {
+        let wasDohEnabled = IptvHttpClient.Companion.shared.isDohEnabled()
+        let prevDohProvider = IptvHttpClient.Companion.shared.currentDohProvider().id
+        IptvHttpClient.Companion.shared.configureDoh(enabled: false, providerId: prevDohProvider)
+        defer {
+            IptvHttpClient.Companion.shared.configureDoh(enabled: wasDohEnabled, providerId: prevDohProvider)
+        }
+
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        let player = RecordingPlayer()
+        slot.avPlayer = player
+
+        let streamUrl = try XCTUnwrap(URL(string: "https://cdn.example.invalid/live/channel.m3u8"))
+        let singleCfg = livePlaybackConfig()
+
+        engine.externalHandoffAllowed = { false }
+        slot.startAvPlayer(url: streamUrl, headers: [:], config: singleCfg, renderView: nil, expectedGeneration: slot.currentOpenGeneration())
+        XCTAssertFalse(engine.allowsAirPlayVideo(slotId: 0))
+
+        engine.externalHandoffAllowed = { true }
+        slot.startAvPlayer(url: streamUrl, headers: [:], config: singleCfg, renderView: nil, expectedGeneration: slot.currentOpenGeneration())
+        XCTAssertTrue(engine.allowsAirPlayVideo(slotId: 0))
+        engine.revokeExternalPlayback()
+        XCTAssertFalse(engine.allowsAirPlayVideo(slotId: 0))
+
+        let loopbackUrl = try XCTUnwrap(URL(string: "http://127.0.0.1:49152/live.m3u8"))
+        slot.startAvPlayer(url: loopbackUrl, headers: [:], config: singleCfg, renderView: nil, expectedGeneration: slot.currentOpenGeneration())
+        XCTAssertFalse(engine.allowsAirPlayVideo(slotId: 0))
+
+        let mvCfg = SlotPlaybackConfig(
+            channelId: "mv-fixture", isLive: true, isMultiView: true, forcedFormat: .auto,
+            playWhenReady: true, startPositionMs: nil, isVodReplay: false, bypassVodDiskCache: true,
+            preserveTrackOverrides: false, preferExtensionAudio: false, enableMediaSession: false,
+            engineConfig: playbackEngineFixture(), aspectMode: .fit, videoDecoderOverride: nil,
+            loudnessMode: .off, backupDnsAttempted: false, externalSubtitles: [], subtitlesDisabled: false
+        )
+        slot.startAvPlayer(url: streamUrl, headers: [:], config: mvCfg, renderView: nil, expectedGeneration: slot.currentOpenGeneration())
+        XCTAssertFalse(engine.allowsAirPlayVideo(slotId: 0))
+    }
+
+    @MainActor
+    func testM010M013L020TrackOverridesDrmErrorAndAudioDelayReset() throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+
+        slot.selectTrack(type: .audio, trackId: "2")
+        slot.selectTrack(type: .text, trackId: "4")
+        slot.setAudioDelayMs(delayMs: 250)
+        XCTAssertEqual(slot.selectedAudioOverride, "2")
+        XCTAssertEqual(slot.selectedSubtitleOverride, "4")
+        XCTAssertEqual(slot.currentAudioDelayMs, 250)
+
+        let baseCfg = livePlaybackConfig()
+        let keepOverridesCfg = SlotPlaybackConfig(
+            channelId: baseCfg.channelId, isLive: true, isMultiView: false, forcedFormat: .auto,
+            playWhenReady: true, startPositionMs: nil, isVodReplay: false, bypassVodDiskCache: true,
+            preserveTrackOverrides: true, preferExtensionAudio: false, enableMediaSession: false,
+            engineConfig: playbackEngineFixture(), aspectMode: .fit, videoDecoderOverride: nil,
+            loudnessMode: .off, backupDnsAttempted: false, externalSubtitles: [], subtitlesDisabled: false
+        )
+        let badReq = AppleModelBuilders.shared.makePlaybackRequest(
+            url: "invalid://bad", userAgent: "UA", headers: [:], allowPrivateLan: false
+        )
+        slot.openResolvedStream(resolved: badReq, config: keepOverridesCfg)
+        XCTAssertEqual(slot.selectedAudioOverride, "2")
+        XCTAssertEqual(slot.selectedSubtitleOverride, "4")
+        XCTAssertEqual(slot.currentAudioDelayMs, 0)
+
+        let differentChannelCfg = SlotPlaybackConfig(
+            channelId: "other-channel", isLive: true, isMultiView: false, forcedFormat: .auto,
+            playWhenReady: true, startPositionMs: nil, isVodReplay: false, bypassVodDiskCache: true,
+            preserveTrackOverrides: true, preferExtensionAudio: false, enableMediaSession: false,
+            engineConfig: playbackEngineFixture(), aspectMode: .fit, videoDecoderOverride: nil,
+            loudnessMode: .off, backupDnsAttempted: false, externalSubtitles: [], subtitlesDisabled: false
+        )
+        slot.openResolvedStream(resolved: badReq, config: differentChannelCfg)
+        XCTAssertNil(slot.selectedAudioOverride)
+        XCTAssertNil(slot.selectedSubtitleOverride)
+
+        engine.beginOrUpdateSlotOpening(slotId: 0, config: baseCfg, streamUrl: "https://cdn.example.invalid/drm.mpd")
+        let drmMsg = engine.playbackMessage("err_drm_unsupported")
+        XCTAssertNotEqual(drmMsg, "err_drm_unsupported")
+        engine.emitUnsupportedDrm(slotId: 0, message: drmMsg)
+        XCTAssertEqual(engine.slotState(slotId: 0)?.status, .error)
+        XCTAssertEqual(engine.slotState(slotId: 0)?.errorCode, .unavailable)
+        XCTAssertEqual(engine.slotState(slotId: 0)?.errorMessage, drmMsg)
+    }
+
+    func testM005L013ReminderWarningMessageLocalized() {
+        XCTAssertTrue(AppleReminderBridge.shared.warnsOnInexactAlarm())
+        let msg = AppleReminderBridge.shared.inexactAlarmWarningMessage() ?? ""
+        XCTAssertFalse(msg.isEmpty)
+        XCTAssertNotEqual(msg, "apple_reminder_settings")
+        XCTAssertNotEqual(msg, "apple_tv_reminders")
+    }
+
+    @MainActor
+    func testM012AudioSessionInterruptionTracksPlayWhenReadySlotsAndClearsOnRouteDisconnect() async throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseAll() }
+        let slot0 = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        _ = try XCTUnwrap(engine.acquireSlot(slotId: 1) as? ApplePlayerSlotHandle)
+
+        let playingCfg = livePlaybackConfig()
+        let pausedCfg = SlotPlaybackConfig(
+            channelId: "mv-paused", isLive: true, isMultiView: true, forcedFormat: .auto,
+            playWhenReady: false, startPositionMs: nil, isVodReplay: false, bypassVodDiskCache: true,
+            preserveTrackOverrides: false, preferExtensionAudio: false, enableMediaSession: false,
+            engineConfig: playbackEngineFixture(), aspectMode: .fit, videoDecoderOverride: nil,
+            loudnessMode: .off, backupDnsAttempted: false, externalSubtitles: [], subtitlesDisabled: false
+        )
+        engine.beginOrUpdateSlotOpening(slotId: 0, config: playingCfg, streamUrl: "https://cdn.example.invalid/0.m3u8")
+        engine.beginOrUpdateSlotOpening(slotId: 1, config: pausedCfg, streamUrl: "https://cdn.example.invalid/1.m3u8")
+        slot0.currentConfig = playingCfg
+        let expectedGen0 = slot0.currentOpenGeneration()
+
+        NotificationCenter.default.post(
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue]
+        )
+        for _ in 0..<20 where engine.interruptedSlots.isEmpty {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(engine.interruptedSlots.count, 1)
+        XCTAssertTrue(engine.interruptedSlots[0]?.handle === slot0)
+        XCTAssertEqual(engine.interruptedSlots[0]?.generation, expectedGen0)
+        XCTAssertEqual(slot0.currentConfig?.playWhenReady, false)
+
+        NotificationCenter.default.post(
+            name: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue]
+        )
+        for _ in 0..<20 where !engine.interruptedSlots.isEmpty {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(engine.interruptedSlots.isEmpty)
+    }
 }

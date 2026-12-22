@@ -1,27 +1,44 @@
 package com.dialbird.app.windows.agent
 
 import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.ModulePreferenceKeys
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.desktop.DesktopCredentialStore
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.StalkerPortal
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.data.windows.WindowsTlsKeyStore
+import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDetailCodes
+import com.dialbird.app.recording.RecordingRemoveResult
 import com.dialbird.app.vm.core.DvrScheduleErrorReason
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -696,6 +713,412 @@ class V354DvrAgentHardeningAndOptTest {
             val sameCanonRec = ambRec.copy(id = "r-same", channelTitle = "News 24")
             assertEquals("ch-dup-1", resolver.resolveMatchedChannel(sameCanonRec, db) { true }?.channelId)
         } finally {
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun h12_stalkerPortalResolveRequestFailoverAndBackupSourcePersistence() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-h12-stalker-").toFile()
+        val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+        val prefs = WindowsPreferencesStore(paths)
+        val creds = DesktopCredentialStore(paths.asDesktopPaths())
+        seedCompanionOwner(paths)
+        val db = DialbirdDatabase.buildJvmDatabase(paths.databaseFile)
+        try {
+            val primarySecrets = SourceSecrets(
+                portalUrl = "https://portal1.example.invalid/portal.php",
+                portalMac = "00:1A:79:11:22:33",
+            )
+            val backupSecrets = SourceSecrets(
+                portalUrl = "https://portal2.example.invalid/portal.php",
+                portalMac = "00:1A:79:44:55:66",
+            )
+            creds.setSecrets("src-stalker-primary", primarySecrets)
+            creds.setSecrets("src-stalker-backup", backupSecrets)
+
+            db.playlistSourceDao().upsert(
+                PlaylistSourceEntity(
+                    id = "src-stalker-primary",
+                    name = "Stalker Primary",
+                    sourceType = SourceType.STALKER.name,
+                    classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                    maxConnections = 1,
+                    enabled = true,
+                ),
+            )
+            db.playlistSourceDao().upsert(
+                PlaylistSourceEntity(
+                    id = "src-stalker-backup",
+                    name = "Stalker Backup",
+                    sourceType = SourceType.STALKER.name,
+                    classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                    maxConnections = 1,
+                    enabled = true,
+                ),
+            )
+            db.channelDao().insertBatch(
+                listOf(
+                    ChannelEntity(
+                        channelId = "ch-stalker-1",
+                        sourceId = "src-stalker-primary",
+                        streamRef = "ffrt http://portal1.example.invalid/ch/101",
+                        canonicalKey = "sports-hd",
+                        title = "Sports HD",
+                    ),
+                    ChannelEntity(
+                        channelId = "ch-stalker-2",
+                        sourceId = "src-stalker-backup",
+                        streamRef = "ffrt http://portal2.example.invalid/ch/202",
+                        canonicalKey = "sports-hd",
+                        title = "Sports HD",
+                    ),
+                ),
+            )
+
+            val portalOkHttp = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                val host = req.url.host
+                val action = req.url.queryParameter("action")
+                val body = when (action) {
+                    "handshake" -> """{"js":{"token":"tok-$host"}}"""
+                    "get_profile" -> """{"js":{"id":"1","blocked":"0"}}"""
+                    "create_link" -> {
+                        val streamUrl = if (host == "portal1.example.invalid") {
+                            "ffmpeg https://203.0.113.10/stalker-primary.ts"
+                        } else {
+                            "ffmpeg https://203.0.113.20/stalker-backup.ts"
+                        }
+                        """{"js":{"cmd":"$streamUrl"}}"""
+                    }
+                    else -> error("Unexpected Stalker action: $action")
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }.build()
+            val portalHttpClient = IptvHttpClient(portalOkHttp)
+            StalkerPortal.getOrCreateSharedSession(
+                cacheKey = "src-stalker-primary",
+                secrets = primarySecrets,
+                userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
+                httpClient = portalHttpClient,
+            )
+            StalkerPortal.getOrCreateSharedSession(
+                cacheKey = "src-stalker-backup",
+                secrets = backupSecrets,
+                userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
+                httpClient = portalHttpClient,
+            )
+
+            val now = System.currentTimeMillis()
+            // 1. Direct DvrStreamRequestResolver.resolveRequest() + backupProvider() + deferred backupAccepted()
+            val directRec = Recording(
+                id = "rec_h12_direct",
+                channelId = "ch-stalker-1",
+                sourceId = "src-stalker-primary",
+                channelTitle = "Sports HD",
+                groupKey = "Sports",
+                feedKey = "sports-hd",
+                title = "Championship Live",
+                startMs = now - 5_000L,
+                endMs = now + 60_000L,
+                status = Recording.ACTIVE,
+            )
+            db.recordingDao().insert(directRec)
+
+            val resolver = DvrStreamRequestResolver(paths = paths, allowLoopbackStreams = false)
+            val resolved = resolver.resolveRequest(directRec, db, creds, prefs) {}
+            assertNotNull(resolved)
+            assertEquals("https://203.0.113.10/stalker-primary.ts", resolved!!.primary.url)
+            assertEquals("src-stalker-primary", db.recordingDao().find(directRec.id)!!.sourceId)
+
+            val backupReq = resolved.backupProvider()
+            assertNotNull("Backup Stalker source must materialize through backupProvider()", backupReq)
+            assertEquals("https://203.0.113.20/stalker-backup.ts", backupReq!!.url)
+            assertEquals(
+                "Active sourceId must not switch before backupAccepted() confirms failover",
+                "src-stalker-primary",
+                db.recordingDao().find(directRec.id)!!.sourceId,
+            )
+            resolved.backupAccepted()
+            assertEquals("src-stalker-backup", db.recordingDao().find(directRec.id)!!.sourceId)
+
+            // Clean up direct test row so it does not occupy backup quota for the executor run.
+            assertEquals(1, db.recordingDao().transition(directRec.id, Recording.ACTIVE, Recording.COMPLETE))
+            assertEquals(1, db.recordingDao().deleteIdle(directRec.id))
+
+            // 2. End-to-end WindowsDvrExecutor capture: primary Stalker 404 -> backup Stalker 200 TS -> sourceId persisted
+            val execRecId = "rec_h12_exec"
+            db.recordingDao().insert(
+                Recording(
+                    id = execRecId,
+                    channelId = "ch-stalker-1",
+                    sourceId = "src-stalker-primary",
+                    channelTitle = "Sports HD",
+                    groupKey = "Sports",
+                    feedKey = "sports-hd",
+                    title = "Championship Live",
+                    startMs = now - 500L,
+                    endMs = now + 20_000L,
+                    status = Recording.SCHEDULED,
+                    detailCode = RecordingDetailCodes.SCHEDULED,
+                ),
+            )
+
+            val validTs = ByteArray(188 * 20).apply {
+                for (i in indices step 188) this[i] = 0x47
+            }
+            val visitedStreamUrls = CopyOnWriteArrayList<String>()
+            val captureClient = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                val url = req.url.toString()
+                visitedStreamUrls.add(url)
+                if (url == "https://203.0.113.10/stalker-primary.ts") {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(404)
+                        .message("Not Found")
+                        .body(ByteArray(0).toResponseBody())
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(validTs.toResponseBody("video/mp2t".toMediaType()))
+                        .build()
+                }
+            }.build()
+
+            val fakeScheduler = WindowsTaskScheduler(paths, commandRunner = { Result.success("OK") })
+            val executor = WindowsDvrExecutor(paths = paths, allowLoopbackStreams = false).apply {
+                httpClientOverrideForTest = captureClient
+            }
+            val execJob = async(Dispatchers.IO) {
+                executor.executeRecording(execRecId, showToast = false, scheduler = fakeScheduler, dbOverride = db)
+            }
+            val targetDir = paths.dvrRecordingDir(execRecId)
+            withTimeout(15_000L) {
+                while (!execJob.isCompleted) {
+                    val bytesOnDisk = targetDir.walkTopDown().sumOf { if (it.isFile) it.length() else 0L }
+                    if (bytesOnDisk >= Recording.MIN_VALID_TS_BYTES) break
+                    delay(30L)
+                }
+            }
+            if (!execJob.isCompleted) executor.stopRecordingCapture(execRecId)
+            val execResult = execJob.await()
+
+            assertTrue("Expected backup capture to succeed: ${execResult.detail}", execResult.success)
+            assertEquals(
+                listOf("https://203.0.113.10/stalker-primary.ts", "https://203.0.113.20/stalker-backup.ts"),
+                visitedStreamUrls.distinct(),
+            )
+            val saved = db.recordingDao().find(execRecId)!!
+            assertEquals("WindowsDvrExecutor must persist backup sourceId via backupAccepted()", "src-stalker-backup", saved.sourceId)
+            assertTrue("failoverCount must be >= 1", saved.failoverCount >= 1)
+            assertTrue(saved.status == Recording.COMPLETE || saved.status == Recording.PARTIAL)
+        } finally {
+            StalkerPortal.clearSharedSessions()
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun h13_companionCancelThenDeleteWritesDismissedTombstoneAndBlocksAutoDvrReschedule() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-h13-dismiss-").toFile()
+        val nowMs = System.currentTimeMillis()
+        val clockMs = AtomicLong(nowMs)
+        val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+        val prefs = WindowsPreferencesStore(paths).apply {
+            edit(commit = true) { putBoolean(ModulePreferenceKeys.PREF_MODULE_DVR, true) }
+        }
+        seedCompanionOwner(paths)
+        val db = DialbirdDatabase.buildJvmDatabase(paths.databaseFile)
+        val server = LanDvrCompanionServer(
+            paths = paths,
+            bindAddress = InetAddress.getByName("127.0.0.1"),
+            requestedPort = 0,
+            allowLoopback = true,
+            scheduleWindowsTasks = false,
+            nowMsProvider = { clockMs.get() },
+            dbOverride = db,
+        )
+        val taskScheduler = WindowsTaskScheduler(paths, commandRunner = { Result.success("OK") })
+        val scheduler = WindowsRecordingScheduler(
+            paths = paths,
+            prefs = prefs,
+            smbSecretStore = DesktopCredentialStore(paths.asDesktopPaths()),
+            dbProvider = { db },
+            scheduler = taskScheduler,
+            registerWindowsTasks = false,
+        )
+        try {
+            db.playlistSourceDao().upsert(
+                PlaylistSourceEntity(
+                    id = "src-1",
+                    name = "Source 1",
+                    sourceType = SourceType.M3U_PLAYLIST.name,
+                    classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                    enabled = true,
+                ),
+            )
+            db.channelDao().insertBatch(
+                listOf(
+                    ChannelEntity(
+                        channelId = "ch-1",
+                        sourceId = "src-1",
+                        streamRef = "http://203.0.113.10/live/news.ts",
+                        canonicalKey = "news1",
+                        title = "News 1",
+                        tvgIdLower = "news.tv",
+                    ),
+                ),
+            )
+            val nowSec = nowMs / 1000L
+            db.epgProgramDao().insertBatch(
+                listOf(
+                    EpgProgramEntity(
+                        sourceId = "src-1",
+                        tvgIdLower = "news.tv",
+                        startEpochSec = nowSec + 3_600L,
+                        endEpochSec = nowSec + 5_400L,
+                        title = "Evening News",
+                    ),
+                    EpgProgramEntity(
+                        sourceId = "src-1",
+                        tvgIdLower = "news.tv",
+                        startEpochSec = nowSec + 10_800L,
+                        endEpochSec = nowSec + 12_600L,
+                        title = "Late News",
+                    ),
+                ),
+            )
+            db.autoDvrRuleDao().upsert(
+                AutoDvrRuleEntity(
+                    id = "rule-news",
+                    label = "News",
+                    ruleType = AutoDvrRuleTypes.CHANNEL_SHOW,
+                    matchQuery = "News",
+                    channelId = "ch-1",
+                ),
+            )
+
+            val evaluator = DaemonAutoDvrEvaluator(
+                paths = paths,
+                prefs = prefs,
+                db = db,
+                scheduleFn = scheduler::scheduleAutoDvrRecording,
+                nowMs = { clockMs.get() },
+            )
+
+            // 1. Initial Auto-DVR pass schedules both future airings.
+            val firstPass = evaluator.evaluateOnce()
+            assertNotNull(firstPass)
+            val allScheduled = db.recordingDao().getAll().sortedBy { it.startMs }
+            assertEquals(2, allScheduled.size)
+            val companionRec = allScheduled[0]
+            val localSchedulerRec = allScheduled[1]
+
+            // 2. Companion /cancel transitions SCHEDULED -> FAILED + STOPPED_BY_USER, then DELETE must write DISMISSED.
+            val port = server.start()
+            val base = "https://127.0.0.1:$port"
+            val client = createPinnedClient(server.fingerprint)
+            val bearer = pairBearerToken(client, base, server.pairingSecret())
+
+            client.newCall(
+                Request.Builder()
+                    .url("$base/api/dvr/recordings/${companionRec.id}/cancel")
+                    .header("Authorization", "Bearer $bearer")
+                    .post("".toRequestBody("application/json".toMediaType()))
+                    .build(),
+            ).execute().use { resp -> assertEquals(200, resp.code) }
+
+            val afterCancel = db.recordingDao().find(companionRec.id)!!
+            assertEquals(Recording.FAILED, afterCancel.status)
+            assertEquals(RecordingDetailCodes.STOPPED_BY_USER, afterCancel.detailCode)
+
+            client.newCall(
+                Request.Builder()
+                    .url("$base/api/dvr/recordings/${companionRec.id}")
+                    .header("Authorization", "Bearer $bearer")
+                    .delete()
+                    .build(),
+            ).execute().use { resp -> assertEquals(200, resp.code) }
+
+            val afterCompanionDelete = db.recordingDao().find(companionRec.id)
+            assertNotNull("Future FAILED+STOPPED_BY_USER delete must keep DISMISSED tombstone", afterCompanionDelete)
+            assertEquals(Recording.DISMISSED, afterCompanionDelete!!.status)
+            assertTrue("DISMISSED row must be hidden from getAll()", db.recordingDao().getAll().none { it.id == companionRec.id })
+            client.newCall(
+                Request.Builder()
+                    .url("$base/api/dvr/recordings")
+                    .header("Authorization", "Bearer $bearer")
+                    .get()
+                    .build(),
+            ).execute().use { resp ->
+                assertEquals(200, resp.code)
+                val listedIds = Json.parseToJsonElement(resp.body!!.string()).jsonArray.map {
+                    it.jsonObject["id"]!!.jsonPrimitive.content
+                }
+                assertFalse("Companion listing must hide DISMISSED row", companionRec.id in listedIds)
+            }
+
+            // 3. WindowsRecordingScheduler stopRecordingService + removeRecording also writes DISMISSED tombstone.
+            scheduler.stopRecordingService(localSchedulerRec.id)
+            val afterLocalCancel = withTimeout(5_000L) {
+                while (true) {
+                    val row = db.recordingDao().find(localSchedulerRec.id)
+                    if (row?.status == Recording.FAILED) return@withTimeout row
+                    delay(20L)
+                }
+                error("unreachable")
+            }
+            assertEquals(RecordingDetailCodes.STOPPED_BY_USER, afterLocalCancel.detailCode)
+            assertEquals(RecordingRemoveResult.Removed, scheduler.removeRecording(afterLocalCancel, forceRemoveRowOnly = false))
+            assertEquals(Recording.DISMISSED, db.recordingDao().find(localSchedulerRec.id)?.status)
+
+            // 4. Subsequent DaemonAutoDvrEvaluator pass must NOT re-schedule either dismissed airing.
+            val secondPass = evaluator.evaluateOnce()
+            assertEquals(0, secondPass?.scheduledCount ?: 0)
+            assertTrue("Auto-DVR must not re-schedule dismissed airings", db.recordingDao().getAll().isEmpty())
+
+            // 5. Deleting an expired FAILED+STOPPED_BY_USER row (endMs <= now) removes the row instead of tombstoning.
+            val expiredId = "rec_h13_expired"
+            db.recordingDao().insert(
+                Recording(
+                    id = expiredId,
+                    channelId = "ch-1",
+                    sourceId = "src-1",
+                    channelTitle = "News 1",
+                    groupKey = "News",
+                    feedKey = "news1",
+                    title = "Old News",
+                    startMs = nowMs - 120_000L,
+                    endMs = nowMs - 60_000L,
+                    status = Recording.FAILED,
+                    detailCode = RecordingDetailCodes.STOPPED_BY_USER,
+                ),
+            )
+            client.newCall(
+                Request.Builder()
+                    .url("$base/api/dvr/recordings/$expiredId")
+                    .header("Authorization", "Bearer $bearer")
+                    .delete()
+                    .build(),
+            ).execute().use { resp -> assertEquals(200, resp.code) }
+            assertNull("Expired FAILED+STOPPED_BY_USER row must be deleted cleanly", db.recordingDao().find(expiredId))
+        } finally {
+            scheduler.close()
+            server.close()
             db.close()
             tempDir.deleteRecursively()
         }

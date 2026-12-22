@@ -1450,4 +1450,75 @@ class RecordingSmbAndSportsRemediationTest {
         assertEquals(2, tier)
         assertTrue(recentCount <= 32, "expected capped failure deque (<= 32), got $recentCount")
     }
+
+    @Test
+    fun m125_homeMarketAffiliateOutranksGenericAffiliatesIn18FeedList() {
+        val nowSec = 1_700_500_000L
+        val srcHighPrio = PlaylistSourceEntity(
+            id = "src-1",
+            name = "Primary",
+            sourceType = SourceType.XTREAM.name,
+            classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+            priority = 1,
+        )
+        val srcLowerPrio = srcHighPrio.copy(id = "src-2", name = "Secondary", priority = 2)
+
+        val genericAffiliates = (1..18).map { idx ->
+            val title = "Generic CBS $idx HD"
+            ChannelEntity(
+                channelId = "generic-cbs-$idx",
+                sourceId = srcHighPrio.id,
+                streamRef = "xtream:live:$idx",
+                title = title,
+                bucket = "Local TV",
+                network = "CBS",
+                visibility = "visible",
+                normBlob = SmartChannelMapper.normalizeSearchBlob(title),
+                paddedBlob = " ${SmartChannelMapper.normalizeSearchBlob(title)} ",
+            )
+        }
+        val homeTitle = "WCBS CBS 2 New York"
+        val homeAffiliate = ChannelEntity(
+            channelId = "home-wcbs",
+            sourceId = srcLowerPrio.id,
+            streamRef = "xtream:live:99",
+            title = homeTitle,
+            bucket = "Local TV",
+            callSign = "WCBS",
+            network = "CBS",
+            visibility = "visible",
+            normBlob = SmartChannelMapper.normalizeSearchBlob(homeTitle),
+            paddedBlob = " ${SmartChannelMapper.normalizeSearchBlob(homeTitle)} ",
+        )
+
+        val idx = SportsChannelMatcher.CatalogIndex(
+            channels = genericAffiliates + homeAffiliate,
+            sourcesById = mapOf(srcHighPrio.id to srcHighPrio, srcLowerPrio.id to srcLowerPrio),
+            epgBySourceAndTvgIdLower = emptyMap(),
+            epgByTvgIdLower = emptyMap(),
+        )
+        val matcher = SportsChannelMatcher(
+            myTeams = emptyList(),
+            dmaDirectory = mapOf("NEW_YORK" to mapOf("CBS" to listOf("WCBS"))),
+        )
+        val game = GameEventItem(
+            gameId = "nfl_1",
+            league = "nfl",
+            leagueLabel = "NFL",
+            title = "Buffalo Bills at New York Jets",
+            startTs = nowSec,
+            isLive = true,
+            homeTeam = TeamCompetitor("20", "New York Jets", "Jets", "NYJ", "New York", "Jets"),
+            awayTeam = TeamCompetitor("2", "Buffalo Bills", "Bills", "BUF", "Buffalo", "Bills"),
+            broadcastNetworks = listOf("CBS"),
+        )
+
+        val matched = matcher.matchFeeds(game, idx, nowMs = nowSec * 1000L)
+        assertEquals(18, matched.feeds.size)
+        assertEquals("home-wcbs", matched.primaryChannelId)
+        assertEquals("home-wcbs", matched.feeds.first().channelId)
+        assertEquals("inferred_home_dma", matched.feeds.first().carriageConfidence)
+        assertEquals(3, matched.feeds.first().rankTier)
+        assertTrue(matched.feeds.drop(1).all { it.carriageConfidence == "network_suggestion" && it.rankTier == 4 })
+    }
 }

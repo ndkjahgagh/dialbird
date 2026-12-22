@@ -1488,10 +1488,13 @@ internal class CompanionScheduleHandler(
                 WindowsRecordingStorage.deleteCompanionStreamFallback(paths, id)
                 WindowsRecordingStorage.invalidateCachedLocalMediaBytes(id)
                 WindowsRecordingStorage.deleteRecordingLockIfIdle(paths, id)
+                val shouldDismiss = (restoreStatus == Recording.SCHEDULED ||
+                    (restoreStatus == Recording.FAILED && current.detailCode == RecordingDetailCodes.STOPPED_BY_USER)) &&
+                    current.endMs > nowMsProvider()
                 val deletedRows = runBlocking {
                     if (shared) {
                         dao.deleteClaimedSharedIndexRow(id)
-                    } else if (restoreStatus == Recording.SCHEDULED && current.endMs > System.currentTimeMillis()) {
+                    } else if (shouldDismiss) {
                         dao.dismissClaimedScheduled(id)
                     } else {
                         dao.deleteIdle(id)

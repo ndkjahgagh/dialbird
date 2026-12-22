@@ -108,7 +108,7 @@ internal class UserSyncIdentity(
         /** Normalize competing edits to one key before timestamp resolution, including tombstones. */
         fun align(local: UserSyncPayload, remote: UserSyncPayload): UserSyncPayload {
             if (remote.sourceKeys.isEmpty() && remote.channelKeys.isEmpty()) return remote
-            return remote.translate(local.sourceKeys, aliases(local.channelKeys, remote.channelKeys), localOnly = false)
+            return remote.translate(local.sourceKeys, alignKeys(local.channelKeys, remote.channelKeys), localOnly = false)
         }
 
         private fun aliases(local: Map<String, String>, remote: Map<String, String>): Map<String, String> {
@@ -123,7 +123,50 @@ internal class UserSyncIdentity(
             }.toMap()
         }
 
+        private const val SYNC_DISAMBIG_MARKER = "~sync_"
+
+        private fun disambiguateId(id: String, key: String, occupied: Set<String>): String {
+            val base = id.substringBefore(SYNC_DISAMBIG_MARKER)
+            val tag = key.take(16).ifEmpty { "0" }
+            var candidate = "$base$SYNC_DISAMBIG_MARKER$tag"
+            var n = 2
+            while (candidate in occupied) {
+                candidate = "$base$SYNC_DISAMBIG_MARKER$tag#$n"
+                n++
+            }
+            return candidate
+        }
+
+        // Preserve colliding remote source/channel IDs under a deterministic digest-scoped key
+        // during align() so merging local + remote never overwrites a different provider/channel
+        // that happened to share the same local primary key.
+        private fun alignKeys(local: Map<String, String>, remote: Map<String, String>): Map<String, String> {
+            val direct = aliases(local, remote)
+            val occupied = HashSet<String>(local.keys.size + remote.keys.size + direct.size)
+            occupied.addAll(local.keys)
+            occupied.addAll(remote.keys)
+            occupied.addAll(direct.values)
+            val out = LinkedHashMap<String, String>(remote.size)
+            out.putAll(direct)
+            for ((id, key) in remote) {
+                if (id in out) continue
+                if (id in local && local[id] != key) {
+                    val disambiguated = disambiguateId(id, key, occupied)
+                    occupied.add(disambiguated)
+                    out[id] = disambiguated
+                }
+            }
+            return out
+        }
+
         private val vodTypes = setOf("xc_vod", "xc_ser", "xc_ep", "st_vod", "st_ep")
+        // M3U VOD IDs (m3u_vod_*, m3u_ser_*, m3u_ep_*) embed redactionCtx.sourceId in a one-way
+        // 16-hex SHA-256 digest of the tokenized stream ref / series key, and M3U VOD catalogs are
+        // parsed strictly on-demand without Room persistence. Because sync payloads must never
+        // expose stream URLs or match across playlists by title, M3U VOD cannot be translated
+        // across independent installs with different sourceIds and is explicitly excluded here.
+        private val m3uVodPrefixes = listOf("m3u_vod_", "m3u_ser_", "m3u_ep_")
+        private fun isM3uVodId(id: String): Boolean = m3uVodPrefixes.any { id.startsWith(it) }
         private val liveExtensions = setOf("ts", "m3u8", "mpegts", "mp4")
         private val liveTypes = setOf("live", "channel", "catchup")
 
@@ -132,7 +175,7 @@ internal class UserSyncIdentity(
             channels: Map<String, String>,
             localOnly: Boolean,
         ): UserSyncPayload {
-            val sources = aliases(localKeys, sourceKeys)
+            val sources = if (localOnly) aliases(localKeys, sourceKeys) else alignKeys(localKeys, sourceKeys)
             fun available(id: String) = !localOnly || id !in channelKeys || id in channels
             fun channel(id: String) = channels[id] ?: id
             fun item(id: String, type: String): String? {
@@ -164,6 +207,47 @@ internal class UserSyncIdentity(
                     )
                 },
                 vodWatchlist = vodWatchlist.mapNotNull {
+                    if (isM3uVodId(it.itemId)) {
+                        val rawSrc = it.sourceId
+                        val origSrc = rawSrc.substringBefore(SYNC_DISAMBIG_MARKER)
+                        val embeddedPrefix = rawSrc.substringAfter(SYNC_DISAMBIG_MARKER, "").substringBefore('#')
+                        if (!localOnly) {
+                            if (SYNC_DISAMBIG_MARKER in rawSrc) {
+                                val localDigest = localKeys[origSrc]
+                                return@mapNotNull if (localDigest != null && embeddedPrefix.isNotEmpty() && localDigest.startsWith(embeddedPrefix)) {
+                                    val key = "${watchlistKind(it.itemKind, origSrc)}:$origSrc:${it.itemId}"
+                                    it.copy(sourceId = origSrc, itemKey = key)
+                                } else {
+                                    it
+                                }
+                            }
+                            val mapped = sources[rawSrc]
+                            if (mapped == null || mapped == rawSrc) return@mapNotNull it
+                            val remoteDigest = sourceKeys[rawSrc] ?: return@mapNotNull it
+                            val pinnedSrc = if (SYNC_DISAMBIG_MARKER in mapped && mapped.substringBefore(SYNC_DISAMBIG_MARKER) == origSrc) {
+                                mapped
+                            } else {
+                                "$origSrc$SYNC_DISAMBIG_MARKER${remoteDigest.take(16)}"
+                            }
+                            val key = "${watchlistKind(it.itemKind, pinnedSrc)}:$pinnedSrc:${it.itemId}"
+                            return@mapNotNull it.copy(sourceId = pinnedSrc, itemKey = key)
+                        } else {
+                            val localDigest = localKeys[origSrc] ?: return@mapNotNull null
+                            val digestMatches = if (SYNC_DISAMBIG_MARKER in rawSrc) {
+                                val keyMatch = sourceKeys[rawSrc]?.let { k -> k == localDigest } ?: true
+                                keyMatch && embeddedPrefix.isNotEmpty() && localDigest.startsWith(embeddedPrefix)
+                            } else {
+                                rawSrc in sourceKeys && sourceKeys[rawSrc] == localDigest
+                            }
+                            if (!digestMatches) return@mapNotNull null
+                            return@mapNotNull if (rawSrc == origSrc) {
+                                it
+                            } else {
+                                val key = "${watchlistKind(it.itemKind, origSrc)}:$origSrc:${it.itemId}"
+                                it.copy(sourceId = origSrc, itemKey = key)
+                            }
+                        }
+                    }
                     val src = sources[it.sourceId] ?: return@mapNotNull if (localOnly && it.sourceId in sourceKeys) null else it
                     val id = item(it.itemId, "iptv_vod") ?: return@mapNotNull null
                     val key = "${watchlistKind(it.itemKind, src)}:$src:$id"

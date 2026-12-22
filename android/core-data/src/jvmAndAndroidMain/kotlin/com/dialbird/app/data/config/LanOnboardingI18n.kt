@@ -466,7 +466,7 @@ internal object LanOnboardingI18n {
             errHttpsRequired = "带认证的提供商网址必须使用 HTTPS",
             errInvalidHeaderName = "自定义 HTTP 请求头名称无效",
             errInvalidExpiryDate = "到期日期必须为有效的 YYYY-MM-DD 日期（2000–2100）",
-            errSaveFailed = "无法保存源。请解锁 设备后重试。",
+            errSaveFailed = "无法保存源。请解锁设备后重试。",
             errRestoreFailedPrefix = "恢复失败：",
             errInvalidBackup = "备份文件无效",
             errPinLockedPeers = "PIN 已锁定：配对尝试过多",

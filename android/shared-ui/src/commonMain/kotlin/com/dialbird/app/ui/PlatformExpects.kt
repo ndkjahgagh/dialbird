@@ -35,6 +35,8 @@ expect fun ProvidePlatformBackHost(content: @Composable () -> Unit)
 
 expect fun Modifier.dialbirdPlatformBackDispatch(): Modifier
 
+internal expect fun Modifier.desktopTvDpadFocusFallback(enabled: Boolean): Modifier
+
 @Composable
 expect fun PlatformDialogWindowEffect(
     secure: Boolean = false,

@@ -63,12 +63,13 @@ object BackupSuggestionEngine {
         // Never suggest auto-mutating or cross-linking Dispatcharr-owned channels here.
         if (sourceTypeById[target.sourceId] == SourceType.DISPATCHARR.name) return emptyList()
         val targetTokens = tokenizeForJaccard(target.title)
-        if (targetTokens.isEmpty()) return emptyList()
+        if (targetTokens.none { token -> token.any(Char::isLetter) }) return emptyList()
         val results = ArrayList<BackupSuggestion>()
         for (cand in candidates) {
             if (cand.channelId == target.channelId) continue
             if (sourceTypeById[cand.sourceId] == SourceType.DISPATCHARR.name) continue
             val candTokens = tokenizeForJaccard(cand.title)
+            if (targetTokens.none { it in candTokens && it.any(Char::isLetter) }) continue
             val baseScore = jaccardSimilarity(targetTokens, candTokens)
             val bonus = if (cand.sourceId != target.sourceId) 0.05 else 0.0
             val total = (baseScore + bonus).coerceAtMost(1.0)

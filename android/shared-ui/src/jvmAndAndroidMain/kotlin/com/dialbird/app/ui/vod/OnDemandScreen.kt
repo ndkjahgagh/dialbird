@@ -50,6 +50,7 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.desktopTvDpadFocusFallback
 import com.dialbird.app.ui.rememberPlatformArtworkHost
 import com.dialbird.app.ui.rememberSaveableTvFocusRestoreScope
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
@@ -185,6 +186,7 @@ fun OnDemandScreen(
     val bodyEntryRequester = remember { FocusRequester() }
     val sourceHeaderFocusRequester = remember { FocusRequester() }
     val refreshFocusRequester = remember { FocusRequester() }
+    val personFilterClearFocus = remember { FocusRequester() }
     val focusRestore = rememberSaveableTvFocusRestoreScope()
     val totalTabs = if (mods.isPlexOnly) 1 else totalSources + 1 + (if (showWatchlistTab) 1 else 0)
     val headerTakesEntry = !mods.isPlexOnly
@@ -212,6 +214,14 @@ fun OnDemandScreen(
     }
     val hideRefreshForDisconnectedPlex =
         activeKey == "plex" && showPlex && !downloadsTabSelected && !watchlistTabSelected && !state.plex.isConfigured
+    val showPersonFilterBanner =
+        !downloadsTabSelected && !watchlistTabSelected && activeKey != "plex" && state.personFilterQuery.isNotBlank()
+    val headerDownFocusRequester = when {
+        showPersonFilterBanner -> personFilterClearFocus
+        hasFocusableBody -> bodyEntryRequester
+        else -> FocusRequester.Default
+    }
+    val effectiveBodyEntryRequester = if (headerTakesEntry) bodyEntryRequester else (contentEntryFocusRequester ?: bodyEntryRequester)
 
     var artworkRetryGen by remember { mutableIntStateOf(0) }
     var lastSeenSessionRevision by remember { mutableIntStateOf(state.jellyfin.sessionRevision) }
@@ -284,7 +294,9 @@ fun OnDemandScreen(
     val palette = LocalDialbirdColors.current
 
     Column(
-        modifier = Modifier.fillMaxSize().testTag("library-content"),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("library-content"),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         // Header + source switcher (shown when >1 VOD source is active, plus refresh pill)
@@ -297,6 +309,7 @@ fun OnDemandScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .desktopTvDpadFocusFallback(state.isTvDevice)
                 .focusGroup(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
@@ -340,7 +353,7 @@ fun OnDemandScreen(
                                 modifier = Modifier.focusProperties {
                                     start = navigationFocusRequester ?: FocusRequester.Cancel
                                     if (topNav != null) up = topNav
-                                    down = if (hasFocusableBody) bodyEntryRequester else FocusRequester.Default
+                                    down = headerDownFocusRequester
                                 },
                                 onClick = {
                                     downloadsTabSelected = false
@@ -366,7 +379,7 @@ fun OnDemandScreen(
                                 modifier = Modifier.focusProperties {
                                     start = if (!showPlex) (navigationFocusRequester ?: FocusRequester.Cancel) else FocusRequester.Default
                                     if (topNav != null) up = topNav
-                                    down = if (hasFocusableBody) bodyEntryRequester else FocusRequester.Default
+                                    down = headerDownFocusRequester
                                 },
                                 onClick = {
                                     downloadsTabSelected = false
@@ -390,7 +403,7 @@ fun OnDemandScreen(
                             modifier = Modifier.focusProperties {
                                 start = if (isFirstSource) (navigationFocusRequester ?: FocusRequester.Cancel) else FocusRequester.Default
                                 if (topNav != null) up = topNav
-                                down = if (hasFocusableBody) bodyEntryRequester else FocusRequester.Default
+                                down = headerDownFocusRequester
                             },
                             onClick = {
                                 downloadsTabSelected = false
@@ -421,7 +434,7 @@ fun OnDemandScreen(
                                     !hideRefreshForDisconnectedPlex -> refreshRequester
                                     else -> FocusRequester.Cancel
                                 }
-                                down = if (hasFocusableBody) bodyEntryRequester else FocusRequester.Default
+                                down = headerDownFocusRequester
                             },
                             onClick = {
                                 watchlistTabSelected = false
@@ -444,7 +457,7 @@ fun OnDemandScreen(
                                 modifier = Modifier.focusProperties {
                                     if (topNav != null) up = topNav
                                     end = if (!hideRefreshForDisconnectedPlex) refreshRequester else FocusRequester.Cancel
-                                    down = if (hasFocusableBody) bodyEntryRequester else FocusRequester.Default
+                                    down = headerDownFocusRequester
                                 },
                                 onClick = {
                                     downloadsTabSelected = false
@@ -477,12 +490,11 @@ fun OnDemandScreen(
                     modifier = Modifier.focusProperties {
                         start = if (headerTakesEntry) FocusRequester.Default else (navigationFocusRequester ?: FocusRequester.Cancel)
                         end = FocusRequester.Cancel
-                        down = if (headerTakesEntry && hasFocusableBody) {
-                            bodyEntryRequester
-                        } else if (!headerTakesEntry && hasActiveBody && hasFocusableBody) {
-                            contentEntryFocusRequester ?: bodyEntryRequester
-                        } else {
-                            refreshRequester
+                        down = when {
+                            showPersonFilterBanner -> personFilterClearFocus
+                            headerTakesEntry && hasFocusableBody -> bodyEntryRequester
+                            !headerTakesEntry && hasActiveBody && hasFocusableBody -> effectiveBodyEntryRequester
+                            else -> refreshRequester
                         }
                     },
                     onClick = {
@@ -501,18 +513,6 @@ fun OnDemandScreen(
             }
         }
 
-        if (!downloadsTabSelected && !watchlistTabSelected && activeKey != "plex" && state.personFilterQuery.isNotBlank()) {
-            val clearFocus = remember { FocusRequester() }
-            LaunchedEffect(state.personFilterQuery, activeKey) {
-                if (state.isTvDevice) runCatching { clearFocus.requestFocus() }
-            }
-            VodPersonFilterBanner(
-                clearFocus = clearFocus,
-                personQuery = state.personFilterQuery,
-                onClear = { viewModel.filterVodByPerson("") },
-            )
-        }
-
         val bodyUpFocusResolver: (() -> FocusRequester?)? = if (headerTakesEntry) {
             {
                 val key = when {
@@ -524,6 +524,35 @@ fun OnDemandScreen(
             }
         } else {
             null
+        }
+        if (showPersonFilterBanner) {
+            LaunchedEffect(state.personFilterQuery, activeKey) {
+                if (state.isTvDevice) runCatching { personFilterClearFocus.requestFocus() }
+            }
+            VodPersonFilterBanner(
+                clearFocus = personFilterClearFocus,
+                clearModifier = Modifier.focusProperties {
+                    start = navigationFocusRequester ?: FocusRequester.Cancel
+                    end = FocusRequester.Cancel
+                    up = bodyUpFocusResolver?.invoke() ?: if (headerTakesEntry) primarySourceFocus else refreshRequester
+                    down = if (hasFocusableBody) effectiveBodyEntryRequester else FocusRequester.Default
+                },
+                personQuery = state.personFilterQuery,
+                isTvDevice = state.isTvDevice,
+                onClear = { viewModel.filterVodByPerson("") },
+            )
+        }
+        val effectiveBodyUpFocusRequester = if (showPersonFilterBanner) {
+            personFilterClearFocus
+        } else if (headerTakesEntry) {
+            primarySourceFocus
+        } else {
+            refreshFocusRequester
+        }
+        val effectiveBodyUpFocusResolver: (() -> FocusRequester?)? = if (showPersonFilterBanner) {
+            { personFilterClearFocus }
+        } else {
+            bodyUpFocusResolver
         }
         if (watchlistTabSelected) {
             VodWatchlistAndContinueBody(
@@ -576,9 +605,9 @@ fun OnDemandScreen(
                 onRetryArtwork = { artworkRetryGen++ },
                 isPhoneCompact = isPhoneCompact,
                 focusRestore = focusRestore,
-                entryFocusRequester = if (headerTakesEntry) bodyEntryRequester else (contentEntryFocusRequester ?: bodyEntryRequester),
-                upFocusRequester = if (headerTakesEntry) primarySourceFocus else refreshFocusRequester,
-                upFocusResolver = bodyUpFocusResolver,
+                entryFocusRequester = effectiveBodyEntryRequester,
+                upFocusRequester = effectiveBodyUpFocusRequester,
+                upFocusResolver = effectiveBodyUpFocusResolver,
                 navigationFocusRequester = navigationFocusRequester,
             )
         } else if (activeKey.isNotEmpty() && state.iptvVodEnabled) {
@@ -590,9 +619,9 @@ fun OnDemandScreen(
                 retryGeneration = artworkRetryGen,
                 isPhoneCompact = isPhoneCompact,
                 focusRestore = focusRestore,
-                entryFocusRequester = if (headerTakesEntry) bodyEntryRequester else (contentEntryFocusRequester ?: bodyEntryRequester),
-                upFocusRequester = if (headerTakesEntry) primarySourceFocus else refreshFocusRequester,
-                upFocusResolver = bodyUpFocusResolver,
+                entryFocusRequester = effectiveBodyEntryRequester,
+                upFocusRequester = effectiveBodyUpFocusRequester,
+                upFocusResolver = effectiveBodyUpFocusResolver,
                 navigationFocusRequester = navigationFocusRequester,
             )
         } else {
@@ -811,6 +840,8 @@ fun OnDemandScreen(
 internal fun VodPersonFilterBanner(
     personQuery: String,
     clearFocus: FocusRequester? = null,
+    clearModifier: Modifier = Modifier,
+    isTvDevice: Boolean = false,
     onClear: () -> Unit,
 ) {
     Row(
@@ -819,7 +850,8 @@ internal fun VodPersonFilterBanner(
             .clip(VodBannerShape)
             .background(DialbirdDrawerBlack)
             .border(1.dp, DialbirdGold.copy(alpha = 0.6f), VodBannerShape)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .desktopTvDpadFocusFallback(isTvDevice),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -837,6 +869,7 @@ internal fun VodPersonFilterBanner(
             label = stringResource(Res.string.common_clear),
             accentTint = DialbirdGold,
             focusRequester = clearFocus,
+            modifier = clearModifier,
             onClick = onClear,
         )
     }

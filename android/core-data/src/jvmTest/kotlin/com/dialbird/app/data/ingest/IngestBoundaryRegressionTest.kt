@@ -3,7 +3,15 @@ package com.dialbird.app.data.ingest
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.vod.IptvVodRepository
+import com.dialbird.app.vod.VodKind
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -73,5 +81,68 @@ class IngestBoundaryRegressionTest {
         val error = java.io.InterruptedIOException("timeout").apply { initCause(java.net.SocketException("closed")) }
         assertEquals(SyncStringKey.ERR_PROVIDER_TIMEOUT, platformClassifySyncNetworkError(error))
         assertFalse(platformIsTransientSyncStreamAbort(error))
+    }
+
+    @Test fun lanM3uVodPreservesConfiguredOriginPostersAndStripsOtherLanHosts() = runBlocking {
+        val host = "http://192.168.1.20:8000"
+        val m3u = """
+            #EXTM3U
+            #EXTINF:-1 group-title="Movies" tvg-logo="$host/movie.png",LAN Movie (2026)
+            $host/movies/film.mp4
+            #EXTINF:-1 group-title="Movies" tvg-logo="http://192.168.1.21:8000/evil.png",Other LAN Movie (2026)
+            $host/movies/other.mp4
+            #EXTINF:-1 group-title="Series" tvg-logo="$host/series.png",LAN Show S01E01
+            $host/series/ep1.mkv
+            #EXTINF:-1 group-title="Series" tvg-logo="http://192.168.1.21:8000/evil-ep.png",Other LAN Show S01E01
+            $host/series/other_ep1.mkv
+        """.trimIndent()
+        val okHttp = IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = true)
+            .newBuilder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(m3u.toResponseBody("application/x-mpegURL".toMediaType()))
+                    .build()
+            }
+            .build()
+        val repo = IptvVodRepository(httpClient = IptvHttpClient(okHttp))
+        val source = PlaylistSourceEntity(
+            id = "src-lan-vod",
+            name = "LAN M3U",
+            sourceType = SourceType.M3U_PLAYLIST.name,
+            classificationMode = "KEEP_GROUPS",
+            enabled = true,
+        )
+        val secrets = SourceSecrets(playlistUrl = "$host/vod.m3u")
+        val movies = repo.getItemsAsync(source, secrets, VodKind.MOVIE, "Movies", "Movies", globalDefaultUserAgent = "DialbirdTest/1.0").items
+        assertEquals(2, movies.size)
+        assertEquals("$host/movie.png", movies.single { it.title.startsWith("LAN Movie") }.posterUrl)
+        assertEquals("", movies.single { it.title.startsWith("Other LAN Movie") }.posterUrl)
+
+        val series = repo.getItemsAsync(source, secrets, VodKind.SERIES, "Series", "Series", globalDefaultUserAgent = "DialbirdTest/1.0").items
+        assertEquals(2, series.size)
+        val lanShow = series.single { it.title == "LAN Show" }
+        val otherShow = series.single { it.title == "Other LAN Show" }
+        assertEquals("$host/series.png", lanShow.posterUrl)
+        assertEquals("", otherShow.posterUrl)
+        assertEquals("$host/series.png", repo.getDetailAsync(source, secrets, lanShow, "DialbirdTest/1.0").seasons.values.flatten().single().posterUrl)
+        assertEquals("", repo.getDetailAsync(source, secrets, otherShow, "DialbirdTest/1.0").seasons.values.flatten().single().posterUrl)
+
+        // Local file M3U has no HTTP LAN origin to pin, so LAN posters stay stripped even with allowPrivateLanForLocalPlaylist = true.
+        val localRepo = IptvVodRepository.withLocalSourceOpener(
+            localSourceOpener = { Buffer().writeUtf8(m3u) },
+        )
+        val localMovies = localRepo.getItemsAsync(
+            source = source.copy(id = "src-local-vod"),
+            secrets = SourceSecrets(playlistUrl = "file:///local/vod.m3u", allowPrivateLanForLocalPlaylist = true),
+            kind = VodKind.MOVIE,
+            categoryId = "Movies",
+            categoryName = "Movies",
+            globalDefaultUserAgent = "DialbirdTest/1.0",
+        ).items
+        assertTrue(localMovies.all { it.posterUrl.isEmpty() })
     }
 }

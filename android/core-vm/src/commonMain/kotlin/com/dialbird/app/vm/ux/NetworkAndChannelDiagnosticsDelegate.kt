@@ -253,6 +253,7 @@ internal class NetworkAndChannelDiagnosticsDelegate(
                         )
                         if (headResp.code in 200..499) (ctx.elapsedMs() - tHead).coerceAtLeast(1L) else null
                     }.getOrNull()
+                    val getStartAt = ctx.elapsedMs()
                     val resp = ctx.httpClient.openRawStreamAsync(
                         HttpRequestSpec(
                             url = url,
@@ -286,9 +287,22 @@ internal class NetworkAndChannelDiagnosticsDelegate(
                     } finally {
                         resp.close()
                     }
-                    if (bytes <= initialBytes) throw IllegalStateException("Speed test sample too short")
-                    val downloadElapsed = (ctx.elapsedMs() - firstByteAt).coerceAtLeast(1L)
-                    val mbps = ((bytes - initialBytes) * 8.0) / (downloadElapsed.toDouble() / 1000.0) / 1_000_000.0
+                    if (bytes <= 0L) throw IllegalStateException("Speed test sample too short")
+                    val totalElapsed = (ctx.elapsedMs() - getStartAt).coerceAtLeast(1L)
+                    val tailElapsed = (ctx.elapsedMs() - firstByteAt).coerceAtLeast(1L)
+                    val measuredBytes: Long
+                    val downloadElapsed: Long
+                    // Okio BufferedSource.read pulls 8 KiB segments per call, so an in-memory <= 64 KiB response
+                    // completes its remaining segments in ~0 ms after initial TTFB; measure total bytes / totalElapsed
+                    // for small responses and only subtract TTFB when streaming > 64 KiB across reads.
+                    if (bytes > initialBytes && (bytes > 64L * 1024L || tailElapsed > 1L)) {
+                        measuredBytes = bytes - initialBytes
+                        downloadElapsed = tailElapsed
+                    } else {
+                        measuredBytes = bytes
+                        downloadElapsed = totalElapsed
+                    }
+                    val mbps = (measuredBytes * 8.0) / (downloadElapsed.toDouble() / 1000.0) / 1_000_000.0
                     SpeedTestHistoryEntry(
                         id = "spd_${PlatformCrypto.generateUuid().take(8)}",
                         testedAtEpochMs = ctx.nowMs(),

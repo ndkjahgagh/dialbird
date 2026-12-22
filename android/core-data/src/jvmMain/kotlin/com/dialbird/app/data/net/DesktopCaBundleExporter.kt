@@ -615,6 +615,8 @@ object DesktopCaBundleExporter {
         return norm == "ssl" ||
             norm == "applessl" ||
             norm == "apple ssl" ||
+            norm == "apple x509 basic" ||
+            norm == "x509 basic" ||
             norm == "basic x.509" ||
             norm == "x509basic" ||
             norm == "1.2.840.113635.100.1.3" ||

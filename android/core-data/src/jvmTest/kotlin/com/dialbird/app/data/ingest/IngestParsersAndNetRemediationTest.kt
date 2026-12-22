@@ -587,6 +587,25 @@ class IngestParsersAndNetRemediationTest {
     }
 
     @Test
+    fun l236_dispatcharrPaginationRejectsCrossOriginNextUrl(): Unit = runBlocking {
+        val cfg = DispatcharrConfig(baseUrl = "https://dispatcharr.example")
+        val secrets = SourceSecrets(dispatcharrApiToken = "tok-valid")
+        for (badNext in listOf("https://evil.example/api/channels/recordings/?page=2", "https://dispatcharr.example:9443/api/channels/recordings/?page=2")) {
+            val requestedUrls = mutableListOf<String>()
+            val http = mockedPublicIptvClient { req ->
+                requestedUrls.add(req.url.toString())
+                jsonResponse(req, """{"next":"$badNext","results":[]}""")
+            }
+            val client = DispatcharrDvrClient(http)
+            val err = assertFailsWith<IOException> {
+                client.listRecordings(cfg = cfg, secrets = secrets)
+            }
+            assertEquals("Invalid Dispatcharr pagination origin", err.message)
+            assertEquals(1, requestedUrls.size)
+        }
+    }
+
+    @Test
     fun guideHealthM3uStorageAndMappingPoliciesRemediations() {
         // P2-24: GuideHealthPolicy surfaces GUIDE_STALE when live totalGuidePrograms == 0 after a prior sync.
         val src = PlaylistSourceEntity(

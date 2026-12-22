@@ -75,4 +75,39 @@ class ProviderIntegrityTest {
         assertTrue(text.contains("\"envelopeVersion\":8"))
         assertEquals(ids, ConfigBackupCodec.decodeJson(text, password).favoriteChannelIds)
     }
+
+    @Test fun deleteSourceClearsChannelAndEpgStagingTables() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            db.playlistSourceDao().upsert(PlaylistSourceEntity("s", "Target", "XTREAM", "CURATED_PASSTHROUGH"))
+            db.playlistSourceDao().upsert(PlaylistSourceEntity("other", "Other", "XTREAM", "CURATED_PASSTHROUGH"))
+            db.channelDao().insertStagingBatch(
+                listOf(
+                    ChannelEntity("ch1", "s", "ref1", title = "Ch1").toStaging("s__staging"),
+                    ChannelEntity("ch2", "other", "ref2", title = "Ch2").toStaging("other__staging"),
+                ),
+            )
+            val prog = EpgProgramEntity(sourceId = "s", tvgIdLower = "ch1", startEpochSec = 100, endEpochSec = 200, title = "Show")
+            db.epgProgramDao().insertStagingBatch(
+                listOf(
+                    prog.toStaging("s__staging"),
+                    prog.toStaging("s__staging_feed"),
+                    prog.toStaging("other__staging"),
+                    prog.toStaging("other__staging_feed"),
+                ),
+            )
+            assertEquals(1, db.channelDao().countStagingForSource("s__staging"))
+            assertEquals(1, db.epgProgramDao().countStagingForSource("s__staging"))
+            assertEquals(1, db.epgProgramDao().countStagingForSource("s__staging_feed"))
+
+            SyncRepository(db, InMemorySecretStore()).deleteSource("s")
+
+            assertEquals(0, db.channelDao().countStagingForSource("s__staging"))
+            assertEquals(0, db.epgProgramDao().countStagingForSource("s__staging"))
+            assertEquals(0, db.epgProgramDao().countStagingForSource("s__staging_feed"))
+            assertEquals(1, db.channelDao().countStagingForSource("other__staging"))
+            assertEquals(1, db.epgProgramDao().countStagingForSource("other__staging"))
+            assertEquals(1, db.epgProgramDao().countStagingForSource("other__staging_feed"))
+        } finally { db.close() }
+    }
 }

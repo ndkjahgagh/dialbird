@@ -580,9 +580,12 @@ class WindowsRecordingScheduler(
                 WindowsRecordingStorage.deleteRecordingLockIfIdle(paths, target.id)
 
                 if (current != null) {
+                    val shouldDismiss = (priorStatus == Recording.SCHEDULED ||
+                        (priorStatus == Recording.FAILED && current.detailCode == RecordingDetailCodes.STOPPED_BY_USER)) &&
+                        current.endMs > System.currentTimeMillis()
                     if (current.sourceId == Recording.NAS_SHARED_SOURCE_ID) {
                         dao.deleteClaimedSharedIndexRow(current.id)
-                    } else if (priorStatus == Recording.SCHEDULED && current.endMs > System.currentTimeMillis()) {
+                    } else if (shouldDismiss) {
                         dao.dismissClaimedScheduled(current.id)
                     } else {
                         dao.deleteIdle(current.id)

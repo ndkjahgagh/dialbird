@@ -1376,6 +1376,64 @@ class VodDownloadManagerRemediationTest {
         }
         Unit
     }
+
+    @Test
+    fun m123_resolveImdbIdAndIntroDbMovieVsEpisodeRequests() = runTest {
+        val cacheDao = InMemoryVodMetadataCacheDao()
+        val seriesKey = VodMetadataEnricher.buildCacheKey(VodKind.SERIES, "Dark", "2017")
+        cacheDao.upsert(
+            VodMetadataCacheEntity(
+                cacheKey = seriesKey,
+                tmdbId = 100,
+                title = "Dark",
+                year = "2017",
+                fetchedAtEpochSec = 1_700_000_000L,
+            ),
+        )
+        val tmdbUrls = CopyOnWriteArrayList<String>()
+        val enricher = VodMetadataEnricher(
+            cacheDao = cacheDao,
+            nowEpochSec = { 1_700_000_100L },
+            tmdbConfigProvider = { TmdbConfig(enabled = true, apiReadAccessToken = "tmdb-tok") },
+            rawExecutor = { spec ->
+                tmdbUrls.add(spec.url)
+                when {
+                    spec.url.endsWith("/movie/530915/external_ids") ->
+                        HttpRawResponse(200, spec.url, ByteArray(0), """{"imdb_id":"tt8579674"}""")
+                    spec.url.endsWith("/tv/100/external_ids") ->
+                        HttpRawResponse(200, spec.url, ByteArray(0), """{"imdb_id":"tt5753856"}""")
+                    else -> HttpRawResponse(404, spec.url, ByteArray(0), "{}")
+                }
+            },
+        )
+        assertEquals("tt8579674", enricher.resolveImdbId(VodKind.MOVIE, "1917", "2019", explicitTmdbId = 530915))
+        assertEquals("tt5753856", enricher.resolveImdbId(VodKind.SERIES, "Dark", "2017", explicitTmdbId = null))
+        assertEquals("tt5753856", cacheDao.getByKey(seriesKey)?.imdbId)
+        assertEquals(2, tmdbUrls.size)
+        // Subsequent call uses persisted imdbId from cacheDao without extra HTTP calls
+        assertEquals("tt5753856", enricher.resolveImdbId(VodKind.SERIES, "Dark", "2017", explicitTmdbId = null))
+        assertEquals(2, tmdbUrls.size)
+
+        val introUrls = CopyOnWriteArrayList<String>()
+        val introClient = IntroDbClient(
+            enabledProvider = { true },
+            isOnlineProvider = { true },
+            rawExecutor = { spec ->
+                introUrls.add(spec.url)
+                HttpRawResponse(200, spec.url, ByteArray(0), """[{"type":"intro","start_ms":1000,"end_ms":5000}]""")
+            },
+        )
+        assertEquals(1, introClient.fetchSegments(imdbId = "tt8579674").size)
+        assertEquals(1, introClient.fetchSegments(imdbId = "tt5753856", season = 1, episode = 2).size)
+        assertTrue(introClient.fetchSegments(imdbId = "tt5753856", season = 1, episode = null).isEmpty())
+        assertEquals(
+            listOf(
+                "https://api.introdb.app/segments?imdb_id=tt8579674&is_movie=true",
+                "https://api.introdb.app/segments?imdb_id=tt5753856&season=1&episode=2",
+            ),
+            introUrls,
+        )
+    }
 }
 
 private class ThreadSafeVodDownloadDao : VodDownloadDao {

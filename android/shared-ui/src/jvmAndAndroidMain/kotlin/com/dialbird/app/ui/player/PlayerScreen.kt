@@ -921,8 +921,6 @@ fun PlayerScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .then(touchLockSemantics)
-                .focusRequester(surfaceFocusRequester)
-                .focusable((touchLocked && !unlockButtonVisible) || (!touchLocked && !localOsdInteractive && !hasModalOpen && !effectiveRecoveryVisible && !showEdgeSubtitleSyncBar))
                 .onPreviewKeyEvent { ev ->
                     val isDown = ev.type == KeyEventType.KeyDown
                     val isUp = ev.type == KeyEventType.KeyUp
@@ -1249,6 +1247,8 @@ fun PlayerScreen(
                     }
                     false
                 }
+                .focusRequester(surfaceFocusRequester)
+                .focusable((touchLocked && !unlockButtonVisible) || (!touchLocked && (!localOsdInteractive || coalescedSeekTargetMs != null) && !hasModalOpen && !effectiveRecoveryVisible && !showEdgeSubtitleSyncBar))
                 .pointerInput(state.isInPictureInPictureMode, isCasting, sp.isLiveStream, sp.isSeekable, state.liveTimeshiftSec, hasModalOpen, touchLocked, playbackSessionKey) {
                     if (state.isInPictureInPictureMode || isCasting) return@pointerInput
                     if (touchLocked) {

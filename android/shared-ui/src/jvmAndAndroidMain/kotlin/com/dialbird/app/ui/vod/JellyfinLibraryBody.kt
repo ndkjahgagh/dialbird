@@ -1,8 +1,11 @@
 package com.dialbird.app.ui.vod
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -30,6 +33,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,6 +47,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -57,6 +62,7 @@ import com.dialbird.app.data.db.VodMetadataCacheEntity
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.ui.TvFocusRestoreScope
+import com.dialbird.app.ui.desktopTvDpadFocusFallback
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.requestFocusSafely
@@ -111,7 +117,28 @@ internal fun filterJellyfinItemsByPerson(
     }
 }
 
-@OptIn(ExperimentalComposeUiApi::class)
+@OptIn(ExperimentalFoundationApi::class)
+private class TvJellyfinGridBringIntoViewSpec(
+    private val bottomClearancePx: Float,
+) : BringIntoViewSpec {
+    override fun calculateScrollDistance(
+        offset: Float,
+        size: Float,
+        containerSize: Float,
+    ): Float {
+        if (containerSize <= 0f || size <= 0f) return 0f
+        if (size >= containerSize) return offset
+        val maxBottom = (containerSize - bottomClearancePx).coerceAtLeast(size)
+        val trailingEdge = offset + size
+        return when {
+            offset < 0f -> offset
+            trailingEdge > maxBottom -> trailingEdge - maxBottom
+            else -> 0f
+        }
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun JellyfinLibraryBody(
     state: MainUiState,
@@ -146,6 +173,15 @@ internal fun JellyfinLibraryBody(
         val idx = uniqueViews.indexOfFirst { it.id == jf.selectedViewId }
         if (idx >= 0) idx + 1 else 0
     }
+    val activeViewKey = if (jf.selectedViewId != null && uniqueViews.any { it.id == jf.selectedViewId }) {
+        "jf_view_${jf.selectedViewId}"
+    } else {
+        "jf_home"
+    }
+    val entryViewKey = viewFocusReturn.lastFocusedKey
+        ?.takeIf { viewFocusReturn.attached.containsKey(it) }
+        ?: activeViewKey
+    val attachEntryToRow = viewFocusReturn.attached.isNotEmpty() && !viewFocusReturn.attached.containsKey(entryViewKey)
     LaunchedEffect(activeViewIndex, uniqueViews.size) {
         viewRowState.scrollToItem(activeViewIndex.coerceIn(0, uniqueViews.size))
     }
@@ -201,7 +237,8 @@ internal fun JellyfinLibraryBody(
             state = viewRowState,
             modifier = Modifier
                 .selectableGroup()
-                .focusRequester(resolvedViewRowRequester)
+                .then(if (attachEntryToRow) Modifier.focusRequester(resolvedViewRowRequester) else Modifier)
+                .desktopTvDpadFocusFallback(state.isTvDevice)
                 .focusGroup(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -215,11 +252,13 @@ internal fun JellyfinLibraryBody(
                     accentTint = DialbirdGold,
                     focusRequester = pillReq,
                     onPillFocusChanged = { focused -> if (focused) viewFocusReturn.lastFocusedKey = "jf_home" },
-                    modifier = Modifier.focusProperties {
-                        start = navigationFocusRequester ?: FocusRequester.Default
-                        up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
-                        down = searchFieldFocusRequester
-                    },
+                    modifier = Modifier
+                        .then(if (!attachEntryToRow && entryViewKey == "jf_home") Modifier.focusRequester(resolvedViewRowRequester) else Modifier)
+                        .focusProperties {
+                            start = navigationFocusRequester ?: FocusRequester.Default
+                            up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
+                            down = searchFieldFocusRequester
+                        },
                     onClick = { viewModel.selectJellyfinView(null) },
                 )
             }
@@ -234,10 +273,12 @@ internal fun JellyfinLibraryBody(
                     accentTint = DialbirdGold,
                     focusRequester = pillReq,
                     onPillFocusChanged = { focused -> if (focused) viewFocusReturn.lastFocusedKey = viewKey },
-                    modifier = Modifier.focusProperties {
-                        up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
-                        down = searchFieldFocusRequester
-                    },
+                    modifier = Modifier
+                        .then(if (!attachEntryToRow && entryViewKey == viewKey) Modifier.focusRequester(resolvedViewRowRequester) else Modifier)
+                        .focusProperties {
+                            up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
+                            down = searchFieldFocusRequester
+                        },
                     onClick = { viewModel.selectJellyfinView(view.id) },
                 )
             }
@@ -251,11 +292,13 @@ internal fun JellyfinLibraryBody(
                     selected = preset != JellyfinQualityPreset.AUTO_DIRECT,
                     focusRequester = pillReq,
                     onPillFocusChanged = { focused -> if (focused) viewFocusReturn.lastFocusedKey = "jf_quality" },
-                    modifier = Modifier.focusProperties {
-                        end = FocusRequester.Cancel
-                        up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
-                        down = searchFieldFocusRequester
-                    },
+                    modifier = Modifier
+                        .then(if (!attachEntryToRow && entryViewKey == "jf_quality") Modifier.focusRequester(resolvedViewRowRequester) else Modifier)
+                        .focusProperties {
+                            end = FocusRequester.Cancel
+                            up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
+                            down = searchFieldFocusRequester
+                        },
                     onClick = { viewModel.setJellyfinMaxBitrateBps(nextPreset.maxBitrateBps) },
                 )
             }
@@ -523,7 +566,7 @@ internal fun JellyfinLibraryBody(
                     }
                 }
             } else {
-                val minCell = if (state.isTvDevice) 118.dp else if (isPhoneCompact) 104.dp else 132.dp
+                val minCell = if (state.isTvDevice) 104.dp else if (isPhoneCompact) 104.dp else 132.dp
                 // M260: Keep focused "Load more" pill mounted while loading and continue focus onto the first appended item.
                 val browseGridState = rememberLazyGridState()
                 var loadMoreFocused by remember { mutableStateOf(false) }
@@ -540,20 +583,26 @@ internal fun JellyfinLibraryBody(
                     withFrameNanos { }
                     focusRestore.rememberRequester("jf_browse_${visibleBrowseItems[target].id}").requestFocusSafely()
                 }
+                val tvBottomClearancePx = with(LocalDensity.current) { 24.dp.toPx() }
+                val defaultBringIntoViewSpec = LocalBringIntoViewSpec.current
+                val gridBringIntoViewSpec = remember(state.isTvDevice, tvBottomClearancePx, defaultBringIntoViewSpec) {
+                    if (state.isTvDevice) TvJellyfinGridBringIntoViewSpec(tvBottomClearancePx) else defaultBringIntoViewSpec
+                }
                 BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     val gridSpacing = 10.dp
                     val columns = (((maxWidth - 8.dp + gridSpacing) / (minCell + gridSpacing)).toInt()).coerceAtLeast(1)
-                    LazyVerticalGrid(
-                        state = browseGridState,
-                        columns = GridCells.Fixed(columns),
-                        horizontalArrangement = Arrangement.spacedBy(gridSpacing),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        contentPadding = PaddingValues(start = 4.dp, top = 4.dp, end = 4.dp, bottom = 24.dp),
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .focusRequester(bodyContentEntryRequester)
-                            .focusGroup(),
-                    ) {
+                    CompositionLocalProvider(LocalBringIntoViewSpec provides gridBringIntoViewSpec) {
+                        LazyVerticalGrid(
+                            state = browseGridState,
+                            columns = GridCells.Fixed(columns),
+                            horizontalArrangement = Arrangement.spacedBy(gridSpacing),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            contentPadding = PaddingValues(start = 4.dp, top = 4.dp, end = 4.dp, bottom = if (state.isTvDevice) 72.dp else 24.dp),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .focusRequester(bodyContentEntryRequester)
+                                .focusGroup(),
+                        ) {
                         gridItemsIndexed(visibleBrowseItems, key = { _, it -> it.id }, contentType = { _, _ -> "jf_poster" }) { idx, item ->
                             val isFirstCol = (idx % columns) == 0
                             val isLastCol = (idx % columns) == (columns - 1) || idx == visibleBrowseItems.lastIndex
@@ -615,6 +664,7 @@ internal fun JellyfinLibraryBody(
                                     )
                                 }
                             }
+                        }
                         }
                     }
                 }

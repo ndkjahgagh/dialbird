@@ -592,6 +592,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     }
     var activeProxyRouteId: String?
     var activeSubtitleProxyRouteIds: [String] = []
+    var attachedSidecarsByEffectiveUrl: [String: ExternalSubtitleConfig] = [:]
     weak var boundRenderView: AppleSlotRenderView?
     var lastAppliedMpvAspectMode: VideoAspectMode? = nil
 
@@ -763,6 +764,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let gen = openGeneration
         let oldLoopback = activeSmbLoopbackUrl
         activeSmbLoopbackUrl = nil
+        attachedSidecarsByEffectiveUrl.removeAll()
         if !config.preserveTrackOverrides || currentConfig?.channelId != config.channelId {
             selectedAudioOverride = nil
             selectedSubtitleOverride = nil
@@ -1934,6 +1936,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         activeProxyRouteId = nil
         let subRoutesToRevoke = activeSubtitleProxyRouteIds
         activeSubtitleProxyRouteIds.removeAll()
+        attachedSidecarsByEffectiveUrl.removeAll()
         let shouldClearMediaSession = (currentConfig?.enableMediaSession == true && currentConfig?.isMultiView != true)
         let oldLifecycle: AppleMpvLifecycleCoordinator?
         if preserveMpvForReuse {
