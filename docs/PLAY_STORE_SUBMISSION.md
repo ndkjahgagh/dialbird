@@ -25,32 +25,32 @@ This kit covers everything needed to submit **Dialbird** (`com.dialbird.app`, `v
 - **Package ID:** `com.dialbird.app`
 - **Primary Category:** Video Players & Editors
 - **Target Platforms:** Android TV, Google TV, Android Tablets, Android Phones (`minSdk = 29`, `targetSdk = 36`)
-- **Pricing / Monetization:** Free / No Ads / No In-App Purchases (adjust in Play Console if adding paid tiers later)
+- **Pricing** is free, with no ads, in-app purchases or paywalls.
 
-### Short Description (`74 / 80` characters)
+### Short Description (80 characters maximum)
 
 ```text
 Live TV, guide, DVR and sports scores for your own IPTV and media sources.
 ```
 
-### Full Description (`~3,950 / 4,000` characters, Ready to Paste)
+### Full Description (4,000 characters maximum)
 
 ```text
-IMPORTANT, BRING YOUR OWN CONTENT:
-Dialbird is a media player only. It does NOT supply, bundle, host, sell or promote any TV channels, playlists, IPTV subscriptions, guide feeds, movies, series or video streams. You must connect your own sources and be legally authorized to use them: an M3U/M3U8 playlist, an Xtream-compatible API account, a MAC-portal (Stalker-compatible) service, a network OTA tuner, a self-hosted IPTV manager, or your own media server. Dialbird is not affiliated with any content provider and does not condone unauthorized use of copyrighted content.
+BRING YOUR OWN CONTENT
+Dialbird plays media from sources you are authorized to use. It supplies no channels, playlists, subscriptions, program guides, movies or streams. Dialbird is independent of content providers.
 
-A fast, private player for Android TV, Google TV, tablets and phones: live TV, guide, catch-up, recordings and on-demand.
+Watch live TV, search the guide and schedule recordings on Android TV, Google TV, tablets and phones. Dialbird is free and will never have paywalls.
 
 CONNECT YOUR OWN SOURCES
 • M3U/M3U8 playlists (URL or local file), Xtream-compatible API accounts with an optional custom XMLTV guide, and MAC-portal (Stalker-compatible) services.
 • HDHomeRun-compatible OTA network tuners on your home network.
-• Self-hosted IPTV managers on your home server. Channel numbers, names, groups, logos and order are kept exactly as you set them, and changes appear automatically.
+• Sync channel numbers, names, groups, logos and order from a self-hosted IPTV manager.
 • Extra XMLTV guide feeds, selective channel-group import for large playlists, per-channel renaming, regrouping and guide mapping, and a backup feed per channel.
 • Set up from your phone or laptop over encrypted local HTTPS (QR code + PIN), or copy your setup to another TV on the same network.
 
 LIVE TV, GUIDE & ON DEMAND
 • Fast channel zapping, a virtualized programme guide with search, date jump and preview, catch-up Start Over where your source supports it, and broadcast reminders.
-• On-Demand tab: browse your own IPTV provider's movies and series (optional, off by default), or your own Plex Media Server or Jellyfin media server library.
+• Browse movies and series from a personal media server or enable your provider’s optional on-demand library.
 
 SPORTS HUB
 • Pick your local markets and favorite teams (none pre-selected) to see live scores and sports schedules, find matching live channels and game replays from your own sources, and switch between alternate feeds with automatic failover.
@@ -62,7 +62,7 @@ DVR, AUTO-RECORD & SHARED NAS LIBRARY
 • Save to device storage, a USB/SD folder (Android Storage Access Framework), or a home-network SMB NAS share, with a shared library across your household TVs.
 
 PLAYBACK
-• Media3 ExoPlayer with LGPL libmpv & FFmpeg 9.0.1 playback compatibility, Auto Frame Rate, HDMI passthrough or stereo downmix, audio sync offset, and custom captions.
+• Automatic frame rate switching, HDMI passthrough, stereo downmix, audio sync offset and custom captions.
 • Stats overlay with HDR format detection (Dolby Vision, HDR10+, HDR10, HLG, SDR).
 • Optional live timeshift (up to 2 minutes), Continue Watching, and 0.75x–2.0x speed for replays and recordings.
 • Multi-View (2-Split, 2x2, 1+3) with per-tile audio when your sources and device allow it.
@@ -105,7 +105,7 @@ Accurately aligned with `PrivacyPolicyDialog` (`SettingsScreen.kt`), `FeedbackDi
 | **App activity** | App interactions *(Google Cast SDK on mobile/tablet)* | **Yes** *(SDK automatic on handhelds)* | No | No | App functionality, Analytics *(Google Cast SDK)* | Automatic Cast button/session interaction metrics collected by Google Play Services Cast SDK on mobile/tablet devices per Google's Cast Android Sender Data Disclosure (not shared with third parties; never initialized on Android TV). |
 | **Messages** | Other in-app messages (support feedback) | **Yes** | No | **Yes** (user-initiated only) | Developer communications | Only when the user voluntarily submits text in **Send feedback**. Client-side regex redacts URLs (`https?://...`), `user`/`pass`/`token`/`authorization`/`mac` fields, and MAC addresses before transmission. Stored in private support inbox with a returned case reference. |
 | **Personal info** | Email address | **No** *(in-app)* / **Optional** *(web privacy form)* | No | **Yes** | Developer communications | Not requested inside the Android app. If a user submits the external web privacy inquiry form, their reply email, message, timestamp, and case reference are stored strictly to respond or process deletion requests. |
-| **Device or other IDs** | Cast SDK device/app-set identifiers *(Google Cast SDK on mobile/tablet)* & transient IP address *(voluntary support contact & user-initiated / public API fetches)* | **Yes** *(Google Cast SDK on mobile/tablet)* / **Transient** *(support contact & API fetches)* | No | **No** *(Google Cast SDK on mobile/tablet)* / **Yes** *(support contact & opt-in services)* | App functionality, Analytics *(Google Cast SDK)*, Developer communications, Fraud/abuse prevention | On mobile phones and tablets with Google Play Services, `play-services-cast-framework` (`datatransport`) automatically collects device/app-set identifiers and encrypted Cast diagnostics per Google's Cast Android Sender Data Disclosure (never initialized on Android TV; `com.google.android.gms.permission.AD_ID` is explicitly stripped via `tools:node="remove"`). Standard transient HTTPS IP metadata applies on voluntary feedback submission, direct HTTPS GET requests to ESPN's public scoreboard API (`site.api.espn.com`) containing only requested league/team codes, and strictly opt-in user-enabled v3.4.3 integrations: Plex (`plex.tv` PIN sign-in and the user's own Plex Media Server), TMDB (`api.themoviedb.org` when the user supplies their own token), IntroDB (`api.introdb.app` when intro skip markers are enabled), user-configured DNS-over-HTTPS (DoH), and user-configured SMB NAS or WebDAV servers for encrypted personal sync — zero developer analytics, zero account tokens collected by Dialbird, and zero viewing history server. Direct connections to user-configured IPTV providers and self-hosted servers (Dispatcharr, Jellyfin, HDHomeRun tuners, Plex, SMB/WebDAV) go directly from the user's device to those hosts under their respective policies. |
+| **Device or other IDs** | Cast SDK device/app-set identifiers *(Google Cast SDK on mobile/tablet)* & transient IP address *(voluntary support contact & user-initiated / public API fetches)* | **Yes** *(Google Cast SDK on mobile/tablet)* / **Transient** *(support contact & API fetches)* | No | **No** *(Google Cast SDK on mobile/tablet)* / **Yes** *(support contact & opt-in services)* | App functionality, Analytics *(Google Cast SDK)*, Developer communications, Fraud/abuse prevention | On mobile phones and tablets with Google Play Services, `play-services-cast-framework` (`datatransport`) automatically collects device/app-set identifiers and encrypted Cast diagnostics per Google's Cast Android Sender Data Disclosure (never initialized on Android TV; `com.google.android.gms.permission.AD_ID` is explicitly stripped via `tools:node="remove"`). Standard transient HTTPS IP metadata applies on voluntary feedback submission, direct HTTPS GET requests to ESPN's public scoreboard API (`site.api.espn.com`) containing only requested league/team codes, and user-enabled integrations: Plex (`plex.tv` PIN sign-in and the user's own Plex Media Server), TMDB (`api.themoviedb.org` when the user supplies their own token), IntroDB (`api.introdb.app` when intro skip markers are enabled), user-configured DNS-over-HTTPS (DoH), and user-configured SMB NAS or WebDAV servers for encrypted personal sync — zero developer analytics, zero account tokens collected by Dialbird, and zero viewing history server. Direct connections to user-configured IPTV providers and self-hosted servers (Dispatcharr, Jellyfin, HDHomeRun tuners, Plex, SMB/WebDAV) go directly from the user's device to those hosts under their respective policies. |
 | **Location, Contacts, Photos/Videos, Audio, Files, Financial, Health, Web Browsing** | All other Play Data Safety types | **No** | No | N/A | N/A | Not collected or shared by Dialbird. `com.google.android.gms.permission.AD_ID` is explicitly stripped via `tools:node="remove"` and verified by `build-local.ps1`. |
 
 ### Strictly On-Device Data (Not Collected by Developer)

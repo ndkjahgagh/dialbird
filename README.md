@@ -2,7 +2,7 @@
   <img src="android/app-desktop/src/main/packaging/DialbirdDesktop.png" alt="Dialbird logo" width="96" />
   <h1>Dialbird</h1>
   <p>
-    <strong>Standalone OLED-First Live TV, EPG, Sports Hub, Multi-View &amp; DVR Player</strong><br />
+    <strong>Live TV, program guide, Multi-View and DVR for your own sources</strong><br />
     Android TV · Google TV · Android · Windows · Linux · macOS · iOS · iPadOS · tvOS
   </p>
   <p>
@@ -22,8 +22,8 @@
     </a>
   </p>
   <p>
-    <a href="#screenshots">Screenshots</a> ·
     <a href="#downloads-v364">Downloads</a> ·
+    <a href="#screenshots">Screenshots</a> ·
     <a href="#platform-parity">Platforms</a> ·
     <a href="#key-features-v364">Features</a> ·
     <a href="#recording-auto-dvr-commercial-skip--whole-home-nas-library">DVR &amp; NAS</a> ·
@@ -33,14 +33,14 @@
 
 ---
 
-**Dialbird** (`com.dialbird.app`) is a 100% standalone Live TV, EPG, Sports Hub, Multi-View, and DVR player built with **Kotlin Multiplatform**, **Jetpack Compose / Compose Multiplatform**, **SwiftUI**, **Room (`v16`)**, **Media3 ExoPlayer (`1.11.1`)**, and **LGPL `libmpv` (`0.41.0`) + FFmpeg**.
+**Dialbird** is an open-source player for live TV and on-demand media. Combine multiple sources in one guide, watch up to four streams at once, and schedule recordings. Sports Hub matches games to the channels in your lineup.
 
 > [!NOTE]
-> **Bring Your Own Playlist:** Dialbird is a standalone media player only. It does **not** supply, bundle, host, or link to any TV channels, playlists, or video streams. Connect your own legally authorized sources directly on the device: **M3U / M3U8 + XMLTV**, **Xtream Codes**, **Stalker Portal**, a local **HDHomeRun OTA network tuner**, a self-hosted **[Dispatcharr](docs/DISPATCHARR.md)** server, or your own **Plex** / **Jellyfin** media libraries — or explore the interface right away with the built-in **Demo Mode**.
+> **Bring your own sources.** Dialbird supplies no channels, playlists, streams or subscriptions. Connect an authorized M3U/M3U8 playlist, XMLTV guide, Xtream or Stalker account, HDHomeRun tuner, [Dispatcharr server](docs/DISPATCHARR.md), Plex or Jellyfin library. **Demo Mode** works without a source.
 
-**Dialbird is free and will never have paywalls.** You can use Multi-View, DVR, guide search and playlist tools without buying a premium tier. You bring your own sources, and any third-party service costs are separate.
+**Dialbird is free and will never have paywalls.** Multi-View and DVR are included. Your provider’s fees and connection limits still apply.
 
-No companion cloud server or Dialbird account is required. Playlist ingestion, XMLTV guide parsing, sports matching, encrypted credential storage, DVR recording, and multi-stream playback all run natively on your device.
+No Dialbird account or cloud server is required. Playlist import, guide parsing and playback run on the device. The clients use Kotlin Multiplatform, Compose and SwiftUI. Android playback uses Media3 and LGPL libmpv.
 
 ---
 
@@ -107,11 +107,11 @@ Android DVR can now start the next scheduled recording from the running recorder
 
 ### Playlist groups and channel titles
 
-Choose groups before importing and clear a saved selection even when the provider's group list fails to load. In **Settings → Clean Up Channel Titles**, `VIP - ESPN 4K` becomes `ESPN`, while `BBC One +1 [HEVC]` keeps its time shift. The cleaner preserves the original title, stream identity and guide mapping. Turn it off to restore provider names without importing again.
+Choose groups before importing and clear a saved selection even when the provider's group list fails to load. In **Settings → Channel Filter & Title Cleanup → Clean Up Channel Titles**, `VIP - ESPN 4K` becomes `ESPN`, while `BBC One +1 [HEVC]` keeps its time shift. The cleaner preserves the original title, stream identity and guide mapping. Turn it off to restore provider names without importing again.
 
 ## Downloads (`v3.6.4`)
 
-Pre-built signed Android APKs and verified Windows & Linux Desktop packages are published on **[GitHub Releases](https://github.com/ndkjahgagh/dialbird/releases/latest)**:
+[Latest release and SHA-256 checksums](https://github.com/ndkjahgagh/dialbird/releases/latest) · [Changelog](CHANGELOG.md)
 
 | Platform | Package | Notes / Quick Install |
 | :--- | :--- | :--- |
@@ -152,7 +152,7 @@ Pre-built signed Android APKs and verified Windows & Linux Desktop packages are 
   - **Stalker Portal** (HTTPS portal URL + MAC authentication, live channels, EPG & VOD).
   - **HDHomeRun OTA network tuner**: LAN UDP discovery, `/discover.json` and `/lineup.json`, automatic DRM channel skip, private-LAN enforcement, and custom `host[:port][/path]` bases.
   - **Dispatcharr**: single source of truth for channel numbers, names, groups, logos, order, guide mapping, stream failover, and connection budget (`TunerCount`). See [docs/DISPATCHARR.md](docs/DISPATCHARR.md).
-  - **High-Throughput Sync & Room `v13` Staging:** HTTP 304 conditional caching, 240s IPv4-first parallel DoH DNS caching, `StartupCatalogCache` (instant cold start without storing secrets), **Selective Channel-Group Sync**, background `2h–24h` auto-refresh, and **Room `v13` dedicated unindexed staging tables** (`channels_staging`, `epg_programs_staging`) for atomic catalog swaps without FTS4/B-tree lock churn.
+  - **Playlist and guide sync.** Dialbird uses HTTP conditional requests, selective channel imports and scheduled refreshes every 2–24 hours. Room schema `v16` uses `channels_staging` and `epg_programs_staging` for atomic catalog updates.
   - **Handheld-Only Google Chromecast:** casts from Android phones and tablets to Google Default Media Receiver with Xtream `.ts` → `.m3u8` adaptation, hardware volume routing, and 1-connection quota handoff (never initialized on TVs).
   - **Privacy & Security First:** Credentials encrypted on-device (Android Keystore AES-256, Windows DPAPI, Apple/macOS Keychain, plus `StreamFieldCipher`). Strict per-source private-LAN / SSRF / DNS-rebinding origin fencing (`OriginZonePolicy`). Zero ads, zero analytics SDKs, zero tracking.
 - **Unified 7 Languages & Full Arabic RTL**
@@ -181,7 +181,7 @@ Pre-built signed Android APKs and verified Windows & Linux Desktop packages are 
 - **TV Guide, Reminders & Encrypted Portable Backup**
   - Virtualized EPG grid with edge-to-edge D-pad/keyboard time paging, `CH±`/`PgUp`/`PgDn` row paging, Preview-in-Guide, Date Jump, and Saved Guide Searches.
   - Alarm-backed broadcast reminders (`ReminderScheduler`) and desktop tray notifications.
-  - **Portable JSON backup/restore** (`ConfigBackupCodec`, schemas `v1`–`v9`) supporting sanitized plaintext or passphrase-encrypted credential envelopes (`PBKDF2-HMAC-SHA256` + `AES-256-GCM`).
+  - **Portable JSON backups.** `ConfigBackupCodec` imports schemas `v1`–`v10`. Export sanitized settings or include credentials in a passphrase-encrypted envelope (`PBKDF2-HMAC-SHA256` and `AES-256-GCM`).
 
 ---
 
@@ -242,7 +242,7 @@ Dialbird `v3.6.4` builds as `com.dialbird.app` with `versionCode = 364`, `minSdk
 ## License & Code Signing
 
 - **License:** Dialbird is licensed under the [Apache License, Version 2.0](LICENSE). Dynamically loaded `libmpv` and companion media libraries remain under their respective LGPL-2.1+ / LGPL-3.0+ licenses with corresponding source archives published alongside every Windows and Linux release.
-- **Code Signing Policy:** Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Official Windows releases are built transparently on GitHub Actions ([`windows-signpath-release.yml`](.github/workflows/windows-signpath-release.yml)) and governed by [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md).
+- **Windows signing.** The v3.6.4 portable ZIP is unsigned. The [Windows workflow](.github/workflows/windows-signpath-release.yml) supports optional signing through [SignPath](https://signpath.io/). See the [signing policy](CODE_SIGNING_POLICY.md) for signed builds.
 
 ### Documentation
 

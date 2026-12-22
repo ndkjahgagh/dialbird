@@ -1,10 +1,10 @@
 # Code Signing Policy
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+The [v3.6.4 release](https://github.com/ndkjahgagh/dialbird/releases/tag/v3.6.4) includes an **unsigned Windows x64 portable ZIP**. Its SHA-256 checksum is in the release notes. This release does not include an MSIX installer.
 
 ## Signed Artifacts
 
-Official Windows x64 releases of **Dialbird** distributed via [GitHub Releases](https://github.com/ndkjahgagh/dialbird/releases) are signed through SignPath Foundation:
+When the optional signing job runs, [SignPath.io](https://signpath.io/) provides free code signing with a certificate from [SignPath Foundation](https://signpath.org/). Check the release notes to see which packages were signed.
 
 - `DialbirdDesktop-<version>-windows-x86_64-portable.zip` — Authenticode signatures applied to `DialbirdDesktop/DialbirdDesktop.exe` and `DialbirdDesktop/dialbird-dvr-agent.exe` (bundled LGPL `libmpv-2.dll` and trimmed JDK 17 runtime remain unmodified for LGPL relinking compliance).
 - `DialbirdDesktop-<version>-windows-x86_64.msix` — Authenticode-signed Windows MSIX installer package, with inner `DialbirdDesktop.exe` and `dialbird-dvr-agent.exe` also Authenticode-signed.
@@ -45,7 +45,7 @@ On Windows, verify any official signed executable or MSIX before running it:
    Get-AuthenticodeSignature .\DialbirdDesktop.exe | Format-List Status, SignerCertificate, TimeStamperCertificate
    Get-FileHash -Algorithm SHA256 .\DialbirdDesktop-<version>-windows-x86_64-portable.zip
    ```
-3. Compare the SHA-256 hash against `SHA256SUMS-windows.txt` attached to the corresponding [GitHub Release](https://github.com/ndkjahgagh/dialbird/releases).
+3. Compare the SHA-256 hash with the one in the [release notes](https://github.com/ndkjahgagh/dialbird/releases) or the corresponding signed build’s `SHA256SUMS-windows.txt` manifest.
 
 ## Reporting Issues
 

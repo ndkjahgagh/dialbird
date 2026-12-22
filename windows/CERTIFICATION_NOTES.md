@@ -1,4 +1,4 @@
-# Dialbird Windows Desktop — Microsoft Store & MSIX Certification Notes (`v3.5.5` / `3.5.5.0`)
+# Dialbird Windows Desktop — Microsoft Store and MSIX certification notes
 
 ## 1. Restricted Capability Justification (`runFullTrust`)
 `DialbirdDesktop.msix` declares `<rescap:Capability Name="runFullTrust" />` because Dialbird is a Kotlin/JVM + Compose Desktop Win32 media client requiring:

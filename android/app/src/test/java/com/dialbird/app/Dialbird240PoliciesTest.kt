@@ -269,7 +269,7 @@ class Dialbird240PoliciesTest {
     }
 
     // -------------------------------------------------------------------------
-    // 2. Claude P1-1 & P2-1 Transport Security & Relative Catch-up Templates
+    // 2. Transport security and relative catch-up templates (P1-1, P2-1)
     // -------------------------------------------------------------------------
 
     @Test
@@ -367,7 +367,7 @@ class Dialbird240PoliciesTest {
     }
 
     // -------------------------------------------------------------------------
-    // 3. Claude P2-2, P3-7, P3-8, P3-11
+    // 3. Multi-View, failover, sports replays and LAN onboarding (P2-2, P3-8, P3-7, P3-11)
     // -------------------------------------------------------------------------
 
     @Test
