@@ -19,20 +19,16 @@ import com.dialbird.app.sports.MyTeamConfig
 import com.dialbird.app.sports.ScoreboardConfig
 import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.windows.desktop.player.MpvSlotSecurity
-import com.dialbird.app.windows.desktop.player.ProxyTrustStore
 import com.dialbird.app.windows.desktop.player.WindowsSavedRecordingPlayer
+import java.net.InetAddress
+import java.nio.file.Files
 import kotlinx.coroutines.runBlocking
-import okhttp3.Cookie
 import okhttp3.Dns
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
-import java.net.InetAddress
-import java.nio.file.Files
 
 class WaveP23ADesktopTest {
 
@@ -124,30 +120,6 @@ class WaveP23ADesktopTest {
             PublicDohResolver.configure(prevEnabled, prevProvider.id)
         }
     }
-
-    @Test
-    fun m226_playbackProxyCookieJarPersistsSameOriginAndBlocksCrossOriginOrInsecureLeaks() {
-        val jar = ProxyTrustStore.PlaybackProxyCookieJar(maxCookies = 16)
-        val originA = "https://cdn-a.example.com/hls/master.m3u8".toHttpUrl()
-        val segmentA = "https://cdn-a.example.com/hls/seg001.ts".toHttpUrl()
-        val insecureA = "http://cdn-a.example.com/hls/seg001.ts".toHttpUrl()
-        val originB = "https://cdn-b.example.com/hls/seg001.ts".toHttpUrl()
-
-        val sessionCookie = Cookie.parse(originA, "hdntl=tok123; Path=/hls; Secure; HttpOnly")!!
-        jar.saveFromResponse(originA, listOf(sessionCookie))
-
-        val loadedA = jar.loadForRequest(segmentA)
-        assertEquals(1, loadedA.size)
-        assertEquals("hdntl", loadedA.single().name)
-        assertEquals("tok123", loadedA.single().value)
-
-        assertTrue("Secure cookie must not leak over HTTP", jar.loadForRequest(insecureA).isEmpty())
-        assertTrue("Cookie must not leak to different origin", jar.loadForRequest(originB).isEmpty())
-
-        jar.clear()
-        assertTrue(jar.loadForRequest(segmentA).isEmpty())
-    }
-
     @Test
     fun m227_savedRecordingPlayerAppliesUserEngineConfigFromProvider() {
         val tmp = Files.createTempDirectory("dialbird-p23a-saved-").toFile()

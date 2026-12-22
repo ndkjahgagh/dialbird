@@ -6,7 +6,7 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.detectDesktopOs
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
-import com.dialbird.app.windows.desktop.player.OriginBoundPlaybackProxy
+import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import com.sun.jna.platform.win32.Advapi32Util
 import com.sun.jna.platform.win32.WinReg
 import okhttp3.Dns

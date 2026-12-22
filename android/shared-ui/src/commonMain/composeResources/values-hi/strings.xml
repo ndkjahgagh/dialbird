@@ -2146,7 +2146,7 @@
     <string name="settings_watched_threshold_title">पूर्ण देखने की सीमा</string>
     <string name="settings_watched_threshold_subtitle">शीर्षक को स्वतः पूर्ण चिह्नित करने से पहले देखा गया प्रतिशत</string>
     <string name="settings_doh_title">सार्वजनिक DNS-over-HTTPS (DoH)</string>
-    <string name="settings_doh_subtitle">सार्वजनिक DNS क्वेरी एन्क्रिप्ट करें। LAN, Plex, स्थानीय NAS और libmpv सिस्टम DNS का उपयोग करते हैं।</string>
+    <string name="settings_doh_subtitle">सार्वजनिक DNS क्वेरी एन्क्रिप्ट करें, जिनमें HTTP और HTTPS प्लेबैक भी शामिल हैं। स्थानीय नेटवर्क और Plex Direct अपने सामान्य तरीके से पते ढूँढते हैं।</string>
     <string name="settings_doh_provider_label">DoH प्रदाता</string>
     <string name="settings_speed_test_title">नेटवर्क स्पीड टेस्ट और 30s जाँच</string>
     <string name="settings_speed_test_run">स्पीड टेस्ट चलाएँ</string>

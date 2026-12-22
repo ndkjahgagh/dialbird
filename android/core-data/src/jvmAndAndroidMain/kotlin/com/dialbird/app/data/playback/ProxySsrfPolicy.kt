@@ -1,4 +1,4 @@
-package com.dialbird.app.windows.desktop.player
+package com.dialbird.app.data.playback
 
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.CredentialTransportException
@@ -246,10 +246,10 @@ internal object ProxySsrfPolicy {
         val forwardAuth = !forceStripAuth && shouldForwardAuthHeaders(allowedOrigin, targetUrl, verifyHost)
         val out = LinkedHashMap<String, String>(headers.size)
         for ((rawKey, rawVal) in headers) {
-            val cleanKey = LibMpvNative.stripCrlfAndControl(rawKey).replace(":", "").trim()
+            val cleanKey = stripPlaybackHeaderControls(rawKey).replace(":", "").trim()
             if (cleanKey.isEmpty()) continue
             if (!forwardAuth && !isCrossOriginSafeHeader(cleanKey)) continue
-            out[cleanKey] = LibMpvNative.stripCrlfAndControl(rawVal).trim()
+            out[cleanKey] = stripPlaybackHeaderControls(rawVal).trim()
         }
         return out
     }
@@ -375,7 +375,7 @@ internal object ProxySsrfPolicy {
         (session.credentialed || hasUrlCredentials(from) || hasUrlCredentials(to))
 
     internal fun sanitizeRetryAfter(raw: String?): String? {
-        val clean = raw?.let(LibMpvNative::stripCrlfAndControl)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val clean = raw?.let(::stripPlaybackHeaderControls)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         if (clean.length > MAX_RETRY_AFTER_CHARS || !RETRY_AFTER_SAFE_RE.matches(clean)) return null
         return clean
     }

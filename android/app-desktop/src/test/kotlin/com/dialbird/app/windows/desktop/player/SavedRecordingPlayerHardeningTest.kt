@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.desktop.player
 
+import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SmbDvrSecretStore

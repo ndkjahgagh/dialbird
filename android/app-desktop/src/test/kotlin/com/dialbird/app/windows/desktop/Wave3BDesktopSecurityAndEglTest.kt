@@ -2,20 +2,22 @@ package com.dialbird.app.windows.desktop
 
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.desktop.DesktopOs
+import com.dialbird.app.data.net.DesktopCaBundleExporter
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
-import com.dialbird.app.data.net.DesktopCaBundleExporter
 import com.dialbird.app.windows.desktop.player.LibMpvNative
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.app.windows.desktop.player.LinuxEglGlContext
-import com.dialbird.app.windows.desktop.player.OriginBoundPlaybackProxy
 import com.sun.jna.Pointer
 import com.sun.jna.ptr.IntByReference
 import com.sun.jna.ptr.PointerByReference
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -23,13 +25,6 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
-import java.io.File
-import java.net.InetAddress
-import java.net.ServerSocket
-import java.nio.file.Files
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 class Wave3BDesktopSecurityAndEglTest {
 
@@ -234,168 +229,6 @@ class Wave3BDesktopSecurityAndEglTest {
         assertEquals(1, slTerminateCount.get())
         assertEquals(2, slDestroyCtxCalls.get())
     }
-
-    @Test
-    fun originBoundProxyForwardsAuthSameOriginAndBlocksCrossPortLanRedirectsAndHls() {
-        val originARecordedHeaders = CopyOnWriteArrayList<Pair<String, Map<String, String>>>()
-        val originBRecordedHeaders = CopyOnWriteArrayList<Pair<String, Map<String, String>>>()
-        val running = AtomicBoolean(true)
-
-        val serverB = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-        val portB = serverB.localPort
-        val serverA = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-        val portA = serverA.localPort
-
-        fun startHttpServer(
-            socket: ServerSocket,
-            handler: (path: String, headers: Map<String, String>) -> Triple<Int, String, String>,
-        ): Thread = Thread {
-            while (running.get() && !socket.isClosed) {
-                val sock = runCatching { socket.accept() }.getOrNull() ?: break
-                Thread {
-                    sock.use { client ->
-                        client.soTimeout = 3_000
-                        val reader = client.getInputStream().bufferedReader(Charsets.ISO_8859_1)
-                        val reqLine = reader.readLine() ?: return@use
-                        val path = reqLine.split(' ').getOrNull(1).orEmpty()
-                        val hdrs = LinkedHashMap<String, String>()
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            if (line.isEmpty()) break
-                            val idx = line.indexOf(':')
-                            if (idx > 0) {
-                                hdrs[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
-                            }
-                        }
-                        val (code, extraHdrs, body) = handler(path, hdrs)
-                        val bodyBytes = body.toByteArray(Charsets.UTF_8)
-                        val reason = when (code) {
-                            200 -> "OK"
-                            302 -> "Found"
-                            else -> "Error"
-                        }
-                        val resp = buildString {
-                            append("HTTP/1.1 $code $reason\r\n")
-                            append("Content-Length: ${bodyBytes.size}\r\n")
-                            append(extraHdrs)
-                            append("Connection: close\r\n\r\n")
-                        }
-                        val out = client.getOutputStream()
-                        out.write(resp.toByteArray(Charsets.ISO_8859_1))
-                        out.write(bodyBytes)
-                        out.flush()
-                    }
-                }.apply { isDaemon = true; start() }
-            }
-        }.apply { isDaemon = true; start() }
-
-        val threadB = startHttpServer(serverB) { path, hdrs ->
-            originBRecordedHeaders.add(path to hdrs)
-            Triple(200, "Content-Type: video/mp2t\r\n", "CROSS_ORIGIN_SEGMENT")
-        }
-        val threadA = startHttpServer(serverA) { path, hdrs ->
-            originARecordedHeaders.add(path to hdrs)
-            when (path) {
-                "/master.m3u8" -> {
-                    val m3u8 = """
-                        #EXTM3U
-                        #EXT-X-KEY:METHOD=AES-128,URI="key.bin"
-                        #EXT-X-MAP:URI="init.mp4"
-                        #EXTINF:4.0,
-                        same_seg.ts
-                        #EXTINF:4.0,
-                        http://127.0.0.1:$portB/cdn_seg.ts
-                        #EXTINF:4.0,
-                        file:///etc/passwd
-                        #EXTINF:4.0,
-                        lua:os.execute("id")
-                    """.trimIndent()
-                    Triple(200, "Content-Type: application/vnd.apple.mpegurl\r\n", m3u8)
-                }
-                "/redirect_to_b" -> {
-                    Triple(302, "Location: http://127.0.0.1:$portB/redirected.ts\r\n", "")
-                }
-                else -> {
-                    Triple(200, "Content-Type: application/octet-stream\r\n", "SAME_ORIGIN:$path")
-                }
-            }
-        }
-
-        val proxy = OriginBoundPlaybackProxy()
-        val httpClient = OkHttpClient()
-        try {
-            // Pure origin normalization unit checks
-            val httpDefaultOrigin = OriginBoundPlaybackProxy.OriginKey.fromUrl("http://Example.COM:80/live.m3u8")!!
-            assertTrue(OriginBoundPlaybackProxy.shouldForwardAuthHeaders(httpDefaultOrigin, "http://example.com/other/seg.ts"))
-            assertFalse(OriginBoundPlaybackProxy.shouldForwardAuthHeaders(httpDefaultOrigin, "https://example.com/other/seg.ts"))
-            assertFalse(OriginBoundPlaybackProxy.shouldForwardAuthHeaders(httpDefaultOrigin, "http://example.com:8080/other/seg.ts"))
-            assertFalse(OriginBoundPlaybackProxy.shouldForwardAuthHeaders(httpDefaultOrigin, "http://cdn.example.com/other/seg.ts"))
-
-            val headers = mapOf(
-                "Authorization" to "Bearer top-secret-token",
-                "Cookie" to "sid=secret_cookie",
-                "X-Plex-Token" to "plex-secret-xyz",
-                "X-Custom-Trace" to "trace-123",
-            )
-
-            // 1. Fetch HLS playlist via proxy -> auth sent to Origin A; playlist rewritten & unsafe schemes stripped.
-            val proxyMasterUrl = proxy.registerSession(
-                targetUrl = "http://127.0.0.1:$portA/master.m3u8",
-                userAgent = "DialbirdTest/3.4",
-                headers = headers,
-                allowPrivateLan = true,
-            )
-            val rewrittenPlaylist = httpClient.newCall(Request.Builder().url(proxyMasterUrl).build()).execute().use { resp ->
-                assertEquals(200, resp.code)
-                resp.body!!.string()
-            }
-            assertFalse("file:// must be stripped from rewritten playlist", rewrittenPlaylist.contains("file://"))
-            assertFalse("lua: must be stripped from rewritten playlist", rewrittenPlaylist.contains("lua:"))
-
-            // Fetch every rewritten proxy URL in the playlist (key.bin, init.mp4, same_seg.ts).
-            val proxyFetchUrls = Regex("""http://127\.0\.0\.1:\d+/[^\s"]+""")
-                .findAll(rewrittenPlaylist)
-                .map { it.value }
-                .toList()
-            assertEquals("Expected key, init and same-origin segment", 3, proxyFetchUrls.size)
-            for (u in proxyFetchUrls) {
-                httpClient.newCall(Request.Builder().url(u).build()).execute().use { resp ->
-                    assertEquals(200, resp.code)
-                }
-            }
-
-            // Origin A received all auth headers on master + key + init + same_seg
-            assertEquals(4, originARecordedHeaders.size)
-            for ((path, reqHdrs) in originARecordedHeaders) {
-                assertEquals("Bearer top-secret-token", reqHdrs["authorization"])
-                assertEquals("sid=secret_cookie", reqHdrs["cookie"])
-                assertEquals("plex-secret-xyz", reqHdrs["x-plex-token"])
-                assertEquals("trace-123", reqHdrs["x-custom-trace"])
-                assertEquals("DialbirdTest/3.4", reqHdrs["user-agent"])
-            }
-
-            assertTrue(originBRecordedHeaders.isEmpty())
-
-            val proxyRedirectUrl = proxy.registerSession(
-                targetUrl = "http://127.0.0.1:$portA/redirect_to_b",
-                userAgent = "DialbirdTest/3.4",
-                headers = headers,
-                allowPrivateLan = true,
-            )
-            httpClient.newCall(Request.Builder().url(proxyRedirectUrl).build()).execute().use { resp ->
-                assertEquals(403, resp.code)
-            }
-            assertTrue(originBRecordedHeaders.isEmpty())
-        } finally {
-            running.set(false)
-            proxy.close()
-            runCatching { serverA.close() }
-            runCatching { serverB.close() }
-            runCatching { threadA.join(500L) }
-            runCatching { threadB.join(500L) }
-        }
-    }
-
     @Test
     fun schemeAllowlistMpvHardeningAndCaPemExportFailClosedWorkProperly() = runBlocking {
         // 1. Strict scheme allowlist (local paths & UNC require explicit isVerifiedLocalFile = true)

@@ -2493,109 +2493,109 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Playlists and guides can use DNS over HTTPS. Video playback still uses system DNS."
+            "value": "When enabled, new public HTTP(S) streams use DNS over HTTPS. AirPlay video is unavailable for these streams. Sources with LAN access, including mixed playlists, may still use system DNS."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Las listas y las guías pueden usar DNS sobre HTTPS. La reproducción de vídeo sigue usando el DNS del sistema."
+            "value": "Al activar esta opción, las nuevas transmisiones HTTP(S) públicas usan DNS sobre HTTPS y no admiten vídeo por AirPlay. Las fuentes con acceso a la red local, incluidas las listas mixtas, pueden seguir usando el DNS del sistema."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "播放列表和节目单可使用基于 HTTPS 的 DNS。视频播放仍使用系统 DNS。"
+            "value": "启用后，新打开的公共 HTTP(S) 视频流会使用基于 HTTPS 的 DNS，且无法通过 AirPlay 播放视频。允许访问局域网的来源（包括混合播放列表）仍可能使用系统 DNS。"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "प्लेलिस्ट और गाइड के लिए HTTPS पर DNS का उपयोग हो सकता है। वीडियो चलाने के लिए सिस्टम DNS का उपयोग होता है।"
+            "value": "चालू करने पर नई सार्वजनिक HTTP(S) स्ट्रीम के लिए HTTPS पर DNS का उपयोग होगा। इन स्ट्रीम के लिए AirPlay वीडियो उपलब्ध नहीं है। मिश्रित प्लेलिस्ट सहित LAN की अनुमति वाले स्रोत अब भी सिस्टम DNS का उपयोग कर सकते हैं।"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "يمكن لقوائم التشغيل والأدلة استخدام DNS عبر HTTPS. يظل تشغيل الفيديو معتمدًا على DNS النظام."
+            "value": "عند التفعيل، تستخدم تدفقات HTTP(S) العامة الجديدة DNS عبر HTTPS ولا يتوفر لها بث الفيديو عبر AirPlay. قد تستمر المصادر المسموح لها بالوصول إلى الشبكة المحلية، بما فيها قوائم التشغيل المختلطة، في استخدام DNS النظام."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Listas e guias podem usar DNS sobre HTTPS. A reprodução de vídeo continua usando o DNS do sistema."
+            "value": "Quando ativado, os novos fluxos públicos HTTP(S) usam DNS sobre HTTPS e não permitem vídeo via AirPlay. Fontes com acesso à rede local, inclusive listas mistas, ainda podem usar o DNS do sistema."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Les listes de lecture et les guides peuvent utiliser DNS sur HTTPS. La lecture vidéo utilise toujours le DNS du système."
+            "value": "Une fois cette option activée, les nouveaux flux HTTP(S) publics utilisent le DNS via HTTPS. La vidéo AirPlay est indisponible pour ces flux. Les sources ayant accès au réseau local, y compris les listes mixtes, peuvent encore utiliser le DNS du système."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wiedergabelisten und Programmführer können DNS über HTTPS verwenden. Die Videowiedergabe nutzt weiterhin das System-DNS."
+            "value": "Wenn aktiviert, verwenden neu gestartete öffentliche HTTP(S)-Streams DNS über HTTPS. AirPlay-Video ist dafür nicht verfügbar. Quellen mit LAN-Zugriff, einschließlich gemischter Wiedergabelisten, können weiterhin das System-DNS verwenden."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Playlist e guide possono usare DNS su HTTPS. La riproduzione video usa ancora il DNS di sistema."
+            "value": "Se attivo, i nuovi flussi HTTP(S) pubblici usano DNS su HTTPS e non supportano il video tramite AirPlay. Le sorgenti con accesso alla LAN, incluse le playlist miste, possono ancora usare il DNS di sistema."
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Afspeellijsten en gidsen kunnen DNS via HTTPS gebruiken. Video afspelen gebruikt nog steeds de DNS van het systeem."
+            "value": "Als deze optie aanstaat, gebruiken nieuwe openbare HTTP(S)-streams DNS via HTTPS. AirPlay-video is voor deze streams niet beschikbaar. Bronnen met LAN-toegang, waaronder gemengde afspeellijsten, kunnen nog steeds de systeem-DNS gebruiken."
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Listy odtwarzania i przewodniki mogą korzystać z DNS przez HTTPS. Odtwarzanie wideo nadal używa systemowego DNS."
+            "value": "Po włączeniu tej opcji nowe publiczne strumienie HTTP(S) korzystają z DNS przez HTTPS. Wideo przez AirPlay jest dla nich niedostępne. Źródła z dostępem do sieci LAN, w tym mieszane listy odtwarzania, nadal mogą używać systemowego DNS."
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Oynatma listeleri ve rehberler HTTPS üzerinden DNS kullanabilir. Video oynatılırken sistem DNS ayarları kullanılır."
+            "value": "Etkinleştirildiğinde yeni herkese açık HTTP(S) yayınları HTTPS üzerinden DNS kullanır. Bu yayınlarda AirPlay ile video kullanılamaz. Karma oynatma listeleri dahil LAN erişimi olan kaynaklar sistem DNS ayarlarını kullanmaya devam edebilir."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "プレイリストと番組表には DNS over HTTPS を使用できます。動画再生にはシステムの DNS が使用されます。"
+            "value": "有効にすると、新たに再生する公開 HTTP(S) ストリームでは DNS over HTTPS が使用され、AirPlay での映像再生は利用できません。混合プレイリストなど、LAN へのアクセスを許可したソースでは、引き続きシステム DNS を使用する場合があります。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "재생 목록과 편성표는 HTTPS를 통한 DNS를 사용할 수 있습니다. 동영상 재생은 계속 시스템 DNS를 사용합니다."
+            "value": "활성화하면 새로 재생하는 공개 HTTP(S) 스트림에서 HTTPS를 통한 DNS를 사용하며 AirPlay 동영상은 사용할 수 없습니다. 혼합 재생목록을 비롯해 LAN 액세스가 허용된 소스에서는 계속 시스템 DNS를 사용할 수 있습니다."
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Списки відтворення та телепрограми можуть використовувати DNS через HTTPS. Відео й надалі відтворюється із системним DNS."
+            "value": "Якщо ввімкнути цю опцію, нові публічні потоки HTTP(S) використовуватимуть DNS через HTTPS. Для них відео через AirPlay недоступне. Джерела з доступом до локальної мережі, зокрема змішані списки відтворення, можуть і далі використовувати системний DNS."
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Spellistor och guider kan använda DNS över HTTPS. Videouppspelning använder fortfarande systemets DNS."
+            "value": "När funktionen är aktiverad använder nya offentliga HTTP(S)-strömmar DNS via HTTPS. AirPlay-video är inte tillgängligt för dessa strömmar. Källor med LAN-åtkomst, inklusive blandade spellistor, kan fortfarande använda systemets DNS."
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Οι λίστες και οι οδηγοί μπορούν να χρησιμοποιούν DNS μέσω HTTPS. Η αναπαραγωγή βίντεο εξακολουθεί να χρησιμοποιεί το DNS του συστήματος."
+            "value": "Όταν η επιλογή είναι ενεργή, οι νέες δημόσιες ροές HTTP(S) χρησιμοποιούν DNS μέσω HTTPS. Το βίντεο μέσω AirPlay δεν είναι διαθέσιμο για αυτές τις ροές. Πηγές με πρόσβαση στο τοπικό δίκτυο, όπως οι μικτές λίστες αναπαραγωγής, ενδέχεται να εξακολουθούν να χρησιμοποιούν το DNS του συστήματος."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Плейлисты и телепрограммы могут использовать DNS через HTTPS. При воспроизведении видео по-прежнему используется системный DNS."
+            "value": "После включения новые публичные потоки HTTP(S) используют DNS через HTTPS. Видео через AirPlay для них недоступно. Источники с доступом к локальной сети, включая смешанные плейлисты, по-прежнему могут использовать системный DNS."
           }
         }
       }

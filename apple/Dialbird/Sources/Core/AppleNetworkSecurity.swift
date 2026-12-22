@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import Network
+import DialbirdCore
 
 /// Thread-safe box for transferring values across async/callback boundaries without data races.
 final class LockedBox<T>: @unchecked Sendable {
@@ -121,7 +122,7 @@ final class AppleNetworkPathObserver: @unchecked Sendable {
 }
 
 /// Bounded LRU positive DNS cache with monotonic TTL (default 240 s) and `NWPathMonitor` invalidation.
-/// Keyed by `(normalizedHost, allowPrivateLan)` so a LAN-allowed result never leaks to a public-only lookup.
+/// System, LAN-allowed, and each public DoH provider have separate cache entries.
 final class AppleDnsCache: @unchecked Sendable {
     static let shared = AppleDnsCache()
     static let defaultTtlSeconds: TimeInterval = 240.0
@@ -130,6 +131,7 @@ final class AppleDnsCache: @unchecked Sendable {
     private struct CacheKey: Hashable {
         let normalizedHost: String
         let allowPrivateLan: Bool
+        let dohProviderId: String?
     }
 
     private struct CacheEntry {
@@ -181,9 +183,9 @@ final class AppleDnsCache: @unchecked Sendable {
         return generation
     }
 
-    func get(host: String, allowPrivateLan: Bool) -> [String]? {
+    func get(host: String, allowPrivateLan: Bool, dohProviderId: String? = nil) -> [String]? {
         guard ttlSeconds > 0 else { return nil }
-        let key = CacheKey(normalizedHost: host, allowPrivateLan: allowPrivateLan)
+        let key = CacheKey(normalizedHost: host, allowPrivateLan: allowPrivateLan, dohProviderId: dohProviderId)
         let current = now()
         lock.lock()
         defer { lock.unlock() }
@@ -198,9 +200,11 @@ final class AppleDnsCache: @unchecked Sendable {
         return entry.ips
     }
 
-    func set(host: String, allowPrivateLan: Bool, ips: [String], expectedGeneration: UInt64) {
+    func set(
+        host: String, allowPrivateLan: Bool, ips: [String], expectedGeneration: UInt64, dohProviderId: String? = nil
+    ) {
         guard ttlSeconds > 0, !ips.isEmpty else { return }
-        let key = CacheKey(normalizedHost: host, allowPrivateLan: allowPrivateLan)
+        let key = CacheKey(normalizedHost: host, allowPrivateLan: allowPrivateLan, dohProviderId: dohProviderId)
         let current = now()
         lock.lock()
         defer { lock.unlock() }
@@ -617,7 +621,12 @@ enum AppleNetworkAddressPolicy {
 
     static func resolveUpstream(
         host rawHost: String,
-        allowPrivateLan: Bool
+        allowPrivateLan: Bool,
+        dohProviderId: String? = nil,
+        cache: AppleDnsCache = .shared,
+        dohLookup: (String, String) -> [String] = { host, providerId in
+            (try? IptvHttpClient.Companion.shared.resolvePlaybackDoh(host: host, providerId: providerId)) ?? []
+        }
     ) -> UpstreamResolution {
         let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !hasControlOrInjectionChars(trimmed) else { return .blocked }
@@ -631,10 +640,27 @@ enum AppleNetworkAddressPolicy {
 
         let lowerBare = bare.lowercased()
         let cacheHost = lowerBare.hasSuffix(".") ? String(lowerBare.dropLast()) : lowerBare
-        if let cached = AppleDnsCache.shared.get(host: cacheHost, allowPrivateLan: allowPrivateLan) {
+        let provider: String? = dohProviderId.flatMap { id in
+            allowPrivateLan || PublicDohPolicy.shared.shouldBypassDoh(rawHost: cacheHost) ? nil : id
+        }
+        if let cached = cache.get(host: cacheHost, allowPrivateLan: allowPrivateLan, dohProviderId: provider) {
             return .approved(cached)
         }
-        let cacheGeneration = AppleDnsCache.shared.currentGeneration()
+        let cacheGeneration = cache.currentGeneration()
+        if let provider {
+            // A failed public lookup must never leak the hostname to getaddrinfo.
+            let answers = dohLookup(cacheHost, provider)
+            guard !answers.isEmpty, cacheGeneration == cache.currentGeneration() else { return .dnsFailure }
+            var seen = Set<String>()
+            let ips = answers.filter { ip in
+                !ip.contains("%") && (parseCanonicalIpv4(ip) != nil || parseIpv6Bytes(ip) != nil)
+                    && !isPrivateOrLanHost(ip) && seen.insert(ip).inserted
+            }
+            guard !ips.isEmpty else { return .blocked }
+            cache.set(host: cacheHost, allowPrivateLan: false, ips: ips,
+                      expectedGeneration: cacheGeneration, dohProviderId: provider)
+            return .approved(ips)
+        }
 
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
@@ -675,7 +701,7 @@ enum AppleNetworkAddressPolicy {
         }
         let ordered = ipv4List + ipv6List
         guard !ordered.isEmpty else { return .blocked }
-        AppleDnsCache.shared.set(
+        cache.set(
             host: cacheHost,
             allowPrivateLan: allowPrivateLan,
             ips: ordered,

@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.desktop.player
 
+import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -682,19 +683,13 @@ internal object MpvSlotSecurity {
                     rootOriginHost = StreamUrlResolver.normalizeHost(parsed.host),
                 ),
             )
-            .tag(
-                ProxySsrfPolicy.PinnedOriginPolicy::class.java,
-                ProxySsrfPolicy.PinnedOriginPolicy(
-                    allowPrivateLan = allowPrivateLan,
-                    pinnedPrivateIps = emptySet(),
-                ),
-            )
+        OriginBoundPlaybackProxy.bindLicenseRequestOrigin(reqBuilder, allowPrivateLan)
         for ((k, v) in headers) {
             if (k.isNotBlank() && '\r' !in k && '\n' !in k && '\r' !in v && '\n' !in v) {
                 reqBuilder.header(k.trim(), v.trim())
             }
         }
-        val client = ProxyTrustStore.defaultClient().newBuilder()
+        val client = OriginBoundPlaybackProxy.defaultClient().newBuilder()
             .followRedirects(false)
             .followSslRedirects(false)
             .connectTimeout(5L, TimeUnit.SECONDS)

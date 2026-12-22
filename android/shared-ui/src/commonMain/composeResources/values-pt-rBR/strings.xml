@@ -2146,7 +2146,7 @@
     <string name="settings_watched_threshold_title">Limite de conclusão</string>
     <string name="settings_watched_threshold_subtitle">Porcentagem assistida antes de marcar títulos automaticamente como concluídos</string>
     <string name="settings_doh_title">DNS-over-HTTPS público (DoH)</string>
-    <string name="settings_doh_subtitle">Criptografe consultas DNS públicas. LAN, Plex, NAS local e libmpv usam o DNS do sistema.</string>
+    <string name="settings_doh_subtitle">Criptografa consultas DNS públicas, incluindo reprodução HTTP e HTTPS. Endereços da rede local e do Plex Direct usam a resolução habitual.</string>
     <string name="settings_doh_provider_label">Provedor DoH</string>
     <string name="settings_speed_test_title">Teste de velocidade e diagnóstico 30s</string>
     <string name="settings_speed_test_run">Executar teste de velocidade</string>

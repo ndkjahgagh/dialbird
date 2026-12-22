@@ -2258,7 +2258,7 @@
     <string name="settings_watched_threshold_title">حد اكتمال المشاهدة</string>
     <string name="settings_watched_threshold_subtitle">نسبة المشاهدة قبل وضع علامة مكتمل تلقائياً</string>
     <string name="settings_doh_title">DNS-over-HTTPS العام (DoH)</string>
-    <string name="settings_doh_subtitle">تشفير استعلامات DNS العامة. تستخدم الشبكة المحلية وPlex وNAS المحلي ومشغّل libmpv نظام DNS الخاص بالجهاز.</string>
+    <string name="settings_doh_subtitle">تشفير استعلامات DNS العامة، بما فيها تشغيل HTTP وHTTPS. تستمر عناوين الشبكة المحلية وPlex Direct في استخدام محللها المعتاد.</string>
     <string name="settings_doh_provider_label">مزود DoH</string>
     <string name="settings_speed_test_title">اختبار سرعة الشبكة وتشخيص 30 ثانية</string>
     <string name="settings_speed_test_run">تشغيل اختبار السرعة</string>

@@ -2146,7 +2146,7 @@
     <string name="settings_watched_threshold_title">Seuil de visionnage complet</string>
     <string name="settings_watched_threshold_subtitle">Pourcentage visionné avant de marquer automatiquement un titre comme vu</string>
     <string name="settings_doh_title">DNS-over-HTTPS public (DoH)</string>
-    <string name="settings_doh_subtitle">Chiffrez les requêtes DNS publiques. Le réseau local, Plex, le NAS local et libmpv utilisent le DNS système.</string>
+    <string name="settings_doh_subtitle">Chiffre les requêtes DNS publiques, y compris la lecture HTTP et HTTPS. Les adresses du réseau local et de Plex Direct conservent leur résolution habituelle.</string>
     <string name="settings_doh_provider_label">Fournisseur DoH</string>
     <string name="settings_speed_test_title">Test de débit et diagnostic 30 s</string>
     <string name="settings_speed_test_run">Lancer le test de débit</string>

@@ -5,8 +5,7 @@ import com.dialbird.app.data.net.DesktopSystemTrust
 import com.dialbird.app.data.net.PlatformTrust
 import com.dialbird.app.vm.core.LocaleHost
 import com.dialbird.app.data.net.DesktopCaBundleExporter
-import com.dialbird.app.windows.desktop.player.OriginBoundPlaybackProxy
-import com.dialbird.app.windows.desktop.player.ProxyTrustStore
+import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
@@ -120,14 +119,14 @@ class V343DesktopPackagingRuntimeTest {
     @Test
     fun playbackProxyAndSyncShareMergedOsTrustAcrossDesktopPlatforms() {
         val proxyClient = OriginBoundPlaybackProxy.defaultClient()
-        assertSame(PlatformTrust.current, ProxyTrustStore.currentTrust)
+        PlatformTrust.current?.let { assertSame(it.trustManager, proxyClient.x509TrustManager) }
         if (DesktopSystemTrust.isWindowsOs()) {
             val trust = PlatformTrust.current
             assertNotNull("Windows desktop must merge Windows-ROOT into OkHttp trust", trust)
             assertSame(trust!!.trustManager, proxyClient.x509TrustManager)
             assertTrue(DesktopSystemTrust.loadWindowsRootCertificates().isNotEmpty())
         } else {
-            val proxyTrust = ProxyTrustStore.currentTrust
+            val proxyTrust = PlatformTrust.current
             if (proxyTrust != null) {
                 assertSame(proxyTrust.trustManager, proxyClient.x509TrustManager)
                 assertTrue(proxyTrust.trustManager.acceptedIssuers.isNotEmpty())

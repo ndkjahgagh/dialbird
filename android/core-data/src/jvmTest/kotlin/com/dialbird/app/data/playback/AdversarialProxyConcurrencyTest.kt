@@ -1,4 +1,4 @@
-package com.dialbird.app.windows.desktop.player
+package com.dialbird.app.data.playback
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue

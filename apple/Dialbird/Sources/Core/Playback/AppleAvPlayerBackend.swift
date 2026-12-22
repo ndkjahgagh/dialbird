@@ -153,11 +153,11 @@ extension ApplePlayerSlotHandle {
         // (which rightly blocks untrusted loopback SSRF upstreams with HTTP 403).
         let isAppOwnedLoopback = LanDvrCompanionClient.shared.isRegisteredLoopbackUrl(url)
             || AppleSmbClient.shared.isRegisteredLoopbackUrl(url)
-        // Route remote HTTP(S) AVPlayer streams through our loopback origin-bound proxy only when
-        // sensitive/custom auth headers require origin-bound stripping (non-sensitive headers like
-        // User-Agent alone bypass the loopback SOCKS5 proxy).
         let isNetworkUrl = AppleStreamSecurity.isAllowedNetworkMediaURL(url)
-        let needsProxy = !isAppOwnedLoopback && isNetworkUrl && AppleOriginBoundAuthProxy.shouldProxy(url: url, headers: headers)
+        let allowLan = currentAllowPrivateLanSnapshot()
+        let needsProxy = !isAppOwnedLoopback && isNetworkUrl && AppleOriginBoundAuthProxy.shouldProxyForPlayback(
+            url: url, headers: headers, allowPrivateLan: allowLan
+        )
         guard needsProxy else {
             attachAvPlayerItem(loadUrl: url, createdRouteId: nil, config: config, expectedGeneration: expectedGeneration,
                                headers: isNetworkUrl && !isAppOwnedLoopback ? headers : [:])
@@ -169,7 +169,6 @@ extension ApplePlayerSlotHandle {
         let previousPlayer = currentAvPlayerRef()
         previousPlayer?.pause()
         previousPlayer?.replaceCurrentItem(with: nil)
-        let allowLan = currentAllowPrivateLanSnapshot()
         let configBox = UncheckedSendable(value: config)
         Task { @MainActor [weak self] in
             guard self?.isCurrentGeneration(expectedGeneration) == true else { return }

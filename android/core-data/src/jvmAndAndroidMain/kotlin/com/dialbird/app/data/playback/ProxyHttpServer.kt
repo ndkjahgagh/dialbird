@@ -1,4 +1,4 @@
-package com.dialbird.app.windows.desktop.player
+package com.dialbird.app.data.playback
 
 import java.io.BufferedInputStream
 import java.io.Closeable
@@ -471,8 +471,8 @@ internal class ProxyHttpServer(
             chunked: Boolean = false,
             keepAliveTimeoutSeconds: Int = (DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT_MS / 1000).coerceAtLeast(1),
         ) {
-            val cleanReason = LibMpvNative.stripCrlfAndControl(reason).ifBlank { "OK" }
-            val cleanCt = LibMpvNative.stripCrlfAndControl(contentType).ifBlank { "application/octet-stream" }
+            val cleanReason = stripPlaybackHeaderControls(reason).ifBlank { "OK" }
+            val cleanCt = stripPlaybackHeaderControls(contentType).ifBlank { "application/octet-stream" }
             val framingLine = when {
                 chunked -> "Transfer-Encoding: chunked\r\n"
                 contentLength >= 0L -> "Content-Length: $contentLength\r\n"

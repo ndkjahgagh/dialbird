@@ -1,4 +1,4 @@
-package com.dialbird.app.windows.desktop.player
+package com.dialbird.app.data.playback
 
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.IptvHttpClient
@@ -36,12 +36,15 @@ import java.util.concurrent.atomic.AtomicLong
  * [ProxySsrfPolicy], HLS/DASH manifest rewriting & lineage tracking to [ProxyManifestRewriter],
  * and cross-OS TLS trust + bounded LRU derived clients to [ProxyTrustStore].
  */
-class OriginBoundPlaybackProxy(
+class OriginBoundPlaybackProxy internal constructor(
     providedUpstreamClient: OkHttpClient? = null,
     workerThreadLimit: Int = MAX_WORKER_THREADS,
     keepAliveIdleTimeoutMs: Int = ProxyHttpServer.DEFAULT_KEEP_ALIVE_IDLE_TIMEOUT_MS,
     serverSocketFactory: (() -> ServerSocket)? = null,
 ) : Closeable {
+
+    /** Platform TLS, guarded DNS, manual redirects and private per-session cookies. */
+    constructor() : this(providedUpstreamClient = null)
 
     private val ownsUpstreamClient: Boolean = providedUpstreamClient == null
     // M226: Manage cookies strictly per ProxySession so cookies never leak across sessions.
@@ -125,7 +128,7 @@ class OriginBoundPlaybackProxy(
     }
 
     /** Proxy-generated failure categories, reported to the engine instead of a misleading HTTP status. */
-    internal enum class ProxyFailureKind {
+    enum class ProxyFailureKind {
         /** DNS failure, connection refused/reset or timeout before any upstream response. */
         UPSTREAM_UNREACHABLE,
 
@@ -143,7 +146,7 @@ class OriginBoundPlaybackProxy(
      * Last failed response the proxy returned to libmpv for a session.
      * [proxyKind] != null: the proxy synthesised [httpStatus] itself; null: [httpStatus] is the upstream status.
      */
-    internal data class SessionFailure(
+    data class SessionFailure(
         val proxyKind: ProxyFailureKind?,
         val httpStatus: Int,
         val retryAfter: String? = null,
@@ -244,17 +247,17 @@ class OriginBoundPlaybackProxy(
     ): String {
         check(!closed.get()) { "OriginBoundPlaybackProxy is closed" }
         val parsed = targetUrl.trim().toParsedHttpUrlOrNull()
-            ?: throw IllegalArgumentException("Proxy requires http/https URL: $targetUrl")
+            ?: throw IllegalArgumentException("Proxy requires an HTTP(S) URL")
         val origin = OriginKey.from(parsed)
         val sid = "s${sessionSeq.incrementAndGet()}"
         val sanitizedHeaders = LinkedHashMap<String, String>(headers.size)
         for ((k, v) in headers) {
-            val cleanKey = LibMpvNative.stripCrlfAndControl(k).replace(":", "").trim()
+            val cleanKey = stripPlaybackHeaderControls(k).replace(":", "").trim()
             if (cleanKey.isEmpty()) continue
-            val cleanVal = LibMpvNative.stripCrlfAndControl(v).trim()
+            val cleanVal = stripPlaybackHeaderControls(v).trim()
             sanitizedHeaders[cleanKey] = cleanVal
         }
-        val cleanUa = LibMpvNative.stripCrlfAndControl(userAgent).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
+        val cleanUa = stripPlaybackHeaderControls(userAgent).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
         val originPin = ProxySsrfPolicy.resolveOriginPinAtRegistration(
             allowedOrigin = origin,
             allowPrivateLan = allowPrivateLan,
@@ -280,6 +283,11 @@ class OriginBoundPlaybackProxy(
             "Blocked upstream playback target: ${parsed.host}"
         }
         sessions[sid] = session
+        // DNS resolution may have outlived the engine during a concurrent release.
+        if (closed.get()) {
+            unregisterSession(sid)
+            error("OriginBoundPlaybackProxy is closed")
+        }
         // H08: return an opaque session-only URL with zero reversible upstream URL/credentials in argv.
         return "http://127.0.0.1:$boundPort/$token/fetch?s=$sid"
     }
@@ -293,7 +301,7 @@ class OriginBoundPlaybackProxy(
         verifyHost: String? = null,
     ): String {
         val parsed = targetUrl.trim().toParsedHttpUrlOrNull()
-            ?: throw IllegalArgumentException("External subtitle requires http/https URL: $targetUrl")
+            ?: throw IllegalArgumentException("External subtitle requires an HTTP(S) URL")
         if (!allowLoopback && !isDnsZoneAllowed(parsed, allowPrivateLan = allowPrivateLan, dns = upstreamClient.dns)) {
             throw IllegalArgumentException("External subtitle target failed DNS/IP-zone SSRF check: ${parsed.host}")
         }
@@ -319,19 +327,19 @@ class OriginBoundPlaybackProxy(
         }
     }
 
-    internal fun emptyHttpResponse(proxyUrl: String): Boolean =
+    fun emptyHttpResponse(proxyUrl: String): Boolean =
         sessionIdOf(proxyUrl)?.let { sessions[it] }?.let { it.emptyHttpResponse && it.mediaBytes.get() == 0L } == true
 
-    internal fun mediaBytesRead(proxyUrl: String): Long? =
+    fun mediaBytesRead(proxyUrl: String): Long? =
         sessionIdOf(proxyUrl)?.let { sessions[it]?.mediaBytes?.get() }
 
     /** Last failed response for the session behind [proxyUrlOrSessionId], or null if its latest response succeeded. */
-    internal fun lastFailureForSession(proxyUrlOrSessionId: String): SessionFailure? {
+    fun lastFailureForSession(proxyUrlOrSessionId: String): SessionFailure? {
         val sid = sessionIdOf(proxyUrlOrSessionId) ?: return null
         return sessionFailures[sid]?.failure
     }
 
-    internal fun activeCallCount(proxyUrlOrSessionId: String): Int {
+    fun activeCallCount(proxyUrlOrSessionId: String): Int {
         val sid = sessionIdOf(proxyUrlOrSessionId) ?: return 0
         return activeCalls[sid]?.size ?: 0
     }
@@ -773,7 +781,9 @@ class OriginBoundPlaybackProxy(
             }
             // M226: Merge session cookies matching this hop URL without leaking across zones or sessions.
             val currentHttpUrl = current.toString().toHttpUrlOrNull()
-            val mergedCookie = if (currentHttpUrl != null && (sendAuth || !currentIsLoopback)) {
+            // An untrusted redirect cannot regain the primary origin's credentials.
+            val allowSessionCookies = sendAuth || !ProxySsrfPolicy.isEquivalentSessionOrigin(currentOrigin, session)
+            val mergedCookie = if (currentHttpUrl != null && allowSessionCookies) {
                 val jarCookies = session.cookieJar.loadForRequest(currentHttpUrl)
                 mergeCookieHeaders(configuredCookieHeader, jarCookies)
             } else {
@@ -783,7 +793,7 @@ class OriginBoundPlaybackProxy(
                 reqBuilder.header("Cookie", mergedCookie)
             }
             if (rangeHeader != null) {
-                reqBuilder.header("Range", LibMpvNative.stripCrlfAndControl(rangeHeader))
+                reqBuilder.header("Range", stripPlaybackHeaderControls(rangeHeader))
             }
 
             val call = client.newCall(reqBuilder.build())
@@ -800,7 +810,7 @@ class OriginBoundPlaybackProxy(
                         writeProxyFailure(output, session, kind, 403, "Blocked upstream connection", primaryKey, allowKeepAlive)
                     }
                 }
-                if (currentHttpUrl != null) {
+                if (currentHttpUrl != null && allowSessionCookies) {
                     val setCookies = Cookie.parseAll(currentHttpUrl, resp.headers)
                     if (setCookies.isNotEmpty()) {
                         session.cookieJar.saveFromResponse(currentHttpUrl, setCookies)
@@ -1140,10 +1150,10 @@ class OriginBoundPlaybackProxy(
         }
         val extra = buildString {
             finalResp.header("Accept-Ranges")?.let {
-                append("Accept-Ranges: ").append(LibMpvNative.stripCrlfAndControl(it)).append("\r\n")
+                append("Accept-Ranges: ").append(stripPlaybackHeaderControls(it)).append("\r\n")
             }
             finalResp.header("Content-Range")?.let {
-                append("Content-Range: ").append(LibMpvNative.stripCrlfAndControl(it)).append("\r\n")
+                append("Content-Range: ").append(stripPlaybackHeaderControls(it)).append("\r\n")
             }
             if (retryAfter != null) {
                 append("Retry-After: ").append(retryAfter).append("\r\n")
@@ -1346,10 +1356,17 @@ class OriginBoundPlaybackProxy(
             }
         }
 
-        internal val guardedDns: IptvHttpClient.CachedIpv4FirstDns
+        val guardedDns: IptvHttpClient.CachedIpv4FirstDns
             get() = ProxyTrustStore.guardedDns
 
         fun defaultClient(): OkHttpClient = ProxyTrustStore.defaultClient()
+
+        /** Apply the same socket-zone policy to a standalone ClearKey license request. */
+        fun bindLicenseRequestOrigin(request: Request.Builder, allowPrivateLan: Boolean): Request.Builder =
+            request.tag(
+                ProxySsrfPolicy.PinnedOriginPolicy::class.java,
+                ProxySsrfPolicy.PinnedOriginPolicy(allowPrivateLan = allowPrivateLan, pinnedPrivateIps = emptySet()),
+            )
 
         internal fun isHlsPlaylistUriTag(trimmedLine: String): Boolean =
             ProxyManifestRewriter.isHlsPlaylistUriTag(trimmedLine)
@@ -1389,13 +1406,13 @@ class OriginBoundPlaybackProxy(
         internal fun isCrossOriginSafeHeader(headerName: String): Boolean =
             ProxySsrfPolicy.isCrossOriginSafeHeader(headerName)
 
-        internal fun externalSubtitleSessionHeaders(
+        fun externalSubtitleSessionHeaders(
             mainHeaders: Map<String, String>,
             mainOrigin: OriginKey?,
             subtitleOrigin: OriginKey?,
         ): Map<String, String> = ProxySsrfPolicy.externalSubtitleSessionHeaders(mainHeaders, mainOrigin, subtitleOrigin)
 
-        internal fun isEquivalentVerifiedPlexOrigin(
+        fun isEquivalentVerifiedPlexOrigin(
             origin: OriginKey,
             allowedOrigin: OriginKey,
             verifyHost: String?,
@@ -1424,7 +1441,7 @@ class OriginBoundPlaybackProxy(
             verifyHost = verifyHost,
         )
 
-        internal fun isLoopbackHostString(rawHost: String): Boolean =
+        fun isLoopbackHostString(rawHost: String): Boolean =
             ProxySsrfPolicy.isLoopbackHostString(rawHost)
 
         internal fun isLoopbackHttpUrl(url: String): Boolean =
@@ -1433,7 +1450,7 @@ class OriginBoundPlaybackProxy(
         internal fun isAllowedUpstreamUrl(parsed: ParsedHttpUrl, session: ProxySession): Boolean =
             ProxySsrfPolicy.isAllowedUpstreamUrl(parsed, session)
 
-        internal fun isAllowedTargetUrl(
+        fun isAllowedTargetUrl(
             rawUrl: String,
             allowPrivateLan: Boolean,
             allowLoopback: Boolean = allowPrivateLan && isLoopbackHttpUrl(rawUrl),
@@ -1445,7 +1462,7 @@ class OriginBoundPlaybackProxy(
             dns: Dns = guardedDns,
         ): Boolean = ProxySsrfPolicy.isDnsZoneAllowed(parsed, allowPrivateLan, dns)
 
-        internal fun isResolvedZoneAllowed(resolved: List<InetAddress>, allowPrivateLan: Boolean): Boolean =
+        fun isResolvedZoneAllowed(resolved: List<InetAddress>, allowPrivateLan: Boolean): Boolean =
             ProxySsrfPolicy.isResolvedZoneAllowed(resolved, allowPrivateLan)
 
         internal fun preflightDnsZoneFailure(
@@ -1459,3 +1476,8 @@ class OriginBoundPlaybackProxy(
             ProxySsrfPolicy.isBlockedHttpsDowngrade(from, to, session)
     }
 }
+
+
+/** HTTP header values must never inject another line or terminal control sequence. */
+fun stripPlaybackHeaderControls(raw: String): String =
+    raw.filterNot { it.code < 0x20 || it.code == 0x7f }

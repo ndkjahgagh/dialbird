@@ -451,7 +451,10 @@ extension ApplePlayerSlotHandle {
         // M193: Load app-owned Companion / SMB loopback URLs directly (auth proxy forbids loopback upstreams).
         let isAppOwnedLoopback = LanDvrCompanionClient.shared.isRegisteredLoopbackUrl(url)
             || AppleSmbClient.shared.isRegisteredLoopbackUrl(url)
-        let needsAuthProxy = !isAppOwnedLoopback && AppleOriginBoundAuthProxy.shouldProxyForMpv(url: url, headers: headers)
+        let allowLan = currentAllowPrivateLanSnapshot()
+        let needsAuthProxy = !isAppOwnedLoopback && AppleOriginBoundAuthProxy.shouldProxyForMpv(
+            url: url, headers: headers, allowPrivateLan: allowLan
+        )
         let loadUrl: URL
         let effectiveMpvHeaders: [String: String]
         var createdRouteId: String? = nil
@@ -460,7 +463,6 @@ extension ApplePlayerSlotHandle {
             loadUrl = url
             effectiveMpvHeaders = [:]
         } else if needsAuthProxy {
-            let allowLan = currentAllowPrivateLanSnapshot()
             guard let registered = AppleOriginBoundAuthProxy.shared.registerRoute(
                 targetUrl: url,
                 headers: headers,
@@ -1165,10 +1167,12 @@ extension ApplePlayerSlotHandle {
                 effectiveSubUrlString = subUrl.absoluteString
             } else if !AppleStreamSecurity.isAllowedNetworkMediaURLString(sub.url) {
                 continue
-            } else if AppleOriginBoundAuthProxy.shouldProxyForMpv(url: subUrl, headers: headersSnapshot) {
+            } else if AppleOriginBoundAuthProxy.shouldProxyForMpv(
+                url: subUrl, headers: headersSnapshot, allowPrivateLan: allowLanSnapshot
+            ) {
                 guard let registered = AppleOriginBoundAuthProxy.shared.registerRoute(
                     targetUrl: subUrl,
-                    headers: headersSnapshot,
+                    headers: AppleStreamSecurity.subtitleHeaders(headersSnapshot, main: mainUrl, subtitle: subUrl),
                     allowPrivateLan: allowLanSnapshot
                 ) else {
                     continue

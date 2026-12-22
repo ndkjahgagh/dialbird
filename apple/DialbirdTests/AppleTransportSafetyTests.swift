@@ -711,6 +711,126 @@ final class AppleTransportSafetyTests: XCTestCase {
         XCTAssertFalse(AppleStreamSecurity.isAllowedLocalMediaFileURL(URL(fileURLWithPath: "/etc/passwd")))
     }
 
+    func testPlaybackDohRoutesPublicMediaWithoutChangingLanOrTlsRules() throws {
+        for raw in ["http://live.example.invalid/watch", "https://live.example.invalid/main.m3u8",
+                    "http://203.0.113.9/channel.m3u8", "http://text.example.invalid/en.vtt"] {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertFalse(AppleOriginBoundAuthProxy.shouldProxyForPlayback(
+                url: url, headers: [:], allowPrivateLan: false, dohEnabled: false
+            ))
+            XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxyForPlayback(
+                url: url, headers: [:], allowPrivateLan: false, dohEnabled: true
+            ))
+            XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxyForMpv(
+                url: url, headers: [:], allowPrivateLan: false, dohEnabled: true
+            ))
+            XCTAssertEqual(AppleOriginBoundAuthProxy.shouldProxyForMpv(
+                url: url, headers: [:], allowPrivateLan: false, dohEnabled: false
+            ), url.scheme == "https")
+            // An explicit split-DNS source can have a public-looking hostname.
+            XCTAssertFalse(AppleOriginBoundAuthProxy.shouldProxyForPlayback(
+                url: url, headers: [:], allowPrivateLan: true, dohEnabled: true
+            ))
+        }
+        for raw in ["file:///tmp/movie.mp4", "http://tuner", "http://nas.local", "http://nas.ts.net",
+                    "http://192-168-1-5.id.plex.direct", "http://10.0.0.4", "http://127.0.0.1"] {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertFalse(AppleOriginBoundAuthProxy.shouldProxyForPlayback(
+                url: url, headers: [:], allowPrivateLan: false, dohEnabled: true
+            ), raw)
+        }
+        let lan = try XCTUnwrap(URL(string: "https://nas.local/video"))
+        XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxyForPlayback(
+            url: lan, headers: ["Authorization": "fixture"], allowPrivateLan: true, dohEnabled: true
+        ))
+        XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxyForMpv(
+            url: lan, headers: [:], allowPrivateLan: true, dohEnabled: true
+        ))
+    }
+
+    func testPlaybackDohPinsHlsChildrenAndKeepsSubtitleCredentialsOnOrigin() throws {
+        let main = try XCTUnwrap(URL(string: "https://live.example.invalid/master.m3u8"))
+        let cache = AppleDnsCache(observeNetworkPath: false)
+        let playlist = """
+        #EXTM3U
+        #EXT-X-KEY:METHOD=AES-128,URI="https://key.example.invalid/1"
+        #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",URI="https://text.example.invalid/sub.m3u8"
+        #EXT-X-PART:DURATION=1,URI="part.m4s"
+        https://cdn.example.invalid/segment.ts
+        """
+        var hosts: [String] = []
+        let rewritten = AppleOriginBoundAuthProxy.rewriteHlsPlaylist(playlist, playlistUrl: main) { target in
+            guard let host = target.host else { return nil }
+            let result = AppleNetworkAddressPolicy.resolveUpstream(
+                host: host, allowPrivateLan: false, dohProviderId: "quad9", cache: cache
+            ) { host, provider in
+                hosts.append(host)
+                XCTAssertEqual(provider, "quad9")
+                return ["203.0.113.7"]
+            }
+            guard case .approved(let ips) = result, ips == ["203.0.113.7"] else { return nil }
+            return URL(string: "http://127.0.0.1:8080/fixture")
+        }
+        XCTAssertFalse(rewritten.contains("example.invalid"))
+        XCTAssertEqual(hosts, ["key.example.invalid", "text.example.invalid", "live.example.invalid", "cdn.example.invalid"])
+        let headers = ["X-Api-Key": "fixture", "Authorization": "fixture", "User-Agent": "player"]
+        let remote = try XCTUnwrap(URL(string: "http://text.example.invalid/en.vtt"))
+        let local = try XCTUnwrap(URL(string: "https://live.example.invalid/en.vtt"))
+        XCTAssertEqual(AppleStreamSecurity.subtitleHeaders(headers, main: main, subtitle: remote), ["User-Agent": "player"])
+        XCTAssertEqual(AppleStreamSecurity.subtitleHeaders(headers, main: main, subtitle: local), headers)
+    }
+
+    func testPlaybackDohIsolatesProvidersAndFailsClosed() {
+        let cache = AppleDnsCache(observeNetworkPath: false)
+        let host = "live.example.invalid"
+        cache.set(host: host, allowPrivateLan: false, ips: ["203.0.113.1"], expectedGeneration: cache.currentGeneration())
+        var calls = 0
+        func resolve(_ provider: String, _ answers: [String]) -> AppleNetworkAddressPolicy.UpstreamResolution {
+            AppleNetworkAddressPolicy.resolveUpstream(
+                host: host, allowPrivateLan: false, dohProviderId: provider, cache: cache
+            ) { _, actual in
+                calls += 1
+                XCTAssertEqual(actual, provider)
+                return answers
+            }
+        }
+        let unsafe = ["10.0.0.1", "169.254.169.254", "::1", "::ffff:127.0.0.1", "fe80::1", "another.example.invalid"]
+        guard case .dnsFailure = resolve("google", []) else { return XCTFail("System DNS fallback") }
+        guard case .blocked = resolve("google", unsafe) else { return XCTFail("Untrusted DoH answer") }
+        guard case .approved(let ips) = resolve("google", unsafe + ["203.0.113.2", "203.0.113.2", "2001:db8::2"]) else {
+            return XCTFail("Public addresses rejected")
+        }
+        XCTAssertEqual(ips, ["203.0.113.2", "2001:db8::2"])
+        guard case .approved(let cached) = resolve("google", []) else { return XCTFail("Expected cache hit") }
+        XCTAssertEqual(cached, ips)
+        XCTAssertEqual(calls, 3)
+        guard case .dnsFailure = resolve("quad9", []) else { return XCTFail("Provider cache leaked") }
+        XCTAssertEqual(cache.get(host: host, allowPrivateLan: false), ["203.0.113.1"])
+        let stale = AppleNetworkAddressPolicy.resolveUpstream(
+            host: host, allowPrivateLan: false, dohProviderId: "quad9", cache: cache
+        ) { _, _ in
+            cache.invalidateAll()
+            return ["203.0.113.4"]
+        }
+        guard case .dnsFailure = stale else { return XCTFail("Used a result from a previous network") }
+        XCTAssertEqual(cache.count, 0)
+    }
+
+    func testPlaybackDohBypassesLanAndResolverBootstrap() {
+        let cache = AppleDnsCache(observeNetworkPath: false)
+        for (host, allowLan) in [("nas.local", true), ("split.example.invalid", true), ("dns.google", false)] {
+            cache.set(host: host, allowPrivateLan: allowLan, ips: ["203.0.113.1"], expectedGeneration: cache.currentGeneration())
+            let result = AppleNetworkAddressPolicy.resolveUpstream(
+                host: host, allowPrivateLan: allowLan, dohProviderId: "google", cache: cache
+            ) { _, _ in
+                XCTFail("Queried public DNS for a local or bootstrap name")
+                return []
+            }
+            guard case .approved(let ips) = result else { return XCTFail("Expected system DNS") }
+            XCTAssertEqual(ips, ["203.0.113.1"])
+        }
+    }
+
     func testDnsCacheTtlLruAndGenerationInvalidation() {
         var now: TimeInterval = 100.0
         let cache = AppleDnsCache(

@@ -2118,7 +2118,7 @@
     <string name="settings_watched_threshold_title">已看完阈值</string>
     <string name="settings_watched_threshold_subtitle">自动标记为已看完前的观看百分比</string>
     <string name="settings_doh_title">公共 DNS-over-HTTPS (DoH)</string>
-    <string name="settings_doh_subtitle">加密公共 DNS 查询。局域网、Plex、本地 NAS 和原生 libmpv 播放使用系统 DNS。</string>
+    <string name="settings_doh_subtitle">加密公共 DNS 查询，包括 HTTP 和 HTTPS 播放。局域网和 Plex Direct 地址仍按原方式解析。</string>
     <string name="settings_doh_provider_label">DoH 提供商</string>
     <string name="settings_speed_test_title">网络测速与 30 秒诊断</string>
     <string name="settings_speed_test_run">运行测速</string>

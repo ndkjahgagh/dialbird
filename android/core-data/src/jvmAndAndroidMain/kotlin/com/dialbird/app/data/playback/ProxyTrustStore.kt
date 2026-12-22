@@ -1,8 +1,7 @@
-package com.dialbird.app.windows.desktop.player
+package com.dialbird.app.data.playback
 
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.net.LanHostAddressPolicy
-import com.dialbird.app.data.net.PlatformTlsTrust
 import com.dialbird.app.data.net.PlatformTrust
 import okhttp3.ConnectionPool
 import okhttp3.Dns
@@ -10,15 +9,9 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import java.io.IOException
 import java.net.InetAddress
-import java.net.Socket
 import java.net.UnknownHostException
-import java.security.cert.CertificateException
-import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
-import javax.net.ssl.SSLEngine
-import javax.net.ssl.X509ExtendedTrustManager
-import javax.net.ssl.X509TrustManager
 
 /**
  * TLS trust store, DNS guards, default OkHttpClient factory, and bounded LRU derived-client
@@ -28,7 +21,6 @@ import javax.net.ssl.X509TrustManager
  */
 internal object ProxyTrustStore {
     internal const val MAX_DERIVED_CLIENTS = 16
-    internal val currentTrust: PlatformTlsTrust? get() = PlatformTrust.current
 
     internal fun applyTo(builder: OkHttpClient.Builder): OkHttpClient.Builder = PlatformTrust.applyTo(builder)
 
@@ -42,8 +34,14 @@ internal object ProxyTrustStore {
     }
 
     // H43 / M225: Match sharedDns 15s negative TTL and honor Public DNS-over-HTTPS for playback hosts.
-    internal val guardedDns: IptvHttpClient.CachedIpv4FirstDns =
-        IptvHttpClient.CachedIpv4FirstDns(plexDirectAwareDns, negativeTtlMs = 15_000L, allowDoh = true)
+    internal val guardedDns = createGuardedDns()
+
+    internal fun createGuardedDns(
+        upstreamDns: Dns = plexDirectAwareDns,
+        dohExecutor: ((okhttp3.Request) -> ByteArray?)? = null,
+    ) = IptvHttpClient.CachedIpv4FirstDns(
+        upstreamDns, negativeTtlMs = 15_000L, dohExecutor = dohExecutor, allowDoh = true,
+    )
 
     internal val loopbackOnlyDns: Dns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
@@ -96,14 +94,25 @@ internal object ProxyTrustStore {
     }
 
     /**
-     * M226: Bounded, RFC-matching in-memory [okhttp3.CookieJar] for the desktop playback proxy so
+     * M226: Bounded, RFC-matching in-memory [okhttp3.CookieJar] for the playback proxy so
      * upstream `Set-Cookie` headers from redirects and rewritten HLS/DASH manifests are sent on
      * subsequent same-origin variant/key/segment requests without leaking cross-origin.
      */
     internal class PlaybackProxyCookieJar(
         private val maxCookies: Int = 256,
     ) : okhttp3.CookieJar {
-        private data class CookieKey(val name: String, val domain: String, val path: String)
+        // Cookie.matches alone allows sibling hosts through Domain and ignores ports.
+        // Scope both writes and reads to the exact origin that issued the cookie.
+        private data class CookieKey(
+            val origin: OriginBoundPlaybackProxy.OriginKey,
+            val name: String,
+            val domain: String,
+            val path: String,
+        )
+
+        private fun origin(url: okhttp3.HttpUrl) =
+            OriginBoundPlaybackProxy.OriginKey(url.scheme, url.host, url.port)
+
 
         private val lock = Any()
         private val store = LinkedHashMap<CookieKey, okhttp3.Cookie>(32)
@@ -114,7 +123,7 @@ internal object ProxyTrustStore {
             synchronized(lock) {
                 pruneExpiredLocked(now)
                 for (cookie in cookies) {
-                    val key = CookieKey(cookie.name, cookie.domain, cookie.path)
+                    val key = CookieKey(origin(url), cookie.name, cookie.domain, cookie.path)
                     store.remove(key)
                     if (cookie.expiresAt > now) {
                         store[key] = cookie
@@ -131,7 +140,10 @@ internal object ProxyTrustStore {
             val now = System.currentTimeMillis()
             synchronized(lock) {
                 pruneExpiredLocked(now)
-                return store.values.filter { it.matches(url) }
+                val issuer = origin(url)
+                return store.mapNotNull { (key, cookie) ->
+                    cookie.takeIf { key.origin == issuer && it.matches(url) }
+                }
             }
         }
 
@@ -252,69 +264,4 @@ internal object ProxyTrustStore {
             }
         }
     }
-
-    internal class MergedX509TrustManager(
-        delegates: List<X509TrustManager>,
-    ) : X509ExtendedTrustManager() {
-        private val delegates: List<X509TrustManager> = delegates.toList()
-
-        init {
-            require(this.delegates.isNotEmpty()) { "MergedX509TrustManager requires at least one delegate" }
-        }
-
-        private val issuers: Array<X509Certificate> by lazy {
-            val seen = LinkedHashSet<X509Certificate>()
-            for (d in this.delegates) {
-                runCatching { d.acceptedIssuers }.getOrNull()?.let(seen::addAll)
-            }
-            seen.toTypedArray()
-        }
-
-        private inline fun firstAccepting(check: (X509TrustManager) -> Unit) {
-            var firstFailure: CertificateException? = null
-            for (d in delegates) {
-                try {
-                    check(d)
-                    return
-                } catch (e: CertificateException) {
-                    val first = firstFailure
-                    if (first == null) firstFailure = e else first.addSuppressed(e)
-                }
-            }
-            throw firstFailure ?: CertificateException("Certificate chain not trusted")
-        }
-
-        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) =
-            firstAccepting { it.checkClientTrusted(chain, authType) }
-
-        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) =
-            firstAccepting { it.checkServerTrusted(chain, authType) }
-
-        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) =
-            firstAccepting {
-                if (it is X509ExtendedTrustManager) it.checkClientTrusted(chain, authType, socket)
-                else it.checkClientTrusted(chain, authType)
-            }
-
-        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) =
-            firstAccepting {
-                if (it is X509ExtendedTrustManager) it.checkServerTrusted(chain, authType, socket)
-                else it.checkServerTrusted(chain, authType)
-            }
-
-        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) =
-            firstAccepting {
-                if (it is X509ExtendedTrustManager) it.checkClientTrusted(chain, authType, engine)
-                else it.checkClientTrusted(chain, authType)
-            }
-
-        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) =
-            firstAccepting {
-                if (it is X509ExtendedTrustManager) it.checkServerTrusted(chain, authType, engine)
-                else it.checkServerTrusted(chain, authType)
-            }
-
-        override fun getAcceptedIssuers(): Array<X509Certificate> = issuers.clone()
-    }
-
 }

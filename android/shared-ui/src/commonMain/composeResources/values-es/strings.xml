@@ -2146,7 +2146,7 @@
     <string name="settings_watched_threshold_title">Umbral de completado</string>
     <string name="settings_watched_threshold_subtitle">Porcentaje reproducido antes de marcar automáticamente un título como visto</string>
     <string name="settings_doh_title">DNS sobre HTTPS público (DoH)</string>
-    <string name="settings_doh_subtitle">Cifra las consultas DNS públicas. LAN, Plex, NAS local y libmpv usan el DNS del sistema.</string>
+    <string name="settings_doh_subtitle">Cifra las consultas DNS públicas, incluida la reproducción HTTP y HTTPS. Las direcciones de red local y Plex Direct siguen usando su resolución habitual.</string>
     <string name="settings_doh_provider_label">Proveedor DoH</string>
     <string name="settings_speed_test_title">Prueba de velocidad y diagnóstico de 30s</string>
     <string name="settings_speed_test_run">Ejecutar prueba de velocidad</string>

@@ -12,7 +12,7 @@ from zipfile import ZipFile
 import android_lgpl_sources as sources
 
 
-def tree(repo, revision):
+def tree(repo, revision, submodules=None):
     data = io.BytesIO()
     with ZipFile(data, "w") as zip_file:
         zip_file.comment = revision.encode("ascii")
@@ -31,6 +31,12 @@ class AndroidLgplSourcesTest(unittest.TestCase):
             with patch.object(sys, "argv", ["sources", "--build", str(assets), str(companion)]):
                 sources.main()
             offer = (assets / "licenses" / sources.OFFER).read_bytes()
+            with ZipFile(companion) as source:
+                self.assertIn("scripts/publish-armv7-generation.py", source.namelist())
+                self.assertIn("scripts/armv7-dovi.Cargo.lock", source.namelist())
+                with ZipFile(io.BytesIO(source.read("sources/libplacebo.zip"))) as placebo:
+                    self.assertIn("3rdparty/glad/source.c", placebo.namelist())
+                    self.assertIn("3rdparty/fast_float/source.c", placebo.namelist())
             self.assertIn(companion.name.encode(), offer)
             self.assertIn(hashlib.sha256(companion.read_bytes()).hexdigest().encode(), offer)
             apk, aab = stage / "app.apk", stage / "app.aab"

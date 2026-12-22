@@ -10,6 +10,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -668,7 +670,10 @@ actual class IptvHttpClient private constructor(
             if (!StreamUrlResolver.isSafeHostString(cleanHost)) {
                 throw UnknownHostException("Blocked unsafe host: $cleanHost")
             }
-            val cacheKey = cleanHost.lowercase(Locale.ROOT)
+            // A playback resolver can outlive the preference that populated its cache.
+            // Isolate both positive and negative answers, including in-flight lookups.
+            val provider = if (shouldUseDoh(cleanHost)) PublicDohResolver.currentProvider() else null
+            val cacheKey = (provider?.id ?: "system") + ":" + cleanHost.lowercase(Locale.ROOT)
             val now = monotonicNowMs()
             val hit = cache[cacheKey]
             if (hit != null && hit.expiresAtMs > now && hit.addresses.isNotEmpty()) {
@@ -682,17 +687,16 @@ actual class IptvHttpClient private constructor(
                     negativeCache.remove(cacheKey, negUntil)
                 }
             }
-            val useDoh = shouldUseDoh(cleanHost)
             val raw = try {
-                if (useDoh) {
-                    resolveViaDohRequired(cleanHost)
+                if (provider != null) {
+                    resolveViaDohRequired(cleanHost, provider)
                 } else {
                     upstreamDns.lookup(cleanHost)
                 }
             } catch (e: UnknownHostException) {
                 // Bounded TTL-expiring negative cache for dead provider logo/CDN hostnames;
                 // never negative-cache IP literals and clear on connectivity change.
-                if ((!useDoh || e is DohNameNotFound) && negativeTtlMs > 0L && !isLikelyIpLiteral(cleanHost)) {
+                if ((provider == null || e is DohNameNotFound) && negativeTtlMs > 0L && !isLikelyIpLiteral(cleanHost)) {
                     if (negativeCache.size >= maxNegativeEntries) {
                         negativeCache.entries.removeIf { it.value <= now }
                         if (negativeCache.size >= maxNegativeEntries) {
@@ -774,11 +778,10 @@ actual class IptvHttpClient private constructor(
             }.getOrDefault(DohRecordResult(emptyList(), false))
         }
 
-        private fun resolveViaDohRequired(cleanHost: String): List<InetAddress> {
+        private fun resolveViaDohRequired(cleanHost: String, provider: DohProvider): List<InetAddress> {
             if (Thread.currentThread().isInterrupted) {
                 throw UnknownHostException("DoH lookup interrupted for host: $cleanHost")
             }
-            val provider = PublicDohResolver.currentProvider()
             val accept = PublicDohPolicy.acceptHeaderFor(provider)
             // Dispatch AAAA concurrently while running A inline so CallerRunsPolicy degrades safely without deadlock.
             val aaaaFuture = dohQueryExecutor.submit<DohRecordResult> {
@@ -1151,6 +1154,9 @@ actual class IptvHttpClient private constructor(
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) runCatching { call.cancel() }
+                // A cancelled socket typically surfaces as IOException. Preserve structured
+                // cancellation so the parent does not report a provider error or retry.
+                currentCoroutineContext().ensureActive()
                 throw t
             } finally {
                 unregisterOnce()

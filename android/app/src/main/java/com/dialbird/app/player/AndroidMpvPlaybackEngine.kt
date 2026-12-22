@@ -26,6 +26,7 @@ import com.dialbird.app.data.config.DoviProfile7Mode
 import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.ingest.CredentialTransportException
+import com.dialbird.app.data.playback.OriginBoundPlaybackProxy.ProxyFailureKind
 import com.dialbird.app.data.ingest.SyncRequests
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.player.api.PlaybackEngine
@@ -260,6 +261,14 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val dohRouter = MpvDohRouter()
+
+    private fun releaseDohSession(holder: MpvSlotHolder) {
+        val session = synchronized(stateLock) {
+            holder.dohSession.also { holder.dohSession = null }
+        }
+        if (session != null) cleanupScope.launch { session.close() }
+    }
     private val caBundleExporter = AndroidCaBundleExporter(
         outputFile = File(File(appContext.noBackupFilesDir ?: appContext.filesDir, "mpv"), "cacerts.pem"),
     )
@@ -500,6 +509,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         var engineConfig: PlayerEngineConfig = PlayerEngineConfig(),
         var validatedExternalSubtitles: List<com.dialbird.app.player.api.ExternalSubtitleConfig> = emptyList(),
         var activeSmbProxyUrl: String? = null,
+        @Volatile var dohSession: MpvDohRouter.Session? = null,
         var audioStage: AudioPassthroughStage = AudioPassthroughStage.IEC_CARRIER_8CH_192K,
         var bluetoothAudioActive: Boolean = false,
         var memoryTier: DeviceMemoryTier = DeviceMemoryTier.STANDARD,
@@ -607,6 +617,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         cleanupScope.launch {
             pendingHolders.forEach { it.nativeExecutor.awaitDestroy(timeoutMs = 2_000L) }
             runCatching { proxyToClose?.close() }
+            runCatching { dohRouter.close() }
             sweepOrphanTimeshiftDirs(appContext.cacheDir)
         }
     }
@@ -965,6 +976,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         val drainHandle = holder.capacityAccount?.let { ViewerTransport.beginExternalDrain(it) }
         holder.capacityAccount = null
         StreamCapacity.device.release(holder)
+        releaseDohSession(holder)
         holder.activeSmbProxyUrl?.let { proxyUrl ->
             holder.activeSmbProxyUrl = null
             revokeSmbLoopbackRoute(proxyUrl)
@@ -1037,6 +1049,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         val drainHandle = holder.capacityAccount?.let { ViewerTransport.beginExternalDrain(it) }
         holder.capacityAccount = null
         StreamCapacity.device.release(holder)
+        releaseDohSession(holder)
         holder.activeSmbProxyUrl?.let { proxyUrl ->
             holder.activeSmbProxyUrl = null
             revokeSmbLoopbackRoute(proxyUrl)
@@ -1962,22 +1975,35 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                                 holder.isPlaying = false
                                 holder.isBuffering = false
                                 holder.status = SlotPlaybackStatus.ERROR
-                                holder.errorCode = PlaybackErrorCode.UNAVAILABLE
-                                val httpCode = holder.lastObservedHttpStatus
-                                val tlsErr = holder.lastObservedTlsError
-                                val localized = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
+                                val session = holder.dohSession
+                                val failure = session?.lastFailure()
+                                val kind = failure?.proxyKind
+                                val policyBlock = kind == ProxyFailureKind.BLOCKED_BY_POLICY
+                                val transportBlock = policyBlock || kind == ProxyFailureKind.BLOCKED_HTTPS_DOWNGRADE
+                                val httpCode = if (kind == null) failure?.httpStatus ?: holder.lastObservedHttpStatus else null
+                                val errorCode = if (transportBlock) PlaybackErrorCode.TRANSPORT_BLOCKED else PlaybackErrorCode.UNAVAILABLE
+                                holder.errorCode = errorCode
+                                val localized = AppLocaleContext.wrap(appContext)
+                                val generic = localized.getString(R.string.err_channel_could_not_play)
                                 val msg = when {
-                                    httpCode != null -> "$localized (HTTP $httpCode)"
-                                    !tlsErr.isNullOrBlank() -> "$localized (TLS verification failed)"
-                                    else -> localized
+                                    policyBlock -> localized.getString(R.string.err_stream_target_blocked)
+                                    transportBlock -> localized.getString(R.string.err_provider_https_stream)
+                                    httpCode != null -> "$generic (HTTP $httpCode)"
+                                    !holder.lastObservedTlsError.isNullOrBlank() -> "$generic (TLS)"
+                                    else -> generic
                                 }
                                 holder.errorMessage = msg
                                 updateAudioFocusForActiveHolders()
                                 publishSlotState(holder)
                                 val errEvent = SlotErrorEvent(
-                                    errorCode = PlaybackErrorCode.UNAVAILABLE,
+                                    errorCode = errorCode,
                                     localizedMessage = msg,
                                     httpStatusCode = httpCode,
+                                    retryAfterHeader = failure?.retryAfter,
+                                    transportErrorMessage = if (transportBlock) "" else null,
+                                    isBlockedByNetworkPolicy = policyBlock,
+                                    isTransientTransportError = kind == ProxyFailureKind.UPSTREAM_UNREACHABLE,
+                                    emptyHttpResponse = failure == null && httpCode == null && session?.emptyHttpResponse() == true,
                                 )
                                 listeners.forEach {
                                     it.onPlaybackStatusChanged(holder.slotId, SlotPlaybackStatus.ERROR)
@@ -2501,6 +2527,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder.telemetryJob = null
         audioFocusTracker.clearTransientPause(holder.slotId)
         StreamCapacity.device.release(holder)
+        releaseDohSession(holder)
         holder.activeSmbProxyUrl?.let { proxyUrl ->
             holder.activeSmbProxyUrl = null
             revokeSmbLoopbackRoute(proxyUrl)
@@ -3193,15 +3220,56 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
                         holder.activeSmbProxyUrl?.takeIf { it != activeSmbProxyUrl }?.let(::revokeSmbLoopbackRoute)
                         holder.activeSmbProxyUrl = activeSmbProxyUrl
-                        holder.validatedExternalSubtitles = validatedSubs
+                        // Transfer ownership on IO before cancellation can discard a newly registered route.
+                        // Keep the logical URL for playback state, and give native code only the routed URL.
+                        val routed = withContext(Dispatchers.IO) {
+                            com.dialbird.app.data.config.runSuspendCatching {
+                                val session = dohRouter.register(finalRequest, validatedSubs)
+                                if (session != null) {
+                                    val adopted = synchronized(stateLock) {
+                                        if (isActive && !holder.stoppingIntentionally && !holder.isDisposedOrDestroying() &&
+                                            slotHolders[slotId] === holder && lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
+                                        ) {
+                                            holder.dohSession = session
+                                            true
+                                        } else false
+                                    }
+                                    if (!adopted) {
+                                        session.close()
+                                        throw CancellationException("Playback superseded")
+                                    }
+                                }
+                                session
+                            }
+                        }
+                        if (!isActive || holder.isDisposedOrDestroying() || holder.stoppingIntentionally ||
+                            synchronized(stateLock) {
+                                slotHolders[slotId] !== holder || !lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
+                            }
+                        ) return@launch
+                        val session = routed.getOrElse { failure ->
+                            val blocked = failure is IllegalArgumentException
+                            val msg = AppLocaleContext.wrap(appContext).getString(
+                                if (blocked) R.string.err_stream_target_blocked else R.string.err_channel_could_not_play,
+                            )
+                            failActiveHolder(
+                                holder,
+                                if (blocked) PlaybackErrorCode.TRANSPORT_BLOCKED else PlaybackErrorCode.UNAVAILABLE,
+                                msg,
+                                retryable = !blocked,
+                            )
+                            return@launch
+                        }
+                        val loadRequest = session?.request ?: finalRequest
+                        holder.validatedExternalSubtitles = session?.subtitles ?: validatedSubs
                         holder.streamUrl = logicalStreamUrl
                         val (rewrittenUrl, _) = if (skipExternalRedirectValidation) {
-                            finalRequest.url to null
+                            loadRequest.url to null
                         } else {
-                            rewritePlexDirectForMpv(finalRequest.url)
+                            rewritePlexDirectForMpv(loadRequest.url)
                         }
                         val resolvedOpts = buildRuntimeMpvOptions(
-                            request = finalRequest,
+                            request = loadRequest,
                             config = config,
                             audioAttemptStage = holder.audioStage,
                             caBundlePath = caBundlePath,
@@ -3392,6 +3460,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 holder.telemetryJob = null
                 audioFocusTracker.clearTransientPause(slotId)
                 StreamCapacity.device.release(holder)
+                releaseDohSession(holder)
                 holder.activeSmbProxyUrl?.let { proxyUrl ->
                     holder.activeSmbProxyUrl = null
                     revokeSmbLoopbackRoute(proxyUrl)

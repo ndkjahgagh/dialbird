@@ -295,8 +295,10 @@ private class AppleDnsCache(
         }
     }
 
-    private fun resolveViaDohRequired(cleanHost: String): List<ByteArray> {
-        val provider = PublicDohResolver.currentProvider()
+    fun resolveViaDohRequired(
+        cleanHost: String,
+        provider: DohProvider = PublicDohResolver.currentProvider(),
+    ): List<ByteArray> {
         val accept = PublicDohPolicy.acceptHeaderFor(provider)
         val (aResult, aaaaResult) = runBlocking {
             val aDeferred = async { queryDohRecord(provider, accept, cleanHost, "A") }
@@ -1437,6 +1439,19 @@ actual class IptvHttpClient actual constructor() {
         actual fun isDohEnabled(): Boolean = PublicDohResolver.isEnabled()
 
         actual fun currentDohProvider(): DohProvider = PublicDohResolver.currentProvider()
+
+        // Synchronous Swift bridge used only on the playback proxy's DNS queue. Swift caches
+        // by provider and network generation. Never consult the POSIX cache or fall back to it.
+        @Throws(Exception::class)
+        fun resolvePlaybackDoh(host: String, providerId: String): List<String> {
+            val provider = PublicDohResolver.currentProvider()
+            if (!PublicDohResolver.isEnabled() || provider.id != providerId ||
+                !StreamUrlResolver.isSafeHostString(host) || PublicDohPolicy.shouldBypassDoh(host)
+            ) return emptyList()
+            return sharedDns.resolveViaDohRequired(host, provider)
+                .filterNot { DialbirdIpUtils.isBlockedSpecialAddressBytes(it) || DialbirdIpUtils.isPrivateLanAddressBytes(it) }
+                .map(::formatIpLiteralForConnectUrl)
+        }
 
         actual fun hydrateDohPrefs(prefs: PreferencesStore) {
             PublicDohResolver.hydrateFromPrefs(prefs)

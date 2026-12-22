@@ -1,4 +1,4 @@
-package com.dialbird.app.windows.desktop.player
+package com.dialbird.app.data.playback
 
 import okhttp3.MediaType
 import okhttp3.OkHttpClient

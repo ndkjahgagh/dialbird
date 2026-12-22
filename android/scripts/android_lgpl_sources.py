@@ -18,10 +18,13 @@ COMPONENTS = {**INVENTORY["lgpl_components"], "libmpv-android-lgpl": {
     "upstream": RECIPE["recipe_repo"], "revision": RECIPE["recipe_commit"],
 }}
 SCRIPTS = ("scripts/rebuild-armv7-runtime.sh", "scripts/build-media3-ffmpeg-lgpl.ps1",
-           "scripts/patches/apply_ffmpeg_jni_swr_reinit.py", "scripts/android_lgpl_sources.py")
+           "scripts/publish-armv7-generation.py", "scripts/armv7-dovi.Cargo.lock",
+           "scripts/patches/apply_ffmpeg_jni_swr_reinit.py", "scripts/android_lgpl_sources.py",
+           "app/src/main/assets/licenses/ANDROID-NATIVE-INVENTORY.json",
+           "app/src/main/assets/licenses/ANDROID-NATIVE-SOURCE-OFFER.txt")
 
 
-def source_bytes(repo, revision):
+def source_bytes(repo, revision, submodules=None):
     if not repo.startswith("https://") or not re.fullmatch(r"[a-f0-9]{40}", revision):
         raise ValueError("Invalid source pin")
     with tempfile.TemporaryDirectory() as directory:
@@ -32,7 +35,36 @@ def source_bytes(repo, revision):
         commit = git("rev-parse", "FETCH_HEAD^{commit}").decode("ascii").strip()
         if commit != revision:
             raise ValueError(f"Source revision mismatch for {repo}")
+        if submodules:
+            gitlinks = {}
+            for row in git("ls-tree", "-r", commit).decode("utf-8").splitlines():
+                if row.startswith("160000 commit "):
+                    metadata, path = row.split("\t", 1)
+                    gitlinks[path] = metadata.split()[-1]
+            if gitlinks != {path: pin["revision"] for path, pin in submodules.items()}:
+                raise ValueError(f"Unexpected submodule revisions for {repo}")
         return git("archive", "--format=zip", commit)
+
+
+def component_archive(pin):
+    submodules = pin.get("submodules", {})
+    tree = source_bytes(pin.get("source_mirror", pin["upstream"]), pin["revision"], submodules)
+    if not submodules:
+        return tree
+    # git archive leaves gitlink directories empty. The Android recipe builds
+    # libplacebo with --recurse-submodules, so include each pinned checkout.
+    merged = io.BytesIO(tree)
+    with ZipFile(merged, "a") as out:
+        for path, module in submodules.items():
+            content = source_bytes(module["upstream"], module["revision"])
+            with ZipFile(io.BytesIO(content)) as dependency:
+                if dependency.comment.decode("ascii") != module["revision"]:
+                    raise ValueError(f"Submodule revision mismatch at {path}")
+                for item in dependency.infolist():
+                    data = dependency.read(item)
+                    item.filename = f"{path}/{item.filename}"
+                    out.writestr(item, data)
+    return merged.getvalue()
 
 
 def build(archive):
@@ -41,7 +73,7 @@ def build(archive):
         for script in SCRIPTS:
             output.write(ANDROID / script, script)
         for name, pin in COMPONENTS.items():
-            output.writestr(f"sources/{name}.zip", source_bytes(pin.get("source_mirror", pin["upstream"]), pin["revision"]))
+            output.writestr(f"sources/{name}.zip", component_archive(pin))
 
 
 def offer(archive, version):
@@ -59,6 +91,9 @@ def offer(archive, version):
                 revision = pin["revision"]
                 if tree.comment.decode("ascii") != revision:
                     raise ValueError(f"Wrong revision for {name}")
+                for path in pin.get("submodules", {}):
+                    if not any(f.filename.startswith(path + "/") and f.file_size > 0 for f in tree.infolist()):
+                        raise ValueError(f"Missing submodule {path} for {name}")
                 if not any(file.endswith((".c", ".cpp", ".sh", ".py", ".kt")) for file in tree.namelist()):
                     raise ValueError(f"No source files for {name}")
     url = f"{INVENTORY['release_channel_url']}/download/v{version}/{filename}"

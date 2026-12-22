@@ -196,6 +196,13 @@ enum AppleStreamSecurity {
         return filtered
     }
 
+    // A sidecar has its own route. Never make a different host the trusted
+    // origin for credentials supplied with the main stream.
+    static func subtitleHeaders(_ headers: [String: String], main: URL?, subtitle: URL) -> [String: String] {
+        guard let main, isSameOrigin(main, subtitle) else { return nonSensitiveHeaders(from: headers) }
+        return headers
+    }
+
     static func isLoopbackOrMetadataHost(_ host: String) -> Bool {
         AppleNetworkAddressPolicy.isLoopbackOrMetadataHost(host)
     }
@@ -1464,9 +1471,27 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         return AppleStreamSecurity.hasSensitiveOrCustomAuthHeaders(headers, customAuthHeaderNames: customAuthHeaderNames)
     }
 
+    // Even a public IP literal can serve an HLS playlist that references hostnames.
+    // Keep LAN-authorized sources on their existing resolver, including split DNS.
+    static func shouldProxyForPlayback(
+        url: URL, headers: [String: String], allowPrivateLan: Bool,
+        dohEnabled: Bool = IptvHttpClient.Companion.shared.isDohEnabled()
+    ) -> Bool {
+        if shouldProxy(url: url, headers: headers) { return true }
+        guard dohEnabled, !allowPrivateLan,
+              let origin = AppleStreamSecurity.NormalizedOrigin(url: url) else { return false }
+        return !AppleNetworkAddressPolicy.isPrivateOrLanHost(origin.host)
+            && !StreamUrlResolver.shared.isPrivateLanHostString(rawHost: origin.host)
+    }
+
     // The iOS/tvOS libmpv build has no system CA store. Validate HTTPS with URLSession.
-    static func shouldProxyForMpv(url: URL, headers: [String: String]) -> Bool {
-        url.scheme?.lowercased() == "https" || shouldProxy(url: url, headers: headers)
+    static func shouldProxyForMpv(
+        url: URL, headers: [String: String], allowPrivateLan: Bool = false,
+        dohEnabled: Bool = IptvHttpClient.Companion.shared.isDohEnabled()
+    ) -> Bool {
+        url.scheme?.lowercased() == "https" || shouldProxyForPlayback(
+            url: url, headers: headers, allowPrivateLan: allowPrivateLan, dohEnabled: dohEnabled
+        )
     }
 
     static func isDashManifest(contentType: String, url: URL) -> Bool {
@@ -2244,7 +2269,13 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
             }
             guard !self.delegate.isStreamCancelled(state) else { return }
             let resolvedIps: [String]
-            switch AppleNetworkAddressPolicy.resolveUpstream(host: origin.host, allowPrivateLan: allowPrivateForHop) {
+            // Each redirect, playlist child and subtitle request is pinned independently.
+            // A LAN-origin route may contain split-DNS names even after a redirect.
+            let useDoh = !state.policy.initialTargetIsLan && IptvHttpClient.Companion.shared.isDohEnabled()
+            let providerId = useDoh ? IptvHttpClient.Companion.shared.currentDohProvider().id : nil
+            switch AppleNetworkAddressPolicy.resolveUpstream(
+                host: origin.host, allowPrivateLan: allowPrivateForHop, dohProviderId: providerId
+            ) {
             case .approved(let ips): resolvedIps = ips
             case .dnsFailure:
                 self.delegate.cancelStream(state)

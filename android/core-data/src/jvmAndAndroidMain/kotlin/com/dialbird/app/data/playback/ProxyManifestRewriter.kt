@@ -1,4 +1,4 @@
-package com.dialbird.app.windows.desktop.player
+package com.dialbird.app.data.playback
 
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.net.ParsedHttpUrl
@@ -8,15 +8,19 @@ import org.w3c.dom.Attr
 import org.w3c.dom.Document
 import org.w3c.dom.Element
 import org.w3c.dom.Node
-import java.io.ByteArrayInputStream
+import org.xml.sax.InputSource
+import org.xml.sax.SAXException
+import java.io.StringReader
 import java.io.IOException
 import java.io.StringWriter
-import java.nio.charset.StandardCharsets
 import java.util.Locale
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.parsers.ParserConfigurationException
 import javax.xml.transform.OutputKeys
 import javax.xml.transform.TransformerFactory
+import javax.xml.transform.TransformerConfigurationException
+import javax.xml.transform.TransformerException
 import javax.xml.transform.dom.DOMSource
 import javax.xml.transform.stream.StreamResult
 
@@ -213,18 +217,35 @@ internal class ProxyManifestRewriter(
     ): String? {
         val cleanXml = manifestText.trimStart('\uFEFF')
         if (!looksLikeDashMpdBody(cleanXml)) return null
+        // Parse exactly the characters checked here, even when the XML declaration names
+        // another encoding. Android does not implement the Xerces-specific feature flags.
+        if ('\u0000' in cleanXml || cleanXml.contains("<!DOCTYPE", ignoreCase = true) ||
+            cleanXml.contains("<!ENTITY", ignoreCase = true)) return null
         val doc: Document = try {
             val dbf = DocumentBuilderFactory.newInstance().apply {
-                setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
-                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-                setFeature("http://xml.org/sax/features/external-general-entities", false)
-                setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-                setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
-                isXIncludeAware = false
+                fun secureFeature(name: String, enabled: Boolean) {
+                    try {
+                        setFeature(name, enabled)
+                    } catch (_: ParserConfigurationException) {
+                        // The unconditional DTD check and rejecting resolver remain in force.
+                    }
+                }
+                secureFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+                secureFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                secureFeature("http://xml.org/sax/features/external-general-entities", false)
+                secureFeature("http://xml.org/sax/features/external-parameter-entities", false)
+                secureFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
+                try {
+                    isXIncludeAware = false
+                } catch (_: UnsupportedOperationException) {
+                    // Older JAXP factories do not implement XInclude at all.
+                }
                 isExpandEntityReferences = false
                 isNamespaceAware = true
             }
-            dbf.newDocumentBuilder().parse(ByteArrayInputStream(cleanXml.toByteArray(StandardCharsets.UTF_8)))
+            dbf.newDocumentBuilder().apply {
+                setEntityResolver { _, _ -> throw SAXException("External DASH entities are forbidden") }
+            }.parse(InputSource(StringReader(cleanXml)))
         } catch (_: Throwable) {
             return null
         }
@@ -241,9 +262,14 @@ internal class ProxyManifestRewriter(
 
         return try {
             val tf = TransformerFactory.newInstance().apply {
-                setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
-                runCatching { setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "") }
-                runCatching { setAttribute(XMLConstants.ACCESS_EXTERNAL_STYLESHEET, "") }
+                try {
+                    setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+                } catch (_: TransformerConfigurationException) {
+                    // Identity transform of an already checked DOM, with no stylesheet.
+                }
+                setURIResolver { _, _ -> throw TransformerException("External DASH resources are forbidden") }
+                runCatching { setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "") }
+                runCatching { setAttribute("http://javax.xml.XMLConstants/property/accessExternalStylesheet", "") }
             }
             val transformer = tf.newTransformer().apply {
                 setOutputProperty(OutputKeys.ENCODING, "UTF-8")

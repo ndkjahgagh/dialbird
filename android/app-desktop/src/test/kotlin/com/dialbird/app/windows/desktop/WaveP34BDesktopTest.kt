@@ -3,13 +3,12 @@ package com.dialbird.app.windows.desktop
 import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.CaptionStylePrefs
+import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexSmbPathMapping
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SmbDvrSecretStore
-import com.dialbird.app.data.config.InMemoryPreferencesStore
-import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.plex.PlexEndpointRacer
 import com.dialbird.app.windows.desktop.player.Bt2408WhiteLevelMetadata
@@ -19,13 +18,9 @@ import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.app.windows.desktop.player.MpvHdrMetadataExtractor
 import com.dialbird.app.windows.desktop.player.MpvRenderPipeline
 import com.dialbird.app.windows.desktop.player.MpvSlotSecurity
-import com.dialbird.app.windows.desktop.player.OriginBoundPlaybackProxy
-import com.dialbird.app.windows.desktop.player.ProxyManifestRewriter
 import com.dialbird.app.windows.desktop.player.WindowsDisplayHdrBackend
 import com.dialbird.app.windows.desktop.player.WindowsDisplayHdrController
 import com.dialbird.app.windows.desktop.player.WindowsSavedRecordingPlayer
-import okhttp3.Cookie
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.io.File
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
@@ -36,82 +31,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WaveP34BDesktopTest {
-
-    @Test
-    fun dashSharedTemplateUsesEachRepresentationBase() {
-        val session = OriginBoundPlaybackProxy.ProxySession(
-            sessionId = "s1", allowedOrigin = OriginBoundPlaybackProxy.OriginKey.fromUrl("https://media.example.com/")!!,
-            userAgent = "Test", headers = emptyMap(), allowPrivateLan = false, allowLoopback = false,
-        )
-        val rewrite = ProxyManifestRewriter(
-            buildQueryFetchUrl = { _, url, _ -> "proxy:$url" },
-            buildDashTemplateFetchUrl = { _, base, suffix, _ -> "proxy:$base$suffix" },
-            onManifestTarget = { _, _ -> },
-        )
-        val manifest = """<MPD><Period><AdaptationSet>
-            <SegmentTemplate media="seg-${'$'}Number${'$'}.m4s" initialization="start.mp4" duration="1"/>
-            <Representation id="a"><BaseURL>low/</BaseURL></Representation>
-            <Representation id="b"><BaseURL>high/</BaseURL></Representation>
-        </AdaptationSet></Period></MPD>"""
-        val result = requireNotNull(rewrite.rewriteDashManifestForProxy(
-            manifest, "https://media.example.com/video/index.mpd".toParsedHttpUrlOrNull()!!, session,
-        ))
-        for (dir in listOf("low", "high")) {
-            assertTrue(result.contains("/video/$dir/seg-"))
-            assertTrue(result.contains("/video/$dir/start.mp4"))
-        }
-    }
-
-    @Test
-    fun m03_plsRewrittenAndBlockedMpvPlaylistsDetected() {
-        val session = OriginBoundPlaybackProxy.ProxySession(
-            sessionId = "s1",
-            allowedOrigin = OriginBoundPlaybackProxy.OriginKey.fromUrl("http://radio.example.com:80/")!!,
-            userAgent = "Dialbird/Test",
-            headers = emptyMap(),
-            allowPrivateLan = false,
-            allowLoopback = false,
-        )
-        val rewriter = ProxyManifestRewriter(
-            buildQueryFetchUrl = { sid, url, _ -> "http://127.0.0.1:9999/tok/fetch?s=$sid&u=$url" },
-            buildDashTemplateFetchUrl = { _, _, _, _ -> error("unused") },
-            onManifestTarget = { _, _ -> },
-        )
-        val pls = """
-            [playlist]
-            File1=http://radio.example.com/live.mp3
-            File2=http://192.168.1.1/admin
-            Title1=Good Radio
-            NumberOfEntries=2
-        """.trimIndent()
-        val rewritten = rewriter.rewritePlsPlaylistForProxy(
-            manifestText = pls,
-            playlistBaseUrl = "http://radio.example.com/stream.pls".toParsedHttpUrlOrNull()!!,
-            session = session,
-        )
-        assertNotNull(rewritten)
-        val out = rewritten!!
-        assertTrue("http://127.0.0.1:9999/tok/fetch?s=s1&u=http://radio.example.com/live.mp3" in out)
-        assertFalse("192.168.1.1" in out)
-        assertTrue("NumberOfEntries=1" in out)
-
-        assertTrue(ProxyManifestRewriter.looksLikeBlockedMpvPlaylistText("[reference]\nRef1=http://192.168.1.1/x"))
-        assertTrue(ProxyManifestRewriter.looksLikeBlockedMpvPlaylistText("[InternetShortcut]\nURL=http://192.168.1.1/x"))
-        assertTrue(ProxyManifestRewriter.looksLikeBlockedMpvPlaylistText("# mpv EDL v0\nhttp://192.168.1.1/x"))
-        assertTrue(
-            ProxyManifestRewriter.looksLikeHeaderlessPlaylistText(
-                "http://192.168.1.1/stream\n".toByteArray(),
-                "http://192.168.1.1/stream\n",
-            ),
-        )
-        assertFalse(
-            ProxyManifestRewriter.looksLikeHeaderlessPlaylistText(
-                byteArrayOf(0x47, 0x40, 0x00, 0x10),
-                "G@\u0000\u0010",
-            ),
-        )
-    }
-
     @Test
     fun m101_plexSmbUriPercentEncodesHashQuestionAndAllowsDoubleDotInsideName() {
         val cfg = PlexConfig(
@@ -237,16 +156,6 @@ class WaveP34BDesktopTest {
         LibMpvNative.ensureLoopbackNoProxy(envGetter = env::get, envSetter = { k, v -> writes[k] = v })
         assertEquals("localhost,127.0.0.1,::1", writes["no_proxy"])
     }
-
-    @Test
-    fun m226_mergeCookieHeadersPreservesConfiguredAndAppendsSessionCookies() {
-        val url = "https://cdn.example.com/live/master.m3u8".toHttpUrl()
-        val c1 = Cookie.parse(url, "hdntl=fromJar; Path=/live; Secure")!!
-        val c2 = Cookie.parse(url, "sid=overrideAttempt; Path=/live; Secure")!!
-        val merged = OriginBoundPlaybackProxy.mergeCookieHeaders("sid=configured; foo=bar", listOf(c1, c2))
-        assertEquals("sid=configured; foo=bar; hdntl=fromJar", merged)
-    }
-
     @Test
     fun m248_computeRenderTargetSizeHonorsPerSlotMultiViewCap() {
         val (heroW, heroH) = MpvRenderPipeline.computeRenderTargetSize(

@@ -1,29 +1,26 @@
 package com.dialbird.app.windows.desktop.player
 
-import com.dialbird.app.data.ingest.CredentialTransportException
-import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import com.dialbird.app.player.PlaybackErrorCode
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import org.junit.After
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
-import org.junit.Before
-import org.junit.Test
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
 
 /**
  * v3.4.3 regressions for the Desktop offscreen video surfaces and the libmpv origin-bound proxy:
@@ -146,72 +143,6 @@ class V343DesktopProxySurfacesTest {
         val (sw, sh) = LibMpvPlaybackEngine.computeRenderTargetSize(1280, 720, 720, 576, isMultiView = false)
         assertTrue(abs(sw.toFloat() / sh - 1.25f) < 0.02f)
     }
-
-    // ---------------------------------------------------------------- D-53
-
-    @Test
-    fun stalledProgressiveStreamsDoNotStarveNewRequestsAndAreCancelledOnUnregister() {
-        val stallRelease = CountDownLatch(1)
-        val stalledStarted = AtomicInteger(0)
-        Upstream { path, sock ->
-            if (path.startsWith("/stall")) {
-                val out = sock.getOutputStream()
-                out.write("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n".toByteArray())
-                out.write(ByteArray(8 * 1024) { 0x47 })
-                out.flush()
-                stalledStarted.incrementAndGet()
-                stallRelease.await(20, TimeUnit.SECONDS)
-            } else {
-                respond(sock, 200, "Content-Type: video/mp2t\r\n", "FAST")
-            }
-        }.use { upstream ->
-            try {
-                assertTrue(proxy.maxWorkerThreads >= 32)
-                val stallUrl = register("http://127.0.0.1:${upstream.port}/stall")
-                val stalledCount = 20 // more than the old 16 core workers
-                val readers = Executors.newFixedThreadPool(stalledCount)
-                val sockets = CopyOnWriteArrayList<Socket>()
-                repeat(stalledCount) {
-                    readers.execute {
-                        runCatching {
-                            val u = stallUrl.toParsedHttpUrlOrNull()!!
-                            val s = Socket("127.0.0.1", u.port)
-                            sockets.add(s)
-                            val path = stallUrl.substringAfter("127.0.0.1:${u.port}")
-                            s.getOutputStream().write("GET $path HTTP/1.1\r\nHost: x\r\n\r\n".toByteArray())
-                            s.getOutputStream().flush()
-                            s.getInputStream().read(ByteArray(1024))
-                        }
-                    }
-                }
-                val deadline = System.currentTimeMillis() + 10_000
-                while (stalledStarted.get() < stalledCount && System.currentTimeMillis() < deadline) Thread.sleep(25)
-                assertEquals(stalledCount, stalledStarted.get())
-                assertEquals(stalledCount, proxy.activeCallCount(stallUrl))
-
-                // A new open must be served immediately instead of queueing behind the stalled workers.
-                val fastUrl = register("http://127.0.0.1:${upstream.port}/fast")
-                val t0 = System.nanoTime()
-                client.newCall(Request.Builder().url(fastUrl).build()).execute().use { resp ->
-                    assertEquals(200, resp.code)
-                    assertEquals("FAST", resp.body!!.string())
-                }
-                assertTrue("fast request took too long", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0) < 3_000)
-
-                // Closing the session cancels its in-flight upstream calls and frees the workers.
-                proxy.unregisterSession(stallUrl)
-                assertEquals(0, proxy.activeCallCount(stallUrl))
-                val freeDeadline = System.currentTimeMillis() + 5_000
-                while (proxy.activeWorkerCount > 0 && System.currentTimeMillis() < freeDeadline) Thread.sleep(25)
-                assertEquals("stalled workers must be released after unregister", 0, proxy.activeWorkerCount)
-                sockets.forEach { runCatching { it.close() } }
-                readers.shutdownNow()
-            } finally {
-                stallRelease.countDown()
-            }
-        }
-    }
-
     // ---------------------------------------------------------------- D-54
 
     @Test
@@ -299,7 +230,7 @@ class V343DesktopProxySurfacesTest {
     }
 
     @Test
-    fun failureAttributionAndRetryAfterSanitising() {
+    fun failureAttribution() {
         // No proxy record: the mpv log status is used as-is.
         assertEquals(404, attributeProxiedPlaybackError(404, null).httpStatusCode)
         // A different status in the log belongs to another response; do not override it.
@@ -318,26 +249,6 @@ class V343DesktopProxySurfacesTest {
             503,
             attributeProxiedPlaybackError(null, OriginBoundPlaybackProxy.SessionFailure(null, 503, "30")).httpStatusCode,
         )
-
-        assertEquals(
-            OriginBoundPlaybackProxy.ProxyFailureKind.BLOCKED_HTTPS_DOWNGRADE,
-            OriginBoundPlaybackProxy.classifyUpstreamCallFailure(IOException("wrap", CredentialTransportException(true))),
-        )
-        assertEquals(
-            OriginBoundPlaybackProxy.ProxyFailureKind.BLOCKED_BY_POLICY,
-            OriginBoundPlaybackProxy.classifyUpstreamCallFailure(IOException("Blocked public-origin socket connection to private LAN IP")),
-        )
-        assertEquals(
-            OriginBoundPlaybackProxy.ProxyFailureKind.UPSTREAM_UNREACHABLE,
-            OriginBoundPlaybackProxy.classifyUpstreamCallFailure(java.net.ConnectException("Connection refused")),
-        )
-
-        assertEquals("120", OriginBoundPlaybackProxy.sanitizeRetryAfter(" 120 "))
-        assertEquals("Wed, 21 Oct 2026 07:28:00 GMT", OriginBoundPlaybackProxy.sanitizeRetryAfter("Wed, 21 Oct 2026 07:28:00 GMT"))
-        assertNull(OriginBoundPlaybackProxy.sanitizeRetryAfter("120\r\nSet-Cookie: x=y"))
-        assertNull(OriginBoundPlaybackProxy.sanitizeRetryAfter("<script>"))
-        assertNull(OriginBoundPlaybackProxy.sanitizeRetryAfter("9".repeat(100)))
-        assertNull(OriginBoundPlaybackProxy.sanitizeRetryAfter(null))
     }
 
     // ---------------------------------------------------------------- D-56
@@ -404,52 +315,5 @@ class V343DesktopProxySurfacesTest {
                 assertEquals("application/octet-stream", resp.header("Content-Type"))
             }
         }
-    }
-
-    @Test
-    fun droppedPlaylistUrisAlsoDropTheirEntryTags() {
-        val base = "http://192.168.1.50:8080/live/index.m3u8".toParsedHttpUrlOrNull()!!
-        val session = OriginBoundPlaybackProxy.ProxySession(
-            sessionId = "s-extinf",
-            allowedOrigin = OriginBoundPlaybackProxy.OriginKey.from(base),
-            userAgent = "DialbirdTest/3.4.3",
-            headers = emptyMap(),
-            allowPrivateLan = true,
-            allowLoopback = false,
-        )
-        val media = """
-            #EXTM3U
-            #EXT-X-TARGETDURATION:4
-            #EXT-X-KEY:METHOD=NONE
-            #EXTINF:4.0,
-            seg1.ts
-            #EXTINF:4.0,
-            #EXT-X-BYTERANGE:1000@0
-            file:///etc/passwd
-            #EXTINF:5.0,
-            seg3.ts
-        """.trimIndent()
-        val out = proxy.rewriteHlsPlaylistForProxy(media, base, session).lines()
-        assertEquals(2, out.count { it.startsWith("#EXTINF") })
-        assertFalse(out.any { it.startsWith("#EXT-X-BYTERANGE") })
-        assertTrue("non-entry tags are kept", out.contains("#EXT-X-KEY:METHOD=NONE"))
-        // Every remaining #EXTINF is immediately followed by its own (proxied) URI.
-        out.forEachIndexed { i, line ->
-            if (line.startsWith("#EXTINF")) assertTrue(out[i + 1].startsWith("http://127.0.0.1:"))
-        }
-        assertTrue(out.last().startsWith("http://127.0.0.1:"))
-        assertNotNull(out.firstOrNull { it == "#EXTINF:5.0," })
-
-        val master = """
-            #EXTM3U
-            #EXT-X-STREAM-INF:BANDWIDTH=1000
-            lua:os.execute("id")
-            #EXT-X-STREAM-INF:BANDWIDTH=2000
-            hi/index.m3u8
-        """.trimIndent()
-        val masterOut = proxy.rewriteHlsPlaylistForProxy(master, base, session).lines()
-        assertEquals(listOf("#EXT-X-STREAM-INF:BANDWIDTH=2000"), masterOut.filter { it.startsWith("#EXT-X-STREAM-INF") })
-        assertTrue(OriginBoundPlaybackProxy.looksLikeHlsPlaylistText("﻿  \r\n#EXTM3U\n"))
-        assertFalse(OriginBoundPlaybackProxy.looksLikeHlsPlaylistText("<MPD>"))
     }
 }

@@ -11,7 +11,7 @@ import com.dialbird.app.player.AfrMode
 import com.dialbird.app.player.AfrScope
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
-import com.dialbird.app.windows.desktop.player.OriginBoundPlaybackProxy
+import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import com.sun.jna.Memory
 import com.sun.jna.platform.win32.WinUser
 import com.sun.net.httpserver.HttpServer

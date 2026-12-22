@@ -1167,14 +1167,8 @@ internal object LibMpvNative {
         return out
     }
 
-    internal fun stripCrlfAndControl(raw: String): String {
-        val sb = StringBuilder(raw.length)
-        for (ch in raw) {
-            if (ch == '\r' || ch == '\n' || ch.code < 0x20 || ch.code == 0x7F) continue
-            sb.append(ch)
-        }
-        return sb.toString()
-    }
+    internal fun stripCrlfAndControl(raw: String): String =
+        com.dialbird.app.data.playback.stripPlaybackHeaderControls(raw)
 
     fun command(mpv: Pointer, vararg args: String): Int =
         api.mpv_command(mpv, StringArray(args, "UTF-8"))

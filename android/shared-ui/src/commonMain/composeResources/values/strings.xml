@@ -2160,7 +2160,7 @@
     <string name="settings_watched_threshold_title">Watched Completion Threshold</string>
     <string name="settings_watched_threshold_subtitle">Percentage watched before automatically marking titles complete</string>
     <string name="settings_doh_title">Public DNS-over-HTTPS (DoH)</string>
-    <string name="settings_doh_subtitle">Encrypt public DNS queries. LAN, Plex, local NAS and native libmpv playback use system DNS.</string>
+    <string name="settings_doh_subtitle">Encrypt public DNS queries, including HTTP and HTTPS playback. Local network and Plex Direct addresses keep using their usual resolver.</string>
     <string name="settings_doh_provider_label">DoH Provider</string>
     <string name="settings_speed_test_title">Network Speed Test &amp; 30s Diagnostics</string>
     <string name="settings_speed_test_run">Run Speed Test</string>

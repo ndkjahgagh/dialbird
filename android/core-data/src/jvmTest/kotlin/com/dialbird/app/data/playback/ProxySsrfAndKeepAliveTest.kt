@@ -1,6 +1,8 @@
-package com.dialbird.app.windows.desktop.player
+package com.dialbird.app.data.playback
 
+import com.dialbird.app.data.ingest.DohProvider
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.PublicDohResolver
 import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -152,6 +154,52 @@ class ProxySsrfAndKeepAliveTest {
 
     private fun extractProxiedUrls(text: String): List<String> =
         Regex("""http://127\.0\.0\.1:\d+/[^\s"<>]+""").findAll(text).map { it.value }.toList()
+
+    @Test
+    fun enablingDohBypassesCachedSystemDnsAndKeepsCookiesPrivateToOneSession() {
+        val previousEnabled = PublicDohResolver.isEnabled()
+        val previousProvider = PublicDohResolver.currentProvider()
+        val systemCalls = AtomicInteger()
+        val dohCalls = AtomicInteger()
+        val host = "stream.example.com"
+        val dns = ProxyTrustStore.createGuardedDns(
+            upstreamDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    systemCalls.incrementAndGet()
+                    throw UnknownHostException(hostname)
+                }
+            },
+            dohExecutor = {
+                dohCalls.incrementAndGet()
+                """{"Status":0,"Answer":[{"name":"$host","type":1,"TTL":60,"data":"93.184.216.34"}]}""".toByteArray()
+            },
+        )
+        val recorded = CopyOnWriteArrayList<Request>()
+        val upstream = mockUpstreamClient(dns, recorded) { req ->
+            fakeResponse(req, 200, "video/mp2t", "MEDIA", mapOf("Set-Cookie" to "session=first; Secure; Path=/"))
+        }
+        try {
+            PublicDohResolver.configure(false, DohProvider.CLOUDFLARE.id)
+            assertTrue(runCatching { dns.lookup(host) }.exceptionOrNull() is UnknownHostException)
+            PublicDohResolver.configure(true, DohProvider.CLOUDFLARE.id)
+            OriginBoundPlaybackProxy(upstream).use { proxy ->
+                fun register() = proxy.registerSession("https://$host/live.ts", "Playback test", emptyMap(), false)
+                val first = register()
+                val second = register()
+                assertEquals(200, httpGet(first).first)
+                assertEquals(200, httpGet(first).first)
+                assertEquals(200, httpGet(second).first)
+                assertEquals(listOf(null, "session=first", null), recorded.map { it.header("Cookie") })
+                assertEquals(1, systemCalls.get())
+                assertTrue(dohCalls.get() > 0)
+                proxy.unregisterSession(first)
+                assertEquals(404, httpGet(first).first)
+                assertEquals(3, recorded.size)
+            }
+        } finally {
+            PublicDohResolver.configure(previousEnabled, previousProvider.id)
+        }
+    }
 
     // ---------------------------------------------------------------- VP0-04: Split-horizon LAN
 

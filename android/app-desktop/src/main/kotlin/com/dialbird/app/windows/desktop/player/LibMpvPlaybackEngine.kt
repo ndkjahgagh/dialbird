@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.desktop.player
 
+import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import com.dialbird.app.data.config.CaptionStylePrefs
 import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.PlexConfig
@@ -1930,7 +1931,7 @@ class LibMpvPlaybackEngine(
                     )
                 val scheme = loadTargetUrl.trim().substringBefore("://", "").lowercase(Locale.ROOT)
                 // H43: Clear stale negative DNS cache before resolving/opening a stream so recovery after a brief drop is immediate.
-                ProxyTrustStore.guardedDns.clearNegativeCache()
+                OriginBoundPlaybackProxy.guardedDns.clearNegativeCache()
                 if (pendingSmbProxyTarget == null && scheme in MpvSlotSecurity.NATIVE_NETWORK_SCHEMES) {
                     val resolution = withContext(Dispatchers.IO) {
                         MpvSlotSecurity.resolveAndPinNativeNetworkTarget(loadTargetUrl, resolvedReq.allowPrivateLan)
