@@ -93,6 +93,8 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @uncheck
 
     // MARK: - VodDownloadPlatformHost
 
+    var transferRegistry: VodTransferRegistry? { nil }
+
     func downloadsDirPath() -> String? {
         ensureDirectoryExists()
         return downloadsDirectoryURL.path
