@@ -206,6 +206,8 @@ class CorePlayerApiCommonTest {
 
     @Test
     fun recoveryPolicyAndClipboardFormatterClassifyAndRedactSecrets() {
+        val unsupported = PlaybackRecoveryPolicy.classifyFailure(PlaybackErrorCode.UNSUPPORTED, null, false)
+        assertEquals(PlaybackRecoveryHint.NONE, PlaybackRecoveryPolicy.resolveRecoveryHint(unsupported, null))
         val cat = PlaybackRecoveryPolicy.classifyFailure(
             errorCode = PlaybackErrorCode.UNAVAILABLE,
             httpStatusCode = 403,

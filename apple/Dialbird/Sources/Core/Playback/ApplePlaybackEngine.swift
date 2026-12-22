@@ -104,7 +104,7 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         }
     }
 
-    var unsupportedDrmMessage: (() -> String)?
+    var playbackMessage: (String) -> String = { AppleStringsBridge().string(forKey: $0) }
     var externalHandoffAllowed: (() -> Bool)?
 
     func allowsAirPlayVideo(slotId: Int32) -> Bool {
@@ -788,7 +788,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         if resolved.drmConfig != nil {
             teardownBackends(syncMain: false)
             guard isCurrentGeneration(gen) else { return }
-            engine?.emitUnsupportedDrm(slotId: slotId, message: engine?.unsupportedDrmMessage?() ?? "Unsupported DRM")
+            if let engine { engine.emitUnsupportedDrm(slotId: slotId, message: engine.playbackMessage("err_drm_unsupported")) }
             return
         }
         engine?.notifyPoolChanged()
@@ -860,9 +860,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             engine?.emitSlotError(
                 slotId: slotId,
                 errorCode: blockedByScheme ? .transportBlocked : .unavailable,
-                localizedMessage: blockedByScheme ? "Blocked unsupported stream URL scheme" : "Empty or invalid stream URL",
+                localizedMessage: engine?.playbackMessage("apple_invalid_stream_url"),
                 httpStatusCode: nil,
-                transportErrorMessage: blockedByScheme ? "Blocked unsupported stream URL scheme" : "Invalid stream URL",
+                transportErrorMessage: engine?.playbackMessage("apple_invalid_stream_url"),
                 isBehindLiveWindow: false,
                 isUnrecognizedFormat: true,
                 isAudioDecoderError: false,

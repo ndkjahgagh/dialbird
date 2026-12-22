@@ -252,33 +252,72 @@ class RecordingService : Service() {
         }
     }
 
-    private suspend fun runRecording(id: String, task: Task, hasBridge: Boolean, adjacentStart: Long?) {
-        val db = DialbirdDatabase.getInstance(this)
-        val dao = db.recordingDao()
-        var record: Recording? = null
-        var claimed = false
-        var disabled = false
-        var detail = ""
-        var detailCode: String? = null
-        var incomplete = false
-        var storageFallback = false
-        var fallbackMessage = ""
-        val activeSafUri = AtomicReference<String?>(null)
-        val activeSmbPath = AtomicReference<String?>(null)
-        val activeSmbTargetId = AtomicReference<String?>(null)
-        val clearedSmbPathOnFallback = AtomicReference<String?>(null)
-        val clearedSafUriOnFallback = AtomicReference<String?>(null)
-        val activeIndexPublishJob = AtomicReference<Job?>(null)
-        val fallbackCleanupJob = AtomicReference<Job?>(null)
-        val fellBackToInternal = AtomicBoolean(false)
-        val externalBytesAtFallback = AtomicLong(0L)
-        val latestAdMarkersJson = AtomicReference<String?>(null)
-        val failoverCountRef = AtomicInteger(0)
-        val activeQuotaRef = AtomicReference<ProviderQuota?>(null)
-        var smbConfigSnapshot = com.dialbird.app.data.config.SmbDvrConfig()
-        var smbTargetIdSnapshot: String? = null
-        var wake: PowerManager.WakeLock? = null
-        try {
+    private suspend fun runRecording(id: String, task: Task, hasBridge: Boolean, adjacentStart: Long?) =
+        RecordingRun(id, task).execute(hasBridge, adjacentStart)
+
+    private class Admission(
+        val item: Recording,
+        val store: CredentialStore,
+        val sources: List<com.dialbird.app.data.db.PlaylistSourceEntity>,
+        val provider: RecordingProvider,
+    )
+
+    private class RequestPlan(
+        val primary: com.dialbird.app.data.config.ResolvedPlaybackRequest,
+        val backup: () -> com.dialbird.app.data.config.ResolvedPlaybackRequest?,
+    )
+
+    /** Each capture owns its resources until terminal persistence and wake-lock release. */
+    private inner class RecordingRun(private val id: String, private val task: Task) {
+        private val db = DialbirdDatabase.getInstance(this@RecordingService)
+        private val dao = db.recordingDao()
+        private var record: Recording? = null
+        private var claimed = false
+        private var disabled = false
+        private var detail = ""
+        private var detailCode: String? = null
+        private var incomplete = false
+        private var storageFallback = false
+        private var fallbackMessage = ""
+        private val activeSafUri = AtomicReference<String?>(null)
+        private val activeSmbPath = AtomicReference<String?>(null)
+        private val activeSmbTargetId = AtomicReference<String?>(null)
+        private val clearedSmbPathOnFallback = AtomicReference<String?>(null)
+        private val clearedSafUriOnFallback = AtomicReference<String?>(null)
+        private val activeIndexPublishJob = AtomicReference<Job?>(null)
+        private val fallbackCleanupJob = AtomicReference<Job?>(null)
+        private val fellBackToInternal = AtomicBoolean(false)
+        private val externalBytesAtFallback = AtomicLong(0L)
+        private val latestAdMarkersJson = AtomicReference<String?>(null)
+        private val failoverCountRef = AtomicInteger(0)
+        private val activeQuotaRef = AtomicReference<ProviderQuota?>(null)
+        private var smbConfigSnapshot = com.dialbird.app.data.config.SmbDvrConfig()
+        private var smbTargetIdSnapshot: String? = null
+        private var wake: PowerManager.WakeLock? = null
+        private var startedLate = false
+        private var resumedAfterRestart = false
+        private var preservePriorAdMarkers = false
+
+        suspend fun execute(hasBridge: Boolean, adjacentStart: Long?) {
+            try {
+                val admission = admit(hasBridge, adjacentStart) ?: return
+                val plan = planRequests(admission)
+                capture(admission.item, admission.store, plan)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!task.stopped && (record?.endMs ?: 0L) > System.currentTimeMillis()) {
+                    val (msg, code) = recordingFailure(this@RecordingService, e)
+                    detail = msg
+                    detailCode = detailCode ?: code
+                    incomplete = true
+                }
+            } finally {
+                finishRecording()
+            }
+        }
+
+        private suspend fun admit(hasBridge: Boolean, adjacentStart: Long?): Admission? {
             // M167: Acquire provisional wakelock immediately at the top of runRecording and hand off
             // from RecordingScheduler's bridging wakelock before any IO or DB work runs.
             wake = runCatching {
@@ -296,23 +335,23 @@ class RecordingService : Service() {
                 PublicDohResolver.hydrateFromPrefs(prefStore)
                 cachedParentalRestricted = runSuspendCatching { externalPolicy().mutationRestricted }.getOrDefault(true)
             }
-            val item = dao.find(id) ?: return
-            RecordingScheduler.traceStart(this, id, "service_read", item.startMs)
+            val item = dao.find(id) ?: return null
+            RecordingScheduler.traceStart(this@RecordingService, id, "service_read", item.startMs)
             if (adjacentStart != null && (item.status != Recording.SCHEDULED || item.startMs != adjacentStart ||
-                    RecordingScheduler.isAfterBoot(item) || System.currentTimeMillis() !in item.startMs until item.endMs)) return
+                    RecordingScheduler.isAfterBoot(item) || System.currentTimeMillis() !in item.startMs until item.endMs)) return null
             // Remote household NAS index rows belong to the peer TV that is recording them — never capture locally.
-            if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID) return
+            if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID) return null
             // Only this instance can own an id in tasks. ACTIVE here means Android redelivered
             // the original intent after the recording process died.
             if (item.status != Recording.ACTIVE &&
-                dao.transitionWithCode(id, Recording.SCHEDULED, Recording.ACTIVE, "", RecordingDetailCodes.ACTIVE) == 0) return
+                dao.transitionWithCode(id, Recording.SCHEDULED, Recording.ACTIVE, "", RecordingDetailCodes.ACTIVE) == 0) return null
             record = item
             activeSafUri.set(item.safDocumentUri)
             activeSmbPath.set(item.smbRelativePath)
             activeSmbTargetId.set(item.smbTargetId)
             task.endMs = item.endMs
-            val resumedAfterRestart = item.status == Recording.ACTIVE || RecordingScheduler.isAfterBoot(item)
-            val preservePriorAdMarkers = resumedAfterRestart && !item.adMarkersJson.isNullOrBlank()
+            resumedAfterRestart = item.status == Recording.ACTIVE || RecordingScheduler.isAfterBoot(item)
+            preservePriorAdMarkers = resumedAfterRestart && !item.adMarkersJson.isNullOrBlank()
             if (preservePriorAdMarkers) {
                 latestAdMarkersJson.set(item.adMarkersJson)
             }
@@ -324,16 +363,16 @@ class RecordingService : Service() {
                 dao.transitionWithCode(id, Recording.ACTIVE, Recording.ACTIVE, "", RecordingDetailCodes.ACTIVE)
             }
             val actualStart = System.currentTimeMillis()
-            val startedLate = actualStart - item.startMs > 60_000
+            startedLate = actualStart - item.startMs > 60_000
             val remaining = item.endMs - actualStart
             if (remaining <= 0) {
-                RecordingScheduler.traceStart(this, id, "expired_claim", item.startMs)
+                RecordingScheduler.traceStart(this@RecordingService, id, "expired_claim", item.startMs)
                 detailCode = RecordingDetailCodes.MISSED_WINDOW
                 throw CaptureError(locStr(R.string.recordings_detail_missed_window), RecordingDetailCodes.MISSED_WINDOW)
             }
             val fullWakeTimeoutMs = computeWakeLockTimeoutMs(remaining)
             if (wake != null) {
-                runCatching { wake.acquire(fullWakeTimeoutMs) }
+                runCatching { wake?.acquire(fullWakeTimeoutMs) }
             } else {
                 wake = runCatching {
                     getSystemService(PowerManager::class.java)
@@ -400,12 +439,17 @@ class RecordingService : Service() {
                 detailCode = RecordingDetailCodes.STREAM_ERROR
                 throw CaptureError(locStr(R.string.recordings_detail_another_recording_conn), RecordingDetailCodes.STREAM_ERROR)
             }
-            if (!claimed) return
+            if (!claimed) return null
             if (!com.dialbird.app.player.ViewerTransport.awaitHandoff(quota.account)) {
                 detailCode = RecordingDetailCodes.STREAM_ERROR
                 throw CaptureError(locStr(R.string.err_prev_stream_closing), RecordingDetailCodes.STREAM_ERROR)
             }
-            if (task.stopped || System.currentTimeMillis() >= item.endMs) return
+            if (task.stopped || System.currentTimeMillis() >= item.endMs) return null
+            return Admission(item, store, sources, provider)
+        }
+
+        private suspend fun planRequests(admission: Admission): RequestPlan {
+            val provider = admission.provider
             val uaPref = withContext(Dispatchers.IO) {
                 getSharedPreferences("dialbird_prefs", MODE_PRIVATE).getString("default_user_agent", null)
                     ?: StreamUrlResolver.DEFAULT_USER_AGENT
@@ -420,9 +464,21 @@ class RecordingService : Service() {
                 if (task.stopped || task.networkStopped) link.cancel()
                 try { link.await() } finally { task.linkJob = null }
             }
+            return RequestPlan(req, planFailovers(admission, uaPref, req.url))
+        }
+
+        private suspend fun planFailovers(
+            admission: Admission,
+            uaPref: String,
+            primaryUrl: String,
+        ): () -> com.dialbird.app.data.config.ResolvedPlaybackRequest? {
+            val sources = admission.sources
+            val provider = admission.provider
+            val channel = provider.channel
+            val quota = provider.quota
             // Build ordered finite failover cursor: primary Xtream mirrors first, then explicit/canonical peers + all their mirrors.
             val failoverQueue = ArrayDeque<LiveCapture.Companion.DvrFailoverTarget>()
-            val seenFailoverUrls = HashSet<String>().apply { add(req.url) }
+            val seenFailoverUrls = HashSet<String>().apply { add(primaryUrl) }
             withContext(Dispatchers.IO) {
                 val policy = externalPolicy()
                 val enabledById = sources.associateBy { it.id }
@@ -589,6 +645,10 @@ class RecordingService : Service() {
                 }
                 resolvedBackup
             }
+            return backupRequestProvider
+        }
+
+        private suspend fun capture(item: Recording, store: CredentialStore, plan: RequestPlan) {
             val currentPartIndex = if (resumedAfterRestart) {
                 val priorExternal = if (!activeSmbPath.get().isNullOrBlank() || !activeSafUri.get().isNullOrBlank()) 1 else 0
                 val priorLocal = withContext(Dispatchers.IO) {
@@ -733,7 +793,7 @@ class RecordingService : Service() {
 
             val capture = LiveCapture(
                 dir = directory,
-                request = req,
+                request = plan.primary,
                 endMs = item.endMs,
                 outputStreamFactory = externalOutputFactory,
                 onStorageFallback = { reason ->
@@ -778,7 +838,7 @@ class RecordingService : Service() {
                     }
                 },
                 context = this@RecordingService,
-                backupRequestProvider = backupRequestProvider,
+                backupRequestProvider = plan.backup,
                 onBackupFailover = { count ->
                     failoverCountRef.set(count)
                     metadataUpdates.trySend(Unit)
@@ -858,16 +918,9 @@ class RecordingService : Service() {
                     }
                 }
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!task.stopped && (record?.endMs ?: 0L) > System.currentTimeMillis()) {
-                val (msg, code) = recordingFailure(this@RecordingService, e)
-                detail = msg
-                detailCode = detailCode ?: code
-                incomplete = true
-            }
-        } finally {
+        }
+
+        private suspend fun finishRecording() {
             try {
                 if (claimed) {
                     if (task.capture != null) com.dialbird.app.player.ViewerTransport.captureClosed(activeQuotaRef.get()?.account)
@@ -961,7 +1014,7 @@ class RecordingService : Service() {
                             var persistSmbPath = finalSmbPath
                             var persistSmbTargetId = resolvedSmbTargetId
                             var persistSafUri = finalSafUri
-                            val playable = run {
+                            val outcome = run {
                                 val smbCheck: SmbSizeResult? = if (!finalSmbPath.isNullOrBlank() && effectiveItem.matchesSmbConfig(smbConfigSnapshot)) {
                                     if (isTimeoutShutdown.get()) {
                                         val statBudget = minOf(smbBudget.remainingMs(0L), ON_TIMEOUT_SMB_STAT_CAP_MS)
@@ -1026,11 +1079,23 @@ class RecordingService : Service() {
                                             )
                                     }
                                 }
-                                if (!hasMedia) {
+                                val decision = recordingOutcome(
+                                    playable = hasMedia,
+                                    disabled = disabled,
+                                    incomplete = incomplete || smbUnreachableAtFinalize,
+                                    detailCode = detailCode,
+                                    interrupted = task.interruption.isNotEmpty(),
+                                    stopped = task.stopped,
+                                    storageFallback = storageFallback,
+                                    failovers = failoverCountRef.get(),
+                                    safConfirmedEmpty = safProbeAtFinalize is RecordingStorage.SafSizeProbe.Empty,
+                                    smbReachable = !smbUnreachableAtFinalize,
+                                )
+                                if (decision.deleteLocal) {
                                     withContext(Dispatchers.IO) {
                                         item.directory(this@RecordingService).deleteRecursively()
                                         // H01: never delete a SAF document whose final size probe was indeterminate.
-                                        if (!finalSafUri.isNullOrBlank() && safProbeAtFinalize is RecordingStorage.SafSizeProbe.Empty) {
+                                        if (!finalSafUri.isNullOrBlank() && decision.deleteSaf) {
                                             val safDel = RecordingStorage.deleteSafDocumentResult(this@RecordingService, finalSafUri)
                                             if (safDel is SafDeleteResult.Deleted || safDel is SafDeleteResult.NotFound) {
                                                 persistSafUri = null
@@ -1038,7 +1103,7 @@ class RecordingService : Service() {
                                         }
                                     }
                                     // Never wipe smbRelativePath or delete NAS file if the NAS is merely unreachable right now.
-                                    if (!finalSmbPath.isNullOrBlank() && !smbUnreachableAtFinalize && effectiveItem.matchesSmbConfig(smbConfigSnapshot)) {
+                                    if (!finalSmbPath.isNullOrBlank() && decision.deleteSmb && effectiveItem.matchesSmbConfig(smbConfigSnapshot)) {
                                         if (isTimeoutShutdown.get()) {
                                             val delBudget = minOf(smbBudget.remainingMs(0L), ON_TIMEOUT_SMB_PURGE_CAP_MS)
                                             if (delBudget > 0L) {
@@ -1055,8 +1120,9 @@ class RecordingService : Service() {
                                         persistSmbTargetId = null
                                     }
                                 }
-                                hasMedia
+                                decision
                             }
+                            val playable = outcome.playable
                             if (task.interruption.isNotEmpty()) {
                                 detail = task.interruption
                                 detailCode = RecordingDetailCodes.INTERRUPTED
@@ -1069,7 +1135,7 @@ class RecordingService : Service() {
                                 detail = locStr(R.string.recordings_detail_no_complete_media)
                                 detailCode = detailCode ?: RecordingDetailCodes.STREAM_ERROR
                             }
-                            val status = recordingOutcomeStatus(playable, disabled, incomplete || smbUnreachableAtFinalize)
+                            val status = outcome.status
                             val finalFailovers = failoverCountRef.get()
                             val finalAdMarkers = latestAdMarkersJson.get() ?: item.adMarkersJson
                             val finalDetail = when {
@@ -1078,15 +1144,7 @@ class RecordingService : Service() {
                                 finalFailovers > 0 -> locStr(R.string.recordings_detail_failover_recovered, finalFailovers)
                                 else -> ""
                             }
-                            val finalCode = when {
-                                !playable && disabled -> RecordingDetailCodes.SOURCE_DISABLED
-                                !playable -> detailCode ?: RecordingDetailCodes.STREAM_ERROR
-                                status == Recording.PARTIAL -> detailCode ?: RecordingDetailCodes.PARTIAL
-                                task.stopped -> RecordingDetailCodes.STOPPED_BY_USER
-                                storageFallback -> RecordingDetailCodes.STORAGE_FALLBACK
-                                finalFailovers > 0 -> RecordingDetailCodes.FAILOVER_RECOVERED
-                                else -> RecordingDetailCodes.COMPLETED
-                            }
+                            val finalCode = outcome.detailCode
                             // Atomically persist final SMB/SAF paths, capture metadata, and status in one write transaction
                             // so Room NEVER commits COMPLETE/PARTIAL with null SMB/SAF paths.
                             // H03: require confirmed DB commit before publishing any terminal NAS manifest entry.
@@ -1179,7 +1237,7 @@ class RecordingService : Service() {
             } finally {
                 // Outermost finally: release WakeLock ONLY after all SMB joins, HLS finalization,
                 // Room DB persistence, NAS manifest publish, and teardown bookkeeping have finished.
-                runCatching { if (wake?.isHeld == true) wake.release() }
+                runCatching { if (wake?.isHeld == true) wake?.release() }
             }
         }
     }
@@ -1582,9 +1640,48 @@ class RecordingService : Service() {
     }
 }
 
-internal fun recordingOutcomeStatus(playable: Boolean, disabled: Boolean, incomplete: Boolean): String = when {
-    !playable && disabled -> Recording.SKIPPED
-    !playable -> Recording.FAILED
-    incomplete -> Recording.PARTIAL
-    else -> Recording.COMPLETE
+internal data class RecordingOutcome(
+    val playable: Boolean,
+    val status: String,
+    val detailCode: String,
+    val deleteLocal: Boolean,
+    val deleteSaf: Boolean,
+    val deleteSmb: Boolean,
+)
+
+internal fun recordingOutcome(
+    playable: Boolean,
+    disabled: Boolean = false,
+    incomplete: Boolean = false,
+    detailCode: String? = null,
+    interrupted: Boolean = false,
+    stopped: Boolean = false,
+    storageFallback: Boolean = false,
+    failovers: Int = 0,
+    safConfirmedEmpty: Boolean = false,
+    smbReachable: Boolean = false,
+): RecordingOutcome {
+    val status = when {
+        !playable && disabled -> Recording.SKIPPED
+        !playable -> Recording.FAILED
+        interrupted || incomplete -> Recording.PARTIAL
+        else -> Recording.COMPLETE
+    }
+    val code = when {
+        !playable && disabled -> RecordingDetailCodes.SOURCE_DISABLED
+        !playable && stopped -> RecordingDetailCodes.STOPPED_BY_USER
+        interrupted -> RecordingDetailCodes.INTERRUPTED
+        !playable -> detailCode ?: RecordingDetailCodes.STREAM_ERROR
+        status == Recording.PARTIAL -> detailCode ?: RecordingDetailCodes.PARTIAL
+        stopped -> RecordingDetailCodes.STOPPED_BY_USER
+        storageFallback -> RecordingDetailCodes.STORAGE_FALLBACK
+        failovers > 0 -> RecordingDetailCodes.FAILOVER_RECOVERED
+        else -> RecordingDetailCodes.COMPLETED
+    }
+    return RecordingOutcome(
+        playable, status, code,
+        deleteLocal = !playable,
+        deleteSaf = !playable && safConfirmedEmpty,
+        deleteSmb = !playable && smbReachable,
+    )
 }

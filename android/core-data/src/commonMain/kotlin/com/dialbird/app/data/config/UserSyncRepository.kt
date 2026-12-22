@@ -249,6 +249,19 @@ class UserSyncRepository(
         }
     }
 
+    fun recordSourceProgressRemoved(rows: List<PlaybackProgressEntity>) {
+        val timestamp = nowMs()
+        updateTombstones { cur ->
+            val deletes = cur.progressTombstones.toMutableMap()
+            for (row in rows) {
+                if (row.itemKey.startsWith("dispatcharr_dvr:")) continue
+                val key = scopedKey(row.profileId, row.itemKey)
+                deletes[key] = maxOf(timestamp, (deletes[key] ?: 0L) + 1, row.updatedAtEpochMs + 1)
+            }
+            cur.copy(progressTombstones = deletes)
+        }
+    }
+
     fun recordProgressDeleted(
         profileId: String,
         itemKey: String,

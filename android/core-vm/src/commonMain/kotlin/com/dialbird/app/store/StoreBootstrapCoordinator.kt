@@ -311,7 +311,7 @@ internal fun DialbirdStore.bootstrap_startBackgroundInitialization(skipCustomSee
         if (!dbReachable) {
             runSuspendCatching { reloadUxAndProfilePrefs(resolvedColdProfile.id) }
             withContext(mainImmediate) {
-                showToast(str(VmStringKey.ERR_DATABASE_INTEGRITY_WARNING, "Database unavailable (check device storage)"))
+                showToast(str(VmStringKey.ERR_DATABASE_UNAVAILABLE))
             }
             return@launchKeyed
         }

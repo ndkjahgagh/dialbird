@@ -34,7 +34,8 @@
     },
     "libplacebo": {
       "version": "v7.360.1",
-      "revision": "v7.360.1",
+      "revision": "cee9b076f2c63104ccfd497fa79c39a867293ec4",
+      "source_mirror": "https://github.com/haasn/libplacebo",
       "license": "LGPL-2.1+",
       "upstream": "https://code.videolan.org/videolan/libplacebo"
     },

@@ -22,7 +22,7 @@ SCRIPTS = ("scripts/rebuild-armv7-runtime.sh", "scripts/build-media3-ffmpeg-lgpl
 
 
 def source_bytes(repo, revision):
-    if not repo.startswith("https://") or not re.fullmatch(r"[a-zA-Z0-9.]+", revision):
+    if not repo.startswith("https://") or not re.fullmatch(r"[a-f0-9]{40}", revision):
         raise ValueError("Invalid source pin")
     with tempfile.TemporaryDirectory() as directory:
         def git(*args):
@@ -30,7 +30,7 @@ def source_bytes(repo, revision):
         git("init", "--bare", "--quiet")
         git("fetch", "--no-tags", "--depth=1", repo + ".git", revision)
         commit = git("rev-parse", "FETCH_HEAD^{commit}").decode("ascii").strip()
-        if len(revision) == 40 and commit != revision:
+        if commit != revision:
             raise ValueError(f"Source revision mismatch for {repo}")
         return git("archive", "--format=zip", commit)
 
@@ -41,7 +41,7 @@ def build(archive):
         for script in SCRIPTS:
             output.write(ANDROID / script, script)
         for name, pin in COMPONENTS.items():
-            output.writestr(f"sources/{name}.zip", source_bytes(pin["upstream"], pin["revision"]))
+            output.writestr(f"sources/{name}.zip", source_bytes(pin.get("source_mirror", pin["upstream"]), pin["revision"]))
 
 
 def offer(archive, version):
@@ -57,7 +57,7 @@ def offer(archive, version):
         for name, pin in COMPONENTS.items():
             with ZipFile(io.BytesIO(source.read(f"sources/{name}.zip"))) as tree:
                 revision = pin["revision"]
-                if len(revision) == 40 and tree.comment.decode("ascii") != revision:
+                if tree.comment.decode("ascii") != revision:
                     raise ValueError(f"Wrong revision for {name}")
                 if not any(file.endswith((".c", ".cpp", ".sh", ".py", ".kt")) for file in tree.namelist()):
                     raise ValueError(f"No source files for {name}")

@@ -2351,4 +2351,14 @@
     <string name="pin_digits_entered">Chiffres saisis · %1$d</string>
     <string name="source_allow_private_lan_playlist">Autoriser cette liste à accéder aux appareils de mon réseau local</string>
     <string name="user_sync_restart_required">Synchronisation terminée. Redémarrez Dialbird pour appliquer tous les changements.</string>
+    <string name="settings_epg_fallback_title">Combler les lacunes du guide</string>
+    <string name="settings_epg_fallback_summary">Après la prochaine actualisation, afficher des programmes fictifs pour les chaînes sans grille.</string>
+    <string name="settings_vacuum_action">Compacter la base de données</string>
+    <string name="settings_vacuum_done">Base de données compactée.</string>
+    <string name="settings_vacuum_small">Moins de 32 Mio à récupérer. Aucun changement nécessaire.</string>
+    <string name="settings_vacuum_space">Espace disque insuffisant pour compacter la base de données.</string>
+    <string name="settings_vacuum_busy">Maintenance indisponible. Réessayez plus tard.</string>
+    <string name="err_database_unavailable">Base de données indisponible. Vérifiez le stockage de l’appareil.</string>
+    <string name="err_catchup_probe_failed">Impossible de vérifier la disponibilité du replay.</string>
+    <string name="err_channel_diagnostics_no_samples">Aucun échantillon de lecture. Lancez d’abord cette chaîne.</string>
 </resources>

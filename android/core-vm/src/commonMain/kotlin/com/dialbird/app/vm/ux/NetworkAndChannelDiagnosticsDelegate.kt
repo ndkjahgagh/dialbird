@@ -17,7 +17,6 @@ import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
-import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.core.VmAtomicLong
@@ -97,9 +96,7 @@ internal class NetworkAndChannelDiagnosticsDelegate(
                 },
                 onFailure = { err ->
                     if (err is CancellationException) throw err
-                    val safeMsg = PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(
-                        err.message ?: err::class.simpleName ?: "Catch-up probe failed",
-                    ).take(200)
+                    val safeMsg = ctx.str(VmStringKey.ERR_CATCHUP_PROBE_FAILED)
                     ctx.ui.update { cur ->
                         if (cur.catchupDiagnostics.channelId != rawChannel.channelId) cur
                         else cur.copy(
@@ -341,8 +338,7 @@ internal class NetworkAndChannelDiagnosticsDelegate(
             }
             throw c
         } catch (t: Throwable) {
-            val safeError = PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(t.message.orEmpty())
-                .ifBlank { ctx.str(VmStringKey.SPEED_TEST_FAILED) }
+            val safeError = ctx.str(VmStringKey.SPEED_TEST_FAILED)
             if (speedTestGen.get() == myGen) {
                 withContext(ctx.mainImmediate) {
                     if (speedTestGen.get() == myGen) {
@@ -544,7 +540,7 @@ internal class NetworkAndChannelDiagnosticsDelegate(
             withContext(NonCancellable + ctx.mainImmediate) {
                 if (diagnosticsGeneration.get() == generation) {
                     val noSampleError = if (finalReport == null && samples.isNotEmpty()) {
-                        "No playback samples observed — start playing this channel first."
+                        ctx.str(VmStringKey.ERR_CHANNEL_DIAGNOSTICS_NO_SAMPLES)
                     } else {
                         null
                     }

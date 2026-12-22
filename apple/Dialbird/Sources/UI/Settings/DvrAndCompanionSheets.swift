@@ -101,7 +101,7 @@ struct CompanionPairingSheet: View {
     @State private var port = "44789"
     @State private var pairingSecret = ""
     @State private var fingerprint = ""
-    @State private var friendlyName = "Windows DVR PC"
+    @State private var friendlyName = ""
     @State private var discovered: [DiscoveredCompanionServer] = []
     @State private var status = ""
     @State private var busy = false

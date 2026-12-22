@@ -775,6 +775,8 @@ internal fun DialbirdStore.createSync(): SourceSyncController = SourceSyncContro
     parent = parentScope,
     ui = uiStateAccess,
     host = object : SourceSyncHost {
+        override fun onSourceProgressRemoved(rows: List<com.dialbird.app.data.db.PlaybackProgressEntity>) =
+            userSync.recordSourceProgressRemoved(rows)
         override fun openSettings() = selectSection(NavSection.SETTINGS)
         override fun isHostForeground(): Boolean = isHostForeground
         override fun catalogGen(): Long = catalogProjection.catalogProjectionGen.get()

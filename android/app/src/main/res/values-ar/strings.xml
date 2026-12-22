@@ -493,4 +493,7 @@
     <string name="vod_download_quota">تم بلوغ حد التخزين دون اتصال.</string>
     <string name="vod_download_storage">لا توجد مساحة كافية للتنزيل.</string>
     <string name="user_sync_restart_required">اكتملت المزامنة. أعد تشغيل Dialbird لتطبيق جميع التغييرات.</string>
+    <string name="err_database_unavailable">قاعدة البيانات غير متاحة. تحقق من مساحة التخزين.</string>
+    <string name="err_catchup_probe_failed">تعذّر التحقق من توفر الإعادة.</string>
+    <string name="err_channel_diagnostics_no_samples">لا توجد عينات تشغيل. شغّل هذه القناة أولاً.</string>
 </resources>

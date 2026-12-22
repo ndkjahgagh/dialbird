@@ -1,0 +1,219 @@
+{
+  "platform": "linux",
+  "arch": "x86_64",
+  "baseline": {
+    "app_version": "3.6.4",
+    "artifacts": [
+      {
+        "url": "https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.4/DialbirdDesktop-3.6.4-linux-x86_64-lgpl-sources.zip",
+        "sha256": "f8cc096ac08844aad1c2a7cf098019ed42bf25869040fefe4449cea9b3271085"
+      },
+      {
+        "url": "https://github.com/ndkjahgagh/dialbird/releases/download/v3.6.4/DialbirdDesktop-3.6.4-linux-x86_64-portable.tar.gz",
+        "sha256": "ec4bf4f9fad5130533560914ce1b8106cf49bedf670076d251ef8d01dba3a24d"
+      }
+    ]
+  },
+  "build_recipe": {
+    "filename": "build_linux_lgpl_mpv.sh",
+    "sha256": "9bb5c21dfa0bd0b4b82772a543f860026ff478858150089bd3a387a9195365cb"
+  },
+  "lgpl_configuration": {
+    "mpv": {
+      "version": "0.41.0",
+      "commit": "41f6a645068483470267271e1d09966ca3b9f413",
+      "license": "LGPL-2.1-or-later",
+      "flags": "-Dgpl=false -Dlibmpv=true -Dcplayer=false"
+    },
+    "ffmpeg": {
+      "version": "7.1.1",
+      "tag": "n7.1.1",
+      "license": "LGPL-3.0-or-later",
+      "flags": "--enable-version3 (zero --enable-gpl / --enable-nonfree)"
+    },
+    "libplacebo": {
+      "version": "7.349.0",
+      "tag": "v7.349.0",
+      "license": "LGPL-2.1-or-later"
+    },
+    "fribidi": {
+      "version": "1.0.16",
+      "tag": "v1.0.16",
+      "license": "LGPL-2.1-or-later"
+    },
+    "libass": {
+      "version": "0.17.3",
+      "tag": "0.17.3",
+      "license": "ISC"
+    },
+    "harfbuzz": {
+      "version": "10.1.0",
+      "tag": "10.1.0",
+      "license": "MIT"
+    },
+    "dav1d": {
+      "version": "1.5.1",
+      "tag": "1.5.1",
+      "license": "BSD-2-Clause"
+    },
+    "mbedtls": {
+      "version": "3.6.2",
+      "tag": "mbedtls-3.6.2",
+      "license": "Apache-2.0"
+    }
+  },
+  "source_archives": [
+    {
+      "filename": "archives/dav1d-1.5.1.tar.gz",
+      "size_bytes": 1710628,
+      "sha256": "fa635e2bdb25147b1384007c83e15de44c589582bb3b9a53fc1579cb9d74b695"
+    },
+    {
+      "filename": "archives/ffmpeg-n7.1.1.tar.gz",
+      "size_bytes": 15898141,
+      "sha256": "f117507dc501f2a6c11f9241d8d0c3213846cfad91764361af37befd6b6c523d"
+    },
+    {
+      "filename": "archives/fribidi-1.0.16.tar.xz",
+      "size_bytes": 1098260,
+      "sha256": "1b1cde5b235d40479e91be2f0e88a309e3214c8ab470ec8a2744d82a5a9ea05c"
+    },
+    {
+      "filename": "archives/harfbuzz-10.1.0.tar.xz",
+      "size_bytes": 17922136,
+      "sha256": "6ce3520f2d089a33cef0fc48321334b8e0b72141f6a763719aaaecd2779ecb82"
+    },
+    {
+      "filename": "archives/libass-0.17.3.tar.xz",
+      "size_bytes": 442744,
+      "sha256": "eae425da50f0015c21f7b3a9c7262a910f0218af469e22e2931462fed3c50959"
+    },
+    {
+      "filename": "archives/libplacebo-v7.349.0-with-submodules.tar.gz",
+      "size_bytes": 5935852,
+      "sha256": "3836f39e9d3f19c6daf25e505867948a0b14feaf9d2252f20ab051476ee54bdc"
+    },
+    {
+      "filename": "archives/mbedtls-3.6.2.tar.bz2",
+      "size_bytes": 4979769,
+      "sha256": "8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca"
+    },
+    {
+      "filename": "archives/mpv-0.41.0-41f6a6450684.tar.gz",
+      "size_bytes": 7312453,
+      "sha256": "ecc4ab14c4cac50fd5bd01c6451fdd40841804a55f8e2a445738c41f06b85698"
+    }
+  ],
+  "native_libraries": [
+    {
+      "filename": "libass.so.9",
+      "soname": "libass.so.9",
+      "size_bytes": 1388384,
+      "sha256": "7748c0cfc0fec7b2d8a16ce209ddb8155edc1e5c92a5bcee2a63c9c643bcb271",
+      "source_filename": "libass.so.9.3.1",
+      "component": "libass",
+      "version": "0.17.3",
+      "license": "ISC"
+    },
+    {
+      "filename": "libavcodec.so.61",
+      "soname": "libavcodec.so.61",
+      "size_bytes": 16428240,
+      "sha256": "036dada2cce1cfc7b9b46d2a4dce44f4219a5bdd3435a0e445be899cb730a15e",
+      "source_filename": "libavcodec.so.61.19.101",
+      "component": "ffmpeg",
+      "version": "7.1.1",
+      "license": "LGPL-3.0-or-later"
+    },
+    {
+      "filename": "libavdevice.so.61",
+      "soname": "libavdevice.so.61",
+      "size_bytes": 90192,
+      "sha256": "fbfa53c47660f365686c7bf969700df79d3bb1be45b6e89e33efe4a945397558",
+      "source_filename": "libavdevice.so.61.3.100",
+      "component": "ffmpeg",
+      "version": "7.1.1",
+      "license": "LGPL-3.0-or-later"
+    },
+    {
+      "filename": "libavfilter.so.10",
+      "soname": "libavfilter.so.10",
+      "size_bytes": 4240232,
+      "sha256": "bb7871e1e94f348024fb48ddd454791694faaec82633daf814e8502f0c8ff22e",
+      "source_filename": "libavfilter.so.10.4.100",
+      "component": "ffmpeg",
+      "version": "7.1.1",
+      "license": "LGPL-3.0-or-later"
+    },
+    {
+      "filename": "libavformat.so.61",
+      "soname": "libavformat.so.61",
+      "size_bytes": 3503024,
+      "sha256": "6a52bfaeab67a347762ef8734cc5ec8481b86d6b5ab9d67af8c9623e89cd5255",
+      "source_filename": "libavformat.so.61.7.100",
+      "component": "ffmpeg",
+      "version": "7.1.1",
+      "license": "LGPL-3.0-or-later"
+    },
+    {
+      "filename": "libavutil.so.59",
+      "soname": "libavutil.so.59",
+      "size_bytes": 1021688,
+      "sha256": "14c9f53796f94df9990eaa830d563d4b536a46a2f7c418939e529862326e7b45",
+      "source_filename": "libavutil.so.59.39.100",
+      "component": "ffmpeg",
+      "version": "7.1.1",
+      "license": "LGPL-3.0-or-later"
+    },
+    {
+      "filename": "libfribidi.so.0",
+      "soname": "libfribidi.so.0",
+      "size_bytes": 129040,
+      "sha256": "be399294ac97216389f5fa309582a9b0c3f554f5fc092671fc62b367973353a4",
+      "source_filename": "libfribidi.so.0.4.0",
+      "component": "fribidi",
+      "version": "1.0.16",
+      "license": "LGPL-2.1-or-later"
+    },
+    {
+      "filename": "libmpv.so.2",
+      "soname": "libmpv.so.2",
+      "size_bytes": 2060392,
+      "sha256": "794d1e45d9c128e84e1764f2917adf134048f2622ce355022a2f2f475eb8945e",
+      "source_filename": "libmpv.so.2.5.0",
+      "component": "mpv",
+      "version": "0.41.0",
+      "license": "LGPL-2.1-or-later"
+    },
+    {
+      "filename": "libplacebo.so.349",
+      "soname": "libplacebo.so.349",
+      "size_bytes": 826048,
+      "sha256": "f007fc795fc136c2f2643f54d52ca18e2589bc088ea62c9090a265b676936011",
+      "source_filename": "libplacebo.so.349",
+      "component": "libplacebo",
+      "version": "7.349.0",
+      "license": "LGPL-2.1-or-later"
+    },
+    {
+      "filename": "libswresample.so.5",
+      "soname": "libswresample.so.5",
+      "size_bytes": 124432,
+      "sha256": "aa74858702120b00b9179ceb5c01e2e8c06e2e1306ed04a72d5dddd97b891f3f",
+      "source_filename": "libswresample.so.5.3.100",
+      "component": "ffmpeg",
+      "version": "7.1.1",
+      "license": "LGPL-3.0-or-later"
+    },
+    {
+      "filename": "libswscale.so.8",
+      "soname": "libswscale.so.8",
+      "size_bytes": 616120,
+      "sha256": "188f52d374df5c9921c358505d0e735d921958cbf707c4d37013217ffd593ed7",
+      "source_filename": "libswscale.so.8.3.100",
+      "component": "ffmpeg",
+      "version": "7.1.1",
+      "license": "LGPL-3.0-or-later"
+    }
+  ]
+}

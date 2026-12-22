@@ -3048,8 +3048,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                             } else {
                                 PlaybackErrorCode.UNAVAILABLE
                             }
-                            val msg = transportErr?.message?.takeIf { it.isNotBlank() }
-                                ?: localized.getString(R.string.err_portal_open_channel)
+                            val msg = localized.getString(
+                                if (transportErr != null) R.string.err_provider_requires_https else R.string.err_portal_open_channel,
+                            )
                             failActiveHolder(holder, code, msg)
                             return@launch
                         }
@@ -3155,8 +3156,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                                     } else {
                                         PlaybackErrorCode.UNAVAILABLE
                                     }
-                                    val msg = transportErr?.message?.takeIf { it.isNotBlank() }
-                                        ?: AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
+                                    val msg = AppLocaleContext.wrap(appContext).getString(
+                                        if (transportErr != null) R.string.err_provider_requires_https else R.string.err_channel_could_not_play,
+                                    )
                                     failActiveHolder(holder, code, msg)
                                     return@launch
                                 }

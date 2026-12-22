@@ -493,4 +493,7 @@
     <string name="vod_download_quota">ऑफ़लाइन स्टोरेज की सीमा पूरी हो गई है।</string>
     <string name="vod_download_storage">डाउनलोड के लिए पर्याप्त जगह नहीं है।</string>
     <string name="user_sync_restart_required">सिंक पूरा हुआ। सभी बदलाव लागू करने के लिए Dialbird फिर शुरू करें।</string>
+    <string name="err_database_unavailable">डेटाबेस उपलब्ध नहीं है। डिवाइस का स्टोरेज जाँचें।</string>
+    <string name="err_catchup_probe_failed">कैच-अप की उपलब्धता जाँची नहीं जा सकी।</string>
+    <string name="err_channel_diagnostics_no_samples">प्लेबैक के नमूने नहीं मिले। पहले इस चैनल को चलाएँ।</string>
 </resources>

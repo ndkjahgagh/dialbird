@@ -2365,4 +2365,14 @@
     <string name="pin_digits_entered">Digits entered · %1$d</string>
     <string name="source_allow_private_lan_playlist">Allow this playlist to access devices on my local network</string>
     <string name="user_sync_restart_required">Sync completed. Restart Dialbird to apply all changes.</string>
+    <string name="settings_epg_fallback_title">Fill gaps in the guide</string>
+    <string name="settings_epg_fallback_summary">Show placeholder programs for channels without listings after the next guide refresh.</string>
+    <string name="settings_vacuum_action">Compact database</string>
+    <string name="settings_vacuum_done">Database compacted.</string>
+    <string name="settings_vacuum_small">Less than 32 MiB can be reclaimed. No changes needed.</string>
+    <string name="settings_vacuum_space">Not enough free disk space to compact the database.</string>
+    <string name="settings_vacuum_busy">Database maintenance unavailable. Try again later.</string>
+    <string name="err_database_unavailable">Database unavailable. Check device storage.</string>
+    <string name="err_catchup_probe_failed">Could not check catch-up availability.</string>
+    <string name="err_channel_diagnostics_no_samples">No playback samples. Start playing this channel first.</string>
 </resources>

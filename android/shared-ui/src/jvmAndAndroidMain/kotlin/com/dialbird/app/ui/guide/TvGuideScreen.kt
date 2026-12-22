@@ -1350,6 +1350,16 @@ fun TvGuideScreen(
             reminders = state.reminders,
             recordings = if (state.enabledModules.effectiveDvr) state.recordings else emptyList(),
             dispatcharrRecordings = if (state.enabledModules.effectiveDvr) state.dispatcharrRecordings else emptyList(),
+            onManageLocal = { item ->
+                if (item.status == com.dialbird.app.recording.Recording.ACTIVE) viewModel.stopRecording(item)
+                else viewModel.removeRecording(item)
+            },
+            onManageServer = if (state.dispatcharrDvrPrivilegesBySource[ch.sourceId] == com.dialbird.app.data.ingest.DispatcharrDvrPrivilege.MANAGE) {
+                { item ->
+                    if (item.status == com.dialbird.app.data.ingest.DispatcharrRecordingStatus.RECORDING) viewModel.stopDispatcharrRecording(item)
+                    else viewModel.deleteDispatcharrRecording(item)
+                }
+            } else null,
             onViewRecording = {
                 detailTarget = null
                 if (state.enabledModules.effectiveDvr) viewModel.selectSection(NavSection.RECORDINGS)

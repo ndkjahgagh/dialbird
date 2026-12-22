@@ -2351,4 +2351,14 @@
     <string name="pin_digits_entered">दर्ज अंक · %1$d</string>
     <string name="source_allow_private_lan_playlist">इस प्लेलिस्ट को मेरे स्थानीय नेटवर्क के डिवाइसों तक पहुँचने दें</string>
     <string name="user_sync_restart_required">सिंक पूरा हुआ। सभी बदलाव लागू करने के लिए Dialbird फिर शुरू करें।</string>
+    <string name="settings_epg_fallback_title">गाइड के खाली हिस्से भरें</string>
+    <string name="settings_epg_fallback_summary">गाइड के अगले अपडेट के बाद बिना सूची वाले चैनलों के लिए अस्थायी कार्यक्रम दिखाएँ।</string>
+    <string name="settings_vacuum_action">डेटाबेस का आकार घटाएँ</string>
+    <string name="settings_vacuum_done">डेटाबेस का आकार घटा दिया गया।</string>
+    <string name="settings_vacuum_small">32 MiB से कम जगह खाली होगी। कोई बदलाव आवश्यक नहीं।</string>
+    <string name="settings_vacuum_space">डेटाबेस का आकार घटाने के लिए पर्याप्त जगह नहीं है।</string>
+    <string name="settings_vacuum_busy">डेटाबेस का रखरखाव उपलब्ध नहीं है। बाद में फिर कोशिश करें।</string>
+    <string name="err_database_unavailable">डेटाबेस उपलब्ध नहीं है। डिवाइस का स्टोरेज जाँचें।</string>
+    <string name="err_catchup_probe_failed">कैच-अप की उपलब्धता जाँची नहीं जा सकी।</string>
+    <string name="err_channel_diagnostics_no_samples">प्लेबैक के नमूने नहीं मिले। पहले इस चैनल को चलाएँ।</string>
 </resources>

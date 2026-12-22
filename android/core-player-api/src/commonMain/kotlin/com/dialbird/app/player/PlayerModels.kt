@@ -173,6 +173,7 @@ enum class PlaybackErrorCode {
     TRANSPORT_BLOCKED,
     CODEC_EXHAUSTED,
     UNAVAILABLE,
+    UNSUPPORTED,
 }
 
 enum class TrackType {

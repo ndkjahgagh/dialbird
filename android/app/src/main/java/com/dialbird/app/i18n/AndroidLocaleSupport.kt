@@ -235,6 +235,9 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.ERR_CATCHUP_EXPIRED -> R.string.err_catchup_expired
     VmStringKey.ERR_CATCHUP_UNAVAILABLE_ON -> R.string.err_catchup_unavailable_on
     VmStringKey.ERR_DATABASE_INTEGRITY_WARNING -> R.string.err_database_integrity_warning
+    VmStringKey.ERR_DATABASE_UNAVAILABLE -> R.string.err_database_unavailable
+    VmStringKey.ERR_CATCHUP_PROBE_FAILED -> R.string.err_catchup_probe_failed
+    VmStringKey.ERR_CHANNEL_DIAGNOSTICS_NO_SAMPLES -> R.string.err_channel_diagnostics_no_samples
     VmStringKey.ERR_DVR_MODULE_DISABLED -> R.string.err_dvr_module_disabled
     VmStringKey.ERR_CHANNEL_AUDIO_OFFSET_GLOBAL -> R.string.err_channel_audio_offset_global
     VmStringKey.ERR_CHANNEL_AUDIO_OFFSET_MS -> R.string.err_channel_audio_offset_ms

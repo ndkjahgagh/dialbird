@@ -2507,4 +2507,14 @@
     <string name="pin_digits_entered">عدد الأرقام المدخلة · %1$d</string>
     <string name="source_allow_private_lan_playlist">السماح لقائمة التشغيل هذه بالوصول إلى الأجهزة على شبكتي المحلية</string>
     <string name="user_sync_restart_required">اكتملت المزامنة. أعد تشغيل Dialbird لتطبيق جميع التغييرات.</string>
+    <string name="settings_epg_fallback_title">ملء الفراغات في الدليل</string>
+    <string name="settings_epg_fallback_summary">بعد تحديث الدليل التالي، اعرض برامج مؤقتة للقنوات التي لا تتوفر لها قوائم.</string>
+    <string name="settings_vacuum_action">ضغط قاعدة البيانات</string>
+    <string name="settings_vacuum_done">تم ضغط قاعدة البيانات.</string>
+    <string name="settings_vacuum_small">يمكن استرداد أقل من 32 ميبيبايت. لا حاجة للتغييرات.</string>
+    <string name="settings_vacuum_space">لا توجد مساحة حرة كافية لضغط قاعدة البيانات.</string>
+    <string name="settings_vacuum_busy">صيانة قاعدة البيانات غير متاحة. حاول لاحقًا.</string>
+    <string name="err_database_unavailable">قاعدة البيانات غير متاحة. تحقق من مساحة التخزين.</string>
+    <string name="err_catchup_probe_failed">تعذّر التحقق من توفر الإعادة.</string>
+    <string name="err_channel_diagnostics_no_samples">لا توجد عينات تشغيل. شغّل هذه القناة أولاً.</string>
 </resources>

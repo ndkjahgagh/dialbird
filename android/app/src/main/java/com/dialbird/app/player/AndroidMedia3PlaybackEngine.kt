@@ -246,7 +246,10 @@ class AndroidMedia3PlaybackEngine(
                 isTransientTransportError = error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
                     error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
                 retryAfterHeader = retryAfter,
-                transportErrorMessage = if (policyBlock) "" else CredentialTransportException.find(error)?.let { it.message.orEmpty() },
+                transportErrorMessage = if (policyBlock) "" else CredentialTransportException.find(error)?.let {
+                    com.dialbird.app.i18n.AppLocaleContext.wrap(pool.appContext)
+                        .getString(com.dialbird.app.R.string.err_provider_requires_https)
+                },
                 isBlockedByNetworkPolicy = policyBlock,
                 isBehindLiveWindow = isBehindLive,
                 isUnrecognizedFormat = IptvPlayerPool.isUnrecognizedFormatError(error),

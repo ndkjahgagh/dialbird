@@ -13,6 +13,8 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.PlaybackErrorCode
+import com.dialbird.app.player.PlaybackRecoveryHint
+import com.dialbird.app.player.PlaybackRecoveryPolicy
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.TrackType
 import com.dialbird.app.player.VideoDecoderMode
@@ -90,20 +92,29 @@ class V343PlaybackCoreStoreTest {
 
     @Test
     fun drmUnsupportedSlotErrorShowsLocalizedDrmMessageWithoutRetryOrFailover() =
-        assertTerminalSlotError(SlotErrorEvent(isDrmUnsupported = true), VmStringKey.ERR_DRM_UNSUPPORTED)
+        assertTerminalSlotError(
+            SlotErrorEvent(isDrmUnsupported = true),
+            VmStringKey.ERR_DRM_UNSUPPORTED,
+            expectedCode = PlaybackErrorCode.UNSUPPORTED,
+        )
 
     @Test
     fun engineUnavailableSlotErrorShowsLocalizedEngineMessageWithoutRetryOrFailover() =
         assertTerminalSlotError(
             SlotErrorEvent(isEngineUnavailable = true, isEngineLibraryUnavailable = true),
             VmStringKey.ERR_PLAYER_ENGINE_UNAVAILABLE,
+            expectedCode = PlaybackErrorCode.UNSUPPORTED,
         )
 
     // A transient per-instance init failure (render-context timeout) is still a terminal per-slot error, but it
     // must not raise the persistent "engine unavailable" banner: libmpv itself loaded fine.
     @Test
     fun transientEngineInitFailureIsTerminalButDoesNotRaiseThePersistentEngineBanner() =
-        assertTerminalSlotError(SlotErrorEvent(isEngineUnavailable = true), VmStringKey.ERR_PLAYER_ENGINE_UNAVAILABLE)
+        assertTerminalSlotError(
+            SlotErrorEvent(isEngineUnavailable = true),
+            VmStringKey.ERR_PLAYER_ENGINE_UNAVAILABLE,
+            expectedCode = PlaybackErrorCode.UNSUPPORTED,
+        )
 
     // D-54: a Desktop proxy origin/zone policy block is a terminal transport block with its own message,
     // not a provider "refused (403)" and not the HTTPS-downgrade hint.
@@ -132,7 +143,7 @@ class V343PlaybackCoreStoreTest {
     private fun assertTerminalSlotError(
         event: SlotErrorEvent,
         expectedKey: VmStringKey,
-        expectedCode: PlaybackErrorCode = PlaybackErrorCode.UNAVAILABLE,
+        expectedCode: PlaybackErrorCode,
         // true: the failure arrives from END_FILE after the open committed playWhenReady (proxied stream errors).
         failsAfterOpenCommitted: Boolean = false,
     ) = runBlocking {
@@ -269,6 +280,10 @@ class V343PlaybackCoreStoreTest {
             }
             assertEquals(expectedKey.name, errored.singlePlayer.errorMessage)
             assertEquals(expectedCode, errored.singlePlayer.errorCode)
+            if (event.isDrmUnsupported || event.isEngineUnavailable) {
+                val category = PlaybackRecoveryPolicy.classifyFailure(errored.singlePlayer.errorCode, null, false)
+                assertEquals(PlaybackRecoveryHint.NONE, PlaybackRecoveryPolicy.resolveRecoveryHint(category, null))
+            }
             // D-25: an engine-unavailable failure leaves a persistent UI status (banner), not just a timed toast.
             assertEquals(event.isEngineLibraryUnavailable, errored.playerEngineUnavailable)
             if (event.isEngineLibraryUnavailable) {

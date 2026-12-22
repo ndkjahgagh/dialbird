@@ -1007,12 +1007,16 @@ class SyncRepository(
         }
     }
 
-    suspend fun deleteSource(sourceId: String) = globalSyncMutex.withLock {
+    suspend fun deleteSource(
+        sourceId: String,
+        onProgressRemoved: (List<com.dialbird.app.data.db.PlaybackProgressEntity>) -> Unit = {},
+    ) = globalSyncMutex.withLock {
         effectiveGuideHealthStore.removeSource(sourceId)
         withContext(platformIoDispatcher) {
             // The durable marker makes a crash between Room commit and vault removal recoverable.
             secretProvider.markPendingDeletion(sourceId)
             val cancelledBookings = mutableListOf<String>()
+            val removedProgress = mutableListOf<com.dialbird.app.data.db.PlaybackProgressEntity>()
             db.runInWriteTransaction {
                 // Never let a removed provider's booking silently retune another account.
                 // Active captures, saved files and other providers are independent of this removal.
@@ -1028,6 +1032,7 @@ class SyncRepository(
                 db.recentChannelDao().deleteForSource(sourceId)
                 db.channelPrefDao().deleteForSource(sourceId)
                 db.reminderDao().deleteForSource(sourceId)
+                removedProgress.addAll(db.playbackProgressDao().progressForSource(sourceId))
                 db.playbackProgressDao().deleteForSource(sourceId)
                 db.channelDao().deleteBySource(sourceId)
                 db.channelDao().deleteStagingBySource("${sourceId}__staging")
@@ -1040,6 +1045,7 @@ class SyncRepository(
                 db.playlistSourceDao().deleteById(sourceId)
                 deduplicateLocked()
             }
+            if (removedProgress.isNotEmpty()) onProgressRemoved(removedProgress)
             secretProvider.deleteSecrets(sourceId)
             // Purge deleted credentials & LAN artwork origin pins from in-memory resolver immediately (P1-45).
             runCatching { refreshActiveConfiguredSecrets() }

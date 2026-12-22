@@ -2351,4 +2351,14 @@
     <string name="pin_digits_entered">Dígitos inseridos · %1$d</string>
     <string name="source_allow_private_lan_playlist">Permitir que esta lista acesse dispositivos da minha rede local</string>
     <string name="user_sync_restart_required">Sincronização concluída. Reinicie o Dialbird para aplicar todas as alterações.</string>
+    <string name="settings_epg_fallback_title">Preencher lacunas no guia</string>
+    <string name="settings_epg_fallback_summary">Após a próxima atualização, mostrar programas provisórios nos canais sem programação.</string>
+    <string name="settings_vacuum_action">Compactar banco de dados</string>
+    <string name="settings_vacuum_done">Banco de dados compactado.</string>
+    <string name="settings_vacuum_small">Menos de 32 MiB recuperáveis. Nenhuma alteração necessária.</string>
+    <string name="settings_vacuum_space">Espaço insuficiente para compactar o banco de dados.</string>
+    <string name="settings_vacuum_busy">Manutenção indisponível. Tente novamente mais tarde.</string>
+    <string name="err_database_unavailable">Banco de dados indisponível. Verifique o armazenamento do dispositivo.</string>
+    <string name="err_catchup_probe_failed">Não foi possível verificar a disponibilidade da reprise.</string>
+    <string name="err_channel_diagnostics_no_samples">Nenhuma amostra de reprodução. Reproduza este canal primeiro.</string>
 </resources>

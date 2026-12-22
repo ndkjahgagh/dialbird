@@ -180,7 +180,7 @@ class UserSyncController(
                         }
                     } catch (t: Throwable) {
                         if (t is CancellationException) throw t
-                        val safeErr = redactSyncError(t.message, candidate)
+                        val safeErr = localizedSyncError(t.message, candidate)
                         withContext(mainImmediate) {
                             ui.update { cur ->
                                 cur.copy(userSyncStatus = cur.userSyncStatus.copy(lastSyncError = safeErr, testOk = false, testMessage = safeErr))
@@ -198,7 +198,7 @@ class UserSyncController(
                     myGen to candidate
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
-                    val safeErr = redactSyncError(t.message, candidate)
+                    val safeErr = localizedSyncError(t.message, candidate)
                     withContext(mainImmediate) {
                         ui.update { cur ->
                             cur.copy(userSyncStatus = cur.userSyncStatus.copy(lastSyncError = safeErr, testOk = false, testMessage = safeErr))
@@ -273,7 +273,7 @@ class UserSyncController(
         } catch (c: CancellationException) {
             throw c
         } catch (t: Throwable) {
-            val safeErr = redactSyncError(t.message, ui.value.userSyncConfig)
+            val safeErr = localizedSyncError(t.message, ui.value.userSyncConfig)
             withContext(mainImmediate) {
                 toasts.showToast(safeErr)
             }
@@ -372,7 +372,7 @@ class UserSyncController(
                 onFailure = { err ->
                     if (err is CancellationException) throw err
                     if (testGen.get() != myGen) return@fold false
-                    val msg = redactSyncError(err.message ?: err::class.simpleName, cfg, smbCfg)
+                    val msg = localizedSyncError(err.message ?: err::class.simpleName, cfg, smbCfg)
                     withContext(mainImmediate) {
                         if (testGen.get() == myGen) {
                             ui.update { cur ->
@@ -504,7 +504,7 @@ class UserSyncController(
             }
             throw c
         } catch (t: Throwable) {
-            UserSyncResult.Failed(redactSyncError(t.message ?: t::class.simpleName, cfg, smbCfg))
+            UserSyncResult.Failed(localizedSyncError(t.message ?: t::class.simpleName, cfg, smbCfg))
         }
 
         var applyFailure: String? = null
@@ -639,7 +639,7 @@ class UserSyncController(
                     }
                 }
                 is UserSyncResult.Failed -> {
-                    val safeErr = redactSyncError(result.reason, cfg, smbCfg)
+                    val safeErr = localizedSyncError(result.reason, cfg, smbCfg)
                     withContext(mainImmediate) {
                         ui.update { cur ->
                             if (configGen.get() != startConfigGen && !cur.userSyncStatus.isConfigured) {
@@ -702,6 +702,10 @@ class UserSyncController(
     fun hasSyncedBefore(): Boolean {
         if (ui.value.userSyncStatus.lastSyncEpochMs > 0L) return true
         return runCatching { repository.loadTombstones().lastSuccessfulUploadEpochMs > 0L }.getOrDefault(false)
+    }
+
+    fun recordSourceProgressRemoved(rows: List<com.dialbird.app.data.db.PlaybackProgressEntity>) {
+        runCatching { repository.recordSourceProgressRemoved(rows) }
     }
 
     fun recordProgressDeleted(profileId: String, itemKey: String) {
@@ -803,6 +807,9 @@ class UserSyncController(
         activeTestJob?.cancel()
     }
 
+    private fun localizedSyncError(raw: String?, config: UserSyncConfig, smbConfig: SmbDvrConfig? = null) =
+        redactSyncError(raw, config, smbConfig).ifBlank { strings.str(VmStringKey.ERR_SYNC_COULD_NOT_FINISH) }
+
     companion object {
         private val URL_IN_TEXT_RE = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
 
@@ -834,7 +841,7 @@ class UserSyncController(
             smbConfig: SmbDvrConfig? = null,
         ): String {
             var out = raw?.trim().orEmpty()
-            if (out.isEmpty()) return "Sync operation failed"
+            if (out.isEmpty()) return ""
             out = PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(out)
             out = URL_IN_TEXT_RE.replace(out, "[redacted-url]")
             val secrets = listOfNotNull(
@@ -849,7 +856,7 @@ class UserSyncController(
             for (secret in secrets) {
                 out = out.replace(secret, "***")
             }
-            return out.ifBlank { "Sync operation failed" }.take(240)
+            return out.take(240)
         }
     }
 }

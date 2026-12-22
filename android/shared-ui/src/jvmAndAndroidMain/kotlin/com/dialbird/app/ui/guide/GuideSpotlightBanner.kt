@@ -241,8 +241,22 @@ internal fun findMatchingGuideRecordingStatus(
     program: EpgProgramEntity,
     recordings: List<Recording>,
     dispatcharrRecordings: List<DispatcharrServerRecording>,
-): GuideProgramRecordingStatus {
-    var hasScheduled = false
+): GuideProgramRecordingStatus =
+    findGuideRecording(channel, program, recordings, dispatcharrRecordings)?.status ?: GuideProgramRecordingStatus.NONE
+
+internal data class GuideRecordingMatch(
+    val status: GuideProgramRecordingStatus,
+    val local: Recording? = null,
+    val server: DispatcharrServerRecording? = null,
+)
+
+internal fun findGuideRecording(
+    channel: ChannelEntity,
+    program: EpgProgramEntity,
+    recordings: List<Recording>,
+    dispatcharrRecordings: List<DispatcharrServerRecording>,
+): GuideRecordingMatch? {
+    var scheduled: GuideRecordingMatch? = null
     val progStart = program.startEpochSec
     val progEnd = program.endEpochSec
     val midpoint = progStart + (progEnd - progStart) / 2
@@ -254,12 +268,12 @@ internal fun findMatchingGuideRecordingStatus(
             (program.title.isNotBlank() && rec.title.equals(program.title, ignoreCase = true) && midpoint in recStart until recEnd)
         if (!sameSlot) continue
         when (rec.status) {
-            Recording.ACTIVE -> return GuideProgramRecordingStatus.RECORDING
-            Recording.SCHEDULED -> hasScheduled = true
+            Recording.ACTIVE -> return GuideRecordingMatch(GuideProgramRecordingStatus.RECORDING, local = rec)
+            Recording.SCHEDULED -> if (scheduled == null) scheduled = GuideRecordingMatch(GuideProgramRecordingStatus.SCHEDULED, local = rec)
         }
     }
     if (dispatcharrRecordings.isEmpty()) {
-        return if (hasScheduled) GuideProgramRecordingStatus.SCHEDULED else GuideProgramRecordingStatus.NONE
+        return scheduled
     }
     val sourceRows = dispatcharrRecordings.filter { it.sourceId == channel.sourceId }
     val streamKey = com.dialbird.app.data.ingest.DispatcharrUrls.channelKeyFromStreamUrl(channel.streamRef)
@@ -280,12 +294,12 @@ internal fun findMatchingGuideRecordingStatus(
         if (rec.channelId != (mappedId ?: sameNameId)) continue
         if (midpoint !in rec.startEpochSec until rec.endEpochSec) continue
         when (rec.status) {
-            DispatcharrRecordingStatus.RECORDING -> return GuideProgramRecordingStatus.RECORDING
-            DispatcharrRecordingStatus.SCHEDULED -> hasScheduled = true
+            DispatcharrRecordingStatus.RECORDING -> return GuideRecordingMatch(GuideProgramRecordingStatus.RECORDING, server = rec)
+            DispatcharrRecordingStatus.SCHEDULED -> if (scheduled == null) scheduled = GuideRecordingMatch(GuideProgramRecordingStatus.SCHEDULED, server = rec)
             else -> Unit
         }
     }
-    return if (hasScheduled) GuideProgramRecordingStatus.SCHEDULED else GuideProgramRecordingStatus.NONE
+    return scheduled
 }
 
 /** Single shared action ordering & eligibility resolver for Spotlight, ProgramDetailDialog, and Search (G01, G03, G11). */

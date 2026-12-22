@@ -493,4 +493,7 @@
     <string name="vod_download_quota">离线存储已达上限。</string>
     <string name="vod_download_storage">可用空间不足，无法下载。</string>
     <string name="user_sync_restart_required">同步完成。请重新启动 Dialbird 以应用所有更改。</string>
+    <string name="err_database_unavailable">数据库不可用。请检查设备存储空间。</string>
+    <string name="err_catchup_probe_failed">无法检查回看功能是否可用。</string>
+    <string name="err_channel_diagnostics_no_samples">没有播放样本。请先播放此频道。</string>
 </resources>

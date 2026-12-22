@@ -305,7 +305,7 @@ struct SettingsView: View {
                             if !plex.allowSmbDirectPath {
                                 return model.loc("common_off")
                             }
-                            let hostStr = plex.smbHostOverride.isEmpty ? (plex.activeRouteTier == .lanSmb ? "LAN SMB" : "Auto LAN") : plex.smbHostOverride
+                            let hostStr = plex.smbHostOverride.isEmpty ? (plex.activeRouteTier == .lanSmb ? model.loc("plex_route_lan_smb") : model.loc("common_auto")) : plex.smbHostOverride
                             return "\(hostStr) · \(model.loc("settings_plex_smb_mappings_title", Int64(plex.smbMappings.count)))"
                         }()
                         actionRow(
@@ -1168,6 +1168,10 @@ struct SettingsView: View {
                         set: { model.store.setDohSettings(enabled: $0, provider: st.dohProvider) }
                     ))
                     .foregroundStyle(theme.textPrimary)
+
+                    Text(model.loc("apple_doh_playback_notice"))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
 
                     if st.dohEnabled {
                         Picker(model.loc("settings_doh_provider"), selection: Binding(

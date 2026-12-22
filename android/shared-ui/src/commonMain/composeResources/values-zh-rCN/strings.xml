@@ -2312,4 +2312,14 @@
     <string name="pin_digits_entered">已输入数字 · %1$d</string>
     <string name="source_allow_private_lan_playlist">允许此播放列表访问本地网络上的设备</string>
     <string name="user_sync_restart_required">同步完成。请重新启动 Dialbird 以应用所有更改。</string>
+    <string name="settings_epg_fallback_title">填补节目指南空白</string>
+    <string name="settings_epg_fallback_summary">下次刷新指南后，为没有节目表的频道显示占位节目。</string>
+    <string name="settings_vacuum_action">压缩数据库</string>
+    <string name="settings_vacuum_done">数据库已压缩。</string>
+    <string name="settings_vacuum_small">可回收的空间不足 32 MiB，无需更改。</string>
+    <string name="settings_vacuum_space">磁盘空间不足，无法压缩数据库。</string>
+    <string name="settings_vacuum_busy">数据库维护暂不可用，请稍后重试。</string>
+    <string name="err_database_unavailable">数据库不可用。请检查设备存储空间。</string>
+    <string name="err_catchup_probe_failed">无法检查回看功能是否可用。</string>
+    <string name="err_channel_diagnostics_no_samples">没有播放样本。请先播放此频道。</string>
 </resources>

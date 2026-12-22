@@ -39,6 +39,7 @@ object PlaybackRecoveryPolicy {
         httpStatusCode: Int?,
         isDecoderFailure: Boolean,
     ): PlaybackFailureCategory = when {
+        errorCode == PlaybackErrorCode.UNSUPPORTED -> PlaybackFailureCategory.UNKNOWN
         errorCode == PlaybackErrorCode.RECORDING_HANDOFF -> PlaybackFailureCategory.RECORDING_HANDOFF
         errorCode == PlaybackErrorCode.TRANSPORT_BLOCKED -> PlaybackFailureCategory.TRANSPORT_BLOCKED
         isDecoderFailure || errorCode == PlaybackErrorCode.CODEC_EXHAUSTED -> PlaybackFailureCategory.DECODER

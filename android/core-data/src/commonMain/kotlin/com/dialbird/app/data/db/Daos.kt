@@ -1942,9 +1942,22 @@ interface PlaybackProgressDao {
     suspend fun deleteForProfile(profileId: String)
 
     @Query(
+        "SELECT * FROM playback_progress WHERE " +
+            "(channelId IS NOT NULL AND channelId IN (SELECT channelId FROM channels WHERE sourceId = :sourceId)) OR " +
+            "(itemType IN ('replay', 'vod') AND itemId IN (SELECT replayId FROM sports_replays WHERE sourceId = :sourceId)) OR " +
+            "(itemType IN ('iptv_vod','vod') AND substr(itemId, 1, instr(itemId, ':') - 1) IN " +
+            "('xc_vod','xc_ser','xc_ep','st_vod','st_ep') AND " +
+            "instr(substr(itemId, instr(itemId, ':') + 1), :sourceId || ':') = 1)"
+    )
+    suspend fun progressForSource(sourceId: String): List<PlaybackProgressEntity>
+
+    @Query(
         "DELETE FROM playback_progress WHERE " +
             "(channelId IS NOT NULL AND channelId IN (SELECT channelId FROM channels WHERE sourceId = :sourceId)) OR " +
-            "(itemType IN ('replay', 'vod') AND itemId IN (SELECT replayId FROM sports_replays WHERE sourceId = :sourceId))"
+            "(itemType IN ('replay', 'vod') AND itemId IN (SELECT replayId FROM sports_replays WHERE sourceId = :sourceId)) OR " +
+            "(itemType IN ('iptv_vod','vod') AND substr(itemId, 1, instr(itemId, ':') - 1) IN " +
+            "('xc_vod','xc_ser','xc_ep','st_vod','st_ep') AND " +
+            "instr(substr(itemId, instr(itemId, ':') + 1), :sourceId || ':') = 1)"
     )
     suspend fun deleteForSource(sourceId: String)
 

@@ -459,6 +459,9 @@ fun generateLinuxNativeInventoryJson(
     val stagedSoFiles = stagedDir.listFiles { f ->
         f.isFile && f.name.contains(".so") && !Files.isSymbolicLink(f.toPath())
     }?.sortedBy { it.name }.orEmpty()
+    if (pinnedHashes != null && stagedSoFiles.size != pinnedHashes.size) {
+        throw GradleException("Incomplete Linux native library set: expected " + pinnedHashes.size + ", staged " + stagedSoFiles.size)
+    }
     val arch = normalizeNativeArch()
     val archivePattern = sourceArchivePattern?.takeIf { it.isNotBlank() }
         ?: "DialbirdDesktop-{version}-linux-$arch-lgpl-sources.zip"
@@ -475,8 +478,9 @@ fun generateLinuxNativeInventoryJson(
             )
         }
         val pinned = pinnedHashes?.get(sha256.lowercase())
-        if (pinned != null && pinned["filename"] != libFile.name) {
-            throw GradleException("Linux native inventory filename mismatch for " + libFile.name)
+        if (pinned != null && (pinned["filename"] != libFile.name || pinned["soname"] != soname ||
+                (pinned["size_bytes"] as? Number)?.toLong() != libFile.length())) {
+            throw GradleException("Linux native inventory metadata mismatch for " + libFile.name)
         }
         summary.add(Triple(libFile.name, soname, sha256))
         buildString {
@@ -484,7 +488,7 @@ fun generateLinuxNativeInventoryJson(
             append("      \"filename\": ").append(jsonStringLiteral(libFile.name)).append(",\n")
             append("      \"soname\": ").append(jsonStringLiteral(soname)).append(",\n")
             if (pinned != null) {
-                for (field in listOf("version", "license")) {
+                for (field in listOf("component", "version", "license")) {
                     append("      \"").append(field).append("\": ")
                         .append(jsonStringLiteral(pinned[field] as String)).append(",\n")
                 }
@@ -971,7 +975,7 @@ fun packagedMpvLibraries(os: org.gradle.internal.os.OperatingSystem): List<File>
         .distinctBy { it.path }
 }
 
-fun finalizeStagedLinuxMpvDir(dir: File) {
+fun finalizeStagedLinuxMpvDir(dir: File, pinned: Boolean) {
     val soFiles = dir.listFiles { f -> f.isFile && f.name.contains(".so") }
         ?.sortedBy { it.name }
         .orEmpty()
@@ -980,7 +984,8 @@ fun finalizeStagedLinuxMpvDir(dir: File) {
     val rpathRegex = Regex("""\((?:RUNPATH|RPATH)\).*?\[([^\]]+)]""")
     val stagedSoFiles = soFiles.filterNot { Files.isSymbolicLink(it.toPath()) }
     if (stagedSoFiles.size > 1) {
-        val patchelfAvailable = runBoundedToolOutput(listOf("patchelf", "--version")) != null
+        // A reviewed library is already relocatable. Never modify its pinned bytes with patchelf.
+        val patchelfAvailable = !pinned && runBoundedToolOutput(listOf("patchelf", "--version")) != null
         for (stagedFile in stagedSoFiles) {
             if (patchelfAvailable) {
                 stagedFile.setWritable(true, true)
@@ -995,6 +1000,7 @@ fun finalizeStagedLinuxMpvDir(dir: File) {
                     rpath.split(':').any { it.trim() == "\$ORIGIN" }
                 } == true
                 if (!hasOriginRpath) {
+                    if (pinned) throw GradleException("Pinned Linux library lacks \$ORIGIN in RUNPATH: " + stagedFile.name)
                     throw GradleException(
                         "patchelf is required on Linux to set \$ORIGIN DT_RUNPATH on staged native dependency ${stagedFile.name}",
                     )
@@ -1102,10 +1108,14 @@ val linuxNativeInventoryPinPath = providers.gradleProperty("dialbird.linux.nativ
 val linuxRequirePinnedInventory = providers.gradleProperty("dialbird.linux.requirePinnedInventory")
     .orNull?.equals("true", ignoreCase = true) == true
 
+val linuxNativeInventoryFile = linuxNativeInventoryPinPath?.let(::File)
+    ?: repoRootDir?.let { root ->
+        if (linuxRequirePinnedInventory) File(root, "linux/LINUX-NATIVE-INVENTORY.pin.json")
+        else File(root, "linux/.tools/mpv-lgpl/LINUX-NATIVE-INVENTORY.pin.json").takeIf { it.isFile }
+    }
+
 fun loadLinuxPinnedSha256Set(): Map<String, Map<*, *>>? {
-    val pinFile = linuxNativeInventoryPinPath?.let(::File)
-        ?: repoRootDir?.let { File(it, "linux/.tools/mpv-lgpl/LINUX-NATIVE-INVENTORY.pin.json") }
-            ?.takeIf { it.isFile }
+    val pinFile = linuxNativeInventoryFile
     if (pinFile == null) {
         if (linuxRequirePinnedInventory) {
             throw GradleException("REFUSING TO PACKAGE: dialbird.linux.requirePinnedInventory=true but no LINUX-NATIVE-INVENTORY.pin.json found")
@@ -1116,14 +1126,18 @@ fun loadLinuxPinnedSha256Set(): Map<String, Map<*, *>>? {
         throw GradleException("REFUSING TO PACKAGE: Missing Linux native inventory pin file: ${pinFile.absolutePath}")
     }
     val manifest = JsonSlurper().parse(pinFile, "UTF-8") as? Map<*, *>
-    val entries = manifest?.get("native_libraries") as? List<*>
+        ?: throw GradleException("Invalid Linux native inventory")
+    require(manifest["platform"] == "linux" && manifest["arch"] == normalizeNativeArch()) {
+        "Linux native inventory platform or architecture mismatch"
+    }
+    val entries = manifest["native_libraries"] as? List<*>
         ?: throw GradleException("Missing native_libraries in Linux native inventory")
     val pins = mutableMapOf<String, Map<*, *>>()
     for (entry in entries) {
         val library = entry as? Map<*, *> ?: throw GradleException("Invalid Linux native inventory entry")
         val hash = (library["sha256"] as? String)?.lowercase().orEmpty()
         require(hash.matches(Regex("[0-9a-f]{64}")) && hash !in pins) { "Invalid or duplicate Linux SHA-256" }
-        for (name in listOf("filename", "version", "license")) {
+        for (name in listOf("filename", "soname", "component", "version", "license")) {
             require(!(library[name] as? String).isNullOrBlank()) { "Missing Linux native inventory field $name" }
         }
         pins[hash] = library
@@ -1172,7 +1186,8 @@ fun verifyAndWriteLinuxSourceOfferIfProvided(offerOutFile: File) {
 val stagePackagedMpvResources = tasks.register<Sync>("stagePackagedMpvResources") {
     if (org.gradle.internal.os.OperatingSystem.current().isLinux) {
         inputs.property("requirePinnedInventory", linuxRequirePinnedInventory)
-        linuxNativeInventoryPinPath?.let { inputs.file(File(it)) }
+        linuxNativeInventoryFile?.let { inputs.file(it) }
+        linuxSourceMaterialsZip?.let { inputs.file(File(it)) }
     }
     dependsOn(verifyLgplMpvPreflight, verifyDesktopLicenses)
     inputs.property("packageVersion", desktopPackageVersion)
@@ -1204,7 +1219,8 @@ val stagePackagedMpvResources = tasks.register<Sync>("stagePackagedMpvResources"
     doLast {
         val osLicDir = File(destinationDir, "licenses")
         if (os.isLinux) {
-            finalizeStagedLinuxMpvDir(destinationDir)
+            val pins = loadLinuxPinnedSha256Set()
+            finalizeStagedLinuxMpvDir(destinationDir, pinned = pins != null)
             verifyAndWriteLinuxSourceOfferIfProvided(File(osLicDir, linuxNativeOfferFileName))
             generateLinuxNativeInventoryJson(
                 stagedDir = destinationDir,
@@ -1212,7 +1228,7 @@ val stagePackagedMpvResources = tasks.register<Sync>("stagePackagedMpvResources"
                 packageVersion = desktopPackageVersion,
                 releaseChannelUrl = linuxReleaseChannelUrl,
                 sourceArchivePattern = linuxSourceArchivePattern,
-                pinnedHashes = loadLinuxPinnedSha256Set(),
+                pinnedHashes = pins,
             )
         } else if (os.isMacOsX) {
             finalizeStagedMacMpvDir(destinationDir)
@@ -1315,6 +1331,11 @@ verifyDesktopBundledAssets.configure {
 }
 
 val stageDesktopJpackageInput = tasks.register<Sync>("stageDesktopJpackageInput") {
+    if (org.gradle.internal.os.OperatingSystem.current().isLinux) {
+        inputs.property("requirePinnedInventory", linuxRequirePinnedInventory)
+        linuxNativeInventoryFile?.let { inputs.file(it) }
+        linuxSourceMaterialsZip?.let { inputs.file(File(it)) }
+    }
     dependsOn(tasks.named("jar"), ":dvr-agent:jar", verifyLgplMpvPreflight, verifyDesktopLicenses, verifyDesktopBundledAssets)
     inputs.property("packageVersion", desktopPackageVersion)
     inputs.property("linuxReleaseChannelUrl", linuxReleaseChannelUrl)
@@ -1346,7 +1367,8 @@ val stageDesktopJpackageInput = tasks.register<Sync>("stageDesktopJpackageInput"
     doLast {
         val stagedLicDir = File(destinationDir, "licenses")
         if (os.isLinux) {
-            finalizeStagedLinuxMpvDir(destinationDir)
+            val pins = loadLinuxPinnedSha256Set()
+            finalizeStagedLinuxMpvDir(destinationDir, pinned = pins != null)
             verifyAndWriteLinuxSourceOfferIfProvided(File(stagedLicDir, linuxNativeOfferFileName))
             generateLinuxNativeInventoryJson(
                 stagedDir = destinationDir,
@@ -1354,7 +1376,7 @@ val stageDesktopJpackageInput = tasks.register<Sync>("stageDesktopJpackageInput"
                 packageVersion = desktopPackageVersion,
                 releaseChannelUrl = linuxReleaseChannelUrl,
                 sourceArchivePattern = linuxSourceArchivePattern,
-                pinnedHashes = loadLinuxPinnedSha256Set(),
+                pinnedHashes = pins,
             )
         } else if (os.isMacOsX) {
             finalizeStagedMacMpvDir(destinationDir)

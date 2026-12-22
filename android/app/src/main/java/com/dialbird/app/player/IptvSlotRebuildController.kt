@@ -487,8 +487,8 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                         if (guardedGrid) R.string.err_uhd_grid_tcl else R.string.err_unsupported_video_track,
                     )
                     stopStream(managed)
-                    notifySlotError(slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
-                    onStreamUnavailableCode?.invoke(slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
+                    notifySlotError(slotIndex, PlaybackErrorCode.UNSUPPORTED, msg)
+                    onStreamUnavailableCode?.invoke(slotIndex, PlaybackErrorCode.UNSUPPORTED, msg)
                 } else if (hasVideo && videoSelected && !managed.firstFrameRendered && player.playWhenReady) {
                     scheduleBlackScreenWatchdog(managed)
                 }

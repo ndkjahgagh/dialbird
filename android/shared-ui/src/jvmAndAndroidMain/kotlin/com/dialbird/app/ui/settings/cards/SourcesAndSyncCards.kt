@@ -16,6 +16,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.runtime.rememberCoroutineScope
+import com.dialbird.app.data.db.StorageMaintenancePolicy.VacuumEligibility
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.jetbrains.compose.resources.StringResource
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -383,6 +390,9 @@ internal fun BackgroundSyncSettingsCard(
             checked = state.startupCatalogCacheEnabled,
             onCheckedChange = viewModel::setStartupCatalogCacheEnabled,
         )
+        val maintenanceScope = rememberCoroutineScope()
+        var compacting by remember { mutableStateOf(false) }
+        var result by remember { mutableStateOf<StringResource?>(null) }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -402,7 +412,32 @@ internal fun BackgroundSyncSettingsCard(
                     onClick = { viewModel.clearStartupCatalogCache() },
                 )
             }
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_vacuum_action),
+                enabled = !state.isMutationRestricted && !state.isSyncing && !compacting,
+                onClick = {
+                    compacting = true
+                    result = null
+                    maintenanceScope.launch {
+                        try {
+                            result = when (withContext(Dispatchers.IO) { viewModel.runSafeVacuum() }) {
+                                VacuumEligibility.ELIGIBLE -> Res.string.settings_vacuum_done
+                                VacuumEligibility.BELOW_SUGGESTION_THRESHOLD -> Res.string.settings_vacuum_small
+                                VacuumEligibility.INSUFFICIENT_FREE_SPACE -> Res.string.settings_vacuum_space
+                                null -> Res.string.settings_vacuum_busy
+                            }
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (_: Exception) {
+                            result = Res.string.settings_vacuum_busy
+                        } finally {
+                            compacting = false
+                        }
+                    }
+                },
+            )
         }
+        result?.let { Text(stringResource(it), color = DialbirdTextMuted, fontSize = 13.sp) }
         DefaultUserAgentSection(
             defaultUserAgent = state.defaultUserAgent,
             onSaveUserAgent = viewModel::setDefaultUserAgent,

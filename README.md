@@ -208,6 +208,12 @@ Start a recording four ways: **Record** in the live player, schedule from the TV
 
 ---
 
+### User Sync compatibility on the development branch
+
+Update all devices sharing a sync file before the first sync with this build. It reads User Sync schemas 1 through 3 and writes schema 3. Older builds reject the newer file. Keep a copy of the previous file if you need to roll back.
+
+Configure the same provider and account on each device. Dialbird can now match separately added sources and channels by identifiers inside the encrypted sync file. Ambiguous matches are skipped. A sync file does not configure a playlist on a new device.
+
 ## Stalker Portal & Dispatcharr
 
 - **Stalker Portal:** Select **Stalker Portal** in source setup or LAN QR pairing, enter the HTTPS portal URL and registered MAC (plus optional username/password), and import live channels, EPG, and optional VOD / sports replays.

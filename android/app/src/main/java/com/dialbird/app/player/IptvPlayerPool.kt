@@ -1965,7 +1965,7 @@ class IptvPlayerPool(
                 val transportErr = com.dialbird.app.data.ingest.CredentialTransportException.find(err)
                 val localized = AppLocaleContext.wrap(context)
                 if (transportErr != null) {
-                    val msg = transportErr.message ?: localized.getString(R.string.err_provider_requires_https)
+                    val msg = localized.getString(R.string.err_provider_requires_https)
                     notifySlotError(slot.slotIndex, PlaybackErrorCode.TRANSPORT_BLOCKED, msg)
                     onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.TRANSPORT_BLOCKED, msg)
                 } else {

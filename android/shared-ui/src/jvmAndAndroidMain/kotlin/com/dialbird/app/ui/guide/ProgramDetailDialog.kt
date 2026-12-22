@@ -11,6 +11,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import com.dialbird.app.ui.DialbirdConfirmDialog
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -69,6 +73,8 @@ fun ProgramDetailDialog(
     dispatcharrRecordings: List<DispatcharrServerRecording> = emptyList(),
     onStartOver: () -> Unit = onPlayCatchup,
     onViewRecording: () -> Unit = onDismiss,
+    onManageLocal: ((Recording) -> Unit)? = null,
+    onManageServer: ((DispatcharrServerRecording) -> Unit)? = null,
 ) {
     val palette = LocalDialbirdColors.current
     val activeLocale = rememberActiveDialbirdLocale()
@@ -98,6 +104,31 @@ fun ProgramDetailDialog(
         )
     }
     val initialFocusKind = actionPlan.initialFocusAction?.kind
+    var confirmedTarget by remember(channel.channelId, program) { mutableStateOf<GuideRecordingMatch?>(null) }
+    val match = remember(channel, program, recordings, dispatcharrRecordings) {
+        findGuideRecording(channel, program, recordings, dispatcharrRecordings)
+    }
+    val canManageTarget = canRecord && match != null && (
+        (match.local != null && onManageLocal != null) || (match.server != null && onManageServer != null)
+    )
+    if (canManageTarget && match != null && confirmedTarget == match) {
+        val active = match.status == GuideProgramRecordingStatus.RECORDING
+        DialbirdConfirmDialog(
+            title = stringResource(if (active) Res.string.player_stop_recording else Res.string.recordings_cancel_dialog_title),
+            body = match.local?.title ?: match.server?.title?.ifBlank { program.title } ?: program.title,
+            confirmLabel = stringResource(if (active) Res.string.player_stop_recording else Res.string.recordings_cancel_schedule),
+            cancelLabel = stringResource(Res.string.recordings_keep),
+            destructive = true,
+            onConfirm = {
+                confirmedTarget = null
+                match.local?.let { onManageLocal?.invoke(it) }
+                match.server?.let { onManageServer?.invoke(it) }
+                onDismiss()
+            },
+            onDismiss = { confirmedTarget = null },
+        )
+        return
+    }
 
     val day = java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM, activeLocale).apply {
         timeZone = activeTimeZone
@@ -219,7 +250,7 @@ fun ProgramDetailDialog(
                                 focusRequester = req,
                                 selected = action.isPrimary,
                                 accentTint = if (actionPlan.recordingStatus == GuideProgramRecordingStatus.RECORDING) palette.error else palette.accent,
-                                onClick = onViewRecording,
+                                onClick = { if (canManageTarget) confirmedTarget = match else onViewRecording() },
                             )
                         }
                         GuideProgramActionKind.SCHEDULE_RECORDING -> {

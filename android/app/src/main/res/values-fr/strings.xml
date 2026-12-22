@@ -493,4 +493,7 @@
     <string name="vod_download_quota">Limite de stockage hors ligne atteinte.</string>
     <string name="vod_download_storage">Espace insuffisant pour le téléchargement.</string>
     <string name="user_sync_restart_required">Synchronisation terminée. Redémarrez Dialbird pour appliquer tous les changements.</string>
+    <string name="err_database_unavailable">Base de données indisponible. Vérifiez le stockage de l’appareil.</string>
+    <string name="err_catchup_probe_failed">Impossible de vérifier la disponibilité du replay.</string>
+    <string name="err_channel_diagnostics_no_samples">Aucun échantillon de lecture. Lancez d’abord cette chaîne.</string>
 </resources>

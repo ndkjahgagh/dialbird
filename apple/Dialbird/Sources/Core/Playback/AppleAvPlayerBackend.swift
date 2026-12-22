@@ -130,9 +130,9 @@ extension ApplePlayerSlotHandle {
             engine?.emitSlotError(
                 slotId: slotId,
                 errorCode: .transportBlocked,
-                localizedMessage: "Blocked unsupported stream URL scheme",
+                localizedMessage: engine?.playbackMessage("apple_invalid_stream_url"),
                 httpStatusCode: nil,
-                transportErrorMessage: "Blocked unsupported stream URL scheme",
+                transportErrorMessage: engine?.playbackMessage("apple_invalid_stream_url"),
                 isBehindLiveWindow: false,
                 isUnrecognizedFormat: true,
                 isAudioDecoderError: false,
@@ -184,9 +184,9 @@ extension ApplePlayerSlotHandle {
                 self.engine?.emitSlotError(
                     slotId: self.slotId,
                     errorCode: .unavailable,
-                    localizedMessage: "Failed to allocate local origin-bound auth proxy",
+                    localizedMessage: self.engine?.playbackMessage("apple_proxy_failed"),
                     httpStatusCode: nil,
-                    transportErrorMessage: "Failed to allocate local origin-bound auth proxy",
+                    transportErrorMessage: self.engine?.playbackMessage("apple_proxy_failed"),
                     isBehindLiveWindow: false,
                     isUnrecognizedFormat: false,
                     isAudioDecoderError: false,

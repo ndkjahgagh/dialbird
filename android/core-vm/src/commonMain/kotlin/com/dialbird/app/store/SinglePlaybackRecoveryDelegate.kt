@@ -946,7 +946,7 @@ internal class SinglePlaybackRecoveryDelegate(
             }
             playback.handleStreamUnavailable(
                 slotIndex,
-                PlaybackErrorCode.UNAVAILABLE,
+                PlaybackErrorCode.UNSUPPORTED,
                 store.str(if (event.isDrmUnsupported) VmStringKey.ERR_DRM_UNSUPPORTED else VmStringKey.ERR_PLAYER_ENGINE_UNAVAILABLE),
             )
             return

@@ -475,12 +475,45 @@ fun WatchNowHomeScreen(
         then(if (key == firstFocusableKey) Modifier.focusRequester(entryFocus) else Modifier)
             .homeFocus(key)
 
+    var liveHandoff by remember(
+        viewModel, showIptv, state.activeProfile, state.effectiveParentRules, state.isProfileSelectionRequired,
+        state.catalogRevision, state.sources, state.channelPrefs, state.epgSummaryEpochSec, state.epgByChannelId,
+        state.isHostForeground, state.singlePlayer.isSinglePlayerOpen,
+    ) {
+        mutableStateOf(
+            if (showIptv && state.isHostForeground && !state.singlePlayer.isSinglePlayerOpen) {
+                viewModel.loadFreshLiveHandoff()
+            } else null,
+        )
+    }
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        liveHandoff?.let { bookmark ->
+            item("resume_live_handoff") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.common_resume) + " · " + bookmark.programTitle,
+                        modifier = Modifier.weight(1f, fill = false).homeFocus("resume_live_handoff"),
+                        onClick = {
+                            viewModel.resumeLiveHandoff()
+                            liveHandoff = null
+                        },
+                    )
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.common_dismiss),
+                        modifier = Modifier.homeFocus("dismiss_live_handoff"),
+                        onClick = {
+                            viewModel.dismissLiveHandoff()
+                            liveHandoff = null
+                        },
+                    )
+                }
+            }
+        }
         if (state.simpleTvMode) {
             item(key = "simple_tv_quick_actions") {
                 LazyRow(

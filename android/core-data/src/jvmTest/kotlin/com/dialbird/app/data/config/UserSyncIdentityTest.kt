@@ -76,6 +76,31 @@ class UserSyncIdentityTest {
         }
     }
 
+    @Test fun removingSourcePreventsStaleProgressImportAndLeavesUnrelatedRows() = runBlocking {
+        val device = Device("a")
+        try {
+            device.setup()
+            val previous = device.send()
+            val dao = device.db.playbackProgressDao()
+            val other = "xc_vod:ab:201"
+            dao.upsert(PlaybackProgressEntity("iptv_vod:$other", "iptv_vod", other, "News",
+                null, 40_000, 200_000, 2000))
+            com.dialbird.app.data.ingest.SyncRepository(device.db, device.secrets)
+                .deleteSource("a", device.repo::recordSourceProgressRemoved)
+            assertEquals(listOf(other), dao.getAll().map { it.itemId })
+            val local = device.repo.exportLocalPayload("a", 5000)
+            assertEquals(2, local.watchProgress.count { it.deleted })
+            val merged = UserSyncRepository.mergeSyncPayloads(local, previous)
+            assertEquals(listOf(other), merged.watchProgress.filterNot { it.deleted }.map { it.itemId })
+            val expired = UserSyncRepository.mergeSyncPayloads(
+                previous.copy(exportedAtEpochMs = 40L * 86_400_000L, watchProgress = emptyList()), previous,
+            )
+            assertTrue(expired.watchProgress.none { !it.deleted })
+        } finally {
+            device.db.close()
+        }
+    }
+
     @Test fun sameTitlesOnDifferentOrAmbiguousAccountsAreNeverAssigned() = runBlocking {
         val a = Device("a")
         try {

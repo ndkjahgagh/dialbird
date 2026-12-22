@@ -178,7 +178,7 @@ final class AppModel {
         let dbPath = storageDir.appendingPathComponent("dialbird.db").path
 
         #if os(tvOS)
-        showCatalogRecovery = UserDefaults.standard.bool(forKey: Self.catalogInitializedKey)
+        let missingCatalog = UserDefaults.standard.bool(forKey: Self.catalogInitializedKey)
             && !FileManager.default.fileExists(atPath: dbPath)
         let isTvDevice = true
         let supportsPip = false
@@ -251,7 +251,7 @@ final class AppModel {
             let rules = state.effectiveParentRules
             return (rules.restricted && rules.lockReplays) || !state.enabledModules.effectiveDvr
         }
-        engine.unsupportedDrmMessage = { strings.string(forKey: "err_drm_unsupported") }
+        engine.playbackMessage = { strings.string(forKey: $0) }
         engine.externalHandoffAllowed = { [weak weakContainerRef] in
             guard let rules = weakContainerRef?.uiState.value.effectiveParentRules else { return false }
             return ParentalGate.shared.allowsExternalHandoff(rules: rules)
@@ -290,6 +290,9 @@ final class AppModel {
         let initialTag = builtContainer.uiState.value.appLanguageTag
         self.lastAppliedLanguageTag = initialTag
         strings.setLanguageTag(initialTag)
+        #if os(tvOS)
+        showCatalogRecovery = missingCatalog
+        #endif
         AppleReminderBridge.shared.configure(container: builtContainer, strings: strings)
         engine.onSlot0PipEnded = { [weak self] in
             Task { @MainActor [weak self] in

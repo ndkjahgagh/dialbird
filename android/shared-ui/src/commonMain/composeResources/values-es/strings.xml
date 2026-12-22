@@ -2351,4 +2351,14 @@
     <string name="pin_digits_entered">Dígitos introducidos · %1$d</string>
     <string name="source_allow_private_lan_playlist">Permitir que esta lista acceda a los dispositivos de mi red local</string>
     <string name="user_sync_restart_required">Sincronización completada. Reinicia Dialbird para aplicar todos los cambios.</string>
+    <string name="settings_epg_fallback_title">Rellenar huecos en la guía</string>
+    <string name="settings_epg_fallback_summary">Tras la próxima actualización, muestra programas provisionales para canales sin programación.</string>
+    <string name="settings_vacuum_action">Compactar base de datos</string>
+    <string name="settings_vacuum_done">Base de datos compactada.</string>
+    <string name="settings_vacuum_small">Se pueden recuperar menos de 32 MiB. No se necesitan cambios.</string>
+    <string name="settings_vacuum_space">No hay espacio suficiente para compactar la base de datos.</string>
+    <string name="settings_vacuum_busy">Mantenimiento no disponible. Inténtalo más tarde.</string>
+    <string name="err_database_unavailable">Base de datos no disponible. Comprueba el almacenamiento.</string>
+    <string name="err_catchup_probe_failed">No se pudo comprobar si la emisión está disponible para ver en diferido.</string>
+    <string name="err_channel_diagnostics_no_samples">Sin muestras de reproducción. Reproduce primero este canal.</string>
 </resources>

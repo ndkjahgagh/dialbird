@@ -106,7 +106,7 @@ class Wave4BPlexControllerTest {
                     "/library/metadata/888" in urlStr ->
                         """{"MediaContainer":{"Metadata":[{"ratingKey":"888","key":"/library/metadata/888","type":"movie","title":"MultiVersion","duration":2700000}]}}"""
                     "/library/metadata/333" in urlStr ->
-                        """{"MediaContainer":{"Metadata":[{"ratingKey":"333","key":"/library/metadata/333","type":"movie","title":"Outbox Movie","duration":1000000,"viewOffset":100000}]}}"""
+                        """{"MediaContainer":{"Metadata":[{"ratingKey":"333","key":"/library/metadata/333","type":"movie","title":"Outbox Movie","duration":1000000,"viewOffset":100000,"lastViewedAt":5000}]}}"""
                     else -> """{"MediaContainer":{"size":0}}"""
                 }
                 Response.Builder()
@@ -369,7 +369,7 @@ class Wave4BPlexControllerTest {
             recorded.clear()
             val flushed = controller.flushOfflineProgressOutbox()
             assertEquals(1, flushed)
-            assertTrue(recorded.any { "/:/timeline" in it.second && "ratingKey=333" in it.second })
+            assertTrue(recorded.any { "/:/timeline" in it.second && "ratingKey=333" in it.second && "time=20000" in it.second })
             assertTrue(recorded.none { "ratingKey=999" in it.second })
             assertEquals(1, dao.getPendingForServerMachine("srv-A").size)
             assertTrue(dao.getPendingForServerMachine("srv-B").isEmpty())

@@ -80,6 +80,7 @@ import kotlin.concurrent.Volatile
 
 /** What the source/sync domain needs from the rest of MainViewModel. Never called from construction. */
 interface SourceSyncHost {
+    fun onSourceProgressRemoved(rows: List<com.dialbird.app.data.db.PlaybackProgressEntity>) {}
     /** selectSection(NavSection.SETTINGS) */
     fun openSettings()
     fun isHostForeground(): Boolean
@@ -1478,7 +1479,7 @@ class SourceSyncController(
                         if (srcChannelIds.isEmpty()) emptyList()
                         else db.reminderDao().getPending().filter { it.channelId in srcChannelIds }.map { it.reminderId }
                     }
-                    val cancelledBookings = syncRepository.deleteSource(sourceId)
+                    val cancelledBookings = syncRepository.deleteSource(sourceId, host::onSourceProgressRemoved)
                     withContext(ioDispatcher) {
                         cancelledBookings.forEach { id -> runCatching { platform.cancelRecordingAlarm(id) } }
                     }

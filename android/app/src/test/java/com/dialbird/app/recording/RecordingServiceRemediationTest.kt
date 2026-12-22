@@ -21,6 +21,34 @@ import java.util.concurrent.atomic.AtomicLong
 
 class RecordingServiceRemediationTest {
 
+    @Test fun recordingOutcomeTablePreservesMediaAndTerminalCodes() {
+        val cases = listOf(
+            recordingOutcome(true) to (Recording.COMPLETE to RecordingDetailCodes.COMPLETED),
+            recordingOutcome(true, failovers = 2) to (Recording.COMPLETE to RecordingDetailCodes.FAILOVER_RECOVERED),
+            recordingOutcome(true, storageFallback = true, failovers = 1) to
+                (Recording.COMPLETE to RecordingDetailCodes.STORAGE_FALLBACK),
+            recordingOutcome(true, incomplete = true) to (Recording.PARTIAL to RecordingDetailCodes.PARTIAL),
+            recordingOutcome(true, interrupted = true) to (Recording.PARTIAL to RecordingDetailCodes.INTERRUPTED),
+            recordingOutcome(true, stopped = true) to (Recording.COMPLETE to RecordingDetailCodes.STOPPED_BY_USER),
+            recordingOutcome(false, disabled = true) to (Recording.SKIPPED to RecordingDetailCodes.SOURCE_DISABLED),
+            recordingOutcome(false, stopped = true) to (Recording.FAILED to RecordingDetailCodes.STOPPED_BY_USER),
+            recordingOutcome(false, detailCode = RecordingDetailCodes.MISSED_WINDOW) to
+                (Recording.FAILED to RecordingDetailCodes.MISSED_WINDOW),
+            recordingOutcome(false) to (Recording.FAILED to RecordingDetailCodes.STREAM_ERROR),
+        )
+        for ((actual, expected) in cases) {
+            assertEquals(expected, actual.status to actual.detailCode)
+            assertEquals(!actual.playable, actual.deleteLocal)
+            assertFalse(actual.deleteSaf)
+            assertFalse(actual.deleteSmb)
+        }
+        val empty = recordingOutcome(false, safConfirmedEmpty = true, smbReachable = true)
+        assertTrue(empty.deleteSaf)
+        assertTrue(empty.deleteSmb)
+        val playable = recordingOutcome(true, safConfirmedEmpty = true, smbReachable = true)
+        assertFalse(playable.deleteSaf)
+        assertFalse(playable.deleteSmb)
+    }
     // -------------------------------------------------------------------------
     // P0-10: External destination DB path persistence & atomic finalization
     // -------------------------------------------------------------------------

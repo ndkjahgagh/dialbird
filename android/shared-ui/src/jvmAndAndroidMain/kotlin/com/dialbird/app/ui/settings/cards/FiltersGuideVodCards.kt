@@ -248,6 +248,19 @@ internal fun GuideAndMultiViewSettingsCard(
         subtitle = stringResource(Res.string.settings_guide_tz_mv_subtitle),
         modifier = cardModifier,
     ) {
+        var showPlaceholderPrograms by remember(viewModel, state.activeProfile.id) {
+            mutableStateOf(viewModel.isDummyEpgFallbackEnabled())
+        }
+        SettingToggleRow(
+            title = stringResource(Res.string.settings_epg_fallback_title),
+            subtitle = stringResource(Res.string.settings_epg_fallback_summary),
+            checked = showPlaceholderPrograms,
+            enabled = !state.isMutationRestricted,
+            onCheckedChange = {
+                viewModel.setDummyEpgFallbackEnabled(it)
+                showPlaceholderPrograms = viewModel.isDummyEpgFallbackEnabled()
+            },
+        )
         SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.Preview],
             modifier = Modifier.settingTargetAnchor(SettingTarget.Preview),

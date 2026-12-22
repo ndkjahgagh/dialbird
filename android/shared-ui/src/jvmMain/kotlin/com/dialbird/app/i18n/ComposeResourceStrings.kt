@@ -91,6 +91,9 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.ERR_CATCHUP_EXPIRED -> Res.string.err_catchup_expired
     VmStringKey.ERR_CATCHUP_UNAVAILABLE_ON -> Res.string.err_catchup_unavailable_on
     VmStringKey.ERR_DATABASE_INTEGRITY_WARNING -> Res.string.err_database_integrity_warning
+    VmStringKey.ERR_DATABASE_UNAVAILABLE -> Res.string.err_database_unavailable
+    VmStringKey.ERR_CATCHUP_PROBE_FAILED -> Res.string.err_catchup_probe_failed
+    VmStringKey.ERR_CHANNEL_DIAGNOSTICS_NO_SAMPLES -> Res.string.err_channel_diagnostics_no_samples
     VmStringKey.ERR_DVR_MODULE_DISABLED -> Res.string.err_dvr_module_disabled
     VmStringKey.ERR_CHANNEL_AUDIO_OFFSET_GLOBAL -> Res.string.err_channel_audio_offset_global
     VmStringKey.ERR_CHANNEL_AUDIO_OFFSET_MS -> Res.string.err_channel_audio_offset_ms

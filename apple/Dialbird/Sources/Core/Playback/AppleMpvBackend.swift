@@ -370,9 +370,9 @@ extension ApplePlayerSlotHandle {
             engine?.emitSlotError(
                 slotId: slotId,
                 errorCode: .transportBlocked,
-                localizedMessage: "Blocked unsupported stream URL scheme",
+                localizedMessage: engine?.playbackMessage("apple_invalid_stream_url"),
                 httpStatusCode: nil,
-                transportErrorMessage: "Blocked unsupported stream URL scheme",
+                transportErrorMessage: engine?.playbackMessage("apple_invalid_stream_url"),
                 isBehindLiveWindow: false,
                 isUnrecognizedFormat: true,
                 isAudioDecoderError: false,
@@ -470,9 +470,9 @@ extension ApplePlayerSlotHandle {
                 engine?.emitSlotError(
                     slotId: slotId,
                     errorCode: .unavailable,
-                    localizedMessage: "Failed to start origin-bound transport proxy",
+                    localizedMessage: engine?.playbackMessage("apple_proxy_failed"),
                     httpStatusCode: nil,
-                    transportErrorMessage: "Origin-bound transport proxy unavailable",
+                    transportErrorMessage: engine?.playbackMessage("apple_proxy_failed"),
                     isBehindLiveWindow: false,
                     isUnrecognizedFormat: false,
                     isAudioDecoderError: false,
@@ -632,7 +632,7 @@ extension ApplePlayerSlotHandle {
             engine?.emitSlotError(
                 slotId: slotId,
                 errorCode: .codecExhausted,
-                localizedMessage: "Failed to create libmpv player",
+                localizedMessage: engine?.playbackMessage("apple_mpv_start_failed"),
                 httpStatusCode: nil,
                 transportErrorMessage: nil,
                 isBehindLiveWindow: false,
@@ -675,9 +675,9 @@ extension ApplePlayerSlotHandle {
             engine?.emitSlotError(
                 slotId: slotId,
                 errorCode: tlsVerificationEnabled ? .codecExhausted : .unavailable,
-                localizedMessage: tlsVerificationEnabled ? "libmpv initialization failed" : "Cannot enable TLS verification",
+                localizedMessage: engine?.playbackMessage(tlsVerificationEnabled ? "apple_mpv_start_failed" : "apple_tls_start_failed"),
                 httpStatusCode: nil,
-                transportErrorMessage: tlsVerificationEnabled ? nil : "TLS verification unavailable",
+                transportErrorMessage: tlsVerificationEnabled ? nil : engine?.playbackMessage("apple_tls_start_failed"),
                 isBehindLiveWindow: false,
                 isUnrecognizedFormat: false,
                 isAudioDecoderError: false,
@@ -1090,7 +1090,7 @@ extension ApplePlayerSlotHandle {
                                 mpvResumeMs = Int64(sec * 1000.0)
                             }
                             let errCode = endInfo.error != 0 ? endInfo.error : event.pointee.error
-                            let msg = errCode < 0 ? String(cString: mpv_error_string(errCode)) : "Stream playback error"
+                            let msg = errCode < 0 ? String(cString: mpv_error_string(errCode)) : self.engine?.playbackMessage("apple_playback_failed")
                             self.mpvStateLock.lock()
                             let httpStatus = self.lastObservedHttpStatus
                             let retryAfter = self.lastObservedRetryAfter

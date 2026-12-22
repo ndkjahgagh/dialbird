@@ -493,4 +493,7 @@
     <string name="vod_download_quota">Limite de armazenamento offline atingido.</string>
     <string name="vod_download_storage">Espaço insuficiente para baixar.</string>
     <string name="user_sync_restart_required">Sincronização concluída. Reinicie o Dialbird para aplicar todas as alterações.</string>
+    <string name="err_database_unavailable">Banco de dados indisponível. Verifique o armazenamento do dispositivo.</string>
+    <string name="err_catchup_probe_failed">Não foi possível verificar a disponibilidade da reprise.</string>
+    <string name="err_channel_diagnostics_no_samples">Nenhuma amostra de reprodução. Reproduza este canal primeiro.</string>
 </resources>

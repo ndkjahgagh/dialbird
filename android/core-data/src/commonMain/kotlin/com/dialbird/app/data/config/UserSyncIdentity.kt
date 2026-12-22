@@ -21,7 +21,10 @@ internal class UserSyncIdentity(
                 StreamFieldCipher.open(row.streamRef, auth, allowLegacyPlaintext = true)
             }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
             val parts = when (type) {
-                SourceType.XTREAM -> listOf(ref.substringBeforeLast('.'))
+                SourceType.XTREAM -> listOf(
+                    if (ref.startsWith("xtream:live:") && ref.substringAfterLast('.').lowercase() in liveExtensions)
+                        ref.substringBeforeLast('.') else ref,
+                )
                 SourceType.M3U_PLAYLIST -> M3uChannelStorage.identity(ref, row.tvgId, row.title, row.rawGroup)
                 else -> listOf(ref)
             }
@@ -121,6 +124,7 @@ internal class UserSyncIdentity(
         }
 
         private val vodTypes = setOf("xc_vod", "xc_ser", "xc_ep", "st_vod", "st_ep")
+        private val liveExtensions = setOf("ts", "m3u8", "mpegts", "mp4")
         private val liveTypes = setOf("live", "channel", "catchup")
 
         private fun UserSyncPayload.translate(
@@ -146,8 +150,8 @@ internal class UserSyncIdentity(
                 channelPrefs = channelPrefs.filter { available(it.channelId) }.map {
                     it.copy(
                         channelId = channel(it.channelId),
-                        backupChannelId = it.backupChannelId?.let(::channel),
-                        backupChannelIds = it.backupChannelIds?.map(::channel),
+                        backupChannelId = it.backupChannelId?.takeIf(::available)?.let(::channel),
+                        backupChannelIds = it.backupChannelIds?.filter(::available)?.map(::channel),
                     )
                 },
                 followedProgrammes = followedProgrammes.filter { it.channelId == null || available(it.channelId) }
@@ -156,7 +160,7 @@ internal class UserSyncIdentity(
                     val id = item(it.itemId, it.itemType) ?: return@mapNotNull null
                     it.copy(
                         itemId = id, itemKey = if (id == it.itemId) it.itemKey else "${it.itemType}:$id",
-                        channelId = it.channelId?.let(::channel),
+                        channelId = it.channelId?.takeIf(::available)?.let(::channel),
                     )
                 },
                 vodWatchlist = vodWatchlist.mapNotNull {

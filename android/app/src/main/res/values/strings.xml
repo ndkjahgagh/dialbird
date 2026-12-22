@@ -501,4 +501,7 @@
     <string name="vod_download_quota">Offline storage limit reached.</string>
     <string name="vod_download_storage">Not enough free space to download.</string>
     <string name="user_sync_restart_required">Sync completed. Restart Dialbird to apply all changes.</string>
+    <string name="err_database_unavailable">Database unavailable. Check device storage.</string>
+    <string name="err_catchup_probe_failed">Could not check catch-up availability.</string>
+    <string name="err_channel_diagnostics_no_samples">No playback samples. Start playing this channel first.</string>
 </resources>
