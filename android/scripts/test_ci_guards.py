@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+from io import StringIO
 import pathlib
 import subprocess
 import sys
@@ -94,7 +96,14 @@ class CiGuardsTest(unittest.TestCase):
             wf.write_text(f"env:\n  STREAM: {leaked_url}\n", encoding="utf-8")
             subprocess.run(["git", "add", ".github/workflows/test.yml"], cwd=repo, check=True)
 
-            self.assertEqual(ci_guards.cmd_credentials(include_untracked=False, root=repo), 1)
+            # GitHub interprets a printed ::error:: as a live workflow annotation.
+            # Assert the expected diagnostics locally for these synthetic failures.
+            with redirect_stdout(StringIO()) as tracked:
+                result = ci_guards.cmd_credentials(include_untracked=False, root=repo)
+            self.assertEqual(result, 1)
+            self.assertIn(".github/workflows/test.yml:2 [xtream_path]", tracked.getvalue())
+            self.assertIn("::error::", tracked.getvalue())
+            self.assertNotIn(leaked_url, tracked.getvalue())
 
             # Fix tracked file; add untracked file in docs/ containing a token.
             wf.write_text("env:\n  STREAM: https://example.invalid/live/u/p/1.ts\n", encoding="utf-8")
@@ -107,7 +116,12 @@ class CiGuardsTest(unittest.TestCase):
 
             # Tracked-only stays clean; --include-untracked catches it.
             self.assertEqual(ci_guards.cmd_credentials(include_untracked=False, root=repo), 0)
-            self.assertEqual(ci_guards.cmd_credentials(include_untracked=True, root=repo), 1)
+            with redirect_stdout(StringIO()) as untracked:
+                result = ci_guards.cmd_credentials(include_untracked=True, root=repo)
+            self.assertEqual(result, 1)
+            self.assertIn("docs/notes.md:1 [plex_token]", untracked.getvalue())
+            self.assertIn("::error::", untracked.getvalue())
+            self.assertNotIn(leaked_tok, untracked.getvalue())
 
 
 if __name__ == "__main__":
