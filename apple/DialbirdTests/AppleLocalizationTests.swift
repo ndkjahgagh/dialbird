@@ -136,6 +136,22 @@ final class AppleLocalizationTests: XCTestCase {
                             "other": ["stringUnit": ["value": "%1$@ · %2$lld channels"]]
                         ]
                     ]
+                ],
+                // Compiled .loctable representation for positional multi-arg plurals (%2$#@var@).
+                "multiview_save_current_layout": [
+                    "NSStringLocalizedFormatKey": "%2$#@count@",
+                    "count": [
+                        "one": "Save current layout (%1$@ · %2$lld channel)",
+                        "other": "Save current layout (%1$@ · %2$lld channels)"
+                    ]
+                ],
+                // Compiled .loctable representation with inline %2$#@var@ and unpositioned %lld inside varDict.
+                "jellyfin_artwork_load_failed": [
+                    "NSStringLocalizedFormatKey": "Artwork could not load (%1$@ · %2$#@failed@)",
+                    "failed": [
+                        "one": "%lld failed",
+                        "other": "%lld failed"
+                    ]
                 ]
             ],
             "es": [
@@ -176,6 +192,18 @@ final class AppleLocalizationTests: XCTestCase {
         XCTAssertEqual(bridge.pluralString(forKey: "sources", count: 5), "5 sources")
         XCTAssertEqual(bridge.pluralString(forKey: "onboarding_source_channels", count: 1, args: ["Home"]), "Home · 1 channel")
         XCTAssertEqual(bridge.pluralString(forKey: "onboarding_source_channels", count: 8, args: ["Home"]), "Home · 8 channels")
+        XCTAssertEqual(
+            bridge.pluralString(forKey: "multiview_save_current_layout", count: 1, args: ["1x1"]),
+            "Save current layout (1x1 · 1 channel)"
+        )
+        XCTAssertEqual(
+            bridge.pluralString(forKey: "multiview_save_current_layout", count: 4, args: ["2x2"]),
+            "Save current layout (2x2 · 4 channels)"
+        )
+        XCTAssertEqual(
+            bridge.pluralString(forKey: "jellyfin_artwork_load_failed", count: 2, args: ["Jellyfin"]),
+            "Artwork could not load (Jellyfin · 2 failed)"
+        )
 
         // Instant runtime switch to Spanish without .lproj bundles.
         bridge.setLanguageTag("es")

@@ -1565,12 +1565,14 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         // L060 / M033: Source editor helpers & validators.
         XCTAssertEqual(SourcesManagerSheet.parseClampedEpgOffsetMinutes("999"), 720)
         XCTAssertEqual(SourcesManagerSheet.parseClampedEpgOffsetMinutes("-999"), -720)
-        XCTAssertTrue(AppleModelBuilders.shared.validStalkerSource(url: "http://portal.example.invalid/c/", mac: "00:1A:79:12:34:56"))
-        XCTAssertFalse(AppleModelBuilders.shared.validStalkerSource(url: "http://portal.example.invalid/c/", mac: "bad-mac"))
-        XCTAssertEqual(AppleModelBuilders.shared.hdHomeRunBase(url: "192.168.1.50"), "http://192.168.1.50")
+        XCTAssertTrue(AppleModelBuilders.shared.validStalkerSource(url: "https://portal.example.invalid/c/", mac: "00:1A:79:12:34:56"))
+        XCTAssertFalse(AppleModelBuilders.shared.validStalkerSource(url: "http://portal.example.invalid/c/", mac: "00:1A:79:12:34:56"))
+        XCTAssertFalse(AppleModelBuilders.shared.validStalkerSource(url: "https://portal.example.invalid/c/", mac: "bad-mac"))
+        XCTAssertEqual(AppleModelBuilders.shared.hdHomeRunBase(url: "192.168.1.50"), "192.168.1.50")
+        XCTAssertEqual(AppleModelBuilders.shared.hdHomeRunBase(url: "http://192.168.1.50:9191/hdhr/"), "192.168.1.50:9191/hdhr")
         XCTAssertNil(AppleModelBuilders.shared.hdHomeRunBase(url: "https://example.com"))
-        XCTAssertEqual(AppleModelBuilders.shared.dispatcharrBase(url: "https://tv.example.invalid/main/"), "https://tv.example.invalid")
-        XCTAssertEqual(AppleModelBuilders.shared.dispatcharrProfileFromUrl(url: "https://tv.example.invalid/main/"), "main")
+        XCTAssertEqual(AppleModelBuilders.shared.dispatcharrBase(url: "https://tv.example.invalid/output/m3u/main/"), "https://tv.example.invalid")
+        XCTAssertEqual(AppleModelBuilders.shared.dispatcharrProfileFromUrl(url: "https://tv.example.invalid/output/m3u/main/"), "main")
         XCTAssertNil(existing.configuredMaxConnections)
     }
 
@@ -1746,6 +1748,12 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         defer { engine.releaseSlot(slotId: 0) }
         let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
 
+        let baseCfg = livePlaybackConfig()
+        let badReq = AppleModelBuilders.shared.makePlaybackRequest(
+            url: "invalid://bad", userAgent: "UA", headers: [:], allowPrivateLan: false
+        )
+        slot.openResolvedStream(resolved: badReq, config: baseCfg)
+
         slot.selectTrack(type: .audio, trackId: "2")
         slot.selectTrack(type: .text, trackId: "4")
         slot.setAudioDelayMs(delayMs: 250)
@@ -1753,16 +1761,12 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertEqual(slot.selectedSubtitleOverride, "4")
         XCTAssertEqual(slot.currentAudioDelayMs, 250)
 
-        let baseCfg = livePlaybackConfig()
         let keepOverridesCfg = SlotPlaybackConfig(
             channelId: baseCfg.channelId, isLive: true, isMultiView: false, forcedFormat: .auto,
             playWhenReady: true, startPositionMs: nil, isVodReplay: false, bypassVodDiskCache: true,
             preserveTrackOverrides: true, preferExtensionAudio: false, enableMediaSession: false,
             engineConfig: playbackEngineFixture(), aspectMode: .fit, videoDecoderOverride: nil,
             loudnessMode: .off, backupDnsAttempted: false, externalSubtitles: [], subtitlesDisabled: false
-        )
-        let badReq = AppleModelBuilders.shared.makePlaybackRequest(
-            url: "invalid://bad", userAgent: "UA", headers: [:], allowPrivateLan: false
         )
         slot.openResolvedStream(resolved: badReq, config: keepOverridesCfg)
         XCTAssertEqual(slot.selectedAudioOverride, "2")

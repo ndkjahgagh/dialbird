@@ -6,7 +6,8 @@ import DialbirdCore
 /// 27 plural keys without relying on legacy `.lproj` or `.stringsdict` bundles.
 final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Sendable {
     private static let missingSentinel = "\u{0000}__DIALBIRD_MISSING_LOC_KEY__"
-    private static let pluralVarRegex = try? NSRegularExpression(pattern: #"%#@([^@]+)@"#)
+    private static let pluralVarRegex = try? NSRegularExpression(pattern: #"%(?:(\d+)\$)?#@([^@]+)@"#)
+    private static let unpositionedIntSpecRegex = try? NSRegularExpression(pattern: #"(%%)|%([0-9.\-+']*(?:ll|l)?[diu])"#)
     private static let positionalIndexRegex = try? NSRegularExpression(pattern: #"%(\d+)\$"#)
     private static let sequentialSpecRegex = try? NSRegularExpression(pattern: #"(?<!%)%[0-9.\-+]*[a-zA-Z@]+"#)
     private static let firstStringPosRegex = try? NSRegularExpression(pattern: #"%1\$[0-9.\-+]*([@s])"#)
@@ -360,22 +361,36 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
     static func resolvePluralEntry(_ entry: [String: Any], count: Int, languageTag: String) -> String? {
         let category = cldrPluralCategory(for: count, languageTag: languageTag)
 
-        // Case 1: Compiled .loctable / .stringsdict NSStringLocalizedFormatKey with %#@var@ substitutions.
+        // Case 1: Compiled .loctable / .stringsdict NSStringLocalizedFormatKey with %#@var@ or %N$#@var@ substitutions.
         if let formatKey = entry["NSStringLocalizedFormatKey"] as? String {
             var resolved = formatKey
             if let regex = pluralVarRegex {
-                let matches = regex.matches(in: formatKey, range: NSRange(formatKey.startIndex..., in: formatKey))
-                for match in matches.reversed() {
-                    guard let fullRange = Range(match.range, in: formatKey),
-                          let varRange = Range(match.range(at: 1), in: formatKey) else { continue }
-                    let varName = String(formatKey[varRange])
-                    if let varDict = entry[varName] as? [String: Any] {
-                        let chosen = extractCategoryString(from: varDict, category: category) ?? ""
+                for _ in 0..<4 {
+                    let matches = regex.matches(in: resolved, range: NSRange(resolved.startIndex..., in: resolved))
+                    if matches.isEmpty { break }
+                    var didReplace = false
+                    for match in matches.reversed() {
+                        guard let fullRange = Range(match.range, in: resolved),
+                              let varRange = Range(match.range(at: 2), in: resolved) else { continue }
+                        let varName = String(resolved[varRange])
+                        guard let varDict = entry[varName] as? [String: Any] else { continue }
+                        var chosen = extractCategoryString(from: varDict, category: category) ?? ""
+                        if match.range(at: 1).location != NSNotFound,
+                           let posRange = Range(match.range(at: 1), in: resolved),
+                           let pos = Int(resolved[posRange]), pos > 0 {
+                            chosen = repositionUnindexedIntSpecifiers(in: chosen, position: pos)
+                        }
                         resolved.replaceSubrange(fullRange, with: chosen)
+                        didReplace = true
                     }
+                    if !didReplace { break }
                 }
             }
-            if !resolved.isEmpty && !resolved.contains("%#@") {
+            let hasUnresolvedVar = pluralVarRegex?.firstMatch(
+                in: resolved,
+                range: NSRange(resolved.startIndex..., in: resolved)
+            ) != nil
+            if !resolved.isEmpty && !hasUnresolvedVar {
                 return resolved
             }
         }
@@ -392,6 +407,21 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
             return chosen
         }
         return nil
+    }
+
+    private static func repositionUnindexedIntSpecifiers(in text: String, position: Int) -> String {
+        guard let regex = unpositionedIntSpecRegex else { return text }
+        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        guard !matches.isEmpty else { return text }
+        var result = text
+        for match in matches.reversed() {
+            guard match.range(at: 2).location != NSNotFound,
+                  let fullRange = Range(match.range, in: result),
+                  let specRange = Range(match.range(at: 2), in: result) else { continue }
+            let spec = result[specRange]
+            result.replaceSubrange(fullRange, with: "%\(position)$\(spec)")
+        }
+        return result
     }
 
     private static func extractCategoryString(from dict: [String: Any], category: String) -> String? {
