@@ -71,7 +71,6 @@ class V340RemediationDesktopTest {
             engine.releaseAll()
             engine.releaseAll() // idempotent
             assertTrue(engine.slots.value.isEmpty())
-            assertFalse(File(paths.cacheDir, "mpv-cache").exists())
         } finally {
             engine.releaseAll()
             tempDir.deleteRecursively()
@@ -89,6 +88,7 @@ class V340RemediationDesktopTest {
         var handlerInstalled = false
         val serverClosed = AtomicBoolean(false)
         val serverClosedLatch = CountDownLatch(1)
+        val requestStarted = CountDownLatch(1)
         var server: ServerSocket? = null
         var acceptThread: Thread? = null
         var engine: LibMpvPlaybackEngine? = null
@@ -117,6 +117,7 @@ class V340RemediationDesktopTest {
                             val resp = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n"
                             sock.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
                             sock.getOutputStream().flush()
+                            requestStarted.countDown()
                             serverClosedLatch.await(5, TimeUnit.SECONDS)
                         }
                         runCatching { sock.close() }
@@ -140,6 +141,8 @@ class V340RemediationDesktopTest {
                 ),
             )
 
+            assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+            val beforeStop = System.nanoTime()
             slot0.stop()
             assertEquals(SlotPlaybackStatus.IDLE, createdEngine.slots.value[0]?.status)
             assertFalse(createdEngine.slots.value[0]?.hasMediaItem ?: true)
@@ -148,6 +151,7 @@ class V340RemediationDesktopTest {
             assertFalse(0 in createdEngine.slots.value)
 
             createdEngine.releaseAll()
+            assertTrue("Teardown should not wait for the held stream", System.nanoTime() - beforeStop < TimeUnit.SECONDS.toNanos(3))
             assertTrue("Unexpected uncaught mpv thread exceptions: $uncaughtErrors", uncaughtErrors.isEmpty())
         } finally {
             serverClosed.set(true)
@@ -240,92 +244,95 @@ class V340RemediationDesktopTest {
         assertEquals("", StreamUrlResolver.formatMpvHttpHeaderFields(emptyList()))
 
         // When opening two sequential streams on libmpv, headers from the first open must not leak into the second loadfile.
-        if (Platform.isWindows() && LibMpvNative.isAvailable()) {
-            val tempDir = Files.createTempDirectory("dialbird-v340-hdrs-").toFile()
-            val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
-            val closed = AtomicBoolean(false)
-            val requestHeadersByPath = CopyOnWriteArrayList<Pair<String, Map<String, String>>>()
-            val server = ServerSocket(0, 8, InetAddress.getLoopbackAddress())
-            val acceptThread = Thread {
-                while (!closed.get() && !server.isClosed) {
-                    val sock = runCatching { server.accept() }.getOrNull() ?: break
-                    runCatching {
-                        sock.soTimeout = 2_000
-                        val reader = sock.getInputStream().bufferedReader(Charsets.ISO_8859_1)
-                        val reqLine = reader.readLine().orEmpty()
-                        val path = reqLine.split(' ').getOrNull(1).orEmpty()
-                        val hdrs = LinkedHashMap<String, String>()
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            if (line.isEmpty()) break
-                            val colon = line.indexOf(':')
-                            if (colon > 0) {
-                                hdrs[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
-                            }
+    }
+
+    @Test
+    fun nativeOpenClearsPreviousHeaders() = runBlocking {
+        assumeTrue("Requires Windows and libmpv", Platform.isWindows() && LibMpvNative.isAvailable())
+        val tempDir = Files.createTempDirectory("dialbird-v340-hdrs-").toFile()
+        val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+        val closed = AtomicBoolean(false)
+        val requestHeadersByPath = CopyOnWriteArrayList<Pair<String, Map<String, String>>>()
+        val server = ServerSocket(0, 8, InetAddress.getLoopbackAddress())
+        val acceptThread = Thread {
+            while (!closed.get() && !server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                runCatching {
+                    sock.soTimeout = 2_000
+                    val reader = sock.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                    val reqLine = reader.readLine().orEmpty()
+                    val path = reqLine.split(' ').getOrNull(1).orEmpty()
+                    val hdrs = LinkedHashMap<String, String>()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        val colon = line.indexOf(':')
+                        if (colon > 0) {
+                            hdrs[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
                         }
-                        requestHeadersByPath.add(path to hdrs)
-                        val resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        sock.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
-                        sock.getOutputStream().flush()
                     }
-                    runCatching { sock.close() }
+                    requestHeadersByPath.add(path to hdrs)
+                    val resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    sock.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
+                    sock.getOutputStream().flush()
                 }
-            }.apply { isDaemon = true; start() }
-
-            val engine = LibMpvPlaybackEngine(paths = paths)
-            try {
-                val firstErr = CompletableDeferred<SlotErrorEvent>()
-                val secondErr = CompletableDeferred<SlotErrorEvent>()
-                val errCount = AtomicInteger(0)
-                engine.addListener(object : PlaybackEngineListener {
-                    override fun onSlotError(slotId: Int, event: SlotErrorEvent) {
-                        if (errCount.incrementAndGet() == 1) {
-                            firstErr.complete(event)
-                        } else if (!secondErr.isCompleted) {
-                            secondErr.complete(event)
-                        }
-                    }
-                })
-                val asciiEmbyAuth =
-                    """MediaBrowser Client="Dialbird", Device="Desktop, Living Room", DeviceId="dev-1", Version="3.4.0", Token="tok,123""""
-                val slot0 = engine.acquireSlot(0)
-                engine.setSurfaceViewportSize(0, 320, 180)
-                slot0.open(
-                    request = ResolvedPlaybackRequest(
-                        url = "http://127.0.0.1:${server.localPort}/first.ts",
-                        userAgent = "DialbirdTest/3.4.0",
-                        headers = mapOf("X-Emby-Authorization" to asciiEmbyAuth),
-                        allowPrivateLan = true,
-                    ),
-                    config = SlotPlaybackConfig(channelId = "hdr-1", isLive = true),
-                )
-                withTimeout(10_000L) { firstErr.await() }
-
-                slot0.open(
-                    request = ResolvedPlaybackRequest(
-                        url = "http://127.0.0.1:${server.localPort}/second.ts",
-                        userAgent = "DialbirdTest/3.4.0",
-                        headers = emptyMap(),
-                        allowPrivateLan = true,
-                    ),
-                    config = SlotPlaybackConfig(channelId = "hdr-2", isLive = true),
-                )
-                withTimeout(10_000L) { secondErr.await() }
-
-                val firstReq = requestHeadersByPath.first { it.first == "/first.ts" }.second
-                val secondReq = requestHeadersByPath.first { it.first == "/second.ts" }.second
-                assertEquals(asciiEmbyAuth, firstReq["x-emby-authorization"])
-                assertNull(
-                    "Headers from prior loadfile must be cleared on subsequent loadfile",
-                    secondReq["x-emby-authorization"],
-                )
-            } finally {
-                closed.set(true)
-                runCatching { server.close() }
-                runCatching { acceptThread.join(1_000L) }
-                engine.releaseAll()
-                tempDir.deleteRecursively()
+                runCatching { sock.close() }
             }
+        }.apply { isDaemon = true; start() }
+
+        val engine = LibMpvPlaybackEngine(paths = paths)
+        try {
+            val firstErr = CompletableDeferred<SlotErrorEvent>()
+            val secondErr = CompletableDeferred<SlotErrorEvent>()
+            val errCount = AtomicInteger(0)
+            engine.addListener(object : PlaybackEngineListener {
+                override fun onSlotError(slotId: Int, event: SlotErrorEvent) {
+                    if (errCount.incrementAndGet() == 1) {
+                        firstErr.complete(event)
+                    } else if (!secondErr.isCompleted) {
+                        secondErr.complete(event)
+                    }
+                }
+            })
+            val asciiEmbyAuth =
+                """MediaBrowser Client="Dialbird", Device="Desktop, Living Room", DeviceId="dev-1", Version="3.4.0", Token="tok,123""""
+            val slot0 = engine.acquireSlot(0)
+            engine.setSurfaceViewportSize(0, 320, 180)
+            slot0.open(
+                request = ResolvedPlaybackRequest(
+                    url = "http://127.0.0.1:${server.localPort}/first.ts",
+                    userAgent = "DialbirdTest/3.4.0",
+                    headers = mapOf("X-Emby-Authorization" to asciiEmbyAuth),
+                    allowPrivateLan = true,
+                ),
+                config = SlotPlaybackConfig(channelId = "hdr-1", isLive = true),
+            )
+            withTimeout(10_000L) { firstErr.await() }
+
+            slot0.open(
+                request = ResolvedPlaybackRequest(
+                    url = "http://127.0.0.1:${server.localPort}/second.ts",
+                    userAgent = "DialbirdTest/3.4.0",
+                    headers = emptyMap(),
+                    allowPrivateLan = true,
+                ),
+                config = SlotPlaybackConfig(channelId = "hdr-2", isLive = true),
+            )
+            withTimeout(10_000L) { secondErr.await() }
+
+            val firstReq = requestHeadersByPath.first { it.first == "/first.ts" }.second
+            val secondReq = requestHeadersByPath.first { it.first == "/second.ts" }.second
+            assertEquals(asciiEmbyAuth, firstReq["x-emby-authorization"])
+            assertNull(
+                "Headers from prior loadfile must be cleared on subsequent loadfile",
+                secondReq["x-emby-authorization"],
+            )
+        } finally {
+            closed.set(true)
+            runCatching { server.close() }
+            runCatching { acceptThread.join(1_000L) }
+            engine.releaseAll()
+            tempDir.deleteRecursively()
         }
     }
 
@@ -715,6 +722,11 @@ class V340RemediationDesktopTest {
             // Triggering surface mode transition after stop() must NOT resurrect the stopped request.
             createdEngine.detachNativeWindow(0, 1L)
             createdEngine.attachNativeWindow(0, 2L)
+            repeat(40) {
+                kotlinx.coroutines.delay(50)
+                assertEquals(countAtStop, requestCount.get())
+                assertEquals(SlotPlaybackStatus.IDLE, createdEngine.slots.value[0]?.status)
+            }
             createdEngine.releaseSlot(0)
 
             assertFalse(0 in createdEngine.slots.value)

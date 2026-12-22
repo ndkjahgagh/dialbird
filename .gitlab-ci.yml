@@ -20,6 +20,14 @@ credential_guard:
   script:
     - apk add --no-cache git python3
     - python3 -B android/scripts/ci_guards.py credentials
+    - |
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        version="$(sed -n 's/^dialbirdVersionName=//p' android/gradle.properties | tr -d '\r')"
+        if [ -z "$version" ] || [ "${CI_COMMIT_TAG#v}" != "$version" ]; then
+          echo "Release tag does not match dialbirdVersionName"
+          exit 1
+        fi
+      fi
 
 lgpl_and_locale_guard:
   stage: guard
@@ -288,7 +296,10 @@ desktop_linux_package:
         curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
           -o /tmp/linux-lgpl-sources.zip "${LINUX_LGPL_SOURCES_URL}"
         printf '%s  %s\n' "${LINUX_LGPL_SOURCES_SHA256}" /tmp/linux-lgpl-sources.zip | sha256sum -c -
-        LINUX_SOURCE_GRADLE_ARGS="-Pdialbird.linux.sourceMaterialsZip=/tmp/linux-lgpl-sources.zip -Pdialbird.linux.sourceMaterialsSha256=${LINUX_LGPL_SOURCES_SHA256} -Pdialbird.linux.sourceUrl=${LINUX_LGPL_SOURCES_URL}"
+        # Trust only an inventory included in the source archive verified above, never runner-local hashes.
+        python3 -m zipfile -t /tmp/linux-lgpl-sources.zip
+        python3 -c 'import zipfile, pathlib; z=zipfile.ZipFile("/tmp/linux-lgpl-sources.zip"); pathlib.Path("/tmp/linux-pin.json").write_bytes(z.read("LINUX-NATIVE-INVENTORY.pin.json"))'
+        LINUX_SOURCE_GRADLE_ARGS="-Pdialbird.linux.nativeInventoryPin=/tmp/linux-pin.json -Pdialbird.linux.requirePinnedInventory=true -Pdialbird.linux.sourceMaterialsZip=/tmp/linux-lgpl-sources.zip -Pdialbird.linux.sourceMaterialsSha256=${LINUX_LGPL_SOURCES_SHA256} -Pdialbird.linux.sourceUrl=${LINUX_LGPL_SOURCES_URL}"
       fi
     - cd android
     - |
@@ -318,6 +329,9 @@ desktop_linux_package:
         exit 1
       fi
       python3 scripts/linux-native-closure.py --verify "$(dirname "$staged_mpv")"
+      launcher="$(find app-desktop/build/compose/binaries/main/app -type f -path '*/bin/DialbirdDesktop' | head -n 1)"
+      test -x "$launcher"
+      timeout 90 "$launcher" --probe
       extracted_deb="$(mktemp -d)"
       extracted_rpm="$(mktemp -d)"
       trap 'rm -rf -- "$extracted_deb" "$extracted_rpm"' EXIT
@@ -335,15 +349,15 @@ desktop_linux_package:
         exit 1
       fi
       # Only the portable soname Requires (plus scriptlet interpreters) may survive normalization.
-      python3 scripts/linux-native-closure.py --rpm-requires | tr ',' '\n' | sort -u > "$extracted_rpm.expected"
+      rpm_abs="$(pwd)/$rpm_file"
+      (cd "$extracted_rpm" && rpm2cpio "$rpm_abs" | cpio -idm --quiet --no-absolute-filenames)
+      python3 scripts/linux-native-closure.py --rpm-requires --payload "$extracted_rpm" | tr ',' '\n' | sort -u > "$extracted_rpm.expected"
       rpm -qpR --nosignature --nodigest "$rpm_file" | awk '{print $1}' | grep -v '^rpmlib(' | grep -vx '/bin/sh' | sort -u > "$extracted_rpm.actual"
       if ! diff -u "$extracted_rpm.expected" "$extracted_rpm.actual"; then
         echo "ERROR: $rpm_file Requires differ from the portable set"
         exit 1
       fi
       echo "Verified .rpm Requires: $(tr '\n' ' ' < "$extracted_rpm.actual")"
-      rpm_abs="$(pwd)/$rpm_file"
-      (cd "$extracted_rpm" && rpm2cpio "$rpm_abs" | cpio -idm --quiet --no-absolute-filenames)
       rpm_mpv="$(find "$extracted_rpm" -name 'libmpv.so.2' -o -name 'libmpv.so' | head -n 1)"
       if [ -z "$rpm_mpv" ]; then
         echo "ERROR: Expected libmpv in the .rpm payload"
@@ -385,7 +399,7 @@ desktop_linux_rpm_fedora:
       trap 'rm -rf -- "$work"' EXIT
       cp "$rpm_file" "$work/dialbird.rpm"
       python3 scripts/linux-native-closure.py --normalize-rpm "$work/dialbird.rpm"
-      python3 scripts/linux-native-closure.py --rpm-requires | tr ',' '\n' | sort -u > "$work/expected"
+      python3 scripts/linux-native-closure.py --rpm-requires --payload app-desktop/build/compose/binaries/main/app | tr ',' '\n' | sort -u > "$work/expected"
       rpm -qpR --nosignature --nodigest "$work/dialbird.rpm" | awk '{print $1}' | grep -v '^rpmlib(' | grep -vx '/bin/sh' | sort -u > "$work/actual"
       if ! diff -u "$work/expected" "$work/actual"; then
         echo "ERROR: Fedora rpmbuild normalization produced unexpected Requires"
@@ -397,13 +411,14 @@ desktop_linux_rpm_fedora:
         echo "ERROR: Normalization changed the packaged file list or modes"
         exit 1
       fi
-      dnf install -y -q "$work/dialbird.rpm"
-      installed_mpv="$(rpm -qlp --nosignature --nodigest "$work/dialbird.rpm" | grep -E '/libmpv\.so(\.2)?$' | head -n 1)"
+      # Install the unmodified artifact that will be published.
+      dnf install -y -q "$rpm_file"
+      installed_mpv="$(rpm -qlp --nosignature --nodigest "$rpm_file" | grep -E '/libmpv\.so(\.2)?$' | head -n 1)"
       if [ -z "$installed_mpv" ] || [ ! -f "$installed_mpv" ]; then
         echo "ERROR: Installed package has no libmpv"
         exit 1
       fi
-      python3 scripts/linux-native-closure.py --verify "$(dirname "$installed_mpv")" --rpm-package "$work/dialbird.rpm"
+      python3 scripts/linux-native-closure.py --verify "$(dirname "$installed_mpv")" --rpm-package "$rpm_file"
 
 apple_self_hosted_macos:
   stage: verify
@@ -522,8 +537,6 @@ gitlab_release:
           url: "${CI_PROJECT_URL}/-/jobs/artifacts/${CI_COMMIT_TAG}/browse/release-artifacts?job=gitlab_release"
         - name: "SHA256SUMS.txt"
           url: "${CI_PROJECT_URL}/-/jobs/artifacts/${CI_COMMIT_TAG}/raw/release-artifacts/SHA256SUMS.txt?job=gitlab_release"
-        - name: "Gradle Verification Reports (Test, Lint & Debug APK)"
-          url: "${CI_PROJECT_URL}/-/jobs/artifacts/${CI_COMMIT_TAG}/browse?job=gradle_verify"
         - name: "Linux LGPL Corresponding Source Archive"
           url: "${LINUX_LGPL_SOURCES_URL}"
         - name: "LGPL Native Notices & Inventories"

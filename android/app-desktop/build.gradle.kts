@@ -1,3 +1,4 @@
+import groovy.json.JsonSlurper
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Paths
@@ -452,7 +453,7 @@ fun generateLinuxNativeInventoryJson(
     packageVersion: String,
     releaseChannelUrl: String = "https://github.com/ndkjahgagh/dialbird/releases",
     sourceArchivePattern: String? = null,
-    pinnedHashes: Set<String>? = null,
+    pinnedHashes: Map<String, Map<*, *>>? = null,
 ): List<Triple<String, String, String>> {
     val sonameRegex = Regex("""\(SONAME\).*?\[([^\]]+)]""")
     val stagedSoFiles = stagedDir.listFiles { f ->
@@ -473,11 +474,21 @@ fun generateLinuxNativeInventoryJson(
                 "REFUSING TO PACKAGE: Staged Linux library ${libFile.name} (SHA-256 $sha256) is not listed in the pinned Linux native inventory.",
             )
         }
+        val pinned = pinnedHashes?.get(sha256.lowercase())
+        if (pinned != null && pinned["filename"] != libFile.name) {
+            throw GradleException("Linux native inventory filename mismatch for " + libFile.name)
+        }
         summary.add(Triple(libFile.name, soname, sha256))
         buildString {
             append("    {\n")
             append("      \"filename\": ").append(jsonStringLiteral(libFile.name)).append(",\n")
             append("      \"soname\": ").append(jsonStringLiteral(soname)).append(",\n")
+            if (pinned != null) {
+                for (field in listOf("version", "license")) {
+                    append("      \"").append(field).append("\": ")
+                        .append(jsonStringLiteral(pinned[field] as String)).append(",\n")
+                }
+            }
             append("      \"size_bytes\": ").append(libFile.length()).append(",\n")
             append("      \"sha256\": ").append(jsonStringLiteral(sha256)).append("\n")
             append("    }")
@@ -1091,7 +1102,7 @@ val linuxNativeInventoryPinPath = providers.gradleProperty("dialbird.linux.nativ
 val linuxRequirePinnedInventory = providers.gradleProperty("dialbird.linux.requirePinnedInventory")
     .orNull?.equals("true", ignoreCase = true) == true
 
-fun loadLinuxPinnedSha256Set(): Set<String>? {
+fun loadLinuxPinnedSha256Set(): Map<String, Map<*, *>>? {
     val pinFile = linuxNativeInventoryPinPath?.let(::File)
         ?: repoRootDir?.let { File(it, "linux/.tools/mpv-lgpl/LINUX-NATIVE-INVENTORY.pin.json") }
             ?.takeIf { it.isFile }
@@ -1104,12 +1115,21 @@ fun loadLinuxPinnedSha256Set(): Set<String>? {
     if (!pinFile.isFile) {
         throw GradleException("REFUSING TO PACKAGE: Missing Linux native inventory pin file: ${pinFile.absolutePath}")
     }
-    val hexRe = Regex("\"sha256\"\\s*:\\s*\"([0-9a-fA-F]{64})\"")
-    val hashes = hexRe.findAll(pinFile.readText(Charsets.UTF_8)).map { it.groupValues[1].lowercase() }.toSet()
-    if (hashes.isEmpty()) {
-        throw GradleException("REFUSING TO PACKAGE: No sha256 entries found in ${pinFile.absolutePath}")
+    val manifest = JsonSlurper().parse(pinFile, "UTF-8") as? Map<*, *>
+    val entries = manifest?.get("native_libraries") as? List<*>
+        ?: throw GradleException("Missing native_libraries in Linux native inventory")
+    val pins = mutableMapOf<String, Map<*, *>>()
+    for (entry in entries) {
+        val library = entry as? Map<*, *> ?: throw GradleException("Invalid Linux native inventory entry")
+        val hash = (library["sha256"] as? String)?.lowercase().orEmpty()
+        require(hash.matches(Regex("[0-9a-f]{64}")) && hash !in pins) { "Invalid or duplicate Linux SHA-256" }
+        for (name in listOf("filename", "version", "license")) {
+            require(!(library[name] as? String).isNullOrBlank()) { "Missing Linux native inventory field $name" }
+        }
+        pins[hash] = library
     }
-    return hashes
+    require(pins.isNotEmpty()) { "Empty Linux native inventory" }
+    return pins
 }
 
 fun verifyAndWriteLinuxSourceOfferIfProvided(offerOutFile: File) {
@@ -1150,6 +1170,10 @@ fun verifyAndWriteLinuxSourceOfferIfProvided(offerOutFile: File) {
 }
 
 val stagePackagedMpvResources = tasks.register<Sync>("stagePackagedMpvResources") {
+    if (org.gradle.internal.os.OperatingSystem.current().isLinux) {
+        inputs.property("requirePinnedInventory", linuxRequirePinnedInventory)
+        linuxNativeInventoryPinPath?.let { inputs.file(File(it)) }
+    }
     dependsOn(verifyLgplMpvPreflight, verifyDesktopLicenses)
     inputs.property("packageVersion", desktopPackageVersion)
     inputs.property("linuxReleaseChannelUrl", linuxReleaseChannelUrl)

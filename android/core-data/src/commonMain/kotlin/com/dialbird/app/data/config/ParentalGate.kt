@@ -17,7 +17,7 @@ object ParentalGate {
     private val REPLAY_LIKE_TYPES = setOf("replay", "vod", "catchup", "iptv_vod")
     private val RECORDING_TYPES = setOf("recording", "dvr")
     private val ADULT_CATEGORY_RE = Regex(
-        """\b(?:adult(?:o|a|e|i)?s?|xxx\w*|porn\w*|eroti\w*|playboy|hustler|penthouse|brazzers|sex\w*|after[\s-]*dark|nsfw|nc[\s-]*17|tv[\s-]*ma|r[\s-]*rated)\b|(?:^|[^A-Za-z0-9]|[xr])18\s*\+|(?:^|[^A-Za-z0-9])\+\s*18(?:\b|[^0-9])""",
+        """\b(?:adult(?:o|a|e|i)?s?|xxx\w*|porn\w*|eroti\w*|playboy|hustler|penthouse|brazzers|sex(?:e|o|y|ual\w*|x+|videos?|tv|cams?)?|after[\s-]*dark|nsfw|nc[\s-]*17|tv[\s-]*ma|r[\s-]*rated)\b|(?:^|[^A-Za-z0-9]|[xr])18\s*\+|(?:^|[^A-Za-z0-9])\+\s*18(?:\b|[^0-9])""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -172,7 +172,7 @@ object ParentalGate {
     }
 
     fun isAdultCategory(raw: String): Boolean {
-        val clean = raw.trim()
+        val clean = com.dialbird.app.data.mapping.SmartChannelMapper.normalizeProviderText(raw)
         return clean.isNotEmpty() && ADULT_CATEGORY_RE.containsMatchIn(clean)
     }
 

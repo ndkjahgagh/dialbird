@@ -1,6 +1,2379 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "apple_catalog_missing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV removed local data. Restore your setup from another TV."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV eliminó los datos locales. Restaura la configuración desde otro televisor."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV 已移除本地数据。请从另一台电视恢复设置。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV ने स्थानीय डेटा हटा दिया। किसी दूसरे टीवी से सेटअप बहाल करें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "أزال Apple TV البيانات المحلية. استعد إعداداتك من تلفاز آخر."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A Apple TV removeu os dados locais. Restaure sua configuração de outra TV."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L’Apple TV a supprimé les données locales. Restaurez la configuration depuis un autre téléviseur."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV hat lokale Daten entfernt. Stelle deine Einrichtung von einem anderen Fernseher wieder her."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV ha rimosso i dati locali. Ripristina la configurazione da un altro televisore."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV heeft lokale gegevens verwijderd. Herstel je instellingen vanaf een andere tv."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV usunął dane lokalne. Przywróć konfigurację z innego telewizora."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV yerel verileri kaldırdı. Kurulumu başka bir TV’den geri yükleyin."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV のローカルデータが削除されました。別のテレビから設定を復元してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV에서 로컬 데이터를 삭제했습니다. 다른 TV에서 설정을 복원하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV видалив локальні дані. Відновіть налаштування з іншого телевізора."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV tog bort lokala data. Återställ dina inställningar från en annan tv."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Το Apple TV αφαίρεσε τα τοπικά δεδομένα. Επαναφέρετε τις ρυθμίσεις από άλλη τηλεόραση."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV удалил локальные данные. Восстановите настройки с другого телевизора."
+          }
+        }
+      }
+    },
+    "apple_reminder_settings": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reminder saved. Check notification settings."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recordatorio guardado. Revisa los ajustes de notificaciones."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提醒已保存。请检查通知设置。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "रिमाइंडर सहेजा गया। सूचना सेटिंग जाँचें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تم حفظ التذكير. تحقق من إعدادات الإشعارات."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lembrete salvo. Verifique os ajustes de notificações."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rappel enregistré. Vérifiez les réglages de notifications."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Erinnerung gespeichert. Prüfe die Mitteilungseinstellungen."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Promemoria salvato. Controlla le impostazioni di notifica."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Herinnering opgeslagen. Controleer je meldingsinstellingen."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zapisano przypomnienie. Sprawdź ustawienia powiadomień."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hatırlatıcı kaydedildi. Bildirim ayarlarını kontrol edin."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リマインダーを保存しました。通知設定を確認してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "알림을 저장했습니다. 알림 설정을 확인하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нагадування збережено. Перевірте налаштування сповіщень."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Påminnelsen har sparats. Kontrollera notisinställningarna."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Η υπενθύμιση αποθηκεύτηκε. Ελέγξτε τις ρυθμίσεις ειδοποιήσεων."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Напоминание сохранено. Проверьте настройки уведомлений."
+          }
+        }
+      }
+    },
+    "apple_tv_reminders": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reminders appear only while Dialbird is open."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Los recordatorios solo aparecen con Dialbird abierto."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在打开 Dialbird 时显示提醒。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "रिमाइंडर केवल Dialbird खुला होने पर दिखते हैं।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تظهر التذكيرات فقط عندما يكون Dialbird مفتوحًا."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Os lembretes só aparecem com o Dialbird aberto."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les rappels ne s’affichent que si Dialbird est ouvert."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Erinnerungen erscheinen nur bei geöffneter Dialbird-App."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I promemoria appaiono solo quando Dialbird è aperto."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Herinneringen verschijnen alleen als Dialbird open is."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Przypomnienia pojawiają się tylko wtedy, gdy aplikacja Dialbird jest otwarta."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hatırlatıcılar yalnızca Dialbird açıkken gösterilir."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リマインダーは Dialbird を開いているときのみ表示されます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird가 열려 있을 때만 알림이 표시됩니다."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нагадування з’являються, лише коли Dialbird відкрито."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Påminnelser visas bara när Dialbird är öppet."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Οι υπενθυμίσεις εμφανίζονται μόνο όταν το Dialbird είναι ανοιχτό."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Напоминания появляются только при открытом приложении Dialbird."
+          }
+        }
+      }
+    },
+    "apple_locked_groups": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Locked groups"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Grupos bloqueados"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已锁定的分组"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "लॉक किए गए समूह"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "المجموعات المقفلة"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Grupos bloqueados"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Groupes verrouillés"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gesperrte Gruppen"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gruppi bloccati"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vergrendelde groepen"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zablokowane grupy"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kilitli gruplar"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ロックしたグループ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "잠긴 그룹"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Заблоковані групи"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Låsta grupper"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Κλειδωμένες ομάδες"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Заблокированные группы"
+          }
+        }
+      }
+    },
+    "apple_companion_pin_hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose “Copy LAN DVR pairing secret” in the computer’s tray menu. Enter the fingerprint shown there."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selecciona «Copiar secreto de vinculación del DVR LAN» en el menú de la bandeja del equipo. Introduce la huella que aparece allí."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在电脑托盘菜单中选择“复制局域网 DVR 配对密钥”，然后输入显示的指纹。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "कंप्यूटर के ट्रे मेन्यू में “LAN DVR पेयरिंग सीक्रेट कॉपी करें” चुनें। वहाँ दिखाया गया फ़िंगरप्रिंट दर्ज करें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اختر «نسخ سر إقران مسجل الشبكة المحلية» من قائمة علبة النظام على الكمبيوتر. أدخل البصمة المعروضة هناك."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selecione “Copiar segredo de pareamento do DVR da LAN” no menu da bandeja do computador. Digite a impressão digital exibida."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choisissez « Copier le secret de jumelage DVR LAN » dans la zone de notification de l’ordinateur. Saisissez l’empreinte affichée."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wähle im Infobereich des Computers „LAN-DVR-Kopplungsschlüssel kopieren“ aus. Gib den dort angezeigten Fingerabdruck ein."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scegli “Copia segreto di abbinamento DVR LAN” dal menu dell’area di notifica del computer. Inserisci l’impronta mostrata."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kies ‘LAN DVR-koppelgeheim kopiëren’ in het systeemvak van de computer. Voer de getoonde vingerafdruk in."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wybierz „Kopiuj sekret parowania DVR w sieci LAN” z menu zasobnika systemowego. Wpisz wyświetlony odcisk."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bilgisayarın sistem tepsisi menüsünden “LAN DVR eşleme anahtarını kopyala”yı seçin. Gösterilen parmak izini girin."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンのトレイメニューで「LAN DVR ペアリングシークレットをコピー」を選び、そこに表示されたフィンガープリントを入力してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "컴퓨터의 트레이 메뉴에서 ‘LAN DVR 페어링 비밀키 복사’를 선택하고 표시된 지문을 입력하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "У меню системного трея комп’ютера виберіть «Копіювати секрет сполучення LAN DVR». Введіть показаний там відбиток."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Välj ”Kopiera parkopplingsnyckel för LAN DVR” i datorns systemfält. Ange fingeravtrycket som visas där."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Επιλέξτε «Αντιγραφή μυστικού σύζευξης DVR LAN» από το μενού ειδοποιήσεων του υπολογιστή. Εισαγάγετε το αποτύπωμα που εμφανίζεται εκεί."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "В меню системного трея компьютера выберите «Скопировать секрет сопряжения LAN DVR». Введите показанный там отпечаток."
+          }
+        }
+      }
+    },
+    "apple_expand_rail": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expand navigation"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ampliar navegación"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "展开导航"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "नेविगेशन फैलाएँ"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "توسيع التنقل"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expandir navegação"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Développer la navigation"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Navigation erweitern"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Espandi navigazione"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Navigatie uitklappen"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rozwiń nawigację"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gezintiyi genişlet"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ナビゲーションを展開"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "탐색 펼치기"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Розгорнути навігацію"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Visa navigering"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ανάπτυξη πλοήγησης"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Развернуть навигацию"
+          }
+        }
+      }
+    },
+    "apple_collapse_rail": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Collapse navigation"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contraer navegación"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收起导航"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "नेविगेशन समेटें"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "طي التنقل"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recolher navegação"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Réduire la navigation"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Navigation einklappen"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Comprimi navigazione"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Navigatie inklappen"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zwiń nawigację"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gezintiyi daralt"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ナビゲーションを折りたたむ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "탐색 접기"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Згорнути навігацію"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dölj navigering"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Σύμπτυξη πλοήγησης"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Свернуть навигацию"
+          }
+        }
+      }
+    },
+    "apple_segment_skipped": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Segment skipped"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Segmento omitido"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已跳过片段"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "खंड छोड़ा गया"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تم تخطي المقطع"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trecho pulado"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Segment passé"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abschnitt übersprungen"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Segmento saltato"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fragment overgeslagen"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pominięto fragment"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bölüm atlandı"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "区間をスキップしました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "구간을 건너뜀"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Фрагмент пропущено"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avsnitt överhoppat"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Το τμήμα παραλείφθηκε"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Фрагмент пропущен"
+          }
+        }
+      }
+    },
+    "apple_skip_recap": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip recap"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saltar resumen"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跳过前情提要"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "सारांश छोड़ें"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تخطي الملخص"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pular resumo"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Passer le résumé"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rückblick überspringen"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salta riepilogo"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Samenvatting overslaan"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pomiń streszczenie"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Özeti atla"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前回までのあらすじをスキップ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "지난 이야기 건너뛰기"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пропустити огляд"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hoppa över sammanfattning"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Παράλειψη ανακεφαλαίωσης"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пропустить краткое содержание"
+          }
+        }
+      }
+    },
+    "apple_skip_preview": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip preview"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saltar avance"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跳过预告"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "झलक छोड़ें"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تخطي المعاينة"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pular prévia"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Passer l’aperçu"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vorschau überspringen"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salta anteprima"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vooruitblik overslaan"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pomiń zapowiedź"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ön izlemeyi atla"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "予告をスキップ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "미리보기 건너뛰기"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пропустити анонс"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hoppa över förhandsvisning"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Παράλειψη προεπισκόπησης"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пропустить анонс"
+          }
+        }
+      }
+    },
+    "apple_smb_reachable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share %1$@ is accessible"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El recurso compartido %1$@ es accesible"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可访问共享 %1$@"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "शेयर %1$@ उपलब्ध है"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "المشاركة %1$@ متاحة"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compartilhamento %1$@ acessível"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le partage %1$@ est accessible"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Freigabe %1$@ ist erreichbar"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Condivisione %1$@ accessibile"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gedeelde map %1$@ is bereikbaar"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Udział %1$@ jest dostępny"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ paylaşımına erişilebilir"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有 %1$@ にアクセスできます"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "공유 %1$@에 액세스할 수 있습니다"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Спільний ресурс %1$@ доступний"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resursen %1$@ är tillgänglig"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Η κοινή χρήση %1$@ είναι προσβάσιμη"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Общий ресурс %1$@ доступен"
+          }
+        }
+      }
+    },
+    "apple_diagnostics_runs": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Runs · %1$lld"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pruebas · %1$lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "测试次数 · %1$lld"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "परीक्षण · %1$lld"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "الاختبارات · %1$lld"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Testes · %1$lld"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tests · %1$lld"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tests · %1$lld"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prove · %1$lld"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tests · %1$lld"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Testy · %1$lld"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Testler · %1$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行回数 · %1$lld"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "실행 횟수 · %1$lld"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Перевірки · %1$lld"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Körningar · %1$lld"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Δοκιμές · %1$lld"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Запуски · %1$lld"
+          }
+        }
+      }
+    },
+    "apple_diagnostics_stats": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · Average %2$lld kbps · %3$@ fps · Buffer %4$lld ms (min %5$lld ms) · Rebuffers %6$lld"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · Media %2$lld kbps · %3$@ fps · Búfer %4$lld ms (min %5$lld ms) · Recargas %6$lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · 平均 %2$lld kbps · %3$@ fps · 缓冲 %4$lld ms (min %5$lld ms) · 重新缓冲 %6$lld"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · औसत %2$lld kbps · %3$@ fps · बफ़र %4$lld ms (min %5$lld ms) · रीबफ़र %6$lld"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · المتوسط %2$lld kbps · %3$@ fps · المخزن المؤقت %4$lld ms (min %5$lld ms) · إعادة التخزين المؤقت %6$lld"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · Média %2$lld kbps · %3$@ fps · Buffer %4$lld ms (min %5$lld ms) · Recarregamentos %6$lld"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · Moyenne %2$lld kbps · %3$@ fps · Tampon %4$lld ms (min %5$lld ms) · Remises en mémoire tampon %6$lld"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · Mittel %2$lld kbps · %3$@ fps · Puffer %4$lld ms (min %5$lld ms) · Nachladen %6$lld"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · Media %2$lld kbps · %3$@ fps · Buffer %4$lld ms (min %5$lld ms) · Ricaricamenti %6$lld"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · Gemiddeld %2$lld kbps · %3$@ fps · Buffer %4$lld ms (min %5$lld ms) · Herbufferingen %6$lld"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · Średnio %2$lld kbps · %3$@ fps · Bufor %4$lld ms (min %5$lld ms) · Ponowne buforowanie %6$lld"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · Ortalama %2$lld kbps · %3$@ fps · Arabellek %4$lld ms (min %5$lld ms) · Yeniden arabelleğe alma %6$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · 平均 %2$lld kbps · %3$@ fps · バッファ %4$lld ms (min %5$lld ms) · 再バッファ回数 %6$lld"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · 평균 %2$lld kbps · %3$@ fps · 버퍼 %4$lld ms (min %5$lld ms) · 재버퍼링 %6$lld"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · Середнє %2$lld kbps · %3$@ fps · Буфер %4$lld ms (min %5$lld ms) · Повторна буферизація %6$lld"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · Snitt %2$lld kbps · %3$@ fps · Buffert %4$lld ms (min %5$lld ms) · Ombuffringar %6$lld"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · Μέσος όρος %2$lld kbps · %3$@ fps · Προσωρινή αποθήκευση %4$lld ms (min %5$lld ms) · Επαναφορτώσεις %6$lld"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ · Среднее %2$lld kbps · %3$@ fps · Буфер %4$lld ms (min %5$lld ms) · Повторная буферизация %6$lld"
+          }
+        }
+      }
+    },
+    "vod_download_quota": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Offline storage limit reached."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se alcanzó el límite de almacenamiento sin conexión."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "离线存储已达上限。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ऑफ़लाइन स्टोरेज की सीमा पूरी हो गई है।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تم بلوغ حد التخزين دون اتصال."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limite de armazenamento offline atingido."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limite de stockage hors ligne atteinte."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limit für Offlinespeicher erreicht."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limite di archiviazione offline raggiunto."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limiet voor offline opslag bereikt."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Osiągnięto limit miejsca offline."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Çevrimdışı depolama sınırına ulaşıldı."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オフライン保存容量の上限に達しました。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오프라인 저장 용량 한도에 도달했습니다."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Досягнуто ліміту офлайн-сховища."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gränsen för offlinelagring har nåtts."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Συμπληρώθηκε το όριο τοπικού χώρου."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Достигнут лимит локального хранилища."
+          }
+        }
+      }
+    },
+    "vod_download_storage": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not enough free space to download."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No hay suficiente espacio para descargar."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可用空间不足，无法下载。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "डाउनलोड के लिए पर्याप्त जगह नहीं है।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "لا توجد مساحة كافية للتنزيل."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Espaço insuficiente para baixar."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Espace insuffisant pour le téléchargement."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nicht genug Platz zum Herunterladen."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spazio insufficiente per il download."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Te weinig opslagruimte om te downloaden."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Za mało miejsca na pobranie."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "İndirme için yeterli alan yok."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ダウンロードに必要な空き容量がありません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다운로드할 공간이 부족합니다."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Недостатньо місця для завантаження."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "För lite utrymme för hämtning."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ανεπαρκής χώρος για λήψη."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Недостаточно места для загрузки."
+          }
+        }
+      }
+    },
+    "vod_download_wifi": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect to Wi-Fi to download."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conéctate a Wi-Fi para descargar."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请连接 Wi-Fi 以下载。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "डाउनलोड के लिए वाई-फ़ाई से कनेक्ट करें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اتصل بشبكة Wi-Fi للتنزيل."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conecte-se ao Wi-Fi para baixar."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connectez-vous au Wi-Fi pour télécharger."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zum Herunterladen mit WLAN verbinden."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connettiti al Wi-Fi per scaricare."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maak verbinding met wifi om te downloaden."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Połącz się z Wi-Fi, aby pobrać."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "İndirmek için Wi-Fi ağına bağlanın."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wi-Fi に接続してダウンロードしてください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다운로드하려면 Wi-Fi에 연결하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Підключіться до Wi-Fi для завантаження."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Anslut till wifi för att hämta."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Συνδεθείτε σε Wi-Fi για λήψη."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Для загрузки подключитесь к Wi-Fi."
+          }
+        }
+      }
+    },
+    "apple_subtitle_timing_mpv": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subtitle timing adjustment requires the mpv player."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Para ajustar los tiempos de los subtítulos se necesita el reproductor mpv."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "调整字幕时间需要使用 mpv 播放器。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "उपशीर्षक का समय बदलने के लिए mpv प्लेयर चाहिए।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "يتطلب ضبط توقيت الترجمة مشغّل mpv."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O ajuste de tempo das legendas requer o reprodutor mpv."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le réglage du décalage des sous-titres nécessite le lecteur mpv."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zum Anpassen der Untertitelzeit ist der mpv-Player erforderlich."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Per regolare i tempi dei sottotitoli serve il lettore mpv."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gebruik de mpv-speler om de timing van ondertitels aan te passen."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dostosowanie czasu napisów wymaga odtwarzacza mpv."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Altyazı zamanlamasını ayarlamak için mpv oynatıcı gerekir."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "字幕のタイミング調整には mpv プレーヤーが必要です。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "자막 시간 조정에는 mpv 플레이어가 필요합니다."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Для налаштування часу субтитрів потрібен програвач mpv."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Undertexttider kan justeras med mpv-spelaren."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Η ρύθμιση χρονισμού υποτίτλων απαιτεί το πρόγραμμα αναπαραγωγής mpv."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Для настройки времени субтитров нужен проигрыватель mpv."
+          }
+        }
+      }
+    },
+    "apple_backup_tv_unavailable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV cannot back up or restore files. Use User Sync to transfer supported settings."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV no permite respaldar ni restaurar archivos. Usa la sincronización de usuario para transferir los ajustes compatibles."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV 无法备份或恢复文件。请使用用户同步传输支持的设置。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV पर फ़ाइलों का बैकअप या बहाली उपलब्ध नहीं है। समर्थित सेटिंग्स के लिए उपयोगकर्ता सिंक का उपयोग करें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "لا يدعم Apple TV نسخ الملفات احتياطيًا أو استعادتها. استخدم مزامنة المستخدم لنقل الإعدادات المدعومة."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A Apple TV não faz backup nem restaura arquivos. Use a sincronização de usuário para transferir ajustes compatíveis."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV ne peut pas sauvegarder ni restaurer de fichiers. Utilisez la synchronisation utilisateur pour transférer les réglages pris en charge."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auf Apple TV lassen sich keine Dateien sichern oder wiederherstellen. Übertrage unterstützte Einstellungen mit der Benutzersynchronisierung."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV non supporta backup e ripristino dei file. Usa la sincronizzazione utente per trasferire le impostazioni supportate."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV kan geen bestanden bewaren in of herstellen uit een reservekopie. Gebruik gebruikerssynchronisatie voor ondersteunde instellingen."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV nie obsługuje kopii ani przywracania plików. Aby przenieść obsługiwane ustawienia, użyj synchronizacji użytkownika."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV dosyaları yedekleyemez veya geri yükleyemez. Desteklenen ayarları kullanıcı eşitlemesiyle aktarın."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV ではファイルのバックアップや復元はできません。対応する設定はユーザー同期で転送してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV에서는 파일을 백업하거나 복원할 수 없습니다. 지원되는 설정은 사용자 동기화로 전송하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV не підтримує резервне копіювання й відновлення файлів. Перенесіть підтримувані налаштування за допомогою синхронізації користувача."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV kan inte säkerhetskopiera eller återställa filer. Använd användarsynkronisering för att föra över inställningar som stöds."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Το Apple TV δεν υποστηρίζει δημιουργία αντιγράφων ή επαναφορά αρχείων. Μεταφέρετε τις υποστηριζόμενες ρυθμίσεις με τον συγχρονισμό χρήστη."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple TV не поддерживает резервное копирование и восстановление файлов. Перенесите поддерживаемые настройки с помощью синхронизации пользователя."
+          }
+        }
+      }
+    },
+    "apple_companion_rejected": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pairing rejected (HTTP %1$lld)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vinculación rechazada (HTTP %1$lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配对被拒绝 (HTTP %1$lld)"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "पेयरिंग अस्वीकृत (HTTP %1$lld)"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "رُفض الاقتران (HTTP %1$lld)"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Emparelhamento recusado (HTTP %1$lld)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jumelage refusé (HTTP %1$lld)"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kopplung abgelehnt (HTTP %1$lld)"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abbinamento rifiutato (HTTP %1$lld)"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Koppeling geweigerd (HTTP %1$lld)"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Odrzucono parowanie (HTTP %1$lld)"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eşleştirme reddedildi (HTTP %1$lld)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ペアリングが拒否されました (HTTP %1$lld)"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "페어링 거부됨 (HTTP %1$lld)"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сполучення відхилено (HTTP %1$lld)"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parkoppling nekades (HTTP %1$lld)"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Η σύζευξη απορρίφθηκε (HTTP %1$lld)"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сопряжение отклонено (HTTP %1$lld)"
+          }
+        }
+      }
+    },
+    "apple_companion_connection_failed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not reach LAN DVR Companion. Check its address and port."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se pudo conectar con LAN DVR Companion. Comprueba su dirección y puerto."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法连接 LAN DVR Companion。请检查地址和端口。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LAN DVR Companion से कनेक्ट नहीं हो सका। पता और पोर्ट जाँचें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تعذر الوصول إلى LAN DVR Companion. تحقق من العنوان والمنفذ."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não foi possível acessar o LAN DVR Companion. Verifique o endereço e a porta."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connexion à LAN DVR Companion impossible. Vérifiez son adresse et son port."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LAN DVR Companion ist nicht erreichbar. Adresse und Port prüfen."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LAN DVR Companion non raggiungibile. Controlla indirizzo e porta."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LAN DVR Companion is onbereikbaar. Controleer het adres en de poort."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Brak połączenia z LAN DVR Companion. Sprawdź adres i port."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LAN DVR Companion bağlantısı kurulamadı. Adresi ve bağlantı noktasını kontrol edin."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LAN DVR Companion に接続できません。アドレスとポートを確認してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LAN DVR Companion에 연결할 수 없습니다. 주소와 포트를 확인하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не вдалося підключитися до LAN DVR Companion. Перевірте адресу й порт."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Det gick inte att nå LAN DVR Companion. Kontrollera adress och port."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Αδυναμία σύνδεσης στο LAN DVR Companion. Ελέγξτε τη διεύθυνση και τη θύρα."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось подключиться к LAN DVR Companion. Проверьте адрес и порт."
+          }
+        }
+      }
+    },
+    "err_sync_ambiguous_saved_channels": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some saved channels could not be matched. Review your favorites and channel links."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se pudieron identificar algunos canales guardados. Revisa tus favoritos y enlaces de canales."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分已保存的频道无法匹配。请检查收藏和频道链接。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "कुछ सहेजे गए चैनल मेल नहीं खाए। अपने पसंदीदा और चैनल लिंक जाँचें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تعذّرت مطابقة بعض القنوات المحفوظة. راجع المفضلة وروابط القنوات."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não foi possível associar alguns canais salvos. Revise seus favoritos e links de canais."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible d’identifier certaines chaînes enregistrées. Vérifiez vos favoris et vos liens de chaînes."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Einige gespeicherte Sender konnten nicht zugeordnet werden. Prüfe deine Favoriten und Senderverknüpfungen."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossibile associare alcuni canali salvati. Controlla i preferiti e i collegamenti dei canali."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sommige opgeslagen kanalen konden niet worden gekoppeld. Controleer je favorieten en kanaalkoppelingen."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nie udało się dopasować niektórych zapisanych kanałów. Sprawdź ulubione i łącza kanałów."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bazı kayıtlı kanallar eşleştirilemedi. Favorilerinizi ve kanal bağlantılarını kontrol edin."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存した一部のチャンネルを照合できませんでした。お気に入りとチャンネルのリンクを確認してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "저장한 일부 채널을 찾을 수 없습니다. 즐겨찾기와 채널 링크를 확인하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не вдалося зіставити деякі збережені канали. Перевірте вибране й посилання на канали."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vissa sparade kanaler kunde inte matchas. Kontrollera favoriter och kanallänkar."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Δεν ήταν δυνατή η αντιστοίχιση ορισμένων αποθηκευμένων καναλιών. Ελέγξτε τα αγαπημένα και τους συνδέσμους καναλιών."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось сопоставить некоторые сохранённые каналы. Проверьте избранное и ссылки на каналы."
+          }
+        }
+      }
+    },
     "a11y_channel_options_for": {
       "extractionState": "manual",
       "localizations": {
@@ -49,67 +2422,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel options for %1$@"
+            "value": "Kanaloptionen für %1$@"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel options for %1$@"
+            "value": "Opzioni canale per %1$@"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel options for %1$@"
+            "value": "Kanaalopties voor %1$@"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel options for %1$@"
+            "value": "Opcje kanału %1$@"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel options for %1$@"
+            "value": "%1$@ için kanal seçenekleri"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel options for %1$@"
+            "value": "%1$@ のチャンネル設定"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel options for %1$@"
+            "value": "%1$@ 채널 옵션"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel options for %1$@"
+            "value": "Параметри каналу %1$@"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel options for %1$@"
+            "value": "Kanalalternativ för %1$@"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel options for %1$@"
+            "value": "Επιλογές καναλιού για %1$@"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel options for %1$@"
+            "value": "Параметры канала %1$@"
           }
         }
       }
@@ -727,67 +3100,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Favorite channel"
+            "value": "Lieblingssender"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Favorite channel"
+            "value": "Canale preferito"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Favorite channel"
+            "value": "Favoriet kanaal"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Favorite channel"
+            "value": "Ulubiony kanał"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Favorite channel"
+            "value": "Favori kanal"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Favorite channel"
+            "value": "お気に入りのチャンネル"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Favorite channel"
+            "value": "즐겨찾는 채널"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Favorite channel"
+            "value": "Улюблений канал"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Favorite channel"
+            "value": "Favoritkanal"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Favorite channel"
+            "value": "Αγαπημένο κανάλι"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Favorite channel"
+            "value": "Избранный канал"
           }
         }
       }
@@ -4241,67 +6614,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose groups"
+            "value": "Gruppen auswählen"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose groups"
+            "value": "Scegli gruppi"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose groups"
+            "value": "Groepen kiezen"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose groups"
+            "value": "Wybierz grupy"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose groups"
+            "value": "Grup seç"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose groups"
+            "value": "グループを選択"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose groups"
+            "value": "그룹 선택"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose groups"
+            "value": "Вибрати групи"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose groups"
+            "value": "Välj grupper"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose groups"
+            "value": "Επιλογή ομάδων"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose groups"
+            "value": "Выбрать группы"
           }
         }
       }
@@ -19302,7 +21675,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld min"
+            "value": "%1$lld Min."
           }
         },
         "it": {
@@ -19326,25 +21699,25 @@
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld min"
+            "value": "%1$lld dk"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld min"
+            "value": "%1$lld 分"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld min"
+            "value": "%1$lld분"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld min"
+            "value": "%1$lld хв"
           }
         },
         "sv": {
@@ -19356,13 +21729,13 @@
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld min"
+            "value": "%1$lld λεπτά"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld min"
+            "value": "%1$lld мин"
           }
         }
       }
@@ -65771,67 +68144,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Schedule recording"
+            "value": "Aufnahme planen"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Schedule recording"
+            "value": "Programma registrazione"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Schedule recording"
+            "value": "Opname plannen"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Schedule recording"
+            "value": "Zaplanuj nagranie"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Schedule recording"
+            "value": "Kayıt planla"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Schedule recording"
+            "value": "録画を予約"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Schedule recording"
+            "value": "녹화 예약"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Schedule recording"
+            "value": "Запланувати запис"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Schedule recording"
+            "value": "Schemalägg inspelning"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Schedule recording"
+            "value": "Προγραμματισμός εγγραφής"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Schedule recording"
+            "value": "Запланировать запись"
           }
         }
       }
@@ -84287,67 +86660,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Starting soon on %1$@"
+            "value": "Beginnt bald auf %1$@"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Starting soon on %1$@"
+            "value": "Tra poco su %1$@"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Starting soon on %1$@"
+            "value": "Begint binnenkort op %1$@"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Starting soon on %1$@"
+            "value": "Wkrótce na %1$@"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Starting soon on %1$@"
+            "value": "Yakında %1$@ kanalında"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Starting soon on %1$@"
+            "value": "まもなく %1$@ で開始"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Starting soon on %1$@"
+            "value": "곧 %1$@에서 시작"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Starting soon on %1$@"
+            "value": "Незабаром на %1$@"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Starting soon on %1$@"
+            "value": "Börjar snart på %1$@"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Starting soon on %1$@"
+            "value": "Ξεκινά σύντομα στο %1$@"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Starting soon on %1$@"
+            "value": "Скоро на %1$@"
           }
         }
       }
@@ -101054,19 +103427,19 @@
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Normal"
+            "value": "Normale"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Normal"
+            "value": "Normaal"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Normal"
+            "value": "Normalny"
           }
         },
         "tr": {
@@ -101078,19 +103451,19 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Normal"
+            "value": "標準"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Normal"
+            "value": "보통"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Normal"
+            "value": "Звичайний"
           }
         },
         "sv": {
@@ -101102,13 +103475,13 @@
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Normal"
+            "value": "Κανονικό"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Normal"
+            "value": "Обычный"
           }
         }
       }
@@ -107501,37 +109874,37 @@
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Standard"
+            "value": "Standaard"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Standard"
+            "value": "Standardowy"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Standard"
+            "value": "Standart"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Standard"
+            "value": "標準"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Standard"
+            "value": "표준"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Standard"
+            "value": "Стандартна"
           }
         },
         "sv": {
@@ -107543,13 +109916,13 @@
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Standard"
+            "value": "Τυπική"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Standard"
+            "value": "Стандартная"
           }
         }
       }
@@ -134733,67 +137106,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule name (optional)"
+            "value": "Regelname (optional)"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule name (optional)"
+            "value": "Nome regola (facoltativo)"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule name (optional)"
+            "value": "Regelnaam (optioneel)"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule name (optional)"
+            "value": "Nazwa reguły (opcjonalnie)"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule name (optional)"
+            "value": "Kural adı (isteğe bağlı)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule name (optional)"
+            "value": "ルール名（任意）"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule name (optional)"
+            "value": "규칙 이름(선택 사항)"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule name (optional)"
+            "value": "Назва правила (необов’язково)"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule name (optional)"
+            "value": "Regelnamn (valfritt)"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule name (optional)"
+            "value": "Όνομα κανόνα (προαιρετικό)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule name (optional)"
+            "value": "Название правила (необязательно)"
           }
         }
       }
@@ -135863,67 +138236,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel / Show"
+            "value": "Sender / Sendung"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel / Show"
+            "value": "Canale / Programma"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel / Show"
+            "value": "Kanaal / Programma"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel / Show"
+            "value": "Kanał / Program"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel / Show"
+            "value": "Kanal / Program"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel / Show"
+            "value": "チャンネル / 番組"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel / Show"
+            "value": "채널 / 프로그램"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel / Show"
+            "value": "Канал / Передача"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel / Show"
+            "value": "Kanal / Program"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel / Show"
+            "value": "Κανάλι / Εκπομπή"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channel / Show"
+            "value": "Канал / Передача"
           }
         }
       }
@@ -136089,67 +138462,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule Type"
+            "value": "Regeltyp"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule Type"
+            "value": "Tipo di regola"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule Type"
+            "value": "Regeltype"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule Type"
+            "value": "Typ reguły"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule Type"
+            "value": "Kural türü"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule Type"
+            "value": "ルールの種類"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule Type"
+            "value": "규칙 유형"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule Type"
+            "value": "Тип правила"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule Type"
+            "value": "Regeltyp"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule Type"
+            "value": "Τύπος κανόνα"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule Type"
+            "value": "Тип правила"
           }
         }
       }
@@ -140609,67 +142982,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete recording?"
+            "value": "Aufnahme löschen?"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete recording?"
+            "value": "Eliminare la registrazione?"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete recording?"
+            "value": "Opname verwijderen?"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete recording?"
+            "value": "Usunąć nagranie?"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete recording?"
+            "value": "Kayıt silinsin mi?"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete recording?"
+            "value": "録画を削除しますか？"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete recording?"
+            "value": "녹화를 삭제할까요?"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete recording?"
+            "value": "Видалити запис?"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete recording?"
+            "value": "Ta bort inspelningen?"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete recording?"
+            "value": "Διαγραφή εγγραφής;"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete recording?"
+            "value": "Удалить запись?"
           }
         }
       }
@@ -149455,67 +151828,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search channels"
+            "value": "Sender suchen"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search channels"
+            "value": "Cerca canali"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search channels"
+            "value": "Kanalen zoeken"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search channels"
+            "value": "Wyszukaj kanały"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search channels"
+            "value": "Kanal ara"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search channels"
+            "value": "チャンネルを検索"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search channels"
+            "value": "채널 검색"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search channels"
+            "value": "Пошук каналів"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search channels"
+            "value": "Sök kanaler"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search channels"
+            "value": "Αναζήτηση καναλιών"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search channels"
+            "value": "Поиск каналов"
           }
         }
       }
@@ -150133,67 +152506,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scheduled"
+            "value": "Geplant"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scheduled"
+            "value": "Programmata"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scheduled"
+            "value": "Gepland"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scheduled"
+            "value": "Zaplanowano"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scheduled"
+            "value": "Planlandı"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scheduled"
+            "value": "予約済み"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scheduled"
+            "value": "예약됨"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scheduled"
+            "value": "Заплановано"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scheduled"
+            "value": "Schemalagd"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scheduled"
+            "value": "Προγραμματισμένη"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scheduled"
+            "value": "Запланировано"
           }
         }
       }
@@ -163806,67 +166179,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Restore this backup?"
+            "value": "Dieses Backup wiederherstellen?"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Restore this backup?"
+            "value": "Ripristinare questo backup?"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Restore this backup?"
+            "value": "Deze back-up herstellen?"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Restore this backup?"
+            "value": "Przywrócić tę kopię zapasową?"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Restore this backup?"
+            "value": "Bu yedek geri yüklensin mi?"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Restore this backup?"
+            "value": "このバックアップを復元しますか？"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Restore this backup?"
+            "value": "이 백업을 복원할까요?"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Restore this backup?"
+            "value": "Відновити цю резервну копію?"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Restore this backup?"
+            "value": "Återställa säkerhetskopian?"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Restore this backup?"
+            "value": "Επαναφορά αυτού του αντιγράφου ασφαλείας;"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Restore this backup?"
+            "value": "Восстановить эту резервную копию?"
           }
         }
       }
@@ -172610,109 +174983,109 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Remove \"%1$@\" and its synced channels, guide data, and saved credentials from this device?"
+            "value": "Remove \"%1$@\" and its synced channels, guide data, and saved credentials from this device? Scheduled recordings for this source will also be canceled."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "¿Quitar \"%1$@\" y sus canales sincronizados, datos de guía y credenciales guardadas de este dispositivo?"
+            "value": "¿Quitar \"%1$@\" y sus canales sincronizados, datos de guía y credenciales guardadas de este dispositivo? También se cancelarán las grabaciones programadas de esta fuente."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "要从此设备移除“%1$@”及其已同步的频道、节目单数据和已保存的凭据吗？"
+            "value": "要从此设备移除“%1$@”及其已同步的频道、节目单数据和已保存的凭据吗？ 此来源的定时录制也将取消。"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "क्या इस डिवाइस से \"%1$@\" और इसके सिंक किए गए चैनल, गाइड डेटा तथा सहेजे गए क्रेडेंशियल हटाएँ?"
+            "value": "क्या इस डिवाइस से \"%1$@\" और इसके सिंक किए गए चैनल, गाइड डेटा तथा सहेजे गए क्रेडेंशियल हटाएँ? इस स्रोत की शेड्यूल की गई रिकॉर्डिंग भी रद्द हो जाएँगी।"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "هل تريد إزالة \"%1$@\" وقنواته المتزامنة وبيانات دليله وبيانات الاعتماد المحفوظة من هذا الجهاز؟"
+            "value": "هل تريد إزالة \"%1$@\" وقنواته المتزامنة وبيانات دليله وبيانات الاعتماد المحفوظة من هذا الجهاز؟ سيتم أيضًا إلغاء التسجيلات المجدولة لهذا المصدر."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Remover \"%1$@\" junto com canais sincronizados, dados do guia e credenciais salvas deste dispositivo?"
+            "value": "Remover \"%1$@\" junto com canais sincronizados, dados do guia e credenciais salvas deste dispositivo? As gravações agendadas desta fonte também serão canceladas."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Supprimer \"%1$@\" ainsi que ses chaînes synchronisées, données de guide et identifiants enregistrés de cet appareil ?"
+            "value": "Supprimer \"%1$@\" ainsi que ses chaînes synchronisées, données de guide et identifiants enregistrés de cet appareil ? Les enregistrements programmés pour cette source seront également annulés."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "„%1$@“ einschließlich der synchronisierten Kanäle, Programmdaten und gespeicherten Zugangsdaten von diesem Gerät entfernen?"
+            "value": "„%1$@“ einschließlich der synchronisierten Kanäle, Programmdaten und gespeicherten Zugangsdaten von diesem Gerät entfernen? Für diese Quelle geplante Aufnahmen werden ebenfalls abgebrochen."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rimuovere \"%1$@\" e relativi canali sincronizzati, dati guida e credenziali salvate da questo dispositivo?"
+            "value": "Rimuovere \"%1$@\" e relativi canali sincronizzati, dati guida e credenziali salvate da questo dispositivo? Verranno annullate anche le registrazioni programmate per questa sorgente."
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "\"%1$@\" en bijbehorende gesynchroniseerde zenders, gidsgegevens en opgeslagen inloggegevens van dit apparaat verwijderen?"
+            "value": "\"%1$@\" en bijbehorende gesynchroniseerde zenders, gidsgegevens en opgeslagen inloggegevens van dit apparaat verwijderen? Ook geplande opnamen van deze bron worden geannuleerd."
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Usunąć \"%1$@\" oraz zsynchronizowane kanały, dane przewodnika i zapisane dane logowania z tego urządzenia?"
+            "value": "Usunąć \"%1$@\" oraz zsynchronizowane kanały, dane przewodnika i zapisane dane logowania z tego urządzenia? Zaplanowane nagrania z tego źródła również zostaną anulowane."
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "\"%1$@\" ve eşitlenmiş kanalları, rehber verilerini ve kayıtlı kimlik bilgilerini bu cihazdan kaldırmak istiyor musunuz?"
+            "value": "\"%1$@\" ve eşitlenmiş kanalları, rehber verilerini ve kayıtlı kimlik bilgilerini bu cihazdan kaldırmak istiyor musunuz? Bu kaynak için planlanan kayıtlar da iptal edilecek."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "「%1$@」と同期済みのチャンネル、番組表データ、保存済み認証情報をこのデバイスから削除しますか？"
+            "value": "「%1$@」と同期済みのチャンネル、番組表データ、保存済み認証情報をこのデバイスから削除しますか？ このソースの録画予約もキャンセルされます。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "\"%1$@\" 및 동기화된 채널, 편성표 데이터, 저장된 자격 증명을 이 기기에서 제거하시겠습니까?"
+            "value": "\"%1$@\" 및 동기화된 채널, 편성표 데이터, 저장된 자격 증명을 이 기기에서 제거하시겠습니까? 이 소스에 예약된 녹화도 취소됩니다."
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Вилучити «%1$@», а також синхронізовані канали, дані телегіда й збережені облікові дані з цього пристрою?"
+            "value": "Вилучити «%1$@», а також синхронізовані канали, дані телегіда й збережені облікові дані з цього пристрою? Заплановані записи з цього джерела також буде скасовано."
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ta bort \"%1$@\" och dess synkroniserade kanaler, guidedata och sparade inloggningsuppgifter från den här enheten?"
+            "value": "Ta bort \"%1$@\" och dess synkroniserade kanaler, guidedata och sparade inloggningsuppgifter från den här enheten? Schemalagda inspelningar från den här källan avbryts också."
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Αφαίρεση του «%1$@» και των συγχρονισμένων καναλιών, δεδομένων οδηγού και αποθηκευμένων διαπιστευτηρίων από αυτή τη συσκευή;"
+            "value": "Αφαίρεση του «%1$@» και των συγχρονισμένων καναλιών, δεδομένων οδηγού και αποθηκευμένων διαπιστευτηρίων από αυτή τη συσκευή; Θα ακυρωθούν επίσης οι προγραμματισμένες εγγραφές αυτής της πηγής."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Удалить «%1$@», а также его каналы, программу передач и сохранённые учётные данные с этого устройства?"
+            "value": "Удалить «%1$@», а также его каналы, программу передач и сохранённые учётные данные с этого устройства? Запланированные записи из этого источника также будут отменены."
           }
         }
       }
@@ -172765,67 +175138,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete Source"
+            "value": "Quelle löschen"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete Source"
+            "value": "Elimina sorgente"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete Source"
+            "value": "Bron verwijderen"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete Source"
+            "value": "Usuń źródło"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete Source"
+            "value": "Kaynağı sil"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete Source"
+            "value": "ソースを削除"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete Source"
+            "value": "소스 삭제"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete Source"
+            "value": "Видалити джерело"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete Source"
+            "value": "Ta bort källa"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete Source"
+            "value": "Διαγραφή πηγής"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete Source"
+            "value": "Удалить источник"
           }
         }
       }
@@ -172878,67 +175251,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete IPTV source?"
+            "value": "IPTV-Quelle löschen?"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete IPTV source?"
+            "value": "Eliminare la sorgente IPTV?"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete IPTV source?"
+            "value": "IPTV-bron verwijderen?"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete IPTV source?"
+            "value": "Usunąć źródło IPTV?"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete IPTV source?"
+            "value": "IPTV kaynağı silinsin mi?"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete IPTV source?"
+            "value": "IPTV ソースを削除しますか？"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete IPTV source?"
+            "value": "IPTV 소스를 삭제할까요?"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete IPTV source?"
+            "value": "Видалити джерело IPTV?"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete IPTV source?"
+            "value": "Ta bort IPTV-källan?"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete IPTV source?"
+            "value": "Διαγραφή πηγής IPTV;"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delete IPTV source?"
+            "value": "Удалить источник IPTV?"
           }
         }
       }
@@ -181692,67 +184065,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Disconnect Jellyfin?"
+            "value": "Verbindung zu Jellyfin trennen?"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Disconnect Jellyfin?"
+            "value": "Disconnettere Jellyfin?"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Disconnect Jellyfin?"
+            "value": "Jellyfin loskoppelen?"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Disconnect Jellyfin?"
+            "value": "Odłączyć Jellyfin?"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Disconnect Jellyfin?"
+            "value": "Jellyfin bağlantısı kesilsin mi?"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Disconnect Jellyfin?"
+            "value": "Jellyfin の接続を解除しますか？"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Disconnect Jellyfin?"
+            "value": "Jellyfin 연결을 끊을까요?"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Disconnect Jellyfin?"
+            "value": "Від’єднати Jellyfin?"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Disconnect Jellyfin?"
+            "value": "Koppla från Jellyfin?"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Disconnect Jellyfin?"
+            "value": "Αποσύνδεση του Jellyfin;"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Disconnect Jellyfin?"
+            "value": "Отключить Jellyfin?"
           }
         }
       }
@@ -200224,67 +202597,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Strip Country Prefixes"
+            "value": "Länderpräfixe entfernen"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Strip Country Prefixes"
+            "value": "Rimuovi prefissi dei paesi"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Strip Country Prefixes"
+            "value": "Landvoorvoegsels verwijderen"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Strip Country Prefixes"
+            "value": "Usuń prefiksy krajów"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Strip Country Prefixes"
+            "value": "Ülke ön eklerini kaldır"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Strip Country Prefixes"
+            "value": "国の接頭辞を削除"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Strip Country Prefixes"
+            "value": "국가 접두사 제거"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Strip Country Prefixes"
+            "value": "Прибрати префікси країн"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Strip Country Prefixes"
+            "value": "Ta bort landsprefix"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Strip Country Prefixes"
+            "value": "Αφαίρεση προθεμάτων χώρας"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Strip Country Prefixes"
+            "value": "Убрать префиксы стран"
           }
         }
       }
@@ -202175,19 +204548,19 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Alaska"
+            "value": "アラスカ"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Alaska"
+            "value": "알래스카"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Alaska"
+            "value": "Аляска"
           }
         },
         "sv": {
@@ -202199,13 +204572,13 @@
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Alaska"
+            "value": "Αλάσκα"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Alaska"
+            "value": "Аляска"
           }
         }
       }
@@ -202258,67 +204631,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Central"
+            "value": "US-Zentralzeit"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Central"
+            "value": "Ora centrale USA"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Central"
+            "value": "Centrale tijd VS"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Central"
+            "value": "Czas centralny USA"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Central"
+            "value": "ABD Merkez"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Central"
+            "value": "米国中部"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Central"
+            "value": "미국 중부"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Central"
+            "value": "Центральний час США"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Central"
+            "value": "Centrala USA"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Central"
+            "value": "Κεντρικές ΗΠΑ"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Central"
+            "value": "Центральное время США"
           }
         }
       }
@@ -202377,7 +204750,7 @@
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "China (CST)"
+            "value": "Cina (CST)"
           }
         },
         "nl": {
@@ -202389,49 +204762,49 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "China (CST)"
+            "value": "Chiny (CST)"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "China (CST)"
+            "value": "Çin (CST)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "China (CST)"
+            "value": "中国 (CST)"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "China (CST)"
+            "value": "중국(CST)"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "China (CST)"
+            "value": "Китай (CST)"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "China (CST)"
+            "value": "Kina (CST)"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "China (CST)"
+            "value": "Κίνα (CST)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "China (CST)"
+            "value": "Китай (CST)"
           }
         }
       }
@@ -202502,7 +204875,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dubai"
+            "value": "Dubaj"
           }
         },
         "tr": {
@@ -202514,19 +204887,19 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dubai"
+            "value": "ドバイ"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dubai"
+            "value": "두바이"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dubai"
+            "value": "Дубай"
           }
         },
         "sv": {
@@ -202538,13 +204911,13 @@
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dubai"
+            "value": "Ντουμπάι"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dubai"
+            "value": "Дубай"
           }
         }
       }
@@ -202597,67 +204970,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Eastern"
+            "value": "US-Ostküstenzeit"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Eastern"
+            "value": "Ora orientale USA"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Eastern"
+            "value": "Oostelijke tijd VS"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Eastern"
+            "value": "Czas wschodni USA"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Eastern"
+            "value": "ABD Doğu"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Eastern"
+            "value": "米国東部"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Eastern"
+            "value": "미국 동부"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Eastern"
+            "value": "Східний час США"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Eastern"
+            "value": "Östra USA"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Eastern"
+            "value": "Ανατολικές ΗΠΑ"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Eastern"
+            "value": "Восточное время США"
           }
         }
       }
@@ -202722,13 +205095,13 @@
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hawaii"
+            "value": "Hawaï"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hawaii"
+            "value": "Hawaje"
           }
         },
         "tr": {
@@ -202740,19 +205113,19 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hawaii"
+            "value": "ハワイ"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hawaii"
+            "value": "하와이"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hawaii"
+            "value": "Гаваї"
           }
         },
         "sv": {
@@ -202764,13 +205137,13 @@
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hawaii"
+            "value": "Χαβάη"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hawaii"
+            "value": "Гавайи"
           }
         }
       }
@@ -202823,7 +205196,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "India (IST)"
+            "value": "Indien (IST)"
           }
         },
         "it": {
@@ -202841,49 +205214,49 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "India (IST)"
+            "value": "Indie (IST)"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "India (IST)"
+            "value": "Hindistan (IST)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "India (IST)"
+            "value": "インド (IST)"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "India (IST)"
+            "value": "인도(IST)"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "India (IST)"
+            "value": "Індія (IST)"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "India (IST)"
+            "value": "Indien (IST)"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "India (IST)"
+            "value": "Ινδία (IST)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "India (IST)"
+            "value": "Индия (IST)"
           }
         }
       }
@@ -202954,7 +205327,7 @@
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Madrid"
+            "value": "Madryt"
           }
         },
         "tr": {
@@ -202966,19 +205339,19 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Madrid"
+            "value": "マドリード"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Madrid"
+            "value": "마드리드"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Madrid"
+            "value": "Мадрид"
           }
         },
         "sv": {
@@ -202990,13 +205363,13 @@
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Madrid"
+            "value": "Μαδρίτη"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Madrid"
+            "value": "Мадрид"
           }
         }
       }
@@ -203049,49 +205422,49 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mexico City"
+            "value": "Mexiko-Stadt"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mexico City"
+            "value": "Città del Messico"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mexico City"
+            "value": "Mexico-Stad"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mexico City"
+            "value": "Meksyk"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mexico City"
+            "value": "Meksiko"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mexico City"
+            "value": "メキシコシティ"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mexico City"
+            "value": "멕시코시티"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mexico City"
+            "value": "Мехіко"
           }
         },
         "sv": {
@@ -203103,13 +205476,13 @@
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mexico City"
+            "value": "Πόλη του Μεξικού"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mexico City"
+            "value": "Мехико"
           }
         }
       }
@@ -203162,67 +205535,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mountain"
+            "value": "US-Bergzeit"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mountain"
+            "value": "Ora delle Montagne Rocciose"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mountain"
+            "value": "Bergtijd VS"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mountain"
+            "value": "Czas górski USA"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mountain"
+            "value": "ABD Dağ"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mountain"
+            "value": "米国山岳部"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mountain"
+            "value": "미국 산악"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mountain"
+            "value": "Гірський час США"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mountain"
+            "value": "Bergstid USA"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mountain"
+            "value": "Ορεινές ΗΠΑ"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mountain"
+            "value": "Горное время США"
           }
         }
       }
@@ -203275,67 +205648,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pacific"
+            "value": "US-Pazifikzeit"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pacific"
+            "value": "Ora del Pacifico"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pacific"
+            "value": "Pacifische tijd VS"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pacific"
+            "value": "Czas pacyficzny USA"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pacific"
+            "value": "ABD Pasifik"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pacific"
+            "value": "米国太平洋"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pacific"
+            "value": "미국 태평양"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pacific"
+            "value": "Тихоокеанський час США"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pacific"
+            "value": "Stillahavstid USA"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pacific"
+            "value": "Ειρηνικός ΗΠΑ"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pacific"
+            "value": "Тихоокеанское время США"
           }
         }
       }
@@ -203394,19 +205767,19 @@
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Paris"
+            "value": "Parigi"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Paris"
+            "value": "Parijs"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Paris"
+            "value": "Paryż"
           }
         },
         "tr": {
@@ -203418,19 +205791,19 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Paris"
+            "value": "パリ"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Paris"
+            "value": "파리"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Paris"
+            "value": "Париж"
           }
         },
         "sv": {
@@ -203442,13 +205815,13 @@
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Paris"
+            "value": "Παρίσι"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Paris"
+            "value": "Париж"
           }
         }
       }
@@ -203501,49 +205874,49 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Riyadh"
+            "value": "Riad"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Riyadh"
+            "value": "Riad"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Riyadh"
+            "value": "Riyad"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Riyadh"
+            "value": "Rijad"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Riyadh"
+            "value": "Riyad"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Riyadh"
+            "value": "リヤド"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Riyadh"
+            "value": "리야드"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Riyadh"
+            "value": "Ер-Ріяд"
           }
         },
         "sv": {
@@ -203555,13 +205928,13 @@
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Riyadh"
+            "value": "Ριάντ"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Riyadh"
+            "value": "Эр-Рияд"
           }
         }
       }
@@ -203620,7 +205993,7 @@
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "São Paulo"
+            "value": "San Paolo"
           }
         },
         "nl": {
@@ -203644,19 +206017,19 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "São Paulo"
+            "value": "サンパウロ"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "São Paulo"
+            "value": "상파울루"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "São Paulo"
+            "value": "Сан-Паулу"
           }
         },
         "sv": {
@@ -203668,13 +206041,13 @@
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "São Paulo"
+            "value": "Σάο Πάολο"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "São Paulo"
+            "value": "Сан-Паулу"
           }
         }
       }
@@ -203727,67 +206100,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "UK / UTC"
+            "value": "Großbritannien / UTC"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "UK / UTC"
+            "value": "Regno Unito / UTC"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "UK / UTC"
+            "value": "VK / UTC"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "UK / UTC"
+            "value": "Wielka Brytania / UTC"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "UK / UTC"
+            "value": "Birleşik Krallık / UTC"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "UK / UTC"
+            "value": "英国 / UTC"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "UK / UTC"
+            "value": "영국 / UTC"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "UK / UTC"
+            "value": "Велика Британія / UTC"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "UK / UTC"
+            "value": "Storbritannien / UTC"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "UK / UTC"
+            "value": "Ηνωμένο Βασίλειο / UTC"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "UK / UTC"
+            "value": "Великобритания / UTC"
           }
         }
       }
@@ -212541,67 +214914,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "API password"
+            "value": "API-Passwort"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "API password"
+            "value": "Password API"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "API password"
+            "value": "API-wachtwoord"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "API password"
+            "value": "Hasło API"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "API password"
+            "value": "API parolası"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "API password"
+            "value": "API パスワード"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "API password"
+            "value": "API 비밀번호"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "API password"
+            "value": "Пароль API"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "API password"
+            "value": "API-lösenord"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "API password"
+            "value": "Κωδικός API"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "API password"
+            "value": "Пароль API"
           }
         }
       }
@@ -212767,67 +215140,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "API username"
+            "value": "API-Benutzername"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "API username"
+            "value": "Nome utente API"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "API username"
+            "value": "API-gebruikersnaam"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "API username"
+            "value": "Nazwa użytkownika API"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "API username"
+            "value": "API kullanıcı adı"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "API username"
+            "value": "API ユーザー名"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "API username"
+            "value": "API 사용자 이름"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "API username"
+            "value": "Ім’я користувача API"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "API username"
+            "value": "API-användarnamn"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "API username"
+            "value": "Όνομα χρήστη API"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "API username"
+            "value": "Имя пользователя API"
           }
         }
       }
@@ -212880,67 +215253,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto (from Dispatcharr)"
+            "value": "Automatisch (von Dispatcharr)"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto (from Dispatcharr)"
+            "value": "Automatico (da Dispatcharr)"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto (from Dispatcharr)"
+            "value": "Automatisch (van Dispatcharr)"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto (from Dispatcharr)"
+            "value": "Automatycznie (z Dispatcharr)"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto (from Dispatcharr)"
+            "value": "Otomatik (Dispatcharr’dan)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto (from Dispatcharr)"
+            "value": "自動（Dispatcharr から）"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto (from Dispatcharr)"
+            "value": "자동(Dispatcharr에서 가져옴)"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto (from Dispatcharr)"
+            "value": "Автоматично (з Dispatcharr)"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto (from Dispatcharr)"
+            "value": "Automatiskt (från Dispatcharr)"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto (from Dispatcharr)"
+            "value": "Αυτόματα (από Dispatcharr)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto (from Dispatcharr)"
+            "value": "Автоматически (из Dispatcharr)"
           }
         }
       }
@@ -217174,67 +219547,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC password (optional)"
+            "value": "XC-Passwort (optional)"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC password (optional)"
+            "value": "Password XC (facoltativa)"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC password (optional)"
+            "value": "XC-wachtwoord (optioneel)"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC password (optional)"
+            "value": "Hasło XC (opcjonalnie)"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC password (optional)"
+            "value": "XC parolası (isteğe bağlı)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC password (optional)"
+            "value": "XC パスワード（任意）"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC password (optional)"
+            "value": "XC 비밀번호(선택 사항)"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC password (optional)"
+            "value": "Пароль XC (необов’язково)"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC password (optional)"
+            "value": "XC-lösenord (valfritt)"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC password (optional)"
+            "value": "Κωδικός XC (προαιρετικό)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC password (optional)"
+            "value": "Пароль XC (необязательно)"
           }
         }
       }
@@ -217287,67 +219660,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC username (optional)"
+            "value": "XC-Benutzername (optional)"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC username (optional)"
+            "value": "Nome utente XC (facoltativo)"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC username (optional)"
+            "value": "XC-gebruikersnaam (optioneel)"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC username (optional)"
+            "value": "Nazwa użytkownika XC (opcjonalnie)"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC username (optional)"
+            "value": "XC kullanıcı adı (isteğe bağlı)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC username (optional)"
+            "value": "XC ユーザー名（任意）"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC username (optional)"
+            "value": "XC 사용자 이름(선택 사항)"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC username (optional)"
+            "value": "Ім’я користувача XC (необов’язково)"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC username (optional)"
+            "value": "XC-användarnamn (valfritt)"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC username (optional)"
+            "value": "Όνομα χρήστη XC (προαιρετικό)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "XC username (optional)"
+            "value": "Имя пользователя XC (необязательно)"
           }
         }
       }
@@ -222824,67 +225197,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld groups"
+            "value": "%1$lld Gruppen"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld groups"
+            "value": "%1$lld gruppi"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld groups"
+            "value": "%1$lld groepen"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld groups"
+            "value": "Grupy · %1$lld"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld groups"
+            "value": "%1$lld grup"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld groups"
+            "value": "%1$lld グループ"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld groups"
+            "value": "그룹 %1$lld개"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld groups"
+            "value": "Групи · %1$lld"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld groups"
+            "value": "%1$lld grupper"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld groups"
+            "value": "%1$lld ομάδες"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld groups"
+            "value": "Группы · %1$lld"
           }
         }
       }
@@ -224696,67 +227069,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Loading channel groups…"
+            "value": "Sendergruppen werden geladen…"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Loading channel groups…"
+            "value": "Caricamento gruppi di canali…"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Loading channel groups…"
+            "value": "Kanaalgroepen laden…"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Loading channel groups…"
+            "value": "Ładowanie grup kanałów…"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Loading channel groups…"
+            "value": "Kanal grupları yükleniyor…"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Loading channel groups…"
+            "value": "チャンネルグループを読み込み中…"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Loading channel groups…"
+            "value": "채널 그룹 불러오는 중…"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Loading channel groups…"
+            "value": "Завантаження груп каналів…"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Loading channel groups…"
+            "value": "Läser in kanalgrupper…"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Loading channel groups…"
+            "value": "Φόρτωση ομάδων καναλιών…"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Loading channel groups…"
+            "value": "Загрузка групп каналов…"
           }
         }
       }
@@ -224922,67 +227295,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search groups"
+            "value": "Gruppen suchen"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search groups"
+            "value": "Cerca gruppi"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search groups"
+            "value": "Groepen zoeken"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search groups"
+            "value": "Szukaj grup"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search groups"
+            "value": "Grup ara"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search groups"
+            "value": "グループを検索"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search groups"
+            "value": "그룹 검색"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search groups"
+            "value": "Пошук груп"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search groups"
+            "value": "Sök grupper"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search groups"
+            "value": "Αναζήτηση ομάδων"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search groups"
+            "value": "Поиск групп"
           }
         }
       }
@@ -225035,67 +227408,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select Visible"
+            "value": "Sichtbare auswählen"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select Visible"
+            "value": "Seleziona gruppi visibili"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select Visible"
+            "value": "Zichtbare selecteren"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select Visible"
+            "value": "Wybierz widoczne"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select Visible"
+            "value": "Görünenleri seç"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select Visible"
+            "value": "表示中の項目を選択"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select Visible"
+            "value": "표시된 항목 선택"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select Visible"
+            "value": "Вибрати видимі"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select Visible"
+            "value": "Välj synliga"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select Visible"
+            "value": "Επιλογή ορατών"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select Visible"
+            "value": "Выбрать видимые"
           }
         }
       }
@@ -234585,67 +236958,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "All events"
+            "value": "Alle Veranstaltungen"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "All events"
+            "value": "Tutti gli eventi"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "All events"
+            "value": "Alle evenementen"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "All events"
+            "value": "Wszystkie wydarzenia"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "All events"
+            "value": "Tüm etkinlikler"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "All events"
+            "value": "すべてのイベント"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "All events"
+            "value": "모든 경기"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "All events"
+            "value": "Усі події"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "All events"
+            "value": "Alla evenemang"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "All events"
+            "value": "Όλες οι διοργανώσεις"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "All events"
+            "value": "Все события"
           }
         }
       }
@@ -244482,67 +246855,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Canceled"
+            "value": "Abgesagt"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Canceled"
+            "value": "Annullato"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Canceled"
+            "value": "Geannuleerd"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Canceled"
+            "value": "Odwołano"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Canceled"
+            "value": "İptal edildi"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Canceled"
+            "value": "中止"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Canceled"
+            "value": "취소됨"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Canceled"
+            "value": "Скасовано"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Canceled"
+            "value": "Inställt"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Canceled"
+            "value": "Ακυρώθηκε"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Canceled"
+            "value": "Отменено"
           }
         }
       }
@@ -244821,67 +247194,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Postponed"
+            "value": "Verschoben"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Postponed"
+            "value": "Rinviato"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Postponed"
+            "value": "Uitgesteld"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Postponed"
+            "value": "Przełożono"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Postponed"
+            "value": "Ertelendi"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Postponed"
+            "value": "延期"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Postponed"
+            "value": "연기됨"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Postponed"
+            "value": "Відкладено"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Postponed"
+            "value": "Uppskjutet"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Postponed"
+            "value": "Αναβλήθηκε"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Postponed"
+            "value": "Перенесено"
           }
         }
       }

@@ -247,12 +247,13 @@ internal fun IptvPlayerPool.ext_setAudioGainPercent(slotIndex: Int, percent: Int
     val slot = slots[slotIndex] ?: return
     val prevGain = slot.audioGainPercent
     slot.audioGainPercent = clamped
+    slot.lastEngineConfig = slot.lastEngineConfig.copy(audioGainPercent = clamped)
     val crossingPcmBoundary = !slot.isMultiViewMode &&
         slot.bitstreamPassthroughActive &&
         prevGain <= PlaybackConstants.MIN_AUDIO_GAIN_PERCENT &&
         clamped > PlaybackConstants.MIN_AUDIO_GAIN_PERCENT
     if (crossingPcmBoundary && slot.lastPlaybackRequest != null) {
-        renegotiateSlotInPlaceForAudioChange(slotIndex, slot.lastEngineConfig.copy(audioGainPercent = clamped))
+        renegotiateSlotInPlaceForAudioChange(slotIndex, slot.lastEngineConfig)
         return
     }
     applyLoudnessEnhancerForSlot(slot, slot.player.audioSessionId)

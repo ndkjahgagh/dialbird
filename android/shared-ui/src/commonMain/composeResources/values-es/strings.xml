@@ -328,6 +328,7 @@
     <string name="guide_ctx_no_epg_matches">No coincidió ningún canal EPG indexado. Prueba otra búsqueda o usa tvg-id manual.</string>
     <string name="guide_ctx_showing_epg_matches">Mostrando %1$d de %2$d coincidencias — refina la búsqueda para acotar.</string>
     <string name="guide_ctx_custom_tvgid_label">tvg-id EPG personalizado</string>
+    <string name="guide_ctx_apply_suggested_epg">Usar guía sugerida %1$s</string>
     <string name="guide_ctx_apply_epg_id">Aplicar ID EPG</string>
 
     <!-- Browse Screens (Favorites & All Channels) -->
@@ -793,7 +794,7 @@
     <string name="settings_hidden_channels_subtitle">Restaura cualquier canal oculto previamente de la Guía de TV o del directorio de canales.</string>
     <string name="settings_restore_channel">Restaurar %1$s</string>
     <string name="settings_delete_source_title">¿Eliminar fuente IPTV?</string>
-    <string name="settings_delete_source_body">¿Quitar "%1$s" y sus canales sincronizados, datos de guía y credenciales guardadas de este dispositivo?</string>
+    <string name="settings_delete_source_body">¿Quitar "%1$s" y sus canales sincronizados, datos de guía y credenciales guardadas de este dispositivo? Se cancelarán las grabaciones programadas de esta fuente.</string>
     <string name="settings_delete_source_confirm">Eliminar fuente</string>
 
     <!-- Settings: Backup & Restore -->
@@ -1273,6 +1274,7 @@
     <string name="err_sync_select_doc_again">Vuelve a seleccionar el documento de lista para conceder acceso de lectura</string>
     <string name="err_sync_playlist_doc_unavailable">Documento de lista no disponible</string>
     <string name="err_sync_empty_playlist">Respuesta de lista vacía</string>
+    <string name="err_sync_ambiguous_saved_channels">No se pudieron identificar algunos canales guardados. Revisa los favoritos y los enlaces entre canales.</string>
     <string name="err_sync_invalid_playlist">Lista no válida. Se conservó el catálogo existente.</string>
     <string name="err_sync_no_live_channels">No hay canales en vivo en esta fuente.</string>
     <string name="err_sync_empty_xmltv_response">Respuesta XMLTV vacía</string>
@@ -1359,7 +1361,10 @@
     <string name="settings_dvr_ad_skip_subtitle">Detecta señales de corte comercial SCTE-35 al grabar transmisiones MPEG-TS</string>
     <string name="settings_dvr_ad_skip_title">Omisión de comerciales DVR</string>
     <string name="source_default_name_hdhomerun">Sintonizador HDHomeRun OTA</string>
-    <string name="source_groups_badge_active">%1$d grupos</string>
+    <plurals name="source_groups_badge_active">
+        <item quantity="one">%1$d grupo</item>
+        <item quantity="other">%1$d grupos</item>
+    </plurals>
     <string name="source_groups_dialog_all_subtitle">Se importarán todos los grupos de canales.</string>
     <string name="source_groups_choose_hint">Elige los grupos que quieras importar o selecciona Importar todo.</string>
     <string name="source_groups_limit">Puedes seleccionar hasta %1$d grupos. Seleccionaste %2$d.</string>
@@ -1941,10 +1946,10 @@
     <string name="vod_tmdb_rating_badge">TMDB ★ %1$s</string>
     <string name="vod_cast_label">Reparto</string>
     <string name="vod_director_label">Dirección</string>
-    <string name="vod_person_filter_active">Filtrado por persona: %1$s</string>
+    <string name="vod_person_filter_active">Títulos indexados con %1$s</string>
     <!-- v3.3.0 Settings: Engine Default, TMDB Key & Self-Hosted Sync -->
     <string name="settings_engine_default_title">Motor de reproducción predeterminado</string>
-    <string name="settings_engine_default_subtitle">Elige Automático, Principal (Media3 / Nativo) o Compatibilidad (libmpv / Alternativo) por defecto.</string>
+    <string name="settings_engine_default_subtitle">Elige un reproductor. En Android, los flujos con cabeceras de autenticación usan Media3 incluso en modo compatible (libmpv).</string>
     <string name="settings_tmdb_title">Metadatos de TMDB (opcional)</string>
     <string name="settings_tmdb_subtitle">Opcional: añade tu propio token de lectura de TMDB para obtener puntuaciones, sinopsis y reparto. No se hacen peticiones sin tu token.</string>
     <string name="settings_tmdb_token_label">Token de acceso de lectura de TMDB</string>
@@ -2141,7 +2146,7 @@
     <string name="settings_watched_threshold_title">Umbral de completado</string>
     <string name="settings_watched_threshold_subtitle">Porcentaje reproducido antes de marcar automáticamente un título como visto</string>
     <string name="settings_doh_title">DNS sobre HTTPS público (DoH)</string>
-    <string name="settings_doh_subtitle">Cifrar consultas públicas externas omitiendo LAN privada, Plex y hosts NAS locales</string>
+    <string name="settings_doh_subtitle">Cifra las consultas DNS públicas. LAN, Plex, NAS local y libmpv usan el DNS del sistema.</string>
     <string name="settings_doh_provider_label">Proveedor DoH</string>
     <string name="settings_speed_test_title">Prueba de velocidad y diagnóstico de 30s</string>
     <string name="settings_speed_test_run">Ejecutar prueba de velocidad</string>
@@ -2336,4 +2341,14 @@
     <string name="settings_schedule_start_time">Hora de inicio</string>
     <string name="settings_schedule_end_time">Hora de fin</string>
     <string name="settings_schedule_equal_time_hint">Las horas de inicio y fin no pueden ser iguales.</string>
+    <string name="vod_download_wifi">Conéctate a Wi-Fi para descargar.</string>
+    <string name="vod_download_quota">Se alcanzó el límite de almacenamiento sin conexión.</string>
+    <string name="vod_download_storage">No hay suficiente espacio para descargar.</string>
+    <string name="recordings_seek_unavailable">La duración de la parte aún no está disponible.</string>
+    <string name="profiles_kids_locked_no_pin_body">Cualquiera puede desbloquear Ajustes hasta que se establezca un PIN de control parental.</string>
+    <string name="recordings_programme_ended">Este programa ha terminado.</string>
+    <string name="favorites_hidden_count">Ocultos por falta de conexión · %1$d</string>
+    <string name="pin_digits_entered">Dígitos introducidos · %1$d</string>
+    <string name="source_allow_private_lan_playlist">Permitir que esta lista acceda a los dispositivos de mi red local</string>
+    <string name="user_sync_restart_required">Sincronización completada. Reinicia Dialbird para aplicar todos los cambios.</string>
 </resources>

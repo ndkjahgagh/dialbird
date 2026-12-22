@@ -31,26 +31,47 @@ internal class SlicedUiStateHolder(initial: MainUiState) {
     val raw: MutableStateFlow<MainUiState> get() = _uiState
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
-    private val _catalogState = MutableStateFlow(initial.toCatalogUiState())
-    val catalogState: StateFlow<CatalogUiState> = _catalogState.asStateFlow()
+    private var _catalogState: MutableStateFlow<CatalogUiState>? = null
+    val catalogState: StateFlow<CatalogUiState>
+        get() = synchronized(updateLock) {
+            (_catalogState ?: MutableStateFlow(value.toCatalogUiState()).also { _catalogState = it }).asStateFlow()
+        }
 
-    private val _playbackState = MutableStateFlow(initial.toPlaybackUiState())
-    val playbackState: StateFlow<PlaybackUiState> = _playbackState.asStateFlow()
+    private var _playbackState: MutableStateFlow<PlaybackUiState>? = null
+    val playbackState: StateFlow<PlaybackUiState>
+        get() = synchronized(updateLock) {
+            (_playbackState ?: MutableStateFlow(value.toPlaybackUiState()).also { _playbackState = it }).asStateFlow()
+        }
 
-    private val _epgState = MutableStateFlow(initial.toEpgUiState())
-    val epgState: StateFlow<EpgUiState> = _epgState.asStateFlow()
+    private var _epgState: MutableStateFlow<EpgUiState>? = null
+    val epgState: StateFlow<EpgUiState>
+        get() = synchronized(updateLock) {
+            (_epgState ?: MutableStateFlow(value.toEpgUiState()).also { _epgState = it }).asStateFlow()
+        }
 
-    private val _vodHubState = MutableStateFlow(initial.toVodHubUiState())
-    val vodHubState: StateFlow<VodHubUiState> = _vodHubState.asStateFlow()
+    private var _vodHubState: MutableStateFlow<VodHubUiState>? = null
+    val vodHubState: StateFlow<VodHubUiState>
+        get() = synchronized(updateLock) {
+            (_vodHubState ?: MutableStateFlow(value.toVodHubUiState()).also { _vodHubState = it }).asStateFlow()
+        }
 
-    private val _securityProfileState = MutableStateFlow(initial.toSecurityProfileUiState())
-    val securityProfileState: StateFlow<SecurityProfileUiState> = _securityProfileState.asStateFlow()
+    private var _securityProfileState: MutableStateFlow<SecurityProfileUiState>? = null
+    val securityProfileState: StateFlow<SecurityProfileUiState>
+        get() = synchronized(updateLock) {
+            (_securityProfileState ?: MutableStateFlow(value.toSecurityProfileUiState()).also { _securityProfileState = it }).asStateFlow()
+        }
 
-    private val _settingsState = MutableStateFlow(initial.toSettingsUiState())
-    val settingsState: StateFlow<SettingsUiState> = _settingsState.asStateFlow()
+    private var _settingsState: MutableStateFlow<SettingsUiState>? = null
+    val settingsState: StateFlow<SettingsUiState>
+        get() = synchronized(updateLock) {
+            (_settingsState ?: MutableStateFlow(value.toSettingsUiState()).also { _settingsState = it }).asStateFlow()
+        }
 
-    private val _diagnosticsState = MutableStateFlow(initial.toDiagnosticsUiState())
-    val diagnosticsState: StateFlow<DiagnosticsUiState> = _diagnosticsState.asStateFlow()
+    private var _diagnosticsState: MutableStateFlow<DiagnosticsUiState>? = null
+    val diagnosticsState: StateFlow<DiagnosticsUiState>
+        get() = synchronized(updateLock) {
+            (_diagnosticsState ?: MutableStateFlow(value.toDiagnosticsUiState()).also { _diagnosticsState = it }).asStateFlow()
+        }
 
     var value: MainUiState
         get() = _uiState.value
@@ -58,6 +79,7 @@ internal class SlicedUiStateHolder(initial: MainUiState) {
             synchronized(updateLock) {
                 val prev = _uiState.value
                 if (prev == next) return
+                next.inheritCatalogCaches(prev)
                 _uiState.value = next
                 publishChangedSlices(prev, next)
             }
@@ -68,6 +90,7 @@ internal class SlicedUiStateHolder(initial: MainUiState) {
             val prev = _uiState.value
             val next = transform(prev)
             if (prev === next || prev == next) return
+            next.inheritCatalogCaches(prev)
             _uiState.value = next
             publishChangedSlices(prev, next)
         }
@@ -78,6 +101,7 @@ internal class SlicedUiStateHolder(initial: MainUiState) {
             val prev = _uiState.value
             val next = transform(prev)
             if (prev !== next && prev != next) {
+                next.inheritCatalogCaches(prev)
                 _uiState.value = next
                 publishChangedSlices(prev, next)
             }
@@ -85,26 +109,26 @@ internal class SlicedUiStateHolder(initial: MainUiState) {
         }
 
     private fun publishChangedSlices(prev: MainUiState, next: MainUiState) {
-        if (catalogChanged(prev, next)) {
-            _catalogState.value = next.toCatalogUiState()
+        if (_catalogState != null && catalogChanged(prev, next)) {
+            _catalogState?.value = next.toCatalogUiState()
         }
-        if (playbackChanged(prev, next)) {
-            _playbackState.value = next.toPlaybackUiState()
+        if (_playbackState != null && playbackChanged(prev, next)) {
+            _playbackState?.value = next.toPlaybackUiState()
         }
-        if (epgChanged(prev, next)) {
-            _epgState.value = next.toEpgUiState()
+        if (_epgState != null && epgChanged(prev, next)) {
+            _epgState?.value = next.toEpgUiState()
         }
-        if (vodHubChanged(prev, next)) {
-            _vodHubState.value = next.toVodHubUiState()
+        if (_vodHubState != null && vodHubChanged(prev, next)) {
+            _vodHubState?.value = next.toVodHubUiState()
         }
-        if (securityProfileChanged(prev, next)) {
-            _securityProfileState.value = next.toSecurityProfileUiState()
+        if (_securityProfileState != null && securityProfileChanged(prev, next)) {
+            _securityProfileState?.value = next.toSecurityProfileUiState()
         }
-        if (settingsChanged(prev, next)) {
-            _settingsState.value = next.toSettingsUiState()
+        if (_settingsState != null && settingsChanged(prev, next)) {
+            _settingsState?.value = next.toSettingsUiState()
         }
-        if (diagnosticsChanged(prev, next)) {
-            _diagnosticsState.value = next.toDiagnosticsUiState()
+        if (_diagnosticsState != null && diagnosticsChanged(prev, next)) {
+            _diagnosticsState?.value = next.toDiagnosticsUiState()
         }
     }
 

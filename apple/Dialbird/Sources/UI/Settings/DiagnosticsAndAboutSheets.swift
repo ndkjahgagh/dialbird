@@ -6,13 +6,13 @@ extension SettingsView {
     func diagnosticsCard(_ st: MainUiState) -> some View {
         let speed = st.speedTest
         let diag = st.channelDiagnostics30s
-        let candidateChannels = Array(st.visibleChannels.prefix(40))
+        let candidateChannels = st.visibleChannels
         let activeChId: String = {
             if !selectedDiagChannelId.isEmpty, candidateChannels.contains(where: { $0.channelId == selectedDiagChannelId }) {
                 return selectedDiagChannelId
             }
-            if !st.singlePlayer.activeChannelId.isEmpty { return st.singlePlayer.activeChannelId }
-            if let last = st.lastChannelId, !last.isEmpty { return last }
+            if candidateChannels.contains(where: { $0.channelId == st.singlePlayer.activeChannelId }) { return st.singlePlayer.activeChannelId }
+            if let last = st.lastChannelId, candidateChannels.contains(where: { $0.channelId == last }) { return last }
             return candidateChannels.first?.channelId ?? ""
         }()
 
@@ -95,7 +95,7 @@ extension SettingsView {
                 }
                 if !speed.history.isEmpty {
                     HStack {
-                        Text("\(speed.history.count) runs")
+                        Text(model.loc("apple_diagnostics_runs", Int64(speed.history.count)))
                             .font(DialbirdTheme.font(11))
                             .foregroundStyle(theme.textSubtle)
                         Spacer()
@@ -116,15 +116,10 @@ extension SettingsView {
                         .foregroundStyle(theme.textPrimary)
 
                     HStack(spacing: 10) {
-                        Picker(model.loc("settings_diagnostics_30s_title"), selection: Binding(
+                        ChannelSearchButton(channels: candidateChannels, allowEmpty: false, selectedId: Binding(
                             get: { activeChId },
                             set: { selectedDiagChannelId = $0 }
-                        )) {
-                            ForEach(candidateChannels, id: \.channelId) { ch in
-                                Text(ch.title).tag(ch.channelId)
-                            }
-                        }
-                        .labelsHidden()
+                        ))
 
                         Spacer()
 
@@ -172,7 +167,11 @@ extension SettingsView {
                                 }
                                 .buttonStyle(.bordered)
                             }
-                            Text("\(report.channelTitle) · Avg \(report.avgBitrateKbps) kbps · \(String(format: "%.1f", report.avgFps)) fps · Buf \(report.avgBufferedMs)ms (min \(report.minBufferedMs)ms) · Rebuffers: \(report.totalRebuffers)")
+                            Text(model.loc(
+                                "apple_diagnostics_stats", report.channelTitle,
+                                Int64(report.avgBitrateKbps), String(format: "%.1f", report.avgFps),
+                                Int64(report.avgBufferedMs), Int64(report.minBufferedMs), Int64(report.totalRebuffers)
+                            ))
                                 .font(DialbirdTheme.font(11))
                                 .foregroundStyle(theme.textMuted)
                         }

@@ -74,6 +74,11 @@ import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.vm.core.EspnFetcher
+import com.dialbird.app.vm.core.DvrPlatform
+import com.dialbird.app.vm.core.JvmDvrPlatform
+import com.dialbird.app.recording.Recording
+import com.dialbird.shared.ui.generated.resources.recordings_dialog_record_live
+import com.dialbird.shared.ui.generated.resources.recordings_record_now
 import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodKind
@@ -236,7 +241,7 @@ class PlayerScreenRemediationTest {
         override fun close() = closeBlock()
     }
 
-    private fun createStoreFixture(channelCount: Int = 2): PlayerStoreFixture {
+    private fun createStoreFixture(channelCount: Int = 2, onStopRecording: (String) -> Unit = {}): PlayerStoreFixture {
         val originalLocale = Locale.getDefault()
         Locale.setDefault(Locale.ENGLISH)
         val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-player-test-main") }
@@ -290,6 +295,9 @@ class PlayerScreenRemediationTest {
             dbProvider = { db },
             playbackEngine = engine,
             storePlatform = JvmStorePlatformHost(),
+            dvrPlatform = object : DvrPlatform by JvmDvrPlatform(prefs) {
+                override fun stopRecordingService(recordingId: String) = onStopRecording(recordingId)
+            },
             espnFetcher = noOpEspn,
             mainImmediate = mainDispatcher,
         )
@@ -875,7 +883,8 @@ class PlayerScreenRemediationTest {
      */
     @Test
     fun p1_10_mutationRestrictedHidesRecordActionsAndBlocksShortcut() = runComposeUiTest {
-        createStoreFixture().use { fixture ->
+        val stopped = mutableListOf<String>()
+        createStoreFixture(onStopRecording = { stopped.add(it) }).use { fixture ->
             fixture.store.openChannelInSinglePlayer(fixture.channels.first())
             runBlocking {
                 withTimeout(5_000L) {
@@ -885,6 +894,16 @@ class PlayerScreenRemediationTest {
             val recordLabel = runBlocking { getString(Res.string.player_record) }
             val pauseLabel = runBlocking { getString(Res.string.common_pause) }
             var restricted by mutableStateOf(true)
+            val dialogTitle = runBlocking { getString(Res.string.recordings_dialog_record_live) }
+            val recordNow = runBlocking { getString(Res.string.recordings_record_now) }
+            val channel = fixture.channels.first()
+            val now = System.currentTimeMillis()
+            val active = Recording(
+                id = "test-active", channelId = channel.channelId, sourceId = channel.sourceId,
+                channelTitle = channel.title, groupKey = channel.bucket, feedKey = channel.channelId,
+                title = "Live", startMs = now - 30_000, endMs = now + 120_000, status = Recording.ACTIVE,
+            )
+            var recordings by mutableStateOf(emptyList<Recording>())
 
             setContent {
                 val st by fixture.store.uiState.collectAsStateMultiplatform()
@@ -892,6 +911,7 @@ class PlayerScreenRemediationTest {
                     isTvDevice = true,
                     enabledModules = EnabledAppModules(iptvLive = true, dvrRecordings = true),
                     parent = ParentRules(enabled = restricted, unlocked = false),
+                    recordings = recordings,
                 )
                 val bridge = remember { object : PlatformUiBridge {} }
                 CompositionLocalProvider(
@@ -920,15 +940,27 @@ class PlayerScreenRemediationTest {
                 pressKey(Key.ProgramRed)
             }
             waitForIdle()
-            assertTrue(
-                "Hardware Record shortcut must remain blocked when restricted",
-                onAllNodesWithText(recordLabel).fetchSemanticsNodes().isEmpty(),
-            )
+            assertTrue(onAllNodesWithText(dialogTitle).fetchSemanticsNodes().isEmpty())
+            assertTrue(onAllNodesWithText(recordNow).fetchSemanticsNodes().isEmpty())
 
-            // Lifting restriction makes Record pill visible again.
+            recordings = listOf(active)
+            waitForIdle()
+            onNodeWithText(pauseLabel).performKeyInput { pressKey(Key.ProgramRed) }
+            waitForIdle()
+            assertTrue(stopped.isEmpty())
             restricted = false
             waitForIdle()
+            onNodeWithText(pauseLabel).performKeyInput { pressKey(Key.ProgramRed) }
+            waitForIdle()
+            assertEquals(listOf(active.id), stopped)
+
+            recordings = emptyList()
+            waitForIdle()
             onNodeWithText(recordLabel).assertIsDisplayed()
+            onNodeWithText(pauseLabel).performKeyInput { pressKey(Key.ProgramRed) }
+            waitForIdle()
+            onNodeWithText(dialogTitle).assertIsDisplayed()
+            onNodeWithText(recordNow).assertIsDisplayed()
         }
     }
 

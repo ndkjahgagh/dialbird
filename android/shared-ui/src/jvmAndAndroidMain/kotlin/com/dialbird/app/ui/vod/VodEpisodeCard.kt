@@ -63,11 +63,12 @@ internal fun VodDownloadActionPill(
         },
         selected = existingDownload?.status == VodDownloadEntity.STATUS_COMPLETED,
         accentTint = DialbirdAccentText,
-        enabled = existingDownload == null ||
-            existingDownload.status == VodDownloadEntity.STATUS_FAILED ||
-            existingDownload.status == VodDownloadEntity.STATUS_CANCELLED,
         modifier = modifier,
-        onClick = onClick,
+        onClick = {
+            if (existingDownload == null || existingDownload.status == VodDownloadEntity.STATUS_FAILED ||
+                existingDownload.status == VodDownloadEntity.STATUS_CANCELLED
+            ) onClick()
+        },
     )
 }
 

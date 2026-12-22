@@ -238,7 +238,8 @@ internal fun ReimaginedHeader(
             }
             val hasSearchTarget = selected != NavSection.TV_GUIDE && (
                 (selected == NavSection.VOD_LIBRARY && searchLibrary != null) ||
-                    (selected != NavSection.VOD_LIBRARY && state.enabledModules.iptvLive)
+                    (selected != NavSection.VOD_LIBRARY && state.enabledModules.iptvLive &&
+                        (!state.isTvDevice || !state.effectiveParentRules.restricted))
                 )
             if (hasSearchTarget) {
                 HeaderButton(stringResource(Res.string.common_search), onClick = {
@@ -298,7 +299,7 @@ internal fun ReimaginedHeader(
             }
             if (showProfileButton) {
                 val profileLabel = if (state.activeProfile.isKidsProfile) {
-                    "${state.activeProfile.name} · Kids"
+                    state.activeProfile.name + " · " + stringResource(Res.string.profiles_kids_badge)
                 } else {
                     state.activeProfile.name
                 }
@@ -311,7 +312,7 @@ internal fun ReimaginedHeader(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                "K",
+                                takeGraphemes(stringResource(Res.string.profiles_kids_badge), 1),
                                 color = colors.onAccent,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp,
@@ -319,19 +320,21 @@ internal fun ReimaginedHeader(
                         }
                     } else {
                         Box(Modifier.size(30.dp).background(colors.card, CircleShape), contentAlignment = Alignment.Center) {
-                            Text(state.activeProfile.name.take(1).uppercase(), color = colors.textPrimary, fontWeight = FontWeight.Bold)
+                            Text(takeGraphemes(state.activeProfile.name, 1).uppercase(), color = colors.textPrimary, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
             }
             val sync = stringResource(Res.string.common_sync_now)
+            val syncing = stringResource(Res.string.common_syncing)
             var clockFocused by remember { mutableStateOf(false) }
             val clock = if (hasSources) Modifier
                 .heightIn(min = 48.dp)
                 .onFocusChanged { clockFocused = it.isFocused }
                 .then(if (clockFocused) Modifier.border(CinemaTokens.FocusWidthCompact, colors.focusRing, CircleShape) else Modifier)
                 .clip(CircleShape)
-                .clickable(enabled = !state.isSyncing, onClickLabel = sync, role = Role.Button) { store.syncAllSources() }
+                .semantics { if (state.isSyncing) stateDescription = syncing }
+                .clickable(onClickLabel = sync, role = Role.Button) { if (!state.isSyncing) store.syncAllSources() }
                 .padding(horizontal = 4.dp, vertical = 4.dp) else Modifier
             Box(clock, contentAlignment = Alignment.Center) {
                 ClubhouseStatusClock(activeTimeZone, state.use24HourTime, state.isSyncing, hasSyncError, hasSources, compact)

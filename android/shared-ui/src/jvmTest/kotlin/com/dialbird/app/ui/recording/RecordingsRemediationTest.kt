@@ -433,7 +433,7 @@ class RecordingsRemediationTest {
             customStartMs = nowMs,
             durationMinutesText = "60",
         )
-        assertEquals(RecordWindowResult.ErrDurationRange, ended)
+        assertEquals(RecordWindowResult.ErrProgrammeEnded, ended)
 
         val zeroLength = validateRecordWindow(
             fromGuide = true,
@@ -444,7 +444,7 @@ class RecordingsRemediationTest {
             customStartMs = nowMs,
             durationMinutesText = "60",
         )
-        assertEquals(RecordWindowResult.ErrDurationRange, zeroLength)
+        assertEquals(RecordWindowResult.ErrProgrammeEnded, zeroLength)
 
         val valid = validateRecordWindow(
             fromGuide = true,
@@ -462,7 +462,7 @@ class RecordingsRemediationTest {
     }
 
     @Test
-    fun recordDialogShowsDurationRangeErrorForEndedGuideShow() = runComposeUiTest {
+    fun recordDialogExplainsEndedGuideShow() = runComposeUiTest {
         val ch = ChannelEntity(
             channelId = "ch-ended-1",
             sourceId = "src-1",
@@ -516,7 +516,7 @@ class RecordingsRemediationTest {
             onNodeWithText("Record now").performClick()
             waitForIdle()
 
-            onNodeWithText("Enter a duration from 1 to 720 minutes.").assertIsDisplayed()
+            onNodeWithText("This programme has ended.").assertIsDisplayed()
             assertFalse("Ended guide show must not dismiss/schedule", dismissed)
         } finally {
             harness.cleanup()
@@ -551,6 +551,35 @@ class RecordingsRemediationTest {
         val restartTracker = DispatcharrBookmarkTracker(startMs = 0L, restart = true)
         assertFalse(restartTracker.onTick(0L, isPlaying = true, isBuffering = false, hasError = false))
         assertTrue(restartTracker.onTick(250L, isPlaying = true, isBuffering = false, hasError = false))
+    }
+
+    @Test
+    fun multipartFilePrefillResolvesEarlierTransportStreamAcrossClockWrap() = runBlocking {
+        fun packet(base: Long) = ByteArray(188).apply {
+            this[0] = 0x47
+            this[2] = 0x10
+            this[3] = 0x30
+            this[4] = 7
+            this[5] = 0x10
+            for (index in 0..3) this[6 + index] = (base ushr (25 - 8 * index)).toByte()
+            this[10] = ((base and 1) shl 7).toByte()
+        }
+        val file = java.io.File.createTempFile("timeline test", ".ts")
+        try {
+            val wrap = 1L shl 33
+            file.writeBytes(packet(wrap - 90_000) + packet(0) + packet(90_000))
+            val timeline = MultipartTimeline(2)
+            val bridge = object : PlatformUiBridge {}
+            bridge.prefillMultipartTimeline(timeline, listOf(file.toURI().toString(), file.toURI().toString()))
+            assertEquals(2_500L, timeline.cumulativePositionMsOrNull(1, 500))
+            assertEquals(0 to 1_000L, timeline.resolvePartAndOffset(1_000L))
+            file.writeBytes(ByteArray(188 * 5))
+            val invalid = MultipartTimeline(2)
+            bridge.prefillMultipartTimeline(invalid, listOf(file.toURI().toString(), file.toURI().toString()))
+            assertNull(invalid.knownPrefixMsOrNull(1))
+        } finally {
+            file.delete()
+        }
     }
 
     // ==================== P1-13: Honest Skip Ad Return ====================
@@ -1273,7 +1302,7 @@ class RecordingsRemediationTest {
 
     @Test
     fun recordingDetailsDialogShowsTechnicalDetailsAndPermanentDelete() = runComposeUiTest {
-        val rec = Recording(
+        var rec by mutableStateOf(Recording(
             id = "rec-d02-dialog",
             channelId = "ch-1",
             sourceId = "src-1",
@@ -1287,7 +1316,7 @@ class RecordingsRemediationTest {
             originDevice = "LivingRoomTV",
             prePaddingMinutes = 5,
             adMarkersJson = CommercialSkipMarkers.encode(listOf(AdBreakMarker(startMs = 10_000L, endMs = 40_000L))),
-        )
+        ))
         var deleteRequested = false
         setContent {
             val keyboardModeManager = remember {
@@ -1321,7 +1350,14 @@ class RecordingsRemediationTest {
         onNodeWithText("Close").assertIsDisplayed().assertIsFocused()
         onNodeWithText("Internal").assertIsDisplayed()
         onNodeWithText("From LivingRoomTV").assertIsDisplayed()
-        onNodeWithText("1 Ad Breaks").assertIsDisplayed()
+        onNodeWithText("1 ad break").assertIsDisplayed()
+        runOnIdle {
+            rec = rec.copy(adMarkersJson = CommercialSkipMarkers.encode(listOf(
+                AdBreakMarker(startMs = 10_000L, endMs = 40_000L),
+                AdBreakMarker(startMs = 80_000L, endMs = 100_000L),
+            )))
+        }
+        onNodeWithText("2 ad breaks").assertIsDisplayed()
         onNodeWithText("Delete permanently").assertIsDisplayed().performClick()
         assertTrue(deleteRequested)
     }

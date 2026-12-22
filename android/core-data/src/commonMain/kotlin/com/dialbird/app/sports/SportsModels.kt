@@ -196,6 +196,7 @@ data class TeamStandingRow(
     val pointsAgainst: String = "",
     val seed: Int? = null,
     val stats: List<StandingStatCell> = emptyList(),
+    val points: String = "",
 )
 
 data class StandingGroup(
@@ -293,7 +294,7 @@ object ChannelDirectoryPolicy {
                     ch.callSign.contains(tok, ignoreCase = true) ||
                     ch.network.contains(tok, ignoreCase = true) ||
                     ch.channelNumber?.toString()?.contains(tok, ignoreCase = true) == true ||
-                    (normTok.isNotEmpty() && ch.normBlob.contains(normTok, ignoreCase = true))
+                    (normTok.isNotEmpty() && ch.normBlob.ifEmpty { ch.paddedBlob }.contains(normTok, ignoreCase = true))
             }
         }
     }

@@ -26,6 +26,7 @@ import kotlinx.coroutines.runBlocking
 import org.jetbrains.compose.resources.getString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Locale
 
@@ -169,6 +170,7 @@ class BackupRestoreDialogTest {
             val cancelLbl = runBlocking { getString(Res.string.common_cancel) }
 
             var saveInvocations = 0
+            val imports = mutableListOf<Pair<String, String?>>()
             var lastCopiedSensitive: Boolean? = null
             val fakeBridge = object : PlatformUiBridge {
                 override fun copyToClipboard(label: String, text: String, sensitive: Boolean): Boolean {
@@ -188,7 +190,11 @@ class BackupRestoreDialogTest {
                                 onExportBackup = { includeCreds, _ ->
                                     if (includeCreds) encryptedJson else sanitizedBackupJson
                                 },
-                                onImportBackup = { _, _ -> "restored" },
+                                onImportBackup = { json, pass ->
+                                    imports.add(json to pass)
+                                    if (imports.size > 1) throw com.dialbird.app.LocalizedBackupRestoreException("Invalid profile")
+                                    "restored"
+                                },
                                 onDismiss = {},
                                 rememberSaveLauncher = { onResult ->
                                     { _, _ ->
@@ -242,6 +248,17 @@ class BackupRestoreDialogTest {
             onNodeWithText(cancelLbl).performClick()
             waitForIdle()
             assertFalse(onAllNodesWithText(restoreDialogTitle).fetchSemanticsNodes().isNotEmpty())
+            assertTrue(imports.isEmpty())
+            val confirm = runBlocking { getString(Res.string.settings_backup_restore_action) }
+            val failure = runBlocking { getString(Res.string.settings_backup_restore_failed, "Invalid profile") }
+            for (expected in listOf("restored", failure)) {
+                onNodeWithText(previewRestoreLbl).performClick()
+                waitUntil(timeoutMillis = 5_000L) { onAllNodesWithText(confirm).fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithText(confirm).performClick()
+                waitUntil(timeoutMillis = 5_000L) { onAllNodesWithText(expected).fetchSemanticsNodes().isNotEmpty() }
+                assertEquals(sanitizedBackupJson.trim() to "test-passphrase-1234", imports.last())
+            }
+            assertEquals(2, imports.size)
         } finally {
             Locale.setDefault(prevLocale)
         }

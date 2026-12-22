@@ -241,6 +241,8 @@ internal object DialbirdRenderersFactory {
                     private val secondaryDecimator = SecondaryTileFrameDecimator()
                     private val outputCadence = MultiViewOutputCadence()
                     private var previousOutputFormat: Format? = null
+                    private var configuredFocus = false
+                    private var originalOperatingRate = 0f
                     private val decoderOwner = Any()
                     private val manageDecoders = isMultiView && isConstrainedSoc
 
@@ -382,10 +384,12 @@ internal object DialbirdRenderersFactory {
                             tunnelingAudioSessionId,
                         )
                         HdrBitstreamRewriters.applyDeviceMediaFormatQuirks(mediaFormat, format)
+                        configuredFocus = isPrimaryOrFocusedTileProvider()
+                        originalOperatingRate = codecOperatingRate
                         applyMultiViewMediaFormatQos(
                             mediaFormat = mediaFormat,
                             isMultiView = isMultiView,
-                            isPrimaryOrFocused = isPrimaryOrFocusedTileProvider(),
+                            isPrimaryOrFocused = configuredFocus,
                             isConstrainedSoc = isConstrainedSoc,
                         )
                         return mediaFormat
@@ -461,6 +465,21 @@ internal object DialbirdRenderersFactory {
                         format: Format,
                     ): Boolean {
                         if (codec != null && isMultiView) {
+                            // Codec calls stay on Media3's renderer thread. Some vendor codecs
+                            // reject runtime QoS changes, so only try once per focus transition.
+                            val focused = isPrimaryOrFocusedTileProvider()
+                            if (focused != configuredFocus) {
+                                configuredFocus = focused
+                                val qos = checkNotNull(computeMultiViewMediaFormatQos(true, focused, isConstrainedSoc))
+                                val rate = qos.operatingRateFps ?: originalOperatingRate.takeIf { it > 0f }
+                                    ?: format.frameRate.takeIf { it > 0f } ?: declaredFpsProvider().coerceAtLeast(30f)
+                                runCatching {
+                                    codec.setParameters(android.os.Bundle().apply {
+                                        putInt(MediaFormat.KEY_PRIORITY, qos.priority)
+                                        putFloat(MediaFormat.KEY_OPERATING_RATE, rate)
+                                    })
+                                }
+                            }
                             if (format != previousOutputFormat) {
                                 resetOutputCadence()
                                 previousOutputFormat = format
@@ -472,7 +491,7 @@ internal object DialbirdRenderersFactory {
                             }
                             if (secondaryDecimator.shouldSkipOutputFrame(
                                     isMultiView = true,
-                                    isPrimaryOrFocused = isPrimaryOrFocusedTileProvider(),
+                                    isPrimaryOrFocused = focused,
                                     isConstrainedSoc = isConstrainedSoc,
                                     forceDecimation = forceTemporalDecimationProvider(),
                                     firstFrameRendered = firstFrameRenderedProvider(),

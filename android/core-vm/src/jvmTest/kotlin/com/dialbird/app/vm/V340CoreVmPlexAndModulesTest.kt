@@ -438,6 +438,9 @@ class V340CoreVmPlexAndModulesTest {
                 serverName = "Home JF",
             ),
         )
+        secrets.setSecrets("src-1", com.dialbird.app.data.config.SourceSecrets(
+            playlistUrl = "https://iptv.example.invalid/channels.m3u",
+        ))
         val nonPlexRequests = CopyOnWriteArrayList<String>()
         val okClient = IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = false)
             .newBuilder()
@@ -477,7 +480,18 @@ class V340CoreVmPlexAndModulesTest {
         )
         try {
             store.configureDeviceFormFactor(isTv = true, pipSupported = false)
-            delay(100L)
+            withTimeout(10_000) {
+                store.jobs.get(com.dialbird.app.store.HostLifecycleCoordinator.JOB_BACKGROUND_INIT)?.join()
+            }
+            store.mutableUiState.update { it.copy(syncOnLaunch = true) }
+            withContext(testDispatcher) {
+                store.sync.maybeSyncOnLaunch(graceDelayMs = 0L)
+                assertFalse(store.sync.isLaunchSyncGracePending)
+            }
+            assertFalse(store.sync.isSyncRunning)
+            val persisted = db.playlistSourceDao().getAll().single { it.id == "src-1" }
+            assertEquals(0L, persisted.lastSyncEpochSec)
+            assertTrue(persisted.lastSyncError.isNullOrBlank())
             val st = store.uiState.value
             assertTrue(st.enabledModules.isPlexOnly)
             assertEquals(NavSection.VOD_LIBRARY, st.activeSection)

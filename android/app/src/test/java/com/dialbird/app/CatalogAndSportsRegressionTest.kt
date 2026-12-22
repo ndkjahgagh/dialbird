@@ -39,7 +39,7 @@ class CatalogAndSportsRegressionTest {
                     streamRef = "https://iptv.example.com/ch/marlins",
                     tvgId = "marlins.us",
                     tvgName = "FanDuel Sports Miami",
-                    title = "US| MLB - Miami Marlins vs Atlanta Braves",
+                    title = "US| FanDuel Sports Miami",
                     rawGroup = "US Sports",
                     channelNumber = 10,
                     logoUrl = "",
@@ -86,12 +86,23 @@ class CatalogAndSportsRegressionTest {
             shortName = "Heat",
             badgeCode = "MIA",
             aliases = listOf("Miami Heat", "Heat", "Miami"),
+            rsnKeywords = listOf("FanDuel Sports"),
             leagues = listOf(TeamLeagueConfig("nba", "basketball/nba", "14")),
         )
-        val matched = SportsChannelMatcher(listOf(heatConfig), emptyMap(), FeedHealthStore())
-            .attachFeedsToGame(heatGame, idx, nowSec * 1000L)
-        // Bare city "Miami" in the MLB Marlins broadcast must NOT match an NBA Miami Heat game
-        assertTrue(matched.feeds.none { it.carriageConfidence == "confirmed_xmltv" || it.carriageConfidence == "confirmed_title" })
+        val matcher = SportsChannelMatcher(listOf(heatConfig), emptyMap(), FeedHealthStore())
+        assertEquals(channels, matcher.prefilterCandidateChannelsForGame(heatGame, idx))
+        val matched = matcher.attachFeedsToGame(heatGame, idx, nowSec * 1000L)
+        assertTrue(matched.feeds.none { it.carriageConfidence in setOf("confirmed_xmltv", "live_event") })
+        val heatEpg = listOf(epg.single().copy(
+            title = heatGame.title, normBlob = SmartChannelMapper.normalizeSearchBlob(heatGame.title),
+        ))
+        val control = SportsChannelMatcher.CatalogIndex(
+            channels = channels, sourcesById = mapOf(src.id to src),
+            epgBySourceAndTvgIdLower = mapOf((src.id to "marlins.us") to heatEpg),
+            epgByTvgIdLower = mapOf("marlins.us" to heatEpg), replays = emptyList(),
+        )
+        assertTrue(matcher.attachFeedsToGame(heatGame, control, nowSec * 1000L)
+            .feeds.any { it.carriageConfidence == "confirmed_xmltv" })
     }
 
     @Test

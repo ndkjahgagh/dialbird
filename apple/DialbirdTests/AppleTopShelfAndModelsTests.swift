@@ -113,6 +113,8 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
 
     @MainActor
     func testContainerAndCountryExcludeModeLifecycle() async throws {
+        let suite = "filter-test-\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
         let tmpDb = FileManager.default.temporaryDirectory
             .appendingPathComponent("dialbird_test_\(UUID().uuidString).db")
             .path
@@ -132,7 +134,7 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
             keychainStore: keychain,
             dvrDelegate: nil,
             lanBridgeDelegate: AppleLanBridge.shared,
-            preferencesSuiteName: nil,
+            preferencesSuiteName: suite,
             strings: AppleStringsBridgeFactory.shared.create(delegate: strings),
             sportsBundleJsonLoader: { nil },
             onLocaleChanged: { _ in },
@@ -145,6 +147,8 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
         )
         container.store.setCountryFilterMode(mode: .excludeSelected)
         container.store.toggleAllowedCountry(code: "UK")
+        XCTAssertEqual(container.uiState.value.countryFilterMode, .excludeSelected)
+        XCTAssertEqual(container.uiState.value.allowedCountries, Set(["UK"]))
 
         let slot = engine.acquireSlot(slotId: 0)
         XCTAssertTrue(slot.ownsCapacityLease())
@@ -379,7 +383,13 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
         XCTAssertTrue(loaded.sportsEnabled)
         XCTAssertEqual(loaded.liveGames.count, 1)
 
-        // Disabling sports module or enabling parental restrictions wipes Top Shelf sports entries.
+        TopShelfSportsStore.sync(sportsEnabled: true, parentalRestricted: true, games: sampleGames, suiteName: suite)
+        let restricted = try XCTUnwrap(TopShelfSportsStore.load(from: defaults))
+        XCTAssertTrue(restricted.parentalRestricted)
+        XCTAssertTrue(restricted.liveGames.isEmpty)
+
+        // Reset the fixture before testing the independent module toggle.
+        TopShelfSportsStore.sync(sportsEnabled: true, parentalRestricted: false, games: sampleGames, suiteName: suite)
         TopShelfSportsStore.sync(sportsEnabled: false, parentalRestricted: false, games: sampleGames, suiteName: suite)
         let gatedOff = try XCTUnwrap(TopShelfSportsStore.load(from: defaults))
         XCTAssertFalse(gatedOff.sportsEnabled)

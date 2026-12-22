@@ -299,6 +299,7 @@
     <string name="err_sync_select_doc_again">Vuelve a seleccionar el documento de lista para conceder acceso de lectura</string>
     <string name="err_sync_playlist_doc_unavailable">Documento de lista no disponible</string>
     <string name="err_sync_empty_playlist">Respuesta de lista vacía</string>
+    <string name="err_sync_ambiguous_saved_channels">No se pudieron identificar algunos canales guardados. Revisa los favoritos y los enlaces entre canales.</string>
     <string name="err_sync_invalid_playlist">Lista no válida. Se conservó el catálogo existente.</string>
     <string name="err_sync_no_live_channels">No hay canales en vivo en esta fuente.</string>
     <string name="err_sync_empty_xmltv_response">Respuesta XMLTV vacía</string>
@@ -485,4 +486,11 @@
     <string name="sports_standings_failed">Error al cargar la clasificación</string>
     <string name="followed_programme_toast">Programa seguido: %1$s en %2$s</string>
     <string name="err_playback_seek_unsupported">No se pudo iniciar la reproducción: es posible que el servidor no admita buscar en este video. Intenta Reintentar o Descargar para verlo sin conexión.</string>
+    <string name="recordings_outcome_partial">Grabación parcial</string>
+    <string name="recordings_outcome_failed">Error de grabación</string>
+    <string name="recordings_detail_stopped_by_user">Detenida por el usuario.</string>
+    <string name="vod_download_wifi">Conéctate a Wi-Fi para descargar.</string>
+    <string name="vod_download_quota">Se alcanzó el límite de almacenamiento sin conexión.</string>
+    <string name="vod_download_storage">No hay suficiente espacio para descargar.</string>
+    <string name="user_sync_restart_required">Sincronización completada. Reinicia Dialbird para aplicar todos los cambios.</string>
 </resources>

@@ -250,17 +250,28 @@ object CustomSeedImporter {
 
         val vault = secretStore as? CustomSeedRecoveryStore
             ?: error("The credential vault cannot recover an interrupted seed import")
-        val existingSources = if (payload.replaceExisting) {
-            db.playlistSourceDao().getAll()
-        } else {
-            emptyList()
-        }
         val entriesById = payload.entries.associateBy { it.entity.id }
-        val updates = payload.entries.associate { it.entity.id to it.secrets }
-        val oldSecretsById = existingSources
-            .filter { it.id in updates }
-            .associate { it.id to secretStore.getSecrets(it.id) }
+        // In merge mode inspect only affected IDs. Other rows and credentials are untouched.
+        val existingSources = db.playlistSourceDao().getAll()
+            .filter { payload.replaceExisting || it.id in entriesById }
         val existingById = existingSources.associateBy { it.id }
+        val unchangedEndpoints = mutableSetOf<String>()
+        val updates = payload.entries.associate { entry ->
+            val id = entry.entity.id
+            val old = existingById[id]?.takeIf { it.sourceType == entry.entity.sourceType }
+                ?.let { secretStore.getSecrets(id) }
+            // Preserve the stream cipher key alongside catalog rows that were encrypted with it.
+            // Learned discovery, quota and validation data are not seed credentials.
+            val merged = if (old == null) entry.secrets else entry.secrets.copy(
+                streamStorageKey = old.streamStorageKey,
+                discoveredEpgUrls = old.discoveredEpgUrls,
+                sharedConnectionAccount = old.sharedConnectionAccount,
+                configuredMaxConnections = old.configuredMaxConnections,
+                epgCacheScope = old.epgCacheScope,
+            )
+            if (old != null && old == merged) unchangedEndpoints.add(id)
+            id to if (id in unchangedEndpoints) merged else entry.secrets
+        }
         val snapshots = secretStore.rawSecretSnapshot(updates.keys)
         check(snapshots.keys == updates.keys) { "Could not snapshot source credentials for seed recovery" }
         val recovery = Recovery(
@@ -314,9 +325,7 @@ object CustomSeedImporter {
                             } else {
                                 // M50: Kept source IDs preserve favorites, recents, channel prefs, reminders, and progress.
                                 // Drop cached catalog/EPG/replays only when the source type or endpoint secrets changed.
-                                val catalogInvalidated = old.sourceType != keptEntry.entity.sourceType ||
-                                    oldSecretsById[old.id] != keptEntry.secrets
-                                if (catalogInvalidated) {
+                                if (old.id !in unchangedEndpoints) {
                                     db.channelDao().deleteBySource(old.id)
                                     db.channelDao().deleteBySource("${old.id}__staging")
                                     db.channelDao().deleteStagingBySource("${old.id}__staging")
@@ -333,21 +342,27 @@ object CustomSeedImporter {
                         }
                         for (entry in payload.entries) {
                             val old = existingById[entry.entity.id]
-                            val entityToUpsert = if (old != null &&
-                                old.sourceType == entry.entity.sourceType &&
-                                oldSecretsById[old.id] == entry.secrets
-                            ) {
-                                entry.entity.copy(
+                            val incoming = if (old == null) entry.entity else entry.entity.copy(
+                                includedGroupsJson = old.includedGroupsJson,
+                                manualExpiryEpochSec = old.manualExpiryEpochSec,
+                            )
+                            val entityToUpsert = if (old != null && old.id in unchangedEndpoints) {
+                                incoming.copy(
                                     lastSyncEpochSec = old.lastSyncEpochSec,
                                     lastSyncChannelCount = old.lastSyncChannelCount,
+                                    lastSyncReadCount = old.lastSyncReadCount,
                                     lastSyncEpgCount = old.lastSyncEpgCount,
+                                    lastSyncError = old.lastSyncError,
+                                    accountExpiryEpochSec = old.accountExpiryEpochSec,
+                                    providerConnectionLimit = old.providerConnectionLimit,
+                                    serverTimezone = old.serverTimezone,
                                     playlistEtag = old.playlistEtag,
                                     playlistLastModified = old.playlistLastModified,
                                     epgEtag = old.epgEtag,
                                     epgLastModified = old.epgLastModified,
                                 )
                             } else {
-                                entry.entity
+                                incoming
                             }
                             db.playlistSourceDao().upsert(entityToUpsert)
                         }

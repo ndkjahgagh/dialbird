@@ -17,6 +17,9 @@ import com.dialbird.app.jellyfin.JellyfinClient
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -348,7 +351,7 @@ internal class HttpRangeTransferEngine(
                                     ConcurrentDownloadCoordinator.updateActiveQuotaBytes(dirKey, transferKey, 0L)
                                 }
                                 var continueNextRange = false
-                                val chunkOutcome: VodDownloadEntity? = outcome.response.use { resp ->
+                                val chunkOutcome: VodDownloadEntity? = outcome.response.useCancellableResponse use@{ resp ->
                                     if (!ConcurrentDownloadCoordinator.attachActiveResponse(transferKey, resp)) {
                                         runCatching { resp.close() }
                                         throw CancellationException("Download paused or cancelled")
@@ -532,7 +535,7 @@ internal class HttpRangeTransferEngine(
                                                     if (maxStorageBytes > 0L) {
                                                         var otherUsed = cachedOtherUsedBytes
                                                         if (otherUsed + currentDownloaded + read > maxStorageBytes) {
-                                                            otherUsed = currentOtherUsedBytes()
+                                                            otherUsed = currentOtherUsedBytes(forceRefreshDisk = true)
                                                             cachedOtherUsedBytes = otherUsed
                                                         }
                                                         if (otherUsed + currentDownloaded + read > maxStorageBytes) {
@@ -928,76 +931,85 @@ internal class HttpRangeTransferEngine(
         } else {
             Long.MAX_VALUE
         }
-        val (updatedSidecarsJson, updatedPosterUrl) = if (entry.sourceId == "plex") {
-            OfflineSidecarFetcher.downloadPlexSidecarsAndPoster(
-                downloadId = cleanId,
-                entry = entry,
-                downloadsDir = normalizedDir,
-                fileSystem = fileSystem,
-                openStreamFn = { url, ua, hdrs, allowLan ->
-                    openStream(
-                        ResolvedPlaybackRequest(url = url, userAgent = ua, headers = hdrs, allowPrivateLan = allowLan),
-                        hdrs,
+        val created = mutableListOf<Path>()
+        try {
+            val (updatedSidecarsJson, updatedPosterUrl) = if (entry.sourceId == "plex") {
+                OfflineSidecarFetcher.downloadPlexSidecarsAndPoster(
+                    downloadId = cleanId,
+                    entry = entry,
+                    downloadsDir = normalizedDir,
+                    fileSystem = fileSystem,
+                    openStreamFn = { url, ua, hdrs, allowLan ->
+                        openStream(
+                            ResolvedPlaybackRequest(url = url, userAgent = ua, headers = hdrs, allowPrivateLan = allowLan),
+                            hdrs,
+                        )
+                    },
+                    userAgent = activeReq.userAgent,
+                    authHeaders = posterHeaders.ifEmpty { activeReq.headers },
+                    allowPrivateLan = activeReq.allowPrivateLan || posterAllowPrivateLan,
+                    posterSourceUrl = posterDownloadUrl,
+                    trustedOriginUrl = activeReq.url,
+                    remainingQuotaBytes = remainingSidecarQuota,
+                    onFileCreated = { created.add(it) },
+                )
+            } else {
+                entry.subtitleSidecarsJson to entry.posterUrl
+            }
+
+            currentCoroutineContext().ensureActive()
+            if (ConcurrentDownloadCoordinator.isPauseOrCancelRequested(transferKey)) {
+                throw CancellationException("Download paused or cancelled")
+            }
+
+            return withContext(NonCancellable) {
+                if (expectedExactPartSize != null) {
+                    val verifiedPartSize = fileSystem.metadataOrNull(partPath)?.size ?: -1L
+                    if (verifiedPartSize != expectedExactPartSize) {
+                        throw IOException("Partial file size mismatch before promotion ($verifiedPartSize != $expectedExactPartSize)")
+                    }
+                }
+                OfflineSidecarFetcher.safeAtomicMove(fileSystem, partPath, targetPath)
+                runCatching { fileSystem.delete(ckptPath, mustExist = false) }
+                val finalSize = fileSystem.metadata(targetPath).size ?: reportedDownloadedBytes
+                val finalTotal = if (reportedTotalBytes > 0L) maxOf(reportedTotalBytes, finalSize) else finalSize
+                val now = nowMs()
+                val fresh = dao.getById(cleanId) ?: entry
+                if (updatedPosterUrl != fresh.posterUrl || updatedSidecarsJson != fresh.subtitleSidecarsJson) {
+                    val done = fresh.copy(
+                        posterUrl = updatedPosterUrl,
+                        subtitleSidecarsJson = updatedSidecarsJson,
+                        bytesDownloaded = finalSize,
+                        totalBytes = finalTotal,
+                        status = VodDownloadEntity.STATUS_COMPLETED,
+                        errorDetail = "",
+                        updatedAtEpochMs = now,
                     )
-                },
-                userAgent = activeReq.userAgent,
-                authHeaders = posterHeaders.ifEmpty { activeReq.headers },
-                allowPrivateLan = activeReq.allowPrivateLan || posterAllowPrivateLan,
-                posterSourceUrl = posterDownloadUrl,
-                trustedOriginUrl = activeReq.url,
-                remainingQuotaBytes = remainingSidecarQuota,
-            )
-        } else {
-            entry.subtitleSidecarsJson to entry.posterUrl
-        }
-
-        currentCoroutineContext().ensureActive()
-        if (ConcurrentDownloadCoordinator.isPauseOrCancelRequested(transferKey)) {
-            throw CancellationException("Download paused or cancelled")
-        }
-
-        return withContext(NonCancellable) {
-            if (expectedExactPartSize != null) {
-                val verifiedPartSize = fileSystem.metadataOrNull(partPath)?.size ?: -1L
-                if (verifiedPartSize != expectedExactPartSize) {
-                    throw IOException("Partial file size mismatch before promotion ($verifiedPartSize != $expectedExactPartSize)")
+                    dao.upsert(done)
+                    done
+                } else {
+                    dao.updateProgress(
+                        downloadId = cleanId,
+                        bytesDownloaded = finalSize,
+                        totalBytes = finalTotal,
+                        status = VodDownloadEntity.STATUS_COMPLETED,
+                        errorDetail = "",
+                        updatedAtEpochMs = now,
+                    )
+                    fresh.copy(
+                        bytesDownloaded = finalSize,
+                        totalBytes = finalTotal,
+                        status = VodDownloadEntity.STATUS_COMPLETED,
+                        errorDetail = "",
+                        updatedAtEpochMs = now,
+                    )
                 }
             }
-            OfflineSidecarFetcher.safeAtomicMove(fileSystem, partPath, targetPath)
-            runCatching { fileSystem.delete(ckptPath, mustExist = false) }
-            val finalSize = fileSystem.metadata(targetPath).size ?: reportedDownloadedBytes
-            val finalTotal = if (reportedTotalBytes > 0L) maxOf(reportedTotalBytes, finalSize) else finalSize
-            val now = nowMs()
-            val fresh = dao.getById(cleanId) ?: entry
-            if (updatedPosterUrl != fresh.posterUrl || updatedSidecarsJson != fresh.subtitleSidecarsJson) {
-                val done = fresh.copy(
-                    posterUrl = updatedPosterUrl,
-                    subtitleSidecarsJson = updatedSidecarsJson,
-                    bytesDownloaded = finalSize,
-                    totalBytes = finalTotal,
-                    status = VodDownloadEntity.STATUS_COMPLETED,
-                    errorDetail = "",
-                    updatedAtEpochMs = now,
-                )
-                dao.upsert(done)
-                done
-            } else {
-                dao.updateProgress(
-                    downloadId = cleanId,
-                    bytesDownloaded = finalSize,
-                    totalBytes = finalTotal,
-                    status = VodDownloadEntity.STATUS_COMPLETED,
-                    errorDetail = "",
-                    updatedAtEpochMs = now,
-                )
-                fresh.copy(
-                    bytesDownloaded = finalSize,
-                    totalBytes = finalTotal,
-                    status = VodDownloadEntity.STATUS_COMPLETED,
-                    errorDetail = "",
-                    updatedAtEpochMs = now,
-                )
+        } catch (t: Throwable) {
+            if (t is CancellationException || ConcurrentDownloadCoordinator.isPauseOrCancelRequested(transferKey)) {
+                for (path in created) runCatching { fileSystem.delete(path, mustExist = false) }
             }
+            throw t
         }
     }
 
@@ -1667,5 +1679,24 @@ internal class HttpRangeTransferEngine(
             }
             return false
         }
+    }
+}
+
+/** A transfer owner can be cancelled before the UI invokes pause or delete. */
+internal suspend inline fun <T> HttpBufferedResponse.useCancellableResponse(
+    crossinline action: suspend (HttpBufferedResponse) -> T,
+): T = kotlinx.coroutines.coroutineScope {
+    val owner = currentCoroutineContext()[kotlinx.coroutines.Job]!!
+    val closer = launch(kotlinx.coroutines.Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+        try {
+            awaitCancellation()
+        } finally {
+            if (!owner.isActive) runCatching { this@useCancellableResponse.close() }
+        }
+    }
+    try {
+        this@useCancellableResponse.use { action(it) }
+    } finally {
+        closer.cancel()
     }
 }

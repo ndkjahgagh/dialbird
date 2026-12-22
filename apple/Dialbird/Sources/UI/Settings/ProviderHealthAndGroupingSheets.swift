@@ -239,6 +239,7 @@ struct ChannelGroupingSheet: View {
 
     @State private var channelQuery = ""
     @State private var peerQuery = ""
+    @State private var cappedPeers: [(ChannelEntity, AppleChannelGroupingChoice)] = []
     @State private var selectedPrimaryId: String? = nil
     @State private var pendingChoice: AppleChannelGroupingChoice? = nil
     @State private var pendingResetChannelId: String? = nil
@@ -337,26 +338,11 @@ struct ChannelGroupingSheet: View {
 
                         if canManage {
                             TextField(model.loc("guide_ctx_backup_search"), text: $peerQuery)
-                            let pq = peerQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                            let cappedPeers: [(ChannelEntity, AppleChannelGroupingChoice)] = Array(
-                                st.allEnabledChannels.lazy.compactMap { peer -> (ChannelEntity, AppleChannelGroupingChoice)? in
-                                    // P35: Skip same-source peers before calling across Kotlin bridge.
-                                    guard peer.channelId != primary.channelId,
-                                          peer.sourceId != primary.sourceId else { return nil }
-                                    if !pq.isEmpty {
-                                        let prov = providerDisplayName(sourceId: peer.sourceId, sourcesById: sourceNameById).lowercased()
-                                        guard peer.title.lowercased().contains(pq)
-                                            || peer.bucket.lowercased().contains(pq)
-                                            || prov.contains(pq) else {
-                                            return nil
-                                        }
-                                    }
-                                    guard let choice = model.channelGroupingChoice(primary: primary, peer: peer) else {
-                                        return nil
-                                    }
-                                    return (peer, choice)
-                                }.prefix(40)
-                            )
+                                .task(id: GroupingPeerRequest(primary, peerQuery, st)) {
+                                    cappedPeers = []
+                                    let matches = await GroupingPeerRequest.results(primary, peerQuery, st)
+                                    if !Task.isCancelled { cappedPeers = matches }
+                                }
                             if cappedPeers.isEmpty {
                                 Text(model.loc("feed_group_empty"))
                                     .font(.caption)

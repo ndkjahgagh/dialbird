@@ -50,7 +50,6 @@ import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.i18n.activeLocale
 import com.dialbird.app.recording.MultipartTimeline
 import com.dialbird.app.recording.RecordingScheduler
-import com.dialbird.app.recording.prefillFromUris
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
@@ -344,7 +343,21 @@ class AndroidPlatformUiBridge(
         }.getOrDefault("")
 
     override suspend fun prefillMultipartTimeline(timeline: MultipartTimeline, uriStrings: List<String>) {
-        timeline.prefillFromUris(uriStrings.map(Uri::parse))
+        super.prefillMultipartTimeline(timeline, uriStrings)
+        if (uriStrings.size < 2) return
+        for ((index, raw) in uriStrings.withIndex()) {
+            if (!raw.startsWith("content:", ignoreCase = true)) continue
+            val duration = runCatching {
+                val retriever = android.media.MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(appContext, Uri.parse(raw))
+                    retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                } finally {
+                    retriever.release()
+                }
+            }.getOrNull()
+            if (duration != null) timeline.updatePartDuration(index, duration)
+        }
     }
 }
 

@@ -209,7 +209,7 @@ class LanDvrCompanionServer(
     }
     private val workerCounter = AtomicInteger(1)
     private val workerPool = ThreadPoolExecutor(
-        4,
+        16,
         16,
         60L,
         TimeUnit.SECONDS,
@@ -218,7 +218,7 @@ class LanDvrCompanionServer(
             Thread(r, "dialbird-companion-worker-${workerCounter.getAndIncrement()}").apply { isDaemon = true }
         },
         ThreadPoolExecutor.AbortPolicy(),
-    )
+    ).apply { allowCoreThreadTimeOut(true) }
     private val streamCounter = AtomicInteger(1)
     // M150: Use SynchronousQueue so up to 8 concurrent streams/probes/seeks run immediately
     // instead of stalling behind 2 core threads while 16 requests sit in a blocking queue.
@@ -408,24 +408,80 @@ class LanDvrCompanionServer(
                     runCatching { client.close() }
                     continue
                 }
+                activeSockets.add(client)
+                if (!isActive) {
+                    closeClient(client)
+                    break
+                }
                 try {
-                    workerPool.execute {
-                        handleConnection(client)
-                    }
-                } catch (_: Throwable) {
-                    runCatching { client.close() }
+                    workerPool.execute { handleConnection(client) }
+                } catch (_: RejectedExecutionException) {
+                    closeClient(client)
                 }
             }
         }
         return port
     }
 
+    private val activeSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
+    private val pendingHandshakes = HashMap<InetAddress, Int>()
+
+    private fun closeClient(socket: Socket) {
+        activeSockets.remove(socket)
+        runCatching { socket.close() }
+    }
+
+    private class TrackedResponse(private val output: OutputStream) : OutputStream() {
+        @Volatile var writeStartedNs = 0L
+        var started = false
+            private set
+
+        private inline fun send(block: () -> Unit) {
+            started = true
+            writeStartedNs = System.nanoTime()
+            try { block() } finally { writeStartedNs = 0L }
+        }
+
+        override fun write(b: Int) = send { output.write(b) }
+        override fun write(bytes: ByteArray, offset: Int, len: Int) = send { output.write(bytes, offset, len) }
+        override fun flush() = send { output.flush() }
+    }
+
+    private fun handleFailure(failure: Throwable, response: TrackedResponse?) {
+        if (failure is VirtualMachineError) throw failure
+        if (failure is java.io.IOException || failure is InterruptedException || failure is CancellationException) return
+        System.err.println("Companion request failed: ${failure.javaClass.simpleName}")
+        if (response != null && !response.started) {
+            runCatching { CompanionHttpCodec.writeErrorJson(json, response, 500, "Companion request failed") }
+        }
+    }
+
     private fun handleConnection(socket: SSLSocket) {
         var handoffToStreamPool = false
+        var response: TrackedResponse? = null
+        var watchdog: Job? = null
         try {
             val requestDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(REQUEST_READ_DEADLINE_MS)
             socket.soTimeout = REQUEST_READ_DEADLINE_MS.toInt()
-            runCatching { socket.startHandshake() }.onFailure { return }
+            val peer = socket.inetAddress
+            synchronized(pendingHandshakes) {
+                val count = pendingHandshakes[peer] ?: 0
+                if (count >= 4) return
+                pendingHandshakes[peer] = count + 1
+            }
+            val handshakeTimeout = scope.launch {
+                delay(REQUEST_READ_DEADLINE_MS)
+                closeClient(socket)
+            }
+            try {
+                socket.startHandshake()
+            } finally {
+                handshakeTimeout.cancel()
+                synchronized(pendingHandshakes) {
+                    val count = pendingHandshakes.getValue(peer) - 1
+                    if (count == 0) pendingHandshakes.remove(peer) else pendingHandshakes[peer] = count
+                }
+            }
             val peerCertFingerprint = runCatching {
                 val certs = socket.session.peerCertificates
                 val x509 = certs.firstOrNull() as? X509Certificate
@@ -434,7 +490,19 @@ class LanDvrCompanionServer(
             val remoteIp = socket.inetAddress?.hostAddress.orEmpty().ifBlank { "unknown" }
 
             val input = BufferedInputStream(socket.inputStream, 16 * 1024)
-            val output = socket.outputStream
+            val output = TrackedResponse(socket.outputStream)
+            response = output
+            val writeTimeout = scope.launch {
+                while (isActive && !socket.isClosed) {
+                    delay(1_000L)
+                    val start = output.writeStartedNs
+                    if (start != 0L && System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(30)) {
+                        closeClient(socket)
+                        break
+                    }
+                }
+            }
+            watchdog = writeTimeout
 
             val req = when (
                 val parsed = CompanionHttpCodec.readHttpRequest(
@@ -472,14 +540,19 @@ class LanDvrCompanionServer(
                 }
                 try {
                     streamPool.execute {
-                        socket.use { sslStream ->
+                        try {
                             streamHandler.routeStreamRequest(
                                 req.method,
                                 pathOnly,
                                 queryParams,
                                 req.headers,
-                                sslStream.outputStream,
+                                output,
                             )
+                        } catch (failure: Throwable) {
+                            handleFailure(failure, output)
+                        } finally {
+                            writeTimeout.cancel()
+                            closeClient(socket)
                         }
                     }
                     handoffToStreamPool = true
@@ -510,9 +583,12 @@ class LanDvrCompanionServer(
                     routeAuthenticated(req, pathOnly, peerCertFingerprint, output)
                 }
             }
+        } catch (failure: Throwable) {
+            handleFailure(failure, response)
         } finally {
             if (!handoffToStreamPool) {
-                runCatching { socket.close() }
+                watchdog?.cancel()
+                closeClient(socket)
             }
         }
     }
@@ -653,6 +729,7 @@ class LanDvrCompanionServer(
         acceptJob?.cancel()
         runCatching { serverSocket?.close() }
         scope.cancel()
+        activeSockets.toList().forEach(::closeClient)
         workerPool.shutdownNow()
         streamPool.shutdownNow()
         runCatching { workerPool.awaitTermination(2, TimeUnit.SECONDS) }

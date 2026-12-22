@@ -139,6 +139,7 @@ internal class AutoDvrDelegate(
                     val existingRules = ctx.db.autoDvrRuleDao().getAll()
                     val remainingCapacity = (ConfigBackupCodec.MAX_AUTO_DVR_RULES - existingRules.size).coerceAtLeast(0)
                     if (remainingCapacity == 0) return@runInWriteTransaction true
+                    val existingRuleIds = existingRules.mapTo(HashSet()) { it.id }
                     val existingTeamQueries = existingRules
                         .filter { AutoDvrRuleTypes.normalize(it.ruleType) == AutoDvrRuleTypes.TEAM }
                         .map { it.matchQuery.trim().lowercase() }
@@ -152,7 +153,7 @@ internal class AutoDvrDelegate(
                         val alreadyExists = display.lowercase() in existingTeamQueries ||
                             (short.isNotEmpty() && short.lowercase() in existingTeamQueries) ||
                             keyLow in existingTeamQueries
-                        if (alreadyExists) return@mapNotNull null
+                        if (alreadyExists || !existingRuleIds.add("autodvr_team_${team.teamKey}")) return@mapNotNull null
                         existingTeamQueries.add(display.lowercase())
                         AutoDvrRuleEntity(
                             id = "autodvr_team_${team.teamKey}",

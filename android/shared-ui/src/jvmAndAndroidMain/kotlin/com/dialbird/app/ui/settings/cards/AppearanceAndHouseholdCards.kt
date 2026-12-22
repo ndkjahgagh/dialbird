@@ -169,8 +169,9 @@ internal fun AppearanceSettingsCard(
             val activeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId, SystemTimeZoneRevision.current) {
                 resolveDisplayTimeZone(state.useDeviceLocalTimezone, state.manualTimezoneId)
             }
-            val zoneLabel = remember(activeZone, activeLocale) {
-                activeZone.getDisplayName(false, TimeZone.SHORT, activeLocale).ifBlank { activeZone.id }
+            val daylight = activeZone.inDaylightTime(java.util.Date())
+            val zoneLabel = remember(activeZone, activeLocale, daylight) {
+                activeZone.getDisplayName(daylight, TimeZone.SHORT, activeLocale).ifBlank { activeZone.id }
             }
             val normalizedLight = ((state.themeLightStartMin % 1440) + 1440) % 1440
             val normalizedDark = ((state.themeDarkStartMin % 1440) + 1440) % 1440

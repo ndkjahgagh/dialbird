@@ -164,28 +164,35 @@ class Dialbird355RegressionTest {
         val activeInLock = AtomicInteger(0)
         val overlapObserved = AtomicBoolean(false)
         val firstEntered = CountDownLatch(1)
+        val secondAttempted = CountDownLatch(1)
+        val nonSessionCalls = AtomicInteger(0)
 
         val transport = object : SmbPlatformTransport {
             override fun testConnection(config: SmbDvrConfig): SmbTestResult = SmbTestResult(ok = true)
             override fun deleteRecordingResult(config: SmbDvrConfig, relativePath: String): SmbDeleteResult = SmbDeleteResult.Deleted
             override fun recordingSizeResult(config: SmbDvrConfig, relativePath: String): SmbSizeResult = SmbSizeResult.NotFound
             override fun writeTextFileAtomic(config: SmbDvrConfig, relativePath: String, content: String): Boolean {
+                nonSessionCalls.incrementAndGet()
                 files[relativePath] = content
                 return true
             }
-            override fun readTextFileResult(config: SmbDvrConfig, relativePath: String, maxBytes: Int): SmbTextReadResult =
-                files[relativePath]?.let { SmbTextReadResult.Found(it) } ?: SmbTextReadResult.NotFound
+            override fun readTextFileResult(config: SmbDvrConfig, relativePath: String, maxBytes: Int): SmbTextReadResult {
+                nonSessionCalls.incrementAndGet()
+                return files[relativePath]?.let { SmbTextReadResult.Found(it) } ?: SmbTextReadResult.NotFound
+            }
             override fun withExclusiveIndexLockSession(
                 config: SmbDvrConfig,
                 lockRelativePath: String,
                 maxAttempts: Int,
                 block: (SmbIndexSession) -> Boolean,
             ): Boolean {
-                lockCalls.incrementAndGet()
+                val order = lockCalls.incrementAndGet()
+                if (order == 2) secondAttempted.countDown()
                 return lock.withLock {
                     if (activeInLock.incrementAndGet() > 1) overlapObserved.set(true)
                     firstEntered.countDown()
                     try {
+                        if (order == 1) check(secondAttempted.await(10, TimeUnit.SECONDS)) { "B never tried to acquire the lock" }
                         val session = object : SmbIndexSession {
                             override fun readTextFileResult(cleanPath: String, maxBytes: Int): SmbTextReadResult =
                                 files[cleanPath]?.let { SmbTextReadResult.Found(it) } ?: SmbTextReadResult.NotFound
@@ -229,6 +236,7 @@ class Dialbird355RegressionTest {
             assertTrue(resB is UserSyncResult.Success, "Sync B failed: $resB")
             assertFalse(overlapObserved.get(), "Exclusive SMB lock must prevent overlapping read-merge-write")
             assertEquals(2, lockCalls.get())
+            assertEquals(0, nonSessionCalls.get(), "No read or write may bypass the exclusive SMB session")
             val finalFavs = (resB as UserSyncResult.Success).mergedPayload.favorites.filterNot { it.deleted }.map { it.channelId }.toSet()
             assertTrue("ch-A" in finalFavs && "ch-B" in finalFavs, "Both devices' edits must survive: $finalFavs")
         } finally {

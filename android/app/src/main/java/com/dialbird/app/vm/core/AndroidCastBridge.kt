@@ -208,8 +208,8 @@ class AndroidCastBridge(
             plexStopped = plexStopped,
             plexPaused = plexPaused,
         )
-        override fun isTargetAllowedByHost(target: ActivePlaybackTarget?, rules: ParentRules): Boolean? =
-            if (target != null) ops.isTargetAllowedByRules(target, rules) else null
+        override fun isTargetAllowedByHost(target: ActivePlaybackTarget, rules: ParentRules): Boolean =
+            ops.isTargetAllowedByRules(target, rules)
         override fun stopActiveJellyfinSessionIfNeeded(target: ActivePlaybackTarget?, posMs: Long?, isPaused: Boolean) =
             ops.stopActiveJellyfinSessionIfNeeded(target, posMs, isPaused)
         override fun resumeSinglePlayerIfPaused() = ops.resumeSinglePlayerIfPaused()
@@ -230,14 +230,9 @@ class AndroidCastBridge(
             ops.findResidentIptvVodMatch(st, itemId)
         override fun advanceCastToNextPlexPart(target: ActivePlaybackTarget.PlexItemTarget, nextTitleStartMs: Long): Boolean {
             if (!castDevice.state.value.isConnected) return false
-            ops.openPlexPlayback(
-                item = target.item,
-                nextEpisode = target.nextEpisode,
-                episodeQueue = target.episodeQueue,
-                startOver = false,
-                overrideStartPositionMs = nextTitleStartMs,
-            )
-            return true
+            return ops.advancePlexCastPart(target, nextTitleStartMs) {
+                controller.onPlexPartAdvanceFailed(target)
+            }
         }
     }
 

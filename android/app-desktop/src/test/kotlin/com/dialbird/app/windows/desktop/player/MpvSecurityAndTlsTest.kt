@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.desktop.DesktopOs
+import com.dialbird.app.data.net.DesktopCaBundleExporter
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.player.api.ExternalSubtitleConfig
 import com.dialbird.app.player.api.SlotPlaybackConfig

@@ -59,6 +59,7 @@ struct OnboardingView: View {
     @State private var moduleValidationError = ""
 
     @State private var sourceName = "IPTV"
+    @State private var savedSourceId: String?
     @State private var selectedType: SourceType = .xtream
     @State private var xtreamUrl = ""
     @State private var xtreamUser = ""
@@ -207,8 +208,12 @@ struct OnboardingView: View {
             if st.modulesConfigured {
                 draftModules = st.enabledModules
             }
-            let stepsCount = AppleOnboardingPlanner.resolveSteps(modules: draftModules).count
-            stepIndex = min(max(0, Int(st.onboardingInitialStep)), max(0, stepsCount - 1))
+            let planned = AppleOnboardingPlanner.resolveSteps(modules: draftModules)
+            if st.onboardingInitialStepKind == .playlist {
+                stepIndex = planned.firstIndex(of: .iptvSource) ?? planned.firstIndex(of: .modules) ?? 0
+            } else {
+                stepIndex = min(max(0, Int(st.onboardingInitialStep)), max(0, planned.count - 1))
+            }
         }
     }
 
@@ -456,10 +461,10 @@ struct OnboardingView: View {
                     .font(DialbirdTheme.font(14, weight: .semibold))
                     .foregroundStyle(theme.liveGreen)
             } else {
-                TextField("http://jellyfin.local:8096", text: $jfUrl)
+                TextField("http://jellyfin.local:8096", text: $jfUrl).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .dialbirdTextFieldStyle()
                     .autocorrectionDisabled()
-                TextField(model.loc("source_field_username"), text: $jfUser)
+                TextField(model.loc("source_field_username"), text: $jfUser).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .dialbirdTextFieldStyle()
                     .autocorrectionDisabled()
                 SecureField(model.loc("source_field_password"), text: $jfPass)
@@ -507,16 +512,16 @@ struct OnboardingView: View {
                 .dialbirdTextFieldStyle()
 
             if selectedType == .xtream {
-                TextField(model.loc("source_field_server_url"), text: $xtreamUrl)
+                TextField(model.loc("source_field_server_url"), text: $xtreamUrl).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .dialbirdTextFieldStyle()
                     .autocorrectionDisabled()
-                TextField(model.loc("source_field_username"), text: $xtreamUser)
+                TextField(model.loc("source_field_username"), text: $xtreamUser).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .dialbirdTextFieldStyle()
                     .autocorrectionDisabled()
                 SecureField(model.loc("source_field_password"), text: $xtreamPass)
                     .dialbirdTextFieldStyle()
             } else {
-                TextField(model.loc("source_field_playlist_url"), text: $m3uUrl)
+                TextField(model.loc("source_field_playlist_url"), text: $m3uUrl).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .dialbirdTextFieldStyle()
                     .autocorrectionDisabled()
             }
@@ -690,7 +695,7 @@ struct OnboardingView: View {
             }
         }
 
-        let id = UUID().uuidString.lowercased()
+        let id = savedSourceId ?? UUID().uuidString.lowercased()
         let src = AppleModelBuilders.shared.makePlaylistSource(
             id: id,
             name: trimmedName,
@@ -744,6 +749,7 @@ struct OnboardingView: View {
             Task { @MainActor in
                 isSavingSource = false
                 if ok {
+                    savedSourceId = src.id
                     sourceValidationError = ""
                     stepIndex += 1
                 } else {
@@ -756,7 +762,13 @@ struct OnboardingView: View {
     private func scanLanCloneTvs() {
         isWorking = true
         Task {
-            discoveredTvs = (try? await model.store.discoverLanCloneTvs()) ?? []
+            do {
+                discoveredTvs = try await model.store.discoverLanCloneTvs()
+                cloneStatus = discoveredTvs.isEmpty ? model.loc("tv_clone_err_empty") : ""
+            } catch {
+                discoveredTvs = []
+                cloneStatus = model.loc("tv_clone_err_network")
+            }
             isWorking = false
         }
     }

@@ -68,6 +68,14 @@ internal object DesktopSensitiveClipboard {
     private val expiryExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "dialbird-clipboard-ttl").apply { isDaemon = true }
     }
+    private val pendingClear = AtomicReference<Runnable?>(null)
+
+    @Synchronized
+    fun flush() {
+        pendingExpiry.getAndSet(null)?.cancel(false)
+        pendingClear.getAndSet(null)?.run()
+    }
+
     private val pendingExpiry = AtomicReference<ScheduledFuture<*>?>(null)
 
     private val defaultBackend: Backend = object : Backend {
@@ -120,20 +128,27 @@ internal object DesktopSensitiveClipboard {
         if (text.isEmpty() || isHeadless()) return false
         if (!sensitive) {
             val copied = runCatching { backend.copyPlain(text) }.getOrDefault(false)
-            if (copied) pendingExpiry.getAndSet(null)?.cancel(false)
+            if (copied) {
+                pendingExpiry.getAndSet(null)?.cancel(false)
+                pendingClear.set(null)
+            }
             return copied
         }
         val seq = runCatching { backend.copySensitive(text) }.getOrNull() ?: return false
+        pendingExpiry.getAndSet(null)?.cancel(false)
+        pendingClear.set(null)
         if (ttlMs > 0L) {
+            val clear = Runnable { runCatching { backend.clearIfUnchanged(seq, text) } }
+            pendingClear.set(clear)
             val future = runCatching {
                 scheduler.schedule(
-                    { runCatching { backend.clearIfUnchanged(seq, text) } },
+                    { if (pendingClear.compareAndSet(clear, null)) clear.run() },
                     ttlMs,
                     TimeUnit.MILLISECONDS,
                 )
             }.getOrNull()
             if (future == null) {
-                runCatching { backend.clearIfUnchanged(seq, text) }
+                flush()
                 return false
             }
             pendingExpiry.getAndSet(future)?.cancel(false)

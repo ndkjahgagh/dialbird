@@ -29,6 +29,7 @@ import kotlin.concurrent.Volatile
 internal class JellyfinAuthDelegate(
     private val ctx: JellyfinControllerContext,
     private val onCancelNonAuthJobs: () -> Unit,
+    private val safeReportPosition: (String, Long?) -> Long?,
 ) {
     private var jellyfinQuickConnectJob: Job? = null
     private var jellyfinPasswordAuthJob: Job? = null
@@ -406,7 +407,7 @@ internal class JellyfinAuthDelegate(
                     nextEpisode = activeJf.nextEpisode,
                     episodeQueue = activeJf.episodeQueue,
                     startOver = restartAtZero,
-                    forceTranscode = normalizedBps > 0,
+                    forceTranscode = false,
                     overrideStartPositionMs = rawPosMs?.takeIf { it > 0L } ?: PlaybackConstants.TIME_UNSET,
                 )
             }
@@ -421,13 +422,14 @@ internal class JellyfinAuthDelegate(
         val prevCastJf = ctx.host.activeCastTarget as? ActivePlaybackTarget.JellyfinItemTarget
         val prevLocalJf = ctx.playback.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget
         val activeJfTarget = prevCastJf ?: prevLocalJf
-        val activeJfPosMs = if (prevCastJf != null) {
+        val observedPosMs = if (prevCastJf != null) {
             ctx.host.castPositionMs().coerceAtLeast(0L)
         } else {
             ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
                 ?: ctx.jellyfinBackgroundResumePosMs.takeIf { it > 0L }
                 ?: 0L
         }
+        val activeJfPosMs = activeJfTarget?.let { safeReportPosition(it.plan.playSessionId, observedPosMs) } ?: observedPosMs
         val disconnectCredGen = ctx.jellyfinCredentialGen.get()
         val devName = ctx.jellyfinDeviceName()
         ctx.scope.launch(ctx.ioDispatcher) {

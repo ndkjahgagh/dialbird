@@ -14,7 +14,6 @@ import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodCategory
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
-import kotlin.time.Clock
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -231,7 +230,20 @@ object M3uStreamParser : M3uStreamParserBase() {
 
         fun isExhausted(): Boolean = pos >= limit && (eof || !ensureBuffered(1))
 
+        var discarded = false
+            private set
+
+        private fun discardLine(): String {
+            discarded = true
+            while (pos < limit || ensureBuffered(1)) {
+                val b = buf[pos++].toInt()
+                if (b == '\n'.code || b == '\r'.code) break
+            }
+            return ""
+        }
+
         fun readLine(): String? {
+            discarded = false
             if (pos >= limit && !ensureBuffered(1)) return null
             val sb = StringBuilder(256)
             while (pos < limit || ensureBuffered(1)) {
@@ -244,7 +256,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                 if (pos > start) {
                     val runLen = pos - start
                     if (sb.length + runLen > MAX_LINE_CHARS) {
-                        throw IOException("Playlist line exceeds $MAX_LINE_CHARS characters")
+                        return discardLine()
                     }
                     for (i in 0 until runLen) sb.append(buf[start + i].toInt().toChar())
                 }
@@ -264,7 +276,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                 val cp = readUtf8CodePointFromBuf()
                 val charCount = if (cp in 0x10000..0x10FFFF) 2 else 1
                 if (sb.length + charCount > MAX_LINE_CHARS) {
-                    throw IOException("Playlist line exceeds $MAX_LINE_CHARS characters")
+                    return discardLine()
                 }
                 appendUtf16CodePoint(sb, cp)
             }
@@ -273,66 +285,32 @@ object M3uStreamParser : M3uStreamParserBase() {
 
         private fun readUtf8CodePointFromBuf(): Int {
             val b0 = buf[pos].toInt() and 0xFF
-            val expectedLen = when {
-                (b0 and 0xE0) == 0xC0 -> 2
-                (b0 and 0xF0) == 0xE0 -> 3
-                (b0 and 0xF8) == 0xF0 -> 4
-                else -> {
-                    pos++
-                    return 0xFFFD
+            // A legacy playlist can mix Windows-1252 labels with UTF-8 names. Only consume
+            // the lead byte on malformed input, preserving following characters and newlines.
+            val width = when (b0) {
+                in 0xC2..0xDF -> 2
+                in 0xE0..0xEF -> 3
+                in 0xF0..0xF4 -> 4
+                else -> 0
+            }
+            if (width != 0 && ensureBuffered(width)) {
+                var cp = b0 and (0x7F shr width)
+                var i = 1
+                while (i < width) {
+                    val next = buf[pos + i].toInt() and 0xff
+                    if (next !in 0x80..0xbf) break
+                    cp = (cp shl 6) or (next and 0x3f)
+                    i++
+                }
+                if (i == width && (width < 3 || cp >= 0x800) && (width < 4 || cp >= 0x10000) &&
+                    cp !in 0xd800..0xdfff && cp <= 0x10ffff
+                ) {
+                    pos += width
+                    return cp
                 }
             }
-            if (!ensureBuffered(expectedLen)) {
-                // Truncated multibyte UTF-8 at EOF: consume lead + up to 3 trailing continuation bytes so we never spin.
-                val maxConsume = minOf(limit - pos, 4)
-                pos++
-                var consumed = 1
-                while (consumed < maxConsume && pos < limit && ((buf[pos].toInt() and 0xC0) == 0x80)) {
-                    pos++
-                    consumed++
-                }
-                return 0xFFFD
-            }
-            val b1 = buf[pos + 1].toInt() and 0xFF
-            if ((b1 and 0xC0) != 0x80) {
-                pos++
-                return 0xFFFD
-            }
-            return when (expectedLen) {
-                2 -> {
-                    pos += 2
-                    val cp = ((b0 and 0x1F) shl 6) or (b1 and 0x3F)
-                    if (cp >= 0x80) cp else 0xFFFD
-                }
-                3 -> {
-                    val b2 = buf[pos + 2].toInt() and 0xFF
-                    if ((b2 and 0xC0) != 0x80) {
-                        pos += 2
-                        0xFFFD
-                    } else {
-                        pos += 3
-                        val cp = ((b0 and 0x0F) shl 12) or ((b1 and 0x3F) shl 6) or (b2 and 0x3F)
-                        if (cp >= 0x800 && cp !in 0xD800..0xDFFF) cp else 0xFFFD
-                    }
-                }
-                else -> {
-                    val b2 = buf[pos + 2].toInt() and 0xFF
-                    if ((b2 and 0xC0) != 0x80) {
-                        pos += 2
-                        0xFFFD
-                    } else {
-                        val b3 = buf[pos + 3].toInt() and 0xFF
-                        if ((b3 and 0xC0) != 0x80) {
-                            pos += 3
-                            0xFFFD
-                        } else {
-                            pos += 4
-                            val cp = ((b0 and 0x07) shl 18) or ((b1 and 0x3F) shl 12) or ((b2 and 0x3F) shl 6) or (b3 and 0x3F)
-                            if (cp in 0x10000..0x10FFFF) cp else 0xFFFD
-                        }
-                    }
-                }
-            }
+            pos++
+            return XmlCharsetSniffer.windows1252CodePoint(b0)
         }
     }
 
@@ -520,6 +498,7 @@ object M3uStreamParser : M3uStreamParserBase() {
         allowPrivateLan: Boolean = false,
         rewriteStreamUrl: ((String) -> String)? = null,
         acceptLiveGroup: ((String) -> Boolean)? = null,
+        lanOrigin: LanArtworkOriginPolicy.Pin? = null,
         onCandidate: suspend (MappedChannelCandidate) -> Unit,
     ): M3uStreamStats {
         val isGzip = source.request(2) &&
@@ -548,13 +527,16 @@ object M3uStreamParser : M3uStreamParserBase() {
                 allowPrivateLan = allowPrivateLan,
                 rewriteStreamUrl = rewriteStreamUrl,
                 acceptLiveGroup = acceptLiveGroup,
+                logoSanitizer = { StreamUrlResolver.sanitizeSourceScopedLogoUrl(it, lanOrigin) },
                 onCandidate = onCandidate,
             )
         }
-        if (peekSource.request(MAX_COMMUNITY_PLAYLIST_BYTES + 1L)) {
-            return M3uStreamStats(parsedCount = 0, validHeader = false, truncated = true)
+        val rawText = peekSource.use {
+            if (it.request(MAX_COMMUNITY_PLAYLIST_BYTES + 1L)) {
+                return M3uStreamStats(parsedCount = 0, validHeader = false, truncated = true)
+            }
+            it.readUtf8()
         }
-        val rawText = peekSource.readUtf8()
         val entries = CommunityPlaylistAdapter.parseAuto(rawText, allowPrivateLan = allowPrivateLan)
         var parsed = 0
         var insecure = 0
@@ -695,6 +677,10 @@ object M3uStreamParser : M3uStreamParserBase() {
                     return null
                 }
                 lineCount++
+                if (lineReader.discarded) {
+                    pending.resetAll()
+                    continue
+                }
                 if (firstLine) {
                     firstLine = false
                     if (line.startsWith("\uFEFF")) {
@@ -830,7 +816,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                                     title = cleanTitle,
                                     streamRef = tokenizedVod,
                                     containerExt = ext,
-                                    addedEpochSec = Clock.System.now().epochSeconds,
+                                    addedEpochSec = 0L, // A refresh does not establish the broadcast date.
                                     iconUrl = logoUrl,
                                     normBlob = SmartChannelMapper.normalizeSearchBlob(cleanTitle),
                                 ),
@@ -1282,7 +1268,15 @@ object M3uStreamParser : M3uStreamParserBase() {
             var firstLine = true
             while (lineCount < MAX_LINES) {
                 var line = lineReader.readLine() ?: break
+                if (lineReader.discarded) {
+                    pending.resetAll()
+                    continue
+                }
                 lineCount++
+                if (lineReader.discarded) {
+                    pending.resetAll()
+                    continue
+                }
                 if (firstLine) {
                     firstLine = false
                     if (line.startsWith("\uFEFF")) line = line.substring(1)
@@ -1337,9 +1331,11 @@ object M3uStreamParser : M3uStreamParserBase() {
                     .takeIf { it.length in 2..6 && it.all(Char::isLetterOrDigit) }
                     ?: "mp4"
 
-                val epMatch = findSeriesEpisodeMatch(cleanTitle)
-                val isSeriesPath = pathBeforeQuery.contains("/series/", ignoreCase = true) ||
-                    MULTILINGUAL_SERIES_CUE_RE.containsMatchIn(rawGrp)
+                val movie = pathBeforeQuery.contains("/movie/", ignoreCase = true) ||
+                    pathBeforeQuery.contains("/movies/", ignoreCase = true)
+                val epMatch = if (movie) null else findSeriesEpisodeMatch(cleanTitle)
+                val isSeriesPath = !movie && (pathBeforeQuery.contains("/series/", ignoreCase = true) ||
+                    MULTILINGUAL_SERIES_CUE_RE.containsMatchIn(rawGrp))
                 if (epMatch != null || isSeriesPath) {
                     val seasonNum = epMatch?.season ?: 1
                     val epNum = epMatch?.episode ?: 1

@@ -45,12 +45,11 @@ fun plexFormatBadges(item: PlexMediaItem): List<String> {
         val videoStream = streams.firstOrNull { it.isVideo }
         when {
             videoStream?.isDolbyVision == true -> badges.add("DV")
-            videoStream?.colorTransfer.equals("smpte2084", ignoreCase = true) ||
-                videoStream?.colorSpace.equals("bt2020nc", ignoreCase = true) -> badges.add("HDR10")
+            videoStream?.colorTransfer.equals("smpte2084", ignoreCase = true) -> badges.add("HDR10")
         }
-        val audioCodec = (streams.firstOrNull { it.isAudio && it.selected }?.codec
-            ?: streams.firstOrNull { it.isAudio }?.codec
-            ?: ver.audioCodec).lowercase(Locale.ROOT)
+        val audio = streams.firstOrNull { it.isAudio && it.selected } ?: streams.firstOrNull { it.isAudio }
+        val codec = (audio?.codec ?: ver.audioCodec).lowercase(Locale.ROOT)
+        val audioCodec = (if (codec == "dca") "dts" else codec) + " " + audio?.profile.orEmpty().lowercase(Locale.ROOT)
         when {
             "truehd" in audioCodec -> badges.add("TrueHD")
             "dts" in audioCodec && ("hd" in audioCodec || "ma" in audioCodec || "x" in audioCodec) -> badges.add("DTS-HD")

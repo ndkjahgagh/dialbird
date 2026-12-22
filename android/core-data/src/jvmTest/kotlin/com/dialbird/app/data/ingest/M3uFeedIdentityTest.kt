@@ -1,6 +1,12 @@
 package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.InMemoryPreferencesStore
+import com.dialbird.app.data.config.FollowedProgrammeRule
+import com.dialbird.app.data.config.UxPreferencesStore
+import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.ReminderEntity
+import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamFieldCipher
 import com.dialbird.app.data.db.ChannelEntity
@@ -24,6 +30,51 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 class M3uFeedIdentityTest {
+    @Test
+    fun remapRetainsProfileLinksAndRekeysAlarmsAndCatchupHistory() = runBlocking {
+        val prefs = InMemoryPreferencesStore()
+        val profiles = setOf("parent", "child")
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val mapping = mapOf("old_feed" to "new_feed", "old_primary" to "new_primary")
+            val follows = profiles.map { profile ->
+                FollowedProgrammeRule(id = "rule_$profile", titleQuery = "News", channelId = "old_feed",
+                    profileId = profile, updatedAtEpochMs = 50)
+            }
+            UxPreferencesStore.replaceFollowedProgrammesAll(prefs, follows)
+            ChannelGrouping.fromLinksOrNull(mapOf("old_feed" to "old_primary"))!!.save(prefs, "parent")
+            ChannelGrouping.fromLinksOrNull(mapOf("old_primary" to "old_primary"))!!.save(prefs, "child")
+            assertEquals(mapping.keys, ChannelIdRemapper.preferenceChannelIds(prefs, profiles))
+            val reminder = ReminderEntity("follow_rule_parent_old_feed_5000", "News",
+                channelId = "old_feed", triggerEpochSec = 4900)
+            db.reminderDao().upsert(reminder)
+            fun progress(channel: String, profile: String, time: Long) = PlaybackProgressEntity(
+                "catchup:$channel:4567", "catchup", "$channel:4567", "News", channel,
+                positionMs = time, durationMs = 500, updatedAtEpochMs = time, profileId = profile,
+            )
+            val dao = db.playbackProgressDao()
+            dao.upsertAll(listOf(progress("old_feed", "parent", 50), progress("old_feed", "child", 25),
+                progress("new_feed", "parent", 51), progress("new_feed", "child", 20)))
+            val effects = db.runInWriteTransaction { ChannelIdRemapper.remapChannelIdsLocked(db, mapping) }
+            ChannelIdRemapper.remapPreferences(prefs, profiles, effects.mapping, 100)
+            assertEquals(mapOf("new_feed" to "new_primary"), ChannelGrouping.read(prefs, "parent").toLinksMap())
+            assertEquals(mapOf("new_primary" to "new_primary"), ChannelGrouping.read(prefs, "child").toLinksMap())
+            for (rule in follows) {
+                assertEquals(rule.copy(channelId = "new_feed", updatedAtEpochMs = 100),
+                    UxPreferencesStore.readFollowedProgrammes(prefs, profileId = rule.profileId).single())
+                assertNull(dao.getByKey("catchup:old_feed:4567", rule.profileId))
+            }
+            assertEquals(51L, dao.getByKey("catchup:new_feed:4567", "parent")?.positionMs)
+            assertEquals(25L, dao.getByKey("catchup:new_feed:4567", "child")?.positionMs)
+            val updated = reminder.copy(reminderId = "follow_rule_parent_new_feed_5000", channelId = "new_feed")
+            assertNull(db.reminderDao().getById(reminder.reminderId))
+            assertEquals(updated, db.reminderDao().getById(updated.reminderId))
+            assertEquals(mapOf(reminder.reminderId to updated), effects.reminderChanges)
+        } finally {
+            db.close()
+        }
+    }
+
     private val secrets = SourceSecrets(streamStorageKey = StreamFieldCipher.newKey())
     private val cipher = StreamFieldCipher(secrets.streamStorageKey)
 

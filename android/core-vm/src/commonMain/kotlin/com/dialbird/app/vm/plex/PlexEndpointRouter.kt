@@ -296,6 +296,7 @@ internal class PlexEndpointRouter(
             var cur: Throwable? = err
             var depth = 0
             while (cur != null && depth++ < 8) {
+                if (cur is com.dialbird.app.plex.PlexHttpException) return false
                 if (cur is TimeoutCancellationException) return true
                 val name = cur::class.simpleName.orEmpty()
                 if (name.contains("PlexApiException", ignoreCase = true) ||

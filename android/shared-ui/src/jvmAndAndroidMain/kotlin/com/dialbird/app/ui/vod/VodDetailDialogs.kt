@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -227,7 +228,7 @@ internal fun JellyfinDetailDialog(
             if (isSeries) {
                 if (distinctSeasons.isNotEmpty()) {
                     item(key = "seasons", contentType = "jf_seasons_row") {
-                        LazyRow(state = seasonRowState, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LazyRow(modifier = Modifier.selectableGroup(), state = seasonRowState, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             itemsIndexed(distinctSeasons, key = { _, s -> s.id }, contentType = { _, _ -> "jf_season" }) { idx, season ->
                                 val isPrimarySeason = season.id == effectiveSeasonId
                                 val isFirstSeason = idx == 0
@@ -235,6 +236,7 @@ internal fun JellyfinDetailDialog(
                                 DialbirdActionPill(
                                     label = season.name,
                                     selected = isPrimarySeason,
+                                    selectable = true,
                                     accentTint = DialbirdGold,
                                     focusRequester = if (isPrimarySeason) primaryActionFocus else null,
                                     modifier = Modifier.focusProperties {
@@ -428,13 +430,14 @@ internal fun IptvVodDetailDialog(
                     }
                 } else if (sortedSeasons.isNotEmpty()) {
                     item(key = "seasons") {
-                        LazyRow(state = seasonRowState, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LazyRow(modifier = Modifier.selectableGroup(), state = seasonRowState, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             itemsIndexed(sortedSeasons, key = { _, seasonNum -> "season_$seasonNum" }, contentType = { _, _ -> "vod_season" }) { idx, seasonNum ->
                                 val isFirstSeason = idx == 0
                                 val isLastSeason = idx == sortedSeasons.lastIndex
                                 DialbirdActionPill(
                                     label = stringResource(Res.string.vod_season_label, seasonNum),
                                     selected = effectiveSeason == seasonNum,
+                                    selectable = true,
                                     accentTint = DialbirdGold,
                                     focusRequester = if (effectiveSeason == seasonNum) primaryActionFocus else null,
                                     modifier = Modifier.focusProperties {

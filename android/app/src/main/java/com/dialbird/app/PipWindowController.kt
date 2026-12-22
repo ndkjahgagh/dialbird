@@ -183,8 +183,9 @@ internal class PipWindowController(
     fun onStop() {
         if (activity.isChangingConfigurations) return
         // A visible PiP activity remains STARTED. Stop also covers an obscured or dismissed PiP.
+        val screenOff = activity.getSystemService(android.os.PowerManager::class.java)?.isInteractive == false
         val keepBgAudio = !isTvDevice &&
-            !activity.isInPictureInPictureMode &&
+            (screenOff || !activity.isInPictureInPictureMode) &&
             !dismissedFromPip &&
             viewModel.shouldContinueBackgroundLiveAudio()
         if (keepBgAudio) {

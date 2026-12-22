@@ -37,6 +37,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -719,14 +720,14 @@ class LibMpvPlaybackEngine(
                         if (!released.get() && mpvPtr != null && isSurfaceModeMismatched(wantWid, widSnapshot)) {
                             synchronized(openGenerationLock) {
                                 val req = currentRequest
-                                if (req != null) {
+                                if (req != null && loadedOpenGen == openGeneration.get()) {
+                                    savedCfg = currentConfig
                                     savedReq = req
                                     expectedGen = openGeneration.get()
                                     shouldReopen = true
                                 }
                             }
                             if (shouldReopen) {
-                                savedCfg = currentConfig
                                 resumeMs = cachedPositionMs
                                 wasPaused = isPausedState
                                 val livePtr = mpvPtr
@@ -738,7 +739,7 @@ class LibMpvPlaybackEngine(
                                     vid = livePtr?.let { LibMpvNative.getStringProp(it, "vid") }?.takeIf { it.isNotBlank() },
                                 )
                             }
-                            teardownMpvInstanceLocked(shutdownRenderExecutorAfter = false)
+                            if (shouldReopen) teardownMpvInstanceLocked(shutdownRenderExecutorAfter = false)
                         }
                     }
                 }
@@ -894,6 +895,11 @@ class LibMpvPlaybackEngine(
                     synchronized(handleLifecycleLock) {
                         val liveMpv = mpvPtr ?: return@synchronized
                         if (released.get() || openGeneration.get() != gen || liveMpv != mpv) return@synchronized
+                        if (currentConfig.isMultiView || loadedOpenGen != gen) return@synchronized
+                        val requested = buildDesktopAudioOptions(
+                            MpvAudioMatrix.effectiveAudioMatrixConfig(audioMatrixOverrides, currentConfig.engineConfig, 0),
+                        )
+                        if (requested["audio-exclusive"] != "yes" && requested["audio-spdif"].isNullOrBlank()) return@synchronized
                         val step = wasapiStepAfterFailure(
                             current = wasapiFallbackStep.get(),
                             codec = LibMpvNative.getStringProp(liveMpv, "audio-codec-name"),
@@ -1011,10 +1017,20 @@ class LibMpvPlaybackEngine(
                 }
                 if (tile) return@launch
                 if (observingOutput(gen, epoch)) {
-                    openInternal(request, currentConfig.copy(playWhenReady = true), expectedOpenGen = gen)
+                    openInternal(
+                        request, currentConfig.copy(playWhenReady = true), expectedOpenGen = gen,
+                        internalReopenState = snapshotReopenState(mpv),
+                    )
                 }
             }
         }
+
+        private fun snapshotReopenState(mpv: Pointer): InternalReopenState = InternalReopenState(
+                speed = currentSpeed,
+                aid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "aid") }?.takeIf { it.isNotBlank() },
+                sid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "sid") }?.takeIf { it.isNotBlank() },
+                vid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "vid") }?.takeIf { it.isNotBlank() },
+            )
 
         private fun startEventLoop(mpv: Pointer, stopFlag: AtomicBoolean) {
             val thread = Thread {
@@ -1150,12 +1166,7 @@ class LibMpvPlaybackEngine(
                     smbFallbackAttemptedForGen = true
                     pendingSmbFallbackUrl = null
                     val resumeMs = cachedPositionMs.takeIf { positionGen == gen && it > 0L } ?: pendingSmbFallbackResumePosMs
-                    val fallbackReopenState = InternalReopenState(
-                        speed = currentSpeed,
-                        aid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "aid") }?.takeIf { it.isNotBlank() },
-                        sid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "sid") }?.takeIf { it.isNotBlank() },
-                        vid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "vid") }?.takeIf { it.isNotBlank() },
-                    )
+                    val fallbackReopenState = snapshotReopenState(mpv)
                     val fallbackReq = savedReq.copy(
                         url = fallbackUrl,
                         headers = MpvSlotSecurity.stripSmbFallbackHeader(savedReq.headers),
@@ -1634,6 +1645,7 @@ class LibMpvPlaybackEngine(
         }
 
         private fun emitOpenError(
+            gen: Long,
             channelId: String,
             message: String,
             drmUnsupported: Boolean = false,
@@ -1647,18 +1659,32 @@ class LibMpvPlaybackEngine(
                 isEngineUnavailable = engineUnavailable,
                 isEngineLibraryUnavailable = engineUnavailable && engineLibraryUnavailable,
             )
-            updateSlotState(slotId) {
-                it.copy(
-                    channelId = channelId,
-                    isLive = currentConfig.isLive,
-                    isMultiView = currentConfig.isMultiView,
-                    status = SlotPlaybackStatus.ERROR,
-                    isPlaying = false,
-                    isBuffering = false,
-                    isConnecting = false,
-                    errorCode = PlaybackErrorCode.UNAVAILABLE,
-                    errorMessage = evt.localizedMessage,
-                )
+            synchronized(openGenerationLock) {
+                if (released.get() || openGeneration.get() != gen) return
+                loadedOpenGen = 0L
+                positionGen = 0L
+                currentRequest = null
+                pendingSmbFallbackUrl = null
+                firstFrameSeenForGen = -1L
+                cachedPositionMs = 0L
+                cachedDurationMs = 0L
+                unregisterAllProxySessions()
+                clearPublishedFrames()
+                withLiveMpv(expectedGen = gen) { mpv -> LibMpvNative.command(mpv, "stop") }
+                updateSlotState(slotId) {
+                    PlayerSlotState(
+                        slotId = slotId,
+                        channelId = channelId,
+                        prepGen = externalPrepGen,
+                        isLive = currentConfig.isLive,
+                        isMultiView = currentConfig.isMultiView,
+                        format = currentConfig.forcedFormat,
+                        backupDnsAttempted = currentConfig.backupDnsAttempted,
+                        status = SlotPlaybackStatus.ERROR,
+                        errorCode = PlaybackErrorCode.UNAVAILABLE,
+                        errorMessage = evt.localizedMessage,
+                    )
+                }
             }
             dispatchListeners {
                 it.onSlotError(slotId, evt)
@@ -1727,16 +1753,7 @@ class LibMpvPlaybackEngine(
             )
 
         override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
-            latestAspectMode = config.aspectMode
-            currentConfig = config
-            updateSlotState(slotId) {
-                it.copy(
-                    channelId = config.channelId,
-                    isLive = config.isLive,
-                    isMultiView = config.isMultiView,
-                    playWhenReady = config.playWhenReady,
-                )
-            }
+
             openInternal(request, config, expectedOpenGen = null)
         }
 
@@ -1752,6 +1769,12 @@ class LibMpvPlaybackEngine(
                 if (expectedOpenGen == null) {
                     val next = openGeneration.incrementAndGet()
                     externalPrepGen = next
+                    latestAspectMode = config.aspectMode
+                    currentConfig = config
+                    updateSlotState(slotId) {
+                        it.copy(channelId = config.channelId, isLive = config.isLive,
+                            isMultiView = config.isMultiView, playWhenReady = config.playWhenReady)
+                    }
                     next
                 } else {
                     if (!openGeneration.compareAndSet(expectedOpenGen, expectedOpenGen + 1L)) {
@@ -1771,7 +1794,7 @@ class LibMpvPlaybackEngine(
                 }
                 if (released.get() || openGeneration.get() != gen) return
                 if (materialized == null || materialized.url.isBlank()) {
-                    emitOpenError(config.channelId, "Portal failed to provide stream URL.")
+                    emitOpenError(gen, config.channelId, "Portal failed to provide stream URL.")
                     return
                 }
                 materialized.copy(resolvePortalLink = null, resolvePortalLinkSuspend = null)
@@ -1779,28 +1802,46 @@ class LibMpvPlaybackEngine(
                 request
             }
             if (released.get() || openGeneration.get() != gen) return
+            // A disconnected Windows share can block File.isDirectory beyond coroutine cancellation.
+            // Keep the OS probe outside the command queue and bound how long an open waits for it.
+            val isSmbTarget = isPlexSmbUri(resolvedReq.url)
+            val route = if (isSmbTarget && resolvedReq.allowPrivateLan) {
+                MpvSlotSecurity.routePlexSmbForOs(
+                    plexSmbUrl = resolvedReq.url,
+                    plexConfig = plexConfigProvider?.invoke(),
+                    fallbackSmbDvrConfig = fallbackSmbDvrConfigProvider?.invoke(),
+                    os = desktopOsProvider(),
+                )
+            } else null
+            val uncDirectory = if (route is MpvSlotSecurity.PlexSmbPlaybackRoute.WindowsUnc) {
+                val probe = engineScope.async(Dispatchers.IO) { runCatching { File(route.uncPath).isDirectory }.getOrNull() }
+                try {
+                    withTimeoutOrNull(2_000L) { probe.await() }
+                } finally {
+                    probe.cancel()
+                }
+            } else false
 
             slotCommandMutex.withLock {
                 if (released.get() || openGeneration.get() != gen) return@withLock
 
                 val initialVerifiedLocal = !hasPortalResolver && isVerifiedLocalFileForEngine(resolvedReq.url)
                 if (!isAllowedPlaybackUrl(resolvedReq.url, isVerifiedLocalFile = initialVerifiedLocal)) {
-                    emitOpenError(config.channelId, "Blocked playback URL scheme.")
+                    emitOpenError(gen, config.channelId, "Blocked playback URL scheme.")
                     return@withLock
                 }
                 val drmPlan = resolveDesktopDrmPlan(resolvedReq.drmConfig)
                 if (drmPlan is DesktopDrmPlan.Unsupported) {
-                    emitOpenError(config.channelId, "DRM not supported on Desktop (${drmPlan.reason}).", drmUnsupported = true)
+                    emitOpenError(gen, config.channelId, "DRM not supported on Desktop (${drmPlan.reason}).", drmUnsupported = true)
                     return@withLock
                 }
                 val drmDemuxerLavfOpts = (drmPlan as? DesktopDrmPlan.ClearKey)?.demuxerLavfOptions.orEmpty()
                 val smbFallbackUrl = MpvSlotSecurity.extractSmbFallbackHeader(resolvedReq.headers)
                 if (smbFallbackUrl != null && !isAllowedPlaybackUrl(smbFallbackUrl, isVerifiedLocalFile = false)) {
-                    emitOpenError(config.channelId, "Blocked fallback playback URL scheme.")
+                    emitOpenError(gen, config.channelId, "Blocked fallback playback URL scheme.")
                     return@withLock
                 }
                 val outboundHeaders = MpvSlotSecurity.stripSmbFallbackHeader(resolvedReq.headers)
-                val isSmbTarget = isPlexSmbUri(resolvedReq.url)
                 var loadTargetUrl: String
                 val verifyHost: String?
                 val targetVerifiedLocal: Boolean
@@ -1809,23 +1850,13 @@ class LibMpvPlaybackEngine(
                 val nextPendingSmbFallbackResumePosMs: Long?
                 var pendingSmbProxyTarget: MpvSlotSecurity.ResolvedPlexSmbTarget? = null
                 if (isSmbTarget && !resolvedReq.allowPrivateLan) {
-                    emitOpenError(config.channelId, "Private LAN playback is disabled.")
+                    emitOpenError(gen, config.channelId, "Private LAN playback is disabled.")
                     return@withLock
                 }
                 if (isSmbTarget) {
-                    val route = MpvSlotSecurity.routePlexSmbForOs(
-                        plexSmbUrl = resolvedReq.url,
-                        plexConfig = plexConfigProvider?.invoke(),
-                        fallbackSmbDvrConfig = fallbackSmbDvrConfigProvider?.invoke(),
-                        os = desktopOsProvider(),
-                    )
                     when (route) {
                         is MpvSlotSecurity.PlexSmbPlaybackRoute.WindowsUnc -> {
-                            // M101: Never open a UNC directory as media (defense in depth alongside URI encoding).
-                            val isDirectory = withContext(Dispatchers.IO) {
-                                runCatching { File(route.uncPath).isDirectory }.getOrDefault(false)
-                            }
-                            if (isDirectory) {
+                            if (uncDirectory != false) {
                                 if (!smbFallbackUrl.isNullOrBlank()) {
                                     loadTargetUrl = smbFallbackUrl
                                     verifyHost = null
@@ -1834,7 +1865,7 @@ class LibMpvPlaybackEngine(
                                     nextSmbFallbackAttempted = true
                                     nextPendingSmbFallbackResumePosMs = config.startPositionMs
                                 } else {
-                                    emitOpenError(config.channelId, "SMB playback path is a directory, not a media file.")
+                                    emitOpenError(gen, config.channelId, if (uncDirectory == null) "SMB directory probe timed out." else "SMB playback path is a directory, not a media file.")
                                     return@withLock
                                 }
                             } else {
@@ -1864,7 +1895,7 @@ class LibMpvPlaybackEngine(
                             nextSmbFallbackAttempted = true
                             nextPendingSmbFallbackResumePosMs = null
                         } else {
-                            emitOpenError(config.channelId, "Plex SMB path could not be resolved to a valid LAN share.")
+                            emitOpenError(gen, config.channelId, "Plex SMB path could not be resolved to a valid LAN share.")
                             return@withLock
                         }
                     }
@@ -1879,7 +1910,7 @@ class LibMpvPlaybackEngine(
                 }
 
                 if (pendingSmbProxyTarget == null && !isAllowedPlaybackUrl(loadTargetUrl, isVerifiedLocalFile = targetVerifiedLocal)) {
-                    emitOpenError(config.channelId, "Blocked resolved playback URL scheme.")
+                    emitOpenError(gen, config.channelId, "Blocked resolved playback URL scheme.")
                     return@withLock
                 }
                 if (pendingSmbProxyTarget == null && loadTargetUrl.startsWith("smb://", ignoreCase = true)) {
@@ -1888,7 +1919,7 @@ class LibMpvPlaybackEngine(
                     if (!resolvedReq.allowPrivateLan || cleanSmbHost == null || !isConfiguredLanSmbHost(cleanSmbHost) ||
                         !SmbRecordingStorage.isAllowedLanSmbHost(cleanSmbHost)
                     ) {
-                        emitOpenError(config.channelId, "Blocked non-LAN SMB playback host.")
+                        emitOpenError(gen, config.channelId, "Blocked non-LAN SMB playback host.")
                         return@withLock
                     }
                 }
@@ -1906,7 +1937,7 @@ class LibMpvPlaybackEngine(
                     }
                     if (released.get() || openGeneration.get() != gen) return@withLock
                     if (resolution == null) {
-                        emitOpenError(config.channelId, "Blocked network playback target.")
+                        emitOpenError(gen, config.channelId, "Blocked network playback target.")
                         return@withLock
                     }
                     // Pin non-TLS native targets to the validated literal IP to prevent DNS-rebinding TOCTOU.
@@ -1917,7 +1948,7 @@ class LibMpvPlaybackEngine(
                         allowPrivateLan = resolvedReq.allowPrivateLan,
                     )
                 ) {
-                    emitOpenError(config.channelId, "Blocked HTTP playback target by origin/zone policy.")
+                    emitOpenError(gen, config.channelId, "Blocked HTTP playback target by origin/zone policy.")
                     return@withLock
                 }
 
@@ -1929,7 +1960,7 @@ class LibMpvPlaybackEngine(
                     val exported = withContext(Dispatchers.IO) { runCatching { ensureCaBundleExported() } }
                     if (released.get() || openGeneration.get() != gen) return@withLock
                     if (exported.isFailure) {
-                        emitOpenError(config.channelId, "TLS CA certificate bundle validation failed.")
+                        emitOpenError(gen, config.channelId, "TLS CA certificate bundle validation failed.")
                         return@withLock
                     }
                     exported.getOrNull()
@@ -1959,7 +1990,7 @@ class LibMpvPlaybackEngine(
                 } catch (t: Throwable) {
                     if (released.get() || openGeneration.get() != gen) return@withLock
                     emitOpenError(
-                        config.channelId,
+                        gen, config.channelId,
                         describeEngineInitFailure(t, LibMpvNative.lastLoadDiagnostic),
                         engineUnavailable = true,
                         engineLibraryUnavailable = isEngineLibraryLoadFailure(t),
@@ -1991,7 +2022,7 @@ class LibMpvPlaybackEngine(
                     if (released.get() || openGeneration.get() != gen) return@withLock
                     val proxiedSmbUrl = smbRes.first
                     if (proxiedSmbUrl == null) {
-                        emitOpenError(config.channelId, smbRes.second ?: "Failed to start local SMB stream bridge.")
+                        emitOpenError(gen, config.channelId, smbRes.second ?: "Failed to start local SMB stream bridge.")
                         return@withLock
                     }
                     activeSmbProxyTargetUrl = proxiedSmbUrl
@@ -2012,7 +2043,7 @@ class LibMpvPlaybackEngine(
                     }
                     val regPair = proxyReg.getOrNull()
                     if (regPair == null) {
-                        emitOpenError(config.channelId, "Blocked HTTP playback target.")
+                        emitOpenError(gen, config.channelId, "Blocked HTTP playback target.")
                         return@withLock
                     }
                     if (released.get() || openGeneration.get() != gen) {
@@ -2325,7 +2356,7 @@ class LibMpvPlaybackEngine(
             }
 
             applyVideoFilterAndHdrLocked(mpv, config)
-            applyPictureSettingsLocked(mpv, enhancementConfig.pictureSettings)
+            applyPictureSettingsLocked(mpv, pictureSettings)
         }
 
         private fun applyAudioDelayLocked(mpv: Pointer, delayMs: Long) {
@@ -2382,21 +2413,17 @@ class LibMpvPlaybackEngine(
             renderPaused = paused
             if (!changed) return
             // P26 / P61: Stop decoding video frames while hidden to tray for background audio-only playback.
-            val isRadio = slots.value[slotId]?.isRadio == true
-            if (paused && backgroundAudioOnly && !isRadio) {
-                withLiveMpv { mpv ->
-                    if (!vidSuppressedForBgAudio) {
-                        val curVid = LibMpvNative.getStringProp(mpv, "vid")?.takeIf { it.isNotBlank() && it != "no" }
-                        savedVidBeforeBgAudio = curVid ?: "auto"
-                        vidSuppressedForBgAudio = true
-                        LibMpvNative.api.mpv_set_property_string(mpv, "vid", "no")
-                    }
-                }
-            } else if (!paused && vidSuppressedForBgAudio) {
-                val restoreVid = savedVidBeforeBgAudio ?: "auto"
-                vidSuppressedForBgAudio = false
-                savedVidBeforeBgAudio = null
-                withLiveMpv { mpv ->
+            withLiveMpv { mpv ->
+                val suppress = renderPaused && backgroundAudioOnly && slots.value[slotId]?.isRadio != true
+                if (suppress && !vidSuppressedForBgAudio) {
+                    val curVid = LibMpvNative.getStringProp(mpv, "vid")?.takeIf { it.isNotBlank() && it != "no" }
+                    savedVidBeforeBgAudio = curVid ?: "auto"
+                    vidSuppressedForBgAudio = true
+                    LibMpvNative.api.mpv_set_property_string(mpv, "vid", "no")
+                } else if (!suppress && vidSuppressedForBgAudio) {
+                    val restoreVid = savedVidBeforeBgAudio ?: "auto"
+                    vidSuppressedForBgAudio = false
+                    savedVidBeforeBgAudio = null
                     LibMpvNative.api.mpv_set_property_string(mpv, "vid", restoreVid)
                     if (!initializedInWidMode) renderPipeline.triggerPausedFrameDrain()
                 }

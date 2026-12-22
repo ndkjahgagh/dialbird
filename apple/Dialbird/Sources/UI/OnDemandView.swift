@@ -1,6 +1,37 @@
 import SwiftUI
 import DialbirdCore
 
+private struct VodSearchField: View {
+    let prompt: String
+    let query: String
+    let onEdit: (String) -> Void
+    @State private var text = ""
+    @State private var pending: [String] = []
+
+    var body: some View {
+        TextField(prompt, text: Binding(
+            get: { text },
+            set: { value in
+                text = value
+                pending.append(value)
+                if pending.count > 64 { pending.removeFirst() }
+                onEdit(value)
+            }
+        ))
+        .dialbirdTextFieldStyle()
+        .onChange(of: query, initial: true) { _, value in
+            // A conflated store update may acknowledge several earlier keystrokes.
+            if let index = pending.lastIndex(of: value) {
+                pending.removeFirst(index + 1)
+                if !pending.isEmpty { return }
+            } else {
+                pending.removeAll()
+            }
+            text = value
+        }
+    }
+}
+
 struct OnDemandView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
@@ -369,6 +400,26 @@ struct OnDemandView: View {
         }
     }
 
+    @ViewBuilder
+    private func downloadButton(sourceId: String, itemId: String, action: @escaping () -> Void) -> some View {
+        let st = model.uiState
+        let row = st.vodDownloads.first {
+            $0.profileId == st.activeProfile.id && $0.sourceId == sourceId && $0.itemId == itemId
+        }
+        if let row, row.status != VodDownloadEntity.companion.STATUS_CANCELLED {
+            let retry = row.status == VodDownloadEntity.companion.STATUS_FAILED
+                || row.status == VodDownloadEntity.companion.STATUS_PAUSED
+            VStack {
+                Text(downloadStatusLabel(row.status))
+                if retry {
+                    Button(model.loc("common_retry")) { model.resumeVodDownload(downloadId: row.downloadId) }
+                }
+            }
+        } else {
+            Button(model.loc("vod_download_btn"), action: action)
+        }
+    }
+
     private func downloadStatusLabel(_ status: String) -> String {
         switch status {
         case VodDownloadEntity.companion.STATUS_COMPLETED:
@@ -388,6 +439,7 @@ struct OnDemandView: View {
 
     @ViewBuilder
     private func iptvVodContent(_ vod: IptvVodUiState, state st: MainUiState) -> some View {
+        let metadata = st.tmdbMetadataByKey
         let hasPersonFilter = !st.personFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let displayItems = hasPersonFilter ? model.filteredIptvVodItems() : vod.items
         VStack(spacing: 10) {
@@ -402,14 +454,9 @@ struct OnDemandView: View {
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 260)
 
-                TextField(
-                    model.loc("vod_search_placeholder"),
-                    text: Binding(
-                        get: { vod.searchQuery },
-                        set: { model.store.updateIptvVodSearchQuery(query: $0) }
-                    )
-                )
-                .dialbirdTextFieldStyle()
+                VodSearchField(prompt: model.loc("vod_search_placeholder"), query: vod.searchQuery) {
+                    model.store.updateIptvVodSearchQuery(query: $0)
+                }
             }
             .padding(.horizontal, 18)
             .padding(.top, 10)
@@ -428,7 +475,7 @@ struct OnDemandView: View {
                 .padding(.horizontal, 18)
             }
 
-            if vod.isLoadingItems && displayItems.isEmpty {
+            if (vod.isLoadingCategories || vod.isLoadingItems) && displayItems.isEmpty {
                 Spacer()
                 ProgressView()
                 Spacer()
@@ -442,7 +489,7 @@ struct OnDemandView: View {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
                         ForEach(displayItems, id: \.id) { item in
-                            let meta = lookupTmdbMetadata(kind: item.kind, title: item.title, year: item.year, state: st)
+                            let meta = lookupTmdbMetadata(kind: item.kind, title: item.title, year: item.year, metadata: metadata)
                             Button {
                                 model.store.openIptvVodDetail(item: item)
                             } label: {
@@ -474,6 +521,7 @@ struct OnDemandView: View {
 
     @ViewBuilder
     private func jellyfinContent(_ jf: JellyfinUiState, state st: MainUiState) -> some View {
+        let metadata = st.tmdbMetadataByKey
         VStack(spacing: 10) {
             HStack(spacing: 10) {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -495,14 +543,9 @@ struct OnDemandView: View {
                         }
                     }
                 }
-                TextField(
-                    model.loc("vod_search_placeholder"),
-                    text: Binding(
-                        get: { jf.searchQuery },
-                        set: { model.store.updateJellyfinSearchQuery(query: $0) }
-                    )
-                )
-                .dialbirdTextFieldStyle()
+                VodSearchField(prompt: model.loc("vod_search_placeholder"), query: jf.searchQuery) {
+                    model.store.updateJellyfinSearchQuery(query: $0)
+                }
                 .frame(maxWidth: 240)
             }
             .padding(.horizontal, 18)
@@ -548,7 +591,7 @@ struct OnDemandView: View {
                             let jfKind: VodKind = (item.type.caseInsensitiveCompare("Series") == .orderedSame || item.type.caseInsensitiveCompare("Episode") == .orderedSame) ? .series : .movie
                             let jfTitle = item.seriesName.isEmpty ? item.name : item.seriesName
                             let jfYear = item.productionYear.map { "\($0)" } ?? ""
-                            let meta = lookupTmdbMetadata(kind: jfKind, title: jfTitle, year: jfYear, state: st)
+                            let meta = lookupTmdbMetadata(kind: jfKind, title: jfTitle, year: jfYear, metadata: metadata)
                             Button {
                                 model.store.openJellyfinDetail(item: item)
                             } label: {
@@ -623,12 +666,12 @@ struct OnDemandView: View {
         return out
     }
 
-    private func lookupTmdbMetadata(kind: VodKind, title: String, year: String, state st: MainUiState) -> VodMetadataCacheEntity? {
-        guard !st.tmdbMetadataByKey.isEmpty else { return nil }
+    private func lookupTmdbMetadata(kind: VodKind, title: String, year: String, metadata: [String: VodMetadataCacheEntity]) -> VodMetadataCacheEntity? {
+        guard !metadata.isEmpty else { return nil }
         let exactKey = VodMetadataEnricher.Companion.shared.buildCacheKey(kind: kind, title: title, year: year, language: "")
-        if let hit = st.tmdbMetadataByKey[exactKey] { return hit }
+        if let hit = metadata[exactKey] { return hit }
         let noYearKey = VodMetadataEnricher.Companion.shared.buildCacheKey(kind: kind, title: title, year: "", language: "")
-        return st.tmdbMetadataByKey[noYearKey]
+        return metadata[noYearKey]
     }
 
     @ViewBuilder
@@ -684,7 +727,7 @@ struct OnDemandView: View {
     @ViewBuilder
     private func iptvVodDetailSheet(_ detail: VodDetailInfo) -> some View {
         let st = model.uiState
-        let meta = lookupTmdbMetadata(kind: detail.item.kind, title: detail.item.title, year: detail.item.year, state: st)
+        let meta = lookupTmdbMetadata(kind: detail.item.kind, title: detail.item.title, year: detail.item.year, metadata: st.tmdbMetadataByKey)
         let directors = mergedPeople(
             tmdbList: meta.map { VodMetadataEnricher.Companion.shared.directorNames(entry: $0) } ?? [],
             csvFallback: detail.director
@@ -697,6 +740,7 @@ struct OnDemandView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if let toast = model.toastState { Text(toast.message).accessibilityAddTraits(.isStaticText) }
                     Text(detail.item.title)
                         .font(DialbirdTheme.font(22, weight: .bold))
 
@@ -709,13 +753,8 @@ struct OnDemandView: View {
                         Text(plotText).font(DialbirdTheme.font(13)).foregroundStyle(.secondary)
                     }
 
-                    if let meta {
-                        personChipsSection(
-                            directors: VodMetadataEnricher.Companion.shared.directorNames(entry: meta),
-                            cast: VodMetadataEnricher.Companion.shared.castNames(entry: meta)
-                        ) { model.store.dismissIptvVodDetail() }
-                    } else if !directors.isEmpty || !cast.isEmpty {
-                        Text((directors + cast).joined(separator: ", ")).foregroundStyle(.secondary)
+                    personChipsSection(directors: directors, cast: cast) {
+                        model.store.dismissIptvVodDetail()
                     }
 
                     let inWatchlist = model.store.isInVodWatchlist(
@@ -768,12 +807,18 @@ struct OnDemandView: View {
                                 )
                             }
                             .buttonStyle(.bordered)
-                            Button(model.loc("vod_download_btn")) {
+                            downloadButton(sourceId: detail.item.sourceId, itemId: detail.item.id) {
                                 _ = model.enqueueIptvVodDownload(item: detail.item, episode: nil)
                             }
                             .buttonStyle(.bordered)
                         }
                     } else {
+                        if st.iptvVod.isLoadingDetail {
+                            ProgressView()
+                        } else if detail.seasons.isEmpty {
+                            Text(st.iptvVod.errorMessage ?? model.loc("vod_no_items_found"))
+                            Button(model.loc("common_retry")) { model.store.openIptvVodDetail(item: detail.item) }
+                        }
                         let seasonNums = detail.seasons.keys.map { $0.intValue }.sorted()
                         ForEach(seasonNums, id: \.self) { seasonNum in
                             Text("\(model.loc("vod_season_label", Int64(seasonNum)))")
@@ -800,10 +845,8 @@ struct OnDemandView: View {
                                         }
                                         .padding(.vertical, 6)
                                     }
-                                    Button {
+                                    downloadButton(sourceId: detail.item.sourceId, itemId: ep.id) {
                                         _ = model.enqueueIptvVodDownload(item: detail.item, episode: ep)
-                                    } label: {
-                                        Image(systemName: "arrow.down.circle")
                                     }
                                     .buttonStyle(.bordered)
                                 }
@@ -832,13 +875,14 @@ struct OnDemandView: View {
         let kind: VodKind = (item.type.caseInsensitiveCompare("Series") == .orderedSame || item.type.caseInsensitiveCompare("Episode") == .orderedSame) ? .series : .movie
         let metaTitle = item.seriesName.isEmpty ? item.name : item.seriesName
         let metaYear = item.productionYear.map { "\($0)" } ?? ""
-        let meta = lookupTmdbMetadata(kind: kind, title: metaTitle, year: metaYear, state: st)
+        let meta = lookupTmdbMetadata(kind: kind, title: metaTitle, year: metaYear, metadata: st.tmdbMetadataByKey)
         let directors = meta.map { VodMetadataEnricher.Companion.shared.directorNames(entry: $0) } ?? []
         let cast = meta.map { VodMetadataEnricher.Companion.shared.castNames(entry: $0) } ?? []
 
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if let toast = model.toastState { Text(toast.message).accessibilityAddTraits(.isStaticText) }
                     Text(item.name).font(DialbirdTheme.font(22, weight: .bold))
 
                     if let meta {
@@ -912,10 +956,8 @@ struct OnDemandView: View {
                                     }
                                     .padding(.vertical, 6)
                                 }
-                                Button {
+                                downloadButton(sourceId: "jellyfin", itemId: ep.id) {
                                     model.enqueueJellyfinDownload(item: ep)
-                                } label: {
-                                    Image(systemName: "arrow.down.circle")
                                 }
                                 .buttonStyle(.bordered)
                             }
@@ -934,7 +976,7 @@ struct OnDemandView: View {
                                 )
                             }
                             .buttonStyle(.borderedProminent)
-                            Button(model.loc("vod_download_btn")) {
+                            downloadButton(sourceId: "jellyfin", itemId: item.id) {
                                 model.enqueueJellyfinDownload(item: item)
                             }
                             .buttonStyle(.bordered)

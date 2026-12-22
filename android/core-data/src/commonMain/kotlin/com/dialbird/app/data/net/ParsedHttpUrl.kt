@@ -2,6 +2,7 @@ package com.dialbird.app.data.net
 
 import io.ktor.http.decodeURLPart
 import io.ktor.http.decodeURLQueryComponent
+import io.ktor.http.encodeURLPath
 import io.ktor.http.encodeURLPathPart
 
 /**
@@ -533,7 +534,7 @@ class ParsedHttpUrl private constructor(
                 }
                 if (resolvedSegs.isEmpty()) resolvedSegs.add("")
                 resolvedSegs.map { seg ->
-                    if (seg.any { it.code < 0x20 || it == ' ' }) seg.encodeURLPathPart() else seg
+                    if (seg.any { it.code < 0x20 || it == ' ' }) seg.encodeURLPath(encodeSlash = true, encodeEncoded = false) else seg
                 }
             } else {
                 listOf("")

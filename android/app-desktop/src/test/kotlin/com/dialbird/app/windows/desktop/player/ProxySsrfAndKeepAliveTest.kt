@@ -42,6 +42,14 @@ import java.util.concurrent.atomic.AtomicReference
  *   and bounded LRU `derivedClients` eviction.
  */
 class ProxySsrfAndKeepAliveTest {
+    @Test
+    fun ambiguousPlaylistSignaturesAreNeverForwardedAsBinaryMedia() {
+        fun blocked(bytes: ByteArray) = ProxyManifestRewriter.hasAmbiguousPlaylistPrefix(bytes, bytes.decodeToString())
+        assertTrue(blocked("#EXTM3U".toByteArray(Charsets.UTF_16)))
+        assertTrue(blocked(" ".repeat(1024).toByteArray()))
+        assertTrue(blocked((" ".repeat(1021) + "#EX").toByteArray()))
+        assertFalse(blocked(ByteArray(1024) { 0x47 }))
+    }
 
     private class LoopbackUpstream(
         val handler: (path: String, socket: Socket) -> Unit,

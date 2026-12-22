@@ -306,11 +306,9 @@ internal object DialbirdAudioSinkWrapper {
         isTvDevice: Boolean,
         bluetoothAudioActive: Boolean = false,
         hasActiveAudioDspOrOffset: Boolean = hasTunnelingIncompatibleAudioProcessing(config),
-    ): Boolean {
-        if (isMultiView || bluetoothAudioActive || hasActiveAudioDspOrOffset) return false
-        if (config.tunneledPlayback) return true
-        return !isLiveContent && config.doviProfile7Mode != DoviProfile7Mode.PASS_RAW && isTvDevice
-    }
+        playbackSpeed: Float = 1f,
+    ): Boolean = config.tunneledPlayback && playbackSpeed == 1f &&
+        !isMultiView && !bluetoothAudioActive && !hasActiveAudioDspOrOffset
 
     fun buildAudioSink(
         effectiveAudioCapabilities: AudioCapabilities,

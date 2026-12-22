@@ -1412,13 +1412,16 @@ internal class BackupRestoreService(
                     val prevCastJf = store.castBridge.activeCastTarget as? ActivePlaybackTarget.JellyfinItemTarget
                     val prevLocalJf = store.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget
                     val prevJfTarget = prevCastJf ?: prevLocalJf
-                    val prevJfPosMs = if (prevCastJf != null) {
+                    val observedJfPosMs = if (prevCastJf != null) {
                         store.castBridge.castProgress.value.positionMs.coerceAtLeast(0L)
                     } else {
                         (if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs() else null)?.takeIf { it >= 0L }
                             ?: store.jellyfin.jellyfinBackgroundResumePosMs.takeIf { it > 0L }
                             ?: 0L
                     }
+                    val prevJfPosMs = prevJfTarget?.let {
+                        store.jellyfin.resolveSafeReportPositionMs(it.plan.playSessionId, observedJfPosMs)
+                    } ?: observedJfPosMs
                     val oldJfClient = store.jellyfin.swapClientForRestore()
                     store.castBridge.stopCastPlaybackIfMatches { it is ActivePlaybackTarget.JellyfinItemTarget }
                     if (store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen && store.activeTarget is ActivePlaybackTarget.JellyfinItemTarget) {

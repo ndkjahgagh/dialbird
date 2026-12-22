@@ -1206,11 +1206,9 @@ class JellyfinClient(
                 .jellyfinDirectPlayAudioCodecs(deviceCapabilities, ffmpegAudioAvailable)
                 .joinToString(",")
             val supportsDolbyVision = deviceCapabilities?.supportsDolbyVisionDisplay != false
-            val hdrVideoRangeTypes = if (supportsDolbyVision) {
-                "SDR|HDR10|HDR10Plus|HLG|DOVI|DOVIWithHDR10|DOVIWithHLG|DOVIWithSDR"
-            } else {
-                "SDR|HDR10|HDR10Plus|HLG"
-            }
+            val fallbackRanges = "SDR|HDR10|HDR10Plus|HLG|DOVIWithHDR10|DOVIWithHLG|DOVIWithSDR|" +
+                "DOVIWithHDR10Plus|DOVIWithELHDR10|DOVIWithELHDR10Plus"
+            val hdrVideoRangeTypes = if (supportsDolbyVision) "$fallbackRanges|DOVI" else fallbackRanges
             val transcodeVideoCodecs = MediaCodecProfilePolicy
                 .jellyfinTranscodeVideoCodecs(deviceCapabilities)
                 .joinToString(",")
@@ -1314,7 +1312,8 @@ class JellyfinClient(
                                         put("Context", "Streaming")
                                         put("Protocol", "hls")
                                         put("Container", "ts")
-                                        put("VideoCodec", transcodeVideoCodecs)
+                                        // Apple HLS requires fMP4 for HEVC. Keep this TS profile AVC-only there.
+                                put("VideoCodec", if (com.dialbird.app.data.appleHlsTranscoding) "h264" else transcodeVideoCodecs)
                                         put("AudioCodec", transcodeAudioCodecs)
                                         put("MaxAudioChannels", "6")
                                         put("CopyTimestamps", true)

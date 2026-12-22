@@ -79,7 +79,7 @@ internal class JellyfinLibraryDelegate(
         jellyfinBrowseJob?.cancel()
         val sessionGen = ctx.jellyfinSessionGen.get()
         val client = ctx.getOrCreateJellyfinClient()
-        ctx.ui.update { cur -> cur.copy(jellyfin = cur.jellyfin.copy(isLoadingHome = true, homeError = null, selectedViewId = null)) }
+        ctx.ui.update { cur -> cur.copy(jellyfin = cur.jellyfin.copy(isLoadingHome = true, homeError = null)) }
         val job = ctx.scope.launch {
             try {
                 val res = withContext(ctx.ioDispatcher) {
@@ -130,12 +130,14 @@ internal class JellyfinLibraryDelegate(
                                 isLoadingHome = false,
                                 homeError = null,
                                 views = allowedViews,
+                                selectedViewId = cur.jellyfin.selectedViewId?.takeIf { id -> allowedViews.any { it.id == id } },
                                 resumeItems = feed.resumeItems.filter(allowHomeItem),
                                 nextUpItems = feed.nextUpItems.filter(allowHomeItem),
                                 latestItems = feed.latestItems.filter(allowHomeItem),
                             ),
                         )
                     }
+                    ctx.ui.value.jellyfin.selectedViewId?.let(::selectJellyfinView)
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
                     ctx.ui.update { cur ->
@@ -697,6 +699,7 @@ internal class JellyfinLibraryDelegate(
                     }
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
+                    ctx.showToast(ctx.scrubErrorMessage(err.message, VmStringKey.JELLYFIN_ERR_LOAD_FAILED))
                     ctx.ui.update { cur -> cur.copy(jellyfin = cur.jellyfin.copy(isLoadingDetail = false)) }
                 }
             } finally {
@@ -724,7 +727,7 @@ internal class JellyfinLibraryDelegate(
         val client = ctx.getOrCreateJellyfinClient()
         val job = ctx.scope.launch {
             try {
-                val eps = withContext(ctx.ioDispatcher) {
+                val episodeResult = withContext(ctx.ioDispatcher) {
                     runSuspendCatching {
                         val cfg = ctx.secretStore.getJellyfinConfig()
                         SyncRequests.run {
@@ -732,7 +735,7 @@ internal class JellyfinLibraryDelegate(
                                 if (ep.libraryViewName.isBlank() && resolvedViewName.isNotBlank()) ep.copy(libraryViewName = resolvedViewName) else ep
                             }
                         }
-                    }.getOrDefault(emptyList())
+                    }
                 }
                 val postSeasonSt = ctx.ui.value
                 if (detailLoadGen.get() != loadGen ||
@@ -740,6 +743,13 @@ internal class JellyfinLibraryDelegate(
                     !postSeasonSt.jellyfin.isConfigured ||
                     !ctx.allowsViewOrItem(resolvedViewName, postSeasonSt, series.officialRating)
                 ) {
+                    return@launch
+                }
+                val eps = episodeResult.getOrElse { failure ->
+                    ctx.ui.update { cur -> cur.copy(jellyfin = cur.jellyfin.copy(
+                        selectedSeasonId = st.jellyfin.selectedSeasonId, isLoadingDetail = false,
+                    )) }
+                    ctx.showToast(ctx.scrubErrorMessage(failure.message, VmStringKey.JELLYFIN_ERR_LOAD_FAILED))
                     return@launch
                 }
                 val filteredEps = eps.mapNotNull { ep ->

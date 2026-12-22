@@ -134,6 +134,9 @@ fun FavoritesScreen(
     val orderedFavoriteIds = remember(favoriteChannels) { favoriteChannels.map { it.channelId } }
 
     var reorderMode by remember { mutableStateOf(false) }
+    LaunchedEffect(favoriteChannels.size, state.isMutationRestricted) {
+        if (state.isMutationRestricted || favoriteChannels.size < 2) reorderMode = false
+    }
     var reorderFocusTarget by remember { mutableStateOf<ReorderFocusTarget?>(null) }
     val reorderFocusRequester = remember { FocusRequester() }
     var contextChannel by remember(state.activeProfile.id) { mutableStateOf<ChannelEntity?>(null) }
@@ -333,7 +336,7 @@ fun FavoritesScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (favoriteChannels.size > 1) {
+                    if (!state.isMutationRestricted && favoriteChannels.size > 1) {
                         DialbirdActionPill(
                             label = stringResource(if (reorderMode) Res.string.common_done else Res.string.browse_reorder),
                             selected = reorderMode,
@@ -381,6 +384,13 @@ fun FavoritesScreen(
                         )
                     }
                 }
+            } else if (favoriteChannels.isEmpty() && allFavorites.isNotEmpty()) {
+                DialbirdInfoCard(
+                    title = stringResource(Res.string.favorites_hidden_count, allFavorites.size),
+                    body = stringResource(Res.string.guide_offline_hidden, allFavorites.size),
+                    actionLabel = stringResource(Res.string.common_show),
+                    onAction = { viewModel.setShowUnhealthyFeeds(true) },
+                )
             } else if (favoriteChannels.isEmpty()) {
                 DialbirdInfoCard(
                     title = stringResource(Res.string.guide_no_favorites_title),

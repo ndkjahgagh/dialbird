@@ -1162,42 +1162,43 @@ internal fun TrackSelectionDialog(
         maxWidth = 500.dp,
         initialFocusRequester = firstFocus,
     ) {
-        if (mode == TrackPickerMode.CAPTIONS) {
-            val noneSelected = uniqueTracks.none { it.isSelected }
-            DialbirdDoubleRingCard(
-                modifier = Modifier.fillMaxWidth().focusRequester(firstFocus),
-                onClick = { onSelect(null) },
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        stringResource(Res.string.player_captions_off_disable),
-                        color = DialbirdWhite,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    if (noneSelected) DialbirdMetadataTag(stringResource(Res.string.common_active), DialbirdLiveGreen)
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (mode == TrackPickerMode.CAPTIONS) {
+                item(key = "caption_off") {
+                    val noneSelected = uniqueTracks.none { it.isSelected }
+                    DialbirdDoubleRingCard(
+                        modifier = Modifier.fillMaxWidth().focusRequester(firstFocus),
+                        onClick = { onSelect(null) },
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                stringResource(Res.string.player_captions_off_disable),
+                                color = DialbirdWhite,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (noneSelected) DialbirdMetadataTag(stringResource(Res.string.common_active), DialbirdLiveGreen)
+                        }
+                    }
                 }
+                item(key = "find_subtitles") { findSubtitles() }
             }
-            findSubtitles()
-        }
-        if (uniqueTracks.isEmpty()) {
-            Text(
-                text = stringResource(if (mode == TrackPickerMode.AUDIO) Res.string.player_only_default_audio else Res.string.player_no_subtitles),
-                color = DialbirdTextMuted,
-                fontSize = 13.sp,
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 240.dp)
-                    .weight(1f, fill = false),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
+            if (uniqueTracks.isEmpty()) {
+                item(key = "empty") {
+                    Text(
+                        text = stringResource(if (mode == TrackPickerMode.AUDIO) Res.string.player_only_default_audio else Res.string.player_no_subtitles),
+                        color = DialbirdTextMuted,
+                        fontSize = 13.sp,
+                    )
+                }
+            } else {
                 itemsIndexed(uniqueTracks, key = { _, t -> mediaTrackStableKey(t) }, contentType = { _, _ -> "track_opt" }) { idx, opt ->
                     DialbirdDoubleRingCard(
                         modifier = Modifier.fillMaxWidth().let {
@@ -1232,56 +1233,59 @@ internal fun TrackSelectionDialog(
                     }
                 }
             }
-        }
-
-        // Inline 2-click Audio Sync / Subtitle Delay controls directly inside the track picker.
-        Spacer(Modifier.height(6.dp))
-        if (mode == TrackPickerMode.AUDIO) {
-            Text(
-                text = stringResource(Res.string.player_audio_sync_inline_title, formatSignedMsLabel(displayedAudioOffsetMs)),
-                color = DialbirdTextMuted,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            PlayerAudioSyncScopeHeader(
-                syncState = audioSyncState,
-                onSelectScope = onSelectAudioSyncScope,
-            )
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                PLAYER_AUDIO_INLINE_DELTAS.forEach { delta ->
-                    val lbl = if (delta == 0) {
-                        stringResource(Res.string.common_reset)
+            item(key = "track_sync") {
+                androidx.compose.foundation.layout.Column {
+                    // Inline 2-click Audio Sync / Subtitle Delay controls directly inside the track picker.
+                    Spacer(Modifier.height(6.dp))
+                    if (mode == TrackPickerMode.AUDIO) {
+                        Text(
+                            text = stringResource(Res.string.player_audio_sync_inline_title, formatSignedMsLabel(displayedAudioOffsetMs)),
+                            color = DialbirdTextMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        PlayerAudioSyncScopeHeader(
+                            syncState = audioSyncState,
+                            onSelectScope = onSelectAudioSyncScope,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            PLAYER_AUDIO_INLINE_DELTAS.forEach { delta ->
+                                val lbl = if (delta == 0) {
+                                    stringResource(Res.string.common_reset)
+                                } else {
+                                    formatSignedMsLabel(delta)
+                                }
+                                DialbirdActionPill(
+                                    label = lbl,
+                                    selected = delta == 0 && displayedAudioOffsetMs == 0,
+                                    accentTint = DialbirdGold,
+                                    focusRequester = if (audioEmptyFocusFallback && delta == 0) firstFocus else null,
+                                    onClick = {
+                                        val next = if (delta == 0) 0 else (displayedAudioOffsetMs + delta).coerceIn(-1000, 1000)
+                                        onAdjustAudioSync(next)
+                                    },
+                                )
+                            }
+                        }
                     } else {
-                        formatSignedMsLabel(delta)
+                        Text(
+                            text = stringResource(Res.string.player_subtitle_delay_inline_title, formatSignedMsLabel(captionOffsetMs)),
+                            color = DialbirdTextMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        SubtitleSyncControls(
+                            offsetMs = captionOffsetMs,
+                            onAdjustOffset = onAdjustCaptionOffset,
+                            resetAccentTint = DialbirdGold,
+                            onOpenEdgeSyncBar = onOpenEdgeSyncBar,
+                        )
                     }
-                    DialbirdActionPill(
-                        label = lbl,
-                        selected = delta == 0 && displayedAudioOffsetMs == 0,
-                        accentTint = DialbirdGold,
-                        focusRequester = if (audioEmptyFocusFallback && delta == 0) firstFocus else null,
-                        onClick = {
-                            val next = if (delta == 0) 0 else (displayedAudioOffsetMs + delta).coerceIn(-1000, 1000)
-                            onAdjustAudioSync(next)
-                        },
-                    )
                 }
             }
-        } else {
-            Text(
-                text = stringResource(Res.string.player_subtitle_delay_inline_title, formatSignedMsLabel(captionOffsetMs)),
-                color = DialbirdTextMuted,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            SubtitleSyncControls(
-                offsetMs = captionOffsetMs,
-                onAdjustOffset = onAdjustCaptionOffset,
-                resetAccentTint = DialbirdGold,
-                onOpenEdgeSyncBar = onOpenEdgeSyncBar,
-            )
         }
     }
 }
@@ -1327,7 +1331,10 @@ internal fun EpisodeSwitcherDialog(
                 }
             }
         }
+        val currentIndex = uniqueEpisodes.indexOfFirst { it.isCurrent }.coerceAtLeast(0)
+        val episodeList = androidx.compose.foundation.lazy.rememberLazyListState(initialFirstVisibleItemIndex = currentIndex)
         LazyColumn(
+            state = episodeList,
             modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1343,7 +1350,7 @@ internal fun EpisodeSwitcherDialog(
                 }
                 DialbirdDoubleRingCard(
                     modifier = Modifier.fillMaxWidth().let {
-                        if (idx == 0) it.focusRequester(firstFocus) else it
+                        if (idx == currentIndex) it.focusRequester(firstFocus) else it
                     },
                     onClick = { onSelectEpisode(ep) },
                 ) {

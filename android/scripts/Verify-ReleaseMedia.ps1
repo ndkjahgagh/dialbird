@@ -99,6 +99,7 @@ function Test-ReleaseArchiveMedia {
         ".apk"  = "assets/licenses"
         ".aab"  = "base/assets/licenses"
         ".msix" = "licenses"
+        ".zip"  = "DialbirdDesktop/licenses"
     }
     $expectedLocales = @(
         "values",
@@ -447,7 +448,7 @@ function Test-ReleaseArchiveMedia {
             throw "${pkgPath}: no native entries scanned"
         }
         if ($licDir) {
-            if ($state.ComposeCount -le 0 -or $state.OtherResCount -le 0) {
+            if ($state.ComposeCount -le 0 -or ($pkgExt -ne ".zip" -and $state.OtherResCount -le 0)) {
                 throw "${pkgPath}: release resources missing (compose=$($state.ComposeCount), other=$($state.OtherResCount))"
             }
             $actualLocales = @($state.Locales | Sort-Object)

@@ -126,7 +126,11 @@ internal class CompanionScheduleHandler(
         } else {
             val effectiveRoots = precomputedRoots ?: WindowsRecordingStorage.computeStorageRootPaths(paths, prefs)
             val localParts = WindowsRecordingStorage.localPlayablePartCount(rec, paths, effectiveRoots)
-            val smbPart = if (!rec.smbRelativePath.isNullOrBlank()) 1 else 0
+            val smbPart = if (localParts > 0 && !rec.smbRelativePath.isNullOrBlank() &&
+                WindowsRecordingStorage.leadingNasPartRelativePath(
+                    rec, WindowsRecordingStorage.resolveLocalPlayableFiles(rec, paths, effectiveRoots), creds.getSmbDvrConfig(),
+                ) != null
+            ) 1 else 0
             (localParts + smbPart).coerceAtLeast(1)
         }
         return CompanionRecordingDto(
@@ -436,13 +440,14 @@ internal class CompanionScheduleHandler(
                     }
                 }
             }
-        } catch (_: Throwable) {
+        } catch (failure: Throwable) {
+            if (failure is VirtualMachineError) throw failure
+            System.err.println("Companion scheduling failure: " + WindowsDvrExecutor.redactUrlAndSecrets(failure.toString()))
             CompanionHttpCodec.writeErrorJson(
                 json,
                 output,
                 500,
                 "Failed to schedule recording safely",
-                DvrScheduleErrorReason.OS_SCHEDULER_FAILED,
             )
             return
         }
@@ -564,7 +569,7 @@ internal class CompanionScheduleHandler(
                 for (trim in body.trims) {
                     val target = dao.find(trim.recordingId)
                         ?: failTx(ScheduleOutcome.Conflict("Cannot trim recording ${trim.recordingId} (not found)"))
-                    if (!access.allowsRecording(target)) {
+                    if (access.mutationRestricted || !access.allowsRecording(target)) {
                         failTx(ScheduleOutcome.Error(403, "Scheduling access denied"))
                     }
                     if (target.status != Recording.SCHEDULED) {
@@ -623,7 +628,9 @@ internal class CompanionScheduleHandler(
                     effectiveStartMs >= byId.startMs &&
                     effectiveEndMs <= byId.endMs
                 ) {
-                    if (!access.allowsRecording(byId)) {
+                    if (!access.allowsRecording(byId) || (access.mutationRestricted &&
+                        (effectiveStartMs != byId.startMs || effectiveEndMs != byId.endMs ||
+                            effectivePreMin != byId.prePaddingMinutes || clampedPost != byId.postPaddingMinutes))) {
                         failTx(ScheduleOutcome.Error(403, "Scheduling access denied"))
                     }
                     if (validatedFallback == null && byId.startMs == effectiveStartMs && byId.endMs == effectiveEndMs &&
@@ -1198,7 +1205,7 @@ internal class CompanionScheduleHandler(
         id: String,
         output: OutputStream,
     ): Boolean {
-        WindowsDvrExecutor.stopCaptureById(id)
+        WindowsDvrExecutor.stopCaptureById(id, WindowsDvrExecutor.CaptureStopReason.USER_STOP)
         // Signal out-of-process capture watcher without prematurely downgrading ACTIVE -> PARTIAL.
         runBlocking {
             dao.transitionWithCode(
@@ -1373,7 +1380,7 @@ internal class CompanionScheduleHandler(
                 return
             }
             if (!shared && existing.status == Recording.ACTIVE) {
-                WindowsDvrExecutor.stopCaptureById(id)
+                WindowsDvrExecutor.stopCaptureById(id, WindowsDvrExecutor.CaptureStopReason.USER_STOP)
                 runBlocking {
                     dao.transitionWithCode(
                         id = id,

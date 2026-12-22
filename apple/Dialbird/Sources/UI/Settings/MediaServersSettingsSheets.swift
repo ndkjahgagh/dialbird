@@ -2,6 +2,7 @@ import SwiftUI
 import DialbirdCore
 
 struct JellyfinAuthSheet: View {
+    @State private var confirmDisconnect = false
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var serverUrl = ""
@@ -15,12 +16,11 @@ struct JellyfinAuthSheet: View {
                 if jf.isConfigured {
                     Text("\(jf.serverName) · \(jf.username)")
                     Button(model.loc("settings_jellyfin_disconnect_btn"), role: .destructive) {
-                        model.store.disconnectJellyfin()
-                        dismiss()
+                        confirmDisconnect = true
                     }
                 } else {
-                    TextField("http://jellyfin.local:8096", text: $serverUrl).autocorrectionDisabled()
-                    TextField(model.loc("source_field_username"), text: $username).autocorrectionDisabled()
+                    TextField("http://jellyfin.local:8096", text: $serverUrl).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    TextField(model.loc("source_field_username"), text: $username).textInputAutocapitalization(.never).autocorrectionDisabled()
                     SecureField(model.loc("source_field_password"), text: $password)
                     Button(model.loc("settings_jellyfin_get_code_btn")) {
                         model.store.startJellyfinQuickConnect(rawServerUrl: serverUrl)
@@ -38,6 +38,14 @@ struct JellyfinAuthSheet: View {
                 }
             }
             .navigationTitle(model.loc("jellyfin_label"))
+            .alert(model.loc("settings_jellyfin_disconnect_title"), isPresented: $confirmDisconnect) {
+                Button(model.loc("settings_jellyfin_disconnect_btn"), role: .destructive) {
+                    guard !model.uiState.isMutationRestricted else { return }
+                    model.store.disconnectJellyfin()
+                    dismiss()
+                }
+                Button(model.loc("common_cancel"), role: .cancel) {}
+            } message: { Text(model.loc("settings_jellyfin_disconnect_body")) }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_close")) { dismiss() }
@@ -94,6 +102,7 @@ struct TmdbSettingsSheet: View {
 
 
 struct PlexAuthSettingsSheet: View {
+    @State private var confirmDisconnect = false
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
@@ -109,7 +118,7 @@ struct PlexAuthSettingsSheet: View {
                             }
                             .buttonStyle(.borderedProminent)
                             Button(model.loc("settings_plex_disconnect_btn"), role: .destructive) {
-                                model.disconnectPlex()
+                                confirmDisconnect = true
                             }
                             .buttonStyle(.bordered)
                         }
@@ -118,6 +127,13 @@ struct PlexAuthSettingsSheet: View {
                 .padding(20)
             }
             .navigationTitle(model.loc("settings_plex_sign_in_btn"))
+            .alert(model.loc("settings_plex_disconnect_title"), isPresented: $confirmDisconnect) {
+                Button(model.loc("settings_plex_disconnect_btn"), role: .destructive) {
+                    guard !model.uiState.isMutationRestricted else { return }
+                    model.disconnectPlex()
+                }
+                Button(model.loc("common_cancel"), role: .cancel) {}
+            } message: { Text(model.loc("settings_plex_disconnect_body")) }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_close")) { dismiss() }
@@ -139,6 +155,7 @@ struct PlexSmbSettingsSheet: View {
     @State private var domain = ""
     @State private var allowUnencrypted = false
     @State private var newPrefix = ""
+    @State private var pendingRemoval: (key: String, path: String)?
     @State private var newShare = ""
     @State private var newSubdir = ""
     @State private var testResultMessage = ""
@@ -151,10 +168,10 @@ struct PlexSmbSettingsSheet: View {
             Form {
                 Section(model.loc("settings_plex_smb_title")) {
                     Toggle(model.loc("settings_plex_smb_allow_direct_title"), isOn: $allowDirect)
-                    TextField(model.loc("settings_plex_smb_host_label"), text: $hostOverride)
-                    TextField(model.loc("settings_plex_smb_username_label"), text: $username)
+                    TextField(model.loc("settings_plex_smb_host_label"), text: $hostOverride).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    TextField(model.loc("settings_plex_smb_username_label"), text: $username).textInputAutocapitalization(.never).autocorrectionDisabled()
                     SecureField(model.loc("settings_plex_smb_password_label"), text: $password)
-                    TextField(model.loc("settings_plex_smb_domain_label"), text: $domain)
+                    TextField(model.loc("settings_plex_smb_domain_label"), text: $domain).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Toggle(model.loc("settings_plex_smb_fallback_title"), isOn: $allowUnencrypted)
                 }
 
@@ -172,16 +189,18 @@ struct PlexSmbSettingsSheet: View {
                             Spacer()
                             Button(role: .destructive) {
                                 let key = mapping.id.isEmpty ? mapping.serverPathPrefix : mapping.id
-                                model.removePlexSmbMapping(key)
+                                pendingRemoval = (key, mapping.serverPathPrefix)
                             } label: {
                                 Image(systemName: "trash")
                             }
+                            .buttonStyle(.bordered)
+                            .accessibilityLabel(model.loc("common_delete"))
                         }
                     }
 
-                    TextField(model.loc("settings_plex_smb_prefix_label"), text: $newPrefix)
-                    TextField(model.loc("settings_plex_smb_share_label"), text: $newShare)
-                    TextField(model.loc("settings_plex_smb_subdir_label"), text: $newSubdir)
+                    TextField(model.loc("settings_plex_smb_prefix_label"), text: $newPrefix).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    TextField(model.loc("settings_plex_smb_share_label"), text: $newShare).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    TextField(model.loc("settings_plex_smb_subdir_label"), text: $newSubdir).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Button(model.loc("settings_plex_smb_add_mapping_btn")) {
                         let cleanPrefix = newPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
                         let cleanShare = newShare.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -228,6 +247,15 @@ struct PlexSmbSettingsSheet: View {
                 }
             }
             .navigationTitle(model.loc("settings_plex_smb_title"))
+            .alert(model.loc("common_delete"), isPresented: Binding(
+                get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
+            ), presenting: pendingRemoval) { pending in
+                Button(model.loc("common_delete"), role: .destructive) {
+                    guard !model.uiState.isMutationRestricted else { return }
+                    model.removePlexSmbMapping(pending.key)
+                }
+                Button(model.loc("common_cancel"), role: .cancel) {}
+            } message: { pending in Text(pending.path) }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_close")) { dismiss() }
@@ -290,7 +318,13 @@ struct PlexSmbSettingsSheet: View {
             }.value
             isTesting = false
             testSucceeded = res.ok
-            testResultMessage = res.detail
+            if res.ok {
+                testResultMessage = model.loc("apple_smb_reachable", shareToTest)
+            } else {
+                let key = res.errorCode?.lowercased() ?? "smb_err_generic"
+                testResultMessage = model.loc(key == "non_lan_host" ? "settings_dvr_smb_err_non_lan" : key,
+                                              fallback: model.loc("smb_err_generic"))
+            }
         }
     }
 }

@@ -6,6 +6,7 @@ actual open class StreamUrlResolverPlatformBase
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 actual open class StreamUrlResolverBase : StreamUrlResolverPlatformBase() {
     internal actual fun resolveStalkerBlocking(
+        cacheKey: String,
         secrets: SourceSecrets,
         userAgent: String,
         command: String,

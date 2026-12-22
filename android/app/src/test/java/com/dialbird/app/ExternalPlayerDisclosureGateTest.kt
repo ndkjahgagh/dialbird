@@ -25,6 +25,24 @@ class ExternalPlayerDisclosureGateTest {
     fun launchIsRefusedUntilDisclosureAcknowledged() {
         assertEquals(ExternalPlayerLauncher.Result.DISCLOSURE_REQUIRED, ExternalPlayerLauncher.disclosureGate(acknowledged = false))
         assertNull(ExternalPlayerLauncher.disclosureGate(acknowledged = true))
+        val prefs = com.dialbird.app.testing.InMemorySharedPreferences()
+        var launched = false
+        val host = object : Activity(), ExternalPlayerLauncher.ExternalPlayerResultHost {
+            override fun getApplicationContext(): android.content.Context = this
+            override fun getSharedPreferences(name: String, mode: Int): android.content.SharedPreferences = prefs
+            override fun startActivity(intent: android.content.Intent) { launched = true }
+            override fun launchExternalPlayerForResult(intent: android.content.Intent): Boolean {
+                launched = true
+                return true
+            }
+        }
+        val result = ExternalPlayerLauncher.launchExternalPlayer(
+            host,
+            ResolvedPlaybackRequest(url = "https://media.example.invalid/stream.ts", userAgent = "Dialbird"),
+            title = "Fixture",
+        )
+        assertEquals(ExternalPlayerLauncher.Result.DISCLOSURE_REQUIRED, result)
+        assertFalse(launched)
     }
 
     @Test

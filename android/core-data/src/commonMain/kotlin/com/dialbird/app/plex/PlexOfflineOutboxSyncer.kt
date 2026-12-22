@@ -81,18 +81,15 @@ object PlexOfflineOutboxSyncer {
         var flushedCount = 0
         for ((groupMembers, entry) in roundRobin) {
             if (!shouldContinue()) break
-            val checkNow = nowEpochMs()
-            val expiredByAge = entry.updatedAtEpochMs > 0L && (checkNow - entry.updatedAtEpochMs) >= MAX_TRANSIENT_AGE_MS
-            if (groupMembers.all { it.retryCount >= MAX_RETRY_ATTEMPTS } || expiredByAge) {
+            if (groupMembers.all { it.retryCount >= MAX_RETRY_ATTEMPTS }) {
                 for (member in groupMembers) {
                     runSuspendCatching {
-                        dao.markSyncedIfRevisionMatches(
+                        dao.abandonIfRevisionMatches(
                             profileId = member.profileId,
                             plexUserUuid = member.plexUserUuid,
                             serverMachineId = member.serverMachineId,
                             ratingKey = member.ratingKey,
                             expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                            syncedAtEpochMs = checkNow,
                         )
                     }
                 }
@@ -152,7 +149,11 @@ object PlexOfflineOutboxSyncer {
                 val serverWatched = existingServer.isWatched
                 val serverHasNewerPartialProgress = !entry.markedWatched &&
                     !serverWatched &&
-                    existingServer.viewOffsetMs > entry.positionMs
+                    if (existingServer.lastViewedAt > 0L) {
+                        existingServer.lastViewedAt >= entry.updatedAtEpochMs / 1000L
+                    } else {
+                        existingServer.viewOffsetMs > entry.positionMs
+                    }
                 // Conflict-safe: never clear an existing watched state or overwrite newer server progress.
                 if ((!entry.markedWatched && serverWatched) || serverHasNewerPartialProgress) {
                     val syncedAt = nowEpochMs()
@@ -242,13 +243,12 @@ object PlexOfflineOutboxSyncer {
                                     lastError = errMsg,
                                 )
                                 if (member.retryCount + 1 >= MAX_RETRY_ATTEMPTS) {
-                                    dao.markSyncedIfRevisionMatches(
+                                    dao.abandonIfRevisionMatches(
                                         profileId = member.profileId,
                                         plexUserUuid = member.plexUserUuid,
                                         serverMachineId = member.serverMachineId,
                                         ratingKey = member.ratingKey,
                                         expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                                        syncedAtEpochMs = now,
                                     )
                                 }
                             }
@@ -261,13 +261,12 @@ object PlexOfflineOutboxSyncer {
                         if (entry.updatedAtEpochMs > 0L && (now - entry.updatedAtEpochMs) >= MAX_TRANSIENT_AGE_MS) {
                             for (member in groupMembers) {
                                 runSuspendCatching {
-                                    dao.markSyncedIfRevisionMatches(
+                                    dao.abandonIfRevisionMatches(
                                         profileId = member.profileId,
                                         plexUserUuid = member.plexUserUuid,
                                         serverMachineId = member.serverMachineId,
                                         ratingKey = member.ratingKey,
                                         expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                                        syncedAtEpochMs = now,
                                     )
                                 }
                             }

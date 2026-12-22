@@ -190,6 +190,7 @@ interface StorePlatformHost {
      */
     fun hasRecordedLocalDocumentChoice(uriString: String): Boolean = false
     suspend fun reconcileAlarmsAndRecordings() {}
+    suspend fun reconcileReminderAlarms() {}
     fun hydrateStrictHttpsPref(): Boolean = false
     fun syncStrictHttpsPref(enabled: Boolean) {}
     fun clearLiveTimeshiftCache() {}

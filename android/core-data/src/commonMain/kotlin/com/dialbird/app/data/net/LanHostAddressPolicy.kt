@@ -91,7 +91,9 @@ object LanHostAddressPolicy {
             return DialbirdIpUtils.isAllowedLanAddressBytes(bytes)
         }
         if (!HOSTNAME_RE.matches(normalized)) return false
-        val isLocalMdns = normalized.endsWith(".local") && normalized.length > ".local".length
+        val isLocalMdns = listOf(".local", ".lan", ".home.arpa", ".internal").any {
+            normalized.endsWith(it) && normalized.length > it.length
+        }
         val isSingleLabelLan = '.' !in normalized && normalized.any { it in 'a'..'z' }
         return isLocalMdns || isSingleLabelLan
     }

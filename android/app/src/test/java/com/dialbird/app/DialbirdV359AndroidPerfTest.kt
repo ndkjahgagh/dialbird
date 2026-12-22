@@ -450,7 +450,9 @@ class DialbirdV359AndroidPerfTest {
                 holderReleased = false,
                 executorDisposed = false,
                 existingKey = keyA,
-                candidateKey = keyB.copy(audioSpdif = "ac3,eac3"),
+                candidateKey = MpvOptionsBuilder.buildStructuralReuseKey(
+                    optsB + ("audio-spdif" to "ac3,eac3"), keyB.doviProfile7Mode, true, false, true, DeviceMemoryTier.HIGH,
+                ),
                 existingActiveVo = "gpu-next",
                 candidateVo = "gpu-next",
                 existingDecoderMode = VideoDecoderMode.HARDWARE,
@@ -528,10 +530,13 @@ class DialbirdV359AndroidPerfTest {
             ),
         )
         // Switching to VOD or disabling hardware decode invalidates the key.
-        assertFalse(keyA == keyA.copy(isLive = false))
-        assertFalse(keyA == keyA.copy(hwdec = "no"))
-        assertFalse(keyA == keyA.copy(doviProfile7Mode = DoviProfile7Mode.FORCE_HDR10))
-        assertFalse(keyA == keyA.copy(ao = "audiotrack"))
+        fun variant(options: Map<String, String> = optsA, live: Boolean = true, mode: DoviProfile7Mode = keyA.doviProfile7Mode) =
+            MpvOptionsBuilder.buildStructuralReuseKey(options, mode, live, false, true, DeviceMemoryTier.HIGH)
+        assertFalse(keyA == variant(live = false))
+        assertFalse(keyA == variant(optsA + ("hwdec" to "no")))
+        assertFalse(keyA == variant(mode = DoviProfile7Mode.FORCE_HDR10))
+        val otherAudio = if (optsA["ao"] == "audiotrack") "audiotrack,opensles" else "audiotrack"
+        assertFalse(keyA == variant(optsA + ("ao" to otherAudio)))
     }
 
     // -------------------------------------------------------------------------
@@ -539,7 +544,7 @@ class DialbirdV359AndroidPerfTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun androidCaBundleExporter_skipsAndroidCaStoreWhenApexLoadedAndReusesFingerprintAcrossRestarts() = runBlocking {
+    fun androidCaBundleExporter_checksStoreBeforeReusingDirectoryFallback() = runBlocking {
         AndroidCaBundleExporter.clearProcessCacheForTest()
         try {
             val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
@@ -570,7 +575,7 @@ class DialbirdV359AndroidPerfTest {
             assertEquals(1, exporter1.exportAttempts)
             assertTrue(res1.usedApexConscrypt)
             assertFalse(res1.usedAndroidCaStore)
-            assertEquals("AndroidCAStore must be skipped when APEX certs load", 0, ksLoads.get())
+            assertEquals("Check AndroidCAStore before directory fallback", 1, ksLoads.get())
 
             // Simulate process restart: clear in-memory cache and construct a fresh exporter.
             AndroidCaBundleExporter.clearProcessCacheForTest()
@@ -584,7 +589,7 @@ class DialbirdV359AndroidPerfTest {
             assertEquals("Disk fingerprint cache must skip re-export on restart", 0, exporter2.exportAttempts)
             assertEquals(1, res2.certificateCount)
             assertTrue(res2.usedApexConscrypt)
-            assertEquals(0, ksLoads.get())
+            assertEquals(2, ksLoads.get())
 
             // Mutate APEX directory -> fingerprint must invalidate and re-export.
             File(apexDir, "0002.0").writeText(
@@ -600,7 +605,7 @@ class DialbirdV359AndroidPerfTest {
             val res3 = exporter3.ensureCaBundlePem() as AndroidCaBundleExporter.CaBundleResult.Success
             assertEquals(1, exporter3.exportAttempts)
             assertEquals(2, res3.certificateCount)
-            assertEquals(0, ksLoads.get())
+            assertEquals(3, ksLoads.get())
         } finally {
             AndroidCaBundleExporter.clearProcessCacheForTest()
         }

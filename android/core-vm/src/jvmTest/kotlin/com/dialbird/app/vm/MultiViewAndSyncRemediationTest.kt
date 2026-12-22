@@ -914,7 +914,12 @@ class MultiViewAndSyncRemediationTest {
     }
 
     @Test
-    fun sportsRecomputePostDisableGuardSuppressesStalePublishAndSynchronizesBootstrap(): Unit = runBlocking {
+    fun sportsRecomputePostDisableGuardSuppressesStalePublishAndSynchronizesBootstrap() = exerciseSportsDisable(true)
+
+    @Test
+    fun sportsRecomputeRechecksModuleEvenWithoutCancellation() = exerciseSportsDisable(false)
+
+    private fun exerciseSportsDisable(cancelWork: Boolean): Unit = runBlocking {
         val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "sports-guard-main") }
         val ioExec = Executors.newFixedThreadPool(2) { r -> Thread(r, "sports-guard-io") }
         val mainDispatcher = mainExec.asCoroutineDispatcher()
@@ -924,6 +929,7 @@ class MultiViewAndSyncRemediationTest {
             val epgEntered = CompletableDeferred<Unit>()
             val epgRelease = CompletableDeferred<Unit>()
             val epgExited = CompletableDeferred<Unit>()
+            val matchJob = CompletableDeferred<Job>()
             var tvHomeSyncs = 0
             val host = object : SportsHost {
                 override fun isHostForeground() = true
@@ -934,6 +940,7 @@ class MultiViewAndSyncRemediationTest {
                     windowEndSec: Long,
                 ): Map<String, List<EpgProgramEntity>> {
                     try {
+                        matchJob.complete(checkNotNull(kotlinx.coroutines.currentCoroutineContext()[Job]))
                         epgEntered.complete(Unit)
                         epgRelease.await()
                         return emptyMap()
@@ -996,10 +1003,13 @@ class MultiViewAndSyncRemediationTest {
             // Disable Sports module while recomputeMatchedSports is awaiting EPG query.
             withContext(mainDispatcher) {
                 ui.update { it.copy(enabledModules = EnabledAppModules(iptvLive = true, sportsHub = false)) }
-                c.shutdownForModuleDisabled()
+                if (cancelWork) c.shutdownForModuleDisabled()
             }
             epgRelease.complete(Unit)
-            kotlinx.coroutines.withTimeout(10_000L) { epgExited.await() }
+            kotlinx.coroutines.withTimeout(10_000L) {
+                epgExited.await()
+                matchJob.await().join()
+            }
 
             // Flush main dispatcher to verify no stale publish occurred.
             withContext(mainDispatcher) { Unit }

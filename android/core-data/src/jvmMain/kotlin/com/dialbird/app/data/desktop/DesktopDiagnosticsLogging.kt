@@ -367,6 +367,7 @@ internal class StderrLineTee(
     private val onLine: (String) -> Unit,
 ) : OutputStream() {
     private val buffer = java.io.ByteArrayOutputStream(256)
+    private var omitUnboundedTail = false
     private val inSink = ThreadLocal.withInitial { false }
 
     @Synchronized
@@ -404,7 +405,7 @@ internal class StderrLineTee(
 
     @Synchronized
     internal fun flushPendingOnClose() {
-        if (buffer.size() > 0) {
+        if (buffer.size() > 0 || omitUnboundedTail) {
             emitLine(terminated = false)
         }
         runCatching { original.flush() }
@@ -413,12 +414,14 @@ internal class StderrLineTee(
     private fun emitOversizedChunk() {
         val raw = buffer.toByteArray()
         buffer.reset()
+        if (omitUnboundedTail) return
         val splitIndex = findSafeSplitIndex(raw)
         if (splitIndex in 1 until raw.size) {
             emitBytes(raw, 0, splitIndex, terminated = false)
             buffer.write(raw, splitIndex, raw.size - splitIndex)
         } else {
-            emitBytes(raw, 0, raw.size, terminated = false)
+            // Without a token boundary even an apparently safe suffix may be part of a credential.
+            omitUnboundedTail = true
         }
     }
 
@@ -433,21 +436,17 @@ internal class StderrLineTee(
             }
         }
         // Fallback for unbroken 16 KiB tokens under UTF-8: avoid splitting inside a multi-byte code point.
-        if (charset == Charsets.UTF_8) {
-            for (i in raw.size - 1 downTo (raw.size - 4).coerceAtLeast(1)) {
-                val b = raw[i].toInt() and 0xFF
-                if ((b and 0xC0) != 0x80) {
-                    return i
-                }
-            }
-        }
-        return raw.size
+        return -1
     }
 
     private fun emitLine(terminated: Boolean) {
         val raw = buffer.toByteArray()
         buffer.reset()
-        emitBytes(raw, 0, raw.size, terminated)
+        if (omitUnboundedTail) {
+            omitUnboundedTail = false
+            val notice = "[overlong field omitted]".toByteArray(charset)
+            emitBytes(notice, 0, notice.size, terminated)
+        } else emitBytes(raw, 0, raw.size, terminated)
     }
 
     private fun emitBytes(raw: ByteArray, off: Int, len: Int, terminated: Boolean) {

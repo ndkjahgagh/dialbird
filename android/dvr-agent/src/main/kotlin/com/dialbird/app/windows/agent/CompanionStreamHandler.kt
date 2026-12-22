@@ -131,8 +131,14 @@ internal class CompanionStreamHandler(
                 output.write(headers.toByteArray(Charsets.US_ASCII))
                 output.flush()
                 if (headOnly) return
+                var idlePolls = 0
                 while (true) {
-                    val chunk = active.subscriber.pollNext(LIVE_FANOUT_POLL_TIMEOUT_MS) ?: break
+                    val chunk = active.subscriber.pollNext(LIVE_FANOUT_POLL_TIMEOUT_MS)
+                    if (chunk == null) {
+                        if (active.subscriber.isClosedAndDrained() || ++idlePolls >= 8) break
+                        continue
+                    }
+                    idlePolls = 0
                     output.write(chunk)
                     output.flush()
                 }

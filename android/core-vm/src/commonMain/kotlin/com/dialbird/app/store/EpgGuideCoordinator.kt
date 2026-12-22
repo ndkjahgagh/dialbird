@@ -26,6 +26,7 @@ import com.dialbird.app.sports.GuideSummaryCache
 import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.data.db.FtsQuerySanitizer
 import com.dialbird.app.data.mapping.SmartChannelMapper
+import com.dialbird.app.data.mapping.FuzzyEpgRemapper
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.sports.ProviderEvents
 import com.dialbird.app.sports.SportsChannelMatcher
@@ -57,6 +58,7 @@ internal class EpgGuideCoordinator(
 
     // P41: Persistent now/next summary cache retained across rebuilds (hide/unhide, short resumes).
     private val summaryCacheLock = SynchronizedObject()
+    private var cachedSummaryPolicy: Pair<String, ParentRules>? = null
     private var cachedSummaryEpgRev: Long = Long.MIN_VALUE
     private var cachedSummarySourcesSig: Int = 0
     private val cachedSummaryByChannelId = HashMap<String, List<EpgProgramEntity>>()
@@ -133,7 +135,7 @@ internal class EpgGuideCoordinator(
             }
         }
         store.jobs.cancel(ParentalSessionCoordinator.JOB_EPG_RELOAD)
-        if (!store.hostLifecycle.isHostForeground) return
+        if (!store.hostLifecycle.isHostForeground || !currentState.isHostWindowVisible) return
         val expectedEpgGen = epgIndexGen.incrementAndGet()
         store.jobs.launchKeyed(store.parentScope, ParentalSessionCoordinator.JOB_EPG_RELOAD, store.ioDispatcher) {
             val state = store.uiStateHolder.value
@@ -200,7 +202,9 @@ internal class EpgGuideCoordinator(
                 for (ch in epgChannels) put(ch.channelId, channelSig(ch))
             }
             synchronized(summaryCacheLock) {
-                if (cachedSummaryEpgRev != revision || cachedSummarySourcesSig != sourcesSig) {
+                val policy = state.activeProfile.id to effParent
+                if (cachedSummaryEpgRev != revision || cachedSummarySourcesSig != sourcesSig || cachedSummaryPolicy != policy) {
+                    cachedSummaryPolicy = policy
                     cachedSummaryByChannelId.clear()
                     cachedSummaryRefreshAt.clear()
                     cachedSummaryChannelSig.clear()
@@ -208,6 +212,8 @@ internal class EpgGuideCoordinator(
                     cachedSummarySourcesSig = sourcesSig
                 }
             }
+            var lastFollowEvaluation = Long.MIN_VALUE
+            var lastFollowRevision = Long.MIN_VALUE
             var lastSummaryClock = Long.MIN_VALUE
             var nextEventRefresh = 0L
             var deferredSportsSweepDueAtMs = Long.MIN_VALUE
@@ -267,26 +273,35 @@ internal class EpgGuideCoordinator(
             }
 
             suspend fun publishSummarySnapshot(snapshot: Map<String, List<EpgProgramEntity>>, nowSec: Long) {
+                val prior = store.uiStateHolder.value.epgByChannelId
+                val enabledById = store.catalogProjection.enabledChannelsById
+                val summaries = HashMap<String, List<EpgProgramEntity>>(snapshot.size + 16)
+                for ((id, programs) in prior) {
+                    if (id !in epgChannelIdSet && id in enabledById && programs.any { it.endEpochSec > nowSec }) {
+                        summaries[id] = programs
+                    }
+                }
+                summaries.putAll(snapshot)
+                if (effParent.restricted) {
+                    for (entry in summaries.entries) {
+                        if (entry.value.any { !com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(it.contentRating, effParent) }) {
+                            entry.setValue(entry.value.filter {
+                                com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(it.contentRating, effParent)
+                            })
+                        }
+                    }
+                }
+                val filteredSummaries = if (summaries == prior) prior else summaries
                 withContext(store.mainImmediate) {
-                    if (epgIndexGen.get() != expectedEpgGen ||
-                        store.uiStateHolder.value.activeProfile.id != state.activeProfile.id ||
-                        store.uiStateHolder.value.effectiveParentRules != effParent
+                    val latest = store.uiStateHolder.value
+                    if (epgIndexGen.get() != expectedEpgGen || !latest.isHostWindowVisible ||
+                        latest.activeProfile.id != state.activeProfile.id || latest.effectiveParentRules != effParent ||
+                        latest.epgByChannelId !== prior
                     ) return@withContext
-                    val enabledById = store.catalogProjection.enabledChannelsById
                     store.uiStateHolder.update { cur ->
-                        val preservedShortEpg = cur.epgByChannelId.filter { (chId, progs) ->
-                            chId !in epgChannelIdSet &&
-                                chId in enabledById &&
-                                progs.any { p -> p.endEpochSec > nowSec }
-                        }
-                        val mergedSummaries = if (preservedShortEpg.isEmpty()) snapshot else preservedShortEpg + snapshot
-                        val filteredSummaries = if (!effParent.restricted) {
-                            mergedSummaries
-                        } else {
-                            mergedSummaries.mapValues { (_, list) ->
-                                list.filter { p -> com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(p.contentRating, effParent) }
-                            }
-                        }
+                        if (cur.epgByChannelId !== prior || cur.effectiveParentRules != effParent ||
+                            cur.activeProfile.id != state.activeProfile.id
+                        ) return@update cur
                         val updatedSp = if (cur.singlePlayer.isSinglePlayerOpen && cur.singlePlayer.isLiveStream) {
                             val chId = cur.singlePlayer.activeChannelId
                             val ch = enabledById[chId]
@@ -307,7 +322,14 @@ internal class EpgGuideCoordinator(
                         }
                         cur.copy(epgByChannelId = filteredSummaries, epgSummaryEpochSec = nowSec, singlePlayer = updatedSp)
                     }
-                    store.uxPersonalization.evaluateFollowedProgrammesAsync()
+                    if (effParent.restricted) store.singlePlayback.checkActiveBroadcastRatings()
+                    // Rule edits have their own observer. A guide boundary alone must not
+                    // schedule another seven-day scan every few seconds.
+                    if (revision != lastFollowRevision || nowSec < lastFollowEvaluation || nowSec - lastFollowEvaluation >= 300L) {
+                        lastFollowEvaluation = nowSec
+                        lastFollowRevision = revision
+                        store.uxPersonalization.evaluateFollowedProgrammesAsync()
+                    }
                 }
             }
 
@@ -457,7 +479,7 @@ internal class EpgGuideCoordinator(
                     if (sportsWaitMs == null) {
                         val programs = mutableMapOf<String, List<EpgProgramEntity>>()
                         if (usePastCache && useFutureCache) {
-                            for ((days, members) in sportsChannels.groupBy { if (it.hasCatchup) it.catchupDays.coerceIn(0, 14) else 0 }) {
+                            for ((days, members) in sportsChannels.groupBy { replayDays(it) }) {
                                 val pastCutoffSec = now - days * 86_400L
                                 for (ch in members) {
                                     val channelId = ch.channelId
@@ -483,7 +505,7 @@ internal class EpgGuideCoordinator(
                         } else {
                             val futureWindowEndSec = now + 86_400L
                             val nextFutureMap = HashMap<String, List<EpgProgramEntity>>()
-                            for ((days, members) in sportsChannels.groupBy { if (it.hasCatchup) it.catchupDays.coerceIn(0, 14) else 0 }) {
+                            for ((days, members) in sportsChannels.groupBy { replayDays(it) }) {
                                 val pastCutoffSec = now - days * 86_400L
                                 val queryStartSec = if (usePastCache || days == 0) now else pastCutoffSec
                                 for (chunk in members.chunked(160)) {
@@ -593,12 +615,29 @@ internal class EpgGuideCoordinator(
         }
     }
 
+    private fun replayDays(channel: ChannelEntity, cap: Int = 14): Int = when {
+        !channel.hasCatchup -> 0
+        channel.catchupDays <= 0 -> cap
+        else -> channel.catchupDays.coerceAtMost(cap)
+    }
+
     suspend fun loadProgramsForWindow(
         channels: List<ChannelEntity>,
         windowStartSec: Long,
         windowEndSec: Long,
     ): Map<String, List<EpgProgramEntity>> = withContext(store.ioDispatcher) {
         queryChannelPrograms(channels, windowStartSec, windowEndSec)
+    }
+
+    /** Use the same offsets and source selection as the guide, before it hides restricted rows. */
+    suspend fun allowsCurrentBroadcast(channel: ChannelEntity): Boolean {
+        val rules = store.uiStateHolder.value.effectiveParentRules
+        if (!rules.restricted) return true
+        return withContext(store.ioDispatcher) {
+            val now = store.storePlatform.currentTimeMs() / 1000L
+            val current = resolveWindow(listOf(channel), now, now + 1, ratingCheck = true)[channel.channelId].orEmpty()
+            current.all { com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(it.contentRating, rules) }
+        }
     }
 
     suspend fun queryChannelPrograms(
@@ -609,6 +648,17 @@ internal class EpgGuideCoordinator(
         maxSrcOffOverride: Int? = null,
         slim: Boolean = false,
         sportsMatchSlim: Boolean = false,
+    ) = resolveWindow(channels, windowStartSec, windowEndSec, sourcesByIdOverride, maxSrcOffOverride, slim, sportsMatchSlim)
+
+    private suspend fun resolveWindow(
+        channels: List<ChannelEntity>,
+        windowStartSec: Long,
+        windowEndSec: Long,
+        sourcesByIdOverride: Map<String, PlaylistSourceEntity>? = null,
+        maxSrcOffOverride: Int? = null,
+        slim: Boolean = false,
+        sportsMatchSlim: Boolean = false,
+        ratingCheck: Boolean = false,
     ): Map<String, List<EpgProgramEntity>> {
         if (channels.isEmpty()) return emptyMap()
         val st = store.uiStateHolder.value
@@ -670,6 +720,7 @@ internal class EpgGuideCoordinator(
             )
         }
         val effParent = st.effectiveParentRules
+        if (ratingCheck) return resolved
         val ratingFiltered = if (!effParent.restricted) {
             resolved
         } else {
@@ -706,7 +757,7 @@ internal class EpgGuideCoordinator(
         withContext(store.ioDispatcher) {
             val nowSec = store.storePlatform.currentTimeMs() / 1000L
             // M82: Match M3uStreamParser's 0..30 day catch-up window (0 means provider-managed / up to 30 days).
-            val days = if (channel.catchupDays <= 0) 30 else channel.catchupDays.coerceIn(1, 30)
+            val days = replayDays(channel, 30)
             val defaultStart = nowSec - (days * 86_400L) - 3600L
             val windowStart = if (targetStartSec != null && targetStartSec > 0L) {
                 minOf(defaultStart, targetStartSec - 7200L)
@@ -794,7 +845,7 @@ internal class EpgGuideCoordinator(
             var totalRows = 0
 
             val head = ordered.take(MAX_REPLAY_PRELOAD_CHANNELS)
-            for ((days, group) in head.groupBy { it.catchupDays.coerceIn(1, 14) }) {
+            for ((days, group) in head.groupBy { replayDays(it) }) {
                 ensureActive()
                 if (totalRows >= MAX_REPLAY_PRELOAD_ROWS) break
                 val winStart = nowSec - (days * 86_400L) - 3600L
@@ -876,7 +927,7 @@ internal class EpgGuideCoordinator(
             return true
         }
         if (normToken.isEmpty()) return false
-        if (ch.normBlob.contains(normToken, ignoreCase = true)) return true
+        if (ch.normBlob.ifEmpty { ch.paddedBlob }.contains(normToken, ignoreCase = true)) return true
         return matchesQueryTerm(pref?.customTitle, token, normToken) ||
             matchesQueryTerm(pref?.customGroup, token, normToken)
     }
@@ -1236,24 +1287,36 @@ internal class EpgGuideCoordinator(
     suspend fun previewFuzzyEpgRemap(
         sourceId: String? = null,
         minScore: Double = 0.7,
-    ): List<com.dialbird.app.data.mapping.FuzzyEpgRemapper.ProposedMapping> {
+        channelId: String? = null,
+    ): List<FuzzyEpgRemapper.ProposedMapping> = withContext(store.ioDispatcher) {
         val st = store.uiStateHolder.value
-        if (st.isMutationRestricted || st.effectiveParentRules.restricted || st.isProfileSelectionRequired) return emptyList()
-        val dispatcharrIds = st.sources.filter { it.sourceType == com.dialbird.app.data.db.SourceType.DISPATCHARR.name }.map { it.id }.toSet()
-        val unmapped = st.visibleChannels.filter { ch ->
-            (sourceId == null || ch.sourceId == sourceId) &&
-                ch.sourceId !in dispatcharrIds &&
-                ch.tvgIdLower.isBlank() &&
+        if (st.isMutationRestricted || st.effectiveParentRules.restricted || st.isProfileSelectionRequired) {
+            return@withContext emptyList()
+        }
+        val supportedSources = st.sources.filter { it.enabled && it.sourceType != com.dialbird.app.data.db.SourceType.DISPATCHARR.name }
+            .mapTo(HashSet()) { it.id }
+        val unmapped = st.visibleChannels.asSequence().filter { ch ->
+            (channelId == null || ch.channelId == channelId) &&
+                (sourceId == null || ch.sourceId == sourceId) &&
+                ch.sourceId in supportedSources &&
+                (ch.tvgIdLower.isBlank() || ch.tvgIdLower.startsWith("dialbird-name:")) &&
                 st.channelPrefs[ch.channelId]?.customEpgTvgId.isNullOrBlank()
-        }.map { it.channelId to it.title }
-        if (unmapped.isEmpty()) return emptyList()
-        val candidates = withContext(store.ioDispatcher) {
-            runSuspendCatching {
-                store.db.epgProgramDao().searchDistinctEpgChannels("", 200)
-            }.getOrDefault(emptyList())
-        }.map { it.tvgId to it.tvgId }
-        if (candidates.isEmpty()) return emptyList()
-        return com.dialbird.app.data.mapping.FuzzyEpgRemapper.dryRun(unmapped, candidates, minScore = minScore)
+        }.map { it.channelId to it.title }.toList()
+        if (unmapped.isEmpty()) return@withContext emptyList()
+        // A picker requests one channel. Search by a distinctive token instead of limiting
+        // its candidates to the alphabetically first 200 guide IDs.
+        val query = unmapped.singleOrNull()?.second?.let {
+            FuzzyEpgRemapper.normalizeForMatch(it).split(' ').maxByOrNull { token -> token.length }
+        }.orEmpty()
+        val candidates = runSuspendCatching {
+            store.db.epgProgramDao().searchDistinctEpgChannels(query, 200)
+        }.getOrDefault(emptyList()).filterNot { it.tvgId.startsWith("dialbird-name:") }.map { it.tvgId to it.tvgId }
+        ensureActive()
+        val proposals = FuzzyEpgRemapper.dryRun(unmapped, candidates, minScore = minScore)
+        val current = store.uiStateHolder.value
+        if (current.activeProfile.id != st.activeProfile.id || current.isMutationRestricted ||
+            current.effectiveParentRules.restricted || current.isProfileSelectionRequired
+        ) emptyList() else proposals.filter { current.channelPrefs[it.channelId]?.customEpgTvgId.isNullOrBlank() }
     }
 
     internal suspend fun collectEligibleGuideMatches(

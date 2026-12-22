@@ -970,6 +970,11 @@ internal object MpvOptionsBuilder {
             }
         } else {
             opts["cache-secs"] = baseCacheSecs.toString()
+            opts["demuxer-max-back-bytes"] = when (memoryTier) {
+                DeviceMemoryTier.LOW -> "4MiB"
+                DeviceMemoryTier.STANDARD -> "8MiB"
+                DeviceMemoryTier.HIGH -> "16MiB"
+            }
         }
 
         if (engineCfg.audioSyncOffsetMs != 0) {

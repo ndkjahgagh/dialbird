@@ -65,7 +65,7 @@ object LanArtworkOriginPolicy : LanArtworkOriginPolicyBase() {
                 s.epgUrl,
                 s.hdhomerunHost,
                 s.dispatcharrUrl,
-            )
+            ) + s.xtreamFallbackBaseUrls
             for (raw in endpoints) {
                 val origin = configuredOriginOf(raw) ?: continue
                 if (StreamUrlResolver.isSafeHostString(origin.host) && StreamUrlResolver.isPrivateLanHostString(origin.host)) {

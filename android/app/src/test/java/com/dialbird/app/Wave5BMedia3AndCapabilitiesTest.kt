@@ -663,7 +663,8 @@ class Wave5BMedia3AndCapabilitiesTest {
 
         val cfg = SlotPlaybackConfig(channelId = "fox-1080i-hd", isLive = true)
         val req = ResolvedPlaybackRequest(
-            url = "http://iptv/live/channel.ts",
+            url = "http://iptv/live/1080i/channel.ts",
+            allowPrivateLan = true,
             userAgent = "Dialbird/3.4",
             preferredEngine = PlaybackEnginePreference.AUTO,
         )
@@ -785,7 +786,7 @@ class Wave5BMedia3AndCapabilitiesTest {
         assertEquals(0L, cappedStdVod.backBufferDurationUs)
         assertFalse(cappedStdVod.retainBackBufferFromKeyframe)
         assertEquals(500_000L, DynamicAdaptiveLoadControl.VOD_READINESS_FLOOR_US)
-        assertTrue(vodPolicy.backBufferDurationUs > 0L)
+        assertEquals(0L, vodPolicy.backBufferDurationUs)
     }
 
     private fun playbackPolicy(

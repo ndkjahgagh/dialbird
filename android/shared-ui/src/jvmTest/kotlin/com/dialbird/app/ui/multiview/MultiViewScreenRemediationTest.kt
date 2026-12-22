@@ -52,6 +52,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.asFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -350,7 +354,8 @@ class MultiViewScreenRemediationTest {
         assertEquals(Triple(0, false, true), observedSurfaces.last())
         onNodeWithText("ESPN HD").assertIsDisplayed()
 
-        // High-frequency slot metadata emissions must NOT recompose the outer MultiView container!
+        val updates = mutableListOf(engine.mutableSlots.value)
+        // Exercise the exact projection that suppresses high-frequency metadata.
         for (tick in 2..10) {
             engine.mutableSlots.value = mapOf(
                 0 to PlayerSlotState(
@@ -362,9 +367,15 @@ class MultiViewScreenRemediationTest {
                     videoFps = 50 + tick,
                 ),
             )
+            updates.add(engine.mutableSlots.value)
             waitForIdle()
         }
         assertEquals(1, tileOuterCompositions)
+        updates.add(emptyMap())
+        val visuals = runBlocking {
+            updates.asFlow().map { extractTileVideoVisualState(it, 0, ch0.channelId) }.distinctUntilChanged().toList()
+        }
+        assertEquals(listOf(true, false), visuals.map { it.showPicture })
 
         // Zooming out a PiP inset unmounts its surface and hides its bottom title bar cleanly.
         isPipSecondary = false

@@ -267,6 +267,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     private val lifecycleCoordinator = SlotLifecycleCoordinator()
     private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
     private val handles = LinkedHashMap<Int, AndroidMpvSlotHandle>()
+    private class PendingOpen(val token: SlotLifecycleCoordinator.OpenToken, var play: Boolean)
+    private val pendingOpens = mutableMapOf<Int, PendingOpen>()
     private val slotHolders = LinkedHashMap<Int, MpvSlotHolder>()
     private val surfaceCoordinator = MpvSurfaceCoordinator(
         stateLock = stateLock,
@@ -438,6 +440,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         val prepGen: Long,
         val openToken: SlotLifecycleCoordinator.OpenToken,
         val requiresLease: Boolean,
+        val audioProbe: DirectAudioProbeResult,
         override val mpv: MPVLib,
         override val nativeExecutor: MpvSerialExecutor,
         var channelId: String = "",
@@ -625,7 +628,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     }
 
     override fun hasSlot(slotId: Int): Boolean = synchronized(stateLock) {
-        slotHolders[slotId]?.let { !it.released } == true
+        slotId in pendingOpens || slotHolders[slotId]?.let { !it.released } == true
     }
 
     override fun hasActivePlayback(): Boolean = synchronized(stateLock) {
@@ -778,15 +781,12 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     forceTrueHd = normalized.forceTrueHdPassthrough,
                     bluetoothAudioActive = btActive,
                 )
-                val targetStage = if (btActive ||
-                    normalized.audioOutputMode == AudioOutputMode.SOFTWARE_PCM ||
-                    normalized.stereoDownmix ||
-                    spdif.isEmpty()
-                ) {
-                    AudioPassthroughStage.LPCM_7_1_FALLBACK
-                } else {
-                    AudioPassthroughStage.IEC_CARRIER_8CH_192K
-                }
+                val targetStage = selectInitialAudioPassthroughStage(
+                    config = normalized,
+                    bluetoothAudioActive = btActive,
+                    supportsIec192k8ch = holder.audioProbe.supportsIec192k8ch,
+                    supportsRawDirectBitstream = holder.audioProbe.supportsRawDirectBitstream,
+                )
                 synchronized(holder.aoFallbackLock) {
                     holder.aoReloadAttempts.set(0)
                     holder.audioStage = targetStage
@@ -823,6 +823,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             } else {
                 applyAudioFiltersAndVolume(holder)
             }
+            if (delta.videoDecoderChanged) holder.decoderMode = normalized.videoDecoderMode
             holder.nativeExecutor.submit {
                 if (delta.videoDecoderChanged) {
                     val hwdecTarget = if (normalized.videoDecoderMode == VideoDecoderMode.SOFTWARE) "no" else "mediacodec-copy"
@@ -831,7 +832,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 if (delta.doviModeChanged) {
                     val forceHdr10 = normalized.doviProfile7Mode == DoviProfile7Mode.FORCE_HDR10
                     runCatching { holder.mpv.setPropertyString("target-colorspace-hint", if (forceHdr10) "no" else "yes") }
-                    runCatching { holder.mpv.setPropertyString("hdr-compute-peak", if (forceHdr10) "yes" else "auto") }
+                    runCatching { holder.mpv.setPropertyString("hdr-compute-peak", "no") }
                 }
                 holder.mpv.setPropertyDouble("audio-delay", delayMs / 1000.0)
             }
@@ -870,6 +871,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         val holder: MpvSlotHolder?
         synchronized(stateLock) {
             handles.remove(slotId)
+            pendingOpens.remove(slotId)
             holder = slotHolders.remove(slotId)
             token = lifecycleCoordinator.beginReleaseSlot(slotId)
         }
@@ -902,6 +904,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         synchronized(stateLock) {
             handles.clear()
             holders = slotHolders.values.toList()
+            pendingOpens.clear()
             slotHolders.clear()
             surfacePairs = surfaceCoordinator.clearAttachedSurfacesLocked()
             token = lifecycleCoordinator.beginReleaseAll()
@@ -1276,6 +1279,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         }
         val changed = metrics.width != holder.videoWidth ||
             metrics.height != holder.videoHeight ||
+            kotlin.math.abs(metrics.aspect - holder.displayAspectRatio) > 0.001f ||
             metrics.snappedFps.roundToInt() != holder.videoFps ||
             metrics.hdrFormat != holder.hdrFormat ||
             metrics.dolbyVisionProfile != holder.dolbyVisionProfile ||
@@ -2529,15 +2533,29 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     ) : PlayerSlotHandle {
 
         override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
-            val openStartMs = SystemClock.elapsedRealtime()
-            val openToken = synchronized(stateLock) {
-                lifecycleCoordinator.beginOpen(slotId)
+            val pending = synchronized(stateLock) {
+                PendingOpen(lifecycleCoordinator.beginOpen(slotId), config.playWhenReady).also { pendingOpens[slotId] = it }
             }
+            try {
+                openPending(request, config, pending.token)
+            } finally {
+                synchronized(stateLock) {
+                    if (pendingOpens[slotId] === pending) pendingOpens.remove(slotId)
+                }
+            }
+        }
+
+        private suspend fun openPending(
+            request: ResolvedPlaybackRequest,
+            config: SlotPlaybackConfig,
+            openToken: SlotLifecycleCoordinator.OpenToken,
+        ) {
+            val openStartMs = SystemClock.elapsedRealtime()
             val initialUrlBlank = request.url.isBlank()
             val hasPortalResolver = request.resolvePortalLinkSuspend != null || request.resolvePortalLink != null
             val initialVerifiedLocal = !initialUrlBlank && !hasPortalResolver && MpvStreamSecurity.isVerifiedLocalFileUrl(appContext, request.url)
-            if ((!initialUrlBlank && !MpvStreamSecurity.isAllowedPlaybackUrl(request.url, isVerifiedLocalFile = initialVerifiedLocal)) ||
-                (initialUrlBlank && !hasPortalResolver)
+            if (!hasPortalResolver && (initialUrlBlank ||
+                    !MpvStreamSecurity.isAllowedPlaybackUrl(request.url, isVerifiedLocalFile = initialVerifiedLocal))
             ) {
                 withContext(Dispatchers.Main.immediate) {
                     val stillCurrent = synchronized(stateLock) {
@@ -2555,7 +2573,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             // Export pure PEM CA bundle ONCE off the main thread before initializing libmpv.
             val caResult = withContext(Dispatchers.IO) { caBundleExporter.ensureCaBundlePem() }
             val caBundlePath = (caResult as? AndroidCaBundleExporter.CaBundleResult.Success)?.pemFile?.absolutePath
-            if (MpvStreamSecurity.isHttpsUrl(request.url) && caBundlePath.isNullOrBlank()) {
+            if (!hasPortalResolver && MpvStreamSecurity.isHttpsUrl(request.url) && caBundlePath.isNullOrBlank()) {
                 withContext(Dispatchers.Main.immediate) {
                     val stillCurrent = synchronized(stateLock) {
                         lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
@@ -2876,6 +2894,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         prepGen = gen,
                         openToken = openToken,
                         requiresLease = request.quota != null,
+                        audioProbe = envSnapshot.audioProbe,
                         mpv = activeMpv,
                         nativeExecutor = nativeExecutor,
                         channelId = config.channelId.ifBlank { "slot-$slotId" },
@@ -2918,6 +2937,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     var boundSurface: SurfaceView? = null
                     synchronized(stateLock) {
                         if (lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)) {
+                            pendingOpens.remove(slotId)?.let { intent ->
+                                holder.playWhenReady = intent.play
+                                holder.desiredPlayWhenReady = intent.play
+                            }
                             slotHolders[slotId] = holder
                             boundSurface = surfaceCoordinator.boundSurfaceLocked(slotId)
                             registered = true
@@ -3045,16 +3068,21 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         var skipExternalRedirectValidation = false
 
                         if (PlexSmbUri.isAnySmbUri(resolved.url)) {
+                            // Register and transfer ownership before withContext can discard a cancelled result.
                             val proxyUrl = withContext(Dispatchers.IO) {
-                                resolveSmbLoopbackUrlOffMain(resolved)
+                                val route = resolveSmbLoopbackUrlOffMain(resolved)
+                                val adopted = synchronized(stateLock) {
+                                    if (isActive && !holder.isDisposedOrDestroying() &&
+                                        slotHolders[slotId] === holder && lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
+                                    ) {
+                                        holder.activeSmbProxyUrl = route
+                                        true
+                                    } else false
+                                }
+                                if (!adopted) revokeSmbLoopbackRoute(route)
+                                route.takeIf { adopted }
                             }
-                            val stillValidAfterSmb = isActive && !holder.isDisposedOrDestroying() && synchronized(stateLock) {
-                                slotHolders[slotId] === holder && lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
-                            }
-                            if (!stillValidAfterSmb) {
-                                revokeSmbLoopbackRoute(proxyUrl)
-                                return@launch
-                            }
+                            if (!isActive || holder.isDisposedOrDestroying() || synchronized(stateLock) { slotHolders[slotId] !== holder }) return@launch
                             if (!proxyUrl.isNullOrBlank()) {
                                 activeSmbProxyUrl = proxyUrl
                                 skipExternalRedirectValidation = true
@@ -3210,7 +3238,28 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         holder.swFallbackJob?.cancel()
                         if (hwEnabled && holder.playWhenReady && !holder.swFallbackAttempted) {
                             holder.swFallbackJob = scope.launch {
-                                delay(10_000L)
+                                // Network startup is not a decoder failure. Require ten seconds of
+                                // actual demux/clock progress after FILE_LOADED, with video expected.
+                                var lastPosition = holder.lastKnownPositionMs
+                                var lastBuffered = holder.lastKnownBufferSec
+                                var advancingSeconds = 0
+                                while (advancingSeconds < 10) {
+                                    delay(1_000L)
+                                    if (holder.isDisposedOrDestroying() || holder.firstFrameRendered ||
+                                        holder.videoWidth > 0 || holder.audioOnly || holder.radioConfirmed ||
+                                        holder.status == SlotPlaybackStatus.IDLE || holder.status == SlotPlaybackStatus.ERROR ||
+                                        synchronized(stateLock) { slotHolders[slotId] !== holder }
+                                    ) return@launch
+                                    val progressed = holder.lastKnownPositionMs > lastPosition ||
+                                        holder.lastKnownBufferSec > lastBuffered
+                                    if (!holder.hasMediaItem || !holder.playWhenReady || backgroundAudioOnly) {
+                                        advancingSeconds = 0
+                                    } else if (progressed) {
+                                        advancingSeconds++
+                                    }
+                                    lastPosition = holder.lastKnownPositionMs
+                                    lastBuffered = holder.lastKnownBufferSec
+                                }
                                 val active = synchronized(stateLock) { slotHolders[slotId] === holder }
                                 if (!active || holder.isDisposedOrDestroying() || holder.swFallbackAttempted) {
                                     return@launch
@@ -3227,7 +3276,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                                 }
                                 if (holder.videoWidth > 0 ||
                                     holder.firstFrameRendered ||
-                                    (holder.status == SlotPlaybackStatus.READY && holder.isPlaying && holder.lastKnownPositionMs > 0L) ||
+                                    !holder.playWhenReady || holder.audioOnly || backgroundAudioOnly ||
                                     holder.status == SlotPlaybackStatus.ERROR ||
                                     holder.status == SlotPlaybackStatus.IDLE
                                 ) {
@@ -3256,7 +3305,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
         override fun play() {
             runOnMain {
-                val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
+                val holder = synchronized(stateLock) {
+                    pendingOpens[slotId]?.play = true
+                    slotHolders[slotId]
+                } ?: return@runOnMain
                 if (holder.isDisposedOrDestroying()) return@runOnMain
                 audioFocusTracker.clearTransientPause(slotId)
                 holder.desiredPlayWhenReady = true
@@ -3277,7 +3329,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
         override fun pause() {
             runOnMain {
-                val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
+                val holder = synchronized(stateLock) {
+                    pendingOpens[slotId]?.play = false
+                    slotHolders[slotId]
+                } ?: return@runOnMain
                 if (holder.isDisposedOrDestroying()) return@runOnMain
                 audioFocusTracker.clearTransientPause(slotId)
                 holder.desiredPlayWhenReady = false
@@ -3320,9 +3375,13 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
         override fun stop(clearItems: Boolean) {
             runOnMain {
-                val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
+                val holder = synchronized(stateLock) {
+                    if (pendingOpens.remove(slotId) != null) lifecycleCoordinator.beginReleaseSlot(slotId)
+                    slotHolders[slotId]
+                } ?: return@runOnMain
                 if (holder.isDisposedOrDestroying()) return@runOnMain
                 holder.stoppingIntentionally = true
+                holder.desiredPlayWhenReady = false
                 holder.openJob?.cancel()
                 holder.openJob = null
                 holder.swFallbackJob?.cancel()
@@ -3550,7 +3609,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
         override fun ownsCapacityLease(): Boolean {
             val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return false
-            return StreamCapacity.device.owns(holder)
+            return !holder.requiresLease || StreamCapacity.device.owns(holder)
         }
 
         override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot {

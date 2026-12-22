@@ -299,25 +299,15 @@ internal class LanEditorCoordinator(
             if (store.uiStateHolder.value.isMutationRestricted) {
                 throw IllegalStateException(store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             }
-            store.toggleExtraEpgSource(id)
+            store.sync.toggleExtraEpgSourceAndAwait(id)
         },
         removeExtraEpg = { id ->
             if (store.uiStateHolder.value.isMutationRestricted) {
                 throw IllegalStateException(store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             }
-            store.deleteExtraEpgSource(id)
+            store.sync.deleteExtraEpgSourceAndAwait(id)
         },
-        triggerEpgSync = {
-            withContext(store.ioDispatcher) {
-                check(!store.uiStateHolder.value.isMutationRestricted) { store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
-                val summary = store.syncRepository.syncEpgOnlyEnabledSources(store.uiStateHolder.value.defaultUserAgent)
-                val extraEnabled = store.db.extraEpgSourceDao().getEnabled()
-                val extraErr = if (extraEnabled.isNotEmpty()) store.sync.syncExtraEpgSourcesLocked(extraEnabled) else null
-                withContext(store.mainImmediate) { store.epgGuide.rebuildEpgAndSportsIndex() }
-                (summary.errorMessages + listOfNotNull(extraErr)).firstOrNull()
-                    ?: store.str(VmStringKey.SETTINGS_BG_SYNC_EPG_DONE)
-            }
-        },
+        triggerEpgSync = { store.sync.syncEpgForEditor() },
         resolveProbeTargets = { channelIds ->
             withContext(store.ioDispatcher) {
                 val state = store.uiStateHolder.value

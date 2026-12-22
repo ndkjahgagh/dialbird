@@ -21,6 +21,15 @@ import kotlin.test.assertTrue
 
 class ProviderDiagnosticsTest {
     @Test
+    fun boundedProbeAcceptsStreamAndCommunityPrefixes() {
+        assertTrue(ProviderDiagnostics.looksLikePlaylist("\uFEFF\n\n#EXTINF:-1,News\n"))
+        assertTrue(ProviderDiagnostics.looksLikePlaylist("#EXTM3U " + "x".repeat(2048)))
+        assertTrue(ProviderDiagnostics.looksLikePlaylist("Sports,#genre#"))
+        assertTrue(ProviderDiagnostics.looksLikePlaylist("""[{"url":"https://example.invalid"}]"""))
+        assertTrue(!ProviderDiagnostics.looksLikePlaylist("<html>Unavailable</html>"))
+    }
+
+    @Test
     fun probesUseOnlyTheAccountEndpointOrPlaylistHeader() = runBlocking {
         val requests = CopyOnWriteArrayList<String>()
         val http = IptvHttpClient(OkHttpClient.Builder().addInterceptor { chain ->

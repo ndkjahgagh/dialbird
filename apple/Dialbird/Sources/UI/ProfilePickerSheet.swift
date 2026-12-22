@@ -340,6 +340,8 @@ struct ProfilePickerSheet: View {
                                         )
                                 }
                                 .buttonStyle(.dialbirdFocus(cornerRadius: 999, focusedScale: 1.12))
+                                .accessibilityLabel(model.loc("profiles_avatar_color_label") + " " + UIColor(DialbirdTheme.color(hex: hex)).accessibilityName)
+                                .accessibilityAddTraits(avatarColor.uppercased() == hex ? .isSelected : [])
                             }
                         }
                     }
@@ -357,12 +359,15 @@ struct ProfilePickerSheet: View {
                         SecureField(model.loc("parental_pin_label"), text: $editorAuthPinInput)
                     }
 
-                    if isKidsProfile && !st.buckets.isEmpty {
+                    let groups = (st.buckets + st.availableCustomGroups + selectedGroups.sorted()).reduce(into: [String]()) {
+                        if !$0.contains($1) { $0.append($1) }
+                    }
+                    if isKidsProfile && !groups.isEmpty {
                         Text(model.loc("profile_allowed_groups_label"))
                             .font(DialbirdTheme.font(13, weight: .semibold))
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
-                                ForEach(st.buckets, id: \.self) { grp in
+                                ForEach(groups, id: \.self) { grp in
                                     let chosen = selectedGroups.contains(grp)
                                     Button {
                                         if chosen { selectedGroups.remove(grp) } else { selectedGroups.insert(grp) }
@@ -496,7 +501,7 @@ struct ProfilePickerSheet: View {
         return ProfileController.Companion.shared.encodeCountryFilter(
             filter: CountryFilterConfig(
                 allowedCountries: selectedCountries,
-                includeUntagged: initialCountryFilterConfig?.includeUntagged ?? true,
+                includeUntagged: initialCountryFilterConfig?.includeUntagged ?? false,
                 mode: initialCountryFilterConfig?.mode ?? .includeOnly
             )
         )

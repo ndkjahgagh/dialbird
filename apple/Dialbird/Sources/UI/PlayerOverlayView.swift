@@ -11,6 +11,7 @@ struct PlayerOverlayView: View {
     @State private var showSideGuide = false
     @State private var showTracksSheet = false
     @State private var showUserAgentPicker = false
+    @State private var pendingDefaultAgent: String?
     @State private var showManualCatchupSheet = false
     @State private var showVariantsSheet = false
     @State private var showEpisodesSheet = false
@@ -295,6 +296,8 @@ struct PlayerOverlayView: View {
                     switch skipSeg.type {
                     case .outro: return model.loc("player_skip_credits")
                     case .commercial: return model.loc("player_skip_commercial")
+                    case .preview: return model.loc("apple_skip_preview")
+                    case .recap: return model.loc("apple_skip_recap")
                     default: return model.loc("player_skip_intro")
                     }
                 }()
@@ -414,6 +417,9 @@ struct PlayerOverlayView: View {
             scheduleOsdAutoHide(for: sp)
         }
         .onChange(of: sp.activeChannelId) { _, _ in
+            autoSkipBannerTask?.cancel()
+            autoSkippedBannerText = nil
+            autoSkippedUndoPosMs = nil
             autoSkippedLocalIds.removeAll()
             refreshActiveChannelCache(for: model.uiState.singlePlayer, state: model.uiState)
         }
@@ -421,6 +427,9 @@ struct PlayerOverlayView: View {
             refreshActiveChannelCache(for: model.uiState.singlePlayer, state: model.uiState)
         }
         .onChange(of: sp.title) { _, _ in
+            autoSkipBannerTask?.cancel()
+            autoSkippedBannerText = nil
+            autoSkippedUndoPosMs = nil
             autoSkippedLocalIds.removeAll()
         }
         .onChange(of: showControls) { _, visible in
@@ -441,6 +450,9 @@ struct PlayerOverlayView: View {
             scheduleOsdAutoHide(for: model.uiState.singlePlayer)
         }
         .onChange(of: showTracksSheet) { _, _ in
+            scheduleOsdAutoHide(for: model.uiState.singlePlayer)
+        }
+        .onChange(of: [showUserAgentPicker, showManualCatchupSheet, showVariantsSheet, showEpisodesSheet, showChaptersSheet]) { _, _ in
             scheduleOsdAutoHide(for: model.uiState.singlePlayer)
         }
         .onChange(of: showSubSyncBar) { _, _ in
@@ -593,8 +605,11 @@ struct PlayerOverlayView: View {
                     }
                     .buttonStyle(.dialbirdPillFocus)
                 }
-                AirPlayRoutePickerRepresentable()
-                    .frame(width: 32, height: 32)
+                if ParentalGate.shared.allowsExternalHandoff(rules: st.effectiveParentRules),
+                   model.playbackEngine.allowsAirPlayVideo(slotId: 0) {
+                    AirPlayRoutePickerRepresentable()
+                        .frame(width: 32, height: 32)
+                }
                 #endif
 
                 if st.enabledModules.iptvLive {
@@ -655,7 +670,7 @@ struct PlayerOverlayView: View {
                                     }
                                 }
                             )
-                            .tint(theme.accent)
+                            .tint(theme.darkOverlayTheme.accent)
                             #else
                             // M239: Focusable tvOS scrub bar enabling fast timeline seeking and Jellyfin/Plex trickplay previews.
                             let displayedMs = isScrubbing ? scrubPosMs : Double(currentPosMs)
@@ -666,10 +681,10 @@ struct PlayerOverlayView: View {
                                         .fill(theme.overlayPillIdle)
                                         .frame(height: tvTimelineFocused ? 10 : 6)
                                     Capsule()
-                                        .fill(theme.accent)
+                                        .fill(theme.darkOverlayTheme.accent)
                                         .frame(width: max(6, geo.size.width * CGFloat(fraction)), height: tvTimelineFocused ? 10 : 6)
                                     Circle()
-                                        .fill(tvTimelineFocused ? Color.white : theme.accent)
+                                        .fill(tvTimelineFocused ? Color.white : theme.darkOverlayTheme.accent)
                                         .frame(width: tvTimelineFocused ? 18 : 12, height: tvTimelineFocused ? 18 : 12)
                                         .offset(x: max(0, min(geo.size.width - (tvTimelineFocused ? 18 : 12), geo.size.width * CGFloat(fraction) - (tvTimelineFocused ? 9 : 6))))
                                 }
@@ -735,6 +750,8 @@ struct PlayerOverlayView: View {
                             .onDisappear {
                                 tvScrubCommitTask?.cancel()
                                 tvScrubCommitTask = nil
+                                isScrubbing = false
+                                scrubPosMs = Double(currentPosMs)
                             }
                             #endif
                             Text(DialbirdTimeFormatter.formatDuration(ms: totalDurMs))
@@ -889,10 +906,10 @@ struct PlayerOverlayView: View {
                         } label: {
                             let aspectLabel: String = {
                                 switch sp.aspectMode {
-                                case .fit: return "Fit"
-                                case .fill: return "Fill"
-                                case .ratio169: return "16:9"
-                                default: return sp.aspectMode.name
+                                case .fill: return model.loc("player_aspect_fill")
+                                case .ratio169: return model.loc("player_aspect_16_9")
+                                case .ratio43: return model.loc("player_aspect_4_3")
+                                default: return model.loc("player_aspect_fit")
                                 }
                             }()
                             DialbirdPill(title: model.loc("player_aspect_pill", aspectLabel), icon: "aspectratio")
@@ -1197,7 +1214,7 @@ struct PlayerOverlayView: View {
                                     model.setAudioGainPercent(pct, channelId: chId)
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .tint(currentGain == pct ? theme.accent : theme.pillIdle)
+                                .tint(currentGain == pct ? theme.darkOverlayTheme.accent : theme.pillIdle)
                             }
                             Button("+10%") {
                                 model.setAudioGainPercent(min(200, currentGain + 10), channelId: chId)
@@ -1214,7 +1231,7 @@ struct PlayerOverlayView: View {
                         in: 100...200,
                         step: 5
                     )
-                    .tint(theme.accent)
+                    .tint(theme.darkOverlayTheme.accent)
                     HStack(spacing: 8) {
                         Button("-10%") {
                             model.setAudioGainPercent(max(100, currentGain - 10), channelId: chId)
@@ -1354,7 +1371,7 @@ struct PlayerOverlayView: View {
                                             model.store.setPgsHdrBrightnessPercent(percent: Int32(pct))
                                         }
                                         .buttonStyle(.borderedProminent)
-                                        .tint(st.pgsHdrBrightnessPercent == Int32(pct) ? theme.accent : theme.pillIdle)
+                                        .tint(st.pgsHdrBrightnessPercent == Int32(pct) ? theme.darkOverlayTheme.accent : theme.pillIdle)
                                     }
                                 }
                             }
@@ -1445,7 +1462,7 @@ struct PlayerOverlayView: View {
                             }
                         }
                     } else {
-                        Text("Subtitle timing adjustment requires the mpv player.")
+                        Text(model.loc("apple_subtitle_timing_mpv"))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -1504,7 +1521,7 @@ struct PlayerOverlayView: View {
                                     model.playManualCatchup(channel: channel, startEpochSec: startSec, durationMinutes: 120)
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .tint(theme.accent)
+                                .tint(theme.darkOverlayTheme.accent)
                             }
                         }
                     }
@@ -1661,9 +1678,7 @@ struct PlayerOverlayView: View {
             List {
                 ForEach(UserAgentPresets.shared.PRESETS, id: \.id) { preset in
                     Button {
-                        model.store.setDefaultUserAgent(ua: preset.userAgent)
-                        showUserAgentPicker = false
-                        model.store.retryCurrentStream(forceSoftwareDecoder: false, resumePlayback: true)
+                        pendingDefaultAgent = preset.userAgent
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(preset.label)
@@ -1675,7 +1690,18 @@ struct PlayerOverlayView: View {
                     }
                 }
             }
-            .navigationTitle(model.loc("source_ua_override_label", fallback: "User-Agent Preset"))
+            .navigationTitle(model.loc("settings_default_ua_label"))
+            .alert(model.loc("settings_default_ua_label"), isPresented: Binding(
+                get: { pendingDefaultAgent != nil }, set: { if !$0 { pendingDefaultAgent = nil } }
+            ), presenting: pendingDefaultAgent) { agent in
+                Button(model.loc("common_confirm")) {
+                    guard !model.uiState.isMutationRestricted else { return }
+                    model.store.setDefaultUserAgent(ua: agent)
+                    showUserAgentPicker = false
+                    model.store.retryCurrentStream(forceSoftwareDecoder: false, resumePlayback: true)
+                }
+                Button(model.loc("common_cancel"), role: .cancel) {}
+            } message: { agent in Text(agent) }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_close")) { showUserAgentPicker = false }
@@ -1808,7 +1834,7 @@ struct PlayerOverlayView: View {
             if !engineBadge.isEmpty {
                 Text(engineBadge)
                     .font(DialbirdTheme.font(11, weight: .semibold))
-                    .foregroundStyle(theme.accentText)
+                    .foregroundStyle(theme.darkOverlayTheme.accentText)
             }
             Text("\(snap.videoWidth)x\(snap.videoHeight) @ \(String(format: "%.1f", snap.frameRate))fps · \(snap.decoderMode) · \(friendlyHdr)\(imaxTag)")
                 .font(DialbirdTheme.font(11))
@@ -1823,7 +1849,7 @@ struct PlayerOverlayView: View {
                 )
                 Text("\(methodPart) · \(routePart) · Video: \(videoDec) · \(friendlyHdr)")
                     .font(DialbirdTheme.font(11))
-                    .foregroundStyle(theme.liveGreen)
+                    .foregroundStyle(theme.darkOverlayTheme.liveGreen)
                 Text("\(audioPath) · PGS HDR: \(st.pgsHdrBrightnessPercent)% · libass: \(st.useLibassForAss ? "ON" : "OFF")")
                     .font(DialbirdTheme.font(11))
             }
@@ -1840,7 +1866,7 @@ struct PlayerOverlayView: View {
         HStack(spacing: 8) {
             Image(systemName: "sparkles.tv")
                 .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(theme.accentText)
+                .foregroundStyle(theme.darkOverlayTheme.accentText)
             Text(model.loc("player_format_locked"))
                 .font(DialbirdTheme.font(11, weight: .bold))
                 .foregroundStyle(theme.overlayTextMuted)
@@ -1849,8 +1875,8 @@ struct PlayerOverlayView: View {
                     .font(DialbirdTheme.font(11, weight: .bold))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Capsule().fill(theme.accent.opacity(0.28)))
-                    .overlay(Capsule().strokeBorder(theme.accent.opacity(0.75), lineWidth: 1))
+                    .background(Capsule().fill(theme.darkOverlayTheme.accent.opacity(0.28)))
+                    .overlay(Capsule().strokeBorder(theme.darkOverlayTheme.accent.opacity(0.75), lineWidth: 1))
                     .foregroundStyle(theme.overlayText)
             }
         }
@@ -1865,7 +1891,7 @@ struct PlayerOverlayView: View {
         let curOffset = st.captionStyle.offsetMs
         HStack(spacing: 8) {
             Image(systemName: "captions.bubble")
-                .foregroundStyle(theme.accentText)
+                .foregroundStyle(theme.darkOverlayTheme.accentText)
             Text(model.loc("player_sub_sync_title"))
                 .font(DialbirdTheme.font(12, weight: .semibold))
                 .foregroundStyle(theme.overlayText)
@@ -1879,7 +1905,7 @@ struct PlayerOverlayView: View {
             .buttonStyle(.bordered)
             Text("\(curOffset >= 0 ? "+" : "")\(curOffset)ms")
                 .font(DialbirdTheme.font(12, weight: .bold).monospacedDigit())
-                .foregroundStyle(theme.accentText)
+                .foregroundStyle(theme.darkOverlayTheme.accentText)
                 .frame(minWidth: 64)
             Button("+50ms") {
                 model.store.setVodCaptionOffsetMs(offsetMs: curOffset + 50)
@@ -1902,7 +1928,7 @@ struct PlayerOverlayView: View {
                     .foregroundStyle(theme.onAccent)
             }
             .buttonStyle(.borderedProminent)
-            .tint(theme.accent)
+            .tint(theme.darkOverlayTheme.accent)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -2092,16 +2118,10 @@ struct PlayerOverlayView: View {
     private func scheduleOsdAutoHide(for sp: ActivePlaybackState) {
         osdAutoHideTask?.cancel()
         osdAutoHideTask = nil
-        #if os(tvOS)
-        let isTvControlFocused = (tvChromeFocus != nil || tvTimelineFocused)
-        #else
-        let isTvControlFocused = false
-        #endif
         guard showControls,
               !sp.isPaused,
               sp.errorMessage == nil,
               !isScrubbing,
-              !isTvControlFocused,
               !showSideGuide,
               !showTracksSheet,
               !showUserAgentPicker,
@@ -2116,16 +2136,10 @@ struct PlayerOverlayView: View {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard !Task.isCancelled else { return }
             let curSp = model.uiState.singlePlayer
-            #if os(tvOS)
-            let stillTvControlFocused = (tvChromeFocus != nil || tvTimelineFocused)
-            #else
-            let stillTvControlFocused = false
-            #endif
             guard showControls,
                   !curSp.isPaused,
                   curSp.errorMessage == nil,
                   !isScrubbing,
-                  !stillTvControlFocused,
                   !showSideGuide,
                   !showTracksSheet,
                   !showUserAgentPicker,
@@ -2180,9 +2194,13 @@ struct PlayerOverlayView: View {
     }
 
     private func triggerAutoSkipBanner(for seg: JellyfinMediaSegment) {
-        let label = (seg.type == .outro)
-            ? model.loc("player_auto_skipped_outro")
-            : model.loc("player_auto_skipped_intro")
+        let label: String
+        switch seg.type {
+        case .intro: label = model.loc("player_auto_skipped_intro")
+        case .outro: label = model.loc("player_auto_skipped_outro")
+        case .commercial: label = model.loc("recordings_ad_skipped")
+        default: label = model.loc("apple_segment_skipped")
+        }
         autoSkipBannerTask?.cancel()
         autoSkippedUndoPosMs = seg.startMs
         withAnimation(.easeInOut(duration: 0.2)) {
@@ -2225,7 +2243,7 @@ struct PlayerOverlayView: View {
                     if let pos = titlePosition, !isScrubbing, st.jellyfinSkipMode != .off,
                        let slot = handle as? ApplePlayerSlotHandle,
                        let segment = sp.activeMediaSegments.first(where: {
-                           ($0.type == .intro || $0.type == .outro || $0.type == .commercial) &&
+                           $0.type.isSkippable &&
                            pos >= $0.startMs && pos < $0.endMs
                        }) {
                         prompt = SkipPrompt(slot: ObjectIdentifier(slot), generation: slot.currentOpenGeneration(),
@@ -2257,7 +2275,7 @@ struct PlayerOverlayView: View {
                             triggerAutoSkipBanner(for: skipped)
                         } else if sp.isIptvVodPlayback && st.introDbEnabled,
                                   let seg = sp.activeMediaSegments.first(where: {
-                                      ($0.type == .intro || $0.type == .outro) &&
+                                      $0.type.isSkippable &&
                                       pos >= $0.startMs && pos < $0.endMs &&
                                       !autoSkippedLocalIds.contains($0.id)
                                   }) {

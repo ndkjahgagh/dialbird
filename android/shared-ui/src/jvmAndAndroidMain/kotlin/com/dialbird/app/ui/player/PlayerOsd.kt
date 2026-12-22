@@ -1,5 +1,6 @@
 package com.dialbird.app.ui.player
 
+import kotlin.math.roundToInt
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -412,7 +413,7 @@ internal fun PlayerOsdFormatBadgesHost(
             VerifiedStreamStats(
                 width = it.videoWidth,
                 height = it.videoHeight,
-                fps = it.frameRate.toInt(),
+                fps = it.frameRate.roundToInt(),
                 // The shared HDR pill below carries the current detected format.
                 hdrFormat = "SDR",
                 titleHash = 0,

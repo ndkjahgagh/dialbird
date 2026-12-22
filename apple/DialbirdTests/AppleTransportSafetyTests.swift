@@ -162,6 +162,10 @@ final class AppleTransportSafetyTests: XCTestCase {
         XCTAssertEqual(AppleSmbExclusiveIndexConnection.formatHostForConnect("[2001:db8::10]"), "[2001:db8::10]")
         XCTAssertEqual(AppleSmbExclusiveIndexConnection.formatHostForConnect("192.168.1.25"), "192.168.1.25")
         XCTAssertEqual(AppleSmbExclusiveIndexConnection.formatHostForConnect("nas.local"), "nas.local")
+        XCTAssertEqual(AppleSmbExclusiveIndexConnection.formatHostForConnect("nas.local:1445"), "nas.local:1445")
+        XCTAssertEqual(AppleSmbExclusiveIndexConnection.formatHostForConnect("[fd12::1]:1445"), "[fd12::1]:1445")
+        XCTAssertTrue(AppleNetworkAddressPolicy.isPrivateOrLanHost("nas"))
+        XCTAssertFalse(AppleNetworkAddressPolicy.isPrivateOrLanHost("cdn.example.org"))
     }
 
     func testProtectedHlsDetectsExtensionlessGenericBodiesAcrossCallbacks() throws {
@@ -442,10 +446,13 @@ final class AppleTransportSafetyTests: XCTestCase {
         XCTAssertFalse(AppleStreamSecurity.isPrivateOrLanUrl(tsUrl))
 
         let routeDefault = try XCTUnwrap(proxy.registerRoute(targetUrl: plexUrl, headers: ["X-Plex-Token": "tok"]))
+        XCTAssertEqual(proxy.initialTargetIsLan(routeId: routeDefault.routeId), false)
         proxy.revokeRoute(routeDefault.routeId)
         let routeLan = try XCTUnwrap(proxy.registerRoute(targetUrl: plexUrl, headers: ["X-Plex-Token": "tok"], allowPrivateLan: true))
+        XCTAssertEqual(proxy.initialTargetIsLan(routeId: routeLan.routeId), true)
         proxy.revokeRoute(routeLan.routeId)
         let routeTs = try XCTUnwrap(proxy.registerRoute(targetUrl: tsUrl, headers: ["Authorization": "MediaBrowser Token=\"t\""], allowPrivateLan: true))
+        XCTAssertEqual(proxy.initialTargetIsLan(routeId: routeTs.routeId), true)
         proxy.revokeRoute(routeTs.routeId)
     }
 
@@ -531,7 +538,7 @@ final class AppleTransportSafetyTests: XCTestCase {
         }
         XCTAssertTrue(rewritten.contains("uri=\"http://127.0.0.1/relay/live/keys/lower.key\""))
         XCTAssertTrue(rewritten.contains("URI=http://127.0.0.1/relay/init/unquoted.mp4,BYTERANGE=\"100@0\""))
-        XCTAssertFalse(rewritten.contains("127.0.0.1/blocked.key"))
+        XCTAssertFalse(rewritten.contains("blocked.key"))
         XCTAssertFalse(rewritten.contains("169.254.169.254"))
         // Orphaned #EXTINF preceding the blocked segment must be removed while keeping the valid segment's #EXTINF.
         XCTAssertFalse(rewritten.contains("Blocked Metadata Segment"))
@@ -562,7 +569,7 @@ final class AppleTransportSafetyTests: XCTestCase {
         XCTAssertTrue(rewrittenMpd.contains("<BaseURL>http://127.0.0.1/relay/dash/media"))
         XCTAssertTrue(rewrittenMpd.contains("initialization=\"http://127.0.0.1/relay/dash/media/init.mp4\""))
         XCTAssertTrue(rewrittenMpd.contains("media=\"http://127.0.0.1/relay/dash/media/chunk_$Number$.m4s\""))
-        XCTAssertFalse(rewrittenMpd.contains("127.0.0.1/evil"))
+        XCTAssertFalse(rewrittenMpd.contains("evil"))
 
         // DTD / XXE manifests must be rejected outright.
         let xxeMpd = "<!DOCTYPE MPD [ <!ENTITY xxe SYSTEM \"file:///etc/passwd\"> ]><MPD>&xxe;</MPD>"
@@ -765,12 +772,16 @@ final class AppleTransportSafetyTests: XCTestCase {
         XCTAssertEqual(pool.pooledRouteCount, 1)
 
         let r2 = try XCTUnwrap(pool.createRoute(host: "two.example.invalid", port: 443, approvedAddressLiterals: ["192.0.2.20"]))
+        r2.close()
         let r3 = try XCTUnwrap(pool.createRoute(host: "three.example.invalid", port: 443, approvedAddressLiterals: ["192.0.2.30"]))
         XCTAssertEqual(pool.pooledRouteCount, 2)
-        r2.close()
+        XCTAssertEqual(pool.pooledHosts, Set(["two.example.invalid", "three.example.invalid"]))
         r3.close()
 
         now += 61.0
+        let r4 = try XCTUnwrap(pool.createRoute(host: "four.example.invalid", port: 443, approvedAddressLiterals: ["192.0.2.40"]))
+        XCTAssertEqual(pool.pooledHosts, Set(["four.example.invalid"]))
+        r4.close()
         pool.invalidateAll()
         XCTAssertEqual(pool.pooledRouteCount, 0)
     }

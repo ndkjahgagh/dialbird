@@ -1338,7 +1338,7 @@ class IptvPlayerPool(
             )
         }
         slot.lastEngineConfig = config
-        val tunnelingAllowed = slotTunnelingFailed[slotIndex] != true &&
+        val tunnelingAllowed = slot.player.playbackParameters.speed == 1f && slotTunnelingFailed[slotIndex] != true &&
             shouldEnableTunneling(
                 config = config,
                 isMultiView = slot.isMultiViewMode,
@@ -2035,6 +2035,18 @@ class IptvPlayerPool(
     fun setPlaybackSpeed(slotIndex: Int, speed: Float) {
         val slot = slots[slotIndex] ?: return
         val clamped = if (speed.isFinite()) speed.coerceIn(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED) else 1.0f
+        val tunnel = slotTunnelingFailed[slotIndex] != true && DialbirdAudioSinkWrapper.shouldEnableTunneling(
+            config = slot.lastEngineConfig,
+            isMultiView = slot.isMultiViewMode,
+            isLiveContent = slot.isLiveStream,
+            isTvDevice = isTvDevice(context),
+            bluetoothAudioActive = DialbirdAudioCapabilities.isBluetoothAudioOutputActive(context, mediaAudioAttributes),
+            playbackSpeed = clamped,
+        )
+        if (slot.tunnelingActive != tunnel) {
+            slot.trackSelector.parameters = slot.trackSelector.buildUponParameters().setTunnelingEnabled(tunnel).build()
+            slot.tunnelingActive = tunnel
+        }
         slot.player.playbackParameters = PlaybackParameters(clamped)
     }
 
@@ -2241,7 +2253,7 @@ class IptvPlayerPool(
             else -> inferredFormat
         }
         slot.currentFormat = effectiveFormat
-        slot.lastPlaybackRequest = request
+        // Keep the original request (portal resolver, quota and engine preference) for subsequent rebuilds.
         val isProgressiveTsLive = isLive && !slot.isMultiViewMode &&
             (effectiveFormat == StreamFormat.PROGRESSIVE_TS ||
                 (effectiveFormat == StreamFormat.AUTO && inferredFormat == StreamFormat.PROGRESSIVE_TS))

@@ -39,6 +39,43 @@ import kotlin.test.assertTrue
 class UserSyncAndEpgRemediationTest {
 
     @Test
+    fun syncPurgesOnlyAcceptedDeletionsWithDownloadRowsAvailableToTheTransferManager() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val purged = mutableListOf<String>()
+            val repo = UserSyncRepository(
+                db, InMemoryPreferencesStore(), InMemorySecretStore(),
+                purgeProfileDownloads = { id ->
+                    assertEquals(listOf("dl-$id"), db.vodDownloadDao().getForProfile(id).map { it.downloadId })
+                    purged += id
+                    db.vodDownloadDao().deleteForProfile(id)
+                },
+            )
+            for (id in listOf("child", "adult")) {
+                db.userProfileDao().upsert(UserProfileEntity(id = id, name = id, isKidsProfile = id == "child"))
+                db.vodDownloadDao().upsert(
+                    VodDownloadEntity(
+                        downloadId = "dl-$id", profileId = id, sourceId = "playlist", itemKind = "movie",
+                        itemId = "m", title = "Test", streamRef = "ref", localPath = "/media/$id.mp4",
+                        status = VodDownloadEntity.STATUS_PAUSED,
+                    ),
+                )
+            }
+            val incoming = UserSyncPayload(
+                exportedAtEpochMs = 10_000L, deviceId = "dev-b",
+                profiles = listOf("adult", "child").map {
+                    SyncedProfile(id = it, name = "", updatedAtEpochMs = 10_000L, deleted = true)
+                },
+            )
+            repo.applyMergedPayload(incoming)
+            assertEquals(listOf("adult"), purged)
+            assertEquals(listOf("child"), db.vodDownloadDao().getAll().map { it.profileId })
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun userSyncP141FixesEvictionClobberClampingSidecarDeletionErrorRedactionAndWeakEtag() = runBlocking {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
         val prefs = InMemoryPreferencesStore()
@@ -86,6 +123,14 @@ class UserSyncAndEpgRemediationTest {
                     subtitleSidecarsJson = """[{"streamId":1,"codec":"srt","url":"/local/subs/m1.en.srt"},{"streamId":2,"codec":"srt","url":"https://remote.example.invalid/sub.srt"}]""",
                 ),
             )
+            val shared = VodDownloadEntity(
+                downloadId = "shared-del", profileId = "p-del", sourceId = "s1", itemKind = "movie",
+                itemId = "m2", title = "Shared", streamRef = "ref", localPath = "/local/videos/shared.mp4",
+                posterUrl = "/local/posters/shared.jpg", status = VodDownloadEntity.STATUS_COMPLETED,
+                subtitleSidecarsJson = """[{"streamId":3,"codec":"srt","url":"/local/subs/shared.srt"}]""",
+            )
+            db.vodDownloadDao().upsert(shared)
+            db.vodDownloadDao().upsert(shared.copy(downloadId = "shared-kept", profileId = "default"))
             val incoming = UserSyncPayload(
                 exportedAtEpochMs = 10_000_000L,
                 deviceId = "dev-b",
@@ -113,7 +158,11 @@ class UserSyncAndEpgRemediationTest {
             assertNull(clamped.backupChannelId)
             assertEquals("AUTO", clamped.preferredEngine)
             assertEquals(-100, clamped.audioGainPercent)
-            assertTrue("/local/videos/m1.mp4" in deletedFiles)
+            for (suffix in listOf("", ".part", ".ckpt", ".ckpt.tmp")) {
+                assertTrue("/local/videos/m1.mp4$suffix" in deletedFiles)
+            }
+            assertEquals(listOf("shared-kept"), db.vodDownloadDao().getAll().map { it.downloadId })
+            assertFalse(deletedFiles.any { "shared" in it }, "Shared media, partials, poster and subtitle must survive")
             assertTrue("/local/posters/m1.jpg" in deletedFiles)
             assertTrue("/local/subs/m1.en.srt" in deletedFiles)
             assertFalse("https://remote.example.invalid/sub.srt" in deletedFiles)

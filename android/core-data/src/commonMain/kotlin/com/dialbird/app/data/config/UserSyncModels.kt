@@ -189,9 +189,12 @@ data class UserSyncPayload(
     val enabledAppModules: EnabledAppModules? = null,
     val enabledAppModulesUpdatedAtEpochMs: Long = 0L,
     val speedTestClearedAtEpochMs: Long = 0L,
+    // Only digests, never a provider URL, stream reference or account name.
+    val sourceKeys: Map<String, String> = emptyMap(),
+    val channelKeys: Map<String, String> = emptyMap(),
 ) {
     companion object {
-        const val CURRENT_SYNC_SCHEMA_VERSION = 2
+        const val CURRENT_SYNC_SCHEMA_VERSION = 3
     }
 }
 

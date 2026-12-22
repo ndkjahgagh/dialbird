@@ -21,6 +21,7 @@ fun SyncStringKey.toComposeResource(): StringResource? = when (this) {
     SyncStringKey.ERR_LOCAL_DOC_UNAVAILABLE -> Res.string.err_sync_local_doc_unavailable
     SyncStringKey.ERR_PLAYLIST_DOC_UNAVAILABLE -> Res.string.err_sync_playlist_doc_unavailable
     SyncStringKey.ERR_EMPTY_PLAYLIST -> Res.string.err_sync_empty_playlist
+    SyncStringKey.ERR_AMBIGUOUS_SAVED_CHANNELS -> Res.string.err_sync_ambiguous_saved_channels
     SyncStringKey.ERR_INVALID_PLAYLIST -> Res.string.err_sync_invalid_playlist
     SyncStringKey.ERR_REPLAY_INCOMPLETE -> Res.string.err_sync_replay_incomplete
     SyncStringKey.ERR_PORTAL_REPLAYS_UNAVAILABLE -> Res.string.err_sync_portal_replays_unavailable

@@ -19,7 +19,8 @@ object OfflineDownloadPolicy {
     ): Boolean {
         if (state.isProfileSelectionRequired) return false
         if (entry.profileId != state.activeProfile.id) return false
-        if (entry.itemKind == com.dialbird.app.vod.VodDownloadManager.CATCHUP) {
+        val catchup = entry.itemKind == com.dialbird.app.vod.VodDownloadManager.CATCHUP
+        if (catchup) {
             val ref = CatchupRef.decode(entry.itemId) ?: return false
             val channel = if (channelById != null) {
                 channelById[ref.channelId]?.takeIf { it.sourceId == entry.sourceId }
@@ -27,7 +28,14 @@ object OfflineDownloadPolicy {
                 state.allEnabledChannels.firstOrNull {
                     it.sourceId == entry.sourceId && it.channelId == ref.channelId
                 }
-            } ?: return false
+            }
+            if (channel == null || state.sources.none { it.id == entry.sourceId && it.enabled }) {
+                // An offline copy remains manageable by its unrestricted owner after source removal.
+                // Never infer a missing channel's group, country or age eligibility.
+                return !ControllerAccessPolicy.isMutationBlocked(state) && !state.effectiveParentRules.restricted &&
+                    state.activeProfile.allowedGroupsJson.isNullOrBlank() &&
+                    ProfileController.parseCountryFilter(state.activeProfile.countryFilterJson)?.isActive != true
+            }
             if (!CatchupDownload.allowed(channel, state)) return false
         }
         val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
@@ -49,8 +57,8 @@ object OfflineDownloadPolicy {
                 if (effRules.blockAdult && ParentalGate.isAdultCategory(resolvedRating)) return false
             }
         }
-        if (!ParentalGate.allowsVodCategory(entry.subtitle, effRules, resolvedRating) ||
-            !ProfileController.allowsVodCategory(entry.subtitle, state.activeProfile)
+        if (!catchup && (!ParentalGate.allowsVodCategory(entry.subtitle, effRules, resolvedRating) ||
+            !ProfileController.allowsVodCategory(entry.subtitle, state.activeProfile))
         ) {
             return false
         }

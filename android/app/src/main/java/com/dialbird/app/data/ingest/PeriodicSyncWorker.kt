@@ -139,13 +139,7 @@ class PeriodicSyncWorker(
             }
         } else {
             val plexSecretsInit = runCatching {
-                updateSecretRedactionRegistry(
-                    allSecrets = creds.allSecrets().values,
-                    extraEpgUrls = creds.allExtraEpgUrls().values,
-                    smbDvrConfig = creds.getSmbDvrConfig(),
-                    jellyfinConfig = creds.getJellyfinConfig(),
-                    plexConfig = plexCfg,
-                )
+                updateSecretRedactionRegistry(creds, plexCfg)
             }
             plexSecretsInit.exceptionOrNull()?.let { if (it is CancellationException) throw it }
         }
@@ -209,8 +203,11 @@ class PeriodicSyncWorker(
             downloadsDir = downloadsDir,
             isWifiConnected = { isWifiOrUnmeteredNetwork(applicationContext) },
             maxStorageBytes = readMaxOfflineStorageBytes(applicationContext),
+            originalsOnly = true,
         )
         val parentalControls = ParentalControls(applicationContext)
+        smartManager.reconcileInterruptedDownloads()
+        if (isStopped) return false
         smartManager.evaluateAndSync(
             config = cfg,
             baseUrl = winner.baseUrl,
@@ -244,13 +241,7 @@ class PeriodicSyncWorker(
                     db.extraEpgSourceDao().clearLegacyUrl(item.id)
                 }
             }
-            updateSecretRedactionRegistry(
-                allSecrets = creds.allSecrets().values,
-                extraEpgUrls = creds.allExtraEpgUrls().values,
-                smbDvrConfig = creds.getSmbDvrConfig(),
-                jellyfinConfig = creds.getJellyfinConfig(),
-                plexConfig = plexCfg,
-            )
+            updateSecretRedactionRegistry(creds, plexCfg)
         }
         legacyMigration.exceptionOrNull()?.let { if (it is CancellationException) throw it }
         if (isStopped) return SyncSummary(0, 0, 0, 0, emptyList())
@@ -285,15 +276,16 @@ class PeriodicSyncWorker(
         )
         val duePlaylistIds = duePlan.duePlaylistIds
         val dueExtraEpgIds = duePlan.dueExtraEpgIds
-        val summary = if (duePlan.action == LaunchSyncAction.NONE || (duePlaylistIds != null && duePlaylistIds.isEmpty())) {
+        val primary = if (duePlan.action == LaunchSyncAction.NONE || (duePlaylistIds != null && duePlaylistIds.isEmpty())) {
             SyncSummary(0, 0, 0, 0, emptyList())
         } else {
-            when (scope) {
-                BackgroundSyncScope.EPG_ONLY -> repo.syncEpgOnlyEnabledSources(
+            when (duePlan.action) {
+                LaunchSyncAction.NONE -> SyncSummary(0, 0, 0, 0, emptyList())
+                LaunchSyncAction.EPG_ONLY -> repo.syncEpgOnlyEnabledSources(
                     globalDefaultUserAgent = defaultUa,
                     onlySourceIds = duePlaylistIds,
                 )
-                BackgroundSyncScope.FULL_CATALOG_AND_EPG -> {
+                LaunchSyncAction.FULL_SYNC -> {
                     val marketPrefs = if (flags.sportsEnabled) {
                         val bundle = SportsConfigLoader(applicationContext).loadBundledConfig()
                         val selectedMetros = prefs.getStringSet("selected_metros", emptySet()) ?: emptySet()
@@ -314,6 +306,15 @@ class PeriodicSyncWorker(
                 }
             }
         }
+        val guideOnly = duePlan.guideOnlyPlaylistIds
+        val summary = if (!isStopped && duePlan.action == LaunchSyncAction.FULL_SYNC && guideOnly.isNotEmpty()) {
+            val guide = repo.syncEpgOnlyEnabledSources(globalDefaultUserAgent = defaultUa, onlySourceIds = guideOnly)
+            primary.copy(
+                syncedSources = primary.syncedSources + guide.syncedSources,
+                failedSources = primary.failedSources + guide.failedSources,
+                errorMessages = primary.errorMessages + guide.errorMessages,
+            )
+        } else primary
         if (isStopped) return summary
         // Also refresh due extra standalone XMLTV feeds during periodic background sync (D-L7, P25).
         if (duePlan.action != LaunchSyncAction.NONE && (dueExtraEpgIds == null || dueExtraEpgIds.isNotEmpty())) {
@@ -331,6 +332,7 @@ class PeriodicSyncWorker(
                     for (r in results) {
                         val prev = extraById[r.id]
                         val succeeded = r.error.isNullOrBlank()
+                        if (prev != null) repo.recordExtraEpgOutcome(r.id, prev.name, nowSec, r.error)
                         db.extraEpgSourceDao().updateSyncMeta(
                             id = r.id,
                             etag = r.etag,
@@ -381,6 +383,8 @@ class PeriodicSyncWorker(
                             label = r.titleQuery.trim().take(80),
                             ruleType = com.dialbird.app.recording.AutoDvrRuleTypes.KEYWORD,
                             matchQuery = r.titleQuery.trim().take(120),
+                            prePaddingMinutes = prefs.getInt("dvr_pre_padding_min", 0),
+                            postPaddingMinutes = prefs.getInt("dvr_post_padding_min", 15),
                             channelId = r.channelId?.trim()?.takeIf { it.isNotEmpty() },
                             enabled = true,
                         )
@@ -662,20 +666,9 @@ class PeriodicSyncWorker(
         const val PREF_MODULE_JELLYFIN = ModulePreferenceKeys.PREF_MODULE_JELLYFIN
 
         internal fun updateSecretRedactionRegistry(
-            allSecrets: Collection<com.dialbird.app.data.config.SourceSecrets>,
-            extraEpgUrls: Collection<String>,
-            smbDvrConfig: com.dialbird.app.data.config.SmbDvrConfig?,
-            jellyfinConfig: com.dialbird.app.data.config.JellyfinConfig?,
-            plexConfig: PlexConfig?,
-        ) {
-            StreamUrlResolver.updateActiveConfiguredSecrets(
-                allSecrets = allSecrets,
-                extraEpgUrls = extraEpgUrls,
-                smbDvrConfig = smbDvrConfig,
-                jellyfinConfig = jellyfinConfig,
-                plexConfig = plexConfig,
-            )
-        }
+            provider: com.dialbird.app.data.config.SourceSecretProvider,
+            plexConfig: PlexConfig,
+        ) = StreamUrlResolver.refreshConfiguredSecrets(provider, plexConfig)
 
         internal fun resolvePlexSyncToken(cfg: PlexConfig): String {
             if (cfg.homeSessionLocked) return ""
@@ -685,13 +678,7 @@ class PeriodicSyncWorker(
         internal fun resolveAutoDvrOwnerProfile(
             allProfiles: List<UserProfileEntity>,
             fallbackProfile: UserProfileEntity?,
-        ): UserProfileEntity? {
-            return allProfiles.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile }
-                ?: allProfiles.firstOrNull { !it.isKidsProfile && it.allowedGroupsJson.isNullOrBlank() }
-                ?: allProfiles.firstOrNull { !it.isKidsProfile }
-                ?: allProfiles.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID }
-                ?: fallbackProfile
-        }
+        ): UserProfileEntity? = AutoDvrRuleEvaluator.resolveAutoDvrOwnerProfile(allProfiles, fallbackProfile)
 
         internal fun resolveWorkerResult(
             summary: SyncSummary?,

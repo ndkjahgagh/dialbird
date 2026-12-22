@@ -224,7 +224,7 @@ object ReminderScheduler {
         val dao = DialbirdDatabase.getInstance(appContext).reminderDao()
         val nowSec = System.currentTimeMillis() / 1000L
         runSuspendCatching { dao.pruneExpired(nowSec - MAX_LATE_WINDOW_SEC) }
-        val upcoming = runSuspendCatching { dao.getPending() }.getOrDefault(emptyList())
+        val upcoming = dao.getPending()
         val activeIds = upcoming.mapTo(HashSet()) { it.reminderId }
         if (canScheduleExactAlarms(appContext)) {
             recordExactAlarmDegraded(appContext, false)

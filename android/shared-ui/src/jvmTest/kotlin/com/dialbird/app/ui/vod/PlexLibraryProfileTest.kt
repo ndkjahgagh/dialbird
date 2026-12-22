@@ -80,7 +80,7 @@ class PlexLibraryProfileTest {
         val routeReady = CompletableDeferred<Unit>()
         val label = runBlocking { getString(Res.string.plex_current_profile, owner.title) }
         val protectedChoice = runBlocking { getString(Res.string.plex_profile_pin_required, owner.title) }
-        val unlock = runBlocking { getString(Res.string.parental_unlock) }
+        val pinTitle = runBlocking { getString(Res.string.plex_home_pin_title) }
         renderProfiles(plex.copy(homeSessionLocked = true, activeHomeUserUuid = "")) { uuid, pin ->
             assertEquals("1111", pin)
             calls += uuid
@@ -90,14 +90,14 @@ class PlexLibraryProfileTest {
         onNodeWithText(label).assertDoesNotExist()
         onNodeWithText(protectedChoice).performClick()
         repeat(3) { onNodeWithText("1").performClick() }
-        onNodeWithText(unlock).assertDoesNotExist()
+        onNodeWithText(pinTitle).assertIsDisplayed()
         assertTrue(calls.isEmpty())
         onNodeWithText("1").performClick()
         waitForIdle()
         assertEquals(listOf(owner.uuid), calls)
         routeReady.complete(Unit)
         waitForIdle()
-        onNodeWithText(unlock).assertDoesNotExist()
+        onNodeWithText(pinTitle).assertDoesNotExist()
         onNodeWithText(guest.title).assertDoesNotExist()
         onNodeWithText(label).assertIsFocused().performClick()
         onNodeWithText(guest.title).assertIsDisplayed()

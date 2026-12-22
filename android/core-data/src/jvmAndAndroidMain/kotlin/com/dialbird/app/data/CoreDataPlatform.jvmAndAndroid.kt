@@ -81,3 +81,5 @@ internal actual fun platformFormatSportsDateTime(
     }
     return formatter.format(Date(epochMs))
 }
+
+internal actual val appleHlsTranscoding: Boolean = false

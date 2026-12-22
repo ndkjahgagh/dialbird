@@ -256,6 +256,7 @@ class SportsController(
         ui.update { cur ->
             cur.copy(
                 games = emptyList(),
+                sportsRefreshing = false,
                 myTeams = emptyList(),
                 activeScoreAlert = null,
                 sports = SportsHubUiState(),
@@ -505,7 +506,8 @@ class SportsController(
         if (!sportsForeground && !isScoreAlertPollingEligible()) return
         sportsJob?.cancel()
         val myRefreshGen = refreshGen.incrementAndGet()
-        sportsJob = scope.launch {
+        ui.update { it.copy(sportsRefreshing = !alertOnly) }
+        val job = scope.launch {
             val enabledTeamConfigs = runSuspendCatching {
                 withContext(ioDispatcher) { store.getEnabledTeams() }
                     .map { sportsConfigLoader.entityToConfig(it) }
@@ -573,6 +575,12 @@ class SportsController(
             }
             lastEspnSnapshot = snap
             recomputeMatchedSports()
+        }
+        sportsJob = job
+        job.invokeOnCompletion {
+            ui.update { state ->
+                if (refreshGen.get() == myRefreshGen) state.copy(sportsRefreshing = false) else state
+            }
         }
     }
 

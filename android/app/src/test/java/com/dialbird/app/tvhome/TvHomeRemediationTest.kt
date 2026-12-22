@@ -13,6 +13,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Test
 
 /**
@@ -350,6 +351,30 @@ class TvHomeRemediationTest {
         assertNotEquals(hashA, hashChangedPos)
 
         // APP-P1-00: Poster HTTP client blocks HTTPS -> HTTP redirects
-        assertTrue(TvPosterCache.blockHttpsToHttpDowngradeEnabled)
+        val urls = mutableListOf<String>()
+        val dns = object : okhttp3.Dns {
+            override fun lookup(hostname: String) = listOf(java.net.InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8)))
+        }
+        val client = TvPosterCache.buildPosterClient(dns).newBuilder()
+            .addInterceptor { chain ->
+                val request = chain.request()
+                urls.add(request.url.toString())
+                okhttp3.Response.Builder()
+                    .request(request)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(302)
+                    .message("Found")
+                    .header("Location", "http://example.invalid/cover.jpg")
+                    .body(ByteArray(0).toResponseBody())
+                    .build()
+            }
+            .build()
+        val request = okhttp3.Request.Builder()
+            .url("https://example.invalid/cover.jpg")
+            .header("Authorization", "Bearer fixture")
+            .build()
+        val failure = runCatching { client.newCall(request).execute().use { it.code } }.exceptionOrNull()
+        assertTrue(failure is com.dialbird.app.data.ingest.CredentialTransportException)
+        assertEquals(listOf(request.url.toString()), urls)
     }
 }

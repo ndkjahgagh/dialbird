@@ -189,6 +189,20 @@ class IptvVodRepository(
         return result
     }
 
+    /** Bypass the bounded first-page cache, without retaining the rest of the catalog. */
+    suspend fun findXtreamItem(
+        source: PlaylistSourceEntity,
+        secrets: SourceSecrets,
+        kind: VodKind,
+        itemId: String,
+        globalDefaultUserAgent: String,
+    ) = tryWithXtreamBackup(secrets) { dnsIndex ->
+        xtreamClient.fetchVodItemsByCategoryAtDnsIndexAsync(
+            source.id, secrets, effectiveUserAgent(source, globalDefaultUserAgent), kind, "*", "",
+            backupDnsIndex = dnsIndex, wantedId = itemId,
+        ).items.singleOrNull()
+    }
+
     suspend fun getItemsAsync(
         source: PlaylistSourceEntity,
         secrets: SourceSecrets,

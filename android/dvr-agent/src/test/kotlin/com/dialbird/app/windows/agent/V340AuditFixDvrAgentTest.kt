@@ -185,19 +185,19 @@ class V340AuditFixDvrAgentTest {
                         channelId = "ch-xt1",
                         sourceId = "src-xt1",
                         streamRef = StreamFieldCipher(secrets1.streamStorageKey).seal("xtream:live:101.ts"),
-                        title = "Channel One",
+                        title = "Channel One", canonicalKey = "f1",
                     ),
                     ChannelEntity(
                         channelId = "ch-xt2",
                         sourceId = "src-xt2",
                         streamRef = StreamFieldCipher(secrets2.streamStorageKey).seal("xtream:live:102.ts"),
-                        title = "Channel Two",
+                        title = "Channel Two", canonicalKey = "f2",
                     ),
                     ChannelEntity(
                         channelId = "ch-xt3",
                         sourceId = "src-xt3",
                         streamRef = StreamFieldCipher(secrets3.streamStorageKey).seal("xtream:live:103.ts"),
-                        title = "Channel Three",
+                        title = "Channel Three", canonicalKey = "f3",
                     ),
                 ),
             )

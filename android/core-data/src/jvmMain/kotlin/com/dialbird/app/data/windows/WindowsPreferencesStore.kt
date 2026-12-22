@@ -183,7 +183,7 @@ class WindowsPreferencesStore internal constructor(
                 protector = protector,
                 isSealed = { readDiskEntryLockedFile(KEY_PARENTAL_STORE_SEALED)?.boolVal == true },
                 setSealed = { sealed ->
-                    edit(commit = true) {
+                    check(edit(commit = true) {
                         if (sealed) {
                             putBoolean(KEY_PARENTAL_STORE_SEALED, true)
                             putString(KEY_PARENTAL_STORE_SEALED_PROTECTION, protector?.protectionTag ?: "plaintext")
@@ -191,7 +191,7 @@ class WindowsPreferencesStore internal constructor(
                             remove(KEY_PARENTAL_STORE_SEALED)
                             remove(KEY_PARENTAL_STORE_SEALED_PROTECTION)
                         }
-                    }
+                    }) { "Could not persist parental store seal" }
                 },
                 sealedProtection = { readDiskEntryLockedFile(KEY_PARENTAL_STORE_SEALED_PROTECTION)?.strVal },
             ),
@@ -224,20 +224,22 @@ class WindowsPreferencesStore internal constructor(
         }
     }
 
-    private fun readStoredFileStatusFromDisk(file: File): DiskPrefsRead {
-        if (!file.isFile) return DiskPrefsRead.Missing
-        var raw: String? = null
+    private fun readTextWithRetry(file: File): String? {
         for (attempt in 0 until DISK_READ_MAX_ATTEMPTS) {
             try {
-                raw = file.readText(Charsets.UTF_8)
-                break
+                return file.readText(Charsets.UTF_8)
             } catch (_: java.io.IOException) {
                 if (attempt + 1 < DISK_READ_MAX_ATTEMPTS) {
                     runCatching { Thread.sleep(25L * (attempt + 1)) }
                 }
             }
         }
-        if (raw == null) return DiskPrefsRead.Unreadable
+        return null
+    }
+
+    private fun readStoredFileStatusFromDisk(file: File): DiskPrefsRead {
+        if (!file.isFile) return DiskPrefsRead.Missing
+        val raw = readTextWithRetry(file) ?: return DiskPrefsRead.Unreadable
         if (raw.isBlank()) return DiskPrefsRead.Missing
         return try {
             DiskPrefsRead.Loaded(json.decodeFromString(StoredPrefsFile.serializer(), raw))
@@ -298,7 +300,7 @@ class WindowsPreferencesStore internal constructor(
     @OptIn(ExperimentalEncodingApi::class)
     private fun readSealedLocked(sealing: ParentalStoreSeal): SealedRead {
         val sealed = runCatching { sealing.isSealed() }.getOrDefault(true)
-        val raw = runCatching { if (prefsFile.isFile) prefsFile.readText(Charsets.UTF_8) else "" }.getOrNull()
+        val raw = runCatching { if (prefsFile.isFile) readTextWithRetry(prefsFile) else "" }.getOrNull()
             ?: return SealedRead.Tampered
         if (raw.isBlank()) {
             return if (sealed) SealedRead.Tampered else SealedRead.Loaded(emptyMap(), rewrite = false)

@@ -16,27 +16,23 @@ object FuzzyEpgRemapper {
     private val COUNTRY_PREFIXES = setOf(
         "us", "usa", "uk", "gb", "ca", "au", "de", "fr", "es", "it", "nl", "pl", "tr", "se", "gr", "ua", "ru", "jp", "kr",
     )
+    private val AMBIGUOUS_WORDS = setOf("with", "west", "kids", "king", "kpop", "work", "wild", "week", "wide", "world")
+    private val QUALITY_TAGS = setOf("hd", "fhd", "uhd", "4k", "sd", "hevc", "raw")
+    private fun callsign(clean: String) = FCC_CALLSIGN_RE.findAll(clean).map { it.value.lowercase() }
+        .firstOrNull { it !in AMBIGUOUS_WORDS }
     private val FCC_CALLSIGN_RE = Regex("""\b([kw][a-z]{3})\b""", RegexOption.IGNORE_CASE)
 
     fun normalizeForMatch(raw: String): String {
         val norm = SmartChannelMapper.normalizeProviderText(raw).lowercase()
-        val tokens = ArrayList<String>()
-        val cur = StringBuilder()
-        for (ch in norm) {
-            if (ch in 'a'..'z' || ch in '0'..'9') {
-                cur.append(ch)
-            } else if (cur.isNotEmpty()) {
-                tokens.add(cur.toString())
-                cur.setLength(0)
-            }
-        }
-        if (cur.isNotEmpty()) tokens.add(cur.toString())
-        val cleaned = if (tokens.size > 1 && tokens.first() in COUNTRY_PREFIXES) {
-            tokens.drop(1)
-        } else {
-            tokens
-        }
-        return cleaned.filterNot { it in setOf("hd", "fhd", "uhd", "4k", "sd", "hevc", "raw") }.joinToString(" ")
+        val tokens = com.dialbird.app.data.UnicodeTextUtils.splitAlnum(norm)
+        val cleaned = if (tokens.size > 1 && tokens.first() in COUNTRY_PREFIXES) tokens.drop(1) else tokens
+        return cleaned.filterNot { it in QUALITY_TAGS }.joinToString(" ")
+    }
+
+    /** XMLTV IDs often use a country suffix, e.g. espn.us. Preserve the original ID for saving. */
+    private fun normalizeCandidate(label: String): String {
+        val suffix = label.substringAfterLast('.', "").lowercase()
+        return normalizeForMatch(if (suffix in COUNTRY_PREFIXES) label.substringBeforeLast('.') else label)
     }
 
     fun dryRun(
@@ -45,18 +41,18 @@ object FuzzyEpgRemapper {
         minScore: Double = 0.7,
     ): List<ProposedMapping> {
         if (unmappedChannels.isEmpty() || epgCandidates.isEmpty()) return emptyList()
-        val normEpg = epgCandidates.map { (id, label) ->
-            val clean = normalizeForMatch(label)
-            Triple(id, label, BackupSuggestionEngine.tokenizeForJaccard(clean))
+        // Never guess between equally plausible stations just because one sorts first.
+        val byExact = HashMap<String, Pair<String, String>?>()
+        val byCallsign = HashMap<String, Pair<String, String>?>()
+        fun index(map: MutableMap<String, Pair<String, String>?>, key: String, candidate: Pair<String, String>) {
+            if (key !in map) map[key] = candidate
+            else if (map[key]?.first != candidate.first) map[key] = null
         }
-        val byExact = HashMap<String, Pair<String, String>>()
-        val byCallsign = HashMap<String, Pair<String, String>>()
-        for ((id, label) in epgCandidates) {
-            val clean = normalizeForMatch(label)
-            if (clean.isNotEmpty() && clean !in byExact) byExact[clean] = id to label
-            FCC_CALLSIGN_RE.find(clean)?.groupValues?.get(1)?.lowercase()?.let { cs ->
-                if (cs !in byCallsign) byCallsign[cs] = id to label
-            }
+        val normEpg = epgCandidates.map { candidate ->
+            val clean = normalizeCandidate(candidate.second)
+            if (clean.isNotEmpty()) index(byExact, clean, candidate)
+            callsign(clean)?.let { index(byCallsign, it, candidate) }
+            Triple(candidate.first, candidate.second, BackupSuggestionEngine.tokenizeForJaccard(clean))
         }
         val out = ArrayList<ProposedMapping>()
         for ((chId, title) in unmappedChannels) {
@@ -66,8 +62,8 @@ object FuzzyEpgRemapper {
                 out.add(ProposedMapping(chId, title, tvgId, label, 1.0))
                 continue
             }
-            val csMatch = FCC_CALLSIGN_RE.find(clean)?.groupValues?.get(1)?.lowercase()?.let { byCallsign[it] }
-            if (csMatch != null) {
+            val csMatch = callsign(clean)?.let { byCallsign[it] }
+            if (csMatch != null && minScore <= 0.92) {
                 out.add(ProposedMapping(chId, title, csMatch.first, csMatch.second, 0.92))
                 continue
             }
@@ -79,6 +75,8 @@ object FuzzyEpgRemapper {
                 if (score > bestScore) {
                     bestScore = score
                     bestPair = tvgId to label
+                } else if (score == bestScore && bestPair?.first != tvgId) {
+                    bestPair = null
                 }
             }
             if (bestPair != null && bestScore >= minScore) {

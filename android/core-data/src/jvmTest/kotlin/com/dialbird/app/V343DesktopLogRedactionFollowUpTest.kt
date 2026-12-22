@@ -213,6 +213,17 @@ class V343DesktopLogRedactionFollowUpTest {
     }
 
     @Test
+    fun stderrUnbrokenFieldDoesNotExposeCredentialTail() {
+        val output = ByteArrayOutputStream()
+        val logged = mutableListOf<String>()
+        val tee = StderrLineTee(output, Charsets.UTF_8) { logged += it }
+        tee.write(("x".repeat(16_370) + "&password=BoundarySecret99\nnormal\n").encodeToByteArray())
+        assertFalse(output.toString(Charsets.UTF_8).contains("Secret99"))
+        assertTrue(logged.none { "Secret99" in it })
+        assertEquals("normal", logged.last())
+    }
+
+    @Test
     fun stderrTeeSplitsOversizedLineAtBoundaryWithoutLeakingBoundaryCredential() {
         val original = ByteArrayOutputStream()
         val logged = mutableListOf<String>()

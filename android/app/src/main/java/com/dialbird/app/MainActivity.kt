@@ -423,7 +423,16 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                 viewModel.uiState.map { it.isTvDevice }.distinctUntilChanged()
             }.collectAsState(initial = isTvDevice)
 
+            // Compose resources require an exact region for Brazilian Portuguese and Simplified Chinese.
+            val resourceConfig = remember(localConfig) {
+                val locale = localConfig.locales[0]
+                val resolved = com.dialbird.app.i18n.DialbirdLocales.byTag(locale.toLanguageTag())
+                if (resolved?.tag == "pt-BR" || resolved?.tag == "zh-CN") {
+                    Configuration(localConfig).apply { setLocale(java.util.Locale.forLanguageTag(resolved.tag)) }
+                } else localConfig
+            }
             CompositionLocalProvider(
+                androidx.compose.ui.platform.LocalConfiguration provides resourceConfig,
                 LocalLaunchVoiceSearch provides voiceSearchInvoker,
                 LocalIsVoiceSearchAvailable provides isVoiceSearchAvailableState.value,
                 LocalLaunchDvrFolderPicker provides dvrFolderInvoker,

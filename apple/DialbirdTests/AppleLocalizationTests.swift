@@ -15,6 +15,7 @@ final class AppleLocalizationTests: XCTestCase {
 
     func testDialbirdFormatStringAndStringsBridge() throws {
         let bridge = AppleStringsBridge()
+        bridge.setLanguageTag("en")
         XCTAssertEqual(
             dialbirdFormatString("Synced %1$@ (%2$lld channels)", args: ["TestSource", NSNumber(value: 42)]),
             "Synced TestSource (42 channels)"
@@ -23,7 +24,7 @@ final class AppleLocalizationTests: XCTestCase {
             dialbirdFormatString("%02d:%02d %.2f", args: [NSNumber(value: 5), NSNumber(value: 9), NSNumber(value: 3.14159)]),
             "05:09 3.14"
         )
-        XCTAssertFalse(bridge.string(forKey: "nav_tv_guide").isEmpty)
+        XCTAssertNotEqual(bridge.string(forKey: "nav_tv_guide"), "nav_tv_guide")
 
         // Exercise single-arg and multi-arg plural formatting without C-vararg crash.
         XCTAssertTrue(bridge.pluralString(forKey: "sources", count: 3).contains("3"))
@@ -46,11 +47,24 @@ final class AppleLocalizationTests: XCTestCase {
 
         // Also invoke bridge.pluralString directly on multi-arg plural keys to ensure no EXC_BAD_ACCESS.
         let jfMsg = bridge.pluralString(forKey: "jellyfin_artwork_load_failed", count: 2, args: ["Jellyfin"])
-        XCTAssertFalse(jfMsg.isEmpty)
+        XCTAssertNotEqual(jfMsg, "jellyfin_artwork_load_failed")
+        XCTAssertTrue(jfMsg.contains("Jellyfin"))
+        XCTAssertTrue(jfMsg.contains("2"))
         let obMsg = bridge.pluralString(forKey: "onboarding_source_channels", count: 10, args: ["Example"])
-        XCTAssertFalse(obMsg.isEmpty)
+        XCTAssertNotEqual(obMsg, "onboarding_source_channels")
+        XCTAssertTrue(obMsg.contains("Example"))
+        XCTAssertTrue(obMsg.contains("10"))
         let mvMsg = bridge.pluralString(forKey: "multiview_save_current_layout", count: 4, args: ["2x2"])
-        XCTAssertFalse(mvMsg.isEmpty)
+        XCTAssertNotEqual(mvMsg, "multiview_save_current_layout")
+        XCTAssertTrue(mvMsg.contains("2x2"))
+        XCTAssertTrue(mvMsg.contains("4"))
+    }
+
+    func testGermanSyncFailureUsesCatalog() {
+        let bridge = AppleStringsBridge()
+        bridge.setLanguageTag("de")
+        let translated = bridge.syncText(resource: "err_sync_provider_timeout", count: -1, fallback: "fallback", args: [])
+        XCTAssertTrue(translated.contains("Zeitüberschreitung"))
     }
 
     func testDialbirdTimeFormatterCachingAndConsistency() throws {

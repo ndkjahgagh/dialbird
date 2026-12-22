@@ -254,7 +254,12 @@ class UserSyncControllerTest {
     }
 
     @Test
-    fun midFlightSyncDoesNotPublishStaleStatusAfterClearUserSyncConfig(): Unit = runBlocking {
+    fun midFlightSyncDoesNotPublishStaleStatusAfterClearUserSyncConfig() = runClearRace(blocked = false)
+
+    @Test
+    fun blockedClearDoesNotCancelAnInFlightSynchronization() = runClearRace(blocked = true)
+
+    private fun runClearRace(blocked: Boolean): Unit = runBlocking {
         val dir = Files.createTempDirectory("dialbird-usersync-clear-race-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
         val mainExec = Executors.newSingleThreadExecutor { r -> Thread(r, "usersync-race-main") }
@@ -319,6 +324,24 @@ class UserSyncControllerTest {
                 ),
             )
 
+            if (blocked) {
+                val current = checkNotNull(parent.coroutineContext[Job])
+                val owners = current.children.toList()
+                val before = owners.flatMap { it.children.toList() }.toSet()
+                controller.syncNowWithUserRemote()
+                try {
+                    assertTrue("sync must enter WebDAV PUT", putEntered.await(5, TimeUnit.SECONDS))
+                    val sync = (owners.flatMap { it.children.toList() } - before).filter { it.isActive }
+                    assertTrue(sync.isNotEmpty())
+                    ui.update { it.copy(parent = ParentRules(enabled = true, unlocked = false)) }
+                    withContext(mainDispatcher) { controller.clearUserSyncConfig() }
+                    assertTrue("blocked clear must leave the sync active", sync.all { it.isActive })
+                    assertTrue(ui.value.userSyncStatus.isConfigured)
+                } finally {
+                    putRelease.countDown()
+                }
+                return@runBlocking
+            }
             val syncDeferred = async(ioDispatcher) { controller.syncNowWithUserRemoteAsync() }
             assertTrue("sync must enter WebDAV PUT", putEntered.await(5, TimeUnit.SECONDS))
 
@@ -446,7 +469,7 @@ class UserSyncControllerTest {
                     ),
                 ),
             )
-            controller.clearUserSyncConfig()
+            controller.clearUserSyncConfigAsync()
 
             // Cold-start locked profile placeholder must also block mutations.
             ui.update {
@@ -469,7 +492,7 @@ class UserSyncControllerTest {
                     ),
                 ),
             )
-            controller.clearUserSyncConfig()
+            controller.clearUserSyncConfigAsync()
 
             assertTrue("blocked callers must never touch secret store", recordingStore.callThreads.isEmpty())
         } finally {

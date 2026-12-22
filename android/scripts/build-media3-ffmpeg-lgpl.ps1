@@ -13,6 +13,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($AllowUnpinnedUpstream) {
+    # Apply the opt-out only to upstream inputs. Explicit hashes and the AAR remain mandatory.
+    if (-not $PSBoundParameters.ContainsKey("ExpectedFfmpegTarSha256")) { $ExpectedFfmpegTarSha256 = "" }
+    if (-not $PSBoundParameters.ContainsKey("ExpectedJniCcSha256")) { $ExpectedJniCcSha256 = "" }
+    if (-not $PSBoundParameters.ContainsKey("ExpectedPatchedJniCcSha256")) { $ExpectedPatchedJniCcSha256 = "" }
+}
 
 function Assert-NoForbiddenGplMarkers {
     param(
@@ -125,7 +131,9 @@ try {
     if (-not $pyExe) {
         throw "Python 3 is required to apply $patchScript"
     }
-    & $pyExe $patchScript $jniCc
+    $patchArgs = @($patchScript, $jniCc)
+if ($AllowUnpinnedUpstream) { $patchArgs += "--allow-unpinned" }
+& $pyExe @patchArgs
     if ($LASTEXITCODE -ne 0) { throw "Failed to apply $patchScript to $jniCc" }
     [void](Assert-OptionalSha256 -Path $jniCc -Label "Media3-$Media3Version ffmpeg_jni.cc (patched)" -Expected $ExpectedPatchedJniCcSha256 -RequirePinned:(-not $AllowUnpinnedUpstream))
 

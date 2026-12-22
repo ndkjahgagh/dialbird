@@ -236,12 +236,14 @@ internal class DesktopAppServices(
         Thread({
             runCatching {
                 runBlocking {
+                    runCatching { store.flushShutdownWatchProgress() }
                     store.flushShutdownStopReports(1_500L)
                 }
             }
             runCatching { rawPlaybackEngine.removeListener(volumeSyncListener) }
             runCatching { periodicSyncScheduler.stop() }
             // VP1-DSK-15: cancel appScope before store.onCleared() so EDT coroutines stop before store teardown.
+            runCatching { DesktopSensitiveClipboard.flush() }
             runCatching { appScope.cancel() }
             if (SwingUtilities.isEventDispatchThread()) {
                 runCatching { store.onCleared() }
@@ -459,7 +461,8 @@ internal class DesktopAppServices(
                 plexConfigProvider = { plexSecretStore.getPlexConfig() },
                 fallbackSmbDvrConfigProvider = { creds.getSmbDvrConfig() },
             )
-            val initialNativeHdrSurface = Platform.isWindows() &&
+            if (Platform.isWindows()) rawPlaybackEngine.displayHdrController.recoverCrashMarkerAsync()
+        val initialNativeHdrSurface = Platform.isWindows() &&
                 prefs.getBoolean(DesktopTrayManager.PREF_NATIVE_HDR_SURFACE, false)
             val playbackEngine = DesktopPlaybackEngine(rawPlaybackEngine)
             // P163: Persist LGPL DFA audit stamp in cacheDir (SHA-256 tamper verification still runs every launch).
@@ -548,6 +551,7 @@ internal class DesktopAppServices(
                 },
                 periodicScheduler = periodicSyncScheduler,
                 startupCatalogStore = storePlatform.startupCatalogStore,
+                cancelBooking = { taskScheduler.deleteRecordingTask(it) },
             )
             val espnFetcher = createDesktopEspnFetcher(
                 httpClient = httpClient,
@@ -562,6 +566,7 @@ internal class DesktopAppServices(
             }
             val parentalControls = ParentalControls(
                 prefs = parentalPrefs,
+        messageResolver = strings,
                 elapsed = storePlatform::elapsedRealtimeMs,
                 bootCount = storePlatform::bootCount,
             )

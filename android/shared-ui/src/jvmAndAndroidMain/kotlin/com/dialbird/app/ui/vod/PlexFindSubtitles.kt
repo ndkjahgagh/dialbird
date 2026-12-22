@@ -19,6 +19,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.data.config.runSuspendCatching
@@ -143,17 +144,17 @@ internal fun <T> PlexSubtitleDialogCore(
     var message by remember { mutableStateOf<StringResource?>(null) }
     var offers by remember(language, forced, sdh) { mutableStateOf(emptyList<PlexSubtitleOption<T>>()) }
     var pick by remember(offers) { mutableStateOf<PlexSubtitleOption<T>?>(null) }
-    var hadPick by remember { mutableStateOf(false) }
+    var restoreSearchFocus by remember { mutableStateOf(false) }
     val forcedLabel = stringResource(Res.string.plex_track_forced)
 
     LaunchedEffect(pick, busy) {
         if (busy) return@LaunchedEffect
         if (pick != null) {
-            hadPick = true
+            restoreSearchFocus = true
             withFrameNanos { }
             runCatching { confirmFocus.requestFocus() }
-        } else if (hadPick) {
-            hadPick = false
+        } else if (restoreSearchFocus) {
+            restoreSearchFocus = false
             withFrameNanos { }
             runCatching { focus.requestFocus() }
         }
@@ -192,14 +193,15 @@ internal fun <T> PlexSubtitleDialogCore(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    DialbirdActionPill(label = forcedLabel, selected = forced, onClick = { forced = !forced })
-                    DialbirdActionPill(label = "SDH", selected = sdh, onClick = { sdh = !sdh })
+                    DialbirdActionPill(label = forcedLabel, selected = forced, selectable = true, role = Role.Checkbox, onClick = { forced = !forced })
+                    DialbirdActionPill(label = "SDH", selected = sdh, selectable = true, role = Role.Checkbox, onClick = { sdh = !sdh })
                     DialbirdActionPill(
                         label = stringResource(Res.string.common_search),
                         focusRequester = focus,
                         enabled = language.length in 2..3,
                         onClick = {
                             if (!busy) {
+                                restoreSearchFocus = true
                                 busy = true
                                 message = null
                                 scope.launch {

@@ -34,6 +34,13 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.ui.text.input.ImeAction
+import com.dialbird.app.data.mapping.CountryPreset
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -639,8 +646,14 @@ fun ProfilePinPromptDialog(
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.NumberPassword,
                         autoCorrectEnabled = false,
+                        imeAction = ImeAction.Done,
                     ),
-                    modifier = Modifier.fillMaxWidth().focusRequester(initialFocus),
+                    keyboardActions = KeyboardActions(onDone = { submitNow() }),
+                    modifier = Modifier.fillMaxWidth().focusRequester(initialFocus).onPreviewKeyEvent { event ->
+                        if (event.key != Key.Enter && event.key != Key.NumPadEnter) return@onPreviewKeyEvent false
+                        if (event.type == KeyEventType.KeyUp) submitNow()
+                        true
+                    },
                 )
             }
             error?.let { err ->
@@ -747,7 +760,11 @@ fun ProfileEditorDialog(
     val groupLabels = mutableMapOf<String, String>()
     groupCandidates.forEach { group -> groupLabels[group] = DialbirdStringMappers.localizedBucketLabel(group) }
     val labelCounts = groupLabels.values.groupingBy { it }.eachCount()
-    val countryPresets = remember { CountryChannelFilter.POPULAR_COUNTRIES.take(12) }
+    val countryPresets = remember(initialCountryFilter) {
+        val presets = CountryChannelFilter.POPULAR_COUNTRIES
+        val extra = initialCountryFilter.allowedCountries - presets.map { it.code }.toSet()
+        presets + extra.sorted().map { CountryPreset(it, java.util.Locale("", it).displayCountry) }
+    }
 
     AdaptiveDialogScaffold(
         title = stringResource(if (existing == null) Res.string.profiles_create_title else Res.string.profiles_edit_title),

@@ -242,7 +242,13 @@ internal class DeepLinkCoordinator(
                     return true
                 }
                 val replay = st.sportsReplays.firstOrNull { it.replayId == pending.replayId }
-                    ?: return false
+                if (replay == null) {
+                    if (store.catalogProjection.hasLoadedReplays) {
+                        pendingDeepLink = null
+                        store.showToast(store.str(VmStringKey.ERR_REPLAY_UNAVAILABLE))
+                    }
+                    return false
+                }
                 pendingDeepLink = null
                 if (!ParentalGate.allowsVodCategory(replay.categoryName, effectiveRules) ||
                     !ProfileController.allowsVodCategory(replay.categoryName, st.activeProfile)
@@ -302,11 +308,17 @@ internal class DeepLinkCoordinator(
             is PendingDeepLink.Recording -> {
                 if (pending.recordingId in st.trashedRecordingIds) {
                     pendingDeepLink = null
-                    store.showToast(store.str(VmStringKey.ERR_CHANNEL_NO_LONGER_AVAILABLE))
+                    store.showToast(store.str(VmStringKey.ERR_RECORDING_UNAVAILABLE))
                     return false
                 }
                 val rec = st.recordings.firstOrNull { it.id == pending.recordingId }
-                    ?: return false
+                if (rec == null) {
+                    if (store.catalogProjection.hasLoadedRecordings) {
+                        pendingDeepLink = null
+                        store.showToast(store.str(VmStringKey.ERR_RECORDING_UNAVAILABLE))
+                    }
+                    return false
+                }
                 pendingDeepLink = null
                 val rawById = store.catalogProjection.rawEnabledChannelsById
                 val byId = rawById.ifEmpty {

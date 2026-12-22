@@ -138,9 +138,7 @@ jobs:
 
       - name: Install XcodeGen
         run: |
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
-          fi
+          bash apple/scripts/install-pinned-xcodegen.sh
           xcodebuild -version
 
       - name: Run KMP Common & Apple Simulator Tests
@@ -394,7 +392,7 @@ jobs:
           PY
 
       - name: Install XcodeGen
-        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+        run: bash apple/scripts/install-pinned-xcodegen.sh
 
       - name: Assemble DialbirdCore Release XCFramework
         working-directory: android
@@ -407,6 +405,10 @@ jobs:
           for fw in ../apple/Frameworks/DialbirdCore.xcframework/*/DialbirdCore.framework; do
             cp ../apple/DialbirdCore/PrivacyInfo.xcprivacy "$fw/PrivacyInfo.xcprivacy"
           done
+
+      - name: Generate Xcode Project
+        working-directory: apple
+        run: xcodegen generate
 
       - name: Import Distribution Certificate and Provisioning Profiles
         env:
@@ -436,10 +438,6 @@ jobs:
 
           mkdir -p "$HOME/.appstoreconnect/private_keys"
           echo "$ASC_KEY_BASE64" | base64 --decode > "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
-
-      - name: Generate Xcode Project
-        working-directory: apple
-        run: xcodegen generate
 
       - name: Archive and export the iOS IPA
         working-directory: apple

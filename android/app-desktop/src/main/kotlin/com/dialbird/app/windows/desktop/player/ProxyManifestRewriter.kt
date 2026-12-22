@@ -660,6 +660,18 @@ internal class ProxyManifestRewriter(
             }
         }
 
+        internal fun hasAmbiguousPlaylistPrefix(bytes: ByteArray, text: String): Boolean {
+            if (bytes.size >= 2) {
+                val first = bytes[0].toInt() and 0xff
+                val second = bytes[1].toInt() and 0xff
+                if ((first == 0xff && second == 0xfe) || (first == 0xfe && second == 0xff)) return true
+            }
+            if (bytes.size.toLong() < HLS_SNIFF_BYTES) return false
+            val prefix = text.trimStart('\uFEFF', ' ', '\t', '\r', '\n', '\u000B', '\u000C')
+            return prefix.length < 16 && listOf("#EXTM3U", "[playlist]", "[reference]", "[internetshortcut]", "# mpv edl")
+                .any { it.startsWith(prefix, ignoreCase = true) }
+        }
+
         internal fun peekPrefixBytes(resp: Response, maxBytes: Long = HLS_SNIFF_BYTES): ByteArray = try {
             resp.peekBody(maxBytes).bytes()
         } catch (_: IOException) {

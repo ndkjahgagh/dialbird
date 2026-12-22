@@ -5,6 +5,8 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.JellyfinConfig
+import com.dialbird.app.data.ingest.IptvHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
@@ -96,9 +98,11 @@ class WaveP32B2CoreVmTest {
         engine: PlaybackEngine = StubEngine(),
         prefs: InMemoryPreferencesStore = InMemoryPreferencesStore(),
         secrets: InMemorySecretStore = InMemorySecretStore(),
+        httpClient: IptvHttpClient = IptvHttpClient(),
         castBridgeFactory: (CastStoreOps) -> CastBridge = { CastBridge.NoOp },
     ): DialbirdStore = DialbirdStore(
         parentScope = scope,
+        httpClient = httpClient,
         prefs = prefs,
         parental = ParentalControls(prefs),
         secretStore = secrets,
@@ -372,22 +376,44 @@ class WaveP32B2CoreVmTest {
                     authHeaderValue = "MediaBrowser Token=\"tok\"",
                 ),
             )
-            // Simulate active cast where slot 0 has already been released
+            val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val http = IptvHttpClient(okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                requests.add(chain.request().url.encodedPath)
+                okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(204).message("No Content").body(ByteArray(0).toResponseBody(null)).build()
+            }.build())
+            val secrets = InMemorySecretStore().apply {
+                setJellyfinConfig(JellyfinConfig(
+                    enabled = true, serverUrl = "https://jf.example.com", accessToken = "fixture", userId = "fixture",
+                ))
+            }
+            var casting = true
             val store = createStore(
-                db = db,
-                scope = scope,
-                engine = engine,
+                db = db, scope = scope, engine = engine, secrets = secrets, httpClient = http,
                 castBridgeFactory = {
                     object : CastBridge by CastBridge.NoOp {
-                        override val activeCastTarget: ActivePlaybackTarget = jfTarget
+                        override val activeCastTarget: ActivePlaybackTarget? get() = if (casting) jfTarget else null
                     }
                 },
             )
+            store.jellyfin.getOrCreateJellyfinClient()
             store.activeTarget = jfTarget
             assertFalse(engine.hasSlot(0))
 
-            store.singlePlayback.persistActiveNonLiveProgress(includeJellyfin = true)
-            assertEquals("Must not read local slot 0 while casting without slot 0", 0, engine.slot0Reads.get())
+            val owner = checkNotNull(scope.coroutineContext[kotlinx.coroutines.Job])
+            suspend fun persistAndDrain() {
+                val controllers = owner.children.toList()
+                val before = controllers.flatMap { it.children.toList() }.toSet()
+                store.singlePlayback.persistActiveNonLiveProgress(includeJellyfin = true)
+                val work = controllers.flatMap { it.children.toList() } - before
+                withTimeout(5_000) { work.forEach { it.join() } }
+            }
+            persistAndDrain()
+            assertTrue("Cast progress must not be overwritten by the released slot", requests.isEmpty())
+            casting = false
+            persistAndDrain()
+            assertEquals(1, requests.count { it.endsWith("/Sessions/Playing/Progress") })
+            store.onCleared()
         } finally {
             scope.cancel()
             db.close()

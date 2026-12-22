@@ -441,6 +441,9 @@ class WaveP32B1CoreVmTest {
             store.catalogProjection.reloadProfileScopedState("default")
             assertEquals(30, store.catalogProjection.rawContinueWatching.size)
             assertEquals(35, store.catalogProjection.allProgressByKey.size)
+            val projected = store.catalogProjection.projectWatchProgress(store.uiState.value, store.catalogProjection.allProgressRows)
+            assertEquals(30, projected.continueWatching.size)
+            assertEquals(35, projected.progressByKey.size)
 
             // Item #35 is outside the 30 most recent, yet resolveResumablePositionMs & getSavedWatchProgress find it!
             val oldestKey = PlaybackProgressEntity.buildKey("iptv_vod", "vod-35")

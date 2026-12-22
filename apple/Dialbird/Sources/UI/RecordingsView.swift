@@ -1,7 +1,14 @@
 import SwiftUI
 import DialbirdCore
 
+private struct RecordingDeletion {
+    let name: String
+    let isRule: Bool
+    let perform: () -> Void
+}
+
 struct RecordingsView: View {
+    @State private var pendingDeletion: RecordingDeletion?
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
 
@@ -69,8 +76,8 @@ struct RecordingsView: View {
                             ruleType: "KEYWORD",
                             matchQuery: clean,
                             channelId: nil,
-                            prePad: 2,
-                            postPad: 30
+                            prePad: st.dvrPrePaddingMin,
+                            postPad: st.dvrPostPaddingMin
                         )
                         newRuleKeyword = ""
                     }
@@ -89,7 +96,7 @@ struct RecordingsView: View {
                                     .foregroundStyle(theme.textMuted)
                             }
                             Spacer()
-                            Toggle("", isOn: Binding(
+                            Toggle(rule.label, isOn: Binding(
                                 get: { rule.enabled },
                                 set: {
                                     guard !st.isMutationRestricted else { return }
@@ -109,7 +116,9 @@ struct RecordingsView: View {
                             .disabled(st.isMutationRestricted)
                             Button(role: .destructive) {
                                 guard !st.isMutationRestricted else { return }
-                                model.store.deleteAutoDvrRule(id: rule.id)
+                                pendingDeletion = RecordingDeletion(name: rule.label, isRule: true) {
+                                    model.store.deleteAutoDvrRule(id: rule.id)
+                                }
                             } label: {
                                 Image(systemName: "trash").foregroundStyle(theme.error)
                             }
@@ -151,6 +160,20 @@ struct RecordingsView: View {
             guard !Task.isCancelled else { return }
             model.refreshDispatcharrDvr(silent: true)
         }
+        .onChange(of: st.activeProfile.id) { _, _ in pendingDeletion = nil }
+        .alert(model.loc(pendingDeletion?.isRule == true ? "recordings_delete_rule_title" : "recordings_delete_dialog_title"),
+               isPresented: Binding(
+                   get: { pendingDeletion != nil },
+                   set: { if !$0 { pendingDeletion = nil } }
+               ), presenting: pendingDeletion) { pending in
+            Button(model.loc("common_delete"), role: .destructive) {
+                guard !model.uiState.isMutationRestricted else { return }
+                pending.perform()
+            }
+            Button(model.loc("common_cancel"), role: .cancel) {}
+        } message: { pending in
+            Text(pending.isRule ? model.loc("recordings_delete_rule_body", pending.name) : pending.name)
+        }
         .alert(
             model.loc("common_delete"),
             isPresented: Binding(
@@ -177,7 +200,7 @@ struct RecordingsView: View {
         .sheet(item: $editingRule) { target in
             EditAutoDvrRuleSheet(
                 rule: target.rule,
-                channels: st.visibleChannels,
+                channels: ApplePlaybackState.shared.permittedChannels(store: model.store, state: st),
                 isRestricted: st.isMutationRestricted,
                 onSave: { label, ruleType, matchQuery, channelId, prePad, postPad in
                     model.store.updateAutoDvrRule(
@@ -441,7 +464,10 @@ struct RecordingsView: View {
                     }
                     Button(role: .destructive) {
                         guard !st.isMutationRestricted else { return }
-                        model.store.removeRecording(item: rec)
+                        pendingDeletion = RecordingDeletion(name: rec.title, isRule: false) {
+                            guard model.store.canAccessRecording(item: rec) else { return }
+                            model.store.removeRecording(item: rec)
+                        }
                     } label: {
                         Image(systemName: "trash").foregroundStyle(theme.error)
                     }
@@ -478,8 +504,7 @@ struct RecordingsView: View {
                                 let hdrs = (resolved.second as? [String: String]) ?? [:]
                                 let title = rec.title.isEmpty ? rec.channelName : rec.title
                                 let currentState = model.uiState
-                                guard !url.isEmpty,
-                                      currentState.enabledModules.effectiveDvr,
+                                guard currentState.enabledModules.effectiveDvr,
                                       currentState.activeProfile.id == requestedProfileId,
                                       model.store.canAccessDispatcharrRecording(item: rec),
                                       ParentalGate.shared.allowsVodCategory(
@@ -487,6 +512,10 @@ struct RecordingsView: View {
                                           rules: currentState.effectiveParentRules,
                                           contentRating: ParentalGate.shared.CATEGORY_ONLY_RATING
                                       ) else {
+                                    return
+                                }
+                                guard !url.isEmpty else {
+                                    model.store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
                                     return
                                 }
                                 activeSavedPlayback = SavedRecordingTarget(
@@ -499,6 +528,8 @@ struct RecordingsView: View {
                                     dispatcharrRecording: rec,
                                     headers: hdrs
                                 )
+                            } else if !Task.isCancelled && model.uiState.activeProfile.id == requestedProfileId {
+                                model.store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
                             }
                         }
                     }
@@ -508,7 +539,10 @@ struct RecordingsView: View {
 
                 Button(role: .destructive) {
                     guard !st.isMutationRestricted else { return }
-                    model.store.deleteDispatcharrRecording(rec: rec)
+                    pendingDeletion = RecordingDeletion(name: rec.title.isEmpty ? rec.channelName : rec.title, isRule: false) {
+                        guard model.store.canAccessDispatcharrRecording(item: rec) else { return }
+                        model.store.deleteDispatcharrRecording(rec: rec)
+                    }
                 } label: {
                     Image(systemName: "trash").foregroundStyle(theme.error)
                 }
@@ -608,10 +642,26 @@ private struct SavedRecordingTarget: Identifiable {
     }
 }
 
+enum RecordingTimeline {
+    static func progress(index: Int, position: Int64, partCount: Int, durations: [Int: Int64],
+                         offset: Int64?, scheduled: Int64) -> (position: Int64, duration: Int64) {
+        guard partCount > 1 else { return (position, durations[index] ?? 0) }
+        let prefix = offset ?? (0..<index).reduce(Int64(0)) { $0 + (durations[$1] ?? 0) }
+        let cumulative = prefix + max(0, position)
+        if index == partCount - 1, let duration = durations[index] {
+            return (cumulative, prefix + duration)
+        }
+        // A per-part duration must never be used as the completion threshold for the whole recording.
+        let total = durations.count == partCount ? durations.values.reduce(0, +) : scheduled
+        return (cumulative, total > cumulative ? total : 0)
+    }
+}
+
 private struct SavedRecordingPlayerSheet: View {
     private enum PlayerFocusTarget: Hashable {
         case playPause
         case videoSurface
+        case skipCommercial
     }
 
     @Environment(AppModel.self) private var model
@@ -620,6 +670,8 @@ private struct SavedRecordingPlayerSheet: View {
     let onClose: () -> Void
     @State private var isPaused = false
     @State private var currentPartIndex = 0
+    @State private var knownDurations: [Int: Int64] = [:]
+    @State private var knownOffsets: [Int: Int64] = [0: 0]
     @State private var hasClosed = false
     @State private var openPartTask: Task<Void, Never>?
     @State private var openPartGeneration: UInt64 = 0
@@ -771,6 +823,11 @@ private struct SavedRecordingPlayerSheet: View {
                             slot.seekTo(positionMs: adMarker.endMs)
                         }
                         .buttonStyle(.borderedProminent)
+                        #if os(tvOS)
+                        .focused($focusedArea, equals: .skipCommercial)
+                        .onAppear { focusedArea = .skipCommercial }
+                        .onDisappear { focusedArea = .videoSurface }
+                        #endif
                         Button(model.loc("common_close")) {
                             handledAdMarkerStarts.insert(adMarker.startMs)
                             activeAdPromptMarker = nil
@@ -832,6 +889,9 @@ private struct SavedRecordingPlayerSheet: View {
             if model.uiState.activeProfile.id == target.ownerProfileId,
                let saved = model.store.getSavedWatchProgress(itemType: "recording", itemId: target.id) {
                 initialPartIndex = max(0, min(target.urls.count - 1, Int(saved.partIndex)))
+                if initialPartIndex > 0 && saved.positionMs > saved.partPositionMs {
+                    knownOffsets[initialPartIndex] = saved.positionMs - saved.partPositionMs
+                }
             } else {
                 initialPartIndex = 0
             }
@@ -873,12 +933,13 @@ private struct SavedRecordingPlayerSheet: View {
         let req = AppleModelBuilders.shared.makePlaybackRequest(
             url: url,
             userAgent: model.uiState.defaultUserAgent,
-            headers: target.headers
+            headers: target.headers,
+            allowPrivateLan: URL(string: url).map { AppleStreamSecurity.isPrivateOrLanUrl($0) } ?? false
         )
         let startMs: KotlinLong? = (useSavedStartPos && model.uiState.activeProfile.id == target.ownerProfileId) ? {
             if let saved = model.store.getSavedWatchProgress(itemType: "recording", itemId: target.id) {
                 let offset = Int(saved.partIndex) == index
-                    ? (saved.partPositionMs > 0 ? saved.partPositionMs : saved.positionMs)
+                    ? (saved.partIndex > 0 || saved.partPositionMs > 0 ? saved.partPositionMs : saved.positionMs)
                     : 0
                 return offset > 0 ? KotlinLong(value: offset) : nil
             }
@@ -915,6 +976,13 @@ private struct SavedRecordingPlayerSheet: View {
 
     private func switchPart(to newIndex: Int) {
         guard newIndex >= 0 && newIndex < target.urls.count else { return }
+        let previous = model.playbackEngine.acquireSlot(slotId: 0)
+        let elapsed = previous.currentPositionMs()?.int64Value ?? 0
+        let duration = max(elapsed, previous.durationMs()?.int64Value ?? 0)
+        if duration > 0 {
+            knownDurations[currentPartIndex] = duration
+            if let start = knownOffsets[currentPartIndex] { knownOffsets[currentPartIndex + 1] = start + duration }
+        }
         currentPartIndex = newIndex
         isPaused = false
         activeAdPromptMarker = nil
@@ -944,12 +1012,19 @@ private struct SavedRecordingPlayerSheet: View {
         let pos = handle.currentPositionMs()?.int64Value ?? 0
         let dur = handle.durationMs()?.int64Value ?? 0
         guard pos > 0 || dur > 0 else { return }
+        if dur > 0 { knownDurations[currentPartIndex] = dur }
+        let scheduled = target.recording.map { $0.endMs - $0.startMs }
+            ?? target.companionItem.map { $0.endMs - $0.startMs } ?? 0
+        let totals = RecordingTimeline.progress(
+            index: currentPartIndex, position: pos, partCount: target.urls.count,
+            durations: knownDurations, offset: knownOffsets[currentPartIndex], scheduled: scheduled
+        )
         if let rec = target.recording {
             let isLast = currentPartIndex >= max(0, target.urls.count - 1)
             model.store.saveRecordingWatchProgress(
                 recording: rec,
-                positionMs: pos,
-                durationMs: dur,
+                positionMs: totals.position,
+                durationMs: totals.duration,
                 partIndex: Int32(currentPartIndex),
                 partPositionMs: pos,
                 isLastPart: isLast,
@@ -964,9 +1039,10 @@ private struct SavedRecordingPlayerSheet: View {
                 itemId: target.id,
                 title: target.title,
                 channelId: channelId,
-                positionMs: pos,
-                durationMs: dur,
+                positionMs: totals.position,
+                durationMs: totals.duration,
                 partIndex: Int32(currentPartIndex),
+                partPositionMs: pos,
                 isLastPart: currentPartIndex >= max(0, target.urls.count - 1)
             )
         }
@@ -1045,15 +1121,10 @@ private struct EditAutoDvrRuleSheet: View {
 
                 if ruleType == "CHANNEL_SHOW" || ruleType == "RECURRING" {
                     Section(model.loc("recordings_choose_channel")) {
-                        Picker(model.loc("recordings_choose_channel"), selection: Binding(
+                        ChannelSearchButton(channels: channels, allowEmpty: true, selectedId: Binding(
                             get: { selectedChannelId ?? "" },
                             set: { selectedChannelId = $0.isEmpty ? nil : $0 }
-                        )) {
-                            Text(model.loc("common_none")).tag("")
-                            ForEach(channels, id: \.channelId) { ch in
-                                Text(ch.title).tag(ch.channelId)
-                            }
-                        }
+                        ))
                     }
                 }
 
@@ -1114,6 +1185,57 @@ private struct EditAutoDvrRuleSheet: View {
                             matchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                             ((ruleType == "CHANNEL_SHOW" || ruleType == "RECURRING") && (selectedChannelId ?? "").isEmpty)
                     )
+                }
+            }
+        }
+    }
+}
+
+/// Build rows on demand so a large lineup never becomes a menu with thousands of actions.
+struct ChannelSearchButton: View {
+    @Environment(AppModel.self) private var model
+    let channels: [ChannelEntity]
+    let allowEmpty: Bool
+    @Binding var selectedId: String
+    @State private var query = ""
+    @State private var presenting = false
+
+    var body: some View {
+        Button {
+            query = ""
+            presenting = true
+        } label: {
+            Text(channels.first { $0.channelId == selectedId }?.title ?? model.loc("common_none"))
+        }
+        .sheet(isPresented: $presenting) {
+            NavigationStack {
+                let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                let matches = text.isEmpty ? channels : channels.filter { $0.title.localizedCaseInsensitiveContains(text) }
+                List {
+                    if allowEmpty {
+                        Button(model.loc("common_none")) {
+                            selectedId = ""
+                            presenting = false
+                        }
+                    }
+                    ForEach(matches, id: \.channelId) { channel in
+                        Button {
+                            selectedId = channel.channelId
+                            presenting = false
+                        } label: {
+                            HStack {
+                                Text(channel.title)
+                                if channel.channelId == selectedId { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                }
+                .navigationTitle(model.loc("recordings_choose_channel"))
+                .searchable(text: $query, prompt: model.loc("recordings_search_channels"))
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(model.loc("common_cancel")) { presenting = false }
+                    }
                 }
             }
         }

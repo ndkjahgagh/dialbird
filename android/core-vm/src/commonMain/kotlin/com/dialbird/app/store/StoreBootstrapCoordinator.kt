@@ -506,9 +506,9 @@ internal fun DialbirdStore.bootstrap_startBackgroundInitialization(skipCustomSee
                 sports.bootstrap()
             }
         }
-        val hadCleanShutdown = prefs.getBoolean(StoreBootstrapCoordinator.PREF_DB_CLEAN_SHUTDOWN, true)
+        val hadCleanShutdown = hostLifecycle.previousShutdownWasClean
         val lastQuickCheckAtMs = prefs.getLong(StoreBootstrapCoordinator.PREF_DB_QUICK_CHECK_AT_MS, 0L)
-        prefs.edit(commit = false) { putBoolean(StoreBootstrapCoordinator.PREF_DB_CLEAN_SHUTDOWN, false) }
+        prefs.edit(commit = false) { putBoolean(StoreBootstrapCoordinator.PREF_DB_CLEAN_SHUTDOWN, hostLifecycle.backgroundedSinceLaunch) }
         val stSnap = uiStateHolder.value
         resolvedSourceSyncPlatform.schedulePeriodicSync(
             intervalHours = stSnap.epgRefreshIntervalHours,

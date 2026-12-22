@@ -5,6 +5,7 @@ struct ParentalSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var pin = ""
+    @State private var confirmation = ""
     @State private var errorMsg = ""
     @State private var filterText = ""
     @State private var showDisablePinConfirm = false
@@ -20,11 +21,22 @@ struct ParentalSheet: View {
                 if !p.enabled {
                     Section {
                         SecureField(model.loc("parental_pin_label"), text: $pin)
+                            #if os(iOS)
+                            .keyboardType(.numberPad)
+                            #endif
                         if !errorMsg.isEmpty {
                             Text(errorMsg).foregroundStyle(.red)
                         }
+                        SecureField(model.loc("parental_confirm_pin_label"), text: $confirmation)
+                            #if os(iOS)
+                            .keyboardType(.numberPad)
+                            #endif
                         Button(model.loc("parental_set_pin")) {
                             guard !st.isKidsModeRestricted else { return }
+                            guard pin == confirmation else {
+                                errorMsg = model.loc("parental_pins_must_match")
+                                return
+                            }
                             submitPin(create: true)
                         }
                         .buttonStyle(.borderedProminent)
@@ -33,6 +45,9 @@ struct ParentalSheet: View {
                 } else if p.restricted || st.isKidsModeRestricted {
                     Section {
                         SecureField(model.loc("parental_pin_label"), text: $pin)
+                            #if os(iOS)
+                            .keyboardType(.numberPad)
+                            #endif
                         if !errorMsg.isEmpty {
                             Text(errorMsg).foregroundStyle(.red)
                         }
@@ -111,7 +126,7 @@ struct ParentalSheet: View {
                     }
 
                     if !st.buckets.isEmpty {
-                        Section(model.loc("guide_ctx_assign_group")) {
+                        Section(model.loc("apple_locked_groups")) {
                             ForEach(st.buckets, id: \.self) { group in
                                 let locked = p.groups.contains(group)
                                 Button {
@@ -223,6 +238,7 @@ struct ParentalSheet: View {
                     errorMsg = err
                 } else {
                     pin = ""
+                    confirmation = ""
                     dismiss()
                 }
             } catch {

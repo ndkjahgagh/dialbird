@@ -158,7 +158,7 @@ class WaveP21BStoreTest {
             }
 
             // 1-character query must skip programme LIKE scan.
-            assertTrue(store.searchGuidePrograms("e").isEmpty())
+            assertTrue(store.searchGuidePrograms("o").isEmpty())
 
             // 2+ char infix query finds match via streamed LIKE fallback and combined search populates liveNowHits too.
             val combined = store.searchGuideProgramsAndLiveNow("ball")

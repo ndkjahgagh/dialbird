@@ -42,6 +42,11 @@ android/app/custom-seed.local.json
 *.jks
 *.keystore
 *.p12
+*.p8
+*.pem
+*.mobileprovision
+.env
+.env.*
 keystore.properties
 *.key
 

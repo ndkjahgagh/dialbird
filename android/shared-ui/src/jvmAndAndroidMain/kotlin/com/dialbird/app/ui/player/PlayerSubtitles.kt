@@ -55,7 +55,7 @@ import org.jetbrains.compose.resources.stringResource
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private const val MAX_DELAYED_CUE_QUEUE_SIZE = 64
+private const val MAX_DELAYED_CUE_QUEUE_SIZE = 2048
 private const val SUBTITLE_SEEK_DISCONTINUITY_THRESHOLD_MS = 2_500L
 private val EDGE_SUBTITLE_SYNC_DELTAS_MS = listOf(-250L, -50L, 0L, 50L, 250L)
 
@@ -169,6 +169,14 @@ private class SubtitleDelayQueueState(
             return
         }
         val baseMs = if (appliedPaused) (pausedAtMs ?: nowMs) else nowMs
+        // Collapse bursts into a single update while preserving each interval's original deadline.
+        val last = queue.lastOrNull()
+        if (last != null && baseMs + delayMs - last.dueAtMs in 0L..15L) {
+            queue.removeLast()
+            queue.addLast(last.copy(cues = incoming))
+            wakeup.trySend(Unit)
+            return
+        }
         while (queue.size >= MAX_DELAYED_CUE_QUEUE_SIZE) {
             queue.removeFirst()
         }

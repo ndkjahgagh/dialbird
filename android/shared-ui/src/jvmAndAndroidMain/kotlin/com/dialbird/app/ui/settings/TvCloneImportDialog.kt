@@ -222,8 +222,14 @@ fun TvCloneImportDialog(
                         res.onSuccess { msg ->
                             pin = ""
                             statusText = msg
-                        }.onFailure {
-                            errorText = getString(Res.string.tv_clone_err_import_failed)
+                        }.onFailure { error ->
+                            val reason = when (error) {
+                                is IllegalStateException,
+                                is com.dialbird.app.LocalizedBackupRestoreException,
+                                is com.dialbird.app.data.config.BackupValidationException -> error.message
+                                else -> null
+                            }
+                            errorText = reason?.takeIf { it.isNotBlank() } ?: getString(Res.string.tv_clone_err_import_failed)
                         }
                     }
                 }

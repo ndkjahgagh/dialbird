@@ -254,7 +254,9 @@ internal fun ApplicationScope.DesktopApplicationHost(
         val pct = (fraction * 100f).roundToInt().coerceIn(0, 100)
         // M179: Render transient volume changes via mpv's native OSD in WID mode instead of tearing down HWND/HDR.
         if (rawPlaybackEngine.isUsingNativeWidSurface(0)) {
-            rawPlaybackEngine.showTransientOsd(0, "Volume $pct%", 1_400L)
+            val locale = DesktopAppLocale.resolve(services.languageTagState.value)
+            val strings = DesktopUiStrings.forLanguageTag(locale.toLanguageTag())
+            rawPlaybackEngine.showTransientOsd(0, if (pct == 0) strings.mutedZero else strings.volumeFmt(pct), 1_400L)
             return
         }
         volumeOsdPercent = pct
@@ -269,6 +271,7 @@ internal fun ApplicationScope.DesktopApplicationHost(
     }
 
     fun raiseMainWindowOnEdt() {
+        if (shuttingDown.get()) return
         val action = {
             windowState.isMinimized = false
             isVisible = true
@@ -315,6 +318,7 @@ internal fun ApplicationScope.DesktopApplicationHost(
 
     fun shutdownUiKeepDvrActive() {
         if (!shuttingDown.compareAndSet(false, true)) return
+        services.singleInstanceLock?.beginShutdown()
         isVisible = false
         popOutMultiViewWorkspace = false
         poppedOutTileIndices = emptySet()
@@ -769,6 +773,21 @@ internal fun ApplicationScope.DesktopApplicationHost(
                     DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(store.uiState.value)
                 ) {
                     DesktopTrayManager.copySensitiveTextToClipboard(secret)
+                    appScope.launch {
+                        val fingerprint = withContext(Dispatchers.IO) {
+                            runSuspendCatching {
+                                val (_, chain) = com.dialbird.app.data.config.PairingTls.loadOrCreateCompanionServerIdentity()
+                                com.dialbird.app.data.config.PairingTls.certificateFingerprintCompact(chain.first())
+                            }.getOrNull()
+                        }
+                        if (fingerprint != null && DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(store.uiState.value)) {
+                            val field = javax.swing.JTextField(fingerprint, 64).apply { isEditable = false }
+                            javax.swing.JOptionPane.showMessageDialog(
+                                trayManager.windowRef, field, "Dialbird DVR · TLS SHA-256",
+                                javax.swing.JOptionPane.INFORMATION_MESSAGE,
+                            )
+                        }
+                    }
                 }
             },
             initialLanguageTag = activeLocale.toLanguageTag(),

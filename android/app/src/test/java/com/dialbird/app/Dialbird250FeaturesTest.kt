@@ -159,7 +159,13 @@ class Dialbird250FeaturesTest {
         val markers = scanner.finish(250_000L)
         assertEquals(1, markers.size)
         assertEquals(60_000L, markers[0].startMs)
-        assertEquals(180_000L, markers[0].endMs)
+        // The advertised duration bounds a late return cue. Without it, use the actual return.
+        assertEquals(150_000L, markers[0].endMs)
+        val unbounded = Scte35TsScanner(startElapsedMs = 10_000L)
+        val open = buildSctePacket(outOfNetwork = true)
+        unbounded.feed(open, 0, open.size, nowElapsedMs = 70_000L)
+        unbounded.feed(inPkt, 0, inPkt.size, nowElapsedMs = 190_000L)
+        assertEquals(180_000L, unbounded.finish(250_000L).single().endMs)
     }
 
     @Test

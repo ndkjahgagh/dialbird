@@ -270,6 +270,7 @@ internal fun JellyfinLibraryBody(
             ClubhouseTextField(
                 value = searchDraft,
                 onValueChange = { searchDraft = it },
+                onSearch = { viewModel.updateJellyfinSearchQuery(searchDraft) },
                 singleLine = true,
                 placeholder = { Text(stringResource(Res.string.vod_search_placeholder), color = DialbirdTextMuted, fontSize = 13.sp) },
                 modifier = Modifier
@@ -398,9 +399,11 @@ internal fun JellyfinLibraryBody(
                             focusRestore = focusRestore,
                             shelfKeyPrefix = "jf_resume",
                             rowEntryFocusRequester = if (firstShelfKey == "jf_resume") bodyContentEntryRequester else null,
-                            isInWatchlist = { item ->
-                                val kind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
-                                viewModel.isInVodWatchlist(item.id, kind, "jellyfin")
+                            isInWatchlist = remember(state.vodWatchlist, viewModel) {
+                                { item: JellyfinItem ->
+                                    val kind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
+                                    viewModel.isInVodWatchlist(item.id, kind, "jellyfin")
+                                }
                             },
                             onToggleWatchlist = { item ->
                                 val kind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
@@ -427,9 +430,11 @@ internal fun JellyfinLibraryBody(
                             focusRestore = focusRestore,
                             shelfKeyPrefix = "jf_nextup",
                             rowEntryFocusRequester = if (firstShelfKey == "jf_nextup") bodyContentEntryRequester else null,
-                            isInWatchlist = { item ->
-                                val kind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
-                                viewModel.isInVodWatchlist(item.id, kind, "jellyfin")
+                            isInWatchlist = remember(state.vodWatchlist, viewModel) {
+                                { item: JellyfinItem ->
+                                    val kind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
+                                    viewModel.isInVodWatchlist(item.id, kind, "jellyfin")
+                                }
                             },
                             onToggleWatchlist = { item ->
                                 val kind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
@@ -456,9 +461,11 @@ internal fun JellyfinLibraryBody(
                             focusRestore = focusRestore,
                             shelfKeyPrefix = "jf_latest",
                             rowEntryFocusRequester = if (firstShelfKey == "jf_latest") bodyContentEntryRequester else null,
-                            isInWatchlist = { item ->
-                                val kind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
-                                viewModel.isInVodWatchlist(item.id, kind, "jellyfin")
+                            isInWatchlist = remember(state.vodWatchlist, viewModel) {
+                                { item: JellyfinItem ->
+                                    val kind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
+                                    viewModel.isInVodWatchlist(item.id, kind, "jellyfin")
+                                }
                             },
                             onToggleWatchlist = { item ->
                                 val kind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"

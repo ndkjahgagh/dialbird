@@ -8,7 +8,6 @@ import com.dialbird.app.data.config.UrlRedactionContext
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
-import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.StoredStreamIdentity
@@ -33,7 +32,7 @@ import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Response
-import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.ResponseBody
 import okio.Buffer
 import okio.IOException
 import okio.Source
@@ -336,29 +335,42 @@ class Wave1BIngestAndNetRemediationTest {
 
             // Verify cancellation during EPG download/staging leaves zero __staging rows in DB
             val streamStarted = CountDownLatch(1)
-            val streamCancelled = CountDownLatch(1)
+            val releaseBody = CountDownLatch(1)
+            val format = java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss Z").withZone(java.time.ZoneOffset.UTC)
+            val start = java.time.Instant.now()
+            val xml = Buffer().writeUtf8(buildString {
+                append("<tv>")
+                repeat(1600) { index ->
+                    val begin = start.plusSeconds(index * 60L)
+                    append("""<programme channel="kdfw.us" start="${format.format(begin)}" stop="${format.format(begin.plusSeconds(60L))}"><title>Show $index</title></programme>""")
+                }
+            })
             val hangingClient = IptvHttpClient.createGuardedClient(
                 upstreamDns = object : Dns {
                     override fun lookup(hostname: String) = listOf(java.net.InetAddress.getByName("203.0.113.55"))
                 },
             ).newBuilder()
-                .eventListener(
-                    object : okhttp3.EventListener() {
-                        override fun canceled(call: okhttp3.Call) {
-                            streamCancelled.countDown()
-                        }
-                    },
-                )
                 .addInterceptor { chain ->
-                    streamStarted.countDown()
-                    streamCancelled.await(5, TimeUnit.SECONDS)
-                    if (chain.call().isCanceled()) throw IOException("Canceled")
+                    val hanging = object : Source {
+                        override fun read(sink: Buffer, byteCount: Long): Long {
+                            if (xml.size > 0) return xml.read(sink, byteCount)
+                            streamStarted.countDown()
+                            releaseBody.await(15, TimeUnit.SECONDS)
+                            throw IOException("Canceled mid-guide")
+                        }
+                        override fun timeout() = Timeout.NONE
+                        override fun close() { releaseBody.countDown() }
+                    }.buffer()
                     Response.Builder()
                         .request(chain.request())
                         .protocol(Protocol.HTTP_1_1)
                         .code(200)
                         .message("OK")
-                        .body("<tv/>".toResponseBody("application/xml".toMediaType()))
+                        .body(object : ResponseBody() {
+                            override fun contentType() = "application/xml".toMediaType()
+                            override fun contentLength() = -1L
+                            override fun source() = hanging
+                        })
                         .build()
                 }
                 .build()
@@ -370,17 +382,6 @@ class Wave1BIngestAndNetRemediationTest {
                     epgUrl = "https://cdn.example.com/epg.xml",
                 ),
             )
-            db.epgProgramDao().insertBatch(
-                listOf(
-                    EpgProgramEntity(
-                        sourceId = "${src.id}__staging",
-                        tvgIdLower = "kdfw.us",
-                        startEpochSec = 1_000L,
-                        endEpochSec = 2_000L,
-                        title = "Stale Staging Row",
-                    ),
-                ),
-            )
             val hangingRepo = SyncRepository(
                 db = db,
                 secretProvider = secretProvider,
@@ -389,10 +390,17 @@ class Wave1BIngestAndNetRemediationTest {
             val syncJob = async(Dispatchers.IO) {
                 hangingRepo.syncEpgOnlyEnabledSources()
             }
-            assertTrue(streamStarted.await(3, TimeUnit.SECONDS))
-            syncJob.cancelAndJoin()
-            assertEquals(0, db.epgProgramDao().countForSource("${src.id}__staging"))
-            assertEquals(0, db.epgProgramDao().countForSource("${src.id}__staging_feed"))
+            try {
+                assertTrue(streamStarted.await(12, TimeUnit.SECONDS), "Guide stream did not reach its blocking read")
+                assertTrue(db.epgProgramDao().countStagingForSource("${src.id}__staging") >= 500,
+                    "At least one dedicated staging batch must have been inserted before cancellation")
+            } finally {
+                syncJob.cancel()
+                releaseBody.countDown()
+                syncJob.cancelAndJoin()
+            }
+            assertEquals(0, db.epgProgramDao().countStagingForSource("${src.id}__staging"))
+            assertEquals(0, db.epgProgramDao().countStagingForSource("${src.id}__staging_feed"))
         } finally {
             db.close()
             tempDir.deleteRecursively()

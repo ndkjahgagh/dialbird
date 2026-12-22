@@ -9,6 +9,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isFocusable
 import androidx.compose.ui.test.onNodeWithTag
@@ -166,10 +167,10 @@ class SportsScreenRemediationTest {
             }
         }
         waitForIdle()
-        // At least header + leaders + team stats + player chunks must be focusable on TV.
-        assertTrue(onAllNodes(isFocusable()).fetchSemanticsNodes().size >= 3)
-        // Scroll the BoxScore LazyColumn to verify Athlete 16 is rendered (not truncated at 12).
-        onNode(hasScrollAction()).performScrollToNode(hasText("#16 Athlete 16 (G)", substring = true))
-        onNode(hasText("#16 Athlete 16 (G)", substring = true)).assertExists()
+        for (line in listOf("BOS: Athlete 16 (32 PTS)", "51.2%", "#16 Athlete 16 (G)")) {
+            val text = hasText(line, substring = true)
+            onNode(hasScrollAction()).performScrollToNode(text)
+            onNode(isFocusable() and hasAnyDescendant(text), useUnmergedTree = true).assertExists()
+        }
     }
 }

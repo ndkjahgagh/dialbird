@@ -291,6 +291,7 @@ fun OpenSourceLicensesDialog(onDismiss: () -> Unit) {
     }
     val listState = rememberLazyListState()
     val focusRestore = rememberTvFocusRestoreScope()
+    var listFocused by remember { mutableStateOf(false) }
     val closeFocus = remember { FocusRequester() }
     val maxBodyHeight = (rememberViewportHeightDp() * 0.68f).dp
 
@@ -318,9 +319,9 @@ fun OpenSourceLicensesDialog(onDismiss: () -> Unit) {
                 .heightIn(max = maxBodyHeight)
                 .dialbirdKeyScrollable(
                     scrollableState = listState,
-                    focused = false,
-                    onFocused = {},
-                    focusableContainer = false,
+                    focused = listFocused,
+                    onFocused = { listFocused = it },
+                    focusableContainer = true,
                 ),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {

@@ -13,11 +13,25 @@ import json
 import pathlib
 import re
 import sys
+import subprocess
+import tempfile
 import zipfile
 
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def openal_git_archive(revision: str) -> bytes:
+    """Pin the source identified by the shipped DLL, even when reusing an older archive."""
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("OpenAL Soft must be pinned to a full commit ID")
+    with tempfile.TemporaryDirectory() as temp:
+        def git(*args):
+            return subprocess.check_output(["git", "-C", temp, *args], timeout=180)
+        git("init", "--bare", "--quiet")
+        git("fetch", "--depth=1", "--no-tags", "https://github.com/kcat/openal-soft.git", revision)
+        return git("archive", "--format=zip", revision)
 
 
 def restamp_archive(
@@ -59,9 +73,28 @@ def restamp_archive(
             entries.append((new_info, data))
             by_name[norm_name] = data
 
+    inventory = json.loads((notices_path.parent / "WINDOWS-NATIVE-INVENTORY.json").read_text(encoding="utf-8"))
+    pinned = inventory["lgpl_components"]["openal-soft"]
+    old = json.loads(by_name["MANIFEST.json"])
+    if old["binary_sha256"].lower() != inventory["binary_artifact"]["sha256"].lower():
+        raise ValueError("Cannot reuse companion sources for a different libmpv binary")
+    if "openal-soft" not in old["sources"]:
+        revision = pinned["revision"]
+        member = f"sources/openal-soft-{revision}.zip"
+        source = openal_git_archive(revision)
+        entries.append((zipfile.ZipInfo(member), source))
+        old["lgpl_components"]["openal-soft"] = pinned
+        old["sources"]["openal-soft"] = {"path": member, "sha256": sha256_bytes(source)}
+        instruction = old["instructions"]["path"]
+        by_name[instruction] += (
+            f"\nUse the enclosed {member} as the OpenAL Soft source tree for the audio capture dependency.\n"
+        ).encode("utf-8")
+        by_name["MANIFEST.json"] = json.dumps(old).encode("utf-8")
+
     dst_zip.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(dst_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
         for info, data in entries:
+            data = by_name.get(info.filename, data)
             if info.filename == "MANIFEST.json":
                 manifest = json.loads(data.decode("utf-8"))
                 manifest["app_version"] = version

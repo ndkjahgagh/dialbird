@@ -39,7 +39,8 @@ NATIVE_MAGICS = (b"MZ", b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
 LICENSE_FILES = {"Apache-2.0.txt", "LGPL-2.1.txt", "LGPL-3.0.txt", "LGPL-3.0-GPL-reference.txt",
                  "OFL-IBM-Plex-Sans.txt", "THIRD-PARTY-NOTICES.txt"}
 ANDROID_EXTRA_LICENSE_FILES = {"ANDROID-NATIVE-INVENTORY.json", "ANDROID-NATIVE-SOURCE-OFFER.txt"}
-LICENSE_DIRS = {".apk": "assets/licenses", ".aab": "base/assets/licenses", ".msix": "licenses"}
+LICENSE_DIRS = {".apk": "assets/licenses", ".aab": "base/assets/licenses", ".msix": "licenses",
+                ".zip": "DialbirdDesktop/licenses"}
 RELEASE_LOCALES = {"values", "values-es", "values-fr", "values-hi", "values-ar", "values-pt-rBR", "values-zh-rCN"}
 
 
@@ -169,7 +170,12 @@ def main():
         if not counts["native"]:
             raise ValueError(f"{package}: no native entries scanned")
         if license_dir:
-            if not counts["Compose tables"] or not counts["other resource tables/manifests"]:
+            if package.suffix.lower() == ".zip":
+                # The portable jpackage image carries Compose tables but has no AppxManifest.xml.
+                sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "windows/scripts"))
+                from verify_windows_lgpl_release import verify_local
+                verify_local(msix_path=package, allow_missing_dll=True)
+            if not counts["Compose tables"] or (package.suffix.lower() != ".zip" and not counts["other resource tables/manifests"]):
                 raise ValueError(f"{package}: release resources missing")
             if locales != RELEASE_LOCALES:
                 raise ValueError(f"{package}: unexpected set of packaged Compose locales: {sorted(locales)}")

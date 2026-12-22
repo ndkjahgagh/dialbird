@@ -623,6 +623,7 @@ class WindowsRecordingScheduler(
 
     override fun persistSafTreeUri(treeUri: String): Boolean {
         val dir = WindowsRecordingStorage.parseLocalDirectoryPath(treeUri) ?: return false
+        if (!dir.exists()) runCatching { dir.mkdirs() }
         if (!WindowsRecordingStorage.isValidWritableDirectory(dir)) return false
         saveSafTreeUri(dir.toURI().toString())
         return true

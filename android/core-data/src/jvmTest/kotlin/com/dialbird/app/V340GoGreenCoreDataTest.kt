@@ -654,6 +654,7 @@ class V340GoGreenCoreDataTest {
                 isWifiConnected = { true },
             )
             val trackedBlankCfg = PlexConfig(
+                accountToken = "acct",
                 enabled = true,
                 serverAccessToken = "owner-srv-tok",
                 ownerUserUuid = "u-owner",
@@ -661,6 +662,7 @@ class V340GoGreenCoreDataTest {
                 homeUserTokens = mapOf("u-owner" to "owner-home-tok", "u-kid" to "kid-tok"),
                 serverMachineId = "srv-1",
             )
+            assertTrue(trackedBlankCfg.isConfigured)
             assertTrue(trackedBlankCfg.hasTrackedHomeUsers)
             val res = smart.evaluateAndSync(
                 config = trackedBlankCfg,
@@ -669,6 +671,12 @@ class V340GoGreenCoreDataTest {
             )
             assertEquals(0, res.enqueuedCount)
             assertTrue(requests.isEmpty(), "Blank activeHomeUserUuid with tracked home users must fail closed with zero fetches: $requests")
+            smart.evaluateAndSync(
+                config = trackedBlankCfg.copy(activeHomeUserUuid = "u-owner"),
+                baseUrl = "https://203.0.113.20:32400",
+                routeTier = PlexRouteTier.WAN,
+            )
+            assertTrue(requests.any { "/library/metadata/show-9/allLeaves" in it })
         } finally {
             db.close()
             tempDir.deleteRecursively()

@@ -768,7 +768,7 @@ object PlexSmbUri {
             if (rawPart.any { it.code < 0x20 || it == '\u007F' }) return null
             val part = rawPart.trim()
             if (part.isEmpty()) return null
-            if (part == "." || part == ".." || ".." in part) return null
+            if (part.all { it == '.' }) return null
             if (DRIVE_LETTER_PREFIX.matches(part)) return null
             if (part.length > 255 || FORBIDDEN_CHARS.containsMatchIn(part)) return null
             clean.add(part)

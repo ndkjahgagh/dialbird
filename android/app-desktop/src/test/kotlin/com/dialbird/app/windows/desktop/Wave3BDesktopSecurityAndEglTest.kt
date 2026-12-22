@@ -5,7 +5,7 @@ import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
-import com.dialbird.app.windows.desktop.player.DesktopCaBundleExporter
+import com.dialbird.app.data.net.DesktopCaBundleExporter
 import com.dialbird.app.windows.desktop.player.LibMpvNative
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.app.windows.desktop.player.LinuxEglGlContext

@@ -165,7 +165,7 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
                 preference: .primary,
                 hasLibmpv: true
             ),
-            "AVPlayer"
+            "libmpv"
         )
         XCTAssertEqual(
             ApplePlayerSlotHandle.resolveBackendName(
@@ -948,6 +948,9 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertTrue(dtsImax.isImaxEnhanced)
         XCTAssertTrue(dtsImax.badgePills.contains("IMAX Enhanced"))
         XCTAssertTrue(dtsImax.badgePills.contains("HDR10"))
+        XCTAssertEqual(AppleStreamFormatClassifier.classify(videoCodec: "dav1d").hdrFormat, "SDR")
+        XCTAssertEqual(AppleStreamFormatClassifier.classify(videoCodec: "dav1.10").hdrFormat, "Dolby Vision")
+        XCTAssertEqual(AppleStreamFormatClassifier.classify(gamma: "HDR10").hdrFormat, "HDR10")
     }
 
     func testLocalTransportProxyTargetEncodingAndHlsPlaylistRewrite() throws {
@@ -971,8 +974,10 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertTrue(rewritten.contains(#"URI="http://127.0.0.1:50000/sec/route/u/"#))
         XCTAssertTrue(rewritten.contains("http://127.0.0.1:50000/sec/route/u/\(AppleOriginBoundAuthProxy.encodeProxyTarget(URL(string: "https://origin.example.com/hls/seg1.ts")!))/item"))
         XCTAssertTrue(rewritten.contains("http://127.0.0.1:50000/sec/route/u/\(AppleOriginBoundAuthProxy.encodeProxyTarget(URL(string: "https://cdn.example.org/hls/seg2.ts")!))/item"))
-        XCTAssertFalse(rewritten.contains("127.0.0.1:8080"))
-        XCTAssertFalse(rewritten.contains("/etc/passwd"))
+        for invalid in ["http://127.0.0.1:8080/internal.ts", "file:///etc/passwd"] {
+            let encodedInvalid = AppleOriginBoundAuthProxy.encodeProxyTarget(try XCTUnwrap(URL(string: invalid)))
+            XCTAssertFalse(rewritten.contains(encodedInvalid))
+        }
         XCTAssertTrue(rewritten.contains("#EXT-X-COMMENT:blocked-unsafe-uri"))
     }
 
@@ -1460,9 +1465,40 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertEqual(ApplePlayerSlotHandle.videoGravity(for: .ratio169), .resize)
     }
 
+    func testMultipartRecordingProgress() {
+        let progress = RecordingTimeline.progress(index: 1, position: 55_000, partCount: 3,
+            durations: [0: 60_000, 1: 60_000], offset: nil, scheduled: 180_000)
+        XCTAssertEqual(progress.position, 115_000)
+        XCTAssertEqual(progress.duration, 180_000)
+        let last = RecordingTimeline.progress(index: 2, position: 30_000, partCount: 3,
+            durations: [2: 50_000], offset: 120_000, scheduled: 180_000)
+        XCTAssertEqual(last.position, 150_000)
+        XCTAssertEqual(last.duration, 170_000)
+    }
+
+    func testDispatcharrEditorKeepsXcAndApiIndependent() {
+        let fixture = AppleModelBuilders.shared.makeSourceSecrets(
+            playlistUrl: "", epgUrl: "", xtreamBaseUrl: "", xtreamBackupBaseUrl: "",
+            xtreamUsername: "viewer", xtreamPassword: "xc-fixture", portalUrl: "", portalMac: "",
+            portalUser: "", portalPassword: "", hdhomerunHost: "", dispatcharrUrl: "https://tv.invalid",
+            dispatcharrProfile: "", dispatcharrApiUsername: "scheduler", dispatcharrApiPassword: "api-fixture",
+            dispatcharrApiToken: "token-fixture"
+        )
+        var login = DispatcharrLogin(fixture)
+        login.trim()
+        XCTAssertEqual(login.xcUser, "viewer")
+        XCTAssertEqual(login.xcPassword, "xc-fixture")
+        login.xcUser = ""
+        login.xcPassword = ""
+        XCTAssertEqual(login.apiUser, "scheduler")
+        XCTAssertEqual(login.apiPassword, "api-fixture")
+        XCTAssertEqual(login.token, "token-fixture")
+        XCTAssertFalse(DispatcharrLogin().hasCredentials)
+    }
+
     func testAvPlayerBufferingPolicyAndNonSensitiveHeaderBypass() throws {
         let livePolicy = ApplePlayerSlotHandle.avPlayerBufferingPolicy(isLive: true)
-        XCTAssertFalse(livePolicy.automaticallyWaitsToMinimizeStalling)
+        XCTAssertTrue(livePolicy.automaticallyWaitsToMinimizeStalling)
         XCTAssertEqual(livePolicy.preferredForwardBufferDuration, 1.5, accuracy: 0.001)
 
         let vodPolicy = ApplePlayerSlotHandle.avPlayerBufferingPolicy(isLive: false)
@@ -1471,6 +1507,10 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
 
         let streamUrl = try XCTUnwrap(URL(string: "https://cdn.example.invalid/live/channel.m3u8"))
         XCTAssertFalse(AppleOriginBoundAuthProxy.shouldProxy(url: streamUrl, headers: ["User-Agent": "Dialbird/3.5.9"]))
+        XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxyForMpv(url: streamUrl, headers: [:]))
+        let options = ApplePlayerSlotHandle.assetOptions(headers: ["user-agent": "fixture"])
+        XCTAssertEqual(options?[AVURLAssetHTTPUserAgentKey] as? String, "fixture")
+        XCTAssertNil(ApplePlayerSlotHandle.assetOptions(headers: [:]))
         XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxy(url: streamUrl, headers: ["Authorization": "Bearer fixture"]))
         XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxy(url: streamUrl, headers: ["Referer": "https://portal.example.invalid/"]))
         XCTAssertTrue(AppleOriginBoundAuthProxy.shouldProxy(url: streamUrl, headers: ["X-Plex-Token": "secret-tok"]))

@@ -67,6 +67,7 @@ internal fun GameReplaysTab(
     catchup: List<GameEventItem>,
     state: MainUiState,
     viewModel: DialbirdStore,
+    eventsReady: Boolean = true,
 ) {
     // UI-PB-P1-10: Enforce lockReplays fail-closed inside GameReplaysTab itself.
     val replaysLocked = state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays
@@ -118,7 +119,7 @@ internal fun GameReplaysTab(
         filtered.distinctBy { it.replayId }
     }
 
-    val replayMissing = state.pendingContentFocusRestore &&
+    val replayMissing = eventsReady && state.pendingContentFocusRestore &&
         continueWatchingReplays.none { "cw_${it.itemKey}" == restoreReplay } &&
         catchupGames.none { "cu_${it.gameId}" == restoreReplay } &&
         filteredVod.none { it.replayId == restoreReplay }

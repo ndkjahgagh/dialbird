@@ -657,6 +657,16 @@ object UxPreferencesStore {
             ?.toSet()
     }
 
+    internal fun remapFollowedChannels(prefs: PreferencesStore, mapping: Map<String, String>, nowMs: Long) = synchronized(lock) {
+        val rules = tryDecodeFollowedProgrammesLocked(prefs) ?: return@synchronized
+        val updated = rules.map { rule ->
+            val target = rule.channelId?.let(mapping::get)
+            if (rule.deleted || target == null || target == rule.channelId) rule
+            else rule.copy(channelId = target, updatedAtEpochMs = maxOf(nowMs, rule.updatedAtEpochMs.coerceAtMost(Long.MAX_VALUE - 1) + 1))
+        }
+        if (rules != updated) replaceFollowedProgrammesAllLocked(prefs, updated)
+    }
+
     fun readFollowedProgrammes(
         prefs: PreferencesStore,
         profileId: String? = null,
@@ -776,7 +786,16 @@ object UxPreferencesStore {
         if (ruleChan != null && !ruleChan.equals(channelId?.trim(), ignoreCase = true)) {
             return false
         }
-        return programmeTitle.contains(q, ignoreCase = true)
+        return matchesFollowedTitle(q, programmeTitle)
+    }
+
+    fun matchesFollowedTitle(query: String, programmeTitle: String): Boolean {
+        val q = query.trim()
+        if (q.isEmpty()) return false
+        val title = programmeTitle.trim()
+        if (!title.startsWith(q, ignoreCase = true)) return false
+        val next = title.getOrNull(q.length) ?: return true
+        return next.isWhitespace() || next in ":–—-|"
     }
 
     private fun readSpeedTestHistoryLocked(prefs: PreferencesStore): List<SpeedTestHistoryEntry> {

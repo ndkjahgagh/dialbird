@@ -862,8 +862,11 @@ class MultiViewController(
                     cur.isProfileSelectionRequired || cur.catalogRevision != state.catalogRevision
                 ) return@withContext
                 if (cached == null) cachedSportsEligibility = state.catalogRevision to sportsIds
+                if (picked.size < 2) {
+                    toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_FEWER_SPORTS))
+                    return@withContext
+                }
                 assignMultiViewChannelsInternal(picked, sportsOnly = true, precomputedSportsIds = sportsIds)
-                if (picked.size < 2) toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_FEWER_SPORTS))
             }
         }
     }
@@ -1247,6 +1250,10 @@ class MultiViewController(
         } else null
         if (hint != null) {
             tileUsedFormatHintChannel[tileIndex] = ch.channelId
+            if (!hintedAltUrl.isNullOrBlank()) {
+                flippedUrlsByTile[tileIndex] = hintedAltUrl
+                tileFormatFlipAltUrl[tileIndex] = true
+            }
         }
         val effectiveOverrideUrl = if (resetRecovery) hintedAltUrl else flippedUrlsByTile[tileIndex]
         val req = if (!effectiveOverrideUrl.isNullOrBlank()) baseReq.copy(url = effectiveOverrideUrl) else baseReq
@@ -1812,7 +1819,7 @@ class MultiViewController(
             return
         }
         val cleanName = name.trim().take(60).ifBlank { strings.str(VmStringKey.MULTIVIEW_DEFAULT_PRESET_NAME, mv.tileChannels.size) }
-        val idsJson = prefJson.encodeToString(mv.tileChannels.map { it.channelId })
+        val idsJson = prefJson.encodeToString(mv.tileChannels.map { originalIdByStandby[it.channelId] ?: it.channelId })
         val entity = MultiViewPresetEntity(
             id = "mvp_${PlatformCrypto.generateUuid().take(8)}",
             name = cleanName,

@@ -81,6 +81,8 @@ with the following versions and upstream revisions:
   Source code: https://gitlab.com/shinchiro/soxr
 - GNU libiconv 1.19.1, LGPL-2.1+.
   Source code: https://ftp.gnu.org/pub/gnu/libiconv/
+- OpenAL Soft 1.25.2 (audio capture), LGPL-2.0+.
+  Source code: https://github.com/kcat/openal-soft/tree/f556099c9183e1d7b762022f26dc0ce65e15184f
 
 Corresponding source and dynamic library replacement (LGPLv2.1 Section 6(a) and
 LGPLv3 Section 4(d)(1)):
@@ -97,7 +99,7 @@ LGPLv3 Section 4(d)(1)):
 - The companion archive provides the complete corresponding source archives for
   every LGPL component above (libmpv, FFmpeg, libplacebo together with the glad
   and fast_float sources symlinked by libplacebo.cmake, libbluray, libudfread,
-  FriBidi, LAME, libssh, libsoxr, and GNU libiconv), together with the
+  FriBidi, LAME, libssh, libsoxr, OpenAL Soft, and GNU libiconv), together with the
   shinchiro/mpv-winbuild-cmake build system and the exact zhongfly/mpv-winbuild
   LGPL overlay (commit d42a89e52ddd4034cc6a9be57d72d3053c007f55:
   compile-lgpl-libmpv.patch, build.sh, and .github/workflows/mpv.yml) that

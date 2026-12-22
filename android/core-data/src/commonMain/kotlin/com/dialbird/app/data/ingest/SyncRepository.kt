@@ -6,6 +6,8 @@ import com.dialbird.app.data.config.LocalPlaylistReference
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.RecordingDetailCodes
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelGuideAliasRow
 import com.dialbird.app.data.db.ClassificationMode
@@ -57,6 +59,7 @@ enum class SyncStringKey {
     ERR_PLAYLIST_DOC_UNAVAILABLE,
     ERR_EMPTY_PLAYLIST,
     ERR_INVALID_PLAYLIST,
+    ERR_AMBIGUOUS_SAVED_CHANNELS,
     PLURAL_READ_ENTRIES_NONE_SHOWN,
     ERR_REPLAY_INCOMPLETE,
     ERR_PORTAL_REPLAYS_UNAVAILABLE,
@@ -127,6 +130,8 @@ class SyncRepository(
     private val guideHealthStore: GuideHealthStore? = null,
     private val extraEpgScopePrefs: PreferencesStore? = null,
     private val messageResolver: SyncMessageResolver? = null,
+    private val userPrefs: PreferencesStore = com.dialbird.app.data.config.InMemoryPreferencesStore(),
+    private val replaceReminderAlarms: (Map<String, com.dialbird.app.data.db.ReminderEntity>) -> Unit = {},
 ) {
     private val effectiveGuideHealthStore: GuideHealthStore = guideHealthStore ?: GuideHealthStore()
 
@@ -624,6 +629,8 @@ class SyncRepository(
             nowSec = nowSec,
             busy = busy,
             guideFailedLastSync = guideFailedLastSync,
+            lastGuideAttemptEpochSec = healthEntry?.lastGuideAttemptEpochSec ?: 0L,
+            consecutiveGuideFailures = healthEntry?.consecutiveGuideFailures ?: 0,
         )
         if (action != DispatcharrRefreshAction.FULL_SOURCE_SYNC) {
             if (action != DispatcharrRefreshAction.EPG_ONLY && fp == source.playlistEtag && source.lastSyncError.isNotBlank()) {
@@ -777,11 +784,15 @@ class SyncRepository(
                     try {
                         val portal = StalkerPortal(secrets, ua, httpClient).connectAsync()
                         val epgIds = HashMap<String, String>()
+                        val seenGuideIds = HashSet<String>()
                         val published = aliasesBySource[src.id].orEmpty().mapTo(HashSet()) { it.tvgIdLower }
                         portal.channelsAsync { candidate, _ ->
                             val rawId = candidate.streamRef.removePrefix("stalker:")
-                            if (rawId.isNotEmpty() && candidate.tvgId.isNotBlank() && candidate.tvgId.lowercase() in published) {
-                                epgIds[rawId] = candidate.tvgId
+                            val tvgId = SmartChannelMapper.sanitizeMetadataField(candidate.tvgId)
+                            if (rawId.isNotEmpty() && tvgId.isNotBlank() && tvgId.lowercase() in published &&
+                                seenGuideIds.add(tvgId.lowercase())
+                            ) {
+                                epgIds[rawId] = tvgId
                             }
                         }
                         EpgSyncCoordinator.syncStalkerInlineGuideLocked(
@@ -1001,19 +1012,30 @@ class SyncRepository(
         withContext(platformIoDispatcher) {
             // The durable marker makes a crash between Room commit and vault removal recoverable.
             secretProvider.markPendingDeletion(sourceId)
+            val cancelledBookings = mutableListOf<String>()
             db.runInWriteTransaction {
+                // Never let a removed provider's booking silently retune another account.
+                // Active captures, saved files and other providers are independent of this removal.
+                val recordings = db.recordingDao()
+                for (row in recordings.pending()) {
+                    if (row.sourceId == sourceId && row.status == Recording.SCHEDULED &&
+                        recordings.transitionWithCode(
+                            row.id, Recording.SCHEDULED, Recording.FAILED, detailCode = RecordingDetailCodes.SOURCE_DISABLED,
+                        ) == 1
+                    ) cancelledBookings.add(row.id)
+                }
                 db.favoriteDao().deleteForSource(sourceId)
                 db.recentChannelDao().deleteForSource(sourceId)
                 db.channelPrefDao().deleteForSource(sourceId)
                 db.reminderDao().deleteForSource(sourceId)
                 db.playbackProgressDao().deleteForSource(sourceId)
                 db.channelDao().deleteBySource(sourceId)
-                db.channelDao().deleteBySource("${sourceId}__staging")
+                db.channelDao().deleteStagingBySource("${sourceId}__staging")
                 if (db.extraEpgSourceDao().getById(sourceId) == null) {
                     db.epgProgramDao().deleteBySource(sourceId)
                 }
-                db.epgProgramDao().deleteBySource("${sourceId}__staging")
-                db.epgProgramDao().deleteBySource("${sourceId}__staging_feed")
+                db.epgProgramDao().deleteStagingBySource("${sourceId}__staging")
+                db.epgProgramDao().deleteStagingBySource("${sourceId}__staging_feed")
                 db.sportsReplayDao().deleteBySource(sourceId)
                 db.playlistSourceDao().deleteById(sourceId)
                 deduplicateLocked()
@@ -1023,6 +1045,7 @@ class SyncRepository(
             runCatching { refreshActiveConfiguredSecrets() }
             DialbirdDatabase.runWalMaintenance(db, truncate = true)
             bumpCatalogRevision()
+            cancelledBookings.toList()
         }
     }
 
@@ -1228,7 +1251,15 @@ class SyncRepository(
                 com.dialbird.app.data.mapping.SourceFilterDsl.compile(it)
             }
             val udpxyBaseUrl = extraEpgScopePrefs?.getString(PREF_UDPXY_BASE_URL)?.trim()?.takeIf { it.isNotEmpty() }
+            val profileIds = db.userProfileDao().getAll().mapTo(mutableSetOf()) { it.id }
+            profileIds += com.dialbird.app.data.db.UserProfileEntity.DEFAULT_ID
+            val preferenceIds = ChannelIdRemapper.preferenceChannelIds(userPrefs, profileIds)
+            val protectionKey = "ambiguous_m3u_channels_" + source.id
+            val protectedIds = userPrefs.getStringSet(protectionKey)
+            pruneCandidates?.removeAll(protectedIds)
             val ingestCtx = PlaylistIngestContext(
+                preferenceIds = preferenceIds,
+                protectedIds = protectedIds,
                 source = source,
                 secrets = secrets,
                 ua = ua,
@@ -1253,7 +1284,20 @@ class SyncRepository(
                 SourceType.DISPATCHARR -> playlistIngest.syncDispatcharr(ingestCtx)
                 SourceType.HDHOMERUN -> playlistIngest.syncHdHomeRun(ingestCtx)
             }
+            // Preferences and alarm services are external to Room. Never publish an uncommitted remap.
+            val effects = ingestCtx.remapped
+            if (effects.mapping.isNotEmpty()) {
+                ChannelIdRemapper.remapPreferences(userPrefs, profileIds, effects.mapping, Clock.System.now().toEpochMilliseconds())
+                if (effects.reminderChanges.isNotEmpty()) replaceReminderAlarms(effects.reminderChanges)
+            }
             var fallbackNotice = ingestCtx.fallbackNotice
+            if (ingestCtx.unresolvedIds.isNotEmpty()) {
+                pruneCandidates?.removeAll(ingestCtx.unresolvedIds)
+                userPrefs.edit(commit = true) { putStringSet(protectionKey, protectedIds + ingestCtx.unresolvedIds) }
+                val warning = msg(SyncStringKey.ERR_AMBIGUOUS_SAVED_CHANNELS,
+                    "Some saved channels could not be matched. Review your favorites and channel links.")
+                fallbackNotice = listOf(fallbackNotice, warning).filter(String::isNotBlank).joinToString(" ")
+            }
             val visibleCount = outcome.visibleCount
             val freshCatalog = outcome.freshCatalog
             // A 304 only confirms the stored representation. We cannot reconstruct
@@ -1660,6 +1704,11 @@ class SyncRepository(
         // All publications, including WorkManager, run under globalSyncMutex in the app process.
         private val guidePublications = MutableStateFlow(0L)
         val epgRevision = guidePublications.asStateFlow()
+
+        /** Call under globalSyncMutex after changing guide availability outside a normal publication. */
+        fun invalidateGuideProjection() {
+            guidePublications.update { it + 1 }
+        }
         private val catalogPublications = MutableStateFlow(0L)
         val catalogRevision = catalogPublications.asStateFlow()
 

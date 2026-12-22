@@ -450,10 +450,10 @@ class V340Phase3OfflineDownloadsTest {
             assertTrue("videoResolution=1920x1080" in startUrl)
 
             val ckptFile = File("${enqueued.localPath}.ckpt")
-            assertTrue(ckptFile.exists())
-            assertTrue(ckptFile.readText().startsWith("1:"))
+            assertFalse(ckptFile.exists())
+            assertFalse(File("${enqueued.localPath}.part").exists())
 
-            // Attempt 2 (resume): skips init-0.mp4 and 00000.m4s via checkpoint!
+            // A stopped server session cannot safely be spliced into a new one.
             requestedUrls.clear()
             val attempt2 = downloader.downloadTranscoded(
                 downloadId = enqueued.downloadId,
@@ -467,8 +467,8 @@ class V340Phase3OfflineDownloadsTest {
             assertEquals(VodDownloadEntity.STATUS_COMPLETED, attempt2.status)
             assertFalse(ckptFile.exists())
             assertFalse(File("${enqueued.localPath}.part").exists())
-            assertTrue(requestedUrls.none { "init-0.mp4" in it })
-            assertTrue(requestedUrls.none { "00000.m4s" in it })
+            assertTrue(requestedUrls.any { "init-0.mp4" in it })
+            assertTrue(requestedUrls.any { "00000.m4s" in it })
             assertTrue(requestedUrls.any { "00001.m4s" in it })
             assertTrue(requestedUrls.any { "00002.m4s" in it })
             assertEquals(2, stopCalls.size)

@@ -291,7 +291,52 @@ private struct ApplePreviewDwellKey: Equatable {
     let castBusy: Bool
 }
 
+private struct IndexedGuideRows: RandomAccessCollection {
+    let channels: [ChannelEntity]
+    var startIndex: Int { channels.startIndex }
+    var endIndex: Int { channels.endIndex }
+    subscript(index: Int) -> (index: Int, channel: ChannelEntity) { (index, channels[index]) }
+}
+
+struct GroupingPeerRequest: Equatable {
+    let id: String
+    let query: String
+    let revision: Int64
+    let grouping: ChannelGrouping
+    let profileId: String
+
+    init(_ primary: ChannelEntity, _ query: String, _ state: MainUiState) {
+        id = primary.channelId
+        self.query = query
+        revision = state.catalogRevision
+        grouping = state.channelGrouping
+        profileId = state.activeProfile.id
+    }
+
+    static func results(_ primary: ChannelEntity, _ query: String, _ state: MainUiState) async
+        -> [(peer: ChannelEntity, choice: AppleChannelGroupingChoice)] {
+        guard let peers = try? await ApplePlaybackState.shared.groupingPeers(state: state, primary: primary, query: query),
+              !Task.isCancelled else { return [] }
+        return peers.map { peer in
+            let split = !primary.canonicalKey.isEmpty && primary.canonicalKey == peer.canonicalKey
+            let choice: AppleChannelGroupingChoice = split
+                ? .split(primaryId: primary.channelId, peerId: peer.channelId)
+                : .merge(primaryId: primary.channelId, peerId: peer.channelId)
+            return (peer, choice)
+        }
+    }
+}
+
 struct LiveGuideView: View {
+    @State private var paneWidth: CGFloat = 0
+    @State private var recordingPending = false
+    @State private var recordingResult: String?
+    @State private var peers: [(peer: ChannelEntity, choice: AppleChannelGroupingChoice)] = []
+
+    private func programs(_ state: MainUiState, _ id: String) -> [EpgProgramEntity] {
+        AppleModelBuilders.shared.programsForChannels(state: state, ids: [id])[id] ?? []
+    }
+
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
     @Environment(\.horizontalSizeClass) private var hSizeClass
@@ -337,7 +382,7 @@ struct LiveGuideView: View {
         #if os(tvOS)
         return true
         #else
-        return hSizeClass == .regular
+        return hSizeClass == .regular && paneWidth >= 980
         #endif
     }
 
@@ -345,10 +390,9 @@ struct LiveGuideView: View {
         let st = model.uiState
         let query = pendingQuery ?? st.directorySearchQuery
         let filterKey = Self.makeListKey(st, query: query)
-        // P34: Exclude debounced ftsSearchChannelIds and catalogRevision so EPG search runs once per settled query.
-        let searchScopeKey = (st.activeSection == .favorites || st.tvGuideFavoritesOnly)
-            ? "fav:\(st.favoriteChannelIds.sorted().joined(separator: ","))"
-            : "all"
+        let favoriteScope = st.activeSection == .favorites || st.tvGuideFavoritesOnly
+            ? "fav:\(st.favoriteChannelIds.sorted().joined(separator: ","))" : "all"
+        let searchScopeKey = "\(st.activeSection.name)|\(favoriteScope)|\(st.selectedBucket ?? "")|\(st.tvGuideReplaysOnly)|\(st.catalogRevision)"
         let searchTaskKey = AppleGuideProgramSearchTaskKey(
             query: query.trimmingCharacters(in: .whitespacesAndNewlines),
             queryRevision: queryRevision,
@@ -455,6 +499,11 @@ struct LiveGuideView: View {
                 channelListPane(displayed, liveNowMatches: eligibleLiveNow, programMatches: eligiblePrograms, state: st, selectedId: selectedChannel?.channelId)
             }
         }
+        .background {
+            GeometryReader { bounds in
+                Color.clear.onChange(of: bounds.size.width, initial: true) { _, width in paneWidth = width }
+            }
+        }
         .onChange(of: focusedChannelId) { previous, fid in
             if let fid, fid != manuallyStoppedPreviewId {
                 manuallyStoppedPreviewId = nil
@@ -472,7 +521,7 @@ struct LiveGuideView: View {
             lastFocusRestoreKey = nil
             if curSt.isTvDevice || (curSt.previewInGuide && curSt.autoPreviewInGuide) {
                 let nowSec = Int64(Date().timeIntervalSince1970)
-                let curProg = (curSt.epgByChannelId[ch.channelId] ?? []).first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+                let curProg = (programs(curSt, ch.channelId)).first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
                 inspectedSearchKey = nil
                 inspectedChannel = ch
                 inspectedProgram = curProg
@@ -491,7 +540,7 @@ struct LiveGuideView: View {
             }
             let curSt = model.uiState
             guard let ch = displayed.first(where: { $0.channelId == pKey.channelId }) else { return }
-            let progList = windowPrograms[pKey.channelId] ?? curSt.epgByChannelId[pKey.channelId] ?? []
+            let progList = windowPrograms[pKey.channelId] ?? programs(curSt, pKey.channelId)
             if let prog = progList.first(where: { $0.startEpochSec == pKey.programStartEpochSec }) {
                 inspectedSearchKey = nil
                 inspectedChannel = ch
@@ -535,7 +584,7 @@ struct LiveGuideView: View {
             let nowSec = Int64(Date().timeIntervalSince1970)
             inspectedSearchKey = nil
             inspectedChannel = ch
-            inspectedProgram = (cur.epgByChannelId[ch.channelId] ?? []).first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+            inspectedProgram = (programs(cur, ch.channelId)).first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
             model.store.previewChannelInGuide(channel: ch)
         }
         .task(id: st.guidePreviewChannelId.map { "\($0)|\(canShowPreview)|\(displayed.count)|\(filterKey.query)|\(st.activeSection.name)|\(st.tvGuideFavoritesOnly)|\(st.tvGuideReplaysOnly)|\(st.selectedBucket ?? "")" }) {
@@ -573,6 +622,8 @@ struct LiveGuideView: View {
             }
         }
         .onChange(of: st.activeProfile.id) { _, _ in
+            pendingQuery = nil
+            recordingResult = nil
             focusRestoreTask?.cancel()
             cancelReplayReturn()
             windowPrograms = [:]
@@ -747,64 +798,68 @@ struct LiveGuideView: View {
                 .focused($isSearchFieldFocused)
                 .dialbirdTextFieldStyle()
 
-                if !query.isEmpty || activeSavedSearch != nil {
-                    Button(model.loc("common_clear")) {
-                        activeSavedSearch = nil
-                        setSearchQuery("")
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    if !query.isEmpty || activeSavedSearch != nil {
+                        Button(model.loc("common_clear")) {
+                            activeSavedSearch = nil
+                            setSearchQuery("")
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
-                }
 
-                if model.canUseSavedGuideSearches {
+                    if model.canUseSavedGuideSearches {
+                        Button {
+                            showSavedSearchesSheet = true
+                        } label: {
+                            DialbirdPill(
+                                title: model.loc("guide_saved_searches"),
+                                isSelected: activeSavedSearch != nil,
+                                icon: "bookmark.fill"
+                            )
+                        }
+                        .buttonStyle(.dialbirdPillFocus)
+
+                        if let saved = activeSavedSearch {
+                            Button {
+                                activeSavedSearch = nil
+                                queryRevision &+= 1
+                                programSearchSnapshot = nil
+                            } label: {
+                                DialbirdPill(
+                                    title: "\(saved.name) · \(model.loc("common_reset"))",
+                                    isSelected: true,
+                                    icon: "xmark.circle"
+                                )
+                            }
+                            .buttonStyle(.dialbirdPillFocus)
+                        }
+                    }
+
                     Button {
-                        showSavedSearchesSheet = true
+                        model.store.setTvGuideFavoritesOnly(favOnly: !st.tvGuideFavoritesOnly)
                     } label: {
                         DialbirdPill(
-                            title: model.loc("guide_saved_searches"),
-                            isSelected: activeSavedSearch != nil,
-                            icon: "bookmark.fill"
+                            title: model.loc("nav_favorites"),
+                            isSelected: st.tvGuideFavoritesOnly,
+                            icon: "star.fill"
                         )
                     }
                     .buttonStyle(.dialbirdPillFocus)
 
-                    if let saved = activeSavedSearch {
+                    if st.activeSection == .tvGuide {
                         Button {
-                            activeSavedSearch = nil
-                            queryRevision &+= 1
-                            programSearchSnapshot = nil
+                            model.store.setTvGuideReplaysOnly(replaysOnly: !st.tvGuideReplaysOnly)
                         } label: {
                             DialbirdPill(
-                                title: "\(saved.name) · \(model.loc("common_reset"))",
-                                isSelected: true,
-                                icon: "xmark.circle"
+                                title: model.loc("guide_replays_filter"),
+                                isSelected: st.tvGuideReplaysOnly,
+                                icon: "clock.arrow.circlepath"
                             )
                         }
                         .buttonStyle(.dialbirdPillFocus)
                     }
-                }
-
-                Button {
-                    model.store.setTvGuideFavoritesOnly(favOnly: !st.tvGuideFavoritesOnly)
-                } label: {
-                    DialbirdPill(
-                        title: model.loc("nav_favorites"),
-                        isSelected: st.tvGuideFavoritesOnly,
-                        icon: "star.fill"
-                    )
-                }
-                .buttonStyle(.dialbirdPillFocus)
-
-                if st.activeSection == .tvGuide {
-                    Button {
-                        model.store.setTvGuideReplaysOnly(replaysOnly: !st.tvGuideReplaysOnly)
-                    } label: {
-                        DialbirdPill(
-                            title: model.loc("guide_replays_filter"),
-                            isSelected: st.tvGuideReplaysOnly,
-                            icon: "clock.arrow.circlepath"
-                        )
-                    }
-                    .buttonStyle(.dialbirdPillFocus)
                 }
             }
 
@@ -908,7 +963,7 @@ struct LiveGuideView: View {
         focusRestoreTask?.cancel()
         let program = Self.visibleProgram(
             startSec: replay.target.programStartEpochSec,
-            programs: windowPrograms[channel.channelId] ?? st.epgByChannelId[channel.channelId] ?? [],
+            programs: windowPrograms[channel.channelId] ?? programs(st, channel.channelId),
             windowStart: windowStart, geometry: geometry
         )
         inspectedSearchKey = nil
@@ -1091,12 +1146,10 @@ struct LiveGuideView: View {
                 ScrollView([.vertical, .horizontal]) {
                 LazyVStack(alignment: .leading, spacing: 6, pinnedViews: [.sectionHeaders]) {
                     Section {
-                        // M206: Hoist Kotlin map/set bridges once per grid body instead of per row.
-                        let epgByChannel = st.epgByChannelId
                         let favoriteIds = st.favoriteChannelIds
 
-                        ForEach(Array(channels.enumerated()), id: \.element.channelId) { rowIdx, ch in
-                            let progs = (windowPrograms[ch.channelId] ?? epgByChannel[ch.channelId] ?? [])
+                        ForEach(IndexedGuideRows(channels: channels), id: \.channel.channelId) { rowIdx, ch in
+                            let progs = (windowPrograms[ch.channelId] ?? programs(st, ch.channelId))
                                 .filter { $0.endEpochSec > windowStart && $0.startEpochSec < windowEnd }
                             let isSelected = (ch.channelId == selectedId)
                             let isFav = favoriteIds.contains(ch.channelId)
@@ -1134,6 +1187,8 @@ struct LiveGuideView: View {
                                         model.store.toggleFavorite(channelId: ch.channelId, channelTitle: ch.title)
                                     } label: {
                                         Image(systemName: isFav ? "star.fill" : "star")
+                                        .accessibilityLabel(model.loc("a11y_favorite_channel"))
+                                        .accessibilityAddTraits(isFav ? .isSelected : [])
                                             .font(.system(size: 12))
                                             .foregroundStyle(isFav ? theme.accentText : theme.textSubtle)
                                             .padding(4)
@@ -1273,7 +1328,7 @@ struct LiveGuideView: View {
                                 .padding(.horizontal, 10)
                                 .frame(width: geometry.channelColumnWidth, alignment: .leading)
 
-                            HStack(spacing: 0) {
+                            ZStack(alignment: .leading) {
                                 ForEach(0..<geometry.slotCount, id: \.self) { idx in
                                     let t = windowStart + Int64(idx) * geometry.slotSeconds
                                     Text(DialbirdTimeFormatter.formatClockTime(epochSec: t, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))
@@ -1281,6 +1336,7 @@ struct LiveGuideView: View {
                                         .foregroundStyle(theme.accentText)
                                         .padding(.horizontal, 6)
                                         .frame(width: geometry.slotWidth, alignment: .leading)
+                                        .offset(x: geometry.slotHeaderX(slotIndex: idx) - geometry.timelineOriginX)
                                 }
                             }
                             .frame(width: geometry.totalGridWidth, alignment: .leading)
@@ -1491,11 +1547,9 @@ struct LiveGuideView: View {
                         }
                     }
                 } else {
-                    // M206: Hoist Kotlin map/set bridges once per list body instead of per row.
-                    let epgByChannel = st.epgByChannelId
                     let favoriteIds = st.favoriteChannelIds
                     ForEach(channels, id: \.channelId) { ch in
-                        let progs = epgByChannel[ch.channelId] ?? []
+                        let progs = programs(st, ch.channelId)
                         let cur = progs.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
                         let next = progs.first { $0.startEpochSec >= (cur?.endEpochSec ?? nowSec) }
                         let isFav = favoriteIds.contains(ch.channelId)
@@ -1572,6 +1626,8 @@ struct LiveGuideView: View {
                                     model.store.toggleFavorite(channelId: ch.channelId, channelTitle: ch.title)
                                 } label: {
                                     Image(systemName: isFav ? "star.fill" : "star")
+                                        .accessibilityLabel(model.loc("a11y_favorite_channel"))
+                                        .accessibilityAddTraits(isFav ? .isSelected : [])
                                         .foregroundStyle(isFav ? theme.accentText : theme.textSubtle)
                                         .padding(6)
                                 }
@@ -1588,6 +1644,7 @@ struct LiveGuideView: View {
                                         showCompactInspector = true
                                     } label: {
                                         Image(systemName: "ellipsis.circle")
+                                            .accessibilityLabel(model.loc("a11y_channel_options_for", ch.title))
                                             .foregroundStyle(theme.textMuted)
                                             .padding(6)
                                     }
@@ -1605,12 +1662,13 @@ struct LiveGuideView: View {
     @ViewBuilder
     private func inspectorPane(channel ch: ChannelEntity, state st: MainUiState, selectedProgram: EpgProgramEntity?) -> some View {
         let nowSec = Int64(Date().timeIntervalSince1970)
-        let progs = st.epgByChannelId[ch.channelId] ?? []
+        let progs = programs(st, ch.channelId)
         let targetProg = selectedProgram ?? progs.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
         let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
 
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                if showCompactInspector, let result = recordingResult { Text(result).font(.callout) }
                 if canShowInlinePreview(for: st) && st.guidePreviewChannelId == ch.channelId {
                     ZStack(alignment: .topTrailing) {
                         VideoSlotSurface(slotId: 0, engine: model.playbackEngine, aspectMode: .fit)
@@ -1697,6 +1755,7 @@ struct LiveGuideView: View {
                         Button(model.loc("guide_schedule_recording")) {
                             scheduleGuideRecording(channel: ch, program: prog, state: st, canDispatcharr: canDispatcharr)
                         }
+                        .disabled(recordingPending)
                         .buttonStyle(.borderedProminent)
                         .tint(theme.accent)
 
@@ -1790,6 +1849,7 @@ struct LiveGuideView: View {
                                             Button(model.loc("guide_record_program")) {
                                                 scheduleGuideRecording(channel: ch, program: prog, state: st, canDispatcharr: canDispatcharr)
                                             }
+                                            .disabled(recordingPending)
                                             .buttonStyle(.bordered)
                                         } else if !canRecordProvider {
                                             VStack(alignment: .leading, spacing: 2) {
@@ -1910,15 +1970,11 @@ struct LiveGuideView: View {
                             TextField(model.loc("guide_ctx_backup_search"), text: $groupingSearchQuery)
                                 .dialbirdTextFieldStyle()
 
-                            let peers = Self.channelGroupingCandidates(
-                                primary: ch,
-                                allChannels: st.allEnabledChannels,
-                                query: groupingSearchQuery,
-                                providerBySourceId: providerBySourceId,
-                                choiceForPeer: { peer in
-                                    model.channelGroupingChoice(primary: ch, peer: peer)
+                                .task(id: GroupingPeerRequest(ch, groupingSearchQuery, st)) {
+                                    peers = []
+                                    let matches = await GroupingPeerRequest.results(ch, groupingSearchQuery, st)
+                                    if !Task.isCancelled { peers = matches }
                                 }
-                            )
                             if peers.isEmpty {
                                 Text(model.loc("feed_group_empty"))
                                     .font(DialbirdTheme.font(12))
@@ -2012,41 +2068,17 @@ struct LiveGuideView: View {
         }
     }
 
-    private static func channelGroupingCandidates(
-        primary: ChannelEntity,
-        allChannels: [ChannelEntity],
-        query: String,
-        providerBySourceId: [String: String],
-        choiceForPeer: (ChannelEntity) -> AppleChannelGroupingChoice?
-    ) -> [(peer: ChannelEntity, choice: AppleChannelGroupingChoice)] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var results: [(peer: ChannelEntity, choice: AppleChannelGroupingChoice)] = []
-        results.reserveCapacity(32)
-        for peer in allChannels {
-            // P35: Skip same-source peers before crossing the Kotlin bridge for grouping eligibility.
-            guard peer.channelId != primary.channelId,
-                  peer.sourceId != primary.sourceId,
-                  let choice = choiceForPeer(peer) else { continue }
-            if !trimmed.isEmpty {
-                let providerName = (providerBySourceId[peer.sourceId] ?? "").lowercased()
-                let matches = peer.title.lowercased().contains(trimmed)
-                    || peer.bucket.lowercased().contains(trimmed)
-                    || providerName.contains(trimmed)
-                if !matches { continue }
-            }
-            results.append((peer: peer, choice: choice))
-            if results.count >= 40 { break }
-        }
-        return results
-    }
-
     private func scheduleGuideRecording(
         channel ch: ChannelEntity,
         program prog: EpgProgramEntity,
         state st: MainUiState,
         canDispatcharr: Bool
     ) {
-        Task {
+        guard !recordingPending, !model.uiState.isMutationRestricted else { return }
+        recordingPending = true
+        recordingResult = nil
+        Task { @MainActor in
+            defer { recordingPending = false }
             do {
                 let err: String?
                 if canDispatcharr {
@@ -2068,11 +2100,13 @@ struct LiveGuideView: View {
                         postPaddingMin: st.dvrPostPaddingMin
                     )
                 }
-                if let err, !err.isEmpty {
-                    model.store.showToast(msg: err, action: nil)
-                }
+                guard st.activeProfile.id == model.uiState.activeProfile.id else { return }
+                recordingResult = err.flatMap { $0.isEmpty ? nil : $0 } ?? model.loc("err_recording_scheduled")
             } catch {
-                model.store.showToast(msg: model.loc("err_recording_schedule_failed"), action: nil)
+                recordingResult = model.loc("err_recording_schedule_failed")
+            }
+            if !showCompactInspector, let result = recordingResult {
+                model.store.showToast(msg: result, action: nil)
             }
         }
     }
@@ -2099,7 +2133,7 @@ struct LiveGuideView: View {
                let key = lastFocusRestoreKey, key.channelId == cid,
                let program = Self.visibleProgram(
                    startSec: key.programStartEpochSec,
-                   programs: windowPrograms[cid] ?? curSt.epgByChannelId[cid] ?? [],
+                   programs: windowPrograms[cid] ?? programs(curSt, cid),
                    windowStart: start, geometry: geometry
                ) {
                 inspectedSearchKey = nil
@@ -2155,14 +2189,14 @@ struct LiveGuideView: View {
             let clampedEnd = min(windowEnd, prog.endEpochSec)
             guard clampedEnd > clampedStart else { continue }
             if clampedStart > cursorSec {
-                let startX = geometry.offsetX(for: clampedStart, windowStart: windowStart)
+                let startX = geometry.x(for: clampedStart, windowStart: windowStart) - geometry.timelineOriginX
                 let gapWidth = max(0, startX - cursorX)
                 if gapWidth > 0 {
                     segments.append(.gap(id: "gap-\(cursorSec)-\(clampedStart)-\(idx)", width: gapWidth))
                 }
                 cursorX = startX
             }
-            let endX = geometry.offsetX(for: clampedEnd, windowStart: windowStart)
+            let endX = geometry.x(for: clampedEnd, windowStart: windowStart) - geometry.timelineOriginX
             let cellWidth = max(0, endX - cursorX)
             if cellWidth > 0 {
                 segments.append(.program(id: "prog-\(prog.startEpochSec)-\(prog.endEpochSec)-\(idx)", program: prog, width: cellWidth))
@@ -2435,7 +2469,7 @@ struct LiveGuideView: View {
     @ViewBuilder
     private func compactChannelListPreviewBar(channel ch: ChannelEntity, state st: MainUiState) -> some View {
         let nowSec = Int64(Date().timeIntervalSince1970)
-        let progs = st.epgByChannelId[ch.channelId] ?? []
+        let progs = programs(st, ch.channelId)
         let cur = progs.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
         let isPreviewing = st.guidePreviewChannelId == ch.channelId
 
@@ -2547,7 +2581,7 @@ struct LiveGuideView: View {
            let result = eligiblePrograms.first(where: {
                $0.channel.channelId == channel.channelId && $0.channel.sourceId == channel.sourceId &&
                    $0.channel.tvgIdLower == channel.tvgIdLower
-           }), state.epgByChannelId[channel.channelId]?.contains(program) == true {
+           }), programs(state, channel.channelId).contains(program) {
             return result.channel
         }
         return Self.resolveInspectedChannel(
@@ -2642,7 +2676,7 @@ struct LiveGuideView: View {
         guard taskKey.query.count >= 2 else { return }
         do {
             try await Task.sleep(nanoseconds: 150_000_000)
-            let combined = try await model.store.searchGuideProgramsAndLiveNow(query: taskKey.query, includeCatchupDays: 7, programLimit: 80, liveLimit: 40)
+            let combined = try await ApplePlaybackState.shared.searchFilteredGuide(store: model.store, query: taskKey.query)
             let hits = combined.programHits
             let liveHits = combined.liveNowHits
             let current = model.uiState
@@ -2665,9 +2699,6 @@ struct LiveGuideView: View {
             return true
         }
         if st.previewInGuide && st.guidePreviewChannelId == ch.channelId {
-            return true
-        }
-        if !st.singlePlayer.isSinglePlayerOpen && st.lastChannelId == ch.channelId {
             return true
         }
         return false
@@ -2817,7 +2848,7 @@ struct LiveGuideView: View {
             selected: activeSavedSearch,
             onRun: { chosen in
                 activeSavedSearch = chosen
-                pendingQuery = chosen.query
+                pendingQuery = chosen.query == model.uiState.directorySearchQuery ? nil : chosen.query
                 queryRevision &+= 1
                 programSearchSnapshot = nil
                 model.store.setDirectorySearchQuery(q: chosen.query)

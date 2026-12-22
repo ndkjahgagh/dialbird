@@ -34,6 +34,13 @@ object WindowsToastNotifier {
     private val scriptEncoded: String by lazy {
         val ps = listOf(
             "try {",
+            "  if (\$env:DIALBIRD_TOAST_AUMID -eq 'Dialbird') {",
+            "    \$key = 'HKCU:\\Software\\Classes\\AppUserModelId\\Dialbird'",
+            "    if (-not (Test-Path -LiteralPath \$key)) {",
+            "      New-Item -Path \$key -Force | Out-Null",
+            "      New-ItemProperty -LiteralPath \$key -Name DisplayName -Value 'Dialbird' -PropertyType String -Force | Out-Null",
+            "    }",
+            "  }",
             "  [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null",
             "  [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null",
             "  \$t = [System.Security.SecurityElement]::Escape(\$env:DIALBIRD_TOAST_TITLE)",

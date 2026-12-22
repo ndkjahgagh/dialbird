@@ -4,6 +4,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.key
 import com.dialbird.app.DialbirdStore
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.delay
@@ -52,6 +54,8 @@ internal class ChannelNumberInput(
             return false
         }
         val down = event.type == KeyEventType.KeyDown
+        // Android back callbacks own cancellation, including predictive back.
+        if (event.key == Key.Back && PlatformSystemInfo.sdkInt > 0) return false
         val confirmOrBack = event.isConfirmKeyPress() || event.isBackOrEscapeKey()
         if (confirmOrBack && consumeRelease) {
             if (!down) consumeRelease = false
@@ -92,8 +96,9 @@ internal fun rememberChannelNumberInput(
     }
     val choice = input.pendingChoice
     if (choice.isNotEmpty()) {
-        val state by store.uiState.collectAsStateMultiplatform()
-        val matches = remember(choice, state.visibleChannels, state.channelPrefs, state.activeProfile, state.parent) {
+        val state by store.catalogState.collectAsStateMultiplatform()
+        val security by store.securityProfileState.collectAsStateMultiplatform()
+        val matches = remember(choice, state.visibleChannels, state.channelPrefs, security.activeProfile, security.parent) {
             store.channelNumberMatches(choice)
         }
         if (matches.size < 2) {

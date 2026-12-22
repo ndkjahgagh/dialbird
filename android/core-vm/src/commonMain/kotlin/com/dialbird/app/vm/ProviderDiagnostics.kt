@@ -31,6 +31,16 @@ internal class ProviderDiagnostics(
 ) {
     private val pending = mutableMapOf<String, Job>()
 
+    internal companion object {
+        fun looksLikePlaylist(prefix: String): Boolean {
+            val text = prefix.trimStart().removePrefix("\uFEFF").trimStart()
+            return text.takeWhile { !it.isWhitespace() }.equals("#EXTM3U", true) ||
+                text.startsWith("#EXTINF:", true) ||
+                text.contains(",#genre#", true) || text.contains(", #genre#", true) ||
+                (text.startsWith("[") && text.contains("\"url\"", true))
+        }
+    }
+
     fun check(source: PlaylistSourceEntity, defaultUserAgent: String) {
         if (!source.enabled || source.id in pending) return
         val job = scope.launch(main, start = CoroutineStart.LAZY) {
@@ -82,8 +92,12 @@ internal class ProviderDiagnostics(
                     userAgent = agent,
                     headers = StreamUrlResolver.safeCustomHeadersForUrl(url, credentials),
                     allowPrivateLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, credentials),
-                ).use { it.source.readUtf8LineStrict(1024L).removePrefix("\uFEFF").trim() }
-                if (header.takeWhile { !it.isWhitespace() }.equals("#EXTM3U", true)) {
+                ).use {
+                    val source = it.source
+                    source.request(4_096L)
+                    source.readUtf8(minOf(4_096L, source.buffer.size))
+                }
+                if (looksLikePlaylist(header)) {
                     ProviderCheckStatus.PLAYLIST
                 } else ProviderCheckStatus.FAILED
             }

@@ -81,7 +81,7 @@ class ReimaginedThemeTest {
             assertTrue("textSubtle/card contrast < 3.0", contrast(palette.textSubtle, palette.card) >= 3.0f)
             assertTrue("warning/card contrast < 4.5", contrast(palette.warning, palette.card) >= 4.5f)
             for (tint in listOf(palette.accent, palette.liveGreen, palette.error)) {
-                val ink = if (tint.luminance() > 0.177f) Color(0xFF061820) else Color.White
+                val ink = selectedPillInk(tint, palette)
                 assertTrue("selected pill ink/tint contrast < 4.5", contrast(ink, tint) >= 4.5f)
             }
         }

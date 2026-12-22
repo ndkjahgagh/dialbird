@@ -114,13 +114,7 @@ internal class AgentConfiguredSecretsRegistrar(
                 StreamUrlResolver.hydrateStrictHttpsPref(it)
                 PublicDohResolver.hydrateFromPrefs(it)
             }
-            StreamUrlResolver.updateActiveConfiguredSecrets(
-                allSecrets = provider.allSecrets().values,
-                extraEpgUrls = provider.allExtraEpgUrls().values,
-                smbDvrConfig = provider.getSmbDvrConfig(),
-                jellyfinConfig = provider.getJellyfinConfig(),
-                plexConfig = provider.getPlexConfig(),
-            )
+            StreamUrlResolver.refreshConfiguredSecrets(provider)
         }.onFailure { err ->
             // Class name only: a vault error message must never be able to carry secret material into the log.
             System.err.println("DVR agent: configured secrets unavailable for log redaction (${err.javaClass.simpleName}).")

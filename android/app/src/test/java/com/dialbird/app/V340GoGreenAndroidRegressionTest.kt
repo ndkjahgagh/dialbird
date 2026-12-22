@@ -150,6 +150,7 @@ class V340GoGreenAndroidRegressionTest {
             override fun update(transform: (MainUiState) -> MainUiState) = uiFlow.update(transform)
         }
         val host = object : CastHost {
+            override fun isTargetAllowedByHost(target: ActivePlaybackTarget, rules: ParentRules) = true
             val channels = mapOf("ch-1" to ChannelEntity(channelId = "ch-1", sourceId = "src-1", streamRef = "u", title = "News"))
             override fun isHostForeground() = true
             override fun stopGuidePreview() = Unit

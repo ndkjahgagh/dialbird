@@ -383,6 +383,7 @@ class OnDemandTvFocusTest {
             out.toByteArray()
         }
         val running = AtomicBoolean(true)
+        val served = java.util.concurrent.atomic.AtomicInteger()
         val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         val serverThread = Thread {
             while (running.get()) {
@@ -399,6 +400,7 @@ class OnDemandTvFocusTest {
                         s.getOutputStream().write(hdr.toByteArray())
                         s.getOutputStream().write(pngBytes)
                         s.getOutputStream().flush()
+                        served.incrementAndGet()
                     }
                 }
             }
@@ -410,6 +412,7 @@ class OnDemandTvFocusTest {
                 serverUrl = "http://127.0.0.1:${server.localPort}",
                 imageTag = "imgtag1",
             )
+            compose.waitUntil(timeoutMillis = 5_000L) { served.get() > 0 }
             onRailNode("Library").requestFocus()
             compose.waitForIdle()
             assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
@@ -824,6 +827,7 @@ class OnDemandTvFocusTest {
         }
         val vm = mountTvRoot(initialSection = NavSection.TV_GUIDE)
         compose.runOnUiThread {
+            vm.onForegroundStart()
             setUiState(vm) { cur ->
                 cur.copy(
                     hasLoadedCatalog = true,
@@ -855,8 +859,8 @@ class OnDemandTvFocusTest {
         // Rapid scroll (< 750ms dwell) must not have triggered preview on transient channels 1 or 2.
         assertNull("Rapid scroll must debounce preview before 750ms dwell", vm.uiState.value.guidePreviewChannelId)
 
-        // Dwell past 750ms and confirm pinned header keeps Channel 3 focus completely stable.
-        Thread.sleep(950L)
+        // Positive control proves the real foreground preview path was eligible after dwell.
+        compose.waitUntil(timeoutMillis = 4_000L) { vm.uiState.value.guidePreviewChannelId == "ch_auto_3" }
         compose.waitForIdle()
         assertTrue("Expected Auto Channel 3 to keep focus after dwell settle, got: ${focusedText()}", focusedText().contains("Auto Channel 3"))
     }
@@ -1038,7 +1042,7 @@ class OnDemandTvFocusTest {
 
     @Test
     fun and04_focusedMovieTitleStaysVisibleInsideViewportWithContinueWatching() {
-        val vm = mountTvRoot(initialSection = NavSection.VOD_LIBRARY)
+        val vm = mountTvRoot(initialSection = NavSection.VOD_LIBRARY, jellyfinConfigured = false, withXtreamSource = true)
         val movies = (1..4).map { idx ->
             VodCatalogItem(
                 id = "m_$idx",
@@ -1081,11 +1085,11 @@ class OnDemandTvFocusTest {
         // Move Down from Continue Watching into the movie row below and verify title is NOT clipped.
         pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
         compose.waitForIdle()
-        val focusedMovieNode = compose.onNode(isFocused()).fetchSemanticsNode()
-        val rootHeight = compose.onRoot().fetchSemanticsNode().boundsInRoot.bottom
-        assertTrue(
-            "Focused movie card bottom (${focusedMovieNode.boundsInRoot.bottom}) must fit inside viewport ($rootHeight)",
-            focusedMovieNode.boundsInRoot.bottom <= rootHeight,
-        )
+        val inVerticalGrid = hasAnyAncestor(SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
+        val inHorizontalRail = hasAnyAncestor(SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange))
+        val focusedMovieNode = compose.onNode(
+            isFocused() and hasText("Feature Film", substring = true) and inVerticalGrid and !inHorizontalRail,
+        ).assertIsDisplayed().fetchSemanticsNode()
+        assertEquals("Focused grid tile must be fully visible", focusedMovieNode.size.height.toFloat(), focusedMovieNode.boundsInRoot.height, 1f)
     }
 }

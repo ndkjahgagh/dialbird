@@ -1,5 +1,6 @@
 package com.dialbird.app.vm.ux
 
+import kotlinx.coroutines.ensureActive
 import com.dialbird.app.CatchupDiagnosticsState
 import com.dialbird.app.ChannelDiagnostics30sReport
 import com.dialbird.app.ChannelDiagnostics30sSample
@@ -255,8 +256,7 @@ internal class NetworkAndChannelDiagnosticsDelegate(
                         )
                         if (headResp.code in 200..499) (ctx.elapsedMs() - tHead).coerceAtLeast(1L) else null
                     }.getOrNull()
-                    val t0 = ctx.elapsedMs()
-                    val resp = ctx.httpClient.executeRawAsync(
+                    val resp = ctx.httpClient.openRawStreamAsync(
                         HttpRequestSpec(
                             url = url,
                             method = "GET",
@@ -269,12 +269,29 @@ internal class NetworkAndChannelDiagnosticsDelegate(
                             registerWithSyncRequests = false,
                         ),
                     )
-                    val downloadElapsed = (ctx.elapsedMs() - t0).coerceAtLeast(1L)
-                    if (resp.code !in 200..299) {
-                        throw IllegalStateException("Speed test failed (HTTP ${resp.code})")
+                    var bytes = 0L
+                    var firstByteAt = 0L
+                    var initialBytes = 0L
+                    try {
+                        if (resp.code !in 200..299) throw IllegalStateException("Speed test failed (HTTP "+resp.code+")")
+                        val scratch = okio.Buffer()
+                        while (bytes < 10L * 1024 * 1024) {
+                            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                            val count = resp.source.read(scratch, minOf(64L * 1024, 10L * 1024 * 1024 - bytes))
+                            if (count <= 0L) break
+                            if (bytes == 0L) {
+                                firstByteAt = ctx.elapsedMs()
+                                initialBytes = count
+                            }
+                            bytes += count
+                            scratch.clear()
+                        }
+                    } finally {
+                        resp.close()
                     }
-                    val bytes = resp.bodyBytes.size.toLong().coerceAtLeast(resp.bodyText.length.toLong())
-                    val mbps = (bytes * 8.0) / (downloadElapsed.toDouble() / 1000.0) / 1_000_000.0
+                    if (bytes <= initialBytes) throw IllegalStateException("Speed test sample too short")
+                    val downloadElapsed = (ctx.elapsedMs() - firstByteAt).coerceAtLeast(1L)
+                    val mbps = ((bytes - initialBytes) * 8.0) / (downloadElapsed.toDouble() / 1000.0) / 1_000_000.0
                     SpeedTestHistoryEntry(
                         id = "spd_${PlatformCrypto.generateUuid().take(8)}",
                         testedAtEpochMs = ctx.nowMs(),
@@ -595,6 +612,6 @@ internal class NetworkAndChannelDiagnosticsDelegate(
     }
 
     companion object {
-        private const val DEFAULT_SPEED_TEST_URL = "https://speed.cloudflare.com/__down?bytes=1048576"
+        private const val DEFAULT_SPEED_TEST_URL = "https://speed.cloudflare.com/__down?bytes=10485760"
     }
 }

@@ -10,10 +10,8 @@ import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.db.toStaging
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import kotlinx.coroutines.runBlocking
-import okio.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 
 class M3uStorageKeyRotationTest {
@@ -84,13 +82,12 @@ class M3uStorageKeyRotationTest {
                             dao.insertStagingBatch(listOf(storage.prepareForStaging(host(name)).toStaging("stage")))
                         }
                     }
-                    assertFailsWith<IOException> {
-                        db.runInWriteTransaction {
-                            storage.resolveStagedMoves(db, "stage")
-                            dao.commitStagingChannels("stage", "source")
-                        }
+                    db.runInWriteTransaction {
+                        assertEquals(setOf(old.channelId), storage.resolveStagedMoves(db, "stage"))
+                        dao.commitStagingChannels("stage", "source")
                     }
-                    assertEquals(old, dao.getById(old.channelId))
+                    assertEquals(null, dao.getById(old.channelId))
+                    assertEquals(if (filtered) 1 else 2, dao.getBySource("source").size)
                     assertEquals(old.channelId, db.favoriteDao().getAllIdsAcrossProfiles().single())
                 }
             }
@@ -155,7 +152,7 @@ class M3uStorageKeyRotationTest {
             assertEquals(2, ambiguous.size)
             ambiguous.forEach { assertNotEquals(old.channelId, it.channelId) }
             db.favoriteDao().upsert(FavoriteChannelEntity(old.channelId, 1L))
-            assertFailsWith<IOException> { refresh("a", "b") }
+            refresh("a", "b").forEach { assertNotEquals(old.channelId, it.channelId) }
             assertEquals(old.channelId, db.favoriteDao().getAllIdsAcrossProfiles().single())
             assertEquals(old.channelId, refresh("a").single().channelId)
         } finally {

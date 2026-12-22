@@ -758,7 +758,6 @@ internal class PlexAuthAndHomeDelegate(
     suspend fun onAppProfileSwitched(next: UserProfileEntity) {
         if (!ctx.isPlexModuleEnabled()) return
         ctx.interactiveHomeSession = null
-        ctx.activeProbe?.cancel()
         onCancelHomeLoadJob()
         ctx.clearTrackedPartAndStreamSelections()
         val switchGen = ctx.profileSwitchGen.incrementAndGet()
@@ -1526,13 +1525,14 @@ internal class PlexAuthAndHomeDelegate(
         val prevCastPlex = ctx.host.activeCastTarget as? ActivePlaybackTarget.PlexItemTarget
         val prevLocalPlex = ctx.playback.activeTarget as? ActivePlaybackTarget.PlexItemTarget
         val activeTarget = prevCastPlex ?: prevLocalPlex
-        val activePosMs = if (prevCastPlex != null) {
+        val localPosMs = if (prevCastPlex != null) {
             ctx.host.castPositionMs().coerceAtLeast(0L)
         } else {
             ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
                 ?: ctx.plexBackgroundResumePosMs.takeIf { it > 0L }
                 ?: 0L
         }
+        val activePosMs = activeTarget?.plan?.partSpan?.titleTime(localPosMs) ?: localPosMs
         val disconnectCredGen = ctx.plexCredentialGen.get()
         ctx.scope.launch(ctx.ioDispatcher) {
             val clearOutcome = withContext(NonCancellable) {

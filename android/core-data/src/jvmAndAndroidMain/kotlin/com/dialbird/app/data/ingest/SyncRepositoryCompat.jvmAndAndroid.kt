@@ -15,6 +15,9 @@ import javax.net.ssl.SSLException
 internal actual fun platformClassifySyncNetworkError(e: Throwable): SyncStringKey? {
     var t: Throwable? = e
     while (t != null) {
+        if (t is java.io.InterruptedIOException && t.message.equals("timeout", ignoreCase = true)) {
+            return SyncStringKey.ERR_PROVIDER_TIMEOUT
+        }
         when (t) {
             is SocketTimeoutException -> return SyncStringKey.ERR_PROVIDER_TIMEOUT
             is ConnectException, is NoRouteToHostException -> return SyncStringKey.ERR_PROVIDER_CONNECT
@@ -31,6 +34,7 @@ internal actual fun platformIsTransientSyncStreamAbort(e: Throwable): Boolean {
     var t: Throwable? = e
     var hops = 0
     while (t != null && hops < 32) {
+        if (t is java.io.InterruptedIOException && t.message.equals("timeout", ignoreCase = true)) return false
         when (t) {
             is SSLException,
             is UnknownHostException,

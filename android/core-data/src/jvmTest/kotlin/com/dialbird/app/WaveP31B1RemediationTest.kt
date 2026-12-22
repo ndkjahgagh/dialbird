@@ -128,6 +128,10 @@ class WaveP31B1RemediationTest {
                 persistedLastKey = lastCaptured,
             )
             assertEquals(102L, nextSeq)
+            assertEquals(100L, capture.resolveInitialTrackNext(
+                playlist, null, lastCaptured.copy(url = "https://cdn.example.com/live/seg70.ts"),
+            ))
+            assertEquals(103L, capture.resolveInitialTrackNext(playlist, null))
         } finally {
             dir.deleteRecursively()
         }
@@ -143,6 +147,8 @@ class WaveP31B1RemediationTest {
             assertTrue(capture.isLocalNetworkOutage(UnknownHostException("dns down")))
             assertTrue(capture.isLocalNetworkOutage(NoRouteToHostException("wifi dropped")))
             assertTrue(capture.isLocalNetworkOutage(ConnectException("network unreachable")))
+            assertFalse(capture.isLocalNetworkOutage(ConnectException("Connection refused")))
+            assertFalse(capture.isLocalNetworkOutage(IOException("wrapped", ConnectException("ECONNREFUSED"))))
             assertTrue(capture.isLocalNetworkOutage(IOException("wrapped", UnknownHostException("offline"))))
             assertFalse(capture.isLocalNetworkOutage(IOException("HTTP 404 Not Found")))
             assertFalse(capture.isLocalNetworkOutage(IllegalStateException("stream parse error")))
@@ -154,21 +160,31 @@ class WaveP31B1RemediationTest {
     // ==================== M96: SCTE-35 discontinuity reset ====================
 
     @Test
-    fun m96_scte35ScannerHandlesDiscontinuityCleanlyWithoutCrashing() {
+    fun m96_scte35DiscontinuityClosesTheFirstCueAndResetsPacketAssembly() {
         val scanner = Scte35TsScanner(startElapsedMs = 0L)
-        // Feed partial/truncated TS bytes, trigger discontinuity (as on TS reconnect or HLS gap),
-        // then feed a clean 188-byte null TS packet and confirm scanner stays healthy.
-        val partial = ByteArray(73) { if (it == 0) 0x47 else 0x00 }
-        scanner.feed(partial, 0, partial.size, nowElapsedMs = 100L)
-        scanner.onDiscontinuity(nowElapsedMs = 150L)
-        val nullPacket = ByteArray(188).apply {
+        fun packet(pid: Int, section: String) = ByteArray(188) { 0xff.toByte() }.apply {
             this[0] = 0x47
-            this[1] = 0x1F
-            this[2] = 0xFF.toByte()
+            this[1] = (0x40 or (pid ushr 8)).toByte()
+            this[2] = pid.toByte()
             this[3] = 0x10
+            this[4] = 0
+            section.chunked(2).forEachIndexed { i, byte -> this[5 + i] = byte.toInt(16).toByte() }
         }
-        scanner.feed(nullPacket, 0, nullPacket.size, nowElapsedMs = 200L)
-        assertTrue(scanner.finish(endElapsedMs = 300L).isEmpty())
+        // CRC-valid PAT, PMT (SCTE-35 PID 0x200), and immediate 30-second splice_insert.
+        val pat = packet(0, "00b00d0001c100000001e100e8f95e7d")
+        val pmt = packet(0x100, "02b0120001c10000e101f00086e200f000883dc84a")
+        val cue = packet(0x200, "fc302000000000000000fff00f050000000100f0fe002932e0000000000000eebf03ac")
+        fun signal(at: Long) {
+            scanner.feed(pat, 0, pat.size, at - 200L)
+            scanner.feed(pmt, 0, pmt.size, at - 100L)
+            scanner.feed(cue, 0, cue.size, at)
+        }
+        signal(10_000L)
+        scanner.feed(pat, 0, 73, 24_000L)
+        scanner.onDiscontinuity(25_000L)
+        signal(60_000L)
+        val markers = scanner.finish(endElapsedMs = 95_000L)
+        assertEquals(listOf(10_000L to 25_000L, 60_000L to 90_000L), markers.map { it.startMs to it.endMs })
     }
 
     // ==================== M97: Muxed default audio keeps single-track ====================
@@ -714,6 +730,12 @@ class WaveP31B1RemediationTest {
             )
             val matched = matcher.attachFeedsToGame(game = game, index = index)
             assertEquals("rep_edt", matched.matchedReplay?.replayId)
+            val stale = replayEastern.copy(title = "NFL 2026-09-11 Houston Texans at Dallas Cowboys", addedEpochSec = 0)
+            val staleIndex = SportsChannelMatcher.CatalogIndex(
+                channels = emptyList(), sourcesById = emptyMap(), epgBySourceAndTvgIdLower = emptyMap(),
+                epgByTvgIdLower = emptyMap(), replays = listOf(stale),
+            )
+            assertNull(matcher.attachFeedsToGame(game, staleIndex).matchedReplay)
         } finally {
             JavaTimeZone.setDefault(prevTz)
         }

@@ -101,6 +101,15 @@ class WaveP34ACompanionAndDvrTest {
             DesktopRecordingRecovery.checkRecoverableMedia(nasRec, paths, prefs) { SmbDvrConfig() },
         )
         // Local-only recording with no files -> ABSENT.
+        val otherTarget = SmbDvrConfig(enabled = true, host = "example.invalid", share = "other")
+        var probed = false
+        val result = DesktopRecordingRecovery.checkRecoverableMedia(nasRec, paths, prefs, { otherTarget }) { _, _ ->
+            probed = true
+            error("Unexpected remote probe")
+        }
+        assertEquals(DesktopRecordingRecovery.MediaCheck.UNKNOWN, result)
+        assertEquals(false, probed)
+
         val localOnlyRec = nasRec.copy(id = "rec-local-empty", smbRelativePath = null, smbTargetId = null)
         assertEquals(
             DesktopRecordingRecovery.MediaCheck.ABSENT,

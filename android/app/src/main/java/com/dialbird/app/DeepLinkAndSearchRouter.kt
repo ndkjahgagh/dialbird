@@ -5,6 +5,10 @@ import android.app.SearchManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Bundle
+import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
+import com.dialbird.app.plex.PlexPartSpan
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import android.provider.MediaStore
 import android.speech.RecognizerIntent
 import androidx.activity.result.ActivityResultLauncher
@@ -45,6 +49,7 @@ internal class DeepLinkAndSearchRouter(
     private val isTvDeviceProvider: () -> Boolean,
 ) {
     /** Only retain identity and timing. Never retain a playback request, stream URL or auth headers. */
+    @Serializable
     internal data class ExternalPlayerTargetSnapshot(
         val kind: Kind,
         val sourceId: String,
@@ -54,7 +59,13 @@ internal class DeepLinkAndSearchRouter(
         val plexServerMachineId: String = "",
         val plexUserUuid: String = "",
         val jellyfinUserId: String = "",
-        val jellyfinServerUrl: String = "",
+        val jellyfinServerKey: String = "",
+        val jellyfinMediaSourceId: String = "",
+        val transcoding: Boolean = false,
+        val partSpan: PlexPartSpan? = null,
+        val title: String = "",
+        val channelId: String? = null,
+        val durationMs: Long = 0L,
         val launchPositionMs: Long = 0L,
         val launchedAtElapsedMs: Long = 0L,
     ) {
@@ -63,38 +74,68 @@ internal class DeepLinkAndSearchRouter(
         fun matches(target: ActivePlaybackTarget, state: MainUiState): Boolean =
             !state.isProfileSelectionRequired && copy(launchPositionMs = 0L, launchedAtElapsedMs = 0L) == capture(target, state)
 
+        fun acceptsAccount(state: MainUiState): Boolean {
+            if (state.isProfileSelectionRequired || state.activeProfile.id != profileId) return false
+            return when (kind) {
+                Kind.JELLYFIN -> state.jellyfin.isConfigured && state.jellyfin.userId == jellyfinUserId &&
+                    serverKey(state.jellyfin.serverUrl) == jellyfinServerKey
+                Kind.PLEX -> state.plex.isConfigured && !state.plex.homeSessionLocked &&
+                    state.plex.serverMachineId == plexServerMachineId && state.plex.activeHomeUserUuid == plexUserUuid
+                else -> true
+            }
+        }
+
+        fun encode(): String = Json.encodeToString(serializer(), this)
+
         companion object {
+            fun decode(raw: String): ExternalPlayerTargetSnapshot? = runCatching {
+                Json.decodeFromString(serializer(), raw)
+            }.getOrNull()
+
+            private fun serverKey(server: String): String = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(server.toByteArray()).joinToString("") { "%02x".format(it) }
+
             fun capture(target: ActivePlaybackTarget, state: MainUiState): ExternalPlayerTargetSnapshot? {
                 val profile = state.activeProfile.id
                 return when (target) {
                     is ActivePlaybackTarget.LiveChannel -> null
                     is ActivePlaybackTarget.ReplayVod -> ExternalPlayerTargetSnapshot(
                         Kind.REPLAY, target.replay.sourceId, target.replay.replayId, profile,
+                        title = target.replay.title,
                     )
                     is ActivePlaybackTarget.CatchupProgram -> ExternalPlayerTargetSnapshot(
                         Kind.CATCHUP, target.channel.sourceId,
                         "${target.channel.channelId}:${target.program.providerStartEpochSec()}", profile,
+                        title = target.program.title,
+                        channelId = target.channel.channelId,
+                        durationMs = (target.program.endEpochSec - target.program.startEpochSec).coerceAtLeast(0L) * 1000L,
                     )
                     is ActivePlaybackTarget.IptvVodItem -> ExternalPlayerTargetSnapshot(
                         Kind.VOD, target.item.sourceId, target.episode?.id ?: target.item.id, profile,
+                        title = target.episode?.let { "${target.item.title} · S${it.seasonNumber}E${it.episodeNumber}" } ?: target.item.title,
+                        channelId = target.item.categoryName.takeIf { it.isNotBlank() },
                     )
                     is ActivePlaybackTarget.JellyfinItemTarget -> ExternalPlayerTargetSnapshot(
                         Kind.JELLYFIN, "jellyfin", target.item.id, profile,
                         sessionId = target.plan.playSessionId,
                         jellyfinUserId = state.jellyfin.userId,
-                        jellyfinServerUrl = state.jellyfin.serverUrl,
+                        jellyfinServerKey = serverKey(state.jellyfin.serverUrl),
+                        jellyfinMediaSourceId = target.plan.mediaSourceId,
+                        transcoding = target.usingTranscode,
                     )
                     is ActivePlaybackTarget.PlexItemTarget -> ExternalPlayerTargetSnapshot(
                         Kind.PLEX, "plex", target.item.ratingKey, profile,
                         sessionId = target.plan.sessionIdentifier,
                         plexServerMachineId = state.plex.serverMachineId,
                         plexUserUuid = state.plex.activeHomeUserUuid,
+                        partSpan = target.plan.partSpan,
                     )
                 }
             }
         }
     }
 
+    private var restoredHandoff: ExternalPlayerTargetSnapshot? = null
     private var mediaSearchJob: Job? = null
     private var pendingExternalPlayerTarget: ExternalPlayerTargetSnapshot?
         get() = viewModelProvider().pendingExternalPlayerTarget
@@ -162,11 +203,18 @@ internal class DeepLinkAndSearchRouter(
 
     fun restoreInstanceState(savedInstanceState: Bundle?) {
         if (savedInstanceState == null) return
+        if (pendingExternalPlayerTarget == null) {
+            restoredHandoff = savedInstanceState.getString(KEY_EXTERNAL_HANDOFF)?.let { ExternalPlayerTargetSnapshot.decode(it) }
+            pendingExternalPlayerTarget = restoredHandoff
+        }
         voiceSearchPendingAcrossRestart = savedInstanceState.getBoolean(KEY_PENDING_VOICE_SEARCH, false)
         dvrPickerPendingAcrossRestart = savedInstanceState.getBoolean(KEY_PENDING_DVR_PICKER, false)
     }
 
     fun saveInstanceState(outState: Bundle) {
+        pendingExternalPlayerTarget?.takeIf { it.launchedAtElapsedMs > 0L }?.let {
+            outState.putString(KEY_EXTERNAL_HANDOFF, it.encode())
+        }
         outState.putBoolean(KEY_PENDING_VOICE_SEARCH, voiceSearchPendingAcrossRestart)
         outState.putBoolean(KEY_PENDING_DVR_PICKER, dvrPickerPendingAcrossRestart)
     }
@@ -464,12 +512,38 @@ internal class DeepLinkAndSearchRouter(
         if (snapshot == null) return
         val parsed = ExternalPlayerLauncher.parseActivityResult(resultCode, data) ?: return
         val vm = viewModelProvider()
-        val current = vm.uiState.value
-        val target = vm.store.activeTarget ?: return
-        if (!snapshot.matches(target, current)) return
+        val restored = snapshot === restoredHandoff
+        restoredHandoff = null
+        vm.viewModelScope.launch {
+            if (restored && withTimeoutOrNull(60_000L) {
+                    vm.uiState.first { it.startupCredentialsHydrated && !it.isProfileSelectionRequired }
+                } == null
+            ) return@launch
+            val target = vm.store.activeTarget
+            val current = vm.uiState.value
+            if (target == null && !restored) return@launch
+            if (target != null && !snapshot.matches(target, current)) return@launch
+            if (!snapshot.acceptsAccount(current)) return@launch
+            applyExternalResult(vm, target, current, snapshot, parsed)
+        }
+    }
+
+    private fun applyExternalResult(
+        vm: MainViewModel,
+        target: ActivePlaybackTarget?,
+        current: MainUiState,
+        snapshot: ExternalPlayerTargetSnapshot,
+        parsed: ExternalPlayerLauncher.ExternalPlayerPlaybackResult,
+    ) {
         val profileId = snapshot.profileId
-        val effectivePosMs = parsed.positionMs.coerceAtLeast(0L)
-        val effectiveDurMs = parsed.durationMs.coerceAtLeast(0L)
+        val localPos = parsed.positionMs.coerceAtLeast(0L)
+        val span = snapshot.partSpan
+        val effectivePosMs = span?.let { if (parsed.completed) it.endMs else it.titleTime(localPos) } ?: localPos
+        val effectiveDurMs = span?.totalMs ?: parsed.durationMs.coerceAtLeast(0L)
+        val titleCompleted = if (span == null) parsed.completed else {
+            span.endMs == span.totalMs && com.dialbird.app.vm.UxPersonalizationAndDiagnosticsController
+                .hasReachedWatchedThreshold(effectivePosMs, effectiveDurMs, current.watchedThresholdPercent)
+        }
         val sessionDurationMs = if (snapshot.launchedAtElapsedMs > 0L) {
             (android.os.SystemClock.elapsedRealtime() - snapshot.launchedAtElapsedMs).coerceAtLeast(0L)
         } else {
@@ -479,7 +553,7 @@ internal class DeepLinkAndSearchRouter(
         // near 0:00 overwrite an existing deep resume point or seek slot 0 backwards.
         if (!shouldAcceptExternalPlayerReturnPosition(
                 launchPositionMs = snapshot.launchPositionMs,
-                returnedPositionMs = effectivePosMs,
+                returnedPositionMs = localPos,
                 completed = parsed.completed,
                 sessionDurationMs = sessionDurationMs,
             )
@@ -487,76 +561,48 @@ internal class DeepLinkAndSearchRouter(
             return
         }
 
-        when (target) {
-            is ActivePlaybackTarget.LiveChannel -> Unit
-            is ActivePlaybackTarget.ReplayVod -> {
-                vm.recordExternalWatchProgress(
-                    profileId = profileId,
-                    itemType = "replay",
-                    itemId = target.replay.replayId,
-                    title = target.replay.title,
-                    channelId = null,
-                    positionMs = effectivePosMs,
-                    durationMs = effectiveDurMs,
-                    completed = parsed.completed,
-                )
-            }
-            is ActivePlaybackTarget.CatchupProgram -> {
-                val itemId = "${target.channel.channelId}:${target.program.providerStartEpochSec()}"
-                val estDur = effectiveDurMs.takeIf { it > 0L }
-                    ?: ((target.program.endEpochSec - target.program.startEpochSec).coerceAtLeast(0L) * 1000L)
-                vm.recordExternalWatchProgress(
-                    profileId = profileId,
-                    itemType = "catchup",
-                    itemId = itemId,
-                    title = target.program.title,
-                    channelId = target.channel.channelId,
-                    positionMs = effectivePosMs,
-                    durationMs = estDur,
-                    completed = parsed.completed,
-                )
-            }
-            is ActivePlaybackTarget.IptvVodItem -> {
-                val itemId = target.episode?.id ?: target.item.id
-                val legacyKey = PlaybackProgressEntity.buildKey("vod", itemId)
-                val title = target.episode?.let { "${target.item.title} · S${it.seasonNumber}E${it.episodeNumber}" }
-                    ?: target.item.title
-                vm.recordExternalWatchProgress(
-                    profileId = profileId,
-                    itemType = "iptv_vod",
-                    itemId = itemId,
-                    title = title,
-                    channelId = target.item.categoryName.takeIf { it.isNotBlank() },
-                    positionMs = effectivePosMs,
-                    durationMs = effectiveDurMs,
-                    completed = parsed.completed,
-                    legacyKey = legacyKey,
-                )
-            }
-            is ActivePlaybackTarget.JellyfinItemTarget -> {
-                val curJf = vm.uiState.value.jellyfin
-                val sameSession = curJf.isConfigured &&
-                    vm.uiState.value.activeProfile.id == profileId &&
-                    curJf.userId == snapshot.jellyfinUserId &&
-                    curJf.serverUrl == snapshot.jellyfinServerUrl
-                if (sameSession) {
-                    vm.store.jellyfin.reportJellyfinProgressAsync(
-                        plan = target.plan,
-                        positionMs = effectivePosMs,
-                        isPaused = true,
-                        isTranscoding = target.usingTranscode,
-                        stopped = parsed.completed,
-                    )
+        when (snapshot.kind) {
+            ExternalPlayerTargetSnapshot.Kind.REPLAY,
+            ExternalPlayerTargetSnapshot.Kind.CATCHUP,
+            ExternalPlayerTargetSnapshot.Kind.VOD -> {
+                val itemType = when (snapshot.kind) {
+                    ExternalPlayerTargetSnapshot.Kind.REPLAY -> "replay"
+                    ExternalPlayerTargetSnapshot.Kind.CATCHUP -> "catchup"
+                    else -> "iptv_vod"
                 }
+                vm.recordExternalWatchProgress(
+                    profileId = profileId,
+                    itemType = itemType,
+                    itemId = snapshot.itemId,
+                    title = snapshot.title,
+                    channelId = snapshot.channelId,
+                    positionMs = effectivePosMs,
+                    durationMs = effectiveDurMs.takeIf { it > 0 } ?: snapshot.durationMs,
+                    completed = parsed.completed,
+                    legacyKey = if (itemType == "iptv_vod") PlaybackProgressEntity.buildKey("vod", snapshot.itemId) else null,
+                )
             }
-            is ActivePlaybackTarget.PlexItemTarget -> {
+            ExternalPlayerTargetSnapshot.Kind.JELLYFIN -> {
+                val session = java.util.UUID.randomUUID().toString().replace("-", "")
+                val plan = (target as? ActivePlaybackTarget.JellyfinItemTarget)?.plan?.copy(playSessionId = session)
+                    ?: JellyfinPlaybackPlan(snapshot.itemId, snapshot.jellyfinMediaSourceId, session, directPlayUrl = "")
+                vm.store.jellyfin.reportJellyfinProgressAsync(
+                    plan = plan,
+                    positionMs = if (parsed.completed) maxOf(effectivePosMs, effectiveDurMs) else effectivePosMs,
+                    isPaused = true,
+                    isTranscoding = snapshot.transcoding,
+                    stopped = true,
+                    handoffStartPositionMs = snapshot.launchPositionMs,
+                )
+            }
+            ExternalPlayerTargetSnapshot.Kind.PLEX -> {
                 vm.viewModelScope.launch(Dispatchers.IO) {
                     runSuspendCatching {
                         vm.store.plexController.queueOfflineProgress(
-                            ratingKey = target.item.ratingKey,
+                            ratingKey = snapshot.itemId,
                             positionMs = effectivePosMs,
                             durationMs = effectiveDurMs,
-                            markedWatched = parsed.completed,
+                            markedWatched = titleCompleted,
                             expectedProfileId = profileId,
                             serverMachineIdOverride = snapshot.plexServerMachineId,
                             userUuidOverride = snapshot.plexUserUuid,
@@ -573,7 +619,7 @@ internal class DeepLinkAndSearchRouter(
             }
         }
 
-        if (!parsed.completed && effectivePosMs > 0L && vm.uiState.value.activeProfile.id == profileId &&
+        if (target != null && !titleCompleted && effectivePosMs > 0L && vm.uiState.value.activeProfile.id == profileId &&
             vm.store.activeTarget == target && vm.uiState.value.singlePlayer.isSinglePlayerOpen
         ) {
             vm.seekToSinglePlayer(effectivePosMs)
@@ -581,6 +627,7 @@ internal class DeepLinkAndSearchRouter(
     }
 
     companion object {
+        private const val KEY_EXTERNAL_HANDOFF = "dialbird_external_handoff"
         private const val KEY_PENDING_VOICE_SEARCH = "dialbird_pending_voice_search"
         private const val KEY_PENDING_DVR_PICKER = "dialbird_pending_dvr_picker"
 

@@ -161,7 +161,7 @@ internal fun DialbirdStore.createUxPersonalization(): UxPersonalizationAndDiagno
 
 internal fun DialbirdStore.createUserSync(): UserSyncController = UserSyncController(
     strings = strings,
-    deleteDownloadFile = resolvedVodDownloadPlatform::deleteLocalFile,
+    purgeProfileDownloads = { id -> vodDownloadController.deleteAllForProfile(id) },
     parent = parentScope,
     ui = uiStateAccess,
     dbProvider = dbProvider,
@@ -173,11 +173,26 @@ internal fun DialbirdStore.createUserSync(): UserSyncController = UserSyncContro
     httpClient = httpClient,
     webDavTransport = userSyncTransport,
     onSyncApplied = {
-        profileController.reloadProfiles()
-        catalogProjection.reloadProfileScopedState(uiState.value.activeProfile.id)
-        reloadUxAndProfilePrefs(uiState.value.activeProfile.id)
-        applyUserSyncModuleInference()
-        bootstrap.applySyncedModules()
+        var failed = false
+        suspend fun applyStep(step: suspend () -> Unit) {
+            try {
+                step()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Never record raw exception text, which can contain private remote paths.
+                failed = true
+            }
+        }
+        applyStep { profileController.reloadProfiles() }
+        applyStep { catalogProjection.reloadProfileScopedState(uiState.value.activeProfile.id) }
+        applyStep { reloadUxAndProfilePrefs(uiState.value.activeProfile.id) }
+        applyStep { applyUserSyncModuleInference() }
+        applyStep { bootstrap.applySyncedModules() }
+        if (failed) {
+            storePlatform.recordSyncFeedbackEvent(false)
+            error("Synced state could not be fully applied")
+        }
     },
     syncApprovalError = { pin, changes -> profileController.syncApprovalError(pin, changes) },
     profileSessionGeneration = { profileController.profileSessionGeneration },
@@ -414,7 +429,7 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
                         },
                         jellyfin = nextJellyfin,
                     )
-                    catalogProjection.projectWatchProgress(projected, catalogProjection.rawContinueWatching)
+                    catalogProjection.projectWatchProgress(projected, catalogProjection.allProgressRows)
                 }
             }
             if (uiStateHolder.value.activeProfile != next) return
@@ -1044,6 +1059,26 @@ internal fun DialbirdStore.createCastStoreOps(): CastStoreOps = object : CastSto
         forceTranscode = forceTranscode,
         overrideStartPositionMs = overrideStartPositionMs,
     )
+    override fun advancePlexCastPart(
+        target: ActivePlaybackTarget.PlexItemTarget,
+        titleStartMs: Long,
+        onFailure: () -> Unit,
+    ): Boolean {
+        singlePlayback.mediaPipelines.planPlexPlayback(
+            item = target.item,
+            nextEpisode = target.nextEpisode,
+            episodeQueue = target.episodeQueue,
+            startOver = false,
+            modeOverride = target.plan.playbackMode,
+            overrideStartPositionMs = titleStartMs,
+            selectedAudioStreamId = target.plan.selectedAudioStreamId,
+            selectedSubtitleStreamId = target.plan.selectedSubtitleStreamId,
+            replacingSession = null,
+            exactPosition = titleStartMs,
+            castPartFailure = onFailure,
+        )
+        return true
+    }
     override fun openPlexPlayback(
         item: PlexMediaItem,
         nextEpisode: PlexMediaItem?,

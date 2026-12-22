@@ -399,6 +399,7 @@ internal fun AddAutoDvrRuleDialog(
                         }
                         val chosenChId = when {
                             ruleType == AutoDvrRuleTypes.CHANNEL_SHOW -> selectedChannel?.channelId
+                                ?: initialRule?.takeIf { AutoDvrRuleTypes.normalize(it.ruleType) == ruleType }?.channelId
                             ruleType == AutoDvrRuleTypes.RECURRING -> selectedChannel?.channelId ?: initialRule?.channelId
                             initialRule != null && ruleType == AutoDvrRuleTypes.normalize(initialRule.ruleType) -> initialRule.channelId
                             else -> null

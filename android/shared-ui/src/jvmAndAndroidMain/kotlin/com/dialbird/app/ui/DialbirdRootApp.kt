@@ -38,6 +38,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
@@ -94,13 +95,17 @@ fun DialbirdRootApp(
                     it == NavSection.TV_GUIDE ||
                     it == NavSection.VOD_LIBRARY ||
                     it == NavSection.RECORDINGS ||
+                    it == NavSection.MULTI_VIEW ||
                     it == NavSection.SETTINGS
             }.ifEmpty { base }
         } else {
             base
         }
     }
-    val tvSelected = if (state.activeSection in tvSections) state.activeSection else (tvSections.firstOrNull() ?: NavSection.SETTINGS)
+    // Favorites has a Simple TV Home card but no dedicated rail entry.
+    val favoritesOpen = state.activeSection == NavSection.FAVORITES && state.enabledModules.iptvLive
+    val tvSelected = if (state.activeSection in tvSections || favoritesOpen) state.activeSection
+        else tvSections.firstOrNull() ?: NavSection.SETTINGS
     val handheldSelected = if (state.activeSection in handheldSections) state.activeSection else (handheldSections.firstOrNull() ?: NavSection.SETTINGS)
     val effectiveSection = if (state.isTvDevice) tvSelected else handheldSelected
     val rootSection = remember(state.isTvDevice, state.enabledModules, tvSections, handheldSections) {
@@ -150,7 +155,9 @@ fun DialbirdRootApp(
     val librarySearch = remember(effectiveSection, state.activeProfile.id) { LibrarySearchTarget() }
     // M259: Track whether homeEntryRequester has an attached node so header/rail fall back to geometric search when scrolled out.
     val homeEntryAttached = remember { mutableStateOf(false) }
-    val activeTabRequester = sectionRequesters.getValue(effectiveSection)
+    val activeTabRequester = sectionRequesters.getValue(
+        if (state.isTvDevice && favoritesOpen) NavSection.HOME else effectiveSection,
+    )
     val voiceSearchPrompt = stringResource(Res.string.browse_search_voice_prompt)
     val isSeedBlocked = state.customSeedImportPending || state.customSeedImportError != null
     val isOnboardingVisible = !state.onboardingCompleted || state.showOnboardingOverlay
@@ -186,19 +193,18 @@ fun DialbirdRootApp(
         modifier = Modifier
             .fillMaxSize()
             .dialbirdPlatformBackDispatch()
+            .onPreviewKeyEvent { ev ->
+                if (!isBlockingOverlayActive && state.isTvDevice && ev.isMenuOrButtonY() &&
+                    viewModel.toastState.value?.action != null
+                ) {
+                    if (ev.type == KeyEventType.KeyUp && !ev.dialbirdIsCanceled) viewModel.invokeToastAction()
+                    true
+                } else false
+            }
             .onKeyEvent { ev ->
                 if (isBlockingOverlayActive) return@onKeyEvent false
                 val isDown = ev.type == KeyEventType.KeyDown
-                val isUp = ev.type == KeyEventType.KeyUp
                 val repeatCount = ev.dialbirdRepeatCount
-                val isCanceled = ev.dialbirdIsCanceled
-                // UI-P1-03: Let TV users trigger an active Undo/action toast directly via MENU / BUTTON_Y without leaving EPG.
-                if (state.isTvDevice && viewModel.toastState.value?.action != null && ev.isMenuOrButtonY()) {
-                    if (isUp && !isCanceled) {
-                        viewModel.invokeToastAction()
-                    }
-                    return@onKeyEvent true
-                }
                 when {
                     ev.isGuideKey() -> {
                         if (state.enabledModules.iptvLive && isDown && repeatCount == 0) {
@@ -316,11 +322,11 @@ fun DialbirdRootApp(
                     homeContentHasFocus &&
                     visibleReminderBanner == null
                 PlatformBackHandler(
-                    enabled = backMovesHomeToRail || PlayQualityPolicies.shouldInterceptRootBack(
+                    enabled = visibleReminderBanner == null && (backMovesHomeToRail || PlayQualityPolicies.shouldInterceptRootBack(
                         hasReminderBanner = false,
                         tabletDrawerOpen = false,
                         isRootSection = effectiveSection == rootSection,
-                    ),
+                    )),
                 ) {
                     when {
                         backMovesHomeToRail -> {

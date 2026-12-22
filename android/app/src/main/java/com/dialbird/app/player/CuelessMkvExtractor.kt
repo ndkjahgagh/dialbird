@@ -104,9 +104,9 @@ internal object CuelessMkvSeekPolicy {
     }
 
     /** Finds the first byte index of the 4-byte Matroska Cluster EBML ID (`1F 43 B6 75`) in [buf]. */
-    fun findClusterMarkerIndex(buf: ByteArray, length: Int = buf.size): Int {
+    fun findClusterMarkerIndex(buf: ByteArray, length: Int = buf.size, fromIndex: Int = 0): Int {
         val limit = (length - 4).coerceAtMost(buf.size - 4)
-        for (i in 0..limit) {
+        for (i in fromIndex.coerceAtLeast(0)..limit) {
             if (buf[i] == CLUSTER_ID_0 &&
                 buf[i + 1] == CLUSTER_ID_1 &&
                 buf[i + 2] == CLUSTER_ID_2 &&
@@ -439,8 +439,8 @@ internal class CuelessMkvExtractor(
                 }
                 if (!ok) break
                 val windowLen = carry + toRead
-                val found = CuelessMkvSeekPolicy.findClusterMarkerIndex(scratch, windowLen)
-                if (found >= 0) {
+                var found = CuelessMkvSeekPolicy.findClusterMarkerIndex(scratch, windowLen)
+                while (found >= 0) {
                     val matchOffset = startPos + (scanned - carry) + found
                     val actualTimeUs = parseClusterTimecodeFromWindow(
                         input = input,
@@ -453,8 +453,13 @@ internal class CuelessMkvExtractor(
                     // with the guessed pendingSeekTimeUs when 0xE7 cannot be parsed.
                     if (actualTimeUs != null) {
                         seekIndex.recordCluster(actualTimeUs, matchOffset)
+                        return ClusterScanResult.Found(ClusterMatch(offset = matchOffset, timeUs = actualTimeUs))
                     }
-                    return ClusterScanResult.Found(ClusterMatch(offset = matchOffset, timeUs = actualTimeUs))
+                    if (windowLen - found < CLUSTER_HEADER_PEEK_BYTES) {
+                        input.resetPeekPosition()
+                        input.advancePeekPosition(scanned + toRead)
+                    }
+                    found = CuelessMkvSeekPolicy.findClusterMarkerIndex(scratch, windowLen, found + 4)
                 }
                 carry = 3.coerceAtMost(windowLen)
                 System.arraycopy(scratch, windowLen - carry, scratch, 0, carry)

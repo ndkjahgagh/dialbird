@@ -300,12 +300,12 @@ class PlayerUtilitiesRemediationTest {
         assertEquals(8_200L, seekMap.getSeekPoints(75_000_000L).first.position)
         assertNotEquals(8_200L, seekMap.getSeekPoints(50_000_000L).first.position)
 
-        // Seek near Cluster B (missing 0xE7) with guessed 90s -> aligns to 12_100, does NOT poison index with 90s!
+        // Seek near Cluster B (missing 0xE7) with guessed 90s -> falls back to verified Cluster A and does not poison the index.
         val beforePoisonEstimate = seekMap.getSeekPoints(90_000_000L).first.position
         extractor.seek(position = 12_000L, timeUs = 90_000_000L)
         val resB = extractor.read(ByteArrayExtractorInput(fileBytes, pos = 12_000L), posHolder)
         assertEquals(Extractor.RESULT_SEEK, resB)
-        assertEquals(12_100L, posHolder.position)
+        assertEquals(8_200L, posHolder.position)
         assertEquals(beforePoisonEstimate, seekMap.getSeekPoints(90_000_000L).first.position)
     }
 

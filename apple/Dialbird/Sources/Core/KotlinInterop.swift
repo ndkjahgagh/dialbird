@@ -261,9 +261,11 @@ enum DialbirdTimeFormatter {
         return cacheStore.format(forKey: key, date: Date(timeIntervalSince1970: TimeInterval(epochSec))) {
             let f = DateFormatter()
             f.timeZone = timeZone
-            f.locale = locale
+            var components = Locale.Components(identifier: locale.identifier)
+            components.hourCycle = use24Hour ? .zeroToTwentyThree : .oneToTwelve
+            f.locale = Locale(components: components)
             let template = use24Hour ? "Hm" : "hm"
-            f.dateFormat = DateFormatter.dateFormat(fromTemplate: template, options: 0, locale: locale)
+            f.dateFormat = DateFormatter.dateFormat(fromTemplate: template, options: 0, locale: f.locale)
                 ?? (use24Hour ? "HH:mm" : "h:mm a")
             return f
         }
@@ -281,9 +283,11 @@ enum DialbirdTimeFormatter {
         return cacheStore.format(forKey: key, date: Date(timeIntervalSince1970: TimeInterval(epochMs) / 1000.0)) {
             let f = DateFormatter()
             f.timeZone = timeZone
-            f.locale = locale
+            var components = Locale.Components(identifier: locale.identifier)
+            components.hourCycle = use24Hour ? .zeroToTwentyThree : .oneToTwelve
+            f.locale = Locale(components: components)
             let template = use24Hour ? "yMMMdHm" : "yMMMdhm"
-            f.dateFormat = DateFormatter.dateFormat(fromTemplate: template, options: 0, locale: locale)
+            f.dateFormat = DateFormatter.dateFormat(fromTemplate: template, options: 0, locale: f.locale)
                 ?? (use24Hour ? "d MMM yyyy HH:mm" : "MMM d, yyyy h:mm a")
             return f
         }

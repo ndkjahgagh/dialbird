@@ -112,6 +112,8 @@ internal object XmlCharsetSniffer {
         }
     }
 
+    fun windows1252CodePoint(byte: Int): Int = WINDOWS_1252_TABLE[byte].code
+
     internal fun resolveCharsetName(rawName: String): XmlDecodedEncoding? {
         val norm = rawName.trim().uppercase().replace('_', '-')
         return when (norm) {
@@ -125,6 +127,10 @@ internal object XmlCharsetSniffer {
             "WINDOWS-1252", "CP1252" ->
                 XmlDecodedEncoding.SingleByte(WINDOWS_1252_TABLE)
             else -> {
+                if (norm.startsWith("GB") || norm.startsWith("EUC") || norm.startsWith("BIG5") ||
+                    norm.startsWith("ISO-2022") || norm in setOf("SHIFT-JIS", "SHIFTJIS", "SJIS", "MS-KANJI",
+                        "WINDOWS-31J", "CP932", "CP936", "CP949", "CP950", "WINDOWS-936", "WINDOWS-949")
+                ) throw okio.IOException("Unsupported multibyte XMLTV encoding: $norm")
                 val table = platformResolveSingleByteCharsetTable(rawName.trim()) ?: return null
                 XmlDecodedEncoding.SingleByte(table)
             }

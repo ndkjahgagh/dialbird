@@ -245,7 +245,8 @@ interface PlatformUiBridge {
     fun getMediaVolumeFraction(): Float = 0.5f
     fun setMediaVolumeFraction(fraction: Float) = Unit
     fun readAssetText(assetPath: String): String = ""
-    suspend fun prefillMultipartTimeline(timeline: MultipartTimeline, uriStrings: List<String>) = Unit
+    suspend fun prefillMultipartTimeline(timeline: MultipartTimeline, uriStrings: List<String>) =
+        prefillLocalRecordingParts(timeline, uriStrings)
 }
 
 val LocalDialbirdPlatformUi = staticCompositionLocalOf<PlatformUiBridge> {

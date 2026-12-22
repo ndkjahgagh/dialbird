@@ -541,7 +541,7 @@ private fun SourceEntryCard(
                     DialbirdMetadataTag(typeLabel, if (source.enabled) DialbirdAccentText else DialbirdTextMuted)
                     if (filteredGroupCount > 0) {
                         DialbirdMetadataTag(
-                            text = stringResource(Res.string.source_groups_badge_active, filteredGroupCount),
+                            text = pluralStringResource(Res.plurals.source_groups_badge_active, filteredGroupCount, filteredGroupCount),
                             tint = DialbirdAccentText,
                         )
                     }

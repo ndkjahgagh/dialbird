@@ -299,6 +299,7 @@
     <string name="err_sync_select_doc_again">请重新选择播放列表文档以授予读取权限</string>
     <string name="err_sync_playlist_doc_unavailable">播放列表文档不可用</string>
     <string name="err_sync_empty_playlist">播放列表返回内容为空</string>
+    <string name="err_sync_ambiguous_saved_channels">部分已保存的频道无法匹配。请检查收藏夹和频道关联。</string>
     <string name="err_sync_invalid_playlist">无效的播放列表，已保留现有目录。</string>
     <string name="err_sync_no_live_channels">此播放源中没有直播频道。</string>
     <string name="err_sync_empty_xmltv_response">XMLTV 返回内容为空</string>
@@ -485,4 +486,11 @@
     <string name="sports_standings_failed">积分榜加载失败</string>
     <string name="followed_programme_toast">已关注的节目：%2$s 的 %1$s</string>
     <string name="err_playback_seek_unsupported">无法开始播放 — 服务器可能不支持此视频的跳转。请尝试重试或下载以离线播放。</string>
+    <string name="recordings_outcome_partial">录制不完整</string>
+    <string name="recordings_outcome_failed">录制失败</string>
+    <string name="recordings_detail_stopped_by_user">用户已停止。</string>
+    <string name="vod_download_wifi">请连接 Wi-Fi 以下载。</string>
+    <string name="vod_download_quota">离线存储已达上限。</string>
+    <string name="vod_download_storage">可用空间不足，无法下载。</string>
+    <string name="user_sync_restart_required">同步完成。请重新启动 Dialbird 以应用所有更改。</string>
 </resources>

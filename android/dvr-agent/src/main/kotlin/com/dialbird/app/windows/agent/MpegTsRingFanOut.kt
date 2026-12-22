@@ -88,7 +88,9 @@ class MpegTsRingFanOut(
             lock.withLock { notEmpty.signalAll() }
         }
 
-        /** Reads next chunk or returns `null` when closed and drained. */
+        fun isClosedAndDrained(): Boolean = lock.withLock { closed.get() && queue.isEmpty() }
+
+        /** Returns null on timeout or after the producer closes and the queue drains. */
         fun pollNext(timeoutMs: Long = 0L): ByteArray? = lock.withLock {
             if (queue.isEmpty() && !closed.get() && timeoutMs > 0L) {
                 var remainingNs = timeoutMs * 1_000_000L

@@ -277,13 +277,12 @@ class WindowsPlatformUiBridge(
     private val preferenceWriter = DesktopPreferenceWriter()
     private val diagnosticsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeSavedPlayers = CopyOnWriteArraySet<WindowsSavedRecordingPlayer>()
-    @Volatile private var savedPlayersMuted: Boolean = false
 
     /** M246: Tracks active saved-recording players so desktop volume and mute changes apply live. */
     fun registerSavedRecordingPlayer(player: WindowsSavedRecordingPlayer) {
         activeSavedPlayers.add(player)
         player.setVolume(volumeFraction)
-        player.setMuted(savedPlayersMuted || volumeFraction <= 0.001f)
+        player.setMuted(volumeFraction <= 0.001f)
     }
 
     fun unregisterSavedRecordingPlayer(player: WindowsSavedRecordingPlayer) {
@@ -314,7 +313,6 @@ class WindowsPlatformUiBridge(
             prefs.edit { putInt(PREF_DESKTOP_VOLUME_PERCENT, percent) }
         }
         val muted = clamped <= 0.001f
-        savedPlayersMuted = muted
         activeSavedPlayers.forEach { sp ->
             sp.setVolume(clamped)
             sp.setMuted(muted)
@@ -344,7 +342,6 @@ class WindowsPlatformUiBridge(
         val slot = playbackEngine.acquireSlot(slotId)
         val nextMute = !playbackEngine.getSlotMute(slotId)
         playbackEngine.setSlotMute(slotId, nextMute)
-        savedPlayersMuted = nextMute
         activeSavedPlayers.forEach { sp -> sp.setMuted(nextMute) }
         if (nextMute) {
             slot.setVolume(0f)
@@ -617,40 +614,44 @@ class WindowsPlatformUiBridge(
         }
         val launched = if (player != null) {
             val quota = selected.quota
-            val prepared = DesktopExternalPlayer.prepareLaunchCommand(
-                player = player,
-                request = selected,
-                title = title,
-                proxy = runCatching { playbackEngine.sharedOrOwnedPlaybackProxy() }.getOrNull(),
-            )
-            // Release and acquire on the same owner thread. Stopping the raw mpv
-            // slot alone would keep its watch lease on a one-stream subscription.
-            val admitted = withContext(Dispatchers.Main) {
-                if (!targetStillCurrent() || externalHandOffGateMessage(store) != null) return@withContext false
-                if (quota == null || prepared.proxySessionUrl == null) return@withContext true
-                val single = store.uiState.value.singlePlayer
-                if (playbackEngine.hasSlot(0) && single.isSinglePlayerOpen) {
-                    restorePlayback = !single.isPaused
-                    onLaunched()
-                    stopLeasedSlot()
-                }
-                val capacity = StreamCapacity.device
-                val acquired = capacity.watch(
-                    owner = prepared,
-                    quota = quota,
-                    isAudible = { true },
-                    pause = prepared.unregisterProxySession,
+            val prepared = runSuspendCatching {
+                DesktopExternalPlayer.prepareLaunchCommand(
+                    player = player,
+                    request = selected,
+                    title = title,
+                    proxy = runCatching { playbackEngine.sharedOrOwnedPlaybackProxy() }.getOrNull(),
                 )
-                if (acquired) prepared.onUnregistered { capacity.release(prepared) }
-                acquired
+            }.getOrNull()
+            if (prepared == null) false else {
+                // Release and acquire on the same owner thread. Stopping the raw mpv
+                // slot alone would keep its watch lease on a one-stream subscription.
+                val admitted = withContext(Dispatchers.Main) {
+                    if (!targetStillCurrent() || externalHandOffGateMessage(store) != null) return@withContext false
+                    if (quota == null || prepared.proxySessionUrl == null) return@withContext true
+                    val single = store.uiState.value.singlePlayer
+                    if (playbackEngine.hasSlot(0) && single.isSinglePlayerOpen) {
+                        restorePlayback = !single.isPaused
+                        onLaunched()
+                        stopLeasedSlot()
+                    }
+                    val capacity = StreamCapacity.device
+                    val acquired = capacity.watch(
+                        owner = prepared,
+                        quota = quota,
+                        isAudible = { true },
+                        pause = prepared.unregisterProxySession,
+                    )
+                    if (acquired) prepared.onUnregistered { capacity.release(prepared) }
+                    acquired
+                }
+                if (!admitted || !targetStillCurrent()) {
+                    prepared.unregisterProxySession()
+                    restoreLocalSession()
+                    if (targetStillCurrent()) toast(store, uiString(Res.string.err_external_unavailable))
+                    return
+                }
+                DesktopExternalPlayer.launchPrepared(prepared)
             }
-            if (!admitted || !targetStillCurrent()) {
-                prepared.unregisterProxySession()
-                restoreLocalSession()
-                if (targetStillCurrent()) toast(store, uiString(Res.string.err_external_unavailable))
-                return
-            }
-            DesktopExternalPlayer.launchPrepared(prepared)
         } else {
             false
         }
@@ -703,6 +704,7 @@ class WindowsPlatformUiBridge(
             OssComponent("LAME / libmp3lame (LGPL-2.0-or-later, bundled with libmpv)", OssLicense.LGPL_2_1),
             OssComponent("libssh (LGPL-2.1-or-later, bundled with libmpv)", OssLicense.LGPL_2_1),
             OssComponent("libsoxr (LGPL-2.1-or-later, bundled with libmpv)", OssLicense.LGPL_2_1),
+            OssComponent("OpenAL Soft / openal-soft (LGPL-2.0-or-later, bundled with libmpv)", OssLicense.LGPL_2_1),
             OssComponent("libiconv (LGPL-2.1-or-later, bundled with libmpv)", OssLicense.LGPL_2_1),
             OssComponent("libass (ISC, bundled with libmpv)", OssLicense.ISC),
             OssComponent("FreeType (FreeType License / FTL, bundled with libmpv)", OssLicense.BSD_3),

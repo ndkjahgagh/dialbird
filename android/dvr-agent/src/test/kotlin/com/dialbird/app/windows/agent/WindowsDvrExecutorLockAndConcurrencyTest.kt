@@ -69,7 +69,8 @@ class WindowsDvrExecutorLockAndConcurrencyTest {
             WindowsRecordingStorage.tryAcquireRecordingLock(paths, heldRec.id)!!.use {
                 assertTrue(WindowsRecordingStorage.isRecordingLockHeld(paths, heldRec.id))
                 assertFalse(WindowsRecordingStorage.isRecordingLockHeld(paths, deadRec.id))
-                executor.recoverInterruptedAndReschedule(scheduler = scheduler, showToast = false)
+                val due = executor.recoverInterruptedAndReschedule(scheduler = scheduler, showToast = false)
+                assertEquals(listOf(deadRec.id), due)
             }
             assertFalse(WindowsRecordingStorage.isRecordingLockHeld(paths, heldRec.id))
 
@@ -78,7 +79,8 @@ class WindowsDvrExecutorLockAndConcurrencyTest {
                 val heldAfter = verifyDb.recordingDao().find(heldRec.id)!!
                 val deadAfter = verifyDb.recordingDao().find(deadRec.id)!!
                 assertEquals("Active locked recording must remain ACTIVE", Recording.ACTIVE, heldAfter.status)
-                assertEquals("Unlocked orphaned recording must transition to FAILED", Recording.FAILED, deadAfter.status)
+                assertEquals(Recording.FAILED, deadAfter.status)
+                assertEquals(RecordingDetailCodes.STREAM_ERROR, deadAfter.detailCode)
             } finally {
                 verifyDb.close()
             }
@@ -134,8 +136,8 @@ class WindowsDvrExecutorLockAndConcurrencyTest {
             )
             db.channelDao().insertBatch(
                 listOf(
-                    ChannelEntity("ch-1", "src-1", "http://127.0.0.1:${server.localPort}/1.ts", title = "Ch1"),
-                    ChannelEntity("ch-2", "src-1", "http://127.0.0.1:${server.localPort}/2.ts", title = "Ch2"),
+                    ChannelEntity("ch-1", "src-1", "http://127.0.0.1:${server.localPort}/1.ts", title = "Ch1", canonicalKey = "f1"),
+                    ChannelEntity("ch-2", "src-1", "http://127.0.0.1:${server.localPort}/2.ts", title = "Ch2", canonicalKey = "f2"),
                 ),
             )
             val now = System.currentTimeMillis()
@@ -215,7 +217,7 @@ class WindowsDvrExecutorLockAndConcurrencyTest {
             )
             db.channelDao().insertBatch(
                 listOf(
-                    ChannelEntity("ch-bytes", "src-bytes", "http://127.0.0.1:${server.localPort}/live.ts", title = "LiveCh"),
+                    ChannelEntity("ch-bytes", "src-bytes", "http://127.0.0.1:${server.localPort}/live.ts", title = "LiveCh", canonicalKey = "f1"),
                 ),
             )
             val now = System.currentTimeMillis()

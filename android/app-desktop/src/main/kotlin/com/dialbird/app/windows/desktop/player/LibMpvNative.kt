@@ -943,8 +943,15 @@ internal object LibMpvNative {
                     Kernel32DllDir.INSTANCE?.SetDllDirectoryW((dir.absolutePath + "\u0000").toCharArray())
                 }
             }
-            lastLoadDiagnostic = "Loaded LGPL libmpv from ${libFile.absolutePath}"
-            return openLibrary(libFile, os)
+            return try {
+                openLibrary(libFile, os).also {
+                    lastLoadDiagnostic = "Loaded LGPL libmpv from ${libFile.absolutePath}"
+                }
+            } catch (failure: Throwable) {
+                resolvedDllFile = null
+                lastLoadDiagnostic = failure.message ?: "Could not load libmpv"
+                throw failure
+            }
         }
         var lastError: Throwable? = null
         val checkedFallbacks = HashSet<String>()

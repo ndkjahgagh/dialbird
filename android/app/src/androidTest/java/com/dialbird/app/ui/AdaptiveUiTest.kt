@@ -114,16 +114,23 @@ class AdaptiveUiTest {
         compose.onNodeWithText("Close").assertIsFocused()
     }
 
+    @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
     @Test fun tvOnboardingAttachesItsPrimaryFocusButtonOnEachStep() {
         compose.setContent {
+            val input = LocalInputModeManager.current
+            LaunchedEffect(input) { input.requestInputMode(InputMode.Keyboard) }
             val model = viewModel<MainViewModel>()
             OnboardingScreen(state = MainUiState(isTvDevice = true), viewModel = model.store)
         }
         // WELCOME -> MODULES -> MARKETS -> LEAGUES
-        compose.onNodeWithText("Get Started").performClick()
+        compose.onNodeWithText("Get Started").assertIsFocused().performClick()
+        compose.onNodeWithText("Plex Media Server").assertIsFocused()
         compose.onNodeWithText("Continue").performClick()
+        compose.onNode(hasSetTextAction()).assertIsFocused()
         compose.onNodeWithText("Continue").performClick()
         compose.onNodeWithText("Sports leagues").assertExists()
+        // Empty league catalog falls back to the primary button.
+        compose.onNodeWithText("Continue").assertIsFocused()
     }
 
     @Test fun sourceDraftSurvivesCompactAndExpandedBreakpoints() {

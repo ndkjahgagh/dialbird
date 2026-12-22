@@ -66,7 +66,6 @@ import com.dialbird.app.vm.core.SharedPrefsCastPrefs
 import com.dialbird.app.vm.core.SharedPrefsSportsPrefs
 import com.dialbird.app.vm.core.SharedPrefsSyncPrefs
 import com.dialbird.app.vm.core.VmStringKey
-import com.dialbird.app.vod.VodDownloadService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -263,13 +262,9 @@ class MainViewModel(
     private val networkTracker = NetworkConnectivityTracker()
     private val networkCallbacksActive = AtomicBoolean(false)
     private val plexConnectivityDebounceJob = AtomicReference<Job?>(null)
-    private val vodDownloadTimeoutListener = VodDownloadService.TimeoutListener { _, _ ->
-        pauseActiveVodDownloadsForServiceTimeout()
-    }
 
     init {
         viewModelScope.launch(Dispatchers.IO) { runCatching { secretStore } }
-        VodDownloadService.registerTimeoutListener(vodDownloadTimeoutListener)
         registerPlexConnectivityCallback()
     }
 
@@ -351,10 +346,6 @@ class MainViewModel(
         } else {
             networkCallbacksActive.set(false)
         }
-    }
-
-    private fun pauseActiveVodDownloadsForServiceTimeout() {
-        store.pauseAllVodDownloadsForServiceTimeout()
     }
 
     // ==================== ANDROID RECORDING / MEDIA3 HELPERS ====================
@@ -483,11 +474,8 @@ class MainViewModel(
                     } else {
                         null
                     }
-                    val rawPos = slotPos ?: 0L
-                    when (target) {
-                        is ActivePlaybackTarget.PlexItemTarget -> target.plan.partSpan?.titleTime(rawPos) ?: rawPos
-                        else -> rawPos
-                    }.coerceAtLeast(0L)
+                    // External players receive only the active part's URL.
+                    slotPos ?: 0L
                 }
                 _externalPlayerLaunchEvents.send(
                     ExternalPlayerLaunchEvent.Launch(
@@ -713,7 +701,6 @@ class MainViewModel(
     override fun onCleared() {
         networkCallbacksActive.set(false)
         plexConnectivityDebounceJob.getAndSet(null)?.cancel()
-        VodDownloadService.unregisterTimeoutListener(vodDownloadTimeoutListener)
         plexNetworkCallback?.let { cb ->
             runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
         }

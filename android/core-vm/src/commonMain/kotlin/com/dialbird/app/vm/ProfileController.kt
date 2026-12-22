@@ -163,7 +163,7 @@ class ProfileController(
             if (loadedResult == null) {
                 startupPickerEvaluated = true
                 val restrictedFallback = UserProfileEntity(
-                    id = UserProfileEntity.DEFAULT_ID,
+                    id = UNAVAILABLE_PROFILE_ID,
                     name = "Restricted",
                     isKidsProfile = true,
                 )
@@ -189,7 +189,7 @@ class ProfileController(
                 ?: loaded.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID }
                 ?: loaded.first()
             runCatching { migrateLegacyLastChannelId(resolvedActive.id) }
-            val firstEvaluation = !startupPickerEvaluated
+            val firstEvaluation = !startupPickerEvaluated || ui.value.activeProfile.id == UNAVAILABLE_PROFILE_ID
             startupPickerEvaluated = true
             // D-17: a restored PIN-protected (non-Kids) profile is never re-activated without its PIN. Start on a
             // locked placeholder with a non-dismissible picker instead; Kids profiles stay (leaving them is gated).
@@ -314,6 +314,10 @@ class ProfileController(
     }
 
     suspend fun reloadProfiles() {
+        if (ui.value.activeProfile.id == UNAVAILABLE_PROFILE_ID) {
+            initializeReturningReachable()
+            return
+        }
         val transition = mutex.withLock {
             val prevActive = ui.value.activeProfile
             val loaded = withContext(ioDispatcher) {
@@ -397,6 +401,7 @@ class ProfileController(
         )
 
         val snap: SwitchSnapshot? = mutex.withLock {
+            if (ui.value.activeProfile.id == UNAVAILABLE_PROFILE_ID || cleanId == UNAVAILABLE_PROFILE_ID) return false
             val loaded = withContext(ioDispatcher) {
                 ensureDefaultAndLoadProfiles()
             }
@@ -806,7 +811,7 @@ class ProfileController(
     suspend fun verifyKidsExitPin(pinInput: String?): Boolean {
         val cur = ui.value
         // The locked cold-start placeholder is not a real Kids profile: there is no Kids-exit gate to pass.
-        if (cur.activeProfile.id == LOCKED_PROFILE_ID || !cur.activeProfile.isKidsProfile) return false
+        if (cur.activeProfile.id == UNAVAILABLE_PROFILE_ID || cur.activeProfile.id == LOCKED_PROFILE_ID || !cur.activeProfile.isKidsProfile) return false
         val outcome = pinVerifyMutex.withLock {
             withContext(defaultDispatcher) {
                 verifyKidsExitGate(
@@ -884,7 +889,7 @@ class ProfileController(
     suspend fun unlockKidsSettings(pinInput: String?): Boolean {
         val cur = ui.value
         // The locked cold-start placeholder (D-17) never unlocks Kids settings: a profile must be picked first.
-        if (cur.activeProfile.id == LOCKED_PROFILE_ID) return false
+        if (cur.activeProfile.id == UNAVAILABLE_PROFILE_ID || cur.activeProfile.id == LOCKED_PROFILE_ID) return false
         if (!cur.activeProfile.isKidsProfile) {
             ui.update { it.copy(kidsSettingsUnlocked = true) }
             return true
@@ -1265,6 +1270,7 @@ class ProfileController(
         const val PREF_ACTIVE_PROFILE_REQUIRES_PIN = "startup_cache_profile_requires_pin"
 
         /** D-17: id of the synthetic placeholder active while a PIN-protected restored profile awaits its PIN. */
+        internal const val UNAVAILABLE_PROFILE_ID = "__profiles_unavailable__"
         const val LOCKED_PROFILE_ID = "__profile_locked__"
 
         /** Pre-3.4.3 global last-tuned channel key (migrated per profile on first start). */

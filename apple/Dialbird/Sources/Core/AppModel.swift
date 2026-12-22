@@ -41,6 +41,10 @@ enum AppleChannelGroupingChoice: Equatable, Sendable {
 @Observable
 final class AppModel {
     static let appGroupId = "group.com.dialbird.app"
+    #if os(tvOS)
+    private static let catalogInitializedKey = "dialbird.catalog.initialized"
+    var showCatalogRecovery = false
+    #endif
     static let topShelfDefaultsKey = "dialbird_top_shelf_snapshot_v1"
 
     let keychain: AppleKeychainStore
@@ -174,6 +178,8 @@ final class AppModel {
         let dbPath = storageDir.appendingPathComponent("dialbird.db").path
 
         #if os(tvOS)
+        showCatalogRecovery = UserDefaults.standard.bool(forKey: Self.catalogInitializedKey)
+            && !FileManager.default.fileExists(atPath: dbPath)
         let isTvDevice = true
         let supportsPip = false
         let deviceLabel = "Apple TV"
@@ -245,6 +251,11 @@ final class AppModel {
             let rules = state.effectiveParentRules
             return (rules.restricted && rules.lockReplays) || !state.enabledModules.effectiveDvr
         }
+        engine.unsupportedDrmMessage = { strings.string(forKey: "err_drm_unsupported") }
+        engine.externalHandoffAllowed = { [weak weakContainerRef] in
+            guard let rules = weakContainerRef?.uiState.value.effectiveParentRules else { return false }
+            return ParentalGate.shared.allowsExternalHandoff(rules: rules)
+        }
         engine.plexConfigProvider = { [weak weakContainerRef] in
             weakContainerRef?.store.plexSecretStore.getPlexConfig()
         }
@@ -279,6 +290,7 @@ final class AppModel {
         let initialTag = builtContainer.uiState.value.appLanguageTag
         self.lastAppliedLanguageTag = initialTag
         strings.setLanguageTag(initialTag)
+        AppleReminderBridge.shared.configure(container: builtContainer, strings: strings)
         engine.onSlot0PipEnded = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.isAppBackgrounded else { return }
@@ -1086,6 +1098,14 @@ final class AppModel {
             guard let self else { return }
             for await state in self.container.uiState {
                 self.uiState = state
+                #if os(tvOS)
+                if state.hasLoadedCatalog && !UserDefaults.standard.bool(forKey: Self.catalogInitializedKey) {
+                    UserDefaults.standard.set(true, forKey: Self.catalogInitializedKey)
+                }
+                #endif
+                if !ParentalGate.shared.allowsExternalHandoff(rules: state.effectiveParentRules) {
+                    self.playbackEngine.revokeExternalPlayback()
+                }
                 let profileChanged = state.activeProfile.id != self.lastCompanionProfileId
                 if profileChanged {
                     // Never carry one profile's companion recordings into another profile.
@@ -1165,6 +1185,8 @@ final class AppModel {
     private func scheduleTopShelfSnapshotUpdate(from state: MainUiState) {
         let restricted = ParentalGate.shared.forExternalLauncher(rules: state.effectiveParentRules).restricted
         let mods = state.enabledModules
+        // Redact immediately, but never replace a populated shelf with a transient empty catalog.
+        guard restricted || (!state.isProfileSelectionRequired && (!mods.iptvLive || state.hasLoadedCatalog)) else { return }
         let favIds = mods.iptvLive ? Array(state.favoriteOrderIds.prefix(8)) : []
         let supported = state.continueWatching.lazy.filter { TopShelfDeepLink.deepLinkUrl(forItemKey: $0.itemKey) != nil }.prefix(6)
         let cwKeys = supported.map { "\($0.itemKey):\($0.positionMs)" }
@@ -1192,7 +1214,9 @@ final class AppModel {
                 }
                 let favOrdered = state.favoriteOrderIds.compactMap { matchedById[$0] }
                 let channelsForShelf = favOrdered.isEmpty ? Array(state.visibleChannels.prefix(8)) : Array(favOrdered.prefix(8))
-                let epgByChannel: [String: [EpgProgramEntity]] = channelsForShelf.isEmpty ? [:] : state.epgByChannelId
+                let epgByChannel = AppleModelBuilders.shared.programsForChannels(
+                    state: state, ids: channelsForShelf.map(\.channelId)
+                )
                 favEntries = channelsForShelf.map { ch in
                     let curProg = epgByChannel[ch.channelId]?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
                     let safeLogo = TopShelfImageUrlValidator.validatedHttpImageUrl(ch.logoUrl)?.absoluteString

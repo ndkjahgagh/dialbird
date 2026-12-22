@@ -457,9 +457,13 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.USER_SYNC_REACHABLE -> R.string.user_sync_reachable
     VmStringKey.USER_SYNC_UNREACHABLE -> R.string.user_sync_unreachable
     VmStringKey.USER_SYNC_COUNTS -> R.string.user_sync_counts
+    VmStringKey.USER_SYNC_RESTART_REQUIRED -> R.string.user_sync_restart_required
     VmStringKey.TMDB_KEY_SAVED -> R.string.tmdb_key_saved
     VmStringKey.TMDB_KEY_CLEARED -> R.string.tmdb_key_cleared
     VmStringKey.VOD_DOWNLOAD_FAILED -> R.string.vod_download_failed
+    VmStringKey.VOD_DOWNLOAD_WIFI -> R.string.vod_download_wifi
+    VmStringKey.VOD_DOWNLOAD_QUOTA -> R.string.vod_download_quota
+    VmStringKey.VOD_DOWNLOAD_STORAGE -> R.string.vod_download_storage
     VmStringKey.VOD_ERR_LOAD_FAILED -> R.string.vod_err_load_failed
     VmStringKey.FOLLOWED_PROGRAMME_TOAST -> R.string.followed_programme_toast
     VmStringKey.SPORTS_STANDINGS_UNAVAILABLE -> R.string.sports_standings_unavailable

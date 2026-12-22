@@ -743,6 +743,7 @@ class V340RemediationCoreVmTest {
                 itemKind = "iptv_movie",
                 itemId = "m2",
                 title = "Horror Movie",
+                markersJson = OfflineDownloadMetadataCodec.encode(contentRating = "G", ratingKnown = true),
                 subtitle = "Horror",
                 streamRef = "https://example.com/2.mp4",
                 localPath = dlDir.resolve("2.mp4").absolutePath,
@@ -907,11 +908,12 @@ class V340RemediationCoreVmTest {
             createdStore.mutableUiState.update { cur ->
                 cur.copy(parent = parental.rules(unlocked = false))
             }
+            val priorOverrides = createdStore.jobs.activeTrackedSnapshot().toSet()
             createdStore.setChannelDecoderOverride("ch-1", VideoDecoderMode.SOFTWARE)
             createdStore.setChannelEpgOffset("ch-1", 60)
             createdStore.setChannelAudioModeOverride("ch-1", AudioOutputMode.HDMI_PASSTHROUGH)
             createdStore.setChannelAudioOffsetMs("ch-1", 250)
-            withContext(testDispatcher) { kotlinx.coroutines.yield() }
+            (createdStore.jobs.activeTrackedSnapshot() - priorOverrides).forEach { it.join() }
             val prefAfterRestricted = db.channelPrefDao().getById("ch-1")!!
             assertEquals("AUTO", prefAfterRestricted.preferredVideoDecoder)
             assertEquals(0, prefAfterRestricted.epgOffsetMinutes)
@@ -1063,7 +1065,7 @@ class V340RemediationCoreVmTest {
             )
             try {
                 jfController.selectJellyfinView("view-1")
-                jfRequestStarted.await(5, TimeUnit.SECONDS)
+                assertTrue(jfRequestStarted.await(5, TimeUnit.SECONDS))
                 // Immediately trigger parental lock / session generation increment before browse completes
                 jfUiFlow.update { it.copy(parent = it.parent.copy(enabled = true, unlocked = false, lockReplays = true)) }
                 jfController.jellyfinSessionGen.incrementAndGet()
@@ -1398,6 +1400,16 @@ class V340RemediationCoreVmTest {
             assertFalse(createdStore.castStoreOps.isTargetAllowedByRules(replayTarget, lockedRules))
             assertFalse(createdStore.castStoreOps.isTargetAllowedByRules(catchupTarget, lockedRules))
 
+            val selective = lockedRules.copy(lockReplays = false)
+            val groupOnly = ActivePlaybackTarget.IptvVodItem(item = horrorVod.item.copy(rating = "G"))
+            val ratingOnly = ActivePlaybackTarget.IptvVodItem(item = kidsVod.item.copy(rating = "R"))
+            assertTrue(createdStore.castStoreOps.isTargetAllowedByRules(kidsVod, selective))
+            assertFalse(createdStore.castStoreOps.isTargetAllowedByRules(groupOnly, selective))
+            assertFalse(createdStore.castStoreOps.isTargetAllowedByRules(ratingOnly, selective))
+            val replayRules = selective.copy(maxRating = null)
+            assertTrue(createdStore.castStoreOps.isTargetAllowedByRules(replayTarget, replayRules))
+            assertFalse(createdStore.castStoreOps.isTargetAllowedByRules(replayTarget, replayRules.copy(groups = setOf("Sports"))))
+
             // Kids profile WITHOUT explicit allowedGroupsJson still blocks adult & mature content when parent lock is off
             val kidsNoGroups = UserProfileEntity(
                 id = "kids-1",
@@ -1458,7 +1470,17 @@ class V340RemediationCoreVmTest {
                     ),
                 )
             }
+            val source = PlaylistSourceEntity(
+                id = "src-1", name = "IPTV", sourceType = SourceType.M3U_PLAYLIST.name,
+                classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name, enabled = true,
+            )
+            db.playlistSourceDao().upsert(source)
+            secretStore.setSecrets(source.id, SourceSecrets())
             val createdStore = DialbirdStore(
+                vodDownloadPlatform = object : VodDownloadPlatformHost {
+                    override fun downloadsDirPath() = tempDir.resolve("downloads").apply { mkdirs() }.absolutePath
+                    override fun isWifiConnected() = true
+                },
                 httpClient = offlineHttp,
                 parentScope = parentScope,
                 prefs = prefs,
@@ -1550,27 +1572,29 @@ class V340RemediationCoreVmTest {
             val kidsState = baseState.copy(
                 activeProfile = UserProfileEntity(id = "kids-p", name = "Kids", isKidsProfile = true),
             )
-            assertFalse(createdStore.canAccessOfflineDownload(dlAdultIptv, kidsState))
+            val kidsMovie = dlAdultIptv.copy(
+                profileId = kidsState.activeProfile.id,
+                markersJson = OfflineDownloadMetadataCodec.encode(contentRating = "G", ratingKnown = true),
+            )
+            assertFalse(createdStore.canAccessOfflineDownload(kidsMovie, kidsState))
+            assertTrue(createdStore.canAccessOfflineDownload(kidsMovie.copy(subtitle = "Family"), kidsState))
 
-            // enqueueIptvVodDownload rejects parental-restricted category/rating
+            // A playable source, URL, offline transport and downloads directory make the guard observable.
+            val movie = VodCatalogItem(
+                id = "r-movie", sourceId = source.id, kind = VodKind.MOVIE, title = "Restricted Film",
+                categoryId = "cat-action", categoryName = "Action", rating = "TV-MA",
+                streamRef = "https://media.example.invalid/allowed.mp4", containerExt = "mp4",
+            )
             createdStore.mutableUiState.update {
                 it.copy(
-                    iptvVodEnabled = true,
-                    parent = ParentRules(enabled = true, unlocked = false, blockAdult = true, maxRating = "TV-PG"),
+                    enabledModules = it.enabledModules.copy(iptvVod = true),
+                    iptvVodEnabled = true, sources = listOf(source),
+                    parent = ParentRules(enabled = true, unlocked = true, blockAdult = true, maxRating = "TV-PG"),
                 )
             }
-            val blockedDlId = createdStore.enqueueIptvVodDownload(
-                VodCatalogItem(
-                    id = "r-movie",
-                    sourceId = "src-1",
-                    kind = VodKind.MOVIE,
-                    title = "Restricted Film",
-                    categoryId = "cat-action",
-                    categoryName = "Action",
-                    rating = "TV-MA",
-                ),
-            )
-            assertEquals("", blockedDlId)
+            assertTrue(createdStore.enqueueIptvVodDownload(movie).isNotBlank())
+            createdStore.mutableUiState.update { it.copy(parent = it.parent.copy(unlocked = false)) }
+            assertEquals("", createdStore.enqueueIptvVodDownload(movie.copy(id = "another-movie")))
 
             // disconnectPlex / disconnectJellyfin blocked when mutation restricted
             createdStore.disconnectPlex()

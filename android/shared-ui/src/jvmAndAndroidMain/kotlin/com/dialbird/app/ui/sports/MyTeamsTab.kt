@@ -232,6 +232,7 @@ internal fun MyTeamsTab(
                         lastTeamTarget = g.gameId
                         broadcastPickerGame = g
                     },
+                    allowBoxScore = !state.effectiveParentRules.restricted,
                     onOpenBoxScore = onOpenBoxScore,
                     onRecordFocusForBoxScore = onRecordFocusForBoxScore,
                     onToggleReminder = { g, chId, rem ->
@@ -266,7 +267,12 @@ internal fun MyTeamsTab(
                             )
                         }
                     }
-                    if (todayGames.isEmpty()) {
+                    if (state.scoresStale) {
+                        val reason = if (todayGames.isEmpty()) Res.string.sports_scores_unavailable_title else Res.string.sports_scores_stale_notice
+                        Text(stringResource(reason), color = DialbirdTextMuted, fontSize = 13.sp)
+                        DialbirdActionPill(stringResource(Res.string.common_retry)) { viewModel.refreshSportsData(force = true) }
+                    }
+                    if (todayGames.isEmpty() && !state.scoresStale) {
                         Text(
                             text = stringResource(if (!state.hasLoadedScoresOnce) Res.string.sports_loading_todays_games else Res.string.sports_no_games_today),
                             color = DialbirdTextMuted,
@@ -283,6 +289,16 @@ internal fun MyTeamsTab(
                                 val sanitizedGame = remember(item.game, replaysLocked) { item.game.sanitizedForParental() }
                                 val cardFocus = remember(sanitizedGame.gameId) { FocusRequester() }
                                 val matchedNames = remember(item.matchedTeams) { item.matchedTeams.map { it.shortName } }
+                                val reminder = state.reminders.firstOrNull { it.gameId == sanitizedGame.gameId }
+                                val actions = resolveGameCardActions(
+                                    game = sanitizedGame,
+                                    unhealthyIds = state.unhealthyChannelIds,
+                                    hasReminder = reminder != null,
+                                    nowEpochSec = nowSec,
+                                    replaysLocked = replaysLocked,
+                                    canMutateReminders = canMutateReminders,
+                                    hasTvMultiViewAction = sanitizedGame.hasTvMultiViewAction(state),
+                                )
                                 GameScorecard(
                                     game = sanitizedGame,
                                     unhealthyIds = state.unhealthyChannelIds,
@@ -300,19 +316,19 @@ internal fun MyTeamsTab(
                                         spotlightState.focusedGameId = sanitizedGame.gameId
                                         item.matchedTeams.firstOrNull()?.let { spotlightState.focusedTeamKey = it.key }
                                     },
-                                    onLongClick = {
-                                        focusRestore.record(cardFocus)
-                                        onRecordFocusForBoxScore(cardFocus)
-                                        val g = sanitizedGame
-                                        lastTeamTarget = g.gameId
-                                        when {
-                                            g.hasTvMultiViewAction(state) || g.feeds.size > 1 -> broadcastPickerGame = g
-                                            !g.isLive && !g.isCompleted && g.startTs > nowSec && canMutateReminders -> {
-                                                val rem = state.reminders.firstOrNull { it.gameId == g.gameId }
-                                                val topId = g.feeds.getOrNull(selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds))?.channelId.orEmpty()
-                                                toggleSportsGameReminder(viewModel, state, g, topId, rem, requestNotifyPermission)
+                                    longClickLabel = actions.longActionKind?.label(),
+                                    onLongClick = actions.longActionKind?.let { kind ->
+                                        {
+                                            focusRestore.record(cardFocus)
+                                            onRecordFocusForBoxScore(cardFocus)
+                                            val g = sanitizedGame
+                                            lastTeamTarget = g.gameId
+                                            when (kind) {
+                                                GameLongActionKind.OPTIONS -> broadcastPickerGame = g
+                                                GameLongActionKind.SET_REMINDER, GameLongActionKind.REMOVE_REMINDER ->
+                                                    toggleSportsGameReminder(viewModel, state, g, actions.topFeed?.channelId.orEmpty(), reminder, requestNotifyPermission)
+                                                GameLongActionKind.WATCH_REPLAY -> viewModel.openGameReplayIfAvailable(g, item.matchedTeams.firstOrNull()?.key)
                                             }
-                                            g.isCompleted && !replaysLocked -> viewModel.openGameReplayIfAvailable(g, item.matchedTeams.firstOrNull()?.key)
                                         }
                                     },
                                     onClick = {
@@ -367,6 +383,16 @@ internal fun MyTeamsTab(
                                 locale = activeLocale,
                             )
                             val scheduledToast = stringResource(Res.string.sports_scheduled_toast, topStatusLabel)
+                            val reminder = state.reminders.firstOrNull { it.gameId == sanitizedGame.gameId }
+                            val actions = resolveGameCardActions(
+                                game = sanitizedGame,
+                                unhealthyIds = state.unhealthyChannelIds,
+                                hasReminder = reminder != null,
+                                nowEpochSec = nowSec,
+                                replaysLocked = replaysLocked,
+                                canMutateReminders = canMutateReminders,
+                                hasTvMultiViewAction = sanitizedGame.hasTvMultiViewAction(state),
+                            )
                             GameScorecard(
                                 game = sanitizedGame,
                                 unhealthyIds = state.unhealthyChannelIds,
@@ -384,17 +410,18 @@ internal fun MyTeamsTab(
                                     spotlightState.focusedGameId = sanitizedGame.gameId
                                     item.matchedTeams.firstOrNull()?.let { spotlightState.focusedTeamKey = it.key }
                                 },
-                                onLongClick = {
-                                    focusRestore.record(cardFocus)
-                                    onRecordFocusForBoxScore(cardFocus)
-                                    val g = sanitizedGame
-                                    lastTeamTarget = g.gameId
-                                    when {
-                                        g.hasTvMultiViewAction(state) || g.feeds.size > 1 -> broadcastPickerGame = g
-                                        !g.isLive && !g.isCompleted && g.startTs > nowSec && canMutateReminders -> {
-                                            val rem = state.reminders.firstOrNull { it.gameId == g.gameId }
-                                            val topId = g.feeds.getOrNull(selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds))?.channelId.orEmpty()
-                                            toggleSportsGameReminder(viewModel, state, g, topId, rem, requestNotifyPermission)
+                                longClickLabel = actions.longActionKind?.label(),
+                                onLongClick = actions.longActionKind?.let { kind ->
+                                    {
+                                        focusRestore.record(cardFocus)
+                                        onRecordFocusForBoxScore(cardFocus)
+                                        val g = sanitizedGame
+                                        lastTeamTarget = g.gameId
+                                        when (kind) {
+                                            GameLongActionKind.OPTIONS -> broadcastPickerGame = g
+                                            GameLongActionKind.SET_REMINDER, GameLongActionKind.REMOVE_REMINDER ->
+                                                toggleSportsGameReminder(viewModel, state, g, actions.topFeed?.channelId.orEmpty(), reminder, requestNotifyPermission)
+                                            GameLongActionKind.WATCH_REPLAY -> viewModel.openGameReplayIfAvailable(g, item.matchedTeams.firstOrNull()?.key)
                                         }
                                     }
                                 },
@@ -500,7 +527,7 @@ internal fun MyTeamsTab(
     }
     if (!state.isTvDevice) {
         PullToRefreshBox(
-            isRefreshing = state.isSyncing,
+            isRefreshing = state.sportsRefreshing,
             onRefresh = { viewModel.refreshSportsData(force = true) },
             modifier = Modifier.fillMaxSize(),
         ) { myTeamsBody() }
@@ -527,7 +554,7 @@ internal fun MyTeamsTab(
                 broadcastPickerGame = null
                 viewModel.addGameToMultiView(g, recIdx)
             }) else null,
-            onOpenBoxScore = if ((g.isLive || g.isCompleted) && g.league.isNotBlank() && (g.espnEventId.isNotBlank() || g.gameId.isNotBlank())) ({
+            onOpenBoxScore = if (!state.effectiveParentRules.restricted && (g.isLive || g.isCompleted) && g.league.isNotBlank() && (g.espnEventId.isNotBlank() || g.gameId.isNotBlank())) ({
                 broadcastPickerGame = null
                 onOpenBoxScore(g)
             }) else null,
@@ -577,6 +604,7 @@ private fun MyTeamsSpotlightBanner(
     isPhoneCompact: Boolean,
     replaysLocked: Boolean = false,
     canMutateReminders: Boolean = true,
+    allowBoxScore: Boolean,
     onOpenGame: (GameEventItem, Int, String?) -> Unit,
     onOpenReplay: (GameEventItem, String?) -> Unit,
     onChooseBroadcast: (GameEventItem) -> Unit,
@@ -730,7 +758,7 @@ private fun MyTeamsSpotlightBanner(
                             onClick = { onChooseBroadcast(focusedGame) },
                         )
                     }
-                    if ((focusedGame.isLive || focusedGame.isCompleted) &&
+                    if (allowBoxScore && (focusedGame.isLive || focusedGame.isCompleted) &&
                         focusedGame.league.isNotBlank() &&
                         (focusedGame.espnEventId.isNotBlank() || focusedGame.gameId.isNotBlank())
                     ) {

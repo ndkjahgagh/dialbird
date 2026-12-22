@@ -582,7 +582,7 @@ class WindowsSavedRecordingPlayer(
             wantPlay = true
             if (partEnded) {
                 partEnded = false
-                val targetPos = if (isGrowingProvider()) lastEndedResumePosMs else (pendingSeekMs ?: 0L)
+                val targetPos = pendingSeekMs ?: if (!_state.value.isEnded || isGrowingProvider()) lastEndedResumePosMs else 0L
                 currentPartIdx to targetPos
             } else {
                 null
@@ -752,12 +752,11 @@ class WindowsSavedRecordingPlayer(
             if (released.get()) return
             val partIdxSnapshot = currentPartIdx
             val currentUri = rawUris.getOrNull(partIdxSnapshot)
-            val isSmbPart = currentUri?.startsWith("smb://", ignoreCase = true) == true ||
-                smbRelativePath.isNotBlank()
+            val isSmbPart = currentUri?.startsWith("smb://", ignoreCase = true) == true
             val proxyReadFailed = synchronized(proxyLock) { smbProxy?.consumeAnyReadFailure() == true }
-            val prematureNonGrowingSmbEof = !isGrowingProvider() && (
+            val prematureNonGrowingSmbEof = isSmbPart && !isGrowingProvider() && (
                 proxyReadFailed ||
-                    (isSmbPart && durationSnapshot > 10_000L && resumePosSnapshot < durationSnapshot - 5_000L)
+                    (durationSnapshot > 10_000L && resumePosSnapshot < durationSnapshot - 5_000L)
                 )
             if (prematureNonGrowingSmbEof) {
                 // M45: Treat mid-playback SMB read failure / premature truncation as an error, keeping

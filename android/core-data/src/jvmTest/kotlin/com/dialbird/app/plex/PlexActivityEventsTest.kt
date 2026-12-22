@@ -14,6 +14,13 @@ class PlexActivityEventsTest {
         return stream.accept("")
     }
 
+    @Test fun singleObjectServerSentEvent() {
+        stream.accept("""data: {"PlaySessionStateNotification":{"state":"stopped","clientIdentifier":"remote"}}""")
+        assertTrue(stream.accept(""))
+        stream.accept("""data: {"PlaySessionStateNotification":{"state":"stopped","clientIdentifier":"self"}}""")
+        assertFalse(stream.accept(""))
+    }
+
     @Test fun onlyRemotePlaybackStopsInvalidate() {
         assertFalse(event("playing"))
         assertFalse(event("paused"))

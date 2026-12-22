@@ -150,7 +150,7 @@ internal object HomeVodAccessPolicy {
     ): List<PlaybackProgressEntity> {
         val effRules = state.effectiveParentRules
         val vodParentalLocked = effRules.restricted && effRules.lockReplays
-        if (!showIptv || vodParentalLocked || state.continueWatching.isEmpty()) return emptyList()
+        if (vodParentalLocked || state.continueWatching.isEmpty()) return emptyList()
         val restrictedOrScoped = effRules.restricted ||
             state.activeProfile.isKidsProfile ||
             !state.activeProfile.allowedGroupsJson.isNullOrBlank()
@@ -166,7 +166,12 @@ internal object HomeVodAccessPolicy {
                     "plex" in typeLower -> showPlex && !state.plex.homeSessionLocked
                     "jellyfin" in typeLower -> showJellyfin
                     typeLower == "recording" || typeLower == "dvr" -> state.enabledModules.effectiveDvr
-                    typeLower == "offline_vod" -> showPlex && !state.plex.homeSessionLocked
+                    typeLower == "offline_vod" -> when (state.vodDownloads.firstOrNull { it.downloadId == item.itemId }?.sourceId?.lowercase()) {
+                        "plex" -> showPlex && !state.plex.homeSessionLocked
+                        "jellyfin" -> showJellyfin
+                        null -> false
+                        else -> canPromote(item)
+                    }
                     typeLower == "iptv_vod" -> state.enabledModules.iptvVod && state.showOnDemandTab
                     typeLower == "replay" -> state.enabledModules.effectiveSports && !vodParentalLocked
                     typeLower == "vod" -> (state.enabledModules.iptvVod || state.enabledModules.effectiveSports) && !vodParentalLocked

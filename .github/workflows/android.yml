@@ -135,17 +135,8 @@ jobs:
         run: |
           python -B -m unittest discover -s windows/scripts -p 'test_verify_windows_lgpl_release.py'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $dllPath = if (-not [string]::IsNullOrWhiteSpace($env:DIALBIRD_WINDOWS_MPV_DLL)) {
-            $env:DIALBIRD_WINDOWS_MPV_DLL
-          } else {
-            Join-Path (Get-Location).Path "windows\.tools\mpv-lgpl\libmpv-2.dll"
-          }
-          if ((Test-Path -LiteralPath $dllPath -PathType Leaf) -or ($env:REQUIRE_WINDOWS_MPV_DLL -eq "true")) {
-            python -B windows/scripts/verify_windows_lgpl_release.py --verify-local --dll $dllPath
-          } else {
-            Write-Host "Notice: libmpv-2.dll not provisioned on this runner ($dllPath); running inventory/notices verification with --allow-missing-dll."
-            python -B windows/scripts/verify_windows_lgpl_release.py --verify-local --allow-missing-dll
-          }
+          ./windows/scripts/Provision-PinnedLibMpv.ps1
+          python -B windows/scripts/verify_windows_lgpl_release.py --verify-local --dll windows/.tools/mpv-lgpl/libmpv-2.dll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Set up JDK 17
@@ -186,6 +177,18 @@ jobs:
             }
           } finally {
             if ($substDrive) { cmd.exe /c "subst $substDrive /D" 2>$null | Out-Null }
+          }
+
+      - name: Require native libmpv tests to execute
+        run: |
+          $suites = "LibMpvPlaybackEngineIntegrationTest", "LibMpvLifecycleAndHttpStatusTest", "V340RemediationDesktopTest", "Wave6ADesktopEngineAndWasapiTest"
+          foreach ($suite in $suites) {
+            $files = @(Get-ChildItem app-desktop/build/test-results/test -Filter "TEST-*.$suite.xml")
+            if ($files.Count -ne 1) { throw "Missing or ambiguous native test results for $suite" }
+            [xml]$report = Get-Content -LiteralPath $files[0].FullName -Raw
+            if ([int]$report.testsuite.tests -eq 0 -or [int]$report.testsuite.skipped -ne 0) {
+              throw "Native tests missing or skipped in $suite"
+            }
           }
 
       - name: Upload Windows test reports
@@ -375,12 +378,17 @@ jobs:
           CANDIDATE_APK="app/build/outputs/apk/candidate/app-candidate.apk"
           test -s "${CANDIDATE_APK}"
           adb uninstall com.dialbird.app.candidate >/dev/null 2>&1 || true
-          adb install -r "${CANDIDATE_APK}"
           adb logcat -c
+          adb install -r "${CANDIDATE_APK}"
+          adb shell cmd package compile -m verify -f com.dialbird.app.candidate | grep -F "Success"
           adb shell am start -W -n com.dialbird.app.candidate/com.dialbird.app.MainActivity
           sleep 5
           PID="$(adb shell pidof com.dialbird.app.candidate | tr -d '\r' || true)"
-          LOGCAT="$(adb logcat -d -v time || true)"
+          LOGCAT="$(adb logcat -d -v time)"
+          if printf '%s\n' "$LOGCAT" | grep -iE 'Verification error.*com[./]dialbird|com[./]dialbird.*Verification error' >/dev/null; then
+            echo "::error::ART rejected a Dialbird class during install or verification"
+            exit 1
+          fi
           if echo "${LOGCAT}" | grep -E "java\.lang\.VerifyError|FATAL EXCEPTION" >/dev/null; then
             echo "::error::Minified candidate APK crashed or failed ART bytecode verification!"
             echo "${LOGCAT}" | grep -E -C 15 "java\.lang\.VerifyError|FATAL EXCEPTION" || true

@@ -110,6 +110,32 @@ class RecordingSmbAndSportsRemediationTest {
     // =========================================================================
 
     @Test
+    fun hlsTransientDnsOutageDoesNotSwitchFeedsDuringGrace() {
+        var now = 10_000L
+        var attempts = 0
+        var backups = 0
+        val playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\ns.ts\n#EXT-X-ENDLIST\n".encodeToByteArray()
+        val capture = LiveCapture(
+            dir = File(tempRoot, "hls-outage"),
+            request = ResolvedPlaybackRequest("https://live.example.invalid/stream.m3u8", "test"),
+            endMs = now + 30_000L,
+            client = fakeClient { req ->
+                if (req.url.encodedPath.endsWith("m3u8")) okResponse(req, playlist)
+                else if (++attempts < 4) throw java.net.UnknownHostException("offline")
+                else okResponse(req, validTs(3))
+            },
+            backupRequestProvider = { backups++; null },
+        ).apply {
+            wallClock = { now }
+            elapsedRealtimeClock = { now }
+            sleepFn = { now += it }
+        }
+        capture.run()
+        assertEquals(4, attempts)
+        assertEquals(0, backups)
+    }
+
+    @Test
     fun liveCapture_naturalEndMsCompletion_doesNotThrowFailed() {
         var fakeWallMs = 1_700_000_000_000L
         var fakeElapsedMs = 10_000L
@@ -178,6 +204,7 @@ class RecordingSmbAndSportsRemediationTest {
         val ts = validTs(3)
         var calls = 0
         val outDir = File(tempRoot, "orphan-cleanup")
+        var sawEmptyPart = false
         lateinit var capture: LiveCapture
         capture = LiveCapture(
             dir = outDir,
@@ -186,23 +213,41 @@ class RecordingSmbAndSportsRemediationTest {
             client = fakeClient { req ->
                 calls++
                 if (calls == 1) {
-                    // Valid TS probe bytes followed by immediate read failure inside copy? Simulate clean write on call 1,
-                    // then on call 2 simulate InterruptedException during backoff.
                     okResponse(req, ts)
                 } else {
-                    okResponse(req, ByteArray(0), 503)
+                    // Peeking must see valid TS. Fail the actual copy only after part creation.
+                    val buffer = okio.Buffer().write(ts)
+                    val responseBody = object : okhttp3.ResponseBody() {
+                        override fun contentType(): okhttp3.MediaType? = null
+                        override fun contentLength() = ts.size.toLong()
+                        override fun source(): okio.BufferedSource {
+                            val part = outDir.resolve("stream-1.ts")
+                            if (part.isFile && part.length() == 0L) {
+                                sawEmptyPart = true
+                                buffer.clear() // Simulate a dropped stream between the TS probe and copy.
+                            }
+                            return buffer
+                        }
+                    }
+                    okResponse(req, ts).newBuilder().body(responseBody).build()
                 }
             },
         ).apply {
             wallClock = { fakeWallMs }
             elapsedRealtimeClock = { fakeElapsedMs }
-            sleepFn = { throw InterruptedException("stop worker") }
+            sleepFn = { ms ->
+                if (calls > 1) throw InterruptedException("stop worker")
+                fakeWallMs += ms
+                fakeElapsedMs += ms
+            }
         }
 
         try {
             capture.run()
+            assertEquals(2, calls)
             assertTrue(Thread.currentThread().isInterrupted, "interrupt flag must be restored")
             assertTrue(outDir.resolve("stream.ts").length() == ts.size.toLong())
+            assertTrue(sawEmptyPart, "failure must follow creation of the empty output part")
             assertFalse(outDir.resolve("stream-1.ts").exists(), "must not leave 0-byte orphan stream-1.ts")
         } finally {
             // Clear interrupt flag so subsequent tests in the same JVM thread are unaffected

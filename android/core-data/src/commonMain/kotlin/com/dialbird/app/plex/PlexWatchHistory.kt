@@ -22,8 +22,21 @@ suspend fun PlexClient.fetchWatchHistory(
     token: String,
     clientIdentifier: String,
     sections: List<PlexLibrarySection>,
-): List<PlexMediaItem> = coroutineScope {
+): List<PlexMediaItem> {
     val base = PlexClient.normalizeServerBaseUrl(baseUrl)
+    return collectWatchHistory(sections) { section ->
+        fetchSectionPage(
+            base, token, clientIdentifier, section.key,
+            start = 0, size = HISTORY_LIMIT, sort = "lastViewedAt:desc",
+            typeFilter = if (section.type == "movie") 1 else 4,
+        )
+    }
+}
+
+internal suspend fun collectWatchHistory(
+    sections: List<PlexLibrarySection>,
+    fetch: suspend (PlexLibrarySection) -> List<PlexMediaItem>,
+): List<PlexMediaItem> = coroutineScope {
     val permits = Semaphore(MAX_PARALLEL_SECTIONS)
     sections.filter { it.key.isNotBlank() && it.type in setOf("movie", "show") }
         .distinctBy { it.key }
@@ -33,14 +46,10 @@ suspend fun PlexClient.fetchWatchHistory(
                     withTimeoutOrNull(HISTORY_TIMEOUT_MS) {
                         val movies = section.type == "movie"
                         val items = try {
-                            fetchSectionPage(
-                                base, token, clientIdentifier, section.key,
-                                start = 0, size = HISTORY_LIMIT, sort = "lastViewedAt:desc",
-                                typeFilter = if (movies) 1 else 4,
-                            )
+                            fetch(section)
                         } catch (c: CancellationException) {
                             throw c
-                        } catch (_: Throwable) {
+                        } catch (_: Exception) {
                             return@withTimeoutOrNull emptyList()
                         }
                         val expected = if (movies) "movie" else "episode"

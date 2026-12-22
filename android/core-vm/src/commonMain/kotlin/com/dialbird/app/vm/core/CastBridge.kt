@@ -137,6 +137,12 @@ interface CastStoreOps {
         forceTranscode: Boolean,
         overrideStartPositionMs: Long,
     )
+    fun advancePlexCastPart(
+        target: ActivePlaybackTarget.PlexItemTarget,
+        titleStartMs: Long,
+        onFailure: () -> Unit,
+    ): Boolean = false
+
     fun openPlexPlayback(
         item: PlexMediaItem,
         nextEpisode: PlexMediaItem? = null,

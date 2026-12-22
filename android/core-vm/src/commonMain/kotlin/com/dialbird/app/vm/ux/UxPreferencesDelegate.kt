@@ -74,15 +74,7 @@ internal class UxPreferencesDelegate(
 
     private fun refreshConfiguredSecretsForRedaction(tmdbOverride: TmdbConfig?) {
         runCatching {
-            StreamUrlResolver.updateActiveConfiguredSecrets(
-                allSecrets = ctx.secretStore.allSecrets().values,
-                extraEpgUrls = ctx.secretStore.allExtraEpgUrls().values,
-                smbDvrConfig = ctx.secretStore.getSmbDvrConfig(),
-                jellyfinConfig = ctx.secretStore.getJellyfinConfig(),
-                plexConfig = ctx.secretStore.getPlexConfig(),
-                userSyncConfig = ctx.secretStore.getUserSyncConfig(),
-                tmdbConfig = tmdbOverride ?: ctx.tmdbSecretStore.getTmdbConfig(),
-            )
+            StreamUrlResolver.refreshConfiguredSecrets(ctx.secretStore, tmdbConfig = tmdbOverride ?: ctx.tmdbSecretStore.getTmdbConfig())
         }
     }
 
@@ -358,8 +350,14 @@ internal class UxPreferencesDelegate(
                     runSuspendCatching { ctx.db.vodMetadataCacheDao().getByKey(cacheKey)?.tmdbId }.getOrNull()
                 }
         }
+        val resolvedImdbId = imdbId ?: withContext(ctx.ioDispatcher) {
+            runSuspendCatching {
+                vodMetadataEnricher.resolveImdbId(item.kind, item.title, item.year, resolvedTmdbId)
+            }.getOrNull()
+        } ?: return emptyList()
+        if (!ctx.ui.value.introDbEnabled) return emptyList()
         val segments = introDbClient.fetchSegments(
-            imdbId = imdbId,
+            imdbId = resolvedImdbId,
             tmdbId = resolvedTmdbId,
             season = episode?.seasonNumber,
             episode = episode?.episodeNumber,

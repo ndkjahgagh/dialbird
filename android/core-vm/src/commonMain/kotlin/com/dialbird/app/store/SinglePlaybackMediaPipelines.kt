@@ -75,6 +75,17 @@ internal class SinglePlaybackMediaPipelines(
 ) {
     private val plexDownloadResolveJobs = SynchronizedVmMap<String, Job>()
 
+    private fun reportPlanningFailure(id: String, message: String) {
+        store.uiStateHolder.update { state ->
+            val player = state.singlePlayer
+            if (!player.isSinglePlayerOpen || player.activeChannelId != id || !player.isBuffering) state
+            else state.copy(singlePlayer = player.copy(
+                isBuffering = false, errorMessage = message, errorCode = PlaybackErrorCode.UNAVAILABLE,
+            ))
+        }
+        store.showToast(message)
+    }
+
     fun selectOnDemandSource(sourceKey: String) {
         val st = store.uiStateHolder.value
         if (!st.showOnDemandTab) return
@@ -655,7 +666,7 @@ internal class SinglePlaybackMediaPipelines(
                 val safeErr = err.message?.let(PlaybackDiagnosticsClipboardFormatter::scrubEndpointsAndCredentials)
                     ?.takeIf { it.isNotBlank() }
                     ?: store.str(VmStringKey.JELLYFIN_ERR_PLAYBACK_FAILED)
-                store.showToast(safeErr)
+                reportPlanningFailure(item.id, safeErr)
                 return@launch
             }
             val useTranscode = (forceTranscode ||
@@ -824,6 +835,8 @@ internal class SinglePlaybackMediaPipelines(
                     val jfCfg = store.jellyfinSecretStore.getJellyfinConfig()
                     if (!jfCfg.isConfigured || store.jellyfin.jellyfinSessionGen.get() != sessionGen) return@launchTracked
                     store.jellyfin.jellyfinReportMutex.withLock {
+                        if (store.jellyfin.jellyfinSessionGen.get() != sessionGen || store.activeTarget !== target) return@withLock
+                        store.jellyfin.reopenPlaybackSession(target.plan.playSessionId)
                         SyncRequests.run {
                             jfClient.reportPlaybackStartAsync(
                                 config = jfCfg,
@@ -1167,10 +1180,14 @@ internal class SinglePlaybackMediaPipelines(
         videoDecoderOverride: VideoDecoderMode? = null,
         preferExtAudio: Boolean = false,
         resumePlayback: Boolean? = null,
+        castPartFailure: (() -> Unit)? = null,
     ) {
         val st = store.uiStateHolder.value
         val playbackOwnerProfileId = st.activeProfile.id
-        if (!st.enabledModules.plex) return
+        if (!st.enabledModules.plex) {
+            castPartFailure?.invoke()
+            return
+        }
         val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
         if (st.plex.homeSessionLocked ||
             (effRules.restricted && effRules.lockReplays) ||
@@ -1179,6 +1196,7 @@ internal class SinglePlaybackMediaPipelines(
             !ProfileController.allowsVodCategory(item.librarySectionTitle, st.activeProfile)
         ) {
             store.selectSection(NavSection.SETTINGS)
+            castPartFailure?.invoke()
             return
         }
         store.plexController.plexPlaybackPlanJob?.cancel()
@@ -1209,6 +1227,7 @@ internal class SinglePlaybackMediaPipelines(
         val priorPart = replacingSession?.let(::selectedPlexPart)
         store.plexController.plexPlaybackPlanJob = store.plexController.playbackPlanScope.launch {
             var candidate: PlexPlaybackPlan? = null
+            var submittedToReceiver = false
             try {
                 val planResult = withContext(store.ioDispatcher) {
                     runSuspendCatching {
@@ -1249,7 +1268,7 @@ internal class SinglePlaybackMediaPipelines(
                             ?.takeIf { it.isNotBlank() }
                             ?: store.str(VmStringKey.PLEX_ERR_PLAYBACK_FAILED)
                     }
-                    store.showToast(msg)
+                    reportPlanningFailure(item.ratingKey, msg)
                     return@launch
                 }
                 val plan = stagedPlan.copy(trackScope = trackScope)
@@ -1337,9 +1356,13 @@ internal class SinglePlaybackMediaPipelines(
                 val effectivePlayWhenReady = resumePlayback ?: (!(!resumeAfterEnd && handoff?.paused == true))
                 val paused = !effectivePlayWhenReady
                 val castState = store.uiStateHolder.value.cast
+                if (castPartFailure != null && (!castState.isConnected ||
+                        plan.partSpan?.startMs != exactPosition)
+                ) return@launch
                 if (castState.isConnected) {
                     candidate = null
                     store.castBridge.requestCastForTarget(target, if (resumePosMs == PlaybackConstants.TIME_UNSET) 0L else resumePosMs)
+                    submittedToReceiver = true
                     return@launch
                 }
                 if (castState.connectionState == CastConnectionState.CONNECTING) {
@@ -1451,6 +1474,9 @@ internal class SinglePlaybackMediaPipelines(
                 }
             } finally {
                 candidate?.let { store.plexController.settlePlayback(it, false, null, null) }
+                if (!submittedToReceiver && planGen == store.plexController.plexPlaybackPlanGen.get()) {
+                    castPartFailure?.invoke()
+                }
             }
         }
     }

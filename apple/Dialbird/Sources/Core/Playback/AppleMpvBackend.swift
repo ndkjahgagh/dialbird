@@ -451,7 +451,7 @@ extension ApplePlayerSlotHandle {
         // M193: Load app-owned Companion / SMB loopback URLs directly (auth proxy forbids loopback upstreams).
         let isAppOwnedLoopback = LanDvrCompanionClient.shared.isRegisteredLoopbackUrl(url)
             || AppleSmbClient.shared.isRegisteredLoopbackUrl(url)
-        let needsAuthProxy = !isAppOwnedLoopback && AppleOriginBoundAuthProxy.shouldProxy(url: url, headers: headers)
+        let needsAuthProxy = !isAppOwnedLoopback && AppleOriginBoundAuthProxy.shouldProxyForMpv(url: url, headers: headers)
         let loadUrl: URL
         let effectiveMpvHeaders: [String: String]
         var createdRouteId: String? = nil
@@ -527,9 +527,9 @@ extension ApplePlayerSlotHandle {
         let aspectSnapshot = currentAspectMode
         let loudnessSnapshot = currentLoudnessMode
         let speedSnapshot = currentSpeed
-        let audioDelaySnapshot: Int64 = (currentAudioDelayMs != 0)
-            ? currentAudioDelayMs
-            : Int64(config.engineConfig.audioSyncOffsetMs)
+        let audioDelaySnapshot = currentAudioDelayMs
+        let audioChoice = selectedAudioOverride.flatMap { $0.hasPrefix("av:") ? nil : $0 }
+        let subtitleChoice = selectedSubtitleOverride.flatMap { $0.hasPrefix("av:") ? nil : $0 } ?? config.mpvSubtitleSelection
         let bgAudioOnlySnapshot = (engine?.backgroundAudioOnly == true)
         stateLock.unlock()
 
@@ -545,8 +545,10 @@ extension ApplePlayerSlotHandle {
                 if mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag) < 0 { ok = false }
                 if mpv_set_property_string(handle, "sub-ass", config.engineConfig.useLibassForAss ? "yes" : "no") < 0 { ok = false }
                 if mpv_set_property_string(handle, "sub-use-margins", subUseMargins ? "yes" : "no") < 0 { ok = false }
-                if mpv_set_property_string(handle, "sid", config.mpvSubtitleSelection ?? "auto") < 0 { ok = false }
-                if mpv_set_property_string(handle, "aid", "auto") < 0 { ok = false }
+                if let sid = subtitleChoice ?? (config.preserveTrackOverrides ? nil : "auto"),
+                   mpv_set_property_string(handle, "sid", sid) < 0 { ok = false }
+                if let aid = audioChoice ?? (config.preserveTrackOverrides ? nil : "auto"),
+                   mpv_set_property_string(handle, "aid", aid) < 0 { ok = false }
                 if mpv_set_property_string(handle, "vid", bgAudioOnlySnapshot ? "no" : "auto") < 0 { ok = false }
                 if mpv_set_property_string(handle, "user-agent", userAgentValue) < 0 { ok = false }
                 if !setMpvStringArrayProperty(handle, name: "http-header-fields", values: headerFields) {
@@ -653,7 +655,8 @@ extension ApplePlayerSlotHandle {
         let tlsVerificationEnabled = profile.applyStartupOptions(omitStreamLavfO: needsAuthProxy) { key, value in
             setMpvOption(mpv, key, value)
         }
-        if let sidSelection = config.mpvSubtitleSelection {
+        if let audioChoice { setMpvOption(mpv, "aid", audioChoice) }
+        if let sidSelection = subtitleChoice {
             setMpvOption(mpv, "sid", sidSelection)
         }
         if !userAgentValue.isEmpty {
@@ -993,6 +996,7 @@ extension ApplePlayerSlotHandle {
             mpv_observe_property(mpv, 10, "video-codec", MPV_FORMAT_STRING)
             mpv_observe_property(mpv, 11, "audio-codec-name", MPV_FORMAT_STRING)
             mpv_observe_property(mpv, 12, "aid", MPV_FORMAT_INT64)
+            mpv_observe_property(mpv, 13, "track-list/count", MPV_FORMAT_INT64)
         }
 
         coordinator.runEventLoop(generation: lifecycleGeneration) { [weak self, weak coordinator] mpv, shouldContinue in
@@ -1145,6 +1149,7 @@ extension ApplePlayerSlotHandle {
             return
         }
         let subs = currentConfig?.activeSubtitles ?? []
+        let mainUrl = URL(string: currentUrl)
         let headersSnapshot = currentHeaders
         let allowLanSnapshot = currentAllowPrivateLan
         stateLock.unlock()
@@ -1152,13 +1157,15 @@ extension ApplePlayerSlotHandle {
 
         var newRouteIds: [String] = []
         for sub in subs where !sub.url.isEmpty {
-            // Only permit HTTP(S) external sidecar subtitles (never file:// or arbitrary schemes).
-            guard AppleStreamSecurity.isAllowedNetworkMediaURLString(sub.url),
-                  let subUrl = URL(string: sub.url) else {
-                continue
-            }
+            guard let subUrl = URL(string: sub.url) else { continue }
             let effectiveSubUrlString: String
-            if !headersSnapshot.isEmpty && AppleOriginBoundAuthProxy.shouldProxy(url: subUrl, headers: headersSnapshot) {
+            if subUrl.isFileURL {
+                guard let mainUrl, AppleStreamSecurity.isAllowedLocalMediaFileURL(mainUrl),
+                      AppleStreamSecurity.isAllowedLocalMediaFileURL(subUrl) else { continue }
+                effectiveSubUrlString = subUrl.absoluteString
+            } else if !AppleStreamSecurity.isAllowedNetworkMediaURLString(sub.url) {
+                continue
+            } else if AppleOriginBoundAuthProxy.shouldProxyForMpv(url: subUrl, headers: headersSnapshot) {
                 guard let registered = AppleOriginBoundAuthProxy.shared.registerRoute(
                     targetUrl: subUrl,
                     headers: headersSnapshot,
@@ -1257,6 +1264,8 @@ extension ApplePlayerSlotHandle {
             DispatchQueue.main.async { [weak self] in
                 self?.currentBoundRenderView()?.configureMetalLayerForHdr(enabled: shouldEnableHdr)
             }
+        case "track-list/count":
+            refreshMpvTracks(mpv)
         case "audio-codec-name", "aid":
             _ = refreshMpvFormatTelemetry(mpv, bumpRevision: false)
         case "seekable":
@@ -1282,7 +1291,7 @@ extension ApplePlayerSlotHandle {
         let videoCodec = mpvGetString(mpv, "video-codec") ?? ""
         let videoFormat = mpvGetString(mpv, "video-format") ?? ""
         let maxCll = mpvGetString(mpv, "video-params/max-cll") ?? ""
-        let hdrPeak = mpvGetString(mpv, "video-params/hdr-peak") ?? ""
+        let hasDynamicPeak = ["r", "g", "b"].contains { mpvGetDouble(mpv, "video-params/scene-max-\($0)") > 0 }
         let audioCodec = mpvGetString(mpv, "audio-codec-name") ?? ""
         let audioCodecDesc = mpvGetString(mpv, "audio-codec") ?? audioCodec
         let audioChannels = Int32(max(0, mpvGetInt64(mpv, "audio-params/channel-count")))
@@ -1311,7 +1320,7 @@ extension ApplePlayerSlotHandle {
             gamma: gamma,
             videoCodec: videoCodec,
             videoFormat: videoFormat,
-            dynamicHdr10Plus: hdrPeak,
+            dynamicHdr10Plus: hasDynamicPeak ? "HDR10+" : "",
             maxCllHint: maxCll,
             audioCodec: audioCodec,
             audioCodecDesc: audioCodecDesc,
@@ -1382,9 +1391,24 @@ extension ApplePlayerSlotHandle {
                         isHearingImpaired: isHearingImpaired
                     )
                 )
+            } else {
+                continue
+            }
+            let external = mpvGetFlag(mpv, "track-list/\(idx)/external")
+            var ffIndex: Int64 = -1
+            _ = mpv_get_property(mpv, "track-list/\(idx)/ff-index", MPV_FORMAT_INT64, &ffIndex)
+            let index = Int32(exactly: ffIndex) ?? -1
+            if typeStr == "audio", let track = audioOpts.popLast() {
+                audioOpts.append(AppleModelBuilders.shared.withTrackIdentity(track: track, external: external, index: index))
+            } else if let track = subOpts.popLast() {
+                subOpts.append(AppleModelBuilders.shared.withTrackIdentity(track: track, external: external, index: index))
             }
         }
-        engine?.updateSlotTracks(slotId: slotId, audioTracks: audioOpts, subtitleTracks: subOpts)
+        stateLock.lock()
+        let sidecars = currentConfig?.activeSubtitles ?? []
+        stateLock.unlock()
+        let tagged = AppleModelBuilders.shared.withSidecarRoles(tracks: subOpts, sidecars: sidecars)
+        engine?.updateSlotTracks(slotId: slotId, audioTracks: audioOpts, subtitleTracks: tagged)
     }
 
     func mpvGetString(_ mpv: OpaquePointer, _ key: String) -> String? {

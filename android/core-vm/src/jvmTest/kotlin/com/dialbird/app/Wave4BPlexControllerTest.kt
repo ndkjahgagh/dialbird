@@ -344,10 +344,12 @@ class Wave4BPlexControllerTest {
             val afterRapid = dao.getByKey("default", "u-admin", "srv-B", "333")
             assertEquals(450_000L, afterRapid?.positionMs)
 
-            // Backwards / stale clock sample MUST NOT overwrite newer 450s entry
+            // A later seek after a wall-clock rollback still gets a newer revision.
             clockNow = 5_500_000L
             controller.queueOfflineProgress("333", positionMs = 20_000L, durationMs = 1_000_000L, markedWatched = false)
-            assertEquals(450_000L, dao.getByKey("default", "u-admin", "srv-B", "333")?.positionMs)
+            val rewound = checkNotNull(dao.getByKey("default", "u-admin", "srv-B", "333"))
+            assertEquals(20_000L, rewound.positionMs)
+            assertTrue(rewound.updatedAtEpochMs > checkNotNull(afterRapid).updatedAtEpochMs)
 
             // Seed a pending entry belonging to Server A ("srv-A") with same ratingKey "333"
             dao.upsert(

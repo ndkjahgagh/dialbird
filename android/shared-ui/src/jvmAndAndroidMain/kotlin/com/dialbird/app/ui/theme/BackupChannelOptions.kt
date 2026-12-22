@@ -9,10 +9,10 @@ private const val BACKUP_RESULT_LIMIT = 12
 private val querySeparator = Regex("\\s+")
 
 // Names are user-editable. A pasted link must not become a label or a searchable provider.
-private fun safeName(text: String): String = text.trim().takeUnless {
-    "://" in it || "//" in it || it.contains("www.", ignoreCase = true) ||
-        '@' in it || ('/' in it && ('.' in it || ':' in it)) || ('?' in it && '=' in it)
-}.orEmpty()
+private val addressPattern = Regex(
+    """(?i)(?:[a-z][a-z0-9+.-]*://|//|www\.|\S+@\S+\.\S+|(?:[a-z0-9-]+\.)+[a-z0-9-]+(?::\d+)?/|[?&][^=\s]+=)""",
+)
+private fun safeName(text: String): String = text.trim().takeUnless(addressPattern::containsMatchIn).orEmpty()
 
 internal fun backupProviderNames(sources: List<PlaylistSourceEntity>, fallback: String): Map<String, String> {
     val names = sources.filter { it.enabled }.associate { it.id to safeName(it.name).ifBlank { fallback } }
@@ -67,6 +67,7 @@ internal fun rankedBackupChannels(
             if (best.none { it.channelId == s.channel.channelId }) best.add(s.channel)
         }
     }
+    val pinned = best.size
     for (candidate in channels) {
         if (candidate.channelId == primary.channelId) continue
         if (best.any { it.channelId == candidate.channelId }) continue
@@ -74,8 +75,7 @@ internal fun rankedBackupChannels(
         if (terms.any { !candidate.title.contains(it, true) && !candidate.callSign.contains(it, true) }) continue
         if (!include(candidate)) continue
         var index = best.size
-        val floor = if (words.isEmpty()) minOf(best.size, 5) else 0
-        while (index > floor && order.compare(candidate, best[index - 1]) < 0) index--
+        while (index > pinned && order.compare(candidate, best[index - 1]) < 0) index--
         if (index == BACKUP_RESULT_LIMIT) continue
         if (best.size == BACKUP_RESULT_LIMIT) best.removeAt(best.lastIndex)
         best.add(index, candidate)

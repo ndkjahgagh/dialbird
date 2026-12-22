@@ -539,7 +539,7 @@ class StalkerPortal(
                     .orEmpty()
                 if (seriesNums.isNotEmpty()) {
                     val seasonNum = row.string("season_number").toIntOrNull()
-                        ?: row.string("name").filter(Char::isDigit).toIntOrNull()
+                        ?: Regex("""\b\d{1,3}\b""").find(row.string("name"))?.value?.toIntOrNull()
                         ?: 1
                     for (numStr in seriesNums) {
                         if (seenEpisodeIds.size >= MAX_SERIES_EPISODES) break

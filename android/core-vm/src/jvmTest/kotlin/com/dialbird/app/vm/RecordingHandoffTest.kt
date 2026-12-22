@@ -36,6 +36,27 @@ class RecordingHandoffTest {
         assertFalse(RecordingHandoff.eligible(state.copy(singlePlayer = state.singlePlayer.copy(isCatchupPlayback = true)), channel))
     }
 
+    @Test fun handoffRequiresAnAllowedLocalDvrSession() {
+        val locked = state.parent.copy(enabled = true, unlocked = false, lockReplays = true)
+        assertTrue(RecordingHandoff.eligible(state, channel))
+        val blocked = listOf(
+            state.copy(parent = locked),
+            state.copy(enabledModules = state.enabledModules.copy(dvrRecordings = false)),
+            state.copy(
+                profiles = listOf(state.activeProfile, state.activeProfile.copy(id = "second")),
+                showProfilePicker = true,
+            ),
+            state.copy(activeProfile = state.activeProfile.copy(id = ProfileController.LOCKED_PROFILE_ID)),
+            state.copy(cast = state.cast.copy(connectionState = com.dialbird.app.cast.CastConnectionState.CONNECTED)),
+            state.copy(isInPictureInPictureMode = true),
+            state.copy(smbDvr = state.smbDvr.copy(enabled = true)),
+            state.copy(sources = listOf(source.copy(enabled = false))),
+        )
+        blocked.forEachIndexed { index, candidate ->
+            assertFalse(RecordingHandoff.eligible(candidate, channel), "Blocked case $index")
+        }
+    }
+
     @Test fun followsOnlyTheConfirmedLocalCapture() {
         val item = Recording(channelId = "c", sourceId = "s", channelTitle = "Sports", groupKey = "g",
             feedKey = "f", title = "Game", startMs = 1L, endMs = 60001L)

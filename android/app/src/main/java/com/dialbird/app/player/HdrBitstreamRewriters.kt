@@ -46,6 +46,8 @@ object HdrBitstreamRewriters {
     internal data class HevcConfigParameters(
         val generalProfileIdc: Int,
         val generalLevelIdc: Int,
+        val codedWidth: Int = 0,
+        val codedHeight: Int = 0,
     )
 
     /**
@@ -543,6 +545,23 @@ object HdrBitstreamRewriters {
                 generalLevelIdc = initBytes[12].toInt() and 0xFF,
             )
         }
+        // Media3 concatenates Annex-B VPS/SPS/PPS records. A three-byte prefix
+        // also matches the suffix of a four-byte start code.
+        fun prefix(at: Int) = at >= 0 && at + 2 < initBytes.size &&
+            initBytes[at].toInt() == 0 && initBytes[at + 1].toInt() == 0 && initBytes[at + 2].toInt() == 1
+        for (i in 0 until initBytes.size - 5) {
+            if (!prefix(i) || ((initBytes[i + 3].toInt() ushr 1) and 0x3f) != 33) continue
+            val start = i + 3
+            var end = start + 2
+            while (end < initBytes.size && !prefix(end)) end++
+            if (end - start !in 8..65536) return null
+            return runCatching {
+                val sps = androidx.media3.container.NalUnitUtil.parseH265SpsNalUnit(initBytes, start, end, null)
+                val profile = sps.profileTierLevel ?: return null
+                if (sps.decodedWidth <= 0 || sps.decodedHeight <= 0) return null
+                HevcConfigParameters(profile.generalProfileIdc, profile.generalLevelIdc, sps.decodedWidth, sps.decodedHeight)
+            }.getOrNull()
+        }
         return null
     }
 
@@ -612,6 +631,8 @@ object HdrBitstreamRewriters {
         newFormat: Format,
     ): Int {
         if (!isAmlogicOrMediaTekDecoder(codecName)) return 0
+        // Adaptive switches must use the renderer’s own reuse evaluation.
+        if (oldFormat.width != newFormat.width || oldFormat.height != newFormat.height) return 0
         if (!hasEquivalentCodecInitParameters(oldFormat, newFormat)) {
             return DecoderReuseEvaluation.DISCARD_REASON_INITIALIZATION_DATA_CHANGED
         }

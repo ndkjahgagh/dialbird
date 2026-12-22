@@ -201,6 +201,9 @@ fun SourceEditorDialog(
     var catchupOffset by remember(existingId, presetType) { mutableStateOf(initialCatchupOffsetMinutes.toString()) }
 
     var playlistUrl by remember(existingId, presetType) { mutableStateOf(existingSecrets.playlistUrl) }
+    var allowPlaylistLan by remember(existingId, playlistUrl.trim()) {
+        mutableStateOf(existingSecrets.allowPrivateLanForLocalPlaylist && playlistUrl.trim() == existingSecrets.playlistUrl.trim())
+    }
     var xmltvUrl by remember(existingId, presetType) { mutableStateOf(existingSecrets.epgUrl) }
     var authHeaderName by remember(existingId, presetType) { mutableStateOf(existingSecrets.exportHeaderName) }
     var authHeaderValue by remember(existingId, presetType) { mutableStateOf(existingSecrets.exportHeaderValue) }
@@ -246,17 +249,7 @@ fun SourceEditorDialog(
         nextPass: String = xtreamPass,
     ) {
         val editingPastedLogin = existing == null && !xtreamMirrorsEditedByUser && xtreamMirrors.isNotEmpty()
-        if (editingPastedLogin || shouldAutoClearUneditedXtreamMirrors(
-                hasExistingSource = existing != null,
-                xtreamMirrorsEditedByUser = xtreamMirrorsEditedByUser,
-                savedPrimaryUrl = savedPrimaryNorm,
-                savedUsername = savedXtreamUserNorm,
-                savedPassword = savedXtreamPass,
-                nextPrimaryUrl = nextBase,
-                nextUsername = nextUser,
-                nextPassword = nextPass,
-            )
-        ) {
+        if (editingPastedLogin) {
             xtreamBackup = ""
             xtreamMirrors = ""
         }
@@ -269,6 +262,9 @@ fun SourceEditorDialog(
     var dispatcharrApiUser by remember(existingId, presetType) { mutableStateOf(existingDispatcharrApiUser) }
     var dispatcharrApiPass by remember(existingId, presetType) { mutableStateOf(existingDispatcharrApiPass) }
     var dispatcharrApiToken by remember(existingId, presetType) { mutableStateOf(existingDispatcharrApiToken) }
+    val effectiveDispatcharrToken = if (dispatcharrApiToken == existingDispatcharrApiToken &&
+        (dispatcharrApiUser != existingDispatcharrApiUser || dispatcharrApiPass != existingDispatcharrApiPass)
+    ) "" else dispatcharrApiToken
     var showDispatcharrApiSecrets by remember(existingId, presetType) { mutableStateOf(false) }
     var dispatcharrAutoConnections by remember(existingId, presetType) { mutableStateOf(existingDispatcharrAuto) }
     var showDispatcharrPass by remember(existingId, presetType) { mutableStateOf(false) }
@@ -861,7 +857,7 @@ fun SourceEditorDialog(
                                             strictHttpsCredentials = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
                                             apiUser = dispatcharrApiUser,
                                             apiPass = dispatcharrApiPass,
-                                            apiToken = dispatcharrApiToken,
+                                            apiToken = effectiveDispatcharrToken,
                                         )
                                         if (inputError != null) {
                                             dispatcharrTestOk = false
@@ -877,7 +873,7 @@ fun SourceEditorDialog(
                                         val pass = dispatcharrPass
                                         val apiUser = dispatcharrApiUser
                                         val apiPass = dispatcharrApiPass
-                                        val apiToken = dispatcharrApiToken
+                                        val apiToken = effectiveDispatcharrToken
                                         val result = try {
                                             onTestDispatcharr(url, profile, user, pass, apiUser, apiPass, apiToken)
                                         } catch (c: CancellationException) {
@@ -1113,6 +1109,16 @@ fun SourceEditorDialog(
                                 runCatching { documentPicker(arrayOf("*/*")) }
                                     .onFailure { validationError = openDocErr }
                             }
+                        }
+                        if (LocalPlaylistReference.isLocal(playlistUrl.trim())) {
+                            SettingToggleRow(
+                                title = stringResource(Res.string.source_allow_private_lan_playlist),
+                                subtitle = playlistUrl.trim().substringAfterLast('/'),
+                                checked = allowPlaylistLan,
+                                enabled = fieldsEnabled,
+                                handleTvConfirmKey = true,
+                                onCheckedChange = { allowPlaylistLan = it },
+                            )
                         }
                         SourceTextField(
                             value = playlistUrl,
@@ -1522,7 +1528,7 @@ fun SourceEditorDialog(
                             strictHttpsCredentials = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
                             apiUser = dispatcharrApiUser,
                             apiPass = dispatcharrApiPass,
-                            apiToken = dispatcharrApiToken,
+                            apiToken = effectiveDispatcharrToken,
                         )
                         if (dspError != null) {
                             validationError = getString(dspError)
@@ -1627,7 +1633,7 @@ fun SourceEditorDialog(
                             sharedConnectionAccount = sharedConnectionAccount,
                             apiUser = dispatcharrApiUser,
                             apiPass = dispatcharrApiPass,
-                            apiToken = dispatcharrApiToken,
+                            apiToken = effectiveDispatcharrToken,
                         ) ?: run {
                             validationError = getString(Res.string.source_dispatcharr_err_url)
                             return
@@ -1662,6 +1668,8 @@ fun SourceEditorDialog(
                         sharedConnectionAccount = sharedConnectionAccount.trim(),
                         configuredMaxConnections = maxConnections,
                         playlistUrl = playlistUrl.trim().takeIf { sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
+                        allowPrivateLanForLocalPlaylist = sourceType == SourceType.M3U_PLAYLIST &&
+                            LocalPlaylistReference.isLocal(playlistUrl.trim()) && allowPlaylistLan,
                         epgUrl = xmltvUrl.trim(),
                         xtreamBaseUrl = StreamUrlResolver.normalizeXtreamBaseUrl(xtreamBase).takeIf { sourceType == SourceType.XTREAM }.orEmpty(),
                         xtreamBackupBaseUrl = cleanMirrors.firstOrNull().orEmpty(),

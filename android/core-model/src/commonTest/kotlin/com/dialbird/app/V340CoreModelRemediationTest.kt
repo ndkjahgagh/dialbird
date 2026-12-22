@@ -118,6 +118,22 @@ class V340CoreModelRemediationTest {
         assertTrue(scannerCorrupt.finish(endElapsedMs = 35_000L).isEmpty())
     }
 
+    @Test
+    fun segmentationEndsMustMatchAndDiscontinuitiesDiscardOpenBreaks() {
+        val scanner = Scte35TsScanner(0L)
+        scanner.recordSegmentation(1, 0x22, 0L, 30_000L)
+        scanner.recordSegmentation(2, 0x30, 5_000L, null)
+        scanner.recordSegmentation(1, 0x31, 12_000L, null)
+        scanner.recordSegmentation(3, 0x23, 15_000L, null)
+        scanner.recordSegmentation(1, 0x23, 45_000L, null)
+        assertEquals(30_000L, scanner.finish(55_000L).single().endMs)
+        val interrupted = Scte35TsScanner(0L)
+        interrupted.recordSegmentation(5, 0x30, 10_000L, null)
+        assertEquals(1, interrupted.snapshotMarkers(30_000L).size)
+        interrupted.onDiscontinuity(35_000L)
+        assertTrue(interrupted.finish(150_000L).isEmpty())
+    }
+
     private fun buildPatSection(programNumber: Int, pmtPid: Int): ByteArray {
         val bodyNoCrc = byteArrayOf(
             0x00, // table_id PAT

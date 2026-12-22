@@ -7,7 +7,7 @@ param(
     [string]$OutputPortableZipPath = "",
     [switch]$SkipMsixPack,
     [string]$CertPfxPath = "",
-    [string]$CertPassword = "",
+    [SecureString]$CertPassword,
     [string]$CertThumbprint = "",
     [ValidateSet("CurrentUser", "LocalMachine")]
     [string]$CertStoreScope = "CurrentUser",
@@ -277,7 +277,20 @@ $gplMarkers = @(
     "--enable-nonfree",
     "-Dgpl=true"
 )
-$dllsToScan = Get-ChildItem -Path $mpvToolsDir -Filter "*.dll" -File | Sort-Object Name
+$nativeInventory = Get-Content -LiteralPath (Join-Path $androidDir "app-desktop\src\main\resources\licenses\WINDOWS-NATIVE-INVENTORY.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+$dllsToScan = @(Get-Item -LiteralPath $libmpvDll)
+if ($nativeInventory.PSObject.Properties["companion_dlls"]) {
+    foreach ($pin in $nativeInventory.companion_dlls.PSObject.Properties) {
+        if ($pin.Name -notmatch '^[a-zA-Z0-9_.+-]+\.dll$' -or $pin.Name -eq "libmpv-2.dll" -or $pin.Value -notmatch '^[a-fA-F0-9]{64}$') {
+            throw "Invalid companion DLL inventory entry"
+        }
+        $companion = Get-Item -LiteralPath (Join-Path $mpvToolsDir $pin.Name)
+        if ((Get-FileHash -LiteralPath $companion.FullName -Algorithm SHA256).Hash -ne $pin.Value) {
+            throw "Companion DLL hash mismatch for $($pin.Name)"
+        }
+        $dllsToScan += $companion
+    }
+}
 foreach ($dllFile in $dllsToScan) {
     $hits = Find-ForbiddenMarkersInFile -filePath $dllFile.FullName -markers $gplMarkers
     if ($hits.Count -gt 0) {
@@ -506,7 +519,7 @@ foreach ($licName in $requiredLicenses) {
 #   - <Identity Publisher="..."> matches the chosen certificate's exact Subject DN when not overridden;
 #   - DialbirdDesktop.exe & dialbird-dvr-agent.exe are signed before packing BOTH Portable ZIP and MSIX.
 $tempCertCreated = $null
-$transientImportedThumbprint = $null
+$transientImportedThumbprints = @()
 $signThumbprint = ""
 $resolvedCertSubject = ""
 $publisherExplicit = $PSBoundParameters.ContainsKey("Publisher")
@@ -610,19 +623,17 @@ try {
             FilePath          = $CertPfxPath
             CertStoreLocation = "Cert:\CurrentUser\My"
         }
-        if (-not [string]::IsNullOrEmpty($CertPassword)) {
-            $importParams["Password"] = ConvertTo-SecureString -String $CertPassword -Force -AsPlainText
-        }
+        if ($null -ne $CertPassword) { $importParams["Password"] = $CertPassword }
         $importedCerts = @(Import-PfxCertificate @importParams)
+        $transientImportedThumbprints = @($importedCerts | Where-Object {
+            $_.HasPrivateKey -and $_.Thumbprint -notin $existingThumbprints
+        } | Select-Object -ExpandProperty Thumbprint -Unique)
         $signingCert = $importedCerts | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
         if ($null -eq $signingCert) {
             throw "Imported PFX certificate did not contain a private key: $CertPfxPath"
         }
         $signThumbprint = $signingCert.Thumbprint
         $resolvedCertSubject = $signingCert.Subject
-        if ($signThumbprint -notin $existingThumbprints) {
-            $transientImportedThumbprint = $signThumbprint
-        }
     }
 
     if (-not [string]::IsNullOrWhiteSpace($resolvedCertSubject)) {
@@ -913,10 +924,14 @@ try {
     Publish-VerifiedOutputs -Outputs $pendingOutputs -Transaction $txId
 } finally {
     if ($tempCertCreated -and -not $KeepTempCert) {
-        Remove-Item "Cert:\CurrentUser\My\$($tempCertCreated.Thumbprint)" -Force -ErrorAction SilentlyContinue
+        $transientImportedThumbprints += $tempCertCreated.Thumbprint
     }
-    if ($transientImportedThumbprint) {
-        Remove-Item "Cert:\CurrentUser\My\$transientImportedThumbprint" -Force -ErrorAction SilentlyContinue
+    foreach ($thumbprint in $transientImportedThumbprints) {
+        try {
+            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$thumbprint" -DeleteKey -Force -ErrorAction Stop
+        } catch {
+            Write-Warning "Unable to remove temporary signing certificate and private key ($thumbprint). Check the CurrentUser signing store."
+        }
     }
     if (Test-Path -LiteralPath $promoteTempPath) {
         Remove-Item -LiteralPath $promoteTempPath -Force -ErrorAction SilentlyContinue

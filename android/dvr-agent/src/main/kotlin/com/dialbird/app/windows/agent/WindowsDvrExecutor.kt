@@ -26,7 +26,9 @@ import com.dialbird.app.vm.ExternalProfilePolicy
 import com.dialbird.app.vm.ProfileController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -360,6 +362,8 @@ class WindowsDvrExecutor(
                                         runBlocking {
                                             dao.updateSmbRelativePath(recordingId, opened.relativePath, targetId)
                                         }
+                                    }.onFailure { failure ->
+                                        System.err.println("DVR NAS path write failed: ${failure.javaClass.simpleName}")
                                     }
                                     CountingOutputStream(opened.outputStream, smbBytesWritten)
                                         .also { countingStreamRef.set(it) }
@@ -389,7 +393,10 @@ class WindowsDvrExecutor(
                         onStorageFallback = { reason -> fallbackReason.set(reason) },
                         onBytesWritten = { total -> totalBytes.accumulateAndGet(total, ::maxOf) },
                         backupRequestProvider = backupProvider,
-                        onBackupFailover = { count -> failovers.set(count.toLong()) },
+                        onBackupFailover = { count ->
+                            resolvedRequests.backupAccepted()
+                            failovers.set(count.toLong())
+                        },
                         onAdMarkersUpdated = { markers ->
                             // M05: anchor markers from this capture session to its partIndex & relative media timeline.
                             val anchored = markers.map { m -> m.copy(partIndex = currentPartIndex) }
@@ -419,8 +426,10 @@ class WindowsDvrExecutor(
                     globalFanOuts[recordingId] = fanOut
                     try {
                         coroutineScope {
-                            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-                                if (cause != null) {
+                            val cancelHandle = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                                try {
+                                    awaitCancellation()
+                                } finally {
                                     capture.stop()
                                 }
                             }
@@ -446,7 +455,7 @@ class WindowsDvrExecutor(
                             } catch (t: Throwable) {
                                 captureError = t
                             } finally {
-                                cancelHandle?.dispose()
+                                cancelHandle.cancel()
                                 activeLiveCaptures.remove(recordingId, capture)
                                 globalLiveCaptures.remove(recordingId, capture)
                                 if (globalFanOuts.remove(recordingId, fanOut)) {
@@ -459,7 +468,17 @@ class WindowsDvrExecutor(
                         wasCancelled = true
                     }
                 } catch (c: CancellationException) {
-                    finalizeBeforeCapture(RecordingDetailCodes.STOPPED_BY_USER)
+                    withContext(NonCancellable) {
+                        if (dao.find(recordingId)?.detailCode == RecordingDetailCodes.STOPPED_BY_USER) {
+                            finalizeBeforeCapture(RecordingDetailCodes.STOPPED_BY_USER)
+                        } else {
+                            dao.transitionWithCode(
+                                id = recordingId, expected = Recording.ACTIVE, next = Recording.SCHEDULED,
+                                detail = "", detailCode = if (resumed) RecordingDetailCodes.INTERRUPTED_RESUMED else RecordingDetailCodes.SCHEDULED,
+                            )
+                            finalizedInDb = true
+                        }
+                    }
                     throw c
                 } catch (t: Throwable) {
                     val keptPartial = finalizeBeforeCapture(RecordingDetailCodes.STREAM_ERROR)
@@ -517,6 +536,9 @@ class WindowsDvrExecutor(
                     } else {
                         smbRelativePath
                     }
+                    if (effectiveSmbRelativePath != null && smbConfig.isConfigured) {
+                        dao.updateSmbRelativePath(recordingId, effectiveSmbRelativePath, SmbRecordingStorage.computeTargetId(smbConfig))
+                    }
                     val recordedBytes = maxOf(totalBytes.get(), localBytes, smbBytes)
 
                     val markersJson = CommercialSkipMarkers.encode(adMarkers.get())
@@ -535,12 +557,12 @@ class WindowsDvrExecutor(
                     val stopReason = activeStopReasons.remove(recordingId)
                         ?: globalStopReasons.remove(recordingId)
                         ?: CaptureStopReason.NORMAL_END
-                    val stoppedByUser = wasCancelled ||
-                        stopReason == CaptureStopReason.USER_STOP ||
+                    val stoppedByUser = stopReason == CaptureStopReason.USER_STOP ||
                         latestAfter.detailCode == RecordingDetailCodes.STOPPED_BY_USER
                     val nowFinalizeMs = System.currentTimeMillis()
                     val startedLate = !resumed && (actualStartMs - activeRec.startMs > 60_000L)
-                    val daemonShutdownMidWindow = stopReason == CaptureStopReason.DAEMON_SHUTDOWN && nowFinalizeMs < activeRec.endMs
+                    val daemonShutdownMidWindow = (wasCancelled || stopReason == CaptureStopReason.DAEMON_SHUTDOWN) &&
+                        !stoppedByUser && nowFinalizeMs < activeRec.endMs
                     val (nextStatus, detailCode, rawDiagnostic) = classifyCaptureOutcome(
                         hasMedia = hasMedia,
                         captureError = captureError,
@@ -628,17 +650,9 @@ class WindowsDvrExecutor(
                             if (row != null && row.status == Recording.ACTIVE) {
                                 val p = activePrefs
                                 val c = activeCreds
-                                val keptPartial = wasResumed &&
-                                    p != null &&
-                                    c != null &&
-                                    DesktopRecordingRecovery.keepResumedPartial(row, dao, paths, p) { c.getSmbDvrConfig() }
-                                if (!keptPartial) {
-                                    dao.transitionWithCode(
-                                        id = recordingId,
-                                        expected = Recording.ACTIVE,
-                                        next = Recording.FAILED,
-                                        detail = "",
-                                        detailCode = RecordingDetailCodes.STREAM_ERROR,
+                                if (p != null && c != null) {
+                                    DesktopRecordingRecovery.finalizeInterrupted(
+                                        row, Recording.ACTIVE, dao, paths, p, { c.getSmbDvrConfig() }, resumedBefore = wasResumed,
                                     )
                                 }
                             }
@@ -706,6 +720,7 @@ class WindowsDvrExecutor(
             val now = System.currentTimeMillis()
             val dao = db.recordingDao()
             // H02/H17: also recover recordings interrupted by daemon shutdown while their broadcast window is still open.
+            DesktopRecordingRecovery.recoverDeleting(dao, paths, prefs) { creds.getSmbDvrConfig() }
             for (interrupted in dao.interruptedRecoverable(now)) {
                 if (interrupted.endMs - now > DesktopRecordingRecovery.RESUME_MIN_REMAINING_MS &&
                     !WindowsRecordingStorage.isRecordingLockHeld(paths, interrupted.id)
@@ -805,10 +820,15 @@ class WindowsDvrExecutor(
             )
         }
         if (dueIds.isNotEmpty()) {
-            coroutineScope {
+            supervisorScope {
                 for (id in dueIds) {
                     launch(Dispatchers.IO) {
-                        executeRecording(id, showToast = showToast, scheduler = scheduler, dbOverride = dbOverride)
+                        runSuspendCatching {
+                            executeRecording(id, showToast = showToast, scheduler = scheduler, dbOverride = dbOverride)
+                        }.onFailure { failure ->
+                            if (failure is VirtualMachineError) throw failure
+                            System.err.println("DVR recovery failed: ${failure.javaClass.simpleName}")
+                        }
                     }
                 }
             }
@@ -821,7 +841,21 @@ class WindowsDvrExecutor(
         val db = dbOverride ?: openDatabase()
         return try {
             val now = System.currentTimeMillis()
-            db.recordingDao().pending()
+            val dao = db.recordingDao()
+            val pending = dao.pending()
+            if (pending.any { it.status == Recording.ACTIVE }) {
+                val prefs = WindowsPreferencesStore(paths)
+                val creds by lazy { DesktopCredentialStore(DesktopPlatformPaths.detect(paths.rootDir)) }
+                for (row in pending) {
+                    if (row.status != Recording.ACTIVE || row.id in activeLiveCaptures.keys) continue
+                    runSuspendCatching {
+                        DesktopRecordingRecovery.recoverInterruptedActive(
+                            row, dao, paths, prefs, { creds.getSmbDvrConfig() }, now,
+                        )
+                    }.onFailure { System.err.println("DVR poll recovery failed: ${it.javaClass.simpleName}") }
+                }
+            }
+            (if (pending.any { it.status == Recording.ACTIVE }) dao.pending() else pending)
                 .filter {
                     it.status == Recording.SCHEDULED &&
                         it.startMs <= now + 1_500L &&

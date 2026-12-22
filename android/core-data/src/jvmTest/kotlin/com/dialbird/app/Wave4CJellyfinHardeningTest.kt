@@ -125,7 +125,10 @@ class Wave4CJellyfinHardeningTest {
             .jsonObject["Conditions"]!!.jsonArray.first().jsonObject["Value"]!!.jsonPrimitive.content
         assertTrue("HDR10" in noDvHevcRange)
         assertTrue("HLG" in noDvHevcRange)
-        assertFalse("DOVI" in noDvHevcRange)
+        assertFalse("DOVI" in noDvHevcRange.split('|'))
+        assertTrue("DOVIWithHDR10" in noDvHevcRange.split('|'))
+        assertTrue("DOVIWithHLG" in noDvHevcRange.split('|'))
+        assertTrue("DOVIWithSDR" in noDvHevcRange.split('|'))
 
         val subtitleFormats = profile["SubtitleProfiles"]!!.jsonArray
             .map { it.jsonObject["Format"]!!.jsonPrimitive.content }

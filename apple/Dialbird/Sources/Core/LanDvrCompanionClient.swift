@@ -220,7 +220,14 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
     private let lock = NSLock()
     private var pairedServer: CompanionServerRecord?
     private var loopbackProxy: CompanionLoopbackStreamProxy?
-    private var apiSessions: [ApiSessionKey: URLSession] = [:]
+    // A borrower holds this object through data(for:), including the gap before task creation.
+    private final class ApiSessionLease: @unchecked Sendable {
+        let session: URLSession
+        init(_ session: URLSession) { self.session = session }
+        deinit { session.finishTasksAndInvalidate() }
+    }
+
+    private var apiSessions: [ApiSessionKey: ApiSessionLease] = [:]
     private var mutationRestrictedProvider: (() -> Bool)?
     private var onPairingChanged: (() -> Void)?
 
@@ -233,10 +240,10 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         let sessions = Array(apiSessions.values)
         apiSessions.removeAll()
         lock.unlock()
-        sessions.forEach { $0.invalidateAndCancel() }
+        withExtendedLifetime(sessions) {}
     }
 
-    private func pooledApiSession(for server: CompanionServerRecord, resourceTimeout: TimeInterval?) -> URLSession {
+    private func pooledApiSession(for server: CompanionServerRecord, resourceTimeout: TimeInterval?) -> ApiSessionLease {
         let key = ApiSessionKey(
             host: server.host.lowercased(),
             port: server.port,
@@ -248,7 +255,7 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
             lock.unlock()
             return existing
         }
-        var evicted: URLSession?
+        var evicted: ApiSessionLease?
         if apiSessions.count >= Self.maxCachedApiSessions, let firstKey = apiSessions.keys.first {
             evicted = apiSessions.removeValue(forKey: firstKey)
         }
@@ -264,10 +271,10 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         configuration.httpAdditionalHeaders = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         if let resourceTimeout { configuration.timeoutIntervalForResource = resourceTimeout }
-        let created = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        let created = ApiSessionLease(URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil))
         apiSessions[key] = created
         lock.unlock()
-        evicted?.invalidateAndCancel()
+        withExtendedLifetime(evicted) {}
         return created
     }
 
@@ -747,7 +754,9 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
               let url = URL(string: "https://\(urlHost):\(server.port)\(path)") else {
             throw NSError(domain: "LanCompanion", code: -2)
         }
-        let session = pooledApiSession(for: server, resourceTimeout: resourceTimeout)
+        let lease = pooledApiSession(for: server, resourceTimeout: resourceTimeout)
+        defer { withExtendedLifetime(lease) {} }
+        let session = lease.session
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.httpMethod = method
         req.setValue("Bearer \(server.bearerToken)", forHTTPHeaderField: "Authorization")

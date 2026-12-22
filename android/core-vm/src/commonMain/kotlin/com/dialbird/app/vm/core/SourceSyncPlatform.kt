@@ -27,6 +27,7 @@ interface SuspendStartupCatalogWriter {
 
 interface SourceSyncPlatform {
     fun cancelReminderAlarm(reminderId: String)
+    fun cancelRecordingAlarm(recordingId: String) = Unit
     fun clearVodReplayCache()
     fun clearStartupCache()
     fun saveStartupCacheWithStats(snapshot: StartupCatalogSnapshot): Pair<Boolean, StartupCacheStats>

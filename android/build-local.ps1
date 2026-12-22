@@ -1,5 +1,7 @@
 ﻿param(
     [switch]$SkipTests,
+    [switch]$SkipReleaseLaunch,
+    [string]$ReleaseDevice = $env:ANDROID_SERIAL,
     [switch]$SkipCiGuards,
     [switch]$Clean
 )
@@ -24,6 +26,33 @@ function Invoke-NativeChecked {
 
 $AndroidDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoDir = Split-Path -Parent $AndroidDir
+function Get-CleanReleaseCommit {
+    $dirty = Invoke-NativeChecked { git -C $RepoDir status --porcelain --untracked-files=normal } "Cannot verify release tree"
+    if ($dirty) { throw "Refusing to publish from a dirty working tree. Commit or set aside outstanding changes first." }
+    return (Invoke-NativeChecked { git -C $RepoDir rev-parse --verify HEAD } "Cannot resolve release commit")
+}
+
+function Test-StagedApkLaunch([string]$Apk) {
+    $adb = Join-Path $SdkRoot "platform-tools\adb.exe"
+    # Prefer a test emulator. A physical test device must be explicitly selected.
+    $target = @("-e")
+    if ($ReleaseDevice) { $target = @("-s", $ReleaseDevice) }
+    $null = Invoke-NativeChecked { & $adb @target get-state } "Select a test device with -ReleaseDevice, start an emulator, or explicitly pass -SkipReleaseLaunch"
+    $null = Invoke-NativeChecked { & $adb @target logcat -c } "Unable to reset the test device log"
+    $installed = Invoke-NativeChecked { & $adb @target install -r $Apk } "Signed release APK install failed"
+    if (-not ($installed -match "^Success")) { throw "Signed release APK install was not confirmed" }
+    $started = Invoke-NativeChecked { & $adb @target shell am start -S -W -n com.dialbird.app/com.dialbird.app.MainActivity } "Release launch failed"
+    if (-not ($started -match "^Status:\s*ok")) { throw "Release activity failed to start" }
+    Start-Sleep -Seconds 5
+    $running = Invoke-NativeChecked { & $adb @target shell pidof com.dialbird.app } "Release process exited during launch"
+    if (-not $running) { throw "Release process exited during launch" }
+    $events = Invoke-NativeChecked { & $adb @target logcat -d -v brief } "Unable to verify release launch"
+    if ($events -match "FATAL EXCEPTION|java\.lang\.VerifyError|Fatal signal \d+|ANR in com\.dialbird\.app") {
+        throw "Crash, hang or verification failure while testing the staged release APK"
+    }
+}
+
+$releaseCommit = Get-CleanReleaseCommit
 $DistDir = Join-Path $RepoDir "dist"
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
@@ -201,7 +230,14 @@ foreach ($staleDir in @(
     }
 }
 # Personal Gradle properties must not turn standard releases into Fire previews or seeded builds.
+$releaseVersion = (Select-String -LiteralPath (Join-Path $AndroidDir "gradle.properties") -Pattern '^dialbirdVersionName=(\S+)$').Matches.Groups[1].Value
+$sourceName = "Dialbird-$releaseVersion-android-lgpl-sources.zip"
+$sourceArchive = Join-Path $AndroidDir ".gradle\lgpl\$sourceName"
+$offerAssets = Join-Path $AndroidDir ".gradle\lgpl\assets"
+$sourceBuilder = Join-Path $AndroidDir "scripts\android_lgpl_sources.py"
+Invoke-NativeChecked { & $PythonExe -B $sourceBuilder --build $offerAssets $sourceArchive } "Failed to build Android LGPL corresponding source" | Write-Host
 $StandardReleaseFlags = @(
+    "-PdialbirdReleaseSourceOffer=true",
     "-PdialbirdApi28Preview=false",
     "-PdialbirdCustomSeedFile=",
     "-PdialbirdAllowCustomSeedApk=false"
@@ -595,6 +631,13 @@ try {
     }
 
     Write-Host "[4/4] Verifying staged release archives before publishing to $DistDir..."
+    $stagedFiles += Stage-VerifiedArtifact -SourcePath $sourceArchive -TargetFileName $sourceName
+    if ($SkipReleaseLaunch) {
+        Write-Warning "Skipping signed release APK launch verification by explicit request."
+    } else {
+        Test-StagedApkLaunch -Apk (Join-Path $StageDir "dialbird-release.apk")
+    }
+    if ((Get-CleanReleaseCommit) -ne $releaseCommit) { throw "Release commit changed during build" }
     Publish-VerifiedRelease -Artifacts $stagedFiles -PythonExe $PythonExe
 } finally {
     if (Test-Path -LiteralPath $StageDir) {

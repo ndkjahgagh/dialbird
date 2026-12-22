@@ -1,6 +1,11 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.config.PreferencesStore
+import com.dialbird.app.data.config.UxPreferencesStore
+import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
+import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.FavoriteChannelEntity
 import com.dialbird.app.data.db.RecentChannelEntity
@@ -15,6 +20,39 @@ import kotlinx.serialization.json.Json
  * (`P1-45`, `P3-1`, `P3-2`).
  */
 internal object ChannelIdRemapper {
+    fun preferenceChannelIds(prefs: PreferencesStore, profiles: Set<String>): Set<String> = buildSet {
+        UxPreferencesStore.readFollowedProgrammes(prefs).mapNotNullTo(this) { it.channelId }
+        for (profile in profiles) {
+            val links = ChannelGrouping.read(prefs, profile).toLinksMap()
+            addAll(links.keys)
+            addAll(links.values)
+        }
+    }
+
+    fun remapPreferences(prefs: PreferencesStore, profiles: Set<String>, mapping: Map<String, String>, nowMs: Long) {
+        if (mapping.isEmpty()) return
+        UxPreferencesStore.remapFollowedChannels(prefs, mapping, nowMs)
+        for (profile in profiles) {
+            val links = ChannelGrouping.read(prefs, profile).toLinksMap()
+            if (links.none { it.key in mapping || it.value in mapping }) continue
+            // Resolve chains from the original snapshot, preferring an unchanged link on collision.
+            val moved = linkedMapOf<String, String>()
+            for ((child, root) in links.entries.sortedBy { it.key in mapping }) {
+                val target = mapping[child] ?: child
+                val primary = mapping[root] ?: root
+                if (target == primary && child != root) continue
+                if (target !in moved) moved[target] = primary
+            }
+            val valid = moved.filter { (child, root) -> child == root || root !in moved }
+            ChannelGrouping.fromLinksOrNull(valid)?.save(prefs, profile)
+        }
+    }
+
+    data class Effects(
+        val mapping: Map<String, String> = emptyMap(),
+        val reminderChanges: Map<String, ReminderEntity> = emptyMap(),
+    )
+
     suspend fun collectUserReferencedIds(db: DialbirdDatabase): Set<String> {
         val ids = HashSet<String>()
         ids.addAll(db.favoriteDao().getAllIdsAcrossProfiles())
@@ -39,8 +77,9 @@ internal object ChannelIdRemapper {
         db: DialbirdDatabase,
         sourceId: String,
         seenIds: Set<String>,
+        preferenceIds: Set<String> = emptySet(),
     ): Map<String, String> {
-        val refIds = collectUserReferencedIds(db)
+        val refIds = collectUserReferencedIds(db) + preferenceIds
         if (refIds.isEmpty()) return emptyMap()
         val oldRows = refIds.chunked(500)
             .flatMap { chunk -> db.channelDao().getByIds(chunk) }
@@ -60,9 +99,12 @@ internal object ChannelIdRemapper {
         sourceId: String,
         seenIds: Set<String>,
         newIdByTvgLower: Map<String, String>,
-        newIdByNum: Map<Int, String?>,
+        // HDHomeRun's integer number drops the subchannel and must never be used alone.
+        newIdByNum: Map<Int, String?> = emptyMap(),
+        dispatcharrTitles: Map<String, String>? = null,
+        preferenceIds: Set<String> = emptySet(),
     ): Map<String, String> {
-        val refIds = collectUserReferencedIds(db)
+        val refIds = collectUserReferencedIds(db) + preferenceIds
         if (refIds.isEmpty()) return emptyMap()
         val oldRows = refIds.chunked(500)
             .flatMap { chunk -> db.channelDao().getByIds(chunk) }
@@ -71,6 +113,11 @@ internal object ChannelIdRemapper {
             for (old in oldRows) {
                 val candidateNewId = newIdByTvgLower[old.tvgIdLower]
                     ?: old.channelNumber?.let { newIdByNum[it] }
+                if (dispatcharrTitles != null) {
+                    val title = dispatcharrTitles[candidateNewId] ?: continue
+                    val normalized = SmartChannelMapper.normalizeProviderText(old.title)
+                    if (normalized.isBlank() || !normalized.equals(SmartChannelMapper.normalizeProviderText(title), ignoreCase = true)) continue
+                }
                 if (candidateNewId != null && candidateNewId in seenIds && candidateNewId != old.channelId) {
                     put(old.channelId, candidateNewId)
                 }
@@ -78,8 +125,8 @@ internal object ChannelIdRemapper {
         }
     }
 
-    suspend fun remapChannelIdsLocked(db: DialbirdDatabase, oldToNew: Map<String, String>) {
-        if (oldToNew.isEmpty()) return
+    suspend fun remapChannelIdsLocked(db: DialbirdDatabase, oldToNew: Map<String, String>): Effects {
+        if (oldToNew.isEmpty()) return Effects()
 
         val favs = db.favoriteDao().getAllAcrossProfiles()
         val favRemapped = favs.filter { it.channelId in oldToNew && oldToNew.getValue(it.channelId) != it.channelId }
@@ -165,18 +212,44 @@ internal object ChannelIdRemapper {
             db.channelPrefDao().upsertAll(prefsToUpsertById.values.toList())
         }
 
-        val remUpdates = db.reminderDao().getAll().mapNotNull { rem ->
+        val reminders = db.reminderDao()
+        val changes = mutableMapOf<String, ReminderEntity>()
+        val remUpdates = reminders.getAll().mapNotNull { rem ->
             val nextId = oldToNew[rem.channelId] ?: return@mapNotNull null
-            rem.copy(channelId = nextId)
+            val start = rem.reminderId.substringAfterLast('_')
+            val suffix = "_${rem.channelId}_$start"
+            val id = if (rem.reminderId.startsWith("follow_") && start.toLongOrNull() != null &&
+                rem.reminderId.endsWith(suffix)
+            ) rem.reminderId.removeSuffix(suffix) + "_${nextId}_$start" else rem.reminderId
+            val updated = rem.copy(reminderId = id, channelId = nextId)
+            if (id != rem.reminderId) {
+                reminders.deleteById(rem.reminderId)
+                changes[rem.reminderId] = updated
+            }
+            updated
         }
-        if (remUpdates.isNotEmpty()) db.reminderDao().upsertAll(remUpdates)
+        // Delete every source before assigning destinations, including cyclic channel remaps.
+        for (updated in remUpdates.sortedBy { it.fired }) {
+            if (updated.fired || reminders.getById(updated.reminderId)?.fired != true) reminders.upsert(updated)
+        }
+        for ((key, row) in changes.toMap()) changes[key] = reminders.getById(row.reminderId) ?: row
 
-        val progUpdates = db.playbackProgressDao().getAllWithChannelId().mapNotNull { prog ->
+        val progress = db.playbackProgressDao()
+        val progUpdates = progress.getAllWithChannelId().mapNotNull { prog ->
             val chId = prog.channelId ?: return@mapNotNull null
             val nextId = oldToNew[chId] ?: return@mapNotNull null
-            prog.copy(channelId = nextId)
+            if (prog.itemType != "catchup" || !prog.itemId.startsWith("$chId:")) {
+                return@mapNotNull prog.copy(channelId = nextId)
+            }
+            val id = nextId + prog.itemId.removePrefix(chId)
+            val key = PlaybackProgressEntity.buildKey(prog.itemType, id)
+            if (key != prog.itemKey) progress.deleteByKey(prog.itemKey, prog.profileId)
+            prog.copy(channelId = nextId, itemId = id, itemKey = key)
         }
-        if (progUpdates.isNotEmpty()) db.playbackProgressDao().upsertAll(progUpdates)
+        for (row in progUpdates) {
+            val current = progress.getByKey(row.itemKey, row.profileId)
+            if (current == null || row.updatedAtEpochMs >= current.updatedAtEpochMs) progress.upsert(row)
+        }
 
         val ruleUpdates = db.autoDvrRuleDao().getAll().mapNotNull { rule ->
             val chId = rule.channelId ?: return@mapNotNull null
@@ -215,5 +288,6 @@ internal object ChannelIdRemapper {
                 }
             }
         }
+        return Effects(oldToNew, changes)
     }
 }

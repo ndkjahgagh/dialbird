@@ -420,6 +420,7 @@
     <string name="guide_ctx_no_epg_matches">لا توجد قنوات EPG مفهرسة مطابقة. جرّب عبارة أخرى أو استخدم tvg-id يدوي.</string>
     <string name="guide_ctx_showing_epg_matches">عرض %1$d من %2$d نتيجة — حدّد بحثك لتضييق النتائج.</string>
     <string name="guide_ctx_custom_tvgid_label">معرّف EPG tvg-id مخصص</string>
+    <string name="guide_ctx_apply_suggested_epg">استخدام الدليل المقترح %1$s</string>
     <string name="guide_ctx_apply_epg_id">تطبيق معرّف EPG</string>
 
     <!-- Browse Screens (Favorites & All Channels) -->
@@ -885,7 +886,7 @@
     <string name="settings_hidden_channels_subtitle">استعادة أي قناة تم إخفاؤها سابقًا من دليل التلفزيون أو قائمة القنوات.</string>
     <string name="settings_restore_channel">استعادة %1$s</string>
     <string name="settings_delete_source_title">حذف مصدر IPTV؟</string>
-    <string name="settings_delete_source_body">هل تريد إزالة "%1$s" وقنواته المتزامنة وبيانات دليله وبيانات الاعتماد المحفوظة من هذا الجهاز؟</string>
+    <string name="settings_delete_source_body">هل تريد إزالة "%1$s" وقنواته المتزامنة وبيانات دليله وبيانات الاعتماد المحفوظة من هذا الجهاز؟ سيتم إلغاء التسجيلات المجدولة لهذا المصدر.</string>
     <string name="settings_delete_source_confirm">حذف المصدر</string>
 
     <!-- Settings: Backup & Restore -->
@@ -1365,6 +1366,7 @@
     <string name="err_sync_select_doc_again">حدد مستند قائمة التشغيل مجددًا لمنح إذن القراءة</string>
     <string name="err_sync_playlist_doc_unavailable">مستند قائمة التشغيل غير متاح</string>
     <string name="err_sync_empty_playlist">استجابة قائمة تشغيل فارغة</string>
+    <string name="err_sync_ambiguous_saved_channels">تعذّرت مطابقة بعض القنوات المحفوظة. راجع المفضلة وروابط القنوات.</string>
     <string name="err_sync_invalid_playlist">قائمة تشغيل غير صالحة. تم الاحتفاظ بالكتالوج الحالي.</string>
     <string name="err_sync_no_live_channels">لا توجد قنوات مباشرة في هذا المصدر.</string>
     <string name="err_sync_empty_xmltv_response">استجابة XMLTV فارغة</string>
@@ -1451,7 +1453,14 @@
     <string name="settings_dvr_ad_skip_subtitle">اكتشاف إشارات الفواصل الإعلانية SCTE-35 أثناء تسجيل بثوث MPEG-TS</string>
     <string name="settings_dvr_ad_skip_title">تخطي الإعلانات في DVR</string>
     <string name="source_default_name_hdhomerun">موالف HDHomeRun OTA</string>
-    <string name="source_groups_badge_active">%1$d مجموعات</string>
+    <plurals name="source_groups_badge_active">
+        <item quantity="zero">%1$d مجموعة</item>
+        <item quantity="one">%1$d مجموعة</item>
+        <item quantity="two">%1$d مجموعتان</item>
+        <item quantity="few">%1$d مجموعات</item>
+        <item quantity="many">%1$d مجموعة</item>
+        <item quantity="other">%1$d مجموعة</item>
+    </plurals>
     <string name="source_groups_dialog_all_subtitle">سيتم استيراد جميع مجموعات القنوات.</string>
     <string name="source_groups_choose_hint">اختر المجموعات المراد استيرادها أو اختر استيراد الكل.</string>
     <string name="source_groups_limit">يمكنك تحديد ما يصل إلى %1$d مجموعة. حدّدت %2$d.</string>
@@ -2049,10 +2058,10 @@
     <string name="vod_tmdb_rating_badge">TMDB ★ %1$s</string>
     <string name="vod_cast_label">طاقم التمثيل</string>
     <string name="vod_director_label">الإخراج</string>
-    <string name="vod_person_filter_active">تصفية حسب الاسم: %1$s</string>
+    <string name="vod_person_filter_active">العناوين المفهرسة التي يظهر فيها %1$s</string>
     <!-- v3.3.0 Settings: Engine Default, TMDB Key & Self-Hosted Sync -->
     <string name="settings_engine_default_title">محرك التشغيل الافتراضي</string>
-    <string name="settings_engine_default_subtitle">اختر تلقائي أو أساسي (Media3 / أصلي) أو التوافق (libmpv / بديل) كخيار افتراضي.</string>
+    <string name="settings_engine_default_subtitle">اختر المشغّل الافتراضي. يستخدم Android مشغّل Media3 للبث الذي يتطلب رؤوس مصادقة حتى في وضع التوافق (libmpv).</string>
     <string name="settings_tmdb_title">بيانات TMDB الوصفية (اختياري)</string>
     <string name="settings_tmdb_subtitle">اختياري: أدخل رمز قراءة TMDB الخاص بك لجلب التقييمات والملخصات وطاقم العمل. لا يتم إجراء أي طلبات دون الرمز.</string>
     <string name="settings_tmdb_token_label">رمز قراءة API لـ TMDB</string>
@@ -2249,7 +2258,7 @@
     <string name="settings_watched_threshold_title">حد اكتمال المشاهدة</string>
     <string name="settings_watched_threshold_subtitle">نسبة المشاهدة قبل وضع علامة مكتمل تلقائياً</string>
     <string name="settings_doh_title">DNS-over-HTTPS العام (DoH)</string>
-    <string name="settings_doh_subtitle">تشفير استعلامات المضيفين العامين مع تجاوز الشبكة المحلية وPlex وخوادم NAS المحلية</string>
+    <string name="settings_doh_subtitle">تشفير استعلامات DNS العامة. تستخدم الشبكة المحلية وPlex وNAS المحلي ومشغّل libmpv نظام DNS الخاص بالجهاز.</string>
     <string name="settings_doh_provider_label">مزود DoH</string>
     <string name="settings_speed_test_title">اختبار سرعة الشبكة وتشخيص 30 ثانية</string>
     <string name="settings_speed_test_run">تشغيل اختبار السرعة</string>
@@ -2488,4 +2497,14 @@
     <string name="settings_schedule_start_time">وقت البدء</string>
     <string name="settings_schedule_end_time">وقت الانتهاء</string>
     <string name="settings_schedule_equal_time_hint">لا يمكن أن يكون وقت البدء ووقت الانتهاء متطابقين.</string>
+    <string name="vod_download_wifi">اتصل بشبكة Wi-Fi للتنزيل.</string>
+    <string name="vod_download_quota">تم بلوغ حد التخزين دون اتصال.</string>
+    <string name="vod_download_storage">لا توجد مساحة كافية للتنزيل.</string>
+    <string name="recordings_seek_unavailable">مدة الجزء غير متاحة بعد.</string>
+    <string name="profiles_kids_locked_no_pin_body">يمكن لأي شخص فتح الإعدادات حتى يضبط أحد الوالدين رمزًا في الرقابة الأبوية.</string>
+    <string name="recordings_programme_ended">انتهى هذا البرنامج.</string>
+    <string name="favorites_hidden_count">مخفية لعدم توفرها · %1$d</string>
+    <string name="pin_digits_entered">عدد الأرقام المدخلة · %1$d</string>
+    <string name="source_allow_private_lan_playlist">السماح لقائمة التشغيل هذه بالوصول إلى الأجهزة على شبكتي المحلية</string>
+    <string name="user_sync_restart_required">اكتملت المزامنة. أعد تشغيل Dialbird لتطبيق جميع التغييرات.</string>
 </resources>

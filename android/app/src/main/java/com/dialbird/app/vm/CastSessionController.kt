@@ -74,7 +74,7 @@ interface CastHost {
         plexStopped: Boolean = false,
         plexPaused: Boolean = false,
     ) = persistCastNonLiveProgress(markCompleted, overridePosMs, overrideDurMs, includeJellyfin)
-    fun isTargetAllowedByHost(target: ActivePlaybackTarget?, rules: ParentRules): Boolean? = null
+    fun isTargetAllowedByHost(target: ActivePlaybackTarget, rules: ParentRules): Boolean
     fun stopActiveJellyfinSessionIfNeeded(target: ActivePlaybackTarget?, posMs: Long? = null, isPaused: Boolean = true)
     fun resumeSinglePlayerIfPaused()
     /** `_sleepTimerEndsAtMs.value = null` then `sleepTimerJob?.cancel()`. */
@@ -520,7 +520,7 @@ class CastSessionController(
             return
         }
         pendingResumedCastRef = null
-        if (!(host.isTargetAllowedByHost(resolved, st.parent) ?: isTargetAllowedByRules(resolved, st.parent))) {
+        if (!isTargetAllowedByRules(resolved, st.parent)) {
             disconnectCast()
             return
         }
@@ -617,6 +617,11 @@ class CastSessionController(
                     pending != null -> {
                         host.requestCastForTarget(pending, startPositionMs = pendingStart)
                     }
+                    isResume && !host.hasSlot0() -> {
+                        // Receiver is idle and no local player can be handed off.
+                        prefs.clearLastCastRef()
+                        if (ui.value.singlePlayer.isSinglePlayerOpen) playback.closeSinglePlayer()
+                    }
                     currentLocal != null && ui.value.singlePlayer.isSinglePlayerOpen -> {
                         val rawPosMs = playback.slot0PositionMs()?.takeIf { it > 0L } ?: 0L
                         // M55: Always pass title time to requestCastForTarget for multi-part Plex titles.
@@ -696,14 +701,7 @@ class CastSessionController(
                     plexPaused = false,
                 )
                 if (!host.advanceCastToNextPlexPart(plexTarget, nextTitleStartMs = span.endMs)) {
-                    teardownRemotePlayback(
-                        target = curTarget,
-                        markCompleted = false,
-                        overridePosMs = span.durationMs,
-                        overrideDurMs = span.durationMs,
-                        plexStopped = true,
-                        alwaysPersistAndRelease = true,
-                    )
+                    onPlexPartAdvanceFailed(plexTarget)
                 }
             } else {
                 val castProg = castController.progress.value
@@ -749,7 +747,7 @@ class CastSessionController(
         }
         val target = pendingCastTarget
         val startPos = pendingCastStartPosMs
-        if (target != null && !(host.isTargetAllowedByHost(target, ui.value.parent) ?: isTargetAllowedByRules(target, ui.value.parent))) {
+        if (target != null && !isTargetAllowedByRules(target, ui.value.parent)) {
             cancelCastCredentialWarning()
             host.selectSection(NavSection.SETTINGS)
             return
@@ -925,40 +923,20 @@ class CastSessionController(
         toasts.showToast(strings.str(VmStringKey.CAST_PAUSED_FOR_RECORDING))
     }
 
-    fun isTargetAllowedByRules(target: ActivePlaybackTarget?, rules: ParentRules): Boolean {
-        val st = ui.value
-        val profile = st.activeProfile
-        val effRules = ParentalGate.effectiveRules(rules, profile)
-        val chPrefs = st.channelPrefs
-        return when (target) {
-            is ActivePlaybackTarget.LiveChannel ->
-                host.allowsChannelWithPrefs(target.channel, effRules, chPrefs) &&
-                    ProfileController.allowsChannel(target.channel, profile, chPrefs[target.channel.channelId]?.customGroup,
-                        st.sources.firstOrNull { it.id == target.channel.sourceId }?.sourceType)
-            is ActivePlaybackTarget.CatchupProgram ->
-                !(effRules.restricted && effRules.lockReplays) &&
-                    host.allowsChannelWithPrefs(target.channel, effRules, chPrefs) &&
-                    ProfileController.allowsChannel(target.channel, profile, chPrefs[target.channel.channelId]?.customGroup,
-                        st.sources.firstOrNull { it.id == target.channel.sourceId }?.sourceType)
-            is ActivePlaybackTarget.ReplayVod ->
-                !(effRules.restricted && effRules.lockReplays) &&
-                    ParentalGate.allowsVodCategory(target.replay.categoryName, effRules) &&
-                    ProfileController.allowsVodCategory(target.replay.categoryName, profile)
-            is ActivePlaybackTarget.IptvVodItem ->
-                !(effRules.restricted && effRules.lockReplays) &&
-                    ParentalGate.allowsVodCategory(target.item.categoryName, effRules, contentRating = target.item.rating) &&
-                    ProfileController.allowsVodCategory(target.item.categoryName, profile)
-            is ActivePlaybackTarget.JellyfinItemTarget ->
-                !(effRules.restricted && effRules.lockReplays) &&
-                    ParentalGate.allowsVodCategory(target.item.libraryViewName, effRules, contentRating = target.item.officialRating) &&
-                    ProfileController.allowsVodCategory(target.item.libraryViewName, profile)
-            is ActivePlaybackTarget.PlexItemTarget ->
-                !st.plex.homeSessionLocked &&
-                    !(effRules.restricted && effRules.lockReplays) &&
-                    ParentalGate.allowsVodCategory(target.item.librarySectionTitle, effRules, contentRating = target.item.contentRating) &&
-                    ProfileController.allowsVodCategory(target.item.librarySectionTitle, profile)
-            null -> !effRules.restricted
-        }
+    fun isTargetAllowedByRules(target: ActivePlaybackTarget?, rules: ParentRules): Boolean =
+        if (target == null) !ParentalGate.effectiveRules(rules, ui.value.activeProfile).restricted
+        else host.isTargetAllowedByHost(target, rules)
+
+    fun onPlexPartAdvanceFailed(target: ActivePlaybackTarget.PlexItemTarget) {
+        if (activeCastTarget !== target) return
+        val span = target.plan.partSpan ?: return
+        teardownRemotePlayback(
+            target = target,
+            overridePosMs = span.durationMs,
+            overrideDurMs = span.durationMs,
+            plexStopped = true,
+            alwaysPersistAndRelease = true,
+        )
     }
 
     /** The cast half of the VM's onCleared: release the capacity lease, then the Cast SDK. */

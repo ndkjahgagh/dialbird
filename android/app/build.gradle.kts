@@ -202,6 +202,9 @@ android {
 
     sourceSets {
         getByName("androidTest").assets.directories.add("../core-data/schemas")
+        if (providers.gradleProperty("dialbirdReleaseSourceOffer").orNull == "true") {
+            getByName("release").assets.directories.add(rootProject.file(".gradle/lgpl/assets").absolutePath)
+        }
         if (customSeedFilePath.isNotEmpty()) {
             getByName("main").assets.directories.add(customSeedAssetsDir.get().asFile.absolutePath)
         }

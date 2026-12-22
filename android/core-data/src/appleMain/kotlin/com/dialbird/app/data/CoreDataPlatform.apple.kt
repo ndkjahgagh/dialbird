@@ -120,3 +120,5 @@ internal actual fun platformFormatSportsDateTime(
     val date = NSDate.dateWithTimeIntervalSince1970(epochMs.toDouble() / 1000.0)
     return formatter.stringFromDate(date)
 }
+
+internal actual val appleHlsTranscoding: Boolean = true

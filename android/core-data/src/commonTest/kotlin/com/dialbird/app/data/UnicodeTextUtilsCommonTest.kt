@@ -48,7 +48,18 @@ class UnicodeTextUtilsCommonTest {
             callSign = "",
             network = "",
         )
-        assertTrue(arKey.isNotEmpty())
+        val (otherKey, _) = SmartChannelMapper.canonicalChannelIdentity(
+            channelId = "ch-2",
+            title = "الجزيرة HD",
+            rawGroup = "Arabic",
+            bucket = "International",
+            visibility = "visible",
+            callSign = "",
+            network = "",
+        )
+        assertTrue(arKey.startsWith("lin:"))
+        assertTrue("العربية" in arKey)
+        assertTrue(arKey != otherKey)
     }
 
     @Test

@@ -348,6 +348,7 @@ class IptvVodController(
         debounceMs: Long = 0L,
     ) {
         launchVodRequest {
+            ui.update { it.copy(iptvVod = it.iptvVod.copy(isLoadingCategories = false)) }
             if (debounceMs > 0L) {
                 delay(debounceMs)
             }
@@ -427,7 +428,7 @@ class IptvVodController(
         ) return detail.categoryName
         if (vod.selectedSourceId != null && vod.selectedSourceId != item.sourceId) return ""
         val category = vod.categories.firstOrNull { it.kind == item.kind && it.id == item.categoryId }
-            ?: vod.categories.firstOrNull { it.kind == item.kind && it.id == vod.selectedCategoryId }
+            ?: vod.categories.firstOrNull { item.categoryId.isBlank() && it.kind == item.kind && it.id == vod.selectedCategoryId }
         return category?.name.orEmpty()
     }
 
@@ -442,6 +443,9 @@ class IptvVodController(
                     val secrets = secretStore.getSecrets(sourceId)
                     SyncRequests.run {
                         val query = if (source.sourceType == "STALKER") title else ""
+                        if (source.sourceType == "XTREAM") {
+                            return@run repo.findXtreamItem(source, secrets, kind, itemId, initial.defaultUserAgent)
+                        }
                         repo.getItemsAsync(source, secrets, kind, "*", "", searchQuery = query,
                             globalDefaultUserAgent = initial.defaultUserAgent).items.singleOrNull {
                             it.sourceId == sourceId && it.kind == kind && (it.id == itemId || it.providerItemId == itemId)
@@ -470,12 +474,12 @@ class IptvVodController(
         val normalizedItem = if (item.categoryName == effectiveCategory) item else item.copy(categoryName = effectiveCategory)
         val source = st.vodCapableSources.firstOrNull { it.id == item.sourceId } ?: return
         ui.update { cur ->
-            cur.copy(iptvVod = cur.iptvVod.copy(selectedDetail = VodDetailInfo(item = normalizedItem), isLoadingDetail = true))
+            cur.copy(iptvVod = cur.iptvVod.copy(selectedDetail = VodDetailInfo(item = normalizedItem), isLoadingDetail = true, errorMessage = null))
         }
         val repo = getOrCreateIptvVodRepo()
         launchVodRequest(detail = true) {
             val defaultUa = ui.value.defaultUserAgent
-            val detail = withContext(ioDispatcher) {
+            val fetched = withContext(ioDispatcher) {
                 try {
                     val secrets = secretStore.getSecrets(source.id)
                     SyncRequests.run {
@@ -484,9 +488,10 @@ class IptvVodController(
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    VodDetailInfo(item = normalizedItem)
+                    null
                 }
             }
+            val detail = fetched ?: VodDetailInfo(item = normalizedItem)
             val finalCategory = detail.item.categoryName.ifBlank { effectiveCategory }
             val normalizedDetail = if (detail.item.categoryName == finalCategory) {
                 detail
@@ -513,7 +518,11 @@ class IptvVodController(
             }
             ui.update { cur ->
                 if (cur.iptvVod.selectedDetail?.item?.id == item.id) {
-                    cur.copy(iptvVod = cur.iptvVod.copy(selectedDetail = normalizedDetail, isLoadingDetail = false))
+                    cur.copy(iptvVod = cur.iptvVod.copy(
+                        selectedDetail = normalizedDetail,
+                        isLoadingDetail = false,
+                        errorMessage = if (fetched == null) strings.str(VmStringKey.VOD_ERR_LOAD_FAILED) else null,
+                    ))
                 } else {
                     cur
                 }

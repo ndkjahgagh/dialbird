@@ -42,7 +42,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
     internal const val MAX_DECOMPRESSED_BYTES = 2L * 1024L * 1024L * 1024L
     internal const val MAX_KEPT_PROGRAMMES_PER_FEED = 3_000_000
     private const val MAX_CATEGORY_CHARS = 128
-    private val DATE_RE = Regex("""^(\d{12,14})(?:\s*([+-]\d{2}:?\d{2}|Z))?$""", RegexOption.IGNORE_CASE)
+    private val DATE_RE = Regex("""^(\d{12,14})(?:\s*([+-]\d{2}:?\d{2}|Z|UTC|GMT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|CET|CEST|BST))?$""", RegexOption.IGNORE_CASE)
     private val ONSCREEN_SE_RE = Regex("""\bS\s*(\d{1,3})\s*E\s*(\d{1,4})\b""", RegexOption.IGNORE_CASE)
     private val ONSCREEN_X_RE = Regex("""\b(\d{1,3})\s*[xX]\s*(\d{1,4})\b""")
     private val PROGRAMME_TEXT_TAGS = setOf("title", "sub-title", "desc", "category", "episode-num", "date", "value")
@@ -175,6 +175,9 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         private val pendingBatches = ArrayDeque<List<EpgProgramEntity>>()
         private val batch = ArrayList<EpgProgramEntity>(batchSize)
         private var kept = 0
+        private var invalidStarts = 0
+        private var validStarts = 0
+        private val openRows = LinkedHashMap<String, EpgProgramEntity>()
         private var skipped = 0
         private var parsedRaw = 0
         private var unmatchedChannel = 0
@@ -208,6 +211,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         private var curIsPremiere = false
         private var curContentRating = ""
         private var curRatingPriority = -1
+        private var inStarRatingTag = false
         private var inRatingTag = false
         private var curRatingSystem = ""
         private val curRatingValue = StringBuilder()
@@ -274,7 +278,19 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                 if (kept >= MAX_KEPT_PROGRAMMES_PER_FEED) {
                     throw XmltvLimitExceededException("XMLTV feed exceeded $MAX_KEPT_PROGRAMMES_PER_FEED kept programmes limit")
                 }
-                batch.add(template.copy(tvgIdLower = targetTvg, catchupId = cleanCatchupId))
+                val row = template.copy(tvgIdLower = targetTvg, catchupId = cleanCatchupId)
+                val previous = openRows[targetTvg]
+                if (previous != null && row.startEpochSec > previous.startEpochSec) {
+                    openRows.remove(targetTvg)
+                    emitRow(previous.copy(endEpochSec = minOf(row.startEpochSec, previous.startEpochSec + 86_400)))
+                }
+                if (row.endEpochSec > row.startEpochSec) {
+                    emitRow(row)
+                } else if (targetTvg in openRows || openRows.size >= 8192) {
+                    emitRow(row.copy(endEpochSec = row.startEpochSec + 3600))
+                } else {
+                    openRows[targetTvg] = row
+                }
                 if (cleanCatchupId.isNotEmpty()) {
                     if (catchupIdsByProgramKey.size < 50_000) {
                         catchupIdsByProgramKey[programCatchupKey(canonicalSourceId, targetTvg, template.startEpochSec)] = cleanCatchupId
@@ -287,10 +303,6 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     )
                 }
                 kept++
-                if (batch.size >= batchSize) {
-                    pendingBatches.addLast(ArrayList(batch))
-                    batch.clear()
-                }
             }
         }
 
@@ -347,10 +359,12 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     }
                     val startRaw = parseXmltvTimestampOrNull(attrStart)
                     if (startRaw == null) {
+                        invalidStarts++
                         inWantedProgram = false
                         skipped++
                         return
                     }
+                    validStarts++
                     val rawStop = parseXmltvTimestampOrNull(attrStop)
                     val stopRaw = if (rawStop != null && rawStop > startRaw) rawStop else startRaw + 3600L
                     val startEff = startRaw + offsetSec
@@ -364,7 +378,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     curTargetTvgIds = targets.orEmpty()
                     curPendingChannelId = pendingChannelId
                     curStartSec = startEff
-                    curStopSec = stopEff
+                    curStopSec = if (attrStop.isNullOrBlank()) startEff else stopEff
                     curTitle.setLength(0)
                     curSubTitle.setLength(0)
                     curDesc.setLength(0)
@@ -380,6 +394,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     curContentRating = ""
                     curRatingPriority = -1
                     inRatingTag = false
+                    inStarRatingTag = false
                     curRatingSystem = ""
                     curRatingValue.setLength(0)
                     curDate.setLength(0)
@@ -409,7 +424,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                         activeField = curEpisodeRaw
                     }
                     "icon" -> {
-                        if (curIconUrl.isEmpty()) {
+                        if (!inStarRatingTag && !inRatingTag && curIconUrl.isEmpty()) {
                             val src = attrSrc?.trim().orEmpty()
                             val safeIcon = StreamUrlResolver.sanitizeSourceScopedLogoUrl(src, lanOrigin)
                             if (safeIcon.isNotEmpty() && safeIcon.length <= 512) {
@@ -425,6 +440,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                         curDate.setLength(0)
                         activeField = curDate
                     }
+                    "star-rating" -> inStarRatingTag = true
                     "rating" -> {
                         inRatingTag = true
                         curRatingSystem = attrSystem?.trim().orEmpty()
@@ -545,6 +561,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     curContentRating = ""
                     curRatingPriority = -1
                     inRatingTag = false
+                    inStarRatingTag = false
                     curRatingSystem = ""
                     curRatingValue.setLength(0)
                     curDate.setLength(0)
@@ -552,6 +569,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     activeTag = ""
                     return
                 }
+                if (tagLower == "star-rating") inStarRatingTag = false
                 if (tagLower == "rating" && inRatingTag) {
                     val rawVal = SmartChannelMapper.sanitizeMetadataField(curRatingValue.toString()).take(32)
                     if (rawVal.isNotEmpty()) {
@@ -568,6 +586,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                         }
                     }
                     inRatingTag = false
+                    inStarRatingTag = false
                     curRatingSystem = ""
                     curRatingValue.setLength(0)
                     activeField = null
@@ -608,7 +627,18 @@ object XmltvStreamParser : XmltvStreamParserBase() {
             }
         }
 
+        private fun emitRow(row: EpgProgramEntity) {
+            batch.add(row)
+            if (batch.size >= batchSize) {
+                pendingBatches.addLast(ArrayList(batch))
+                batch.clear()
+            }
+        }
+
         private fun finishAndStats(): XmltvParseStats {
+            if (invalidStarts > 0 && validStarts == 0) throw okio.IOException("Invalid XMLTV programme timestamps")
+            for (row in openRows.values) emitRow(row.copy(endEpochSec = row.startEpochSec + 3600))
+            openRows.clear()
             pendingCatchupIds.clear()
             val orphanedUnmatched = pendingProgrammes.clearAndCount()
             skipped += orphanedUnmatched
@@ -711,7 +741,16 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         val baseUtcSec = (epochDays * 86_400L) + (hour * 3_600L) + (minute * 60L) + second
 
         val tzRaw = m.groupValues[2].trim()
-        if (tzRaw.isEmpty() || tzRaw.equals("Z", ignoreCase = true)) return baseUtcSec
+        when (tzRaw.uppercase()) {
+            "", "Z", "UTC", "GMT" -> return baseUtcSec
+            "EST", "CDT" -> return baseUtcSec + 5 * 3600
+            "CST", "MDT" -> return baseUtcSec + 6 * 3600
+            "MST", "PDT" -> return baseUtcSec + 7 * 3600
+            "PST" -> return baseUtcSec + 8 * 3600
+            "EDT" -> return baseUtcSec + 4 * 3600
+            "BST", "CET" -> return baseUtcSec - 3600
+            "CEST" -> return baseUtcSec - 7200
+        }
         val cleanTz = tzRaw.replace(":", "")
         if (cleanTz.length != 5) return null
         val sign = if (cleanTz[0] == '-') -1 else 1

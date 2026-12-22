@@ -133,6 +133,11 @@ class Scte35TsScanner(
     private var scte35Pids = IntArray(4)
     private var scte35PidCount = 0
     private val markers = ArrayList<AdBreakMarker>()
+    private data class Segment(val startMs: Long, val plannedEndMs: Long?) {
+        fun marker(endMs: Long) = AdBreakMarker(startMs, plannedEndMs?.coerceAtMost(endMs) ?: endMs, AdBreakMarker.SOURCE_SCTE35)
+    }
+    private val segments = mutableMapOf<Pair<Long, Int>, Segment>()
+    private var sawPts = false
     private var activeBreakStartMs: Long? = null
     private var activePlannedEndMs: Long? = null
     private var activeEventId: Long? = null
@@ -233,6 +238,15 @@ class Scte35TsScanner(
 
     fun onDiscontinuity(nowElapsedMs: Long) {
         baseMediaMs = currentMediaTimeMs(nowElapsedMs)
+        // A missing return cue must never carry a commercial across a gap in the recording.
+        activeBreakStartMs?.let { start ->
+            activePlannedEndMs?.let { end -> appendMarker(Segment(start, end).marker(baseMediaMs)) }
+        }
+        activeBreakStartMs = null
+        activePlannedEndMs = null
+        activeEventId = null
+        segments.values.filter { it.plannedEndMs != null }.forEach { appendMarker(it.marker(baseMediaMs)) }
+        segments.clear()
         firstPts90k = NO_PTS
         latestPts90k = NO_PTS
         lastPtsElapsedMs = nowElapsedMs
@@ -310,6 +324,7 @@ class Scte35TsScanner(
                 return baseMediaMs + deltaTicks / 90L
             }
         }
+        if (sawPts) return baseMediaMs
         return maxOf(baseMediaMs, (nowElapsedMs - startElapsedMs).coerceAtLeast(0L))
     }
 
@@ -333,6 +348,7 @@ class Scte35TsScanner(
     fun snapshotMarkers(nowElapsedMs: Long): List<AdBreakMarker> {
         val copy = ArrayList<AdBreakMarker>(markers.size + 1)
         copy.addAll(markers)
+        for (segment in segments.values) copy.add(segment.marker(currentMediaTimeMs(nowElapsedMs)))
         val openStart = activeBreakStartMs
         if (openStart != null) {
             val relNow = currentMediaTimeMs(nowElapsedMs).coerceAtLeast(openStart)
@@ -345,6 +361,8 @@ class Scte35TsScanner(
     }
 
     fun finish(endElapsedMs: Long): List<AdBreakMarker> {
+        for (segment in segments.values) appendMarker(segment.marker(currentMediaTimeMs(endElapsedMs)))
+        segments.clear()
         val openStart = activeBreakStartMs
         if (openStart != null) {
             val relEnd = currentMediaTimeMs(endElapsedMs).coerceAtLeast(openStart)
@@ -412,6 +430,7 @@ class Scte35TsScanner(
                 if ((ptsDtsFlags == 0x80 || ptsDtsFlags == 0xC0) && pesHeaderDataLen >= 5) {
                     val pts = parsePesPts90k(pkt, payloadOffset + 9, ptsDtsFlags)
                     if (pts != NO_PTS) {
+                        sawPts = true
                         val prevLatest = latestPts90k
                         if (firstPts90k == NO_PTS || prevLatest == NO_PTS) {
                             firstPts90k = pts
@@ -586,6 +605,34 @@ class Scte35TsScanner(
         return pts to (cursor + 5)
     }
 
+    internal fun recordSegmentation(eventId: Long, type: Int, cueMs: Long, durationMs: Long?) {
+        when (type) {
+            0x22, 0x30, 0x32, 0x34, 0x36 -> {
+                val key = eventId to type
+                val existing = segments[key]
+                if (existing == null && segments.size >= 64) return
+                segments[key] = Segment(
+                    existing?.startMs ?: cueMs,
+                    existing?.plannedEndMs ?: durationMs?.let { cueMs + it },
+                )
+            }
+            0x23, 0x31, 0x33, 0x35, 0x37 -> {
+                val segment = segments.remove(eventId to (type - 1)) ?: return
+                appendMarker(segment.marker(cueMs))
+                if (type == 0x23) {
+                    val end = segment.plannedEndMs?.coerceAtMost(cueMs) ?: cueMs
+                    val nested = segments.filter { (key, child) ->
+                        key.second != 0x22 && child.startMs in segment.startMs..end
+                    }
+                    for ((key, child) in nested) {
+                        appendMarker(child.marker(end))
+                        segments.remove(key)
+                    }
+                }
+            }
+        }
+    }
+
     private fun cancelActiveBreak(eventId: Long) {
         if (activeBreakStartMs != null && (activeEventId == null || activeEventId == eventId)) {
             activeBreakStartMs = null
@@ -634,9 +681,7 @@ class Scte35TsScanner(
             }
         } else {
             val prevStart = activeBreakStartMs
-            if (prevStart != null && cueTimeMs - prevStart >= 10_000L) {
-                appendMarker(AdBreakMarker(prevStart, cueTimeMs, AdBreakMarker.SOURCE_SCTE35))
-            }
+            if (prevStart != null) appendMarker(Segment(prevStart, activePlannedEndMs).marker(cueTimeMs))
             activeBreakStartMs = null
             activePlannedEndMs = null
             activeEventId = null
@@ -844,7 +889,7 @@ class Scte35TsScanner(
                     (pkt[body + 7].toLong() and 0xFFL)
                 val cancel = (pkt[body + 8].toInt() and 0x80) != 0
                 if (cancel) {
-                    cancelActiveBreak(segEventId)
+                    segments.keys.removeAll { it.first == segEventId }
                 } else if (len >= 12 && body + 10 < nextDesc) {
                     val segFlags = pkt[body + 9].toInt() and 0xFF
                     val programSegFlag = (segFlags and 0x80) != 0
@@ -872,22 +917,7 @@ class Scte35TsScanner(
                         c += 2 + upidLen
                         if (c < nextDesc) {
                             val segTypeId = pkt[c].toInt() and 0xFF
-                            when (segTypeId) {
-                                0x22, 0x30, 0x32, 0x34, 0x36 ->
-                                    recordTransition(
-                                        outOfNetwork = true,
-                                        cueTimeMs = cueTimeMs,
-                                        breakDurationMs = segDurationMs,
-                                        eventId = segEventId,
-                                    )
-                                0x23, 0x31, 0x33, 0x35, 0x37 ->
-                                    recordTransition(
-                                        outOfNetwork = false,
-                                        cueTimeMs = cueTimeMs,
-                                        breakDurationMs = null,
-                                        eventId = segEventId,
-                                    )
-                            }
+                            recordSegmentation(segEventId, segTypeId, cueTimeMs, segDurationMs)
                         }
                     }
                 }

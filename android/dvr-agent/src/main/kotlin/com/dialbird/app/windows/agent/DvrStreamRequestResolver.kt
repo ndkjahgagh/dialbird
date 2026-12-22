@@ -20,6 +20,8 @@ import com.dialbird.app.recording.forSource
 import com.dialbird.app.vm.ExternalProfilePolicy
 import com.dialbird.app.vm.ProfileController
 import java.util.Locale
+import java.text.Normalizer
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
  * Resolves live stream capture requests and ordered backup failover queues for [WindowsDvrExecutor].
@@ -36,36 +38,52 @@ internal class DvrStreamRequestResolver(
         val primary: ResolvedPlaybackRequest,
         val backupProvider: () -> ResolvedPlaybackRequest?,
         val usesLoopback: Boolean,
+        val backupAccepted: () -> Unit = {},
     )
 
-    suspend fun resolveMatchedChannel(rec: Recording, db: DialbirdDatabase): ChannelEntity? {
-        db.channelDao().getById(rec.channelId)?.let { return it }
-        // Opt #2: check indexed canonicalKey in SQL before falling back to full enabled-channel title scan.
+    suspend fun resolveMatchedChannel(
+        rec: Recording,
+        db: DialbirdDatabase,
+        allowed: suspend (ChannelEntity) -> Boolean,
+    ): ChannelEntity? {
+        val dao = db.channelDao()
         val feed = rec.feedKey.trim()
-        if (feed.isNotEmpty()) {
-            db.channelDao().getFirstEnabledByCanonicalKey(feed)?.let { return it }
-        }
         val title = rec.channelTitle.trim()
+        val direct = dao.getById(rec.channelId)
+        if (direct != null && direct.sourceId == rec.sourceId &&
+            (if (feed.isNotEmpty()) direct.canonicalKey == feed else title.isNotEmpty() && direct.title.trim().equals(title, true))
+        ) return direct
+
+        // An ID can be recycled between booking and air time. Never rescue a different feed by title.
+        if (feed.isNotEmpty()) {
+            var offset = 0
+            while (true) {
+                val page = dao.getRecordingFeedCandidates(feed, rec.sourceId, 32, offset)
+                page.firstOrNull { allowed(it) }?.let { return it }
+                if (page.size < 32) return null
+                offset += page.size
+            }
+        }
         if (title.isEmpty()) return null
-        val enabled = db.channelDao().getAllEnabledChannels()
-        if (enabled.isEmpty()) return null
+        val enabled = dao.getAllEnabledChannels().filter { it.sourceId == rec.sourceId }
         val exact = enabled.filter { it.title.trim().equals(title, ignoreCase = true) }
-        if (exact.isNotEmpty()) {
-            val preferred = exact.filter { it.sourceId == rec.sourceId }.ifEmpty { exact }
-            // Source priority breaks ties only among copies of the same feed.
-            return preferred.first().takeIf {
-                preferred.distinctBy { row -> row.canonicalKey.ifBlank { row.channelId } }.size == 1
-            }
+        val matches = exact.ifEmpty {
+            val target = normalizeChannelTitle(title)
+            if (target.isEmpty()) return null
+            enabled.filter { normalizeChannelTitle(it.title) == target }
         }
-        val normTarget = normalizeChannelTitle(title)
-        if (normTarget.isNotEmpty()) {
-            val fuzzy = enabled.filter { normalizeChannelTitle(it.title) == normTarget }
-            // M99: Accept fuzzy match only when unambiguous (all matches represent one canonical channel).
-            if (fuzzy.isNotEmpty() && fuzzy.distinctBy { it.canonicalKey.ifBlank { it.channelId } }.size == 1) {
-                return fuzzy.first()
-            }
+        if (matches.distinctBy { it.canonicalKey.ifBlank { it.channelId } }.size != 1) return null
+        return matches.firstOrNull { allowed(it) }
+    }
+
+    internal suspend fun materializeForCapture(request: ResolvedPlaybackRequest): ResolvedPlaybackRequest {
+        val resolved = request.materializeAsync()
+        if (resolved.url.toHttpUrlOrNull() == null) {
+            throw CaptureError("Invalid stream address", RecordingDetailCodes.STREAM_ERROR)
         }
-        return null
+        return if (allowLoopbackStreams && StreamUrlResolver.isLoopbackHttpUrl(resolved.url)) {
+            resolved.copy(allowPrivateLan = true)
+        } else resolved
     }
 
     suspend fun resolveRequest(
@@ -76,7 +94,16 @@ internal class DvrStreamRequestResolver(
         captureSecrets: (SourceSecrets) -> Unit,
     ): ResolvedCaptureRequests? {
         val defaultUa = prefs.getString("default_user_agent").orEmpty()
-        val channel = resolveMatchedChannel(rec, db)
+        val parental = ParentalControls(prefs.openParentalStore(paths))
+        val policy = ExternalProfilePolicy.load(
+            db,
+            prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID),
+            parental,
+        )
+        if (db.playlistSourceDao().getById(rec.sourceId)?.enabled == false) {
+            throw CaptureError("Source is disabled.", RecordingDetailCodes.SOURCE_DISABLED)
+        }
+        val channel = resolveMatchedChannel(rec, db, policy::allowsChannel)
         if (channel == null) {
             return resolveCompanionFallbackRequest(rec, db, creds, defaultUa, captureSecrets)
         }
@@ -97,21 +124,11 @@ internal class DvrStreamRequestResolver(
             globalDefaultUserAgent = defaultUa,
             backupDnsIndex = 0,
         )
-        val primary = if (allowLoopbackStreams && StreamUrlResolver.isLoopbackHttpUrl(rawReq.url)) {
-            rawReq.copy(allowPrivateLan = true)
-        } else {
-            rawReq
-        }
+        val primary = materializeForCapture(rawReq)
 
         val enabledSources = db.playlistSourceDao().getEnabled()
         val enabledById = enabledSources.associateBy { it.id }
         val sourceTypeBySourceId = enabledSources.associate { it.id to it.sourceType }
-        val parental = ParentalControls(prefs.openParentalStore(paths))
-        val policy = ExternalProfilePolicy.load(
-            db,
-            prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID),
-            parental,
-        )
         val channelPrefsById = db.channelPrefDao().getAll().associateBy { it.channelId }
         val seenPeerIds = HashSet<String>().apply { add(channel.channelId) }
         val peers = ArrayList<Pair<ChannelEntity, PlaylistSourceEntity>>(4)
@@ -172,12 +189,11 @@ internal class DvrStreamRequestResolver(
         // M110: Keep the owning sourceId attached to every failover spec across all Xtream mirror DNS indices.
         val failoverQueue = ArrayDeque(failoverSpecsWithSource)
         val seenUrls = HashSet<String>().apply { add(primary.url) }
+        var pendingSourceId: String? = null
         val backupProvider: () -> ResolvedPlaybackRequest? = provider@{
             synchronized(failoverQueue) {
                 while (failoverQueue.isNotEmpty()) {
                     val spec = failoverQueue.removeFirst()
-                    val next = spec.request
-                    if (!seenUrls.add(next.url)) continue
                     val targetSourceId = spec.sourceId ?: effectiveSourceId
                     if (targetSourceId != effectiveSourceId) {
                         val (targetAccount, targetLimit) = com.dialbird.app.recording.ProviderQuota.forSource(
@@ -203,12 +219,16 @@ internal class DvrStreamRequestResolver(
                                 continue
                             }
                         }
-                        runCatching {
-                            kotlinx.coroutines.runBlocking {
-                                db.recordingDao().updateActiveSourceId(rec.id, targetSourceId)
-                            }
-                        }
                     }
+                    val next = try {
+                        kotlinx.coroutines.runBlocking { materializeForCapture(spec.request) }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        continue
+                    }
+                    if (!seenUrls.add(next.url)) continue
+                    pendingSourceId = targetSourceId
                     return@provider next
                 }
                 null
@@ -219,6 +239,14 @@ internal class DvrStreamRequestResolver(
         return ResolvedCaptureRequests(
             primary = primary,
             backupProvider = backupProvider,
+            backupAccepted = {
+                pendingSourceId?.let { sourceId ->
+                    runCatching {
+                        kotlinx.coroutines.runBlocking { db.recordingDao().updateActiveSourceId(rec.id, sourceId) }
+                    }
+                }
+                pendingSourceId = null
+            },
             usesLoopback = usesLoopback,
         )
     }
@@ -265,9 +293,9 @@ internal class DvrStreamRequestResolver(
 
     companion object {
         // M99: Unicode-aware normalizer preserving non-Latin letters and '+' (e.g. 'Россия 1', 'Canal+').
-        private val NON_ALNUM_RE = Regex("[^\\p{L}\\p{N}+]+")
+        private val NON_ALNUM_RE = Regex("[^\\p{L}\\p{M}\\p{N}+]+")
 
         internal fun normalizeChannelTitle(raw: String): String =
-            raw.trim().lowercase(Locale.ROOT).replace(NON_ALNUM_RE, " ").trim()
+            Normalizer.normalize(raw.trim().lowercase(Locale.ROOT), Normalizer.Form.NFC).replace(NON_ALNUM_RE, " ").trim()
     }
 }

@@ -204,6 +204,13 @@ class SmbLoopbackHttpProxy(
             val client = try {
                 ss.accept()
             } catch (_: IOException) {
+                synchronized(lock) {
+                    runCatching { ss.close() }
+                    if (serverSocket === ss) {
+                        serverSocket = null
+                        boundPort = 0
+                    }
+                }
                 break
             }
             activeSockets.add(client)

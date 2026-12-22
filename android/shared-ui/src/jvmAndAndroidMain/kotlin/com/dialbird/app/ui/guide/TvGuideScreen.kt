@@ -1239,6 +1239,7 @@ fun TvGuideScreen(
                                     viewModel.toggleFavorite(ch.channelId, ch.title)
                                 },
                                 onLongClick = {
+                                    detailReturnFocus = null
                                     hasOpenedChannelOptions = true
                                     modalRestoreTarget = GuideFocusRestoreTarget(ch.channelId, originType = GuideFocusOriginType.CHANNEL)
                                     contextChannel = ch
@@ -1318,15 +1319,13 @@ fun TvGuideScreen(
         val allowCatchup = !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays)
         val canMutate = !state.isMutationRestricted
         val archiveCandidate = canDirectArchive && allowCatchup && canMutate && prog.endEpochSec <= nowSecState.value
-        val hasMatchingDownload by remember(state.activeProfile.id, ch.sourceId, ch.channelId, prog.startEpochSec) {
-            androidx.compose.runtime.derivedStateOf {
-                state.vodDownloads.any {
-                    it.profileId == state.activeProfile.id &&
-                        it.sourceId == ch.sourceId &&
-                        it.itemKind == com.dialbird.app.vod.VodDownloadManager.CATCHUP &&
-                        it.itemId.startsWith("${ch.channelId}:") &&
-                        it.itemId.endsWith(":${prog.startEpochSec}")
-                }
+        val hasMatchingDownload = remember(state.vodDownloads, state.activeProfile.id, ch.sourceId, ch.channelId, prog.startEpochSec) {
+            state.vodDownloads.any {
+                it.profileId == state.activeProfile.id &&
+                    it.sourceId == ch.sourceId &&
+                    it.itemKind == com.dialbird.app.vod.VodDownloadManager.CATCHUP &&
+                    it.itemId.startsWith("${ch.channelId}:") &&
+                    it.itemId.endsWith(":${prog.startEpochSec}")
             }
         }
         var canSaveArchive by remember(ch, prog, state.activeProfile.id, archiveCandidate) { mutableStateOf(false) }
@@ -1349,8 +1348,12 @@ fun TvGuideScreen(
             activeTimeZone = activeTimeZone,
             use24Hour = state.use24HourTime,
             reminders = state.reminders,
-            recordings = state.recordings,
-            dispatcharrRecordings = state.dispatcharrRecordings,
+            recordings = if (state.enabledModules.effectiveDvr) state.recordings else emptyList(),
+            dispatcharrRecordings = if (state.enabledModules.effectiveDvr) state.dispatcharrRecordings else emptyList(),
+            onViewRecording = {
+                detailTarget = null
+                if (state.enabledModules.effectiveDvr) viewModel.selectSection(NavSection.RECORDINGS)
+            },
             showAsInspector = state.isTvDevice,
             allowCatchup = allowCatchup,
             isSyntheticCatchupEligible = syntheticCatchupEligible,
@@ -1359,7 +1362,7 @@ fun TvGuideScreen(
             canFollowProgramme = canMutate,
             canManageReminders = canMutate,
             onRecord = {
-                if (!state.isMutationRestricted) {
+                if (!state.isMutationRestricted && state.enabledModules.effectiveDvr) {
                     detailTarget = null
                     recordingTarget = ch to prog
                 }
@@ -1521,10 +1524,10 @@ fun TvGuideScreen(
                     viewModel.setChannelHidden(ch.channelId, !curHidden, ch.title)
                 }
             },
-            onSetDecoderOverride = { mode -> viewModel.setChannelDecoderOverride(ch.channelId, mode) },
-            onSetEpgOffset = { offset -> viewModel.setChannelEpgOffset(ch.channelId, offset) },
-            onSetAudioModeOverride = { mode -> viewModel.setChannelAudioModeOverride(ch.channelId, mode) },
-            onSetAudioOffsetMs = { offsetMs -> viewModel.setChannelAudioOffsetMs(ch.channelId, offsetMs) },
+            onSetDecoderOverride = if (restricted) null else ({ mode -> viewModel.setChannelDecoderOverride(ch.channelId, mode) }),
+            onSetEpgOffset = if (restricted) null else ({ offset -> viewModel.setChannelEpgOffset(ch.channelId, offset) }),
+            onSetAudioModeOverride = if (restricted) null else ({ mode -> viewModel.setChannelAudioModeOverride(ch.channelId, mode) }),
+            onSetAudioOffsetMs = if (restricted) null else ({ offsetMs -> viewModel.setChannelAudioOffsetMs(ch.channelId, offsetMs) }),
             onSetCustomEpgTvgId = if (restricted) null else ({ tvgId -> viewModel.setChannelCustomEpgTvgId(ch.channelId, tvgId) }),
             currentCustomTitle = chPref?.customTitle,
             onRenameChannel = if (restricted) null else ({ customTitle -> viewModel.renameChannel(ch.channelId, customTitle) }),
@@ -1532,6 +1535,10 @@ fun TvGuideScreen(
             availableCustomGroups = state.availableCustomGroups,
             onAssignCustomGroup = if (restricted) null else ({ customGroup -> viewModel.assignChannelCustomGroup(ch.channelId, customGroup) }),
             onSearchEpgChannels = if (restricted) null else ({ query -> viewModel.searchEpgChannels(query) }),
+            onSuggestEpgChannel = if (restricted) null else ({
+                viewModel.previewFuzzyEpgRemap(sourceId = ch.sourceId, channelId = ch.channelId)
+                    .singleOrNull()?.suggestedTvgId
+            }),
             backupCandidates = if (restricted) emptyList() else state.allEnabledChannels,
             backupSources = if (restricted) emptyList() else state.sources,
             grouping = state.channelGrouping,

@@ -13,6 +13,7 @@ import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.AutoDvrRuleEvaluator
 import com.dialbird.app.recording.RecordingRemoveResult
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSharedDvrIndex
@@ -122,16 +123,11 @@ internal class LocalDvrDelegate(
         val startMs = startEpochSec * 1000L
         val endMs = maxOf(endEpochSec, startEpochSec + 60L) * 1000L
         val dbExisting = existingRecordings ?: withContext(ctx.ioDispatcher) {
-            runSuspendCatching { ctx.db.recordingDao().getAll() }.getOrDefault(emptyList())
+            runSuspendCatching { ctx.db.recordingDao().getAllIncludingDismissed() }.getOrDefault(emptyList())
         }
         val existing = (dbExisting + state.recordings).distinctBy { it.id }
         val duplicate = existing.any { rec ->
-            rec.channelId == rawChannel.channelId &&
-                (rec.status == Recording.SCHEDULED ||
-                    rec.status == Recording.ACTIVE ||
-                    rec.status == Recording.COMPLETE ||
-                    rec.status == Recording.PARTIAL) &&
-                abs(rec.startMs - startMs) <= 15L * 60_000L
+            rec.channelId == rawChannel.channelId && AutoDvrRuleEvaluator.blocksFollowRecording(rec, title, startMs, endMs)
         }
         if (duplicate) return false
         val err = addRecording(

@@ -271,16 +271,17 @@ internal object DialbirdMediaSourceFactory {
         }
 
         override fun loadForRequest(url: HttpUrl): List<Cookie> {
-            val host = url.host.lowercase(Locale.US)
             val nowMs = System.currentTimeMillis()
             synchronized(lock) {
-                val list = store[host] ?: return emptyList()
-                list.removeAll { it.expiresAt <= nowMs }
-                if (list.isEmpty()) {
-                    store.remove(host)
-                    return emptyList()
+                // Domain cookies can apply to siblings. Cookie.matches also enforces host-only, path and TLS.
+                val matches = mutableListOf<Cookie>()
+                val hosts = store.values.iterator()
+                while (hosts.hasNext()) {
+                    val list = hosts.next()
+                    list.removeAll { it.expiresAt <= nowMs }
+                    if (list.isEmpty()) hosts.remove() else list.filterTo(matches) { it.matches(url) }
                 }
-                return list.filter { it.matches(url) }
+                return matches.distinctBy { Triple(it.name, it.domain, it.path) }
             }
         }
 
@@ -938,7 +939,8 @@ internal object DialbirdMediaSourceFactory {
             val hasLowerBitrate = currentBitrate > 0 && (0 until length()).any { idx ->
                 !isTrackExcluded(idx, nowMs) && getFormat(idx).bitrate in 1 until currentBitrate
             }
-            val bufferedEndUs = queue.lastOrNull()?.endTimeUs ?: playbackPositionUs
+            val tail = queue.lastOrNull()
+            val bufferedEndUs = if (tail === loadingChunk) loadingChunk.startTimeUs else tail?.endTimeUs ?: playbackPositionUs
             return abandonmentTracker.shouldCancel(
                 loadTaskId = loadingChunk.loadTaskId,
                 isMediaChunk = loadingChunk.type == C.DATA_TYPE_MEDIA,

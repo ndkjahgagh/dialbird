@@ -13,6 +13,7 @@ extension ApplePlayerSlotHandle {
         pipActiveFlag = active
         stateLock.unlock()
         if slotId == 0 && wasActive && !active {
+            if engine?.backgroundAudioOnly == true { setBackgroundAudioOnly(true) }
             let callback = engine?.onSlot0PipEnded
             if let callback {
                 DispatchQueue.main.async {
@@ -48,7 +49,7 @@ extension ApplePlayerSlotHandle {
 
     static func avPlayerBufferingPolicy(isLive: Bool) -> (automaticallyWaitsToMinimizeStalling: Bool, preferredForwardBufferDuration: TimeInterval) {
         if isLive {
-            return (automaticallyWaitsToMinimizeStalling: false, preferredForwardBufferDuration: 1.5)
+            return (automaticallyWaitsToMinimizeStalling: true, preferredForwardBufferDuration: 1.5)
         }
         return (automaticallyWaitsToMinimizeStalling: true, preferredForwardBufferDuration: 0)
     }
@@ -158,7 +159,8 @@ extension ApplePlayerSlotHandle {
         let isNetworkUrl = AppleStreamSecurity.isAllowedNetworkMediaURL(url)
         let needsProxy = !isAppOwnedLoopback && isNetworkUrl && AppleOriginBoundAuthProxy.shouldProxy(url: url, headers: headers)
         guard needsProxy else {
-            attachAvPlayerItem(loadUrl: url, createdRouteId: nil, config: config, expectedGeneration: expectedGeneration)
+            attachAvPlayerItem(loadUrl: url, createdRouteId: nil, config: config, expectedGeneration: expectedGeneration,
+                               headers: isNetworkUrl && !isAppOwnedLoopback ? headers : [:])
             return
         }
 
@@ -201,8 +203,15 @@ extension ApplePlayerSlotHandle {
         }
     }
 
+    static func assetOptions(headers: [String: String]) -> [String: Any]? {
+        guard let agent = headers.first(where: { $0.key.lowercased() == "user-agent" })?.value,
+              !agent.isEmpty, !agent.contains("\r"), !agent.contains("\n") else { return nil }
+        return [AVURLAssetHTTPUserAgentKey: agent]
+    }
+
     private func attachAvPlayerItem(
-        loadUrl: URL, createdRouteId: String?, config: SlotPlaybackConfig, expectedGeneration: UInt64
+        loadUrl: URL, createdRouteId: String?, config: SlotPlaybackConfig, expectedGeneration: UInt64,
+        headers: [String: String] = [:]
     ) {
         dispatchPrecondition(condition: .onQueue(.main))
         stateLock.lock()
@@ -222,7 +231,7 @@ extension ApplePlayerSlotHandle {
         engine?.updateSlotEngineBackend(slotId: slotId, backendName: "AVPlayer")
 
         let bufferPolicy = Self.avPlayerBufferingPolicy(isLive: config.isLive)
-        let asset = AVURLAsset(url: loadUrl)
+        let asset = AVURLAsset(url: loadUrl, options: Self.assetOptions(headers: headers))
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = bufferPolicy.preferredForwardBufferDuration
         // M236: Honor ABR policy on AVPlayer (Force Max lifts peak bitrate caps).
@@ -236,7 +245,9 @@ extension ApplePlayerSlotHandle {
         // H31: Respect focused audio slot volume in Multi-View instead of unconditionally muting at open.
         let effectiveVolume = Self.computeAvPlayerVolume(baseVolume: volSnapshot, audioGainPercent: gainSnapshot)
         player.volume = effectiveVolume
-        player.allowsExternalPlayback = !config.isMultiView
+        player.allowsExternalPlayback = !config.isMultiView && createdRouteId == nil
+            && loadUrl.host.map { !AppleNetworkAddressPolicy.isLoopbackOrMetadataHost($0) } == true
+            && engine?.externalHandoffAllowed?() == true
         player.automaticallyWaitsToMinimizeStalling = bufferPolicy.automaticallyWaitsToMinimizeStalling
 
         let newStatusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
@@ -407,7 +418,15 @@ extension ApplePlayerSlotHandle {
             refreshAvTracks(item: item, expectedGeneration: expectedGeneration)
             stateLock.lock()
             let urlSnapshot = currentUrl
+            let audio = selectedAudioOverride
+            let subtitle = selectedSubtitleOverride
             stateLock.unlock()
+            if let audio, audio == "no" || audio.hasPrefix("av:audio:") {
+                selectAvPlayerTrack(type: .audio, trackId: audio)
+            }
+            if let subtitle, subtitle == "no" || subtitle.hasPrefix("av:sub:") {
+                selectAvPlayerTrack(type: .text, trackId: subtitle)
+            }
             engine?.updateSlotPlaybackStatus(
                 slotId: slotId,
                 status: .ready,

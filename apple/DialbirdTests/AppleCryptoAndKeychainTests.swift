@@ -84,31 +84,24 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
         let cipher = StreamFieldCipher(encodedKey: keyB64)
         let sealedStr = cipher.seal(value: "https://stream.example.com/live/1.ts", aad: KotlinByteArray(size: 0))
         XCTAssertTrue(sealedStr.hasPrefix(StreamFieldCipher.Companion.shared.PREFIX))
-        let secrets = AppleModelBuilders.shared.makeSourceSecrets(
-            playlistUrl: "",
-            epgUrl: "",
-            xtreamBaseUrl: "",
-            xtreamBackupBaseUrl: "",
-            xtreamUsername: "",
-            xtreamPassword: "",
-            portalUrl: "",
-            portalMac: "",
-            portalUser: "",
-            portalPassword: "",
-            hdhomerunHost: "",
-            dispatcharrUrl: "",
-            dispatcharrProfile: "",
-            dispatcharrApiUsername: "",
-            dispatcharrApiPassword: "",
-            dispatcharrApiToken: "",
-            exportHeaderName: "",
-            exportHeaderValue: "",
-            configuredMaxConnections: nil,
-            sharedConnectionAccount: ""
-        )
+        XCTAssertEqual(try cipher.open(value: sealedStr, aad: KotlinByteArray(size: 0)), "https://stream.example.com/live/1.ts")
         // Corrupt the sealed payload body and verify StreamFieldCipher throws (fail closed).
         let corrupted = sealedStr.dropLast(4) + "AAAA"
-        XCTAssertThrowsError(try StreamFieldCipher.Companion.shared.open(value: String(corrupted), secrets: secrets, aad: KotlinByteArray(size: 0)))
+        XCTAssertThrowsError(try cipher.open(value: String(corrupted), aad: KotlinByteArray(size: 0)))
+    }
+
+    func testPbkdf2HmacSha256KnownAnswers() throws {
+        let vectors: [(String, Int32, String)] = [
+            ("password", 1, "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"),
+            ("password", 2, "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"),
+            ("pässwörd漢", 4096, "e286b6104b980818bdaaa6c6f00509e602655d5bb148e9dc2db845f6258bdb70"),
+        ]
+        for (password, iterations, expected) in vectors {
+            let derived = try XCTUnwrap(AppleCryptoBridge.shared.pbkdf2HmacSha256(
+                password: password, salt: Data("salt".utf8).toKotlinByteArray(), iterations: iterations, keyBitLen: 256
+            ))
+            XCTAssertEqual(Data(kotlinByteArray: derived).map { String(format: "%02x", $0) }.joined(), expected)
+        }
     }
 
     func testAppleCryptoBridgePbkdf2Deterministic() throws {
@@ -168,28 +161,7 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
         XCTAssertFalse(store.consumeCorruptionFlag())
     }
 
-    func testUserSyncMergeEncryptionRoundTripAndWebDavValidation() throws {
-        // WebDAV URL validation enforces HTTPS on public hosts and permits HTTP only on private LAN with opt-in.
-        XCTAssertThrowsError(try AppleUserSyncBridge.validateWebDavBaseUrl("http://dav.example.com/sync", allowPrivateLanHttp: true))
-        XCTAssertThrowsError(try AppleUserSyncBridge.validateWebDavBaseUrl("https://user:pass@dav.example.com/sync", allowPrivateLanHttp: false))
-        XCTAssertThrowsError(try AppleUserSyncBridge.validateWebDavBaseUrl("http://192.168.1.40/dav", allowPrivateLanHttp: false))
-        XCTAssertNoThrow(try AppleUserSyncBridge.validateWebDavBaseUrl("https://dav.example.com/remote.php/dav/", allowPrivateLanHttp: false))
-        XCTAssertNoThrow(try AppleUserSyncBridge.validateWebDavBaseUrl("http://192.168.1.40:8080/dav", allowPrivateLanHttp: true))
-
-        XCTAssertThrowsError(try AppleUserSyncBridge.sanitizeRelativePath("../escape.json"))
-        XCTAssertEqual(try AppleUserSyncBridge.sanitizeRelativePath("DialbirdSync\\dialbird-sync.json"), ["DialbirdSync", "dialbird-sync.json"])
-
-        let syncUrl = try XCTUnwrap(URL(string: "https://dav.example.com/dav/dialbird-sync.enc.json"))
-        let req = AppleUserSyncBridge.buildWebDavRequest(
-            url: syncUrl,
-            method: "PUT",
-            username: "davUser",
-            password: "davPassword",
-            body: Data("{}".utf8)
-        )
-        XCTAssertEqual(req.httpMethod, "PUT")
-        XCTAssertTrue(req.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Basic ") == true)
-
+    func testUserSyncMergeEncryptionRoundTrip() throws {
         // Deterministic timestamp-based merge across local & remote sync payloads
         let localPayload = UserSyncPayload(
             app: "Dialbird",
@@ -213,7 +185,8 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             speedTestHistory: [],
             enabledAppModules: nil,
             enabledAppModulesUpdatedAtEpochMs: 0,
-            speedTestClearedAtEpochMs: 100
+            speedTestClearedAtEpochMs: 100,
+            sourceKeys: [:], channelKeys: [:]
         )
         let remotePayload = UserSyncPayload(
             app: "Dialbird",
@@ -236,7 +209,8 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             speedTestHistory: [],
             enabledAppModules: nil,
             enabledAppModulesUpdatedAtEpochMs: 0,
-            speedTestClearedAtEpochMs: 200
+            speedTestClearedAtEpochMs: 200,
+            sourceKeys: [:], channelKeys: [:]
         )
 
         let merged = UserSyncRepository.Companion.shared.mergeSyncPayloads(local: localPayload, remote: remotePayload)

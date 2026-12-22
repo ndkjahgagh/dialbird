@@ -135,6 +135,14 @@ internal class SinglePlaybackCoordinator(
     @Volatile internal var backgroundLiveAudioReloadCount: Int = 0
     // M186: Connectivity gate state while slot 0 waits for device network to return without poisoning feed health.
     @Volatile internal var waitingForConnectivitySlot0: Boolean = false
+    @Volatile internal var offlinePlayIntent = true
+
+    private fun changeOfflineIntent(play: Boolean): Boolean {
+        if (!waitingForConnectivitySlot0) return false
+        offlinePlayIntent = play
+        store.uiStateHolder.update { it.copy(singlePlayer = it.singlePlayer.copy(isPaused = !play)) }
+        return true
+    }
     @Volatile internal var waitingForConnectivityDnsIndex: Int = 0
 
     internal fun recordNonLivePosition(posMs: Long) {
@@ -416,7 +424,9 @@ internal class SinglePlaybackCoordinator(
 
     fun syncLocalPlaybackActivityGate(): Boolean {
         val playerActive = store.playbackEngine.hasActivePlayback()
-        store.storePlatform.onLocalPlaybackActiveChanged(playerActive || store.hostLifecycle.savedRecordingOpen)
+        val localActive = playerActive || store.hostLifecycle.savedRecordingOpen
+        com.dialbird.app.data.sync.PlaybackActivityGate.setLocalPlaybackActive(localActive)
+        store.storePlatform.onLocalPlaybackActiveChanged(localActive)
         return playerActive
     }
 
@@ -556,7 +566,7 @@ internal class SinglePlaybackCoordinator(
         }
 
         override fun onPlayWhenReadyChanged(slotId: Int, playWhenReady: Boolean) {
-            if (slotId != 0 || isSlot0CallbackStale()) return
+            if (slotId != 0 || isSlot0CallbackStale() || waitingForConnectivitySlot0) return
             store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
                 if (isSlot0CallbackStale()) return@launchTracked
                 store.uiStateHolder.update { cur ->
@@ -1084,6 +1094,38 @@ internal class SinglePlaybackCoordinator(
             st.previewInGuide &&
             !st.cast.isConnectingOrConnected
 
+    /** Keep restricted names out of UI state, including short-guide updates. */
+    internal fun enforceBroadcastBlock(channelId: String) {
+        if (store.uiStateHolder.value.guidePreviewChannelId == channelId) stopGuidePreview()
+        val isTarget: (ActivePlaybackTarget?) -> Boolean = {
+            it is ActivePlaybackTarget.LiveChannel && it.channel.channelId == channelId
+        }
+        if (isTarget(store.castBridge.pendingCastTarget)) store.castBridge.pendingCastTarget = null
+        if (isTarget(store.castBridge.activeCastTarget)) store.castBridge.stopCastPlaybackIfMatches(isTarget)
+        if (isTarget(store.activeTarget)) store.closeSinglePlayer(resumeGuidePreview = false)
+    }
+
+    internal fun checkActiveBroadcastRatings() {
+        val state = store.uiStateHolder.value
+        if (!state.effectiveParentRules.restricted) return
+        val channels = listOfNotNull(
+            (store.activeTarget as? ActivePlaybackTarget.LiveChannel)?.channel,
+            (store.castBridge.activeCastTarget as? ActivePlaybackTarget.LiveChannel)?.channel,
+            (store.castBridge.pendingCastTarget as? ActivePlaybackTarget.LiveChannel)?.channel,
+            state.guidePreviewChannelId?.let { store.catalogProjection.enabledChannelsById[it] },
+        ).distinctBy { it.channelId }
+        if (channels.isEmpty()) return
+        store.jobs.launchKeyed(store.parentScope, "activeLiveRatings", store.mainImmediate) {
+            for (channel in channels) {
+                val allowed = store.epgGuide.allowsCurrentBroadcast(channel)
+                val current = store.uiStateHolder.value
+                if (state.activeProfile.id != current.activeProfile.id ||
+                    current.effectiveParentRules != state.effectiveParentRules) return@launchKeyed
+                if (!allowed) enforceBroadcastBlock(channel.channelId)
+            }
+        }
+    }
+
     fun previewChannelInGuide(channel: ChannelEntity) {
         if (!canRunGuidePreview(store.uiStateHolder.value)) return
         val rawChannel = store.resolveAuthoritativeChannel(channel)
@@ -1093,10 +1135,14 @@ internal class SinglePlaybackCoordinator(
             return
         }
         store.jobs.cancel(ParentalSessionCoordinator.JOB_GUIDE_PREVIEW)
-        if (rawChannel.streamRef.isEmpty()) {
+        if (rawChannel.streamRef.isEmpty() || st.effectiveParentRules.restricted) {
             val targetId = rawChannel.channelId
             store.jobs.launchKeyed(store.parentScope, ParentalSessionCoordinator.JOB_GUIDE_PREVIEW) {
-                val hydrated = withContext(store.ioDispatcher) { store.db.channelDao().getById(targetId) } ?: return@launchKeyed
+                val hydrated = if (rawChannel.streamRef.isNotEmpty()) rawChannel else
+                    withContext(store.ioDispatcher) { store.db.channelDao().getById(targetId) } ?: return@launchKeyed
+                if (!store.epgGuide.allowsCurrentBroadcast(hydrated)) return@launchKeyed
+                if (st.activeProfile.id != store.uiStateHolder.value.activeProfile.id ||
+                    st.effectiveParentRules != store.uiStateHolder.value.effectiveParentRules) return@launchKeyed
                 val cur = store.uiStateHolder.value
                 if (!canRunGuidePreview(cur)) return@launchKeyed
                 if (!store.parentalSession.allowsChannelWithPrefs(hydrated, cur.parent, cur.channelPrefs, cur.activeProfile)) return@launchKeyed
@@ -1243,6 +1289,33 @@ internal class SinglePlaybackCoordinator(
         guideProgramStartSec: Long? = null,
         preferredDnsIndex: Int = 0,
     ) {
+        store.jobs.cancel("checkLiveTune")
+        val snapshot = store.uiStateHolder.value
+        if (snapshot.isProfileSelectionRequired) return
+        fun open() = openCheckedChannel(channel, feedOptions, activeFeedIdx, gameId, originTeamKey,
+            preservePromotedMultiView, guideProgramStartSec, preferredDnsIndex)
+        if (!snapshot.effectiveParentRules.restricted) return open()
+        val sequence = singlePlayerTargetSeq
+        store.jobs.launchKeyed(store.parentScope, "checkLiveTune", store.mainImmediate) {
+            val allowed = store.epgGuide.allowsCurrentBroadcast(store.resolveAuthoritativeChannel(channel))
+            val current = store.uiStateHolder.value
+            if (sequence != singlePlayerTargetSeq || snapshot.activeProfile.id != current.activeProfile.id ||
+                snapshot.effectiveParentRules != current.effectiveParentRules || snapshot.catalogRevision != current.catalogRevision ||
+                snapshot.channelPrefs != current.channelPrefs || snapshot.sources != current.sources) return@launchKeyed
+            if (allowed) open() else store.selectSection(NavSection.SETTINGS)
+        }
+    }
+
+    private fun openCheckedChannel(
+        channel: ChannelEntity,
+        feedOptions: List<GameFeedOption>,
+        activeFeedIdx: Int,
+        gameId: String?,
+        originTeamKey: String?,
+        preservePromotedMultiView: Boolean,
+        guideProgramStartSec: Long?,
+        preferredDnsIndex: Int,
+    ) {
         // D-17: nothing (reminder auto-tune, host tune, restore) may start playback behind the mandatory picker.
         if (store.uiStateHolder.value.isProfileSelectionRequired) return
         if (store.uiStateHolder.value.sources.none { it.enabled && it.id == channel.sourceId }) {
@@ -1293,8 +1366,6 @@ internal class SinglePlaybackCoordinator(
             gameId,
             originTeamKey,
         )
-        if (tryRouteToCast(liveTarget, PlaybackConstants.TIME_UNSET)) return
-
         val channelVariants = buildChannelStreamVariants(rawChannel, stSnapshot)
         val activeVariantId = channelVariants.firstOrNull { it.channelId == rawChannel.channelId }?.variantId
             ?: channelVariants.firstOrNull()?.variantId
@@ -1306,6 +1377,7 @@ internal class SinglePlaybackCoordinator(
         if (nowProg != null && !com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(nowProg.contentRating, effRulesForOpen)) {
             return store.selectSection(NavSection.SETTINGS)
         }
+        if (tryRouteToCast(liveTarget, PlaybackConstants.TIME_UNSET)) return
         val displayTitle = store.catalogProjection.resolveDisplayChannelTitle(rawChannel, store.uiStateHolder.value)
         val canStartOver = rawChannel.hasCatchup && nowProg != null &&
             StreamUrlResolver.isCatchupAvailable(rawChannel, nowProg, nowSec) &&
@@ -2041,7 +2113,12 @@ internal class SinglePlaybackCoordinator(
                 (postSnap.channelPrefs[channel.channelId]?.epgOffsetMinutes ?: 0).coerceIn(-720, 720) +
                 channel.tvgShiftMinutes.coerceIn(-1440, 1440)) * 60L
             val shifted = if (offsetSec == 0L) programs else programs.map { p -> p.withDisplayOffsetSeconds(offsetSec) }
-            val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(shifted, nowSec)
+            val rules = store.uiStateHolder.value.effectiveParentRules
+            val allowed = shifted.filter { ParentalGate.allowsEpgProgramRating(it.contentRating, rules) }
+            if (shifted.any { it.startEpochSec <= nowSec && it.endEpochSec > nowSec && it !in allowed } &&
+                store.epgGuide.epgIndexGen.get() == expectedEpgGen && store.uiStateHolder.value.activeProfile.id == expectedProfileId
+            ) enforceBroadcastBlock(channel.channelId)
+            val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(allowed, nowSec)
             store.uiStateHolder.update { cur ->
                 if (store.epgGuide.epgIndexGen.get() != expectedEpgGen ||
                     cur.activeProfile.id != expectedProfileId ||
@@ -2050,7 +2127,8 @@ internal class SinglePlaybackCoordinator(
                 ) {
                     return@update cur
                 }
-                val mergedEpg = cur.epgByChannelId + (channel.channelId to shifted)
+                if (cur.effectiveParentRules != rules) return@update cur
+                val mergedEpg = cur.epgByChannelId + (channel.channelId to allowed)
                 val sp = cur.singlePlayer
                 val nextSp = if (sp.isSinglePlayerOpen && sp.isLiveStream && sp.activeChannelId == channel.channelId && sp.currentProgramTitle.isBlank() && nowProg != null) {
                     val canStartOver = channel.hasCatchup &&
@@ -2467,6 +2545,7 @@ internal class SinglePlaybackCoordinator(
     }
 
     fun closeSinglePlayer(resumeGuidePreview: Boolean = false) {
+        store.jobs.cancel("checkLiveTune")
         // P1-20: Advance target sequence and clear pending zap state so in-flight hydrations/callbacks fence cleanly.
         singlePlayerTargetSeq++
         pendingZapChannelId = null
@@ -2573,6 +2652,7 @@ internal class SinglePlaybackCoordinator(
         if (store.playbackEngine.hasSlot(slotIndex)) store.playbackEngine.acquireSlot(slotIndex).snapshotDiagnostics() else null
 
     fun togglePauseSinglePlayer() {
+        if (changeOfflineIntent(!offlinePlayIntent)) return
         if (store.uiStateHolder.value.cast.isConnected) {
             store.castBridge.toggleCastPlayPause()
             return
@@ -2597,6 +2677,7 @@ internal class SinglePlaybackCoordinator(
     }
 
     fun resumeSinglePlayerIfPaused() {
+        if (changeOfflineIntent(true)) return
         if (store.uiStateHolder.value.cast.isConnected) {
             if (store.uiStateHolder.value.cast.isPaused) store.castBridge.toggleCastPlayPause()
             return
@@ -2737,6 +2818,7 @@ internal class SinglePlaybackCoordinator(
     }
 
     fun pauseSinglePlayerIfPlaying() {
+        if (changeOfflineIntent(false)) return
         if (store.uiStateHolder.value.cast.isConnected) {
             if (!store.uiStateHolder.value.cast.isPaused) store.castBridge.toggleCastPlayPause()
             return

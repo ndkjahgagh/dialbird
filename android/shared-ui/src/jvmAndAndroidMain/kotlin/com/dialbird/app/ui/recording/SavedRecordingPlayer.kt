@@ -489,13 +489,17 @@ internal fun SavedPlayer(
         }
     }
 
+    val seekUnavailable = stringResource(Res.string.recordings_seek_unavailable)
     fun seekToCumulativeMs(targetCumMs: Long): Boolean {
         val resolved = resolveSeekToCumulativeMs(
             multipartTimeline = multipartTimeline,
             snap = player.state.value,
             trackedPartCount = latestTrackedUris.value.size,
             targetCumMs = targetCumMs,
-        ) ?: return false
+        ) ?: run {
+            viewModel.showToast(seekUnavailable)
+            return false
+        }
         bookmarkTracker?.markExplicitSeek()
         player.seekTo(resolved.first, resolved.second)
         return true
@@ -544,7 +548,7 @@ internal fun SavedPlayer(
         if (partDur > 0L) multipartTimeline.updatePartDuration(partIdx, partDur)
         val cumPos = multipartTimeline.cumulativePositionMsOrNull(partIdx, partPos) ?: partPos
         val totalDur = multipartTimeline.totalDurationMs((latestItem.value.endMs - latestItem.value.startMs).coerceAtLeast(0L))
-        val isLastPart = partIdx >= partCount - 1
+        val isLastPart = partIdx >= partCount - 1 && latestItem.value.status != Recording.ACTIVE
         if (partPos >= 5_000L || cumPos >= 5_000L || partIdx > 0) {
             viewModel.saveRecordingWatchProgress(
                 recording = latestItem.value,

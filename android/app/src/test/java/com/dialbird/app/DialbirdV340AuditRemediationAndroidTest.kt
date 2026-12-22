@@ -161,33 +161,32 @@ class DialbirdV340AuditRemediationAndroidTest {
                 lanBaseUrls = listOf("http://192.168.1.50:32400"),
             )
 
-            PeriodicSyncWorker.updateSecretRedactionRegistry(
-                allSecrets = emptyList(),
-                extraEpgUrls = emptyList(),
-                smbDvrConfig = smb,
-                jellyfinConfig = jf,
-                plexConfig = plex,
-            )
+            val store = com.dialbird.app.data.config.InMemorySecretStore().apply {
+                setSmbDvrConfig(smb)
+                setJellyfinConfig(jf)
+                setPlexConfig(plex)
+                setUserSyncConfig(com.dialbird.app.data.config.UserSyncConfig(webDavPassword = "fixture-sync"))
+                setTmdbConfig(com.dialbird.app.data.config.TmdbConfig(apiReadAccessToken = "fixture-tmdb"))
+            }
+            PeriodicSyncWorker.updateSecretRedactionRegistry(store, plex)
             val afterWorker = StreamUrlResolver.activeConfiguredSecrets()
             assertTrue("tok-123" in afterWorker)
             assertTrue("plex-secret-token" in afterWorker)
             assertTrue("srv-tok" in afterWorker)
             assertTrue("plex-secret-xyz" in afterWorker)
             assertTrue("secret" in afterWorker)
+            assertTrue("fixture-sync" in afterWorker)
+            assertTrue("fixture-tmdb" in afterWorker)
 
             StreamUrlResolver.resetConfiguredSecretsForTest()
-            RecordingService.syncSecretRedactionRegistry(
-                allSecrets = emptyList(),
-                extraEpgUrls = emptyList(),
-                smbDvrConfig = smb,
-                jellyfinConfig = jf,
-                plexConfig = plex,
-            )
+            RecordingService.syncSecretRedactionRegistry(store)
             val afterService = StreamUrlResolver.activeConfiguredSecrets()
             assertTrue("tok-123" in afterService)
             assertTrue("plex-secret-token" in afterService)
             assertTrue("srv-tok" in afterService)
             assertTrue("secret" in afterService)
+            assertTrue("fixture-sync" in afterService)
+            assertTrue("fixture-tmdb" in afterService)
         } finally {
             StreamUrlResolver.resetConfiguredSecretsForTest()
         }

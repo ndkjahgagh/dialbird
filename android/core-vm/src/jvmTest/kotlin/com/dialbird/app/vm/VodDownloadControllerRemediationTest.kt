@@ -377,6 +377,7 @@ class VodDownloadControllerRemediationTest {
         try {
             val started = CompletableDeferred<Unit>()
             val smartSyncCompleted = AtomicBoolean(false)
+            val releaseProvider = java.util.concurrent.CountDownLatch(1)
             val httpClient = IptvHttpClient(OkHttpClient())
             val ui = FakeUi(
                 MainUiState(
@@ -403,7 +404,7 @@ class VodDownloadControllerRemediationTest {
                 mainImmediate = Dispatchers.Default,
                 plexConfigProvider = {
                     started.complete(Unit)
-                    runCatching { Thread.sleep(200L) }
+                    check(releaseProvider.await(10, java.util.concurrent.TimeUnit.SECONDS))
                     smartSyncCompleted.set(true)
                     PlexConfig()
                 },
@@ -411,7 +412,15 @@ class VodDownloadControllerRemediationTest {
             controller.triggerPlexSmartRulesEvaluationAsync()
             withTimeout(5_000) { started.await() }
             // Must cancel and join smartSyncJob before returning (proving join awaited in-flight job).
-            controller.deleteAllForProfile("prof_deleted")
+            val deletion = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                controller.deleteAllForProfile("prof_deleted")
+            }
+            try {
+                assertFalse(deletion.isCompleted)
+            } finally {
+                releaseProvider.countDown()
+            }
+            withTimeout(5_000) { deletion.await() }
             assertTrue(smartSyncCompleted.get(), "deleteAllForProfile must join in-flight smartSyncJob before returning")
             controller.onCleared()
         } finally {

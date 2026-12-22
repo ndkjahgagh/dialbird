@@ -85,7 +85,7 @@ enum AppleStreamFormatClassifier {
 
         let isDv = cm.contains("dolbyvision") || cm.contains("dovi") ||
             gm.contains("dolby") || vc.contains("dvhe") || vc.contains("dvh1") ||
-            vc.contains("dvav") || vc.contains("dva1") || vc.contains("dav1") ||
+            vc.contains("dvav") || vc.contains("dva1") || vc.range(of: #"\bdav1\b"#, options: .regularExpression) != nil ||
             vc.contains("dolby") || vf.contains("dovi") || vf.contains("dolby")
         let dvProfile: Int32 = isDv ? max(0, parseDolbyVisionProfile([vc, vf, cm, gm])) : 0
 
@@ -100,7 +100,7 @@ enum AppleStreamFormatClassifier {
             hdrFormat = "Dolby Vision"
         } else if hdr10Plus {
             hdrFormat = "HDR10+"
-        } else if gm.contains("pq") || gm.contains("st2084") || gm.contains("smpte2084") {
+        } else if gm.contains("hdr10") || gm.contains("pq") || gm.contains("st2084") || gm.contains("smpte2084") {
             hdrFormat = "HDR10"
         } else if gm.contains("hlg") || gm.contains("arib") {
             hdrFormat = "HLG"

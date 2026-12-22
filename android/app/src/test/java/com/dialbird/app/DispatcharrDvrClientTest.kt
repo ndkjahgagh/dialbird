@@ -289,7 +289,10 @@ class DispatcharrDvrClientTest {
         assertEquals("Bearer fresh_jwt_1", capturedListAuth.get())
         val postJson = capturedPostBody.get()
         assertTrue("POST body must include channel=42: $postJson", postJson.contains("\"channel\":42"))
-        assertTrue("POST body must include Live Match title: $postJson", postJson.contains("\"title\":\"Live Match\"") || postJson.contains("Live Match"))
+        val parsed = kotlinx.serialization.json.Json.parseToJsonElement(postJson) as kotlinx.serialization.json.JsonObject
+        val title = kotlinx.serialization.json.JsonPrimitive("Live Match")
+        assertEquals(title, parsed["title"])
+        assertEquals(title, (parsed.getValue("custom_properties") as kotlinx.serialization.json.JsonObject)["title"])
         assertTrue("POST body must include start_time: $postJson", postJson.contains("2026-12-03T18:00:00Z"))
         assertTrue("POST body must include end_time: $postJson", postJson.contains("2026-12-03T19:00:00Z"))
     }
@@ -307,6 +310,15 @@ class DispatcharrDvrClientTest {
         assertNull(
             DispatcharrDvrReconciler.findMatchingActiveRecording(
                 existing = listOf(candidate),
+                channelId = 42,
+                startEpochSec = 1000L,
+                endEpochSec = 4600L,
+                title = "Show A",
+            ),
+        )
+        assertNull(
+            DispatcharrDvrReconciler.findMatchingActiveRecording(
+                existing = listOf(candidate.copy(channelId = 43, status = DispatcharrRecordingStatus.SCHEDULED)),
                 channelId = 42,
                 startEpochSec = 1000L,
                 endEpochSec = 4600L,

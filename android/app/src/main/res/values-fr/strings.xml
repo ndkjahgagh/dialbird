@@ -299,6 +299,7 @@
     <string name="err_sync_select_doc_again">Sélectionnez à nouveau le document de playlist pour accorder l\'accès en lecture</string>
     <string name="err_sync_playlist_doc_unavailable">Document de playlist indisponible</string>
     <string name="err_sync_empty_playlist">Réponse de playlist vide</string>
+    <string name="err_sync_ambiguous_saved_channels">Certaines chaînes enregistrées n’ont pas pu être identifiées. Vérifiez vos favoris et les liens entre les chaînes.</string>
     <string name="err_sync_invalid_playlist">Playlist invalide. Catalogue existant conservé.</string>
     <string name="err_sync_no_live_channels">Aucune chaîne en direct dans cette source.</string>
     <string name="err_sync_empty_xmltv_response">Réponse XMLTV vide</string>
@@ -485,4 +486,11 @@
     <string name="sports_standings_failed">Échec du chargement du classement</string>
     <string name="followed_programme_toast">Programme suivi : %1$s sur %2$s</string>
     <string name="err_playback_seek_unsupported">Impossible de démarrer la lecture : le serveur ne prend peut-être pas en charge le déplacement dans cette vidéo. Essayez Réessayer ou Télécharger pour la regarder hors ligne.</string>
+    <string name="recordings_outcome_partial">Enregistrement partiel</string>
+    <string name="recordings_outcome_failed">Échec de l’enregistrement</string>
+    <string name="recordings_detail_stopped_by_user">Arrêté par l’utilisateur.</string>
+    <string name="vod_download_wifi">Connectez-vous au Wi-Fi pour télécharger.</string>
+    <string name="vod_download_quota">Limite de stockage hors ligne atteinte.</string>
+    <string name="vod_download_storage">Espace insuffisant pour le téléchargement.</string>
+    <string name="user_sync_restart_required">Synchronisation terminée. Redémarrez Dialbird pour appliquer tous les changements.</string>
 </resources>

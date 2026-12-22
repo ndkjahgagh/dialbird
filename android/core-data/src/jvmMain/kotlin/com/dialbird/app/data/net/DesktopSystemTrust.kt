@@ -1,5 +1,7 @@
 package com.dialbird.app.data.net
 
+import com.dialbird.app.data.desktop.DesktopOs
+import com.dialbird.app.data.desktop.detectDesktopOs
 import com.sun.jna.platform.win32.Crypt32
 import java.net.Socket
 import java.security.KeyStore
@@ -94,17 +96,20 @@ object DesktopSystemTrust {
      * and `Windows-ROOT`. The current-user logical `Disallowed` store includes LocalMachine physical
      * disallowed entries on Windows.
      */
-    fun loadWindowsDisallowedThumbprints(): Set<String> {
-        if (!isWindowsOs()) return emptySet()
+    fun loadWindowsDisallowedThumbprints(): Set<String> = tryLoadWindowsDisallowedThumbprints().orEmpty()
+
+    /** Null means the OS store could not be read. An empty set is a successful empty enumeration. */
+    internal fun tryLoadWindowsDisallowedThumbprints(): Set<String>? {
+        if (!isWindowsOs()) return null
         val handle = runCatching {
             Crypt32.INSTANCE.CertOpenSystemStore(null, WINDOWS_DISALLOWED_STORE_NAME)
         }.getOrElse { t ->
             log.log(Level.WARNING, "Opening Windows $WINDOWS_DISALLOWED_STORE_NAME certificate store failed (${t.javaClass.simpleName})")
-            return emptySet()
+            return null
         }
         if (handle == null) {
             log.warning("Windows $WINDOWS_DISALLOWED_STORE_NAME certificate store returned null handle")
-            return emptySet()
+            return null
         }
         return try {
             val out = LinkedHashSet<String>()
@@ -117,10 +122,12 @@ object DesktopSystemTrust {
                 }
                 ctx = Crypt32.INSTANCE.CertEnumCertificatesInStore(handle, ctx.pointer)
             }
-            out
+            // CertEnumCertificatesInStore terminates with CRYPT_E_NOT_FOUND or ERROR_NO_MORE_FILES.
+            val code = com.sun.jna.Native.getLastError()
+            if (code == 0x80092004.toInt() || code == 18) out else null
         } catch (t: Throwable) {
             log.log(Level.WARNING, "Enumerating Windows $WINDOWS_DISALLOWED_STORE_NAME certificate store failed (${t.javaClass.simpleName})")
-            emptySet()
+            null
         } finally {
             runCatching { Crypt32.INSTANCE.CertCloseStore(handle, 0) }
         }
@@ -169,7 +176,7 @@ object DesktopSystemTrust {
     /**
      * The OkHttp trust configuration for this desktop process: JDK default + Windows `ROOT` on Windows,
      * rejecting any chain containing or anchored at a certificate present in Windows `Windows-DISALLOWED`.
-     * Null on other desktop OSes (the JDK default is kept) or when the Windows store is unavailable.
+     * Linux and macOS use the same validated CA bundle as native playback, including macOS Deny rules.
      */
     fun platformTlsTrust(
         isWindows: Boolean = isWindowsOs(),
@@ -177,7 +184,11 @@ object DesktopSystemTrust {
         defaultTrustManagerProvider: () -> X509TrustManager = ::defaultJvmTrustManager,
         disallowedThumbprintsProvider: () -> Set<String> = { if (isWindowsOs()) loadWindowsDisallowedThumbprints() else emptySet() },
     ): PlatformTlsTrust? {
-        if (!isWindows) return null
+        if (!isWindows) {
+            val os = detectDesktopOs()
+            if (os == DesktopOs.WINDOWS) return null
+            return buildMergedTlsTrust(os = os, defaultTrustManagerProvider = defaultTrustManagerProvider)
+        }
         val osTrust = osTrustManagerProvider() ?: return null
         val disallowed = runCatching { disallowedThumbprintsProvider() }.getOrDefault(emptySet())
         val defaultTrust = filterDisallowedTrustManager(defaultTrustManagerProvider(), disallowed, "JDK default")
@@ -190,6 +201,120 @@ object DesktopSystemTrust {
         ctx.init(null, arrayOf(composite), null)
         log.info("TLS trust: JDK default roots + $WINDOWS_ROOT_STORE_TYPE (${composite.acceptedIssuers.size} issuers, ${disallowed.size} disallowed)")
         return PlatformTlsTrust(ctx.socketFactory, composite, "jvm+windows-root")
+    }
+
+    fun buildMergedTlsTrust(
+        os: DesktopOs = detectDesktopOs(),
+        osCertsProvider: ((DesktopOs) -> List<X509Certificate>)? = null,
+        defaultTrustManagerProvider: () -> X509TrustManager = DesktopSystemTrust::defaultJvmTrustManager,
+        windowsPlatformTrustProvider: () -> PlatformTlsTrust? = { platformTlsTrust(isWindows = true) },
+        macTrustPolicyProvider: (() -> DesktopCaBundleExporter.MacOsTrustPolicy?)? = null,
+    ): PlatformTlsTrust? {
+        if (os == DesktopOs.WINDOWS) {
+            return windowsPlatformTrustProvider()
+        }
+        val jvmTm = defaultTrustManagerProvider()
+        val jvmCerts = runCatching { jvmTm.acceptedIssuers.toList() }.getOrElse { emptyList() }
+        val mergedBundle = if (osCertsProvider == null) {
+            DesktopCaBundleExporter.loadValidatedMergedCaCertificates(
+                os = os,
+                trustManagerCertsProvider = { jvmCerts },
+                macTrustPolicyProvider = macTrustPolicyProvider,
+            )
+        } else {
+            val providedOsCerts = runCatching { osCertsProvider(os) }.getOrElse { t ->
+                log.log(Level.WARNING, "Desktop TLS trust: failed loading OS CA certs for $os (${t.javaClass.simpleName})")
+                emptyList()
+            }
+            DesktopCaBundleExporter.loadValidatedMergedCaCertificates(
+                os = os,
+                trustManagerCertsProvider = { jvmCerts },
+                windowsRootCertsProvider = { providedOsCerts },
+                macKeychainCertsProvider = { providedOsCerts },
+                linuxCaCertsProvider = { providedOsCerts },
+                macTrustPolicyProvider = macTrustPolicyProvider
+                    ?: if (os == DesktopOs.MACOS) ({ DesktopCaBundleExporter.loadMacOsTrustPolicy() }) else null,
+            )
+        }
+        val macPolicy = mergedBundle.macOsTrustPolicy
+        val hasMacDenies = macPolicy?.hasDenyRules == true
+        if (mergedBundle.osCertificateCount == 0 && !hasMacDenies) return null
+
+        val effectiveTm: X509TrustManager = if (mergedBundle.certificates.isEmpty()) {
+            if (!hasMacDenies) return null
+            // Fail closed when a macOS Deny policy removed every candidate trust anchor.
+            RejectAllX509TrustManager
+        } else {
+            val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
+            mergedBundle.certificates.forEachIndexed { idx, cert ->
+                ks.setCertificateEntry("dialbird-ca-$idx", cert)
+            }
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                init(ks)
+            }
+            val baseTm = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull() ?: return null
+            if (hasMacDenies) {
+                DenyEnforcingX509TrustManager(baseTm, macPolicy)
+            } else {
+                baseTm
+            }
+        }
+        val sslContext = SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf(effectiveTm), null)
+        }
+        val desc = "jvm+os-ca-${os.name.lowercase(Locale.ROOT)}"
+        log.info("Desktop TLS trust: $desc (${effectiveTm.acceptedIssuers.size} issuers)")
+        return PlatformTlsTrust(sslContext.socketFactory, effectiveTm, desc)
+    }
+
+    private class DenyEnforcingX509TrustManager(
+        private val delegate: X509TrustManager,
+        private val macOsTrustPolicy: DesktopCaBundleExporter.MacOsTrustPolicy,
+    ) : X509ExtendedTrustManager() {
+        private fun checkChainNotDenied(chain: Array<out X509Certificate>?) {
+            if (chain == null) return
+            for (cert in chain) {
+                if (macOsTrustPolicy.isDenied(cert)) {
+                    throw CertificateException("Certificate is explicitly denied by macOS Keychain trust settings")
+                }
+            }
+        }
+
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+            checkChainNotDenied(chain)
+            delegate.checkClientTrusted(chain, authType)
+        }
+
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+            checkChainNotDenied(chain)
+            delegate.checkServerTrusted(chain, authType)
+        }
+
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
+            checkChainNotDenied(chain)
+            if (delegate is X509ExtendedTrustManager) delegate.checkClientTrusted(chain, authType, socket)
+            else delegate.checkClientTrusted(chain, authType)
+        }
+
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
+            checkChainNotDenied(chain)
+            if (delegate is X509ExtendedTrustManager) delegate.checkServerTrusted(chain, authType, socket)
+            else delegate.checkServerTrusted(chain, authType)
+        }
+
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
+            checkChainNotDenied(chain)
+            if (delegate is X509ExtendedTrustManager) delegate.checkClientTrusted(chain, authType, engine)
+            else delegate.checkClientTrusted(chain, authType)
+        }
+
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
+            checkChainNotDenied(chain)
+            if (delegate is X509ExtendedTrustManager) delegate.checkServerTrusted(chain, authType, engine)
+            else delegate.checkServerTrusted(chain, authType)
+        }
+
+        override fun getAcceptedIssuers(): Array<X509Certificate> = delegate.acceptedIssuers
     }
 }
 

@@ -383,7 +383,7 @@ internal class SinglePlaybackProgressDelegate(
             } else {
                 saveWatchProgressInternal("offline_vod", offline.downloadId, offline.title, null, posMs, durMs, profileId = offline.profileId)
             }
-            if (offline.sourceId == "plex") {
+            if (offline.sourceId == "plex" && (markCompleted || posMs >= 5_000L)) {
                 // M84: Do not mark a multi-part Plex title watched if the downloaded file is shorter than the full item.
                 val plexState = store.uiStateHolder.value.plex
                 val residentTotalMs = (sequenceOf(plexState.detailItem).filterNotNull() +

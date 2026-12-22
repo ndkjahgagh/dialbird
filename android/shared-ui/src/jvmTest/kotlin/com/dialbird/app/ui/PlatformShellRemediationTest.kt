@@ -150,6 +150,14 @@ class PlatformShellRemediationTest {
         try {
             val target = File(tempDir, "backup.json")
             writeOwnerOnlyTextFile(target, """{"ok":true}""")
+            val path = target.toPath()
+            if (Files.getFileStore(path).supportsFileAttributeView("posix")) {
+                assertEquals(java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(path))
+            } else {
+                val view = requireNotNull(Files.getFileAttributeView(path, java.nio.file.attribute.AclFileAttributeView::class.java))
+                val grants = view.acl.filter { it.type() == java.nio.file.attribute.AclEntryType.ALLOW }
+                assertEquals(setOf(view.owner), grants.map { it.principal() }.toSet())
+            }
             assertEquals("""{"ok":true}""", target.readText(Charsets.UTF_8))
             val failed = runCatching {
                 writeOwnerOnlyTextFile(target, "replacement") { channel, bytes ->

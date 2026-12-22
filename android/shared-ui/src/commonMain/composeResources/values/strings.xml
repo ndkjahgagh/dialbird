@@ -342,6 +342,7 @@
     <string name="guide_ctx_no_epg_matches">No indexed EPG channels matched. Try another query or use Manual tvg-id.</string>
     <string name="guide_ctx_showing_epg_matches">Showing %1$d of %2$d matches — refine search to narrow.</string>
     <string name="guide_ctx_custom_tvgid_label">Custom EPG tvg-id</string>
+    <string name="guide_ctx_apply_suggested_epg">Use suggested guide %1$s</string>
     <string name="guide_ctx_apply_epg_id">Apply EPG ID</string>
 
     <!-- Browse Screens (Favorites & All Channels) -->
@@ -809,7 +810,7 @@
     <string name="settings_hidden_channels_subtitle">Restore any channel previously hidden from the TV Guide or channel directory.</string>
     <string name="settings_restore_channel">Restore %1$s</string>
     <string name="settings_delete_source_title">Delete IPTV source?</string>
-    <string name="settings_delete_source_body">Remove "%1$s" and its synced channels, guide data, and saved credentials from this device?</string>
+    <string name="settings_delete_source_body">Remove "%1$s" and its synced channels, guide data, and saved credentials from this device? Scheduled recordings for this source will be canceled.</string>
     <string name="settings_delete_source_confirm">Delete Source</string>
 
     <!-- Settings: Backup & Restore -->
@@ -1287,6 +1288,7 @@
     <string name="err_sync_select_doc_again">Select the playlist document again to grant read access</string>
     <string name="err_sync_playlist_doc_unavailable">Playlist document unavailable</string>
     <string name="err_sync_empty_playlist">Empty playlist response</string>
+    <string name="err_sync_ambiguous_saved_channels">Some saved channels could not be matched. Review your favorites and channel links.</string>
     <string name="err_sync_invalid_playlist">Invalid playlist. Existing catalog retained.</string>
     <string name="err_sync_no_live_channels">No live channels in this source.</string>
     <string name="err_sync_empty_xmltv_response">Empty XMLTV response</string>
@@ -1373,7 +1375,10 @@
     <string name="settings_dvr_ad_skip_subtitle">Detect broadcast SCTE-35 commercial break cues while recording MPEG-TS streams</string>
     <string name="settings_dvr_ad_skip_title">DVR Commercial Skip</string>
     <string name="source_default_name_hdhomerun">HDHomeRun OTA Tuner</string>
-    <string name="source_groups_badge_active">%1$d groups</string>
+    <plurals name="source_groups_badge_active">
+        <item quantity="one">%1$d group</item>
+        <item quantity="other">%1$d groups</item>
+    </plurals>
     <string name="source_groups_dialog_all_subtitle">All channel groups will be imported.</string>
     <string name="source_groups_choose_hint">Choose the groups to import or select Import All.</string>
     <string name="source_groups_limit">You can select up to %1$d groups. You selected %2$d.</string>
@@ -1955,10 +1960,10 @@
     <string name="vod_tmdb_rating_badge">TMDB ★ %1$s</string>
     <string name="vod_cast_label">Cast</string>
     <string name="vod_director_label">Director</string>
-    <string name="vod_person_filter_active">Filtered by person: %1$s</string>
+    <string name="vod_person_filter_active">Indexed titles featuring %1$s</string>
     <!-- v3.3.0 Settings: Engine Default, TMDB Key & Self-Hosted Sync -->
     <string name="settings_engine_default_title">Default Playback Engine</string>
-    <string name="settings_engine_default_subtitle">Choose Auto, Primary (Media3 / Native), or Compatibility (libmpv / Fallback) as the global default.</string>
+    <string name="settings_engine_default_subtitle">Choose a default player. On Android, streams that need authentication headers use Media3 even in Compatibility mode (libmpv).</string>
     <string name="settings_tmdb_title">TMDB Metadata Enrichment (Optional)</string>
     <string name="settings_tmdb_subtitle">Optional: supply your own TMDB API Read Access Token to fetch ratings, overviews, and cast/director chips. Zero requests are made without your token.</string>
     <string name="settings_tmdb_token_label">TMDB API Read Access Token</string>
@@ -2155,7 +2160,7 @@
     <string name="settings_watched_threshold_title">Watched Completion Threshold</string>
     <string name="settings_watched_threshold_subtitle">Percentage watched before automatically marking titles complete</string>
     <string name="settings_doh_title">Public DNS-over-HTTPS (DoH)</string>
-    <string name="settings_doh_subtitle">Encrypt external public hostname lookups while bypassing private LAN, Plex, and local NAS hosts</string>
+    <string name="settings_doh_subtitle">Encrypt public DNS queries. LAN, Plex, local NAS and native libmpv playback use system DNS.</string>
     <string name="settings_doh_provider_label">DoH Provider</string>
     <string name="settings_speed_test_title">Network Speed Test &amp; 30s Diagnostics</string>
     <string name="settings_speed_test_run">Run Speed Test</string>
@@ -2350,4 +2355,14 @@
     <string name="settings_schedule_start_time">Start time</string>
     <string name="settings_schedule_end_time">End time</string>
     <string name="settings_schedule_equal_time_hint">Start and end times cannot be the same.</string>
+    <string name="vod_download_wifi">Connect to Wi-Fi to download.</string>
+    <string name="vod_download_quota">Offline storage limit reached.</string>
+    <string name="vod_download_storage">Not enough free space to download.</string>
+    <string name="recordings_seek_unavailable">Part duration is not available yet.</string>
+    <string name="profiles_kids_locked_no_pin_body">Anyone can unlock Settings until a parent sets a PIN in Parental Controls.</string>
+    <string name="recordings_programme_ended">This programme has ended.</string>
+    <string name="favorites_hidden_count">Hidden as unreachable · %1$d</string>
+    <string name="pin_digits_entered">Digits entered · %1$d</string>
+    <string name="source_allow_private_lan_playlist">Allow this playlist to access devices on my local network</string>
+    <string name="user_sync_restart_required">Sync completed. Restart Dialbird to apply all changes.</string>
 </resources>

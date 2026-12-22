@@ -192,86 +192,89 @@ internal fun LeagueStandingsTab(
                             )
                         }
                     }
-                    itemsIndexed(
-                        standings.groups,
-                        key = { idx, _ -> stableGroupKeys[idx] },
-                        contentType = { _, _ -> "standings_group" },
-                    ) { _, group ->
-                        FocusableSportsInfoCard(
-                            backgroundColor = DialbirdCardSurface,
-                            padding = 12.dp,
-                            verticalSpacing = 6.dp,
-                        ) {
-                            if (group.name.isNotBlank()) {
-                                Text(
-                                    text = group.name,
-                                    color = DialbirdWhite,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    standings.groups.forEachIndexed { groupIdx, group ->
+                        val usePoints = group.entries.none { it.winPercent.isNotBlank() } && group.entries.any { it.points.isNotBlank() }
+                        itemsIndexed(
+                            group.entries.chunked(6).ifEmpty { listOf(emptyList()) },
+                            key = { chunk, _ -> "${stableGroupKeys[groupIdx]}_$chunk" },
+                            contentType = { _, _ -> "standings_group" },
+                        ) { chunk, rows ->
+                            FocusableSportsInfoCard(
+                                backgroundColor = DialbirdCardSurface,
+                                padding = 12.dp,
+                                verticalSpacing = 6.dp,
                             ) {
-                                Text("#", color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(24.dp))
-                                Text(stringResource(Res.string.sports_standings_col_team), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                                Text(stringResource(Res.string.sports_standings_col_wl), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(58.dp), textAlign = TextAlign.End)
-                                Text(stringResource(Res.string.sports_standings_col_pct), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(46.dp), textAlign = TextAlign.End)
-                                Text(stringResource(Res.string.sports_standings_col_gb), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(38.dp), textAlign = TextAlign.End)
-                            }
-                            Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
-                            group.entries.forEachIndexed { idx, row ->
-                                val wl = if (row.ties.isNotBlank() && row.ties != "0") {
-                                    "${row.wins}-${row.losses}-${row.ties}"
-                                } else {
-                                    "${row.wins}-${row.losses}"
+                                if (group.name.isNotBlank()) {
+                                    Text(
+                                        text = group.name,
+                                        color = DialbirdWhite,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
                                 }
                                 Row(
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(
-                                        text = (row.seed ?: (idx + 1)).toString(),
-                                        color = DialbirdTextMuted,
-                                        style = TabularTextStyle,
-                                        fontSize = 12.sp,
-                                        modifier = Modifier.width(24.dp),
-                                    )
-                                    Text(
-                                        text = row.teamName.ifBlank { row.abbreviation },
-                                        color = DialbirdWhite,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Text(
-                                        text = wl.ifBlank { "—" },
-                                        color = DialbirdWhite,
-                                        style = TabularTextStyle,
-                                        fontSize = 12.sp,
-                                        textAlign = TextAlign.End,
-                                        modifier = Modifier.width(58.dp),
-                                    )
-                                    Text(
-                                        text = row.winPercent.ifBlank { "—" },
-                                        color = DialbirdTextMuted,
-                                        style = TabularTextStyle,
-                                        fontSize = 12.sp,
-                                        textAlign = TextAlign.End,
-                                        modifier = Modifier.width(46.dp),
-                                    )
-                                    Text(
-                                        text = row.gamesBack.ifBlank { "—" },
-                                        color = DialbirdTextMuted,
-                                        style = TabularTextStyle,
-                                        fontSize = 12.sp,
-                                        textAlign = TextAlign.End,
-                                        modifier = Modifier.width(38.dp),
-                                    )
+                                    Text("#", color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(24.dp))
+                                    Text(stringResource(Res.string.sports_standings_col_team), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                    Text(stringResource(Res.string.sports_standings_col_wl), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(58.dp), textAlign = TextAlign.End)
+                                    Text(if (usePoints) "PTS" else stringResource(Res.string.sports_standings_col_pct), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(46.dp), textAlign = TextAlign.End)
+                                    Text(stringResource(Res.string.sports_standings_col_gb), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(38.dp), textAlign = TextAlign.End)
+                                }
+                                Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
+                                rows.forEachIndexed { idx, row ->
+                                    val wl = if (row.ties.isNotBlank() && row.ties != "0") {
+                                        "${row.wins}-${row.losses}-${row.ties}"
+                                    } else {
+                                        "${row.wins}-${row.losses}"
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = (row.seed ?: (chunk * 6 + idx + 1)).toString(),
+                                            color = DialbirdTextMuted,
+                                            style = TabularTextStyle,
+                                            fontSize = 12.sp,
+                                            modifier = Modifier.width(24.dp),
+                                        )
+                                        Text(
+                                            text = row.teamName.ifBlank { row.abbreviation },
+                                            color = DialbirdWhite,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            text = wl.ifBlank { "—" },
+                                            color = DialbirdWhite,
+                                            style = TabularTextStyle,
+                                            fontSize = 12.sp,
+                                            textAlign = TextAlign.End,
+                                            modifier = Modifier.width(58.dp),
+                                        )
+                                        Text(
+                                            text = (if (usePoints) row.points else row.winPercent).ifBlank { "—" },
+                                            color = DialbirdTextMuted,
+                                            style = TabularTextStyle,
+                                            fontSize = 12.sp,
+                                            textAlign = TextAlign.End,
+                                            modifier = Modifier.width(46.dp),
+                                        )
+                                        Text(
+                                            text = row.gamesBack.ifBlank { "—" },
+                                            color = DialbirdTextMuted,
+                                            style = TabularTextStyle,
+                                            fontSize = 12.sp,
+                                            textAlign = TextAlign.End,
+                                            modifier = Modifier.width(38.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -398,8 +401,8 @@ internal fun BoxScoreDialog(
 
                     listOfNotNull(away, home).forEachIndexed { teamIdx, team ->
                         val teamKey = team.teamId.ifBlank { team.abbreviation.ifBlank { "team_$teamIdx" } }
-                        if (team.teamStats.isNotEmpty()) {
-                            item(key = "team_stats_${teamKey}_$teamIdx") {
+                        team.teamStats.chunked(6).forEachIndexed { chunk, stats ->
+                            item(key = "team_stats_${teamKey}_${teamIdx}_$chunk") {
                                 FocusableSportsInfoCard(
                                     backgroundColor = DialbirdCardSurface,
                                     padding = 10.dp,
@@ -411,7 +414,7 @@ internal fun BoxScoreDialog(
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold,
                                     )
-                                    team.teamStats.forEach { stat ->
+                                    stats.forEach { stat ->
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.SpaceBetween,

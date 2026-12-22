@@ -1,5 +1,6 @@
 package com.dialbird.app.store
 
+import com.dialbird.app.data.db.readChannelCatalog
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.UnifiedContinueWatchingItem
@@ -88,20 +89,20 @@ internal class CatalogProjectionCoordinator(
     private var rawChannelsForNormTitle: List<ChannelEntity> = emptyList()
 
     @Volatile
-    private var rawChannelsByNormTitleCache: Map<String, List<ChannelEntity>>? = null
+    private var rawChannelsByNormTitleCache: Pair<List<ChannelEntity>, Map<String, List<ChannelEntity>>>? = null
 
     /** A3 lazy normTitle index: avoids normalizing 50k+ channel titles on every catalog reload until queried. */
     val rawChannelsByNormTitle: Map<String, List<ChannelEntity>>
         get() {
-            rawChannelsByNormTitleCache?.let { return it }
             val snapshot = rawChannelsForNormTitle
+            rawChannelsByNormTitleCache?.takeIf { it.first === snapshot }?.let { return it.second }
             if (snapshot.isEmpty()) return emptyMap()
             val byTitle = HashMap<String, MutableList<ChannelEntity>>()
             for (ch in snapshot) {
                 val nt = ParentalGate.normalizeTitleForMatch(ch.title)
                 if (nt.isNotEmpty()) byTitle.getOrPut(nt) { ArrayList(2) }.add(ch)
             }
-            rawChannelsByNormTitleCache = byTitle
+            if (rawChannelsForNormTitle === snapshot) rawChannelsByNormTitleCache = snapshot to byTitle
             return byTitle
         }
 
@@ -126,7 +127,11 @@ internal class CatalogProjectionCoordinator(
     var manualFeedGroups: Map<String, List<ChannelEntity>> = emptyMap()
 
     @Volatile
-    var rawContinueWatching: List<PlaybackProgressEntity> = emptyList()
+    // Retain all rows for progressByKey. Only the visible rail is capped at 30.
+    internal var allProgressRows: List<PlaybackProgressEntity> = emptyList()
+    var rawContinueWatching: List<PlaybackProgressEntity>
+        get() = allProgressRows.take(30)
+        set(rows) { allProgressRows = rows }
 
     @Volatile
     var rawReplays: List<SportsReplayEntity> = emptyList()
@@ -534,7 +539,7 @@ internal class CatalogProjectionCoordinator(
                 lastObservedProfileId == uiSnap.activeProfile.id
             if (alreadyPublishedSame) return@withLock
             val rawAllEnabled = withContext(store.ioDispatcher) {
-                store.db.channelDao().getAllEnabledChannels().also {
+                store.db.readChannelCatalog(rawEnabledChannelsById).also {
                     latestRawEnabledChannels.set(it)
                     updateRawEnabledIndexes(it)
                 }
@@ -591,7 +596,7 @@ internal class CatalogProjectionCoordinator(
         val hasProfileCountryFilter = ProfileController.parseCountryFilter(effProfile.countryFilterJson)?.isActive == true
         val hasProfileFilter = hasProfileGroupFilter || hasProfileCountryFilter
         val effRecordings = snap.recordings
-        val effContinueWatching = rawContinueWatching
+        val effContinueWatching = allProgressRows
         val effVodDownloads = rawVodDownloads.ifEmpty { snap.vodDownloads }
         val enabled = effSources.filter { it.enabled }
 
@@ -679,7 +684,7 @@ internal class CatalogProjectionCoordinator(
                 buckets = orderedBuckets,
                 selectedBucket = snap.selectedBucket?.takeIf { it in orderedBuckets },
                 availableCustomGroups = customGroups,
-                continueWatching = filteredCw,
+                continueWatching = filteredCw.take(30),
                 progressByKey = progressMap,
             )
             // H16: Re-filter offline downloads (including saved catch-up rows) against the newly projected channels.
@@ -695,7 +700,7 @@ internal class CatalogProjectionCoordinator(
                 allowedById = allowedById,
                 visible = visibleFiltered,
                 buckets = orderedBuckets,
-                continueWatching = filteredCw,
+                continueWatching = filteredCw.take(30),
                 progressByKey = progressMap,
                 unifiedContinueWatching = unifiedCw,
                 vodDownloads = filteredDownloads,
@@ -812,7 +817,7 @@ internal class CatalogProjectionCoordinator(
     // Check the captured list under the UI update lock so an older projection cannot
     // drop a newly loaded bookmark or restore one that playback just cleared.
     private fun MainUiState.withLatestWatchProgress(captured: List<PlaybackProgressEntity>): MainUiState {
-        val latest = rawContinueWatching
+        val latest = allProgressRows
         return if (latest === captured) this else projectWatchProgress(this, latest)
     }
 
@@ -827,7 +832,7 @@ internal class CatalogProjectionCoordinator(
             vodDownloads = state.vodDownloads,
             stateForOfflineCheck = state,
         )
-        val projected = state.copy(continueWatching = progress, progressByKey = progress.associateBy { it.itemKey })
+        val projected = state.copy(continueWatching = progress.take(30), progressByKey = progress.associateBy { it.itemKey })
         return projected.copy(unifiedContinueWatching = computeUnifiedContinueWatching(projected))
     }
 
@@ -876,7 +881,7 @@ internal class CatalogProjectionCoordinator(
             store.db.recordingDao().observe().collectLatest { all ->
                 rawRecordings = all
                 val snap = store.uiStateHolder.value
-                val progress = rawContinueWatching
+                val progress = allProgressRows
                 val projection = withContext(store.defaultDispatcher) {
                     val rawChannels = latestRawEnabledChannels.get().ifEmpty { snap.allEnabledChannels }
                     val recs = store.parentalSession.filterRecordingsForState(all, snap)
@@ -892,15 +897,15 @@ internal class CatalogProjectionCoordinator(
                     )
                     val map = cw.associateBy { it.itemKey }
                     val ucw = computeUnifiedContinueWatching(
-                        snap.copy(recordings = recs, continueWatching = cw, progressByKey = map),
+                        snap.copy(recordings = recs, continueWatching = cw.take(30), progressByKey = map),
                     )
-                    RecordingProjection(recs, cw, map, ucw)
+                    RecordingProjection(recs, cw.take(30), map, ucw)
                 }
                 store.uiStateHolder.update { cur ->
                     val usePrecomputed = sameProjectionSessionGuard(cur, snap)
                     if (!usePrecomputed) return@update projectWatchProgress(
                         cur.copy(recordings = store.parentalSession.filterRecordingsForState(all, cur)),
-                        rawContinueWatching,
+                        allProgressRows,
                     )
                     cur.copy(
                         recordings = projection.recs,
@@ -918,9 +923,9 @@ internal class CatalogProjectionCoordinator(
             activeProfileIds.flatMapLatest { pid ->
                 store.db.playbackProgressDao().observeAll(pid)
             }.collectLatest { allItems ->
-                val items = allItems.take(30)
+                val items = allItems
                 allProgressByKey = allItems.associateBy { it.itemKey }
-                rawContinueWatching = items
+                allProgressRows = items
                 val snap = store.uiStateHolder.value
                 val (filteredCw, progressMap, unifiedCw) = withContext(store.defaultDispatcher) {
                     val rawChannels = latestRawEnabledChannels.get().ifEmpty { snap.allEnabledChannels }
@@ -934,19 +939,9 @@ internal class CatalogProjectionCoordinator(
                         vodDownloads = rawVodDownloads.ifEmpty { snap.vodDownloads },
                         stateForOfflineCheck = snap,
                     )
-                    val allFiltered = if (allItems.size <= 30) cw else store.parentalSession.filterContinueWatchingForParent(
-                        items = allItems,
-                        parent = snap.parent,
-                        recordings = snap.recordings,
-                        allEnabledChannels = rawChannels,
-                        channelPrefs = snap.channelPrefs,
-                        activeProfile = snap.activeProfile,
-                        vodDownloads = rawVodDownloads.ifEmpty { snap.vodDownloads },
-                        stateForOfflineCheck = snap,
-                    )
-                    val map = allFiltered.associateBy { it.itemKey }
+                    val map = cw.associateBy { it.itemKey }
                     val ucw = computeUnifiedContinueWatching(
-                        snap.copy(continueWatching = cw, progressByKey = map),
+                        snap.copy(continueWatching = cw.take(30), progressByKey = map),
                     )
                     Triple(cw, map, ucw)
                 }
@@ -955,7 +950,7 @@ internal class CatalogProjectionCoordinator(
                         projectWatchProgress(cur, items)
                     } else {
                         cur.copy(
-                            continueWatching = filteredCw,
+                            continueWatching = filteredCw.take(30),
                             progressByKey = progressMap,
                             unifiedContinueWatching = unifiedCw,
                         )
@@ -1068,7 +1063,7 @@ internal class CatalogProjectionCoordinator(
                 }
                 val rawAllEnabled = if (sourcesCatalogChanged) {
                     withContext(store.ioDispatcher) {
-                        store.db.channelDao().getAllEnabledChannels().also {
+                        store.db.readChannelCatalog(rawEnabledChannelsById).also {
                             latestRawEnabledChannels.set(it)
                             updateRawEnabledIndexes(it)
                         }
@@ -1172,7 +1167,7 @@ internal class CatalogProjectionCoordinator(
                 }
                 rawVodDownloads = downloads
                 val snap = store.uiStateHolder.value
-                val progress = rawContinueWatching
+                val progress = allProgressRows
                 val projection = withContext(store.defaultDispatcher) {
                     val dls = downloads.filter { store.parentalSession.canAccessOfflineDownload(it, snap) }
                     val rawChannels = latestRawEnabledChannels.get().ifEmpty { snap.allEnabledChannels }
@@ -1188,9 +1183,9 @@ internal class CatalogProjectionCoordinator(
                     )
                     val map = cw.associateBy { it.itemKey }
                     val ucw = computeUnifiedContinueWatching(
-                        snap.copy(vodDownloads = dls, continueWatching = cw, progressByKey = map),
+                        snap.copy(vodDownloads = dls, continueWatching = cw.take(30), progressByKey = map),
                     )
-                    DownloadProjection(dls, cw, map, ucw)
+                    DownloadProjection(dls, cw.take(30), map, ucw)
                 }
                 lastDownloadEmitAtMs = store.storePlatform.currentTimeMs()
                 lastDownloadStatusSignature = statusSignature
@@ -1198,7 +1193,7 @@ internal class CatalogProjectionCoordinator(
                     val sameGuard = sameProjectionSessionGuard(cur, snap)
                     if (!sameGuard) return@update projectWatchProgress(
                         cur.copy(vodDownloads = downloads.filter { store.parentalSession.canAccessOfflineDownload(it, cur) }),
-                        rawContinueWatching,
+                        allProgressRows,
                     )
                     cur.copy(
                         vodDownloads = projection.downloads,
@@ -1328,7 +1323,7 @@ internal class CatalogProjectionCoordinator(
                     val watchlistForProfile = withContext(store.ioDispatcher) {
                         UxPreferencesStore.readVodWatchlist(store.prefs, profileId = snap.activeProfile.id)
                     }
-                    val progress = rawContinueWatching
+                    val progress = allProgressRows
                     val projection = withContext(store.defaultDispatcher) {
                         val dls = rawDls.filter { store.parentalSession.canAccessOfflineDownload(it, snap) }
                         val wl = store.parentalSession.filterVodWatchlistForState(watchlistForProfile, snap)
@@ -1345,9 +1340,9 @@ internal class CatalogProjectionCoordinator(
                         )
                         val map = cw.associateBy { it.itemKey }
                         val ucw = computeUnifiedContinueWatching(
-                            snap.copy(vodDownloads = dls, vodWatchlist = wl, continueWatching = cw, progressByKey = map),
+                            snap.copy(vodDownloads = dls, vodWatchlist = wl, continueWatching = cw.take(30), progressByKey = map),
                         )
-                        PlexSessionProjection(dls, wl, cw, map, ucw)
+                        PlexSessionProjection(dls, wl, cw.take(30), map, ucw)
                     }
                     store.uiStateHolder.update { cur ->
                         // A toggle can commit while the preference read or filtering is in flight.
@@ -1359,7 +1354,7 @@ internal class CatalogProjectionCoordinator(
                                     vodDownloads = rawDls.filter { store.parentalSession.canAccessOfflineDownload(it, cur) },
                                     vodWatchlist = latestVisibleWatchlist(cur),
                                 ),
-                                rawContinueWatching,
+                                allProgressRows,
                             )
                         } else {
                             cur.copy(
@@ -1396,7 +1391,7 @@ internal class CatalogProjectionCoordinator(
         val typedRecents = recents as List<RecentChannelEntity>
         @Suppress("UNCHECKED_CAST")
         val allTypedProgress = allProgressItems as List<PlaybackProgressEntity>
-        val typedProgress = allTypedProgress.take(30)
+        val typedProgress = allTypedProgress
         @Suppress("UNCHECKED_CAST")
         val typedDownloads = downloads as List<VodDownloadEntity>
 
@@ -1427,22 +1422,12 @@ internal class CatalogProjectionCoordinator(
                 vodDownloads = typedDownloads,
                 stateForOfflineCheck = snap,
             )
-            val allFiltered = if (allTypedProgress.size <= 30) cw else store.parentalSession.filterContinueWatchingForParent(
-                items = allTypedProgress,
-                parent = snap.parent,
-                recordings = snap.recordings,
-                allEnabledChannels = rawChannels,
-                channelPrefs = snap.channelPrefs,
-                activeProfile = snap.activeProfile,
-                vodDownloads = typedDownloads,
-                stateForOfflineCheck = snap,
-            )
-            val map = allFiltered.associateBy { it.itemKey }
+            val map = cw.associateBy { it.itemKey }
             val preview = snap.copy(
                 favoriteChannelIds = typedFavs.map { it.channelId }.toSet(),
                 favoriteOrderIds = typedFavs.map { it.channelId },
                 recentChannelIds = typedRecents.map { it.channelId },
-                continueWatching = cw,
+                continueWatching = cw.take(30),
                 progressByKey = map,
                 vodDownloads = dls,
                 vodWatchlist = wl,
@@ -1457,7 +1442,7 @@ internal class CatalogProjectionCoordinator(
         @Suppress("UNCHECKED_CAST")
         val finalWl = filteredWl as List<VodWatchlistItem>
         @Suppress("UNCHECKED_CAST")
-        val finalCw = filteredCw as List<PlaybackProgressEntity>
+        val finalCw = (filteredCw as List<PlaybackProgressEntity>).take(30)
         @Suppress("UNCHECKED_CAST")
         val finalMap = progressMap as Map<String, PlaybackProgressEntity>
         @Suppress("UNCHECKED_CAST")
@@ -1465,7 +1450,7 @@ internal class CatalogProjectionCoordinator(
         withContext(store.mainImmediate) {
             if (store.uiStateHolder.value.activeProfile != snap.activeProfile) return@withContext
             allProgressByKey = allTypedProgress.associateBy { it.itemKey }
-            rawContinueWatching = typedProgress
+            allProgressRows = typedProgress
             rawVodDownloads = typedDownloads
             hasLoadedFavoritesFromRoom = true
             hasLoadedRecentsFromRoom = true
@@ -1515,7 +1500,9 @@ internal class CatalogProjectionCoordinator(
 
     fun toggleFavorite(channelId: String, channelTitle: String = "") {
         if (!store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
-        val profileId = store.uiStateHolder.value.activeProfile.id
+        val owner = store.uiStateHolder.value
+        val profileId = owner.activeProfile.id
+        val wasRestricted = owner.isMutationRestricted
         store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
             val removedExisting = store.db.runInWriteTransaction {
                 val all = store.db.favoriteDao().getAll(profileId)
@@ -1546,7 +1533,8 @@ internal class CatalogProjectionCoordinator(
                                 // P0-03: Never mutate a previous profile or locked session via a stale Undo toast.
                                 val cur = store.uiStateHolder.value
                                 if (cur.activeProfile.id != profileId ||
-                                    cur.isMutationRestricted ||
+                                    (cur.isMutationRestricted && !wasRestricted) ||
+                                    cur.isProfileSelectionRequired ||
                                     !store.parentalSession.allowsChannelIdWithPrefs(channelId)
                                 ) {
                                     return@ToastAction

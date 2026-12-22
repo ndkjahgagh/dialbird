@@ -523,6 +523,7 @@ internal class SinglePlaybackRecoveryDelegate(
         backupDnsIndex: Int,
         preserveTrackOverrides: Boolean,
         overrideUrl: String? = null,
+        resumePlayback: Boolean? = null,
     ) {
         val handle = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal() else null
         // M32: Preserve intended/last-good non-live position when non-Media3 engines report 0 after a failed open.
@@ -537,6 +538,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     forcedFormat = forcedFormat,
                     backupDnsIndex = backupDnsIndex,
                     overrideUrl = overrideUrl,
+                    playWhenReady = resumePlayback ?: true,
                     preserveTrackOverrides = preserveTrackOverrides,
                 )
             is ActivePlaybackTarget.CatchupProgram ->
@@ -547,6 +549,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     forcedFormat = forcedFormat,
                     backupDnsIndex = backupDnsIndex,
                     initialStartPositionMs = fallbackNonLivePos,
+                    resumePlayback = resumePlayback,
                     preserveTrackOverrides = preserveTrackOverrides,
                 )
             is ActivePlaybackTarget.ReplayVod ->
@@ -556,6 +559,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     forcedFormat = forcedFormat,
                     backupDnsIndex = backupDnsIndex,
                     initialStartPositionMs = fallbackNonLivePos,
+                    resumePlayback = resumePlayback,
                     preserveTrackOverrides = preserveTrackOverrides,
                 )
             is ActivePlaybackTarget.IptvVodItem ->
@@ -565,6 +569,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     forcedFormat = forcedFormat,
                     backupDnsIndex = backupDnsIndex,
                     initialStartPositionMs = fallbackNonLivePos,
+                    resumePlayback = resumePlayback,
                     preserveTrackOverrides = preserveTrackOverrides,
                 )
             is ActivePlaybackTarget.JellyfinItemTarget ->
@@ -572,6 +577,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     target = target,
                     preferExtAudio = preferExtAudio,
                     initialStartPositionMs = fallbackNonLivePos,
+                    resumePlayback = resumePlayback ?: true,
                     preserveTrackOverrides = preserveTrackOverrides,
                 )
             is ActivePlaybackTarget.PlexItemTarget ->
@@ -579,6 +585,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     target = target,
                     preferExtAudio = preferExtAudio,
                     initialTitlePositionMs = fallbackNonLivePos,
+                    resumePlayback = resumePlayback ?: true,
                     preserveTrackOverrides = preserveTrackOverrides,
                 )
             null -> {
@@ -587,7 +594,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     playback.mediaPipelines.openOfflineDownloadInPlayer(
                         download = offlineDl,
                         preferExtAudio = preferExtAudio,
-                        playWhenReady = true,
+                        playWhenReady = resumePlayback ?: true,
                         overrideStartPositionMs = fallbackNonLivePos,
                         preserveDecoderOverride = if (preferExtAudio) {
                             VideoDecoderMode.SOFTWARE
@@ -609,14 +616,17 @@ internal class SinglePlaybackRecoveryDelegate(
             return
         }
         if (!store.hostLifecycle.isHostForeground && !store.hostLifecycle.backgroundLiveAudioActive) return
+        val intent = playback.offlinePlayIntent
+        val target = store.activeTarget
         val dnsIdx = playback.waitingForConnectivityDnsIndex
         playback.waitingForConnectivitySlot0 = false
         val prefExt = store.slotState0Internal()?.preferExtensionAudio == true ||
             st.singlePlayer.videoDecoderOverride == VideoDecoderMode.SOFTWARE
         store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
-            if (!store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen) return@launchTracked
+            if (store.activeTarget !== target || !store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen) return@launchTracked
             startTargetPlaybackAtDnsIndex(
-                target = store.activeTarget,
+                target = target,
+                resumePlayback = intent,
                 preferExtAudio = prefExt,
                 forcedFormat = StreamFormat.AUTO,
                 backupDnsIndex = dnsIdx,
@@ -1028,6 +1038,9 @@ internal class SinglePlaybackRecoveryDelegate(
             !store.sync.isNetworkOnline()
         ) {
             playback.captureSlot0NonLivePositionBeforeStop()
+            if (!playback.waitingForConnectivitySlot0) {
+                playback.offlinePlayIntent = !store.uiStateHolder.value.singlePlayer.isPaused
+            }
             playback.waitingForConnectivitySlot0 = true
             playback.waitingForConnectivityDnsIndex = playback.singlePlayerBackupDnsIndex
             store.slot0HandleInternal().stop(clearItems = false)

@@ -51,14 +51,16 @@ enum PlexBadgeHelper {
                 appendUnique("HDR10")
             }
         }
-        let audioCodec = (streams.first(where: { $0.isAudio && $0.selected })?.codec
-            ?? streams.first(where: { $0.isAudio })?.codec
-            ?? ver.audioCodec).lowercased()
+        let audioStream = streams.first(where: { $0.isAudio && $0.selected })
+            ?? streams.first(where: { $0.isAudio })
+        let audioCodec = (audioStream?.codec ?? ver.audioCodec).lowercased()
+        let isDts = audioCodec.contains("dts") || audioCodec == "dca"
+        let audioProfile = audioStream?.profile.lowercased() ?? ""
         if audioCodec.contains("truehd") {
             appendUnique("TrueHD")
-        } else if audioCodec.contains("dts") && (audioCodec.contains("hd") || audioCodec.contains("ma") || audioCodec.contains("x")) {
+        } else if isDts && (["ma", "hra"].contains(audioProfile) || audioCodec.contains("hd") || audioCodec.contains("ma") || audioCodec.contains("x")) {
             appendUnique("DTS-HD")
-        } else if audioCodec.contains("dts") {
+        } else if isDts {
             appendUnique("DTS")
         } else if audioCodec.contains("eac3") {
             appendUnique("EAC3")
@@ -1388,15 +1390,22 @@ struct PlexDetailSheet: View {
                 initializedTargetKey = ""
                 automaticSubtitleTarget = nil
             }
-            .onChange(of: playableTarget?.ratingKey) { _, _ in
+            .onChange(of: streamSelectionKey(playableTarget)) { _, _ in
                 syncStreamSelection(target: playableTarget)
             }
         }
     }
 
+    private func streamSelectionKey(_ target: PlexMediaItem?) -> String {
+        guard let target else { return "" }
+        let ids = (target.primaryPart?.streams ?? []).map { String($0.id) }.joined(separator: ",")
+        return target.ratingKey + ":" + ids
+    }
+
     private func syncStreamSelection(target: PlexMediaItem?) {
-        guard let target, target.ratingKey != initializedTargetKey else { return }
-        initializedTargetKey = target.ratingKey
+        let key = streamSelectionKey(target)
+        guard let target, key != initializedTargetKey else { return }
+        initializedTargetKey = key
         automaticSubtitleTarget = nil
         let streams = target.primaryPart?.streams ?? []
         let audio = streams.filter { $0.isAudio }

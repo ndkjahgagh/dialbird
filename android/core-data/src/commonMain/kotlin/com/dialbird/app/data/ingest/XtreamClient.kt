@@ -401,6 +401,7 @@ class XtreamClient(
         categoryName: String,
         maxItems: Int = DEFAULT_MAX_VOD_PER_CATEGORY,
         backupDnsIndex: Int = 0,
+        wantedId: String? = null,
     ): VodCategoryPageResult {
         val apiBase = StreamUrlResolver.resolveXtreamApiUrlAtDnsIndex(secrets, backupDnsIndex)
         val u = urlEncodeFormUtf8(secrets.xtreamUsername)
@@ -416,9 +417,9 @@ class XtreamClient(
             allowPrivateLan = allowLan,
         ).use { resp ->
             if (kind == VodKind.MOVIE) {
-                parseVodStreams(resp.source, sourceId, categoryId, categoryName, maxItems, lanOrigin = lanPin)
+                parseVodStreams(resp.source, sourceId, categoryId, categoryName, maxItems, lanOrigin = lanPin, wantedId = wantedId)
             } else {
-                parseSeriesList(resp.source, sourceId, categoryId, categoryName, maxItems, lanOrigin = lanPin)
+                parseSeriesList(resp.source, sourceId, categoryId, categoryName, maxItems, lanOrigin = lanPin, wantedId = wantedId)
             }
         }
     }
@@ -878,7 +879,10 @@ class XtreamClient(
             val map = LinkedHashMap<String, String>()
             val bounded = BoundedBufferedSource(source, MAX_JSON_SMALL_BYTES).buffer()
             PureJsonReader(bounded, lenient = true).use { reader ->
-                val ok = forEachArrayOrObjectItem(reader) {
+                val ok = forEachArrayOrObjectItem(reader, handleObjectEntry = { key ->
+                    if (key == "error" || key == "user_info") throw IOException("Invalid Xtream categories response")
+                    false
+                }) {
                     if (map.size >= MAX_CATEGORIES) throw IOException("Xtream category limit exceeded")
                     if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
                         reader.skipValue()
@@ -1183,6 +1187,7 @@ class XtreamClient(
             categoryName: String,
             maxItems: Int = DEFAULT_MAX_VOD_PER_CATEGORY,
             lanOrigin: LanArtworkOriginPolicy.Pin? = null,
+            wantedId: String? = null,
         ): VodCategoryPageResult {
             val out = ArrayList<VodCatalogItem>(minOf(maxItems, 256))
             val seenIds = HashSet<String>()
@@ -1246,6 +1251,7 @@ class XtreamClient(
 
                     if (streamId.isEmpty() || name.isEmpty()) return@forEachArrayOrObjectItemWhile true
                     val id = "xc_vod:$sourceId:$streamId"
+                    if (wantedId != null && wantedId != id && wantedId != streamId) return@forEachArrayOrObjectItemWhile true
                     if (!seenIds.add(id)) return@forEachArrayOrObjectItemWhile true
                     val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(name))
                     val effectiveYear = year.ifEmpty { IngestRegexes.YEAR_HINT_RE.find(cleanTitle)?.groupValues?.getOrNull(1).orEmpty() }
@@ -1267,7 +1273,7 @@ class XtreamClient(
                             isAdult = isAdult,
                         ),
                     )
-                    true
+                    wantedId == null
                 }
                 if (!ok) throw IOException("Invalid Xtream on-demand catalog response")
             }
@@ -1281,6 +1287,7 @@ class XtreamClient(
             categoryName: String,
             maxItems: Int = DEFAULT_MAX_VOD_PER_CATEGORY,
             lanOrigin: LanArtworkOriginPolicy.Pin? = null,
+            wantedId: String? = null,
         ): VodCategoryPageResult {
             val out = ArrayList<VodCatalogItem>(minOf(maxItems, 256))
             val seenIds = HashSet<String>()
@@ -1339,6 +1346,7 @@ class XtreamClient(
 
                     if (seriesId.isEmpty() || name.isEmpty()) return@forEachArrayOrObjectItemWhile true
                     val id = "xc_ser:$sourceId:$seriesId"
+                    if (wantedId != null && wantedId != id && wantedId != seriesId) return@forEachArrayOrObjectItemWhile true
                     if (!seenIds.add(id)) return@forEachArrayOrObjectItemWhile true
                     val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(name))
                     val effectiveYear = year.ifEmpty { IngestRegexes.YEAR_HINT_RE.find(cleanTitle)?.groupValues?.getOrNull(1).orEmpty() }
@@ -1360,7 +1368,7 @@ class XtreamClient(
                             isAdult = isAdult,
                         ),
                     )
-                    true
+                    wantedId == null
                 }
                 if (!ok) throw IOException("Invalid Xtream on-demand catalog response")
             }

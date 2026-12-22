@@ -482,6 +482,17 @@ class CoreDataRemediationJvmTest {
             db.channelPrefDao().upsert(ChannelPrefEntity(channelId = "ch-kept", customTitle = "Renamed Kept"))
             db.channelPrefDao().upsert(ChannelPrefEntity(channelId = "ch-removed", customTitle = "Renamed Removed"))
 
+            val learnedSecrets = keptSecrets.copy(
+                streamStorageKey = "fixture-key", discoveredEpgUrls = listOf("https://seed.example/guide.xml"),
+                configuredMaxConnections = 4, sharedConnectionAccount = "account", epgCacheScope = "scope",
+            )
+            secretStore.setSecrets("src-kept", learnedSecrets)
+            val learnedSource = seed1.entries.first().entity.copy(
+                lastSyncEpochSec = 100L, lastSyncChannelCount = 1, lastSyncReadCount = 2,
+                accountExpiryEpochSec = 200L, manualExpiryEpochSec = 300L, providerConnectionLimit = 4,
+                includedGroupsJson = """["Sports"]""", serverTimezone = "Europe/Paris", playlistEtag = "etag",
+            )
+            db.playlistSourceDao().upsert(learnedSource)
             // Re-apply seed with changed digest & updated name for src-kept, removing src-removed.
             val seed2 = CustomSeedImporter.CustomSeedPayload(
                 seedId = "seed-v1",
@@ -498,7 +509,14 @@ class CoreDataRemediationJvmTest {
                     ),
                 ),
             )
+            assertTrue(CustomSeedImporter.applyPayloadSuspend(seed2.copy(replaceExisting = false), prefs, db, secretStore, digest = "merge"))
+            val expected = learnedSource.copy(name = "Kept Source Updated")
+            assertEquals(expected, db.playlistSourceDao().getAll().single { it.id == "src-kept" })
+            assertEquals(learnedSecrets, secretStore.getSecrets("src-kept"))
+            assertEquals("Removed Ch", db.channelDao().getById("ch-removed")?.title)
             assertTrue(CustomSeedImporter.applyPayloadSuspend(seed2, prefs, db, secretStore, digest = "digest-2"))
+            assertEquals(expected, db.playlistSourceDao().getAll().single { it.id == "src-kept" })
+            assertEquals(learnedSecrets, secretStore.getSecrets("src-kept"))
 
             // Kept source preserves favorites, prefs, and channels; removed source is cleaned up.
             val favIds = db.favoriteDao().getAllIdsAcrossProfiles()

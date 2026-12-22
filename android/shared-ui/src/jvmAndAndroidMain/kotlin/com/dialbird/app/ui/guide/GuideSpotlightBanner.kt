@@ -245,12 +245,13 @@ internal fun findMatchingGuideRecordingStatus(
     var hasScheduled = false
     val progStart = program.startEpochSec
     val progEnd = program.endEpochSec
+    val midpoint = progStart + (progEnd - progStart) / 2
     for (rec in recordings) {
         if (rec.channelId != channel.channelId) continue
         val recStart = rec.startMs / 1000L
         val recEnd = rec.endMs / 1000L
         val sameSlot = abs(recStart - progStart) <= 120L ||
-            (program.title.isNotBlank() && rec.title.equals(program.title, ignoreCase = true) && recEnd > progStart && recStart < progEnd)
+            (program.title.isNotBlank() && rec.title.equals(program.title, ignoreCase = true) && midpoint in recStart until recEnd)
         if (!sameSlot) continue
         when (rec.status) {
             Recording.ACTIVE -> return GuideProgramRecordingStatus.RECORDING
@@ -277,7 +278,7 @@ internal fun findMatchingGuideRecordingStatus(
         .map { it.channelId }.distinct().singleOrNull() else null
     for (rec in sourceRows) {
         if (rec.channelId != (mappedId ?: sameNameId)) continue
-        if (abs(rec.startEpochSec - progStart) > 120L) continue
+        if (midpoint !in rec.startEpochSec until rec.endEpochSec) continue
         when (rec.status) {
             DispatcharrRecordingStatus.RECORDING -> return GuideProgramRecordingStatus.RECORDING
             DispatcharrRecordingStatus.SCHEDULED -> hasScheduled = true

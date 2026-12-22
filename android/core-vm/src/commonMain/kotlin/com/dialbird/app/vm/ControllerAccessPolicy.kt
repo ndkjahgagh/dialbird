@@ -59,6 +59,6 @@ object ControllerAccessPolicy {
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?.take(maxLength)
-        return scrubbed ?: throwable::class.simpleName ?: fallback
+        return scrubbed ?: fallback
     }
 }

@@ -14,6 +14,8 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.player.BroadcastLoudnessMode
+import com.dialbird.app.player.DeviceMemoryTier
+import com.dialbird.app.player.MultiViewBudgetPolicy
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.TrackType
@@ -37,6 +39,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.TimeZone
 import kotlin.test.Test
@@ -245,6 +248,7 @@ class V355CoreVmRemediationCommonTest {
     }
 
     @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun periodicSyncSchedulerHonorsForceUpdateFromStoppedAndDrainsStaleWake() = runTest {
         val calls = mutableListOf<Boolean>()
         val done = CompletableDeferred<Unit>()
@@ -260,7 +264,9 @@ class V355CoreVmRemediationCommonTest {
         )
         sched.nudge()
         sched.configure(intervalHours = 6, enabled = true, forceUpdate = true)
-        done.await()
+        runCurrent()
+        assertTrue(done.isCompleted)
+        assertEquals(0L, testScheduler.currentTime)
         assertEquals(1, calls.size)
         assertEquals(false, calls[0])
         sched.stop()
@@ -272,6 +278,7 @@ class V355CoreVmRemediationCommonTest {
         val firstOpenStarted = CompletableDeferred<Unit>()
         val firstOpenGate = CompletableDeferred<Unit>()
         val appliedCaps = mutableListOf<Int>()
+        val videoCaps = mutableListOf<List<Int>>()
 
         val engine = object : PlaybackEngine {
             private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
@@ -320,6 +327,9 @@ class V355CoreVmRemediationCommonTest {
             override fun applyLiveSettings(slotId: Int, config: PlayerEngineConfig, aspectMode: VideoAspectMode) {
                 appliedCaps.add(slotId)
             }
+            override fun updateMultiViewSlotVideoCap(slotId: Int, maxWidth: Int, maxHeight: Int, maxFps: Int) {
+                videoCaps += listOf(slotId, maxWidth, maxHeight, maxFps)
+            }
         }
 
         val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
@@ -336,6 +346,11 @@ class V355CoreVmRemediationCommonTest {
 
             tiles.updateMultiViewTileVideoCaps(layout = "2x2", focusedSlotIndex = 1, tileCount = 2, smartScalingEnabled = true)
             assertTrue(1 in appliedCaps)
+            val expected = MultiViewBudgetPolicy.computeTileVideoCap(
+                layout = "2x2", tileIndex = 1, focusedTileIndex = 1, tileCount = 2,
+                memoryTier = DeviceMemoryTier.STANDARD, smartScalingEnabled = true,
+            )
+            assertTrue(listOf(1, expected.maxWidth, expected.maxHeight, expected.maxFrameRate) in videoCaps)
         } finally {
             tileScope.cancel()
         }

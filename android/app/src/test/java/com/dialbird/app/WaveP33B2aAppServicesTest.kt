@@ -203,6 +203,10 @@ class WaveP33B2aAppServicesTest {
         val snapshot = requireNotNull(DeepLinkAndSearchRouter.ExternalPlayerTargetSnapshot.capture(target, state))
             .copy(launchPositionMs = 600L, launchedAtElapsedMs = 900L)
         assertTrue(snapshot.matches(target.copy(plan = target.plan.copy(directPlayUrl = "")), state))
+        val encoded = snapshot.encode()
+        assertEquals(snapshot, DeepLinkAndSearchRouter.ExternalPlayerTargetSnapshot.decode(encoded))
+        assertFalse(encoded.contains("transient-header"))
+        assertFalse(encoded.contains("example.invalid"))
         assertFalse(snapshot.toString().contains("transient-header"))
         assertFalse(snapshot.toString().contains("example.invalid"))
         assertFalse(snapshot.matches(target.copy(plan = target.plan.copy(playSessionId = "new")), state))
@@ -356,6 +360,7 @@ class WaveP33B2aAppServicesTest {
     }
 
     private class StubCastHost : CastHost {
+        override fun isTargetAllowedByHost(target: ActivePlaybackTarget, rules: ParentRules) = true
         var advancedToNextPartMs: Long? = null
         var lastPersistMarkCompleted: Boolean? = null
         override fun isHostForeground(): Boolean = true

@@ -1247,13 +1247,13 @@ class DialbirdV340AuditRemediationCoreVmTest {
             assertEquals(1, store.multiView.currentTileDnsIndex(0, "xt-1"))
             assertEquals(2, store.multiView.nextTileDnsIndex(0, "xt-1", "src-xt"))
 
+            engine.openedCalls.clear()
             store.promoteMultiViewTileToFullscreen(0)
             withTimeout(5_000) {
-                store.uiState.first {
-                    it.singlePlayer.isSinglePlayerOpen &&
-                        engine.openedCalls.lastOrNull()?.request?.url?.contains("backup1.example.com") == true
-                }
+                store.uiState.first { it.singlePlayer.isSinglePlayerOpen }
+                while (engine.openedCalls.none { !it.config.isMultiView }) kotlinx.coroutines.yield()
             }
+            assertTrue(engine.openedCalls.first { !it.config.isMultiView }.request.url.contains("backup1.example.com"))
             val externalCandidates = assertNotNull(store.resolveCurrentPlaybackRequestCandidates(store.activeTarget))
             assertTrue(externalCandidates.first.first().url.contains("backup1.example.com"))
         }
@@ -1363,6 +1363,8 @@ class DialbirdV340AuditRemediationCoreVmTest {
                 lanBaseUrls = listOf("http://192.168.1.50:32400"),
             ),
         )
+        val clearedJellyfin = CompletableDeferred<Unit>()
+        val clearedPlex = CompletableDeferred<Unit>()
         val throwingVault = object : SourceSecretProvider by backing,
             SmbDvrSecretStore by backing,
             JellyfinSecretStore by backing,
@@ -1375,8 +1377,14 @@ class DialbirdV340AuditRemediationCoreVmTest {
             override fun getTmdbConfig() = backing.getTmdbConfig()
             override fun getUserSyncConfig() = backing.getUserSyncConfig()
             override fun clearSmbDvrConfig() { throw IllegalStateException("Keystore SMB delete error") }
-            override fun clearJellyfinConfig() { throw IllegalStateException("Keystore JF delete error") }
-            override fun clearPlexConfig() { throw IllegalStateException("Keystore Plex delete error") }
+            override fun clearJellyfinConfig() {
+                clearedJellyfin.complete(Unit)
+                throw IllegalStateException("Keystore JF delete error")
+            }
+            override fun clearPlexConfig() {
+                clearedPlex.complete(Unit)
+                throw IllegalStateException("Keystore Plex delete error")
+            }
         }
 
         withStore(secretStore = throwingVault, autoStartStartupLoads = true) { store, _, _ ->
@@ -1389,11 +1397,11 @@ class DialbirdV340AuditRemediationCoreVmTest {
             assertTrue(store.uiState.value.smbDvr.enabled)
 
             store.disconnectJellyfin()
-            delay(150)
+            withTimeout(5_000) { clearedJellyfin.await() }
             assertTrue(store.uiState.value.jellyfin.isConfigured)
 
             store.disconnectPlex()
-            delay(150)
+            withTimeout(5_000) { clearedPlex.await() }
             assertTrue(store.uiState.value.plex.isConfigured)
         }
     }

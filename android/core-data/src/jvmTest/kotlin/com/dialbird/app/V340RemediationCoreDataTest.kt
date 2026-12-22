@@ -195,7 +195,7 @@ class V340RemediationCoreDataTest {
             val store = InMemorySecretStore().apply { setUserSyncConfig(config) }
             val repo = UserSyncRepository(db, InMemoryPreferencesStore(), store, webDavTransport = transport)
             val legacy = """{"app":"Dialbird","schemaVersion":1,"deviceId":"legacy","exportedAtEpochMs":1000}"""
-            val future = """{"app":"Dialbird","schemaVersion":3,"deviceId":"future","exportedAtEpochMs":2000,"newField":"retain"}"""
+            val future = """{"app":"Dialbird","schemaVersion":4,"deviceId":"future","exportedAtEpochMs":2000,"newField":"retain"}"""
             for (document in listOf(future, legacy.replace("Dialbird", "OtherApp"), """{"app":"Dialbird","schemaVersion":1}""", "")) {
                 envelope = if (document.isEmpty()) "" else ConfigBackupCodec.encryptBackupJson(document, config.syncPassphrase)
                 val original = envelope
@@ -219,7 +219,7 @@ class V340RemediationCoreDataTest {
             assertEquals(1, puts)
             assertEquals(null to null, writeConditions.last())
             val upgraded = ConfigBackupCodec.decryptBackupJson(envelope, config.syncPassphrase)
-            assertTrue(""""schemaVersion":2""" in upgraded)
+            assertTrue(""""schemaVersion":3""" in upgraded)
         } finally {
             db.close()
             directory.deleteRecursively()
@@ -520,6 +520,7 @@ class V340RemediationCoreDataTest {
 
             val feed2Started = CountDownLatch(1)
             val feed2Cancelled = CountDownLatch(1)
+            val cancellationSeen = java.util.concurrent.CompletableFuture<Boolean>()
             // Build dynamic relative timestamps inside the sync window so feed1 keeps a row in __staging before feed2 cancels
             val calFmt = java.text.SimpleDateFormat("yyyyMMddHHmmss '+0000'", java.util.Locale.US).apply {
                 timeZone = java.util.TimeZone.getTimeZone("UTC")
@@ -565,7 +566,7 @@ class V340RemediationCoreDataTest {
                             .build()
                         "feed2.xml" in url -> {
                             feed2Started.countDown()
-                            feed2Cancelled.await(5, TimeUnit.SECONDS)
+                            cancellationSeen.complete(feed2Cancelled.await(5, TimeUnit.SECONDS))
                             throw java.io.IOException("Canceled feed2")
                         }
                         else -> Response.Builder()
@@ -587,14 +588,15 @@ class V340RemediationCoreDataTest {
                 cancelRepo.syncAllEnabledSources()
             }
             assertTrue(feed2Started.await(5, TimeUnit.SECONDS))
-            delay(30)
+            assertTrue(db.epgProgramDao().countStagingForSource("src-epg-cancel__staging") > 0)
             syncJob.cancel()
             assertFailsWith<CancellationException> { syncJob.await() }
 
+            assertTrue(cancellationSeen.get(6, TimeUnit.SECONDS))
             // Staging rows must be completely cleaned up and live EPG preserved
-            assertEquals(0, db.epgProgramDao().countForSource("src-epg-cancel__staging"))
-            assertEquals(0, db.epgProgramDao().countForSource("src-epg-cancel__staging_feed"))
-            assertEquals(0, db.channelDao().countForSource("src-epg-cancel__staging"))
+            assertEquals(0, db.epgProgramDao().countStagingForSource("src-epg-cancel__staging"))
+            assertEquals(0, db.epgProgramDao().countStagingForSource("src-epg-cancel__staging_feed"))
+            assertEquals(0, db.channelDao().countStagingForSource("src-epg-cancel__staging"))
             assertEquals(1, db.epgProgramDao().countForSource("src-epg-cancel"))
         } finally {
             db.close()
@@ -1299,7 +1301,7 @@ class V340RemediationCoreDataTest {
             assertEquals(0, flushedIsolated)
             assertTrue(timelineCalls.isEmpty())
             val stillPending = db.plexOfflineProgressOutboxDao().getByKey("prof-unmapped", "u-unmapped", "mach-outbox", "55")
-            assertNull(stillPending?.syncedAtEpochMs)
+            assertNull(assertNotNull(stillPending).syncedAtEpochMs)
 
             // Valid Home user u-kid when metadata fetch returns HTTP 500: error is NOT flattened, row stays unsynced without burning retry budget (H07)
             failMetadataWith500 = true
@@ -1471,6 +1473,11 @@ class V340RemediationCoreDataTest {
             assertTrue("ch-a" in favsOnA)
             assertTrue("ch-b" in favsOnA)
             assertTrue("ch-b2" in favsOnA)
+            val remoteDoc = ConfigBackupCodec.decryptBackupJson(assertNotNull(remoteBlob), conflictPass)
+            val published = kotlinx.serialization.json.Json.decodeFromString(
+                com.dialbird.app.data.config.UserSyncPayload.serializer(), remoteDoc,
+            )
+            assertEquals(setOf("ch-a", "ch-b", "ch-b2"), published.favorites.filterNot { it.deleted }.map { it.channelId }.toSet())
         } finally {
             dbA.close()
             dbB.close()
@@ -1890,7 +1897,8 @@ class V340RemediationCoreDataTest {
         assertTrue(ParentalGate.allowsVodCategory("Family", effKids, contentRating = "G"))
         assertFalse(ParentalGate.allowsVodCategory("Drama", effKids, contentRating = "TV-14"))
         assertFalse(ParentalGate.allowsVodCategory("Movies", effKids, contentRating = "R"))
-        assertFalse(ParentalGate.allowsVodCategory("Adult 18+", effKids, contentRating = null))
+        assertFalse(ParentalGate.allowsVodCategory("Adult 18+", effKids, contentRating = "G"))
+        assertFalse(ParentalGate.allowsVodCategory("Adult 18+", effKids))
 
         // Stricter explicit maxRating (TV-Y7) is preserved; looser rating (TV-14) tightens to TV-PG
         val stricterParent = ParentRules(enabled = true, unlocked = false, blockAdult = true, maxRating = "TV-Y7")

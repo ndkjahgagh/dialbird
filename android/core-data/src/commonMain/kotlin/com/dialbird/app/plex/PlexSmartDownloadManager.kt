@@ -37,6 +37,7 @@ class PlexSmartDownloadManager(
     private val fileSystem: FileSystem = platformFileSystem(),
     private val isWifiConnected: () -> Boolean = { true },
     private val maxStorageBytes: Long = 0L,
+    private val originalsOnly: Boolean = false,
     private val vodDownloadManager: VodDownloadManager = VodDownloadManager(
         dao = db.vodDownloadDao(),
         downloadsDir = downloadsDir,
@@ -71,6 +72,11 @@ class PlexSmartDownloadManager(
         markSmartOwnedDownload(downloadsDir, downloadId, ruleKey, fileSystem)
     }
 
+    suspend fun reconcileInterruptedDownloads() {
+        vodDownloadManager.reconcileInterruptedDownloads()
+        transcodeDownloader.reconcileInterruptedDownloads()
+    }
+
     suspend fun evaluateAndSync(
         config: PlexConfig,
         baseUrl: String,
@@ -93,7 +99,8 @@ class PlexSmartDownloadManager(
 
         val allEnabledRules = syncMutex.withLock {
             db.plexDownloadRuleDao().getEnabled().filter { rule ->
-                rule.serverMachineId.isBlank() || rule.serverMachineId.trim() == serverMachineId
+                (rule.serverMachineId.isBlank() || rule.serverMachineId.trim() == serverMachineId) &&
+                    (!originalsOnly || PlexDownloadMode.fromString(rule.downloadMode) == PlexDownloadMode.ORIGINAL)
             }
         }
         // A sync on a server with no rules has no authority over another server's files.
@@ -241,10 +248,18 @@ class PlexSmartDownloadManager(
                     val playablePart = fullEp.primaryPart ?: return@withClaim
 
                     if (maxStorageBytes > 0L) {
-                        val usedBytes = VodDownloadManager.usedStorageBytes(fileSystem, normalizedDir)
+                        val target = existing?.let {
+                                com.dialbird.app.vod.OfflineSidecarFetcher.rebasePathIntoDir(
+                                    it.localPath, normalizedDir, fileSystem, checkPartSuffix = true,
+                                )
+                            }
+                            val ownPaths = if (target == null) emptySet() else
+                                setOf(target, "$target.part".toPath(), "$target.ckpt".toPath())
+                            val usedBytes = VodDownloadManager.usedStorageBytes(fileSystem, normalizedDir, ownPaths)
+                            stopAllRules = usedBytes >= maxStorageBytes && ownPaths.isEmpty()
                         val estimatedBytes = estimateDownloadBytes(fullEp, playablePart, mode)
                         val exceeds = usedBytes >= maxStorageBytes ||
-                            (estimatedBytes > 0L && usedBytes + estimatedBytes > maxStorageBytes)
+                            (estimatedBytes > 0L && estimatedBytes > maxStorageBytes - usedBytes)
                         if (exceeds) {
                             skippedQuota++
                             quotaBreak = true
@@ -341,10 +356,7 @@ class PlexSmartDownloadManager(
                         }
                     }
                 }
-                if (quotaBreak || wifiBreak) {
-                    stopAllRules = true
-                    break
-                }
+                if (quotaBreak || wifiBreak) break
             }
         }
 

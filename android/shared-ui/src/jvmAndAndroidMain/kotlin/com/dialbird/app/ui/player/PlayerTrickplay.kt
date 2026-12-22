@@ -192,28 +192,32 @@ internal fun JellyfinTrickplayTilePreview(
         val frame by painter.state.collectAsStateMultiplatform()
         if (frame !is AsyncImagePainter.State.Success) return
     }
-    Box(
-        modifier = Modifier
-            .size(previewW, previewH)
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xFF0A1014))
-            .border(1.dp, PlayerAccent, RoundedCornerShape(8.dp)),
-        contentAlignment = Alignment.TopStart,
+    androidx.compose.runtime.CompositionLocalProvider(
+        androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr,
     ) {
-        Image(
-            painter = painter,
-            contentDescription = null,
-            contentScale = ContentScale.FillBounds,
+        Box(
             modifier = Modifier
-                .wrapContentSize(align = Alignment.TopStart, unbounded = true)
-                .size(
-                    width = previewW * tileSpec.gridColumns.coerceAtLeast(1),
-                    height = previewH * tileSpec.gridRows.coerceAtLeast(1),
-                )
-                .absoluteOffset(
-                    x = -(previewW * tileSpec.column),
-                    y = -(previewH * tileSpec.row),
-                ),
-        )
+                .size(previewW, previewH)
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color(0xFF0A1014))
+                .border(1.dp, PlayerAccent, RoundedCornerShape(8.dp)),
+            contentAlignment = Alignment.TopStart,
+        ) {
+            Image(
+                painter = painter,
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                modifier = Modifier
+                    .wrapContentSize(align = Alignment.TopStart, unbounded = true)
+                    .size(
+                        width = previewW * tileSpec.gridColumns.coerceAtLeast(1),
+                        height = previewH * tileSpec.gridRows.coerceAtLeast(1),
+                    )
+                    .absoluteOffset(
+                        x = -(previewW * tileSpec.column),
+                        y = -(previewH * tileSpec.row),
+                    ),
+            )
+        }
     }
 }

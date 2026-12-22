@@ -104,6 +104,23 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         }
     }
 
+    var unsupportedDrmMessage: (() -> String)?
+    var externalHandoffAllowed: (() -> Bool)?
+
+    func allowsAirPlayVideo(slotId: Int32) -> Bool {
+        handlesLock.lock()
+        let handle = handles[slotId]
+        handlesLock.unlock()
+        return handle?.currentAvPlayerRef()?.allowsExternalPlayback == true
+    }
+
+    func revokeExternalPlayback() {
+        handlesLock.lock()
+        let copy = Array(handles.values)
+        handlesLock.unlock()
+        for handle in copy { handle.currentAvPlayerRef()?.allowsExternalPlayback = false }
+    }
+
     var plexConfigProvider: (() -> PlexConfig?)?
     var plexActiveTargetFallbackProvider: (() -> String?)?
     var plexActiveBaseUrlProvider: (() -> String)?
@@ -113,7 +130,7 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
 
     var audioInterruptionObserver: NSObjectProtocol?
     var audioRouteChangeObserver: NSObjectProtocol?
-    var wasPlayingBeforeAudioInterruption: Bool = false
+    var interruptedSlots: [Int32: (handle: ApplePlayerSlotHandle, generation: UInt64)] = [:]
 
     override init() {
         super.init()
@@ -548,6 +565,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
 
     var backend: Backend = .none
     var currentConfig: SlotPlaybackConfig?
+    var selectedAudioOverride: String?
+    var selectedSubtitleOverride: String?
     var currentUrl: String = ""
     var currentHeaders: [String: String] = [:]
     var currentVolume: Float = 1.0
@@ -744,10 +763,15 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let gen = openGeneration
         let oldLoopback = activeSmbLoopbackUrl
         activeSmbLoopbackUrl = nil
+        if !config.preserveTrackOverrides || currentConfig?.channelId != config.channelId {
+            selectedAudioOverride = nil
+            selectedSubtitleOverride = nil
+        }
         currentConfig = config
         currentUrl = resolved.url
         currentHeaders = headers
         currentAllowPrivateLan = resolved.allowPrivateLan
+        currentAudioDelayMs = Int64(config.engineConfig.audioSyncOffsetMs)
         activeSmbFallbackUrl = ApplePlexSmbPlaybackPlanner.isSmbUrl(resolved.url) ? fallbackCandidate : nil
         smbFallbackAttempted = false
         // H31: Respect the engine's focused audio slot at Multi-View open instead of muting all tiles.
@@ -761,6 +785,12 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         AppleSmbClient.shared.revokeStreamingLoopbackUrl(oldLoopback)
 
         engine?.beginOrUpdateSlotOpening(slotId: slotId, config: config, streamUrl: resolved.url)
+        if resolved.drmConfig != nil {
+            teardownBackends(syncMain: false)
+            guard isCurrentGeneration(gen) else { return }
+            engine?.emitUnsupportedDrm(slotId: slotId, message: engine?.unsupportedDrmMessage?() ?? "Unsupported DRM")
+            return
+        }
         engine?.notifyPoolChanged()
         engine?.notifyPlaybackActivityChanged()
 
@@ -951,7 +981,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         stateLock.unlock()
         switch activeBackend {
         case .avPlayer:
-            let bgOnly = (engine?.backgroundAudioOnly == true)
+            let bgOnly = engine?.backgroundAudioOnly == true && !isPictureInPictureActive()
             renderView.avPlayerLayer.isHidden = bgOnly
             renderView.avPlayerLayer.player = bgOnly ? nil : player
             renderView.setAvAspect(aspectMode)
@@ -1084,7 +1114,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         Self.runOnMainAsync { [weak self] in
             guard let self else { return }
             let renderView = self.currentBoundRenderView()
-            if enabled {
+            if enabled && !self.isPictureInPictureActive() {
                 renderView?.avPlayerLayer.player = nil
                 renderView?.avPlayerLayer.isHidden = true
             } else if self.currentBackend() == .avPlayer {
@@ -1424,6 +1454,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
 
     override func selectTrack(type: TrackType, trackId: String?) {
         stateLock.lock()
+        let selection = trackId.flatMap { $0.isEmpty ? nil : $0 } ?? "no"
+        if type == .audio { selectedAudioOverride = selection }
+        if type == .text { selectedSubtitleOverride = selection }
         let activeBackend = backend
         let lifecycle = mpvLifecycle
         stateLock.unlock()
@@ -1812,6 +1845,11 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         case .compatibility:
             return "libmpv"
         case .primary:
+            let ext = URL(string: urlString)?.pathExtension.lowercased() ?? ""
+            if hasExternalSubtitles || forcedFormat == .progressiveTs || forcedFormat == .dash ||
+                (forcedFormat != .hls && ["ts", "m2ts", "mkv", "mpd", "webm"].contains(ext)) {
+                return "libmpv"
+            }
             return "AVPlayer"
         default:
             if hasExternalSubtitles || forcedFormat == .progressiveTs || forcedFormat == .dash {

@@ -79,10 +79,10 @@ internal fun BrowseChannelContextMenuHost(
             val curHidden = chPref?.hidden == true
             viewModel.setChannelHidden(channel.channelId, !curHidden, channel.title)
         }),
-        onSetDecoderOverride = { mode -> viewModel.setChannelDecoderOverride(channel.channelId, mode) },
-        onSetEpgOffset = { offset -> viewModel.setChannelEpgOffset(channel.channelId, offset) },
-        onSetAudioModeOverride = { mode -> viewModel.setChannelAudioModeOverride(channel.channelId, mode) },
-        onSetAudioOffsetMs = { offsetMs -> viewModel.setChannelAudioOffsetMs(channel.channelId, offsetMs) },
+        onSetDecoderOverride = if (restricted) null else ({ mode -> viewModel.setChannelDecoderOverride(channel.channelId, mode) }),
+        onSetEpgOffset = if (restricted) null else ({ offset -> viewModel.setChannelEpgOffset(channel.channelId, offset) }),
+        onSetAudioModeOverride = if (restricted) null else ({ mode -> viewModel.setChannelAudioModeOverride(channel.channelId, mode) }),
+        onSetAudioOffsetMs = if (restricted) null else ({ offsetMs -> viewModel.setChannelAudioOffsetMs(channel.channelId, offsetMs) }),
         onSetCustomEpgTvgId = if (restricted) null else ({ tvgId -> viewModel.setChannelCustomEpgTvgId(channel.channelId, tvgId) }),
         currentCustomTitle = chPref?.customTitle,
         onRenameChannel = if (restricted) null else ({ customTitle -> viewModel.renameChannel(channel.channelId, customTitle) }),
@@ -90,6 +90,10 @@ internal fun BrowseChannelContextMenuHost(
         availableCustomGroups = state.availableCustomGroups,
         onAssignCustomGroup = if (restricted) null else ({ customGroup -> viewModel.assignChannelCustomGroup(channel.channelId, customGroup) }),
         onSearchEpgChannels = if (restricted) null else ({ query -> viewModel.searchEpgChannels(query) }),
+        onSuggestEpgChannel = if (restricted) null else ({
+            viewModel.previewFuzzyEpgRemap(sourceId = channel.sourceId, channelId = channel.channelId)
+                .singleOrNull()?.suggestedTvgId
+        }),
         backupCandidates = if (restricted) emptyList() else state.allEnabledChannels,
         backupSources = if (restricted) emptyList() else state.sources,
         grouping = state.channelGrouping,
@@ -192,7 +196,7 @@ internal fun filterDirectoryChannels(
                         customGroup.contains(rawTok, ignoreCase = true) ||
                         ch.rawGroup.contains(rawTok, ignoreCase = true) ||
                         ch.channelNumber?.toString()?.contains(rawTok, ignoreCase = true) == true ||
-                        (normTok.isNotEmpty() && ch.normBlob.contains(normTok, ignoreCase = true))
+                        (normTok.isNotEmpty() && ch.normBlob.ifEmpty { ch.paddedBlob }.contains(normTok, ignoreCase = true))
                 }
             }
         }

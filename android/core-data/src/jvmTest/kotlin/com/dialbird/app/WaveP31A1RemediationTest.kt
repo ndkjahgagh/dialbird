@@ -42,7 +42,7 @@ class WaveP31A1RemediationTest {
     @Test
     fun m06_loadWindowsDisallowedThumbprintsSucceedsOnWindows() {
         assumeTrue("Windows-only test", DesktopSystemTrust.isWindowsOs())
-        val disallowed = DesktopSystemTrust.loadWindowsDisallowedThumbprints()
+        val disallowed = checkNotNull(DesktopSystemTrust.tryLoadWindowsDisallowedThumbprints()) { "Disallowed store enumeration failed" }
         val hex64 = Regex("^[0-9a-f]{64}$")
         for (thumb in disallowed) {
             assertTrue("Expected 64-char lowercase hex SHA-256 thumbprint, got: $thumb", hex64.matches(thumb))
@@ -73,6 +73,10 @@ class WaveP31A1RemediationTest {
             val created = provider.createKeyOnFirstUse()
             assertEquals(32, created.size)
             assertTrue(fallbackKey.exists())
+            if (Files.getFileStore(fallbackKey.toPath()).supportsFileAttributeView("posix")) {
+                assertEquals(java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"),
+                    Files.getPosixFilePermissions(fallbackKey.toPath()))
+            }
             val readBack = provider.readExistingKey()
             assertNotNull(readBack)
             assertTrue(created.contentEquals(readBack))
@@ -398,7 +402,7 @@ class WaveP31A1RemediationTest {
         )
         val compactJson = UserSyncRepository.syncPayloadJson.encodeToString(UserSyncPayload.serializer(), payload)
         assertTrue("app must always be emitted", "\"app\":\"Dialbird\"" in compactJson)
-        assertTrue("schemaVersion must always be emitted", "\"schemaVersion\":2" in compactJson)
+        assertTrue("schemaVersion must always be emitted", "\"schemaVersion\":3" in compactJson)
         assertFalse("default hidden=false should be omitted", "\"hidden\":false" in compactJson)
 
         val envelope = ConfigBackupCodec.encryptCompressedBackupJson(compactJson, "strong-passphrase-123")

@@ -624,9 +624,9 @@ data class VodDownloadEntity(
     @ColumnInfo(defaultValue = "'[]'") val markersJson: String = "[]",
     @ColumnInfo(defaultValue = "''") val plexServerMachineId: String = "",
     @ColumnInfo(defaultValue = "''") val plexUserUuid: String = "",
-    /** Local persisted poster/still artwork path beside the downloaded media file (cleaned atomically on delete). */
+    /** Reserved since schema v16. Offline artwork currently uses posterUrl and no separate poster/still file. */
     @ColumnInfo(defaultValue = "''") val localPosterPath: String = "",
-    /** Local persisted backdrop artwork path beside the downloaded media file (cleaned atomically on delete). */
+    /** Reserved since schema v16. Offline artwork currently uses posterUrl and no separate backdrop file. */
     @ColumnInfo(defaultValue = "''") val localBackdropPath: String = "",
 ) {
     companion object {

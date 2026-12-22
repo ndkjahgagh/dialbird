@@ -12,12 +12,12 @@ private val NUMERIC_TZ_JVM_RE = Regex("""^(?:UTC|GMT)?\s*([+-])\s*(\d{1,2})(?::?
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 actual open class StreamUrlResolverBase : StreamUrlResolverPlatformBase() {
     internal actual fun resolveStalkerBlocking(
+        cacheKey: String,
         secrets: SourceSecrets,
         userAgent: String,
         command: String,
         replay: Boolean,
     ): ResolvedPlaybackRequest = kotlinx.coroutines.runBlocking {
-        val cacheKey = com.dialbird.app.data.ingest.StalkerPortal.sessionSignature(secrets, userAgent)
         com.dialbird.app.data.ingest.StalkerPortal
             .acquireSharedSessionAsync(cacheKey, secrets, userAgent)
             .tuneAsync(command, replay = replay)

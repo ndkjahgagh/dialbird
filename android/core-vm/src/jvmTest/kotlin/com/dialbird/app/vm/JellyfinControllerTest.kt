@@ -324,7 +324,7 @@ class JellyfinControllerTest {
         advanceUntilIdle()
         assertEquals(4_000_000, e.secrets.cfg.maxStreamingBitrateBps)
         assertEquals(4_000_000, e.ui.value.jellyfin.maxStreamingBitrateBps)
-        assertEquals(listOf(OpenCall(t.item, startOver = false, forceTranscode = true, overrideStartPositionMs = 42_000L)), e.host.opened)
+        assertEquals(listOf(OpenCall(t.item, startOver = false, forceTranscode = false, overrideStartPositionMs = 42_000L)), e.host.opened)
     }
 
     @Test fun setMaxBitrate_readyAtZeroRestartsFromStart_autoDoesNotForceTranscode() = runTest(dispatcher) {
@@ -599,12 +599,33 @@ class JellyfinControllerTest {
     }
 
     @Test fun heartbeat_blankSessionStartsNothing() = runTest(dispatcher) {
-        val e = env(configuredUi())
-        e.playback.activeTarget = target(sessionId = "")
-        e.c.startJellyfinProgressHeartbeat(target(sessionId = ""))
-        advanceUntilIdle()
-        runCurrent()
-        assertFalse(e.c.jellyfinHomeStale)
+        val requests = CopyOnWriteArrayList<String>()
+        val e = mockEnv(
+            initial = configuredUi().copy(
+                singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true, isJellyfinPlayback = true),
+            ),
+        ) { req, _ ->
+            requests.add(req.url.encodedPath)
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(204)
+                .message("No Content").body(ByteArray(0).toResponseBody(null)).build()
+        }
+        try {
+            e.c.getOrCreateJellyfinClient()
+            e.playback.position = 12_000L
+            e.host.playbackStatus = SlotPlaybackStatus.READY
+            for (session in listOf("", "nonblank")) {
+                val current = target(session)
+                e.playback.activeTarget = current
+                e.c.startJellyfinProgressHeartbeat(current)
+                advanceTimeBy(15_001L)
+                runCurrent()
+                if (session.isEmpty()) assertTrue(requests.isEmpty())
+            }
+            awaitCondition { requests.isNotEmpty() }
+            assertEquals(1, requests.count { it.endsWith("/Sessions/Playing/Progress") })
+        } finally {
+            e.c.cancelProgressHeartbeat()
+        }
     }
 
     private fun TestScope.mockEnv(
@@ -819,6 +840,10 @@ class JellyfinControllerTest {
             advanceTimeBy(20_000L)
             runCurrent()
             assertTrue("Expected zero progress ticks while Up-Next countdown overlay is visible", requests.isEmpty())
+            e.ui.update { it.copy(singlePlayer = it.singlePlayer.copy(upNextCountdownSec = 0)) }
+            advanceTimeBy(15_000L)
+            awaitCondition { requests.any { it.first.endsWith("/Sessions/Playing/Progress") } }
+            assertEquals(1, requests.count { it.first.endsWith("/Sessions/Playing/Progress") })
         } finally {
             e.c.cancelProgressHeartbeat()
         }

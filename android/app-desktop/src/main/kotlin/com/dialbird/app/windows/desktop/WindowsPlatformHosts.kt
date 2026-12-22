@@ -203,6 +203,7 @@ class WindowsStorePlatformHost(
         // Persisted extra-EPG cache scope (ETag reuse survives restarts) and localized sync status/error messages.
         extraEpgScopePrefs = extraEpgScopePrefs,
         messageResolver = syncMessageResolver,
+        userPrefs = prefs,
     )
 
     override fun createVodRepository(httpClient: IptvHttpClient): IptvVodRepository =
@@ -409,6 +410,7 @@ class WindowsStorePlatformHost(
                     val activeRecordingIds = HashSet<String>()
                     try {
                         val dao = activeDb.recordingDao()
+                        DesktopRecordingRecovery.recoverDeleting(dao, paths, prefs) { creds.getSmbDvrConfig() }
                         val pending = dao.pending()
                         val smbConfigProvider = { creds.getSmbDvrConfig() }
                         for (rec in pending) {
@@ -665,14 +667,13 @@ class WindowsStorePlatformHost(
                     }
                 }
                 Platform.isMac() -> {
-                    val proc = ProcessBuilder("/usr/sbin/sysctl", "-n", "kern.boottime")
+                    val proc = ProcessBuilder("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid")
                         .redirectErrorStream(true)
                         .start()
                     runCatching { proc.outputStream.close() }
                     val out = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                     if (proc.waitFor(2, TimeUnit.SECONDS) && proc.exitValue() == 0) {
-                        val sec = Regex("""sec\s*=\s*(\d+)""").find(out)?.groupValues?.get(1)
-                        sec?.let { stablePositiveToken(it.toByteArray(Charsets.UTF_8)) }
+                        out.trim().takeIf { it.isNotEmpty() }?.let { stablePositiveToken(it.toByteArray(Charsets.UTF_8)) }
                     } else {
                         proc.destroyForcibly()
                         null
@@ -862,7 +863,9 @@ class WindowsSourceSyncPlatform(
     private val periodicScheduler: InProcessPeriodicSyncScheduler? = null,
     /** D-35: the same snapshot file [WindowsStorePlatformHost.loadStartupCatalog] reads on cold start. */
     private val startupCatalogStore: DesktopStartupCatalogStore? = null,
+    private val cancelBooking: (String) -> Unit = {},
 ) : SourceSyncPlatform {
+    override fun cancelRecordingAlarm(recordingId: String) = cancelBooking(recordingId)
     override fun cancelReminderAlarm(reminderId: String) = Unit
     override fun clearVodReplayCache() = Unit
     override fun clearStartupCache() {

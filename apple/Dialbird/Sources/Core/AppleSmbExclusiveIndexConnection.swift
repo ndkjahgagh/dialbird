@@ -33,7 +33,7 @@ final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
 
     static func formatHostForConnect(_ host: String) -> String {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (trimmed.contains(":") && !trimmed.hasPrefix("[")) ? "[\(trimmed)]" : trimmed
+        return (trimmed.filter { $0 == ":" }.count > 1 && !trimmed.hasPrefix("[")) ? "[\(trimmed)]" : trimmed
     }
 
     /// This request intentionally matches SMBJ's FILE_OPEN_IF and denies
@@ -104,35 +104,32 @@ final class AppleSmbExclusiveIndexConnection: @unchecked Sendable {
         // Offload blocking libsmb2 socket connect + mkdir off Swift's cooperative thread pool.
         let connected: AppleSmbExclusiveIndexConnection? = await withCheckedContinuation { cont in
             Self.ioQueue.async {
-                guard let context = smb2_init_context() else {
-                    cont.resume(returning: nil)
-                    return
-                }
-                let connection = AppleSmbExclusiveIndexConnection(context: context)
-                smb2_set_timeout(context, operationTimeout)
                 // M07: Always try SMB3 encryption first; only retry seal=0 (with mandatory signing for auth users) when fallback is enabled.
                 let formattedHost = Self.formatHostForConnect(host)
-                let attemptConnect: (Bool, Bool) -> Bool = { seal, requireSigning in
+                let attemptConnect: (Bool, Bool) -> UnsafeMutablePointer<smb2_context>? = { seal, requireSigning in
+                    guard let context = smb2_init_context() else { return nil }
+                    smb2_set_timeout(context, operationTimeout)
                     let secMode: UInt16 = requireSigning
                         ? (UInt16(SMB2_NEGOTIATE_SIGNING_ENABLED) | 0x0002)
                         : UInt16(SMB2_NEGOTIATE_SIGNING_ENABLED)
                     smb2_set_security_mode(context, secMode)
+                    if requireSigning { smb2_set_sign(context, 1) }
                     smb2_set_authentication(context, Int32(SMB2_SEC_NTLMSSP.rawValue))
                     smb2_set_seal(context, seal ? 1 : 0)
                     smb2_set_user(context, user)
                     smb2_set_password(context, password)
                     smb2_set_domain(context, domain)
-                    return smb2_connect_share(context, formattedHost, share, user) == 0
+                    guard smb2_connect_share(context, formattedHost, share, user) == 0 else {
+                        smb2_destroy_context(context)
+                        return nil
+                    }
+                    return context
                 }
-                var connectedOk = attemptConnect(true, false)
-                if !connectedOk && !requireEncryption {
-                    connectedOk = attemptConnect(false, !user.isEmpty)
-                }
-                guard connectedOk else {
-                    connection.close()
+                guard let context = attemptConnect(true, false) ?? (requireEncryption ? nil : attemptConnect(false, !user.isEmpty)) else {
                     cont.resume(returning: nil)
                     return
                 }
+                let connection = AppleSmbExclusiveIndexConnection(context: context)
                 do {
                     try ensureDirectory(context, path: (path as NSString).deletingLastPathComponent)
                 } catch {

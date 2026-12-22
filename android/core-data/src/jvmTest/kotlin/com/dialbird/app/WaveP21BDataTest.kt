@@ -62,6 +62,10 @@ class WaveP21BDataTest {
                         title = "Other Source Football",
                     ),
                     EpgProgramEntity(
+                        sourceId = "s1", tvgIdLower = "espn.us", startEpochSec = 6_000L, endEpochSec = 8_000L,
+                        title = "1000 miles", description = "1000 miles",
+                    ),
+                    EpgProgramEntity(
                         sourceId = "s1",
                         tvgIdLower = "espn.us",
                         startEpochSec = 100L,

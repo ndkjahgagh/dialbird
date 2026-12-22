@@ -299,6 +299,7 @@
     <string name="err_sync_select_doc_again">पढ़ने की अनुमति देने के लिए प्लेलिस्ट दस्तावेज़ फिर से चुनें</string>
     <string name="err_sync_playlist_doc_unavailable">प्लेलिस्ट दस्तावेज़ उपलब्ध नहीं है</string>
     <string name="err_sync_empty_playlist">खाली प्लेलिस्ट प्रतिक्रिया</string>
+    <string name="err_sync_ambiguous_saved_channels">कुछ सहेजे गए चैनलों का मिलान नहीं हो सका। अपने पसंदीदा चैनल और चैनलों के लिंक देखें।</string>
     <string name="err_sync_invalid_playlist">अमान्य प्लेलिस्ट। मौजूदा कैटलॉग सुरक्षित रखा गया है।</string>
     <string name="err_sync_no_live_channels">इस स्रोत में कोई लाइव चैनल नहीं है।</string>
     <string name="err_sync_empty_xmltv_response">खाली XMLTV प्रतिक्रिया</string>
@@ -485,4 +486,11 @@
     <string name="sports_standings_failed">अंक तालिका लोड नहीं हो सकी</string>
     <string name="followed_programme_toast">फ़ॉलो किया गया कार्यक्रम: %2$s पर %1$s</string>
     <string name="err_playback_seek_unsupported">प्लेबैक शुरू नहीं हो सका — सर्वर इस वीडियो में सीकिंग का समर्थन नहीं कर सकता। पुनः प्रयास करें या ऑफ़लाइन चलाने के लिए डाउनलोड करें।</string>
+    <string name="recordings_outcome_partial">आंशिक रिकॉर्डिंग</string>
+    <string name="recordings_outcome_failed">रिकॉर्डिंग विफल</string>
+    <string name="recordings_detail_stopped_by_user">उपयोगकर्ता ने रोक दिया।</string>
+    <string name="vod_download_wifi">डाउनलोड के लिए वाई-फ़ाई से कनेक्ट करें।</string>
+    <string name="vod_download_quota">ऑफ़लाइन स्टोरेज की सीमा पूरी हो गई है।</string>
+    <string name="vod_download_storage">डाउनलोड के लिए पर्याप्त जगह नहीं है।</string>
+    <string name="user_sync_restart_required">सिंक पूरा हुआ। सभी बदलाव लागू करने के लिए Dialbird फिर शुरू करें।</string>
 </resources>

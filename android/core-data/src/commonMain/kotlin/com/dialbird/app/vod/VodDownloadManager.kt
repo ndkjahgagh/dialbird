@@ -494,6 +494,10 @@ class VodDownloadManager(
     /**
      * M154: Reconcile stale DOWNLOADING/QUEUED rows left behind by process death (LMK, crash, force-stop).
      */
+    suspend fun directoryUsageBytes(): Long = withContext(ioDispatcher) {
+        usedStorageBytes(fileSystem, downloadsDir.normalized())
+    }
+
     suspend fun reconcileInterruptedDownloads(): Int = withContext(ioDispatcher) {
         val normalizedDir = downloadsDir.normalized()
         var reconciled = 0
@@ -545,8 +549,11 @@ class VodDownloadManager(
         request: ResolvedPlaybackRequest? = null,
         wifiOnly: Boolean = false,
         maxStorageBytes: Long = maxStorageBytesProvider?.invoke() ?: defaultMaxStorageBytes,
+        posterDownloadUrl: String? = null,
+        posterHeaders: Map<String, String> = emptyMap(),
+        posterAllowPrivateLan: Boolean = false,
     ): VodDownloadEntity =
-        download(downloadId, request, wifiOnly = wifiOnly, maxStorageBytes = maxStorageBytes)
+        download(downloadId, request, wifiOnly, maxStorageBytes, posterDownloadUrl, posterHeaders, posterAllowPrivateLan)
 
     /** False means storage refused deletion. Keep the row so the user can retry. */
     suspend fun cancel(downloadId: String, deleteRecord: Boolean = false): Boolean {

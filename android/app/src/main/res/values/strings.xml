@@ -307,6 +307,7 @@
     <string name="err_sync_select_doc_again">Select the playlist document again to grant read access</string>
     <string name="err_sync_playlist_doc_unavailable">Playlist document unavailable</string>
     <string name="err_sync_empty_playlist">Empty playlist response</string>
+    <string name="err_sync_ambiguous_saved_channels">Some saved channels could not be matched. Review your favorites and channel links.</string>
     <string name="err_sync_invalid_playlist">Invalid playlist. Existing catalog retained.</string>
     <string name="err_sync_no_live_channels">No live channels in this source.</string>
     <string name="err_sync_empty_xmltv_response">Empty XMLTV response</string>
@@ -493,4 +494,11 @@
     <string name="sports_standings_failed">Standings failed to load</string>
     <string name="followed_programme_toast">Followed programme: %1$s on %2$s</string>
     <string name="err_playback_seek_unsupported">Playback could not start — the server may not support seeking this video. Try Retry or Download for offline playback.</string>
+    <string name="recordings_outcome_partial">Partial recording</string>
+    <string name="recordings_outcome_failed">Recording failed</string>
+    <string name="recordings_detail_stopped_by_user">Stopped by user.</string>
+    <string name="vod_download_wifi">Connect to Wi-Fi to download.</string>
+    <string name="vod_download_quota">Offline storage limit reached.</string>
+    <string name="vod_download_storage">Not enough free space to download.</string>
+    <string name="user_sync_restart_required">Sync completed. Restart Dialbird to apply all changes.</string>
 </resources>

@@ -86,11 +86,14 @@ class V340Phase2Media3Test {
         assertEquals(45_000_000L, tclPolicy.maxBufferUs)
         assertEquals(1_500_000L, tclPolicy.bufferForPlaybackUs)
         assertEquals(3_000_000L, tclPolicy.bufferForPlaybackAfterRebufferUs)
-        // H45: Capped 72 MiB VOD budget (< 96 MiB) disables the 15s back buffer; 112 MiB uncapped retains it
+        // H45: Unknown bitrate can overwhelm even the high-tier allocator.
         assertEquals(0L, tclPolicy.backBufferDurationUs)
         assertFalse(tclPolicy.retainBackBufferFromKeyframe)
-        assertEquals(15_000_000L, uncappedTclPolicy.backBufferDurationUs)
-        assertTrue(uncappedTclPolicy.retainBackBufferFromKeyframe)
+        assertEquals(0L, uncappedTclPolicy.backBufferDurationUs)
+        assertFalse(uncappedTclPolicy.retainBackBufferFromKeyframe)
+        val highTier = DynamicAdaptiveLoadControl.computeVodHighBitratePolicy(8L * 1024L * mib)
+        assertEquals(0L, highTier.backBufferDurationUs)
+        assertFalse(highTier.retainBackBufferFromKeyframe)
     }
 
     // ── 2. DialbirdAudioCapabilities: codec filter, TrueHD eARC force, LPCM fallback, AAC >2ch ──
@@ -397,9 +400,12 @@ class V340Phase2Media3Test {
             forceHdr10,
         )
 
-        // Tunneling policy: enabled for VOD on Android TV with DV handling, never on MultiView
+        // Tunneling respects explicit opt-in and is disabled when the speed processor is needed.
         val defaultCfg = PlayerEngineConfig(tunneledPlayback = false, doviProfile7Mode = DoviProfile7Mode.CONVERT_TO_8_1)
-        assertTrue(IptvPlayerPool.shouldEnableTunneling(defaultCfg, isMultiView = false, isLiveContent = false, isTvDevice = true))
+        assertFalse(IptvPlayerPool.shouldEnableTunneling(defaultCfg, isMultiView = false, isLiveContent = false, isTvDevice = true))
+        assertFalse(com.dialbird.app.player.DialbirdAudioSinkWrapper.shouldEnableTunneling(
+            defaultCfg.copy(tunneledPlayback = true), false, false, true, playbackSpeed = 1.5f,
+        ))
         assertFalse(IptvPlayerPool.shouldEnableTunneling(defaultCfg, isMultiView = false, isLiveContent = true, isTvDevice = true))
         assertFalse(IptvPlayerPool.shouldEnableTunneling(defaultCfg, isMultiView = true, isLiveContent = false, isTvDevice = true))
         assertFalse(IptvPlayerPool.shouldEnableTunneling(defaultCfg.copy(doviProfile7Mode = DoviProfile7Mode.PASS_RAW), isMultiView = false, isLiveContent = false, isTvDevice = true))

@@ -298,7 +298,7 @@ private class AppleDnsCache(
     private fun resolveViaDohRequired(cleanHost: String): List<ByteArray> {
         val provider = PublicDohResolver.currentProvider()
         val accept = PublicDohPolicy.acceptHeaderFor(provider)
-        val (aResult, aaaaResult) = runBlocking(Dispatchers.IO) {
+        val (aResult, aaaaResult) = runBlocking {
             val aDeferred = async { queryDohRecord(provider, accept, cleanHost, "A") }
             val aaaaDeferred = async { queryDohRecord(provider, accept, cleanHost, "AAAA") }
             aDeferred.await() to aaaaDeferred.await()
@@ -780,7 +780,7 @@ actual class IptvHttpClient actual constructor() {
         longCatalogImport: Boolean,
         allowPrivateLan: Boolean,
         unboundedBodyTimeout: Boolean,
-    ): HttpBufferedResponse = withContext(Dispatchers.IO) {
+    ): HttpBufferedResponse = handOffStream { own ->
         val syncReqs = SyncRequests.currentSuspendOrNull()
         val callTimeout = when {
             unboundedBodyTimeout -> UNBOUNDED_BODY_CALL_TIMEOUT_MS
@@ -805,7 +805,7 @@ actual class IptvHttpClient actual constructor() {
             opened.close()
             throw IOException("HTTP $status")
         }
-        wrapOpenedStream(opened)
+        own(opened)
     }
 
     actual suspend fun openStreamConditionalBufferedAsync(
@@ -817,7 +817,7 @@ actual class IptvHttpClient actual constructor() {
         longGuideImport: Boolean,
         allowPrivateLan: Boolean,
         zonePolicy: OriginZonePolicy?,
-    ): ConditionalBufferedResult = withContext(Dispatchers.IO) {
+    ): ConditionalBufferedResult = handOffStream { own ->
         val syncReqs = SyncRequests.currentSuspendOrNull()
         val reqHeaders = IptvHttpSecurity.sanitizeRequestHeaders(
             userAgent = userAgent,
@@ -849,7 +849,7 @@ actual class IptvHttpClient actual constructor() {
             if (!hasConditionalHeader) {
                 throw IOException("Unexpected 304 for an unconditional request")
             }
-            return@withContext ConditionalBufferedResult.NotModified
+            return@handOffStream ConditionalBufferedResult.NotModified
         }
         if (status !in 200..299) {
             opened.close()
@@ -857,7 +857,7 @@ actual class IptvHttpClient actual constructor() {
         }
         val newEtag = findHeaderIgnoreCase(opened.meta.headers, "ETag").orEmpty().trim()
         val newLastMod = findHeaderIgnoreCase(opened.meta.headers, "Last-Modified").orEmpty().trim()
-        val buffered = wrapOpenedStream(opened)
+        val buffered = own(opened)
         ConditionalBufferedResult.Modified(
             response = buffered,
             etag = newEtag,
@@ -941,7 +941,7 @@ actual class IptvHttpClient actual constructor() {
         }
     }
 
-    actual suspend fun openRawStreamAsync(spec: HttpRequestSpec): HttpBufferedResponse = withContext(Dispatchers.IO) {
+    actual suspend fun openRawStreamAsync(spec: HttpRequestSpec): HttpBufferedResponse = handOffStream { own ->
         val syncReqs = if (spec.registerWithSyncRequests) SyncRequests.currentSuspendOrNull() else null
         syncReqs?.checkActive()
         val policy = spec.zonePolicy ?: defaultZonePolicyForUrl(
@@ -970,7 +970,7 @@ actual class IptvHttpClient actual constructor() {
             callTimeoutMs = spec.callTimeoutMs ?: DEFAULT_CALL_TIMEOUT_MS,
             syncReqs = syncReqs,
         )
-        wrapOpenedStream(opened)
+        own(opened)
     }
 
     /**
@@ -1045,6 +1045,24 @@ actual class IptvHttpClient actual constructor() {
             }
         }
         return buffer.readByteArray()
+    }
+
+    // withContext may discard a successful result if its caller is cancelled while dispatching back.
+    private suspend fun <T> handOffStream(
+        block: suspend ((OpenedStream) -> HttpBufferedResponse) -> T,
+    ): T {
+        var pending: OpenedStream? = null
+        try {
+            return withContext(Dispatchers.IO) {
+                block { stream ->
+                    pending = stream
+                    wrapOpenedStream(stream)
+                }
+            }
+        } catch (error: Throwable) {
+            pending?.close()
+            throw error
+        }
     }
 
     private fun wrapOpenedStream(opened: OpenedStream): HttpBufferedResponse {
@@ -1266,7 +1284,7 @@ actual class IptvHttpClient actual constructor() {
                 }
                 val preserveMethod = code == 307 || code == 308
                 val hasBody = currentFormBody != null || currentRawBody != null
-                if (!sameOrigin && preserveMethod && hasBody) {
+                if (GuardedHttpExecutor.rejectsForwardedBody(sameOrigin, preserveMethod, hasBody)) {
                     throw IOException("Provider redirected an authenticated form to another origin")
                 }
                 if (!preserveMethod && currentMethod != "GET" && currentMethod != "HEAD") {

@@ -359,6 +359,12 @@ private fun Modifier.controlSurface(
     }
 }
 
+internal fun selectedPillInk(accent: Color, effectivePalette: DialbirdPalette): Color = if (accent.luminance() > 0.177f) {
+        if (accent == effectivePalette.accent && effectivePalette.onAccent.luminance() <= 0.177f) effectivePalette.onAccent else CinemaGlassDarkPalette.onAccent
+    } else {
+        Color.White
+    }
+
 @Composable
 fun DialbirdActionPill(
     label: String,
@@ -419,12 +425,7 @@ fun DialbirdActionPill(
         enabled && hasSemanticTint && !selected -> CinemaTokens.BorderWidthSemantic
         else -> CinemaTokens.BorderWidthHairline
     }
-    // VP1-02 / UX-01: Dark semantic fills (luminance <= 0.177f) require white ink for WCAG AA contrast.
-    val selectedFg = if (accent.luminance() > 0.177f) {
-        if (accent == effectivePalette.accent && effectivePalette.onAccent.luminance() <= 0.177f) effectivePalette.onAccent else CinemaGlassDarkPalette.onAccent
-    } else {
-        Color.White
-    }
+    val selectedFg = selectedPillInk(accent, effectivePalette)
     // C01: Non-selected semantic pills (e.g. Delete/error, warning, liveGreen) always use high-contrast
     // primary ink over subtle tints with a strong semantic border so focused/pressed states stay well above 4.5:1.
     val textColor = when {

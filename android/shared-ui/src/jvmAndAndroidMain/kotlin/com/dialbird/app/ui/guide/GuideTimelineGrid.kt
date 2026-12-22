@@ -517,7 +517,7 @@ internal fun VirtualizedTimelineEpgView(
     val guideSources = remember(state.sources) {
         state.sources.filter { it.enabled }.map { Triple(it.id, it.priority, it.epgOffsetMinutes) }
     }
-    val sliceCache = remember(state.epgRevision, guideSources, state.channelPrefs) {
+    val sliceCache = remember(state.epgRevision, guideSources, state.channelPrefs, state.effectiveParentRules, state.activeProfile.id) {
         GuideWindowSliceCache(maxEntries = 180)
     }
     var pendingSliceChannelIds by remember(sliceCache, windowStartSec, windowEndSec) { mutableStateOf<Set<String>>(emptySet()) }
@@ -640,10 +640,11 @@ internal fun VirtualizedTimelineEpgView(
         LaunchedEffect(slot0ErrorChannelId) {
             if (slot0ErrorChannelId != null) failedPreviewChannelId = slot0ErrorChannelId
         }
-        LaunchedEffect(spotlightState.focusedChannelId) {
-            val fId = spotlightState.focusedChannelId
-            if (fId != failedPreviewChannelId) failedPreviewChannelId = null
-            if (fId != userStoppedPreviewChannelId) userStoppedPreviewChannelId = null
+        LaunchedEffect(spotlightState) {
+            snapshotFlow { spotlightState.focusedChannelId }.collect { fId ->
+                if (fId != failedPreviewChannelId) failedPreviewChannelId = null
+                if (fId != userStoppedPreviewChannelId) userStoppedPreviewChannelId = null
+            }
         }
         LaunchedEffect(
             state.guidePreviewChannelId, previewAllowed,

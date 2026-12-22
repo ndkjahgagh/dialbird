@@ -1,6 +1,7 @@
 package com.dialbird.app.windows.desktop.player
 
 import com.dialbird.app.data.desktop.DesktopOs
+import com.dialbird.app.data.net.DesktopCaBundleExporter
 import com.sun.jna.Native
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -139,12 +140,12 @@ class DesktopCaBundleExporterTest {
             Cert 1: Never Trust Enterprise CA
                Number of trust settings : 1
                Trust Setting 0:
-                  Trust Settings Result : Never Trust
+                  Result Type : kSecTrustSettingsResultDeny
             Cert 2: Code Signing Only CA
                Number of trust settings : 1
                Trust Setting 0:
                   Policy OID : Code Signing
-                  Trust Settings Result : kSecTrustSettingsResultTrustRoot
+                  Result Type : kSecTrustSettingsResultTrustRoot
             Cert 3: Single Host Scoped CA
                Number of trust settings : 1
                Trust Setting 0:

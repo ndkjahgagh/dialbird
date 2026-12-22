@@ -91,6 +91,20 @@ import kotlinx.coroutines.withTimeout
 /** v3.4.3 regression tests for D-17, D-18, D-19 and D-42 (household profiles and PIN gates). */
 @OptIn(ExperimentalCoroutinesApi::class)
 class V343ProfileSecurityTest {
+    private suspend fun drainPickerWork(store: DialbirdStore) = withTimeout(10_000) {
+        withContext(testDispatcher) {}
+        for (key in listOf(
+            com.dialbird.app.store.HostLifecycleCoordinator.JOB_BACKGROUND_INIT,
+            com.dialbird.app.store.HostLifecycleCoordinator.JOB_OPEN_SLOT0,
+            com.dialbird.app.store.ParentalSessionCoordinator.JOB_GUIDE_PREVIEW,
+            com.dialbird.app.store.SettingsCoordinator.JOB_TV_HOME_SYNC,
+            com.dialbird.app.store.SettingsCoordinator.JOB_TV_HOME_WATCH_NEXT,
+        )) {
+            store.jobs.get(key)?.join()
+        }
+        withContext(testDispatcher) {}
+    }
+
 
     private val offlineHttp = IptvHttpClient(
         okhttp3.OkHttpClient.Builder().addInterceptor { throw IOException("Offline test") }.build(),
@@ -473,11 +487,11 @@ class V343ProfileSecurityTest {
             withTimeout(10_000) {
                 created.uiState.first { it.isProfileSelectionRequired && it.allEnabledChannels.size == 2 }
             }
-            delay(400)
+            drainPickerWork(created)
             assertFalse(created.uiState.value.singlePlayer.isSinglePlayerOpen, "no auto-resume behind the picker")
             assertTrue(engine.openedChannelIds.isEmpty())
             withContext(testDispatcher) { created.dismissProfilePicker() }
-            delay(200)
+            drainPickerWork(created)
             assertTrue(created.uiState.value.isProfileSelectionRequired)
             assertFalse(created.uiState.value.singlePlayer.isSinglePlayerOpen)
 
@@ -496,7 +510,7 @@ class V343ProfileSecurityTest {
                 created.tuneActiveReminderBanner()
                 created.openChannelInSinglePlayer(lockedChA)
             }
-            delay(300)
+            drainPickerWork(created)
             assertFalse(created.uiState.value.singlePlayer.isSinglePlayerOpen, "reminder auto-tune behind the picker")
             assertTrue(engine.openedChannelIds.isEmpty())
             assertNull(prefs.getString(ProfileController.lastChannelPrefKey(ProfileController.LOCKED_PROFILE_ID), null))
@@ -709,7 +723,14 @@ class V343ProfileSecurityTest {
         withTimeout(10_000) { store.uiState.first { it.isProfileSelectionRequired && it.allEnabledChannels.size == 2 } }
         withContext(testDispatcher) { store.handleDeepLinkChannel("ch-b") }
         // The catalog projection and the delayed (1.5 s) cache save both run while the picker is up.
-        delay(2_200)
+        drainPickerWork(store)
+        val parent = checkNotNull(store.parentScope.coroutineContext[Job])
+        val owners = parent.children.toList()
+        val before = owners.flatMap { it.children.toList() }.toSet()
+        store.sync.scheduleStartupCatalogCacheSave()
+        val scheduled = owners.flatMap { it.children.toList() } - before
+        assertTrue(scheduled.isNotEmpty())
+        withTimeout(10_000) { scheduled.forEach { it.join() } }
         assertFalse(store.uiState.value.singlePlayer.isSinglePlayerOpen, "held behind the picker")
         assertEquals(0, f.platform.cacheClears.get(), "cache load must not delete the cache behind the picker")
         assertEquals(0, f.syncClears.get(), "cache save must not delete the cache behind the picker")
@@ -737,7 +758,7 @@ class V343ProfileSecurityTest {
         withTimeout(10_000) { store.uiState.first { it.isProfileSelectionRequired && it.allEnabledChannels.size == 2 } }
         val chA = store.uiState.value.allEnabledChannels.first { it.channelId == "ch-a" }
         withContext(testDispatcher) { store.previewChannelInGuide(chA) }
-        delay(300)
+        drainPickerWork(store)
         assertNull(store.uiState.value.guidePreviewChannelId)
         assertTrue(f.engine.openedChannelIds.isEmpty(), "no provider connection before a profile is chosen")
 
@@ -791,7 +812,7 @@ class V343ProfileSecurityTest {
             store.handleDeepLinkChannel("ch-missing")
             store.handleDeepLinkReplay("replay-missing")
         }
-        delay(300)
+        drainPickerWork(store)
         assertTrue(store.uiState.value.isProfilePickerVisible, "nothing was launched, so the picker stays")
         assertFalse(store.uiState.value.singlePlayer.isSinglePlayerOpen)
         assertTrue(f.engine.openedChannelIds.isEmpty())
@@ -902,7 +923,7 @@ class V343ProfileSecurityTest {
     ) { f ->
         val store = f.store
         withTimeout(10_000) { store.uiState.first { it.isProfileSelectionRequired && it.allEnabledChannels.size == 2 } }
-        delay(1_200)
+        drainPickerWork(store)
         assertTrue(f.tvHome.homeSyncs.isEmpty(), "launcher row must not be rewritten while locked: ${f.tvHome.homeSyncs}")
         assertEquals(0, f.tvHome.watchNextSyncs.get())
 

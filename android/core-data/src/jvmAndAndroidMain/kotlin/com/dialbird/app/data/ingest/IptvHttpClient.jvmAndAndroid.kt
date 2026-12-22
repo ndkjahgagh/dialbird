@@ -8,7 +8,9 @@ import com.dialbird.app.data.net.PlatformTrust
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -983,7 +985,7 @@ actual class IptvHttpClient private constructor(
                     }
                 }
                 val preserveMethod = response.code == 307 || response.code == 308
-                if (!sameOrigin && preserveMethod && currentRequest.body != null) {
+                if (GuardedHttpExecutor.rejectsForwardedBody(sameOrigin, preserveMethod, currentRequest.body != null)) {
                     throw IOException("Provider redirected an authenticated form to another origin")
                 }
                 val nextBuilder = currentRequest.newBuilder().url(nextUrl)
@@ -1127,14 +1129,24 @@ actual class IptvHttpClient private constructor(
                         }
                     })
                 }
-                withContext(Dispatchers.IO) {
-                    val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-                        if (cause != null) runCatching { call.cancel() }
-                    }
-                    try {
-                        response.use { resp -> readBody(resp) }
-                    } finally {
-                        cancelHandle?.dispose()
+                response.use { resp ->
+                    withContext(Dispatchers.IO) {
+                        // Completion callbacks cannot interrupt a blocked read. An undispatched
+                        // child observes cancellation as soon as the parent begins cancelling.
+                        val reading = java.util.concurrent.atomic.AtomicBoolean(true)
+                        val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                            try {
+                                awaitCancellation()
+                            } finally {
+                                if (reading.get()) call.cancel()
+                            }
+                        }
+                        try {
+                            readBody(resp)
+                        } finally {
+                            reading.set(false)
+                            watcher.cancel()
+                        }
                     }
                 }
             } catch (t: Throwable) {

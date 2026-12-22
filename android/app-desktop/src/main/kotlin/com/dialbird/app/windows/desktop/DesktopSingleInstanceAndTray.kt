@@ -69,6 +69,9 @@ class DesktopSingleInstanceCoordinator private constructor(
 ) : Closeable {
 
     private val closed = AtomicBoolean(false)
+    private val shuttingDown = AtomicBoolean(false)
+
+    fun beginShutdown() { shuttingDown.set(true) }
     private val activeClients: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
     private val acceptThread: Thread
 
@@ -112,7 +115,9 @@ class DesktopSingleInstanceCoordinator private constructor(
                             line.toByteArray(StandardCharsets.UTF_8),
                             expected.toByteArray(StandardCharsets.UTF_8),
                         )
-                        if (matched) {
+                        if (matched && shuttingDown.get()) {
+                            sock.getOutputStream().write("SHUTTING_DOWN\n".toByteArray(StandardCharsets.UTF_8))
+                        } else if (matched) {
                             sock.getOutputStream().write("OK\n".toByteArray(StandardCharsets.UTF_8))
                             sock.getOutputStream().flush()
                             dispatchRaiseRequested()
@@ -131,7 +136,7 @@ class DesktopSingleInstanceCoordinator private constructor(
 
     private fun dispatchRaiseRequested() {
         if (dispatchOnEdt && !GraphicsEnvironment.isHeadless() && !SwingUtilities.isEventDispatchThread()) {
-            SwingUtilities.invokeLater { runCatching { onRaiseRequested() } }
+            SwingUtilities.invokeLater { if (!shuttingDown.get()) runCatching { onRaiseRequested() } }
         } else {
             runCatching { onRaiseRequested() }
         }

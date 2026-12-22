@@ -323,7 +323,7 @@ class LiveCapture(
     private fun maybePublishAdMarkers(nowElapsedMs: Long) {
         val cb = onAdMarkersUpdated ?: return
         val snapshot = scte35Scanner.snapshotMarkers(nowElapsedMs)
-        if (snapshot.isNotEmpty() && snapshot != lastReportedMarkers) {
+        if (snapshot != lastReportedMarkers) {
             lastReportedMarkers = snapshot
             cb.invoke(snapshot)
         }
@@ -530,7 +530,7 @@ class LiveCapture(
         } finally {
             finalizeActivePlaylists()
             val finalMarkers = scte35Scanner.finish(elapsedRealtimeClock())
-            if (finalMarkers.isNotEmpty()) {
+            if (finalMarkers != lastReportedMarkers) {
                 runCatching { onAdMarkersUpdated?.invoke(finalMarkers) }
             }
             closeSafOutput()
@@ -657,6 +657,8 @@ class LiveCapture(
                 }
             }
             missedSegments = true
+            // Reopening a window whose first available segment is already newer than the checkpoint.
+            return playlist.mediaSequence
         }
         return playlist.mediaSequence + if (playlist.hasEndTag) 0 else (playlist.segments.size - 1).coerceAtLeast(0)
     }
@@ -854,11 +856,13 @@ class LiveCapture(
             if (audio != null) tracks += Track("audio", media(audio.url.toString()), allowSafSingleTs = false)
         }
         var failures = 0
+        var outageStartedMs = -1L
         var firstPass = true
         var pendingFailure = false
         val originStr = origin.toString()
         while (running()) {
             pendingFailure = false
+            var localOutage = false
             for (track in tracks) {
                 try {
                     if (!firstPass && !track.playlist.hasEndTag) track.playlist = media(track.playlist.baseUri)
@@ -910,6 +914,7 @@ class LiveCapture(
                         backoff(retries)
                         return HlsCaptureOutcome.REFRESH_MASTER_AFTER_CHILD_FAILURE
                     }
+                    localOutage = localOutage || isLocalNetworkOutage(e)
                     pendingFailure = true
                 }
             }
@@ -919,8 +924,12 @@ class LiveCapture(
                 writeText("index.m3u8", "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio.m3u8\"\n" +
                     "#EXT-X-STREAM-INF:BANDWIDTH=8000000,AUDIO=\"a\"\nvideo.m3u8\n")
             }
+            if (!localOutage) outageStartedMs = -1L
             if (pendingFailure) {
-                if (failures >= 2) {
+                val now = elapsedRealtimeClock()
+                if (localOutage && outageStartedMs < 0L) outageStartedMs = now
+                val inGrace = localOutage && now - outageStartedMs < LOCAL_OUTAGE_GRACE_MS && withinOutageBudget()
+                if (failures >= 2 && !inGrace) {
                     return when {
                         trySwitchToBackupFeed() -> HlsCaptureOutcome.FAILED_OVER
                         // No backup left: re-open the same origin (fresh master / child URLs) and keep
@@ -1444,7 +1453,11 @@ class LiveCapture(
         while (cur != null && hops < 16) {
             if (cur is java.net.UnknownHostException ||
                 cur is java.net.NoRouteToHostException ||
-                cur is java.net.ConnectException
+                (cur is java.net.ConnectException && cur.message.orEmpty().let { message ->
+                    message.contains("unreachable", ignoreCase = true) ||
+                        message.contains("ENETUNREACH", ignoreCase = true) ||
+                        message.contains("ENETDOWN", ignoreCase = true)
+                })
             ) {
                 return true
             }

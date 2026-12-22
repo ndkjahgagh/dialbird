@@ -2,6 +2,17 @@ import SwiftUI
 import UniformTypeIdentifiers
 import DialbirdCore
 
+#if !os(tvOS)
+private struct BackupExport: Transferable {
+    let text: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .json) { Data($0.text.utf8) }
+            .suggestedFileName("Dialbird-backup.json")
+    }
+}
+#endif
+
 struct BackupAndCloneSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -21,7 +32,7 @@ struct BackupAndCloneSheet: View {
             Form {
                 #if os(tvOS)
                 Section(model.loc("settings_backup_title")) {
-                    Text("File backup and restore are unavailable on Apple TV. Use User Sync to transfer supported settings.")
+                    Text(model.loc("apple_backup_tv_unavailable"))
                 }
                 #else
                 Section(model.loc("settings_backup_export_settings")) {
@@ -52,7 +63,7 @@ struct BackupAndCloneSheet: View {
                     }
                     .disabled(restricted)
                     if !backupText.isEmpty {
-                        ShareLink(item: backupText) {
+                        ShareLink(item: BackupExport(text: backupText), preview: SharePreview("Dialbird-backup.json")) {
                             Label(model.loc("settings_backup_export_settings"), systemImage: "square.and.arrow.up")
                         }
                     }
@@ -112,7 +123,7 @@ struct BackupAndCloneSheet: View {
             #if !os(tvOS)
             .fileImporter(
                 isPresented: $showFileImporter,
-                allowedContentTypes: [.json],
+                allowedContentTypes: [.json, .plainText],
                 allowsMultipleSelection: false
             ) { result in
                 if case .failure(let error) = result, (error as? CocoaError)?.code == .userCancelled { return }

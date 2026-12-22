@@ -16,6 +16,10 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasContentDescription
@@ -293,6 +297,8 @@ class ReimaginedTvTest {
         assertEquals(NavSection.VOD_LIBRARY, store.uiState.value.activeSection)
         capture("library")
         press(KeyEvent.KEYCODE_DPAD_DOWN)
+        tab("Library").assertIsNotFocused()
+        compose.onNode(isFocused() and hasAnyAncestor(hasTestTag("library-content"))).assertIsDisplayed()
         press(KeyEvent.KEYCODE_DPAD_UP)
         tab("Library").assertIsFocused()
     }

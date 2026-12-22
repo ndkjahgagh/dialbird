@@ -12,6 +12,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.CircularProgressIndicator
@@ -128,6 +131,20 @@ internal fun PlexDetailDialog(
     var showPlaybackOptions by remember(item.ratingKey) { mutableStateOf(false) }
     var showDownloadQualities by remember(playableTarget?.ratingKey) { mutableStateOf(false) }
     val primaryActionFocus = remember { FocusRequester() }
+    val listState = rememberLazyListState()
+    val drillFocus = remember { FocusRequester() }
+    var inSeason by remember(item.ratingKey, plex.sessionRevision) { mutableStateOf(false) }
+    var restoreChildFocus by remember(item.ratingKey, plex.sessionRevision) { mutableStateOf(false) }
+    LaunchedEffect(restoreChildFocus, inSeason, visibleChildren) {
+        if (!restoreChildFocus || visibleChildren.isEmpty()) return@LaunchedEffect
+        if (inSeason != visibleChildren.first().isPlayableEpisode()) return@LaunchedEffect
+        withFrameNanos { }
+        val childStart = listState.layoutInfo.totalItemsCount - visibleChildren.size
+        if (childStart >= 0) listState.scrollToItem(childStart)
+        withFrameNanos { }
+        runCatching { drillFocus.requestFocus() }
+        restoreChildFocus = false
+    }
     val hasPrimaryFocusTarget = playableTarget != null || (isShowOrSeason && visibleChildren.isNotEmpty())
 
     fun play(target: PlexMediaItem, restart: Boolean = false) {
@@ -183,6 +200,7 @@ internal fun PlexDetailDialog(
         autoFocusCloseOnTv = !hasPrimaryFocusTarget,
     ) {
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 560.dp),
@@ -352,6 +370,7 @@ internal fun PlexDetailDialog(
                             fontWeight = FontWeight.SemiBold,
                         )
                         FlowRow(
+                            modifier = Modifier.selectableGroup(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
@@ -359,6 +378,7 @@ internal fun PlexDetailDialog(
                                 val fallbackLabel = stringResource(Res.string.player_audio_track_fallback, idx + 1)
                                 DialbirdActionPill(
                                     label = formatPlexStreamLabel(st, fallbackLabel),
+                                    selectable = true,
                                     selected = (selectedAudioId ?: audioStreams.firstOrNull { it.selected }?.id
                                         ?: audioStreams.firstOrNull()?.id) == st.id,
                                     accentTint = DialbirdGold,
@@ -388,17 +408,20 @@ internal fun PlexDetailDialog(
                             fontWeight = FontWeight.SemiBold,
                         )
                         FlowRow(
+                            modifier = Modifier.selectableGroup(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             DialbirdActionPill(
                                 label = stringResource(Res.string.common_auto),
+                                selectable = true,
                                 selected = selectedSubId == null,
                                 accentTint = DialbirdGold,
                                 onClick = { selectedSubId = null; automaticSubtitles = true },
                             )
                             DialbirdActionPill(
                                 label = stringResource(Res.string.plex_subtitles_off),
+                                selectable = true,
                                 selected = selectedSubId == PLEX_SUBTITLES_OFF,
                                 accentTint = DialbirdGold,
                                 onClick = { selectedSubId = PLEX_SUBTITLES_OFF },
@@ -413,6 +436,7 @@ internal fun PlexDetailDialog(
                                         forced.takeIf { st.forced && !track.contains(it, true) },
                                         "SDH".takeIf { st.hearingImpaired && !track.contains(it, true) },
                                     ).joinToString(" · "),
+                                    selectable = true,
                                     selected = selectedSubId == st.id,
                                     accentTint = DialbirdGold,
                                     onClick = { selectedSubId = st.id },
@@ -506,6 +530,18 @@ internal fun PlexDetailDialog(
                 }
             }
 
+            if (inSeason) {
+                item(key = "plex_back_to_seasons") {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.common_back) + " · " + stringResource(Res.string.plex_seasons_heading),
+                        onClick = {
+                            inSeason = false
+                            restoreChildFocus = true
+                            onLoadChildren(item.ratingKey)
+                        },
+                    )
+                }
+            }
             // Season / Episode Drill-Down
             if (isShowOrSeason && children.isNotEmpty()) {
                 val seasonsOnly = visibleChildren.isNotEmpty() && visibleChildren.all { it.type.equals("season", ignoreCase = true) }
@@ -527,10 +563,16 @@ internal fun PlexDetailDialog(
                 itemsIndexed(visibleChildren, key = { _, child -> "plex_child_${child.ratingKey}" }) { idx, child ->
                     DialbirdDoubleRingCard(
                         modifier = Modifier.fillMaxWidth().let { mod ->
-                            if (playableTarget == null && idx == 0) mod.focusRequester(primaryActionFocus) else mod
+                            when {
+                                idx != 0 -> mod
+                                playableTarget == null -> mod.focusRequester(primaryActionFocus).focusRequester(drillFocus)
+                                else -> mod.focusRequester(drillFocus)
+                            }
                         },
                         onClick = {
                             if (child.type.equals("season", ignoreCase = true)) {
+                                inSeason = true
+                                restoreChildFocus = true
                                 onLoadChildren(child.ratingKey)
                             } else {
                                 play(child)

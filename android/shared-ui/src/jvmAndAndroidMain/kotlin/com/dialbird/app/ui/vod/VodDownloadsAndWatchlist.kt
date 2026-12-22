@@ -112,6 +112,7 @@ internal fun canDeleteOrPauseOfflineDownload(dl: VodDownloadEntity, state: MainU
 internal fun VodDownloadsBody(
     downloads: List<VodDownloadEntity>,
     imageLoader: ImageLoader,
+    directoryUsage: (suspend () -> Long?)? = null,
     state: MainUiState? = null,
     jfImageLoader: ImageLoader? = null,
     retryGeneration: Int = 0,
@@ -160,7 +161,20 @@ internal fun VodDownloadsBody(
         }
         return
     }
-    val totalUsedBytes = remember(uniqueDownloads) { uniqueDownloads.sumOf { it.bytesDownloaded.coerceAtLeast(0L) } }
+    val directoryBytes by androidx.compose.runtime.produceState<Long?>(null, directoryUsage) {
+        val usage = directoryUsage ?: return@produceState
+        while (true) {
+            value = try {
+                usage()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            kotlinx.coroutines.delay(5_000L)
+        }
+    }
+    val totalUsedBytes = directoryBytes ?: 0L
     val storageCapGb = state?.offlineMaxStorageGb ?: 0
     LazyColumn(
         modifier = Modifier
@@ -170,7 +184,7 @@ internal fun VodDownloadsBody(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
-        if (state != null && (totalUsedBytes > 0L || storageCapGb > 0)) {
+        if (state != null && directoryBytes != null && (totalUsedBytes > 0L || storageCapGb > 0)) {
             item(key = "vod_downloads_quota_summary", contentType = "vod_downloads_quota") {
                 val capLabel = if (storageCapGb > 0) "$storageCapGb GB" else stringResource(Res.string.settings_offline_max_storage_unlimited)
                 val usedBytesCap = storageCapGb.toLong() * 1024L * 1024L * 1024L
@@ -288,7 +302,14 @@ internal fun VodDownloadsBody(
                     }
                     if (dl.status == VodDownloadEntity.STATUS_FAILED && dl.errorDetail.isNotBlank()) {
                         Text(
-                            text = dl.errorDetail,
+                            text = stringResource(
+                                when (dl.errorDetail) {
+                                    com.dialbird.app.vod.VodDownloadManager.ERR_WIFI_REQUIRED -> Res.string.vod_download_wifi
+                                    com.dialbird.app.vod.VodDownloadManager.ERR_QUOTA_EXCEEDED -> Res.string.vod_download_quota
+                                    com.dialbird.app.vod.VodDownloadManager.ERR_INSUFFICIENT_STORAGE -> Res.string.vod_download_storage
+                                    else -> Res.string.vod_download_failed
+                                },
+                            ),
                             color = DialbirdRose,
                             fontSize = 12.sp,
                             maxLines = 2,

@@ -331,6 +331,7 @@ class AppleNativeReleaseTest(unittest.TestCase):
             "NSPrivacyAccessedAPITypes": [
                 {"NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryUserDefaults", "NSPrivacyAccessedAPITypeReasons": ["CA92.1"]},
                 {"NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategorySystemBootTime", "NSPrivacyAccessedAPITypeReasons": ["35F9.1"]},
+                {"NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryDiskSpace", "NSPrivacyAccessedAPITypeReasons": ["E174.1"]},
             ],
         })
         topshelf_privacy = plistlib.dumps({
@@ -395,6 +396,15 @@ class AppleNativeReleaseTest(unittest.TestCase):
                 verify_static(fixture)
         finally:
             app_privacy.write_bytes(saved_privacy)
+
+        for path in (app_privacy, fixture / "DialbirdCore/PrivacyInfo.xcprivacy"):
+            original = path.read_bytes()
+            try:
+                path.write_bytes(original.replace(b"E174.1", b"invalid"))
+                with self.assertRaisesRegex(ValueError, "missing DiskSpace reason"):
+                    verify_static(fixture)
+            finally:
+                path.write_bytes(original)
 
         # Reject missing Swift localization key
         (fixture / "Dialbird/Sources/Sample.swift").write_text('let x = loc("missing_key_xyz")\n', encoding="utf-8")

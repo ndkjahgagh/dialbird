@@ -504,13 +504,13 @@ class DialbirdStore(
     val uiState: StateFlow<MainUiState> = uiStateHolder.uiState
 
     /** Focused domain-sliced UI StateFlows (`P2-02`) backed by [SlicedUiStateHolder]. */
-    val catalogState: StateFlow<CatalogUiState> = uiStateHolder.catalogState
-    val playbackState: StateFlow<PlaybackUiState> = uiStateHolder.playbackState
-    val epgState: StateFlow<EpgUiState> = uiStateHolder.epgState
-    val vodHubState: StateFlow<VodHubUiState> = uiStateHolder.vodHubState
-    val securityProfileState: StateFlow<SecurityProfileUiState> = uiStateHolder.securityProfileState
-    val settingsState: StateFlow<SettingsUiState> = uiStateHolder.settingsState
-    val diagnosticsState: StateFlow<DiagnosticsUiState> = uiStateHolder.diagnosticsState
+    val catalogState: StateFlow<CatalogUiState> by lazy { uiStateHolder.catalogState }
+    val playbackState: StateFlow<PlaybackUiState> by lazy { uiStateHolder.playbackState }
+    val epgState: StateFlow<EpgUiState> by lazy { uiStateHolder.epgState }
+    val vodHubState: StateFlow<VodHubUiState> by lazy { uiStateHolder.vodHubState }
+    val securityProfileState: StateFlow<SecurityProfileUiState> by lazy { uiStateHolder.securityProfileState }
+    val settingsState: StateFlow<SettingsUiState> by lazy { uiStateHolder.settingsState }
+    val diagnosticsState: StateFlow<DiagnosticsUiState> by lazy { uiStateHolder.diagnosticsState }
 
     val uiStateAccess: UiStateAccess = object : UiStateAccess {
         override val value: MainUiState get() = uiStateHolder.value
@@ -1116,8 +1116,9 @@ class DialbirdStore(
     suspend fun previewFuzzyEpgRemap(
         sourceId: String? = null,
         minScore: Double = 0.7,
+        channelId: String? = null,
     ): List<com.dialbird.app.data.mapping.FuzzyEpgRemapper.ProposedMapping> =
-        epgGuide.previewFuzzyEpgRemap(sourceId, minScore)
+        epgGuide.previewFuzzyEpgRemap(sourceId, minScore, channelId)
     fun updateSourceFilterDsl(sourceId: String, expression: String) =
         sync.updateSourceFilterDsl(sourceId, expression)
     fun getUdpxyBaseUrl(): String = prefs.getString(SyncRepository.PREF_UDPXY_BASE_URL).orEmpty()
@@ -1882,6 +1883,13 @@ class DialbirdStore(
     suspend fun runInProcessPeriodicRefresh(allowWhileBusy: Boolean): PeriodicRefreshOutcome =
         hostLifecycle.runInProcessPeriodicRefresh(allowWhileBusy)
     fun onBackgroundFgsPromotionFailed(failedAttemptId: Long) = hostLifecycle.onBackgroundFgsPromotionFailed(failedAttemptId)
+    suspend fun flushShutdownWatchProgress(timeoutMs: Long = 1_500L) {
+        withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+            singlePlayback.persistActiveNonLiveProgress()
+            kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { singlePlayback.awaitPendingWatchProgressWrites() }
+        }
+    }
+
     suspend fun flushShutdownStopReports(timeoutMs: Long = 1_500L) = hostLifecycle.flushShutdownStopReports(timeoutMs)
     fun onCleared() = hostLifecycle.onCleared()
 
@@ -2203,21 +2211,30 @@ class DialbirdStore(
         plexHomeUserUuid: String? = null,
         clearPlexHomeUserUuid: Boolean = false,
         authPin: String? = null,
-    ): UserProfileEntity? = profileController.updateProfile(
-        profileId = profileId,
-        name = name,
-        avatarColor = avatarColor,
-        isKidsProfile = isKidsProfile,
-        allowedGroupsJson = allowedGroupsJson,
-        countryFilterJson = countryFilterJson,
-        pin = pin,
-        clearPin = clearPin,
-        clearAllowedGroups = clearAllowedGroups,
-        clearCountryFilter = clearCountryFilter,
-        plexHomeUserUuid = plexHomeUserUuid,
-        clearPlexHomeUserUuid = clearPlexHomeUserUuid,
-        authPin = authPin,
-    )
+    ): UserProfileEntity? {
+        val caller = currentCoroutineContext()[Job]
+        caller?.ensureActive()
+        val handover = parentScope.async(mainImmediate, start = CoroutineStart.LAZY) {
+            caller?.ensureActive()
+            profileController.updateProfile(
+                profileId = profileId,
+                name = name,
+                avatarColor = avatarColor,
+                isKidsProfile = isKidsProfile,
+                allowedGroupsJson = allowedGroupsJson,
+                countryFilterJson = countryFilterJson,
+                pin = pin,
+                clearPin = clearPin,
+                clearAllowedGroups = clearAllowedGroups,
+                clearCountryFilter = clearCountryFilter,
+                plexHomeUserUuid = plexHomeUserUuid,
+                clearPlexHomeUserUuid = clearPlexHomeUserUuid,
+                authPin = authPin,
+            )
+        }
+        jobs.track(handover)
+        return handover.await()
+    }
 
     suspend fun deleteProfile(profileId: String, authPin: String? = null): Boolean =
         profileController.deleteProfile(profileId, authPin)

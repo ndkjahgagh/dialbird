@@ -156,7 +156,10 @@ internal class PlexTimelineAndOutboxDelegate(
                     null
                 }
                 if (forceOffline || ep == null) {
-                    queueOfflineProgressLocked(
+                    if (transcodeToStopOnStopped != null) {
+                    ctx.stopTranscodeSessionBestEffort(plexClient, transcodeToStopOnStopped)
+                }
+                queueOfflineProgressLocked(
                         cfg = cfg,
                         ratingKey = item.ratingKey,
                         positionMs = safePos,
@@ -167,7 +170,10 @@ internal class PlexTimelineAndOutboxDelegate(
                 }
                 val token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
                 if (token.isBlank()) {
-                    queueOfflineProgressLocked(
+                    if (transcodeToStopOnStopped != null) {
+                    ctx.stopTranscodeSessionBestEffort(plexClient, transcodeToStopOnStopped)
+                }
+                queueOfflineProgressLocked(
                         cfg = cfg,
                         ratingKey = item.ratingKey,
                         positionMs = safePos,
@@ -350,10 +356,13 @@ internal class PlexTimelineAndOutboxDelegate(
                 lastOutboxRevisionMs = nextRev
                 nextRev
             }
-            else -> wallNowMs
+            else -> {
+                lastOutboxWallClockMs = wallNowMs
+                ++lastOutboxRevisionMs
+            }
         }
         val dao = ctx.db.plexOfflineProgressOutboxDao()
-        dao.upsertIfNewer(
+        dao.queueNewProgress(
             PlexOfflineProgressOutboxEntity(
                 profileId = profileId,
                 plexUserUuid = userUuid,

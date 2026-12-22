@@ -99,6 +99,7 @@ class JellyfinController(
     private val libraryDelegate = JellyfinLibraryDelegate(ctx)
     private val playbackDelegate = JellyfinPlaybackSessionDelegate(ctx)
     private val authDelegate = JellyfinAuthDelegate(
+        safeReportPosition = playbackDelegate::resolveSafeReportPositionMs,
         ctx = ctx,
         onCancelNonAuthJobs = {
             libraryDelegate.cancelAllJobs()
@@ -129,6 +130,11 @@ class JellyfinController(
     val jellyfinCredentialGen: VmAtomicLong get() = ctx.jellyfinCredentialGen
     val jellyfinAuthAttemptGen: VmAtomicLong get() = ctx.jellyfinAuthAttemptGen
     val jellyfinReportMutex: Mutex get() = ctx.jellyfinReportMutex
+
+    /** Called under jellyfinReportMutex when a stopped plan is replayed. */
+    internal fun reopenPlaybackSession(id: String) {
+        ctx.stoppedJellyfinSessions.remove(id)
+    }
 
     var jellyfinBackgroundResumePosMs: Long
         get() = ctx.jellyfinBackgroundResumePosMs
@@ -333,6 +339,7 @@ class JellyfinController(
         playMethod: JellyfinPlayMethod? = null,
         audioStreamIndex: Int? = plan.selectedAudioStreamIndex,
         subtitleStreamIndex: Int? = plan.selectedSubtitleStreamIndex,
+        handoffStartPositionMs: Long? = null,
     ) = playbackDelegate.reportJellyfinProgressAsync(
         plan = plan,
         positionMs = positionMs,
@@ -342,6 +349,7 @@ class JellyfinController(
         playMethod = playMethod,
         audioStreamIndex = audioStreamIndex,
         subtitleStreamIndex = subtitleStreamIndex,
+        handoffStartPositionMs = handoffStartPositionMs,
     )
 
     /**

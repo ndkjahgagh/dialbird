@@ -79,8 +79,8 @@ class SportsChannelMatcher(
                     val cNet = SmartChannelMapper.canonicalizeBroadcastNetwork(ch.network)
                     netTmp.getOrPut(cNet) { mutableListOf() }.add(ch)
                 }
-                if (ch.normBlob.isNotEmpty()) {
-                    val blob = ch.normBlob
+                if (ch.normBlob.ifEmpty { ch.paddedBlob }.isNotEmpty()) {
+                    val blob = ch.normBlob.ifEmpty { ch.paddedBlob }
                     val len = blob.length
                     var i = 0
                     while (i < len) {
@@ -425,7 +425,7 @@ class SportsChannelMatcher(
                         (listedNetPadded != null && listedNetPadded in ch.paddedBlob)
                     ) {
                         confidence = "inferred_home_dma"
-                        rankTier = 4
+                        rankTier = 3
                         badge = "Home Market (Inferred)"
                     }
                 }
@@ -462,7 +462,7 @@ class SportsChannelMatcher(
                 if (!mismatchedEspnVariant && !regionalNbcSportsRsn && canonNet in bcasts && (canonNet in NATIONAL_NETWORKS || index.matchBucket(ch) in LOCAL_RECOGNIZED_BUCKETS)) {
                     if (epgState != "contradicted") {
                         confidence = "network_suggestion"
-                        rankTier = 3
+                        rankTier = 4
                         badge = "Network suggestion"
                     }
                 }
@@ -741,6 +741,7 @@ class SportsChannelMatcher(
         } else {
             null
         }
+        val acceptedDates = setOfNotNull(leagueDate?.toString(), localDate?.toString())
         val acceptedYears = setOfNotNull(leagueDate?.year, localDate?.year)
         val leagueDateRegexes = leagueDate?.let(::buildDateRegexes).orEmpty()
         val localDateRegexes = if (localDate != null && localDate != leagueDate) buildDateRegexes(localDate) else emptyList()
@@ -763,12 +764,18 @@ class SportsChannelMatcher(
             }
             if (!teamMatch) continue
             if (acceptedYears.isNotEmpty()) {
-                val titleYears = REPLAY_TITLE_YEAR_RE.findAll(rep.title)
-                    .mapNotNull { it.groupValues[1].toIntOrNull() }
+                val titleYears = REPLAY_TITLE_YEAR_RE.findAll(REPLAY_RESOLUTION.replace(rep.title, " "))
+                    .flatMap { hit ->
+                        val year = hit.groupValues[1].toInt()
+                        val suffix = hit.groupValues[2].toIntOrNull()
+                        if (suffix == (year + 1) % 100) listOf(year, year + 1) else listOf(year)
+                    }
                     .toList()
                 if (titleYears.isNotEmpty() && titleYears.none { it in acceptedYears }) continue
             }
 
+            val titleDates = com.dialbird.app.data.mapping.SportsReplayFilter.replayTitleDates(rep.title)
+            if (acceptedDates.isNotEmpty() && titleDates.isNotEmpty() && titleDates.none { it in acceptedDates }) continue
             val titleLow = rep.title.lowercase()
             val leagueDateHit = leagueDateRegexes.any { it.containsMatchIn(titleLow) }
             val localDateHit = !leagueDateHit && localDateRegexes.any { it.containsMatchIn(titleLow) }
@@ -800,7 +807,9 @@ class SportsChannelMatcher(
             }
         }
         val locUp = team.location.uppercase().trim()
-        val dmaKey = effectiveCityToDmaKey[locUp]
+        val dmaKey = if (locUp == "WASHINGTON" && league.trim().lowercase() in COLLEGE_LEAGUES &&
+            (team.nickname.equals("Huskies", true) || team.name.contains("Huskies", true))
+        ) "SEATTLE" else effectiveCityToDmaKey[locUp]
         if (dmaKey != null) {
             dmaDirectory[dmaKey]?.let { return Triple(it, emptyList(), 1) }
         }
@@ -1022,7 +1031,8 @@ class SportsChannelMatcher(
             "SALT LAKE CITY" to "SALT_LAKE_CITY", "UTAH" to "SALT_LAKE_CITY", "PROVO" to "SALT_LAKE_CITY",
         )
 
-        private val REPLAY_TITLE_YEAR_RE = Regex("""(?<!\d)((?:19|20)\d{2})(?!\d)""")
+        private val REPLAY_RESOLUTION = Regex("""\b\d{3,4}\s*[xX]\s*\d{3,4}\b""")
+        private val REPLAY_TITLE_YEAR_RE = Regex("""(?<!\d)((?:19|20)\d{2})(?:[-/](\d{2})(?![-/\d]))?(?!\d)""")
         private val MONTH_ABBREVS_LOWER = arrayOf(
             "jan", "feb", "mar", "apr", "may", "jun",
             "jul", "aug", "sep", "oct", "nov", "dec",

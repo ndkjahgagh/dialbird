@@ -76,6 +76,19 @@ class Tier2EnhancementsTest {
     }
 
     @Test
+    fun fuzzyGuideSuggestionsRespectUnicodeAndWithholdAmbiguousMatches() {
+        fun suggest(title: String, vararg ids: String) = FuzzyEpgRemapper.dryRun(
+            listOf("channel" to title), ids.map { it to it },
+        ).singleOrNull()?.suggestedTvgId
+        assertEquals("espn.us", suggest("US ESPN HD", "espn.us"))
+        assertEquals("новини.ua", suggest("Новини HD", "новини.ua"))
+        assertEquals("日本語.jp", suggest("日本語 HD", "日本語.jp"))
+        assertNull(suggest("Kids East", "kids.west"))
+        assertNull(suggest("With Music", "with.movies"))
+        assertNull(suggest("ESPN", "espn.us", "espn.ca"))
+    }
+
+    @Test
     fun fuzzyEpgRemapperMatchesExactCallsignAndJaccard() {
         val proposed = FuzzyEpgRemapper.dryRun(
             unmappedChannels = listOf(

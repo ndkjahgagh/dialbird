@@ -19,7 +19,6 @@ import okhttp3.Response
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
-import java.net.URI
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -110,7 +109,7 @@ internal object MpvStreamSecurity {
         }
     }
 
-    private val guardedRedirectDns = IptvHttpClient.CachedIpv4FirstDns(plexDirectAwareDns)
+    private val guardedRedirectDns = IptvHttpClient.CachedIpv4FirstDns(plexDirectAwareDns, allowDoh = true)
 
     val defaultRedirectProbeClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -402,8 +401,12 @@ internal object MpvStreamSecurity {
         }
         if (!isHttpOrHttpsUrl(request.url)) {
             if (!isLocalFileOrContentUrl(request.url)) {
-                val parsedScheme = runCatching { URI(request.url.trim()).scheme?.lowercase(Locale.US).orEmpty() }.getOrDefault("")
-                val rawHost = runCatching { URI(request.url.trim()).host?.removeSurrounding("[", "]") }.getOrNull().orEmpty()
+                val parsedScheme = request.url.trim().substringBefore("://").lowercase(Locale.US)
+                val authority = request.url.trim().substringAfter("://")
+                    .substringBefore('/').substringBefore('?').substringBefore('#')
+                val hostPort = authority.substringAfterLast('@')
+                val rawHost = Regex("""^(?:\[([0-9a-fA-F:.]+)]|([A-Za-z0-9_.-]+))(?::[0-9]+)?$""")
+                    .matchEntire(hostPort)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }.orEmpty()
                 if (rawHost.isBlank()) {
                     return RedirectResolutionResult.Blocked("Blocked network playback URL missing host")
                 }

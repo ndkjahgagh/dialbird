@@ -383,6 +383,7 @@ struct DialbirdPill: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .foregroundStyle(isSelected ? theme.onAccent : theme.pillTextIdle)
         .background(
             Capsule(style: .continuous)

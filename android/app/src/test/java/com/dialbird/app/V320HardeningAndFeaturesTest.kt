@@ -330,12 +330,16 @@ class V320HardeningAndFeaturesTest {
         est.setPaused(true, nowMs = clock)
         clock += 180_000L
         est.setPaused(false, nowMs = clock)
-        // Segment sample expired (>15s wall time), fallback uses active throughput (not 180s pause!).
-        val fallbackKbps = est.estimateKbps(clock)
-        assertTrue("Expected positive active-span bitrate, got $fallbackKbps", fallbackKbps >= 1_000)
+        // Paused time must not expire the segment EMA.
+        assertEquals(4500, est.estimateKbps(clock))
 
         est.reset()
         assertEquals(0, est.estimateKbps(clock))
+        // Without a segment sample, 400k bytes over 4 active seconds give 800 kbps.
+        est.onBytesTransferred(bytes = 400_000L, nowMs = clock)
+        est.setPaused(true, nowMs = clock + 2_000L)
+        est.setPaused(false, nowMs = clock + 182_000L)
+        assertEquals(800, est.estimateKbps(clock + 184_000L))
     }
 
     @Test

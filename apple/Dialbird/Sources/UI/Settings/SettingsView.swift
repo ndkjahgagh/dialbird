@@ -1189,20 +1189,6 @@ struct SettingsView: View {
                         .font(DialbirdTheme.font(12))
                         .foregroundStyle(theme.textMuted)
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(model.loc("settings_audio_output_mode"))
-                            .font(DialbirdTheme.font(13, weight: .semibold))
-                            .foregroundStyle(theme.textPrimary)
-                        Picker(model.loc("settings_audio_output_mode"), selection: Binding(
-                            get: { st.audioOutputMode == .softwarePcm ? AudioOutputMode.softwarePcm : AudioOutputMode.auto },
-                            set: { model.store.setAudioOutputMode(mode: $0) }
-                        )) {
-                            Text(model.loc("player_audio_auto")).tag(AudioOutputMode.auto)
-                            Text(model.loc("player_audio_software_pcm")).tag(AudioOutputMode.softwarePcm)
-                        }
-                        .pickerStyle(.segmented)
-                    }
-
                     Toggle(model.loc("settings_stereo_downmix_title"), isOn: Binding(
                         get: { st.stereoDownmix },
                         set: { model.store.setStereoDownmix(enabled: $0) }

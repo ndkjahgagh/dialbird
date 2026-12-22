@@ -180,6 +180,12 @@ data class DedupRow(
     val title: String,
 )
 
+data class CatalogPageRow(
+    val pageKey: Long,
+    val sourcePriority: Int,
+    @androidx.room.Embedded val channel: ChannelEntity,
+)
+
 @Dao
 interface ChannelDao {
     @Query(
@@ -226,6 +232,9 @@ interface ChannelDao {
     @Query("SELECT channelId, streamRef, tvgId, title, rawGroup FROM channels WHERE sourceId = :sourceId")
     suspend fun storedIdentities(sourceId: String): List<StoredStreamIdentity>
 
+    @Query("SELECT channelId, streamRef, tvgId, title, rawGroup FROM channels WHERE sourceId = :sourceId AND channelId > :after ORDER BY channelId LIMIT 256")
+    suspend fun syncIdentityPage(sourceId: String, after: String): List<StoredStreamIdentity>
+
     @Query("SELECT EXISTS(SELECT 1 FROM channels WHERE sourceId = :sourceId AND streamRef NOT LIKE 'gdt-sealed:1:%' AND streamRef NOT LIKE 'gdt-sealed:2:%')")
     suspend fun needsStreamProtection(sourceId: String): Boolean
 
@@ -247,6 +256,25 @@ interface ChannelDao {
 
     @Query("SELECT c.* FROM channels c INNER JOIN playlist_sources s ON c.sourceId = s.id WHERE s.enabled = 1 ORDER BY s.priority ASC, c.sortOrder ASC")
     suspend fun getAllEnabledChannels(): List<ChannelEntity>
+
+    // Stream references are required synchronously by playback. Elide the duplicate search
+    // string when its exact padded form is already present, retaining custom search data.
+    @Query(
+        "SELECT " +
+        "c.rowid AS pageKey, s.priority AS sourcePriority, c.channelId, c.sourceId, " +
+        "c.streamRef, c.tvgId, c.tvgIdLower, c.tvgName, " +
+        "c.title, c.rawGroup, c.bucket, c.visibility, " +
+        "c.channelNumber, c.logoUrl, c.callSign, c.network, " +
+        "c.canonicalKey, c.secondaryNetworkKey, c.fpsTier, c.heightPx, " +
+        "c.hasCatchup, c.catchupType, c.catchupDays, c.catchupSource, " +
+        "c.streamUserAgent, c.streamReferer, CASE WHEN c.paddedBlob = ' ' || c.normBlob || ' ' THEN '' ELSE c.normBlob END AS normBlob, c.paddedBlob, " +
+        "c.sortOrder, c.drmScheme, c.drmLicenseRef, c.tvgShiftMinutes, " +
+        "c.catchupCorrectionMinutes, c.streamHeadersRef, c.isAdult " +
+        "FROM channels c INNER JOIN playlist_sources s ON c.sourceId = s.id " +
+        "WHERE s.enabled = 1 AND c.rowid > :after ORDER BY c.rowid LIMIT :limit"
+    )
+    suspend fun readCatalogPage(after: Long, limit: Int): List<CatalogPageRow>
+
 
     @Query(
         "SELECT c.channelId, c.sourceId, c.canonicalKey, c.visibility, c.bucket, c.fpsTier, c.heightPx, c.channelNumber, c.title " +
@@ -398,7 +426,7 @@ interface ChannelDao {
     suspend fun searchChannelsLike(query: String, limit: Int = 200): List<ChannelEntity>
 
     @Query(
-        "SELECT c.sourceId, c.tvgIdLower, c.title, c.tvgName, c.catchupDays, c.rawGroup, c.visibility FROM channels c " +
+        "SELECT c.sourceId, c.tvgIdLower, c.title, c.tvgName, CASE WHEN c.hasCatchup AND c.catchupDays <= 0 THEN 14 ELSE c.catchupDays END AS catchupDays, c.rawGroup, c.visibility FROM channels c " +
             "INNER JOIN playlist_sources s ON c.sourceId = s.id WHERE s.enabled = 1"
     )
     suspend fun getEnabledGuideAliasRows(): List<ChannelGuideAliasRow>
@@ -1175,7 +1203,7 @@ interface EpgProgramDao {
     @Query("SELECT COUNT(*) FROM epg_programs WHERE sourceId = :sourceId")
     suspend fun countForSource(sourceId: String): Int
 
-    @Query("SELECT MAX(endEpochSec) FROM epg_programs WHERE sourceId = :sourceId")
+    @Query("SELECT MAX(MIN(endEpochSec, startEpochSec + 86400)) FROM epg_programs WHERE sourceId = :sourceId")
     suspend fun maxEndEpochSecForSource(sourceId: String): Long?
 
     @Query("SELECT COUNT(*) FROM epg_programs_staging WHERE sourceId = :sourceId")
@@ -2139,22 +2167,22 @@ interface VodMetadataCacheDao {
 
 @Dao
 interface PlexOfflineProgressOutboxDao {
-    @Query("SELECT * FROM plex_offline_progress_outbox WHERE profileId = :profileId AND syncedAtEpochMs IS NULL ORDER BY updatedAtEpochMs ASC")
+    @Query("SELECT * FROM plex_offline_progress_outbox WHERE profileId = :profileId AND syncedAtEpochMs IS NULL AND lastError != 'abandoned' ORDER BY updatedAtEpochMs ASC")
     fun observePendingForProfile(profileId: String = UserProfileEntity.DEFAULT_ID): Flow<List<PlexOfflineProgressOutboxEntity>>
 
-    @Query("SELECT * FROM plex_offline_progress_outbox WHERE syncedAtEpochMs IS NULL ORDER BY updatedAtEpochMs ASC LIMIT :limit")
+    @Query("SELECT * FROM plex_offline_progress_outbox WHERE syncedAtEpochMs IS NULL AND lastError != 'abandoned' ORDER BY updatedAtEpochMs ASC LIMIT :limit")
     suspend fun getPending(limit: Int = 200): List<PlexOfflineProgressOutboxEntity>
 
     @Query(
         "SELECT * FROM plex_offline_progress_outbox " +
-            "WHERE serverMachineId = :serverMachineId AND plexUserUuid = :plexUserUuid AND syncedAtEpochMs IS NULL " +
+            "WHERE serverMachineId = :serverMachineId AND plexUserUuid = :plexUserUuid AND syncedAtEpochMs IS NULL AND lastError != 'abandoned' " +
             "ORDER BY updatedAtEpochMs ASC"
     )
     suspend fun getPendingForServer(serverMachineId: String, plexUserUuid: String): List<PlexOfflineProgressOutboxEntity>
 
     @Query(
         "SELECT plexUserUuid FROM plex_offline_progress_outbox " +
-            "WHERE serverMachineId = :serverMachineId AND syncedAtEpochMs IS NULL " +
+            "WHERE serverMachineId = :serverMachineId AND syncedAtEpochMs IS NULL AND lastError != 'abandoned' " +
             "GROUP BY plexUserUuid ORDER BY MIN(updatedAtEpochMs), plexUserUuid"
     )
     suspend fun getPendingOwners(serverMachineId: String): List<String>
@@ -2162,9 +2190,9 @@ interface PlexOfflineProgressOutboxDao {
     // Limit distinct targets, keeping revisions across profiles together for reconciliation.
     @Query(
         "SELECT * FROM plex_offline_progress_outbox " +
-            "WHERE serverMachineId = :serverMachineId AND plexUserUuid = :plexUserUuid AND syncedAtEpochMs IS NULL " +
+            "WHERE serverMachineId = :serverMachineId AND plexUserUuid = :plexUserUuid AND syncedAtEpochMs IS NULL AND lastError != 'abandoned' " +
             "AND ratingKey IN (SELECT ratingKey FROM plex_offline_progress_outbox " +
-            "WHERE serverMachineId = :serverMachineId AND plexUserUuid = :plexUserUuid AND syncedAtEpochMs IS NULL " +
+            "WHERE serverMachineId = :serverMachineId AND plexUserUuid = :plexUserUuid AND syncedAtEpochMs IS NULL AND lastError != 'abandoned' " +
             "AND TRIM(ratingKey) != '' GROUP BY ratingKey ORDER BY MIN(updatedAtEpochMs), ratingKey LIMIT :limit) " +
             "ORDER BY updatedAtEpochMs, ratingKey, profileId"
     )
@@ -2177,7 +2205,7 @@ interface PlexOfflineProgressOutboxDao {
     @Query(
         "SELECT EXISTS(SELECT 1 FROM plex_offline_progress_outbox " +
             "WHERE profileId = :profileId AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
-            "AND (:plexUserUuid = '' OR plexUserUuid = '' OR plexUserUuid = :plexUserUuid) AND syncedAtEpochMs IS NULL)"
+            "AND (:plexUserUuid = '' OR plexUserUuid = '' OR plexUserUuid = :plexUserUuid) AND syncedAtEpochMs IS NULL AND lastError != 'abandoned')"
     )
     suspend fun hasPendingForDownload(
         profileId: String,
@@ -2188,7 +2216,7 @@ interface PlexOfflineProgressOutboxDao {
 
     @Query(
         "SELECT * FROM plex_offline_progress_outbox " +
-            "WHERE serverMachineId = :serverMachineId AND syncedAtEpochMs IS NULL " +
+            "WHERE serverMachineId = :serverMachineId AND syncedAtEpochMs IS NULL AND lastError != 'abandoned' " +
             "ORDER BY updatedAtEpochMs ASC, ratingKey ASC LIMIT :limit"
     )
     suspend fun getPendingForServerMachine(
@@ -2207,8 +2235,24 @@ interface PlexOfflineProgressOutboxDao {
         ratingKey: String,
     ): PlexOfflineProgressOutboxEntity?
 
+    @Query(
+        "UPDATE plex_offline_progress_outbox SET lastError = 'abandoned' WHERE profileId = :profileId " +
+            "AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
+            "AND updatedAtEpochMs = :expectedUpdatedAtEpochMs AND syncedAtEpochMs IS NULL"
+    )
+    suspend fun abandonIfRevisionMatches(
+        profileId: String, plexUserUuid: String, serverMachineId: String, ratingKey: String, expectedUpdatedAtEpochMs: Long,
+    )
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: PlexOfflineProgressOutboxEntity)
+
+    @Transaction
+    suspend fun queueNewProgress(entity: PlexOfflineProgressOutboxEntity): Boolean {
+        val prior = getByKey(entity.profileId, entity.plexUserUuid, entity.serverMachineId, entity.ratingKey)
+        val next = maxOf(entity.updatedAtEpochMs, (prior?.updatedAtEpochMs ?: 0L) + 1L)
+        return upsertIfNewer(entity.copy(updatedAtEpochMs = next))
+    }
 
     @Transaction
     suspend fun upsertIfNewer(entity: PlexOfflineProgressOutboxEntity): Boolean {
@@ -2228,7 +2272,7 @@ interface PlexOfflineProgressOutboxDao {
                 }
             }
         }
-        val keepWatched = entity.markedWatched || (existing != null && existing.markedWatched)
+        val keepWatched = entity.markedWatched || (existing != null && existing.syncedAtEpochMs == null && existing.lastError != "abandoned" && existing.markedWatched)
         val isStrictlyNewer = existing != null && entity.updatedAtEpochMs > existing.updatedAtEpochMs
         val keepRetries = if (existing != null && existing.syncedAtEpochMs == null && !isStrictlyNewer) existing.retryCount else 0
         upsert(

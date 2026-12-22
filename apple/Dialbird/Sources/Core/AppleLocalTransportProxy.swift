@@ -1464,6 +1464,11 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         return AppleStreamSecurity.hasSensitiveOrCustomAuthHeaders(headers, customAuthHeaderNames: customAuthHeaderNames)
     }
 
+    // The iOS/tvOS libmpv build has no system CA store. Validate HTTPS with URLSession.
+    static func shouldProxyForMpv(url: URL, headers: [String: String]) -> Bool {
+        url.scheme?.lowercased() == "https" || shouldProxy(url: url, headers: headers)
+    }
+
     static func isDashManifest(contentType: String, url: URL) -> Bool {
         let ct = contentType.lowercased()
         if ct.contains("dash+xml") { return true }
@@ -1952,6 +1957,12 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         out += "</\(node.name)>"
     }
 
+    func initialTargetIsLan(routeId: String) -> Bool? {
+        condition.lock()
+        defer { condition.unlock() }
+        return routes[routeId]?.initialTargetIsLan
+    }
+
     func revokeRoute(_ routeId: String?) {
         guard let routeId, !routeId.isEmpty else { return }
         condition.lock()
@@ -2232,10 +2243,14 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
                 return
             }
             guard !self.delegate.isStreamCancelled(state) else { return }
-            guard let resolvedIps = AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(
-                host: origin.host,
-                allowPrivateLan: allowPrivateForHop
-            ) else {
+            let resolvedIps: [String]
+            switch AppleNetworkAddressPolicy.resolveUpstream(host: origin.host, allowPrivateLan: allowPrivateForHop) {
+            case .approved(let ips): resolvedIps = ips
+            case .dnsFailure:
+                self.delegate.cancelStream(state)
+                self.sendSimpleErrorAndClose(conn: state.connection, status: "502 Bad Gateway")
+                return
+            case .blocked:
                 self.delegate.cancelStream(state)
                 self.sendSimpleErrorAndClose(conn: state.connection, status: "403 Forbidden")
                 return

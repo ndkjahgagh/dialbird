@@ -2,8 +2,10 @@
 
 import com.dialbird.app.data.UnicodeTextUtils
 import com.dialbird.app.data.config.DvrPaddingPolicy
+import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.AutoDvrRuleEntity
+import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgProgramEntity
@@ -65,6 +67,19 @@ data class AutoDvrEvaluationResult(
 )
 
 object AutoDvrRuleEvaluator {
+    fun resolveAutoDvrOwnerProfile(
+        allProfiles: List<UserProfileEntity>,
+        fallbackProfile: UserProfileEntity?,
+    ): UserProfileEntity? =
+        allProfiles.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID && !it.isKidsProfile }
+            ?: allProfiles.firstOrNull { !it.isKidsProfile && it.allowedGroupsJson.isNullOrBlank() }
+            ?: allProfiles.firstOrNull { !it.isKidsProfile }
+            ?: allProfiles.firstOrNull { it.id == UserProfileEntity.DEFAULT_ID }
+            ?: fallbackProfile
+
+    private fun AutoDvrRuleEntity.isFollow() =
+        id.startsWith("follow_") && AutoDvrRuleTypes.normalize(ruleType) == AutoDvrRuleTypes.KEYWORD
+
     private const val MIN_FUTURE_END_LEAD_SEC = 60L
     private const val DEDUP_START_TOLERANCE_MS = 15L * 60_000L
     private const val DEFAULT_GAME_DURATION_SEC = 3L * 3600L
@@ -242,6 +257,7 @@ object AutoDvrRuleEvaluator {
                     resolveSources(rows)
                     val eligible = rows.asSequence().filter { p ->
                         (!rule.newOnly || !p.isPreviouslyShown) &&
+                            (!rule.isFollow() || UxPreferencesStore.matchesFollowedTitle(query, p.title)) &&
                             channelsByTvg[p.tvgIdLower]?.any { winners[it.channelId] == p.sourceId } == true
                     }.take(remaining).toList()
                     acceptAll(eligible)
@@ -277,6 +293,18 @@ object AutoDvrRuleEvaluator {
     private fun defaultGameDurationSec(league: String): Long = when (league.trim().lowercase()) {
         "nfl", "cfb", "ncaaf", "mlb", "college-baseball" -> LONG_GAME_DURATION_SEC
         else -> DEFAULT_GAME_DURATION_SEC
+    }
+
+    fun blocksFollowRecording(rec: Recording, title: String, startMs: Long, endMs: Long): Boolean {
+        if (rec.status !in DEDUP_STATUSES &&
+            !(rec.status == Recording.FAILED && rec.detailCode == RecordingDetailCodes.STOPPED_BY_USER)
+        ) return false
+        val start = rec.startMs + rec.prePaddingMinutes * 60_000L
+        val end = rec.endMs - rec.postPaddingMinutes * 60_000L
+        if (start < endMs && startMs < end) return true
+        val normalized = com.dialbird.app.data.mapping.SmartChannelMapper.normalizeSearchBlob(title)
+        return abs(start - startMs) <= DEDUP_START_TOLERANCE_MS && normalized.isNotBlank() &&
+            normalized == com.dialbird.app.data.mapping.SmartChannelMapper.normalizeSearchBlob(rec.title)
     }
 
     private fun isDuplicateWindow(
@@ -417,7 +445,10 @@ object AutoDvrRuleEvaluator {
             .sortedBy { it.startTs }
 
         val occupied = existingRecordings
-            .filter { it.status in DEDUP_STATUSES }
+            .filter {
+                it.status in DEDUP_STATUSES ||
+                    (it.status == Recording.FAILED && it.detailCode == RecordingDetailCodes.STOPPED_BY_USER)
+            }
             .map { rec ->
                 val rawStart = (rec.startMs + rec.prePaddingMinutes * 60_000L).coerceAtMost(rec.endMs)
                 val rawEnd = (rec.endMs - rec.postPaddingMinutes * 60_000L).coerceAtLeast(rawStart)
@@ -519,9 +550,13 @@ object AutoDvrRuleEvaluator {
                 AutoDvrRuleTypes.KEYWORD -> {
                     for (prog in validPrograms) {
                         if (rule.newOnly && prog.isPreviouslyShown) continue
-                        val matches = prog.title.contains(query, ignoreCase = true) ||
-                            prog.subtitle.contains(query, ignoreCase = true) ||
-                            prog.description.contains(query, ignoreCase = true)
+                        val matches = if (rule.isFollow()) {
+                            UxPreferencesStore.matchesFollowedTitle(query, prog.title)
+                        } else {
+                            prog.title.contains(query, ignoreCase = true) ||
+                                prog.subtitle.contains(query, ignoreCase = true) ||
+                                prog.description.contains(query, ignoreCase = true)
+                        }
                         if (!matches) continue
                         val ch = resolveChannelForProgram(prog, rule.channelId, channelById, channelsByTvg, effectiveTvgByChannelId, winningSourceByChannelId)
                             ?: continue

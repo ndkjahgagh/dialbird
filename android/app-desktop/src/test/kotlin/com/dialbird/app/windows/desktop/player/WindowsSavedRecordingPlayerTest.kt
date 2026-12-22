@@ -63,7 +63,12 @@ class WindowsSavedRecordingPlayerTest {
 
             player.setPlaybackSpeed(1.5f)
             player.seekTo(0, 1_000L)
+            val slot = player.engine.acquireSlot(0)
+            withTimeout(5_000L) {
+                while ((slot.currentPositionMs() ?: 0L) < 1_000L) kotlinx.coroutines.delay(25)
+            }
             player.pause()
+            assertTrue(!player.state.value.playWhenReady)
         } finally {
             player.release()
             tempDir.deleteRecursively()

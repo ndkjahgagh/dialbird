@@ -386,10 +386,8 @@ class DynamicAdaptiveLoadControl(
         const val VOD_HIGH_BITRATE_MAX_BUFFER_US: Long = 45_000_000L
         const val VOD_HIGH_BITRATE_PLAYBACK_US: Long = 1_500_000L
         const val VOD_HIGH_BITRATE_REBUFFER_US: Long = 3_000_000L
-        const val VOD_HIGH_BITRATE_BACK_BUFFER_US: Long = 15_000_000L
         // H45: Match Media3's 500 ms PLAYBACK_BUFFER_EMPTY_THRESHOLD_US so full-allocator VOD never hangs between 0.5s and 1.0s.
         const val VOD_READINESS_FLOOR_US: Long = 500_000L
-        const val VOD_BACK_BUFFER_MIN_TARGET_BYTES: Int = 96 * MIB
 
         @Volatile
         private var cachedDeviceTotalMemBytes: Long = -1L
@@ -423,10 +421,8 @@ class DynamicAdaptiveLoadControl(
         }
 
         /**
-         * Builds the `VOD_HIGH_BITRATE` policy keeping PSS lean (<180 MB on 2.29 GiB TVs) with
-         * generous duration windows (15s min / 45s max / 1.5s play / 3s rebuffer / 15s back-buffer)
-         * for stall-free 102.8 Mbps 4K Blu-ray remux playback, capped by [DeviceProfile] RAM caps
-         * when provided so 1.8–2 GiB Android TV sticks never retain excessive buffers.
+         * Give forward read-ahead the full device budget. Media3 freezes the retention duration
+         * at construction, before the bitrate is known, and shares its allocator with the back buffer.
          */
         fun computeVodHighBitratePolicy(
             totalMemBytes: Long,
@@ -442,17 +438,14 @@ class DynamicAdaptiveLoadControl(
             } else {
                 ramBudgetBytes
             }
-            // H45: On devices with < 96 MiB VOD target budget, omit the time-retained 15s back buffer so
-            // played high-bitrate samples never crowd out forward read-ahead into repeated <0.5s stalls.
-            val useBackBuffer = targetBytes >= VOD_BACK_BUFFER_MIN_TARGET_BYTES
             return BufferPolicy(
                 minBufferUs = VOD_HIGH_BITRATE_MIN_BUFFER_US,
                 maxBufferUs = VOD_HIGH_BITRATE_MAX_BUFFER_US,
                 bufferForPlaybackUs = VOD_HIGH_BITRATE_PLAYBACK_US,
                 bufferForPlaybackAfterRebufferUs = VOD_HIGH_BITRATE_REBUFFER_US,
                 targetBufferBytes = targetBytes,
-                backBufferDurationUs = if (useBackBuffer) VOD_HIGH_BITRATE_BACK_BUFFER_US else 0L,
-                retainBackBufferFromKeyframe = useBackBuffer,
+                backBufferDurationUs = 0L,
+                retainBackBufferFromKeyframe = false,
                 tier = BufferTier.VOD_HIGH_BITRATE,
             )
         }

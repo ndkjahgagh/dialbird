@@ -96,9 +96,9 @@ class V355StoreRemediationTest {
             assertTrue(lockBeforeRestart > 0)
         }
 
-        // Same bootCount with wall-clock tampered backwards must still honor monotonic elapsedMs lockout.
+        // Same bootCount with wall-clock advanced past expiry must still honor monotonic elapsedMs lockout.
         val restartPlatform = ControllableStorePlatformHost(
-            nowMs = 1_796_400_000_000L,
+            nowMs = 1_796_600_000_000L,
             elapsedMs = 125_000L,
             currentBootCount = 42,
         )
@@ -108,6 +108,16 @@ class V355StoreRemediationTest {
             val lockAfterRestart = store.pinLockoutRemainingSeconds(ProfileController.PinGate.TARGET_PROFILE)
             assertNotNull(lockAfterRestart)
             assertTrue(lockAfterRestart > 0)
+        }
+        val rebooted = ControllableStorePlatformHost(
+            nowMs = 1_796_600_000_000L,
+            elapsedMs = 125_000L,
+            currentBootCount = 43,
+        )
+        runIsolatedStoreTest(prefs = prefs, platform = rebooted) { store, db, _, _, _, _ ->
+            db.userProfileDao().upsert(savedAdult)
+            store.profileController.initialize()
+            assertEquals(null, store.pinLockoutRemainingSeconds(ProfileController.PinGate.TARGET_PROFILE))
         }
     }
 
@@ -330,37 +340,42 @@ class V355StoreRemediationTest {
 
     @Test
     fun uiShP1_00b_openWatchlistEntryEnforcesEnabledModules() = runIsolatedStoreTest { store, _, _, _, _, _ ->
+        val source = PlaylistSourceEntity(
+            id = "watchlist-source", name = "IPTV", sourceType = SourceType.M3U_PLAYLIST.name,
+            classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name, enabled = true,
+        )
         store.uiStateAccess.update {
             it.copy(
                 modulesConfigured = true,
+                sources = listOf(source),
                 enabledModules = EnabledAppModules(iptvLive = true, plex = false, jellyfin = false, iptvVod = true),
                 iptvVodEnabled = true,
                 activeSection = NavSection.HOME,
             )
         }
-        store.openWatchlistEntry(
-            VodWatchlistItem(
-                profileId = UserProfileEntity.DEFAULT_ID,
-                itemKey = "plex:123",
-                itemKind = "PLEX_MOVIE",
-                itemId = "123",
-                sourceId = "plex",
-                title = "Blocked Plex Movie",
-            ),
+        assertTrue(store.uiState.value.showOnDemandTab)
+        val plex = VodWatchlistItem(
+            profileId = store.uiState.value.activeProfile.id, itemKey = "plex:123", itemKind = "PLEX_MOVIE",
+            itemId = "123", sourceId = "plex", title = "Plex Movie",
         )
-        assertEquals(NavSection.HOME, store.uiState.value.activeSection)
-
-        store.openWatchlistEntry(
-            VodWatchlistItem(
-                profileId = UserProfileEntity.DEFAULT_ID,
-                itemKey = "jellyfin:456",
-                itemKind = "JELLYFIN_MOVIE",
-                itemId = "456",
-                sourceId = "jellyfin",
-                title = "Blocked Jellyfin Movie",
-            ),
+        val jellyfin = plex.copy(
+            itemKey = "jellyfin:456", itemKind = "JELLYFIN_MOVIE", itemId = "456",
+            sourceId = "jellyfin", title = "Jellyfin Movie",
         )
-        assertEquals(NavSection.HOME, store.uiState.value.activeSection)
+        for (item in listOf(plex, jellyfin)) {
+            store.openWatchlistEntry(item)
+            assertEquals(NavSection.HOME, store.uiState.value.activeSection)
+        }
+        for (item in listOf(plex, jellyfin)) {
+            store.uiStateAccess.update {
+                it.copy(
+                    activeSection = NavSection.HOME,
+                    enabledModules = it.enabledModules.copy(plex = item == plex, jellyfin = item == jellyfin),
+                )
+            }
+            store.openWatchlistEntry(item)
+            assertEquals(NavSection.VOD_LIBRARY, store.uiState.value.activeSection)
+        }
     }
 
     // ==================== P1-11 & P1-20: Backup Lock Release, Biometric Reset & 11 Settings ====================
@@ -419,9 +434,20 @@ class V355StoreRemediationTest {
         )
         val forgedJson = Json { encodeDefaults = true }.encodeToString(DialbirdBackupPayload.serializer(), payloadWithBio)
 
+        val passphrase = "local-backup-test-only"
+        val withCredentials = store.exportBackupJson(includeCredentials = true, passphrase = passphrase)
         store.setAudioGainPercent(100)
+        store.setPlaybackEnginePreference(PlaybackEnginePreference.AUTO)
+        store.setDoviProfile7Mode(DoviProfile7Mode.FORCE_HDR10)
+        store.setPgsHdrBrightnessPercent(100)
+        store.setUseLibassForAss(true)
+        store.setForceTrueHdPassthrough(false)
+        store.setPlexAudioPassthroughCodecs(setOf(PlexAudioPassthroughCodec.AC3))
+        store.setPlexSubtitlePolicy(PlexSubtitlePolicy.CLIENT_SIDE_NEVER_BURN)
+        store.setIntroDbEnabled(false)
+        store.setParentalIdleRelockMinutes(15)
         store.setTvGuideGridMode(true)
-        val summary = store.importBackupJson(forgedJson)
+        store.importBackupJson(forgedJson)
         assertFalse(store.configMutex.isLocked)
         assertFalse(SyncRepository.globalSyncMutex.isLocked)
         assertFalse(store.uiState.value.biometricParentalEnabled)
@@ -438,7 +464,8 @@ class V355StoreRemediationTest {
         assertTrue(store.uiState.value.introDbEnabled)
         assertEquals(30, store.uiState.value.parentalIdleRelockMinutes)
         assertFalse(store.uiState.value.tvGuideGridMode)
-        assertTrue("1" in summary)
+        val restored = store.importBackupJson(withCredentials, passphrase = passphrase)
+        assertTrue("FAVORITES#1" in restored, restored)
     }
 
     // ==================== P1-13: Non-Plex VOD EOF Completion ====================

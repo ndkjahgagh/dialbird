@@ -129,10 +129,10 @@ class V343DesktopPackagingTrustTest {
     }
 
     @Test
-    fun platformTrustMergesOsStoreOnlyOnWindowsAndKeepsJdkRoots() {
+    fun windowsTrustMergesOsStoreAndKeepsJdkRoots() {
         val jdkTm = DesktopSystemTrust.defaultJvmTrustManager()
         assertTrue(jdkTm.acceptedIssuers.isNotEmpty())
-        assertNull(DesktopSystemTrust.platformTlsTrust(isWindows = false))
+        assertNull(DesktopSystemTrust.buildMergedTlsTrust(os = com.dialbird.app.data.desktop.DesktopOs.LINUX, osCertsProvider = { emptyList() }))
         assertNull(DesktopSystemTrust.platformTlsTrust(isWindows = true, osTrustManagerProvider = { null }))
 
         val osRoot = osOnlyRoot()

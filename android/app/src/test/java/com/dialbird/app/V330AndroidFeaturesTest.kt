@@ -188,6 +188,7 @@ class V330AndroidFeaturesTest {
     @Test
     fun dualEngineFallbackPolicyAllowsNonHttpMedia3DecoderExtractorContainerFailuresOnceAndBlocksDrmMultiViewAndHttpErrors() {
         val autoReq = ResolvedPlaybackRequest(
+            allowPrivateLan = true,
             url = "https://stream.example.com/live/ch1.ts",
             userAgent = "Dialbird/3.4",
             preferredEngine = PlaybackEnginePreference.AUTO,

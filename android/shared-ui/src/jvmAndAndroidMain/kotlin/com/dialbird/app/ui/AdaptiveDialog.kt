@@ -647,6 +647,7 @@ fun DialbirdTimePickerDialog(
         },
     ) {
         if (useStepperPicker) {
+            val (am, pm) = java.text.DateFormatSymbols.getInstance().amPmStrings
             val isPm = stepHour >= 12
             val displayHour = if (is24Hour) {
                 stepHour.toString().padStart(2, '0')
@@ -661,7 +662,7 @@ fun DialbirdTimePickerDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = if (is24Hour) "$displayHour:$displayMinute" else "$displayHour:$displayMinute ${if (isPm) "PM" else "AM"}",
+                    text = if (is24Hour) "$displayHour:$displayMinute" else "$displayHour:$displayMinute ${if (isPm) pm else am}",
                     color = DialbirdWhite,
                     fontSize = 28.sp,
                     fontWeight = FontWeight.Bold,
@@ -721,13 +722,13 @@ fun DialbirdTimePickerDialog(
                     if (!is24Hour) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             DialbirdActionPill(
-                                label = "AM",
+                                label = am,
                                 selected = !isPm,
                             ) {
                                 if (isPm) stepHour -= 12
                             }
                             DialbirdActionPill(
-                                label = "PM",
+                                label = pm,
                                 selected = isPm,
                             ) {
                                 if (!isPm) stepHour += 12

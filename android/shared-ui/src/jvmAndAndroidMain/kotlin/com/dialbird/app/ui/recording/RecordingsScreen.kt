@@ -727,17 +727,19 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             onDismissRequest = { playingServer = null },
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            SavedPlayer(
-                item = syntheticItem,
-                viewModel = viewModel,
-                profileId = state.activeProfile.id,
-                restart = session.restart,
-                overrideUris = listOf(uri),
-                serverSession = session,
-                httpHeaders = headers,
-                allowedHttpOriginBaseUrl = originBase,
-                onClose = { playingServer = null },
-            )
+            key(syntheticItem.id, state.activeProfile.id) {
+                SavedPlayer(
+                    item = syntheticItem,
+                    viewModel = viewModel,
+                    profileId = state.activeProfile.id,
+                    restart = session.restart,
+                    overrideUris = listOf(uri),
+                    serverSession = session,
+                    httpHeaders = headers,
+                    allowedHttpOriginBaseUrl = originBase,
+                    onClose = { playingServer = null },
+                )
+            }
         }
     }
     if (current != null) {
@@ -745,13 +747,15 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             onDismissRequest = { playing = null; playFromStart = false },
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            SavedPlayer(
-                item = current,
-                viewModel = viewModel,
-                profileId = state.activeProfile.id,
-                restart = playFromStart,
-                onClose = { playing = null; playFromStart = false },
-            )
+            key(current.id, state.activeProfile.id) {
+                SavedPlayer(
+                    item = current,
+                    viewModel = viewModel,
+                    profileId = state.activeProfile.id,
+                    restart = playFromStart,
+                    onClose = { playing = null; playFromStart = false },
+                )
+            }
         }
     }
 }

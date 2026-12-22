@@ -305,6 +305,7 @@
     <string name="guide_ctx_no_epg_matches">未匹配到已索引的 EPG 频道。请尝试其他关键词或手动输入 tvg-id。</string>
     <string name="guide_ctx_showing_epg_matches">显示 %1$d / %2$d 条匹配项 — 请细化搜索关键词。</string>
     <string name="guide_ctx_custom_tvgid_label">自定义 EPG tvg-id</string>
+    <string name="guide_ctx_apply_suggested_epg">使用推荐的节目单 %1$s</string>
     <string name="guide_ctx_apply_epg_id">应用 EPG ID</string>
 
     <!-- Browse Screens (Favorites & All Channels) -->
@@ -770,7 +771,7 @@
     <string name="settings_hidden_channels_subtitle">恢复此前在电视指南或频道目录中隐藏的任意频道。</string>
     <string name="settings_restore_channel">恢复 %1$s</string>
     <string name="settings_delete_source_title">删除 IPTV 播放源？</string>
-    <string name="settings_delete_source_body">要从此设备移除“%1$s”及其已同步的频道、节目单数据和已保存的凭据吗？</string>
+    <string name="settings_delete_source_body">要从此设备移除“%1$s”及其已同步的频道、节目单数据和已保存的凭据吗？ 此来源的定时录制将被取消。</string>
     <string name="settings_delete_source_confirm">删除播放源</string>
 
     <!-- Settings: Backup & Restore -->
@@ -1250,6 +1251,7 @@
     <string name="err_sync_select_doc_again">请重新选择播放列表文档以授予读取权限</string>
     <string name="err_sync_playlist_doc_unavailable">播放列表文档不可用</string>
     <string name="err_sync_empty_playlist">播放列表返回内容为空</string>
+    <string name="err_sync_ambiguous_saved_channels">部分已保存的频道无法匹配。请检查收藏夹和频道关联。</string>
     <string name="err_sync_invalid_playlist">无效的播放列表，已保留现有目录。</string>
     <string name="err_sync_no_live_channels">此播放源中没有直播频道。</string>
     <string name="err_sync_empty_xmltv_response">XMLTV 返回内容为空</string>
@@ -1336,7 +1338,9 @@
     <string name="settings_dvr_ad_skip_subtitle">录制 MPEG-TS 流时自动检测广电 SCTE-35 广告插播标记</string>
     <string name="settings_dvr_ad_skip_title">DVR 广告跳过</string>
     <string name="source_default_name_hdhomerun">HDHomeRun OTA 调谐器</string>
-    <string name="source_groups_badge_active">%1$d 个分组</string>
+    <plurals name="source_groups_badge_active">
+        <item quantity="other">%1$d 个分组</item>
+    </plurals>
     <string name="source_groups_dialog_all_subtitle">将导入所有频道分组。</string>
     <string name="source_groups_choose_hint">请选择要导入的分组，或选择全部导入。</string>
     <string name="source_groups_limit">最多可选择 %1$d 个分组。已选择 %2$d 个。</string>
@@ -1914,10 +1918,10 @@
     <string name="vod_tmdb_rating_badge">TMDB ★ %1$s</string>
     <string name="vod_cast_label">演职员</string>
     <string name="vod_director_label">导演</string>
-    <string name="vod_person_filter_active">人物筛选：%1$s</string>
+    <string name="vod_person_filter_active">已索引的相关作品 · %1$s</string>
     <!-- v3.3.0 Settings: Engine Default, TMDB Key & Self-Hosted Sync -->
     <string name="settings_engine_default_title">默认播放引擎</string>
-    <string name="settings_engine_default_subtitle">选择自动、主引擎 (Media3 / 原生) 或兼容引擎 (libmpv / 备用) 作为全局默认。</string>
+    <string name="settings_engine_default_subtitle">选择默认播放器。在 Android 上，需要身份验证标头的流即使在兼容模式 (libmpv)下也会使用 Media3。</string>
     <string name="settings_tmdb_title">TMDB 元数据增强（可选）</string>
     <string name="settings_tmdb_subtitle">可选：填写您自己的 TMDB API 只读访问令牌以获取评分、简介与演职员标签。未提供令牌时不发起任何请求。</string>
     <string name="settings_tmdb_token_label">TMDB API 只读访问令牌</string>
@@ -2114,7 +2118,7 @@
     <string name="settings_watched_threshold_title">已看完阈值</string>
     <string name="settings_watched_threshold_subtitle">自动标记为已看完前的观看百分比</string>
     <string name="settings_doh_title">公共 DNS-over-HTTPS (DoH)</string>
-    <string name="settings_doh_subtitle">加密外部公共域名解析，同时绕过私有局域网、Plex 和本地 NAS 主机</string>
+    <string name="settings_doh_subtitle">加密公共 DNS 查询。局域网、Plex、本地 NAS 和原生 libmpv 播放使用系统 DNS。</string>
     <string name="settings_doh_provider_label">DoH 提供商</string>
     <string name="settings_speed_test_title">网络测速与 30 秒诊断</string>
     <string name="settings_speed_test_run">运行测速</string>
@@ -2298,4 +2302,14 @@
     <string name="settings_schedule_start_time">开始时间</string>
     <string name="settings_schedule_end_time">结束时间</string>
     <string name="settings_schedule_equal_time_hint">开始时间和结束时间不能相同。</string>
+    <string name="vod_download_wifi">请连接 Wi-Fi 以下载。</string>
+    <string name="vod_download_quota">离线存储已达上限。</string>
+    <string name="vod_download_storage">可用空间不足，无法下载。</string>
+    <string name="recordings_seek_unavailable">暂时无法获取此分段的时长。</string>
+    <string name="profiles_kids_locked_no_pin_body">设置家长控制 PIN 码之前，任何人都能解锁设置。</string>
+    <string name="recordings_programme_ended">该节目已结束。</string>
+    <string name="favorites_hidden_count">因无法连接而隐藏 · %1$d</string>
+    <string name="pin_digits_entered">已输入数字 · %1$d</string>
+    <string name="source_allow_private_lan_playlist">允许此播放列表访问本地网络上的设备</string>
+    <string name="user_sync_restart_required">同步完成。请重新启动 Dialbird 以应用所有更改。</string>
 </resources>

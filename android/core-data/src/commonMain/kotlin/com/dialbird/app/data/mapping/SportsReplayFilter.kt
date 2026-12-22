@@ -150,6 +150,18 @@ object SportsReplayFilter {
         return "" to ""
     }
 
+    /** Full title dates are authoritative even if the provider supplied no upload timestamp. */
+    internal fun replayTitleDates(title: String): Set<String> {
+        val (day, raw) = extractTitleDateToken(title)
+        if (day.length != 10) return emptySet()
+        val mdy = MDY_OR_DMY_DATE_RE.matchEntire(raw) ?: return setOf(day)
+        val first = mdy.groupValues[1].toInt()
+        val second = mdy.groupValues[2].toInt()
+        if (first !in 1..12 || second !in 1..12) return setOf(day)
+        // Both day-first and month-first dates appear in international playlists.
+        return setOf(day, day.take(5) + day.takeLast(2) + "-" + day.substring(5, 7))
+    }
+
     private fun normalizeCategoryForKey(category: String): String {
         val raw = SmartChannelMapper.normalizeProviderText(category)
         if (raw.isBlank()) return ""

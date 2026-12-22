@@ -85,6 +85,13 @@
       "upstream": "https://gitlab.com/shinchiro/soxr",
       "binary_marker": "soxr_create: %s"
     },
+    "openal-soft": {
+      "version": "1.25.2",
+      "revision": "f556099c9183e1d7b762022f26dc0ce65e15184f",
+      "license": "LGPL-2.0+",
+      "upstream": "https://github.com/kcat/openal-soft",
+      "binary_marker": "ALSOFT_LOGLEVEL"
+    },
     "libiconv": {
       "version": "1.19.1",
       "revision": "1.19.1",
@@ -108,6 +115,7 @@
     "lame",
     "libssh",
     "libsoxr",
-    "libiconv"
+    "libiconv",
+    "openal-soft"
   ]
 }

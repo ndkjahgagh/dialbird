@@ -10,6 +10,20 @@ import org.junit.Test
 
 class DispatcharrRefreshGateTest {
     @Test
+    fun finishAfterDisableCannotReleaseNewRefresh() {
+        val gate = DispatcharrRefreshGate()
+        val stale = requireNotNull(gate.claim(true))
+        assertNull(gate.claim(false))
+        gate.reset()
+        val current = requireNotNull(gate.claim(true))
+        assertNull(gate.finish(stale))
+        assertNull(gate.claim(false))
+        assertEquals(false, gate.finish(current))
+        assertNull(gate.finish(current, enabled = false))
+        assertTrue(gate.startOrQueue(true))
+    }
+
+    @Test
     fun refreshedPlaybackUsesOnlyItsOwnTerminalStateAndKeepsAuthorization() {
         val current = DispatcharrServerRecording(
             id = 17L, channelId = 8, sourceId = "source", startEpochSec = 1_000L,

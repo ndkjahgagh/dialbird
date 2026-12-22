@@ -273,7 +273,9 @@ object SmbRecordingStorage : SmbRecordingStorageBase() {
      * Sanitizes a relative SMB subdirectory path (returns `""` for root of share,
      * or `null` if any path traversal `..` or invalid SMB character is present).
      */
-    fun sanitizeSubdir(raw: String): String? {
+    fun sanitizeSubdir(raw: String): String? = sanitizePath(raw, maxSegmentLength = 120)
+
+    private fun sanitizePath(raw: String, maxSegmentLength: Int): String? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
         val segments = trimmed.split('/', '\\')
@@ -282,7 +284,7 @@ object SmbRecordingStorage : SmbRecordingStorageBase() {
             val part = seg.trim()
             if (part.isEmpty()) continue
             if (part == "." || part == ".." || ".." in part) return null
-            if (part.length > 120 || FORBIDDEN_PATH_CHARS.containsMatchIn(part)) return null
+            if (part.length > maxSegmentLength || FORBIDDEN_PATH_CHARS.containsMatchIn(part)) return null
             clean.add(part)
         }
         return clean.joinToString("\\")
@@ -293,7 +295,7 @@ object SmbRecordingStorage : SmbRecordingStorageBase() {
      * and zero `..` traversal components).
      */
     fun sanitizeRelativeFilePath(raw: String): String? {
-        val clean = sanitizeSubdir(raw) ?: return null
+        val clean = sanitizePath(raw, maxSegmentLength = 255) ?: return null
         return clean.takeIf { it.isNotEmpty() }
     }
 

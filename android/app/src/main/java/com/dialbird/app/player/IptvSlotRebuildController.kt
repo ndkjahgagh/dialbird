@@ -297,7 +297,9 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
         } else {
             managed.lastEngineConfig.playbackEnginePreference
         }
-        if (pref != PlaybackEnginePreference.AUTO) return false
+        if (pref != PlaybackEnginePreference.AUTO ||
+            !DualEngineRoutingPolicy.canAutoRoute(req, managed.isLiveStream) || onPlayerError == null
+        ) return false
         val caps = DeviceMediaCapabilities.get(context)
         val supportsHi10p = DeviceMediaCapabilities.supportsH264Hi10pHardware(context)
         val hasMtkVc1Quirk = DeviceMediaCapabilities.hasMediaTekVc1Quirk(context)
@@ -317,10 +319,12 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                     supportsH264Hi10pHardware = supportsHi10p,
                     hasMediaTekVc1Quirk = hasMtkVc1Quirk,
                 )
-                if (reason != null) {
+                val unsupported = !hasSelectedVideo && !isBackgroundAudioOnly &&
+                    !tracks.isTypeSupported(C.TRACK_TYPE_VIDEO)
+                if (reason != null || unsupported) {
                     managed.mpvRouteNotificationSent = true
                     val ex = ExoPlaybackException.createForRenderer(
-                        IllegalStateException("Routing stream to libmpv: $reason"),
+                        IllegalStateException("Routing stream to libmpv: " + (reason ?: "unsupported video")),
                         "MediaCodecVideoRenderer",
                         0,
                         fmt,
@@ -623,7 +627,7 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                     managed.currentChannelId.isNotBlank() &&
                     player.currentPosition <= 1_000L
                 ) {
-                    val msg = "Playback could not start — the server may not support seeking this video. Try Retry or Download for offline playback."
+                    val msg = AppLocaleContext.wrap(context).getString(R.string.err_channel_could_not_play)
                     notifySlotError(slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
                     onStreamUnavailableCode?.invoke(slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
                 } else {

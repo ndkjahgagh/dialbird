@@ -163,6 +163,7 @@ fun SettingsScreen(
     val focusRestore = rememberTvFocusRestoreScope()
     val gridState = rememberLazyGridState()
     val jumpScope = rememberCoroutineScope()
+    val syncDrafts = remember(state.activeProfile.id, state.userSyncConfig) { UserSyncDrafts(state.userSyncConfig) }
 
     val cardAnchorRequesters = remember { SettingsCardId.entries.associateWith { FocusRequester() } }
     var lastMarkedCard by remember { mutableStateOf<SettingsCardId?>(null) }
@@ -291,7 +292,7 @@ fun SettingsScreen(
                 body = if (pinRequired) {
                     stringResource(Res.string.profiles_kids_locked_body)
                 } else {
-                    "Kids Mode is active, but no Parent PIN is set yet — anyone can unlock Settings without a PIN. Set a Parent PIN in DVR & Parental Controls to lock Settings."
+                    stringResource(Res.string.profiles_kids_locked_no_pin_body)
                 },
                 actionLabel = stringResource(Res.string.profiles_unlock_kids_settings),
                 onAction = {
@@ -643,6 +644,8 @@ fun SettingsScreen(
                     }
                     item(key = SettingsCardId.USER_SYNC.gridKey) {
                         UserSyncSettingsCard(
+                            scope = jumpScope,
+                            drafts = syncDrafts,
                             syncConfig = state.userSyncConfig,
                             syncStatus = state.userSyncStatus,
                             smbDvr = state.smbDvr,

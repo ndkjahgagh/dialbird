@@ -562,7 +562,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         }
         if (parsed.pathSegments.any { seg ->
                 val clean = seg.trim()
-                clean.isNotEmpty() && '.' !in clean && HEX_OR_OPAQUE_TOKEN_SEG_RE.matches(clean)
+                HEX_OR_OPAQUE_TOKEN_SEG_RE.matches(clean.substringBefore('.'))
             }
         ) {
             return true
@@ -883,7 +883,13 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             vodCollections = vodCollections.filterValues { it.isNotEmpty() },
             networkRelay = networkRelay,
         )
-        return encryptBackupJson(plain, passphrase)
+        // Allow for Base64 expansion, the authentication tag and the JSON envelope.
+        // Keep small exports readable by older v7 clients.
+        return if (plain.encodeToByteArray().size > (MAX_BACKUP_BYTES - 1024) / 4 * 3) {
+            encryptCompressedBackupJson(plain, passphrase)
+        } else {
+            encryptBackupJson(plain, passphrase)
+        }
     }
 
     fun exportJson(

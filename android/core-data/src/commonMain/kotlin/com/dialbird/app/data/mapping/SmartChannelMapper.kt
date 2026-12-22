@@ -86,7 +86,7 @@ object SmartChannelMapper {
     )
     private val XTREAM_LIVE_EXT_RE = Regex("""^xtream:live:(\d+)\.[a-z0-9]+$""", RegexOption.IGNORE_CASE)
     private val HIGH_FPS_TOKENS = listOf("60FPS", "60 FPS", "UHD", "3840P", "2160P", "FHD")
-    private val UHD_TOKENS = listOf("4K", "UHD", "3840P", "2160")
+    private val UHD_WORD_RE = Regex("""\b(?:4K|UHD|3840P|2160P?)(?:50|60)?\b""")
     private val FHD_NETWORK_FALLBACK_GROUPS = setOf("US| CBS NETWORK", "US| NBC NETWORK")
 
     private val VISIBLE_CABLE_GROUP_MAP_RAW = mapOf(
@@ -801,14 +801,14 @@ object SmartChannelMapper {
             else -> 1
         }
         val height = when {
-            UHD_TOKENS.any { it in txt } -> {
+            UHD_WORD_RE.containsMatchIn(txt) -> {
                 if (!lowFps) fpsTier = maxOf(fpsTier, 2)
                 2160
             }
             "FHD" in txt || "1080" in txt -> 1080
             HD_WORD_RE.containsMatchIn(txt) || "720" in txt -> 720
             SD_WORD_RE.containsMatchIn(txt) || "480" in txt -> 480
-            UHD_TOKENS.any { it in grp } -> {
+            UHD_WORD_RE.containsMatchIn(grp) -> {
                 if (!lowFps) fpsTier = maxOf(fpsTier, 2)
                 2160
             }
@@ -1191,6 +1191,9 @@ object SmartChannelMapper {
         marketMatcher: CompiledMarketMatcher? = null,
         callSignAlreadyInferred: Boolean = false,
     ): Pair<String, String> {
+        val country = CountryChannelFilter.detectFromTitle(title) ?: CountryChannelFilter.detectFromGroup(rawGroup)
+        // Preserve existing keys for untagged and US feeds, distinguish explicit foreign markets.
+        val region = country?.takeUnless { it == "US" }?.let { "@$it" }.orEmpty()
         var cs = callSign.trim().uppercase()
         val isAffiliateEligibleBucket = bucket in AFFILIATE_BUCKETS || bucket !in BUCKET_ORDER || bucket == "Live TV"
         if (cs.isEmpty() && isAffiliateEligibleBucket && !callSignAlreadyInferred) {
@@ -1200,7 +1203,7 @@ object SmartChannelMapper {
             val digital = CALL_SIGN_RE.findAll(title.uppercase()).firstOrNull {
                 it.groupValues[1] == cs && it.value.substringAfterLast("-D", "").toIntOrNull() != null
             }?.value?.substringAfterLast("-D")
-            return (if (digital == null) "cs:$cs" else "cs:$cs-D$digital") to ""
+            return (if (digital == null) "cs:$cs$region" else "cs:$cs-D$digital$region") to ""
         }
 
         var cleaned = LINEAR_PREFIX_RE.replace(normalizeProviderText(title).uppercase(), "")
@@ -1232,7 +1235,7 @@ object SmartChannelMapper {
         ) {
             secondaryKey = "net:$netUp"
         }
-        return primaryKey to secondaryKey
+        return primaryKey + region to if (secondaryKey.isEmpty()) "" else secondaryKey + region
     }
 
     fun sha256Hex16(sourceId: String, key: String): String {
@@ -1683,7 +1686,8 @@ object SmartChannelMapper {
             g.startsWith("CAN ") || g.startsWith("CANADA") || g.startsWith("|EN|") || g.startsWith("EN|")
     }
 
-    private val COPY_PREFIX_RE = Regex("""^(?:[A-Z]{2,3}\s*[|:\-]\s*)+""", RegexOption.IGNORE_CASE)
+    private val COPY_TIERS = setOf("EN", "ENG", "EU", "VIP", "HD", "FHD", "UHD")
+    private val COPY_PREFIX_RE = Regex("""^([A-Z]{2,3})\s*[|:\-]\s*""", RegexOption.IGNORE_CASE)
     private val COPY_BRACKET_RE = Regex("""[\[(][^\])]{1,32}[\])]""")
     private val COPY_NOISE_WORD_RE = Regex(
         """\b(?:4K|UHD|FHD|HD|SD|HEVC|H265|H\.265|H264|H\.264|60FPS|50FPS|30FPS|RAW|VIP|BACKUP|BU|ALT|MIRROR)\b|\b(?:FEED|COPY|BACKUP|CH)\s*\d+\b""",
@@ -1877,7 +1881,12 @@ object SmartChannelMapper {
 
     fun normalizeCopyFallbackKey(title: String): String {
         var clean = normalizeProviderText(title).trim()
-        clean = COPY_PREFIX_RE.replace(clean, "")
+        while (true) {
+            val match = COPY_PREFIX_RE.find(clean) ?: break
+            val prefix = match.groupValues[1].uppercase()
+            if (!CountryChannelFilter.isKnownCountryAlias(prefix) && prefix !in COPY_TIERS) break
+            clean = clean.substring(match.range.last + 1)
+        }
         clean = COPY_BRACKET_RE.replace(clean, " ")
         clean = COPY_NOISE_WORD_RE.replace(clean, " ")
         clean = TIMESHIFT_PLUS_RE.replace(clean, " PLUS$1 ").replace("+", " PLUS ")
@@ -1898,8 +1907,10 @@ object SmartChannelMapper {
     ): List<ChannelEntity> {
         val typeMap = sourcesById.mapValues { it.value.sourceType }
         val targetCopyKey = normalizeCopyFallbackKey(target.title)
+        val targetCountry = CountryChannelFilter.detectCountry(target)
         val filtered = candidates.filter { cand ->
             cand.channelId != target.channelId && cand.channelId !in triedChannelIds &&
+                (targetCountry == null || (CountryChannelFilter.detectCountry(cand) ?: targetCountry) == targetCountry) &&
                 ChannelGrouping.allowsAutomaticPeer(target, cand) &&
                 !DispatcharrFailoverPolicy.isRedundantHop(target, cand, typeMap)
         }

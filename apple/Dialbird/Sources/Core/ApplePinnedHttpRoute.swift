@@ -105,6 +105,12 @@ final class ApplePinnedHttpProvider: NSObject, ApplePinnedHttpRouteProvider, @un
         invalidateAll()
     }
 
+    var pooledHosts: Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return Set(pool.keys.map(\.host))
+    }
+
     var pooledRouteCount: Int {
         lock.lock()
         defer { lock.unlock() }

@@ -17,6 +17,9 @@ import com.dialbird.app.reminder.ReminderScheduler
 class AndroidSourceSyncPlatform(private val app: Application) : SourceSyncPlatform, SuspendStartupCatalogWriter {
     override fun cancelReminderAlarm(reminderId: String) = ReminderScheduler.cancelReminder(app, reminderId)
 
+    override fun cancelRecordingAlarm(recordingId: String) =
+        com.dialbird.app.recording.RecordingScheduler.cancelAlarmForRecording(app, recordingId)
+
     override fun clearVodReplayCache() = VodReplayCache.clearAsync(app)
 
     override fun clearStartupCache() {

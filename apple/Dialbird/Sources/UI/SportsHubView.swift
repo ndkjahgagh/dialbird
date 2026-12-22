@@ -148,7 +148,9 @@ struct SportsHubView: View {
     private func gameCard(_ game: GameEventItem, state st: MainUiState, tz: TimeZone) -> some View {
         let nowSec = Int64(Date().timeIntervalSince1970)
         let spoilerSafe = st.scoreAlertsSpoilerSafe
-        let isUpcoming = !game.isLive && !game.isCompleted && game.startTs > nowSec
+        let category = GameScorecardPolicy.shared.classifyGameStatus(game: game)
+        let isUpcoming = category == .scheduled && game.startTs > nowSec
+        let showScore = !spoilerSafe && (game.isLive || game.isCompleted) && category != .postponed && category != .canceled
         let reminderChannelId = game.primaryChannelId ?? game.feeds.first?.channelId
 
         DialbirdSurfaceCard(padding: 14) {
@@ -159,6 +161,16 @@ struct SportsHubView: View {
                         .foregroundStyle(game.isLive ? theme.liveGreen : theme.accentText)
                     Spacer()
                     let statusText: String = {
+                        if category == .postponed { return model.loc("sports_status_postponed") }
+                        if category == .canceled { return model.loc("sports_status_canceled") }
+                        if category == .scheduled {
+                            var calendar = Calendar.current
+                            calendar.timeZone = tz
+                            if calendar.isDateInToday(Date(timeIntervalSince1970: TimeInterval(game.startTs))) {
+                                return DialbirdTimeFormatter.formatClockTime(epochSec: game.startTs, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)
+                            }
+                            return DialbirdTimeFormatter.formatDateAndTime(epochMs: game.startTs * 1000, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)
+                        }
                         if spoilerSafe && (game.isLive || game.isCompleted) {
                             return game.isLive ? model.loc("common_live") : model.loc("sports_status_final", fallback: "Final")
                         }
@@ -180,9 +192,9 @@ struct SportsHubView: View {
                     let awayLabel = game.awayTeam.shortName.isEmpty ? game.awayTeam.name : game.awayTeam.shortName
                     let homeLabel = game.homeTeam.shortName.isEmpty ? game.homeTeam.name : game.homeTeam.shortName
                     HStack {
-                        Text(spoilerSafe ? awayLabel : "\(awayLabel) \(game.awayTeam.score)".trimmingCharacters(in: .whitespaces))
+                        Text(!showScore ? awayLabel : "\(awayLabel) \(game.awayTeam.score)".trimmingCharacters(in: .whitespaces))
                         Spacer()
-                        Text(spoilerSafe ? homeLabel : "\(homeLabel) \(game.homeTeam.score)".trimmingCharacters(in: .whitespaces))
+                        Text(!showScore ? homeLabel : "\(homeLabel) \(game.homeTeam.score)".trimmingCharacters(in: .whitespaces))
                     }
                     .font(DialbirdTheme.font(13, weight: .semibold))
                     .foregroundStyle(theme.textMuted)

@@ -157,6 +157,10 @@ class CastSessionControllerTest {
         var replays: List<SportsReplayEntity> = emptyList()
         var residentVod: Pair<VodCatalogItem, VodEpisodeItem?>? = null
         var blockedChannelIds: Set<String> = emptySet()
+        var allowReplay = true
+        override fun isTargetAllowedByHost(target: ActivePlaybackTarget, rules: ParentRules): Boolean =
+            if (target is ActivePlaybackTarget.LiveChannel) target.channel.channelId !in blockedChannelIds
+            else allowReplay && !(rules.restricted && rules.lockReplays)
 
         override fun isHostForeground() = foreground
         override fun stopGuidePreview() { events += "stopGuidePreview" }
@@ -355,6 +359,18 @@ class CastSessionControllerTest {
     }
 
     @Test
+    fun idleReceiverDoesNotRecastTheLastMovieWithoutALocalPlayer() = runTest(dispatcher) {
+        val e = env(MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true)))
+        e.cast.wireCastControllerIfNeeded()
+        e.playback.activeTarget = replay()
+        e.device.connect()
+        e.device.onSessionConnected!!.invoke("TV", true)
+        assertTrue(e.host.requested.isEmpty())
+        assertEquals(1, e.playback.closes)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
     fun resumeWithIdleRemoteMediaClearsPersistedRef() = runTest(dispatcher) {
         val e = env()
         e.cast.wireCastControllerIfNeeded()
@@ -450,7 +466,10 @@ class CastSessionControllerTest {
         e.host.channels = mapOf(ch.channelId to ch)
         e.device.connect()
         e.device.remoteHash = "hash-b"
-        // No matching ref at all: the unverified media clears the ref, no target.
+        e.cast.persistActiveCastRef(CastTargetRef(type = "live", channelId = "c1", contentHash = "hash-c"))
+        assertEquals("sid-1", e.prefs.sid)
+        assertTrue(e.prefs.json != null)
+        // Neither the stored nor the hydrated identity matches the remote media.
         e.device.onRemoteMediaHydrated!!.invoke(CastTargetRef(type = "live", channelId = "c1", contentHash = "hash-a"))
         assertNull(e.cast.activeCastTarget)
         assertNull(e.prefs.json)
@@ -820,17 +839,9 @@ class CastSessionControllerTest {
         e.ui.update { it.copy(activeProfile = kidsProfile) }
         assertFalse(e.cast.isTargetAllowedByRules(null, open))
         assertTrue(e.cast.isTargetAllowedByRules(replay(), open))
-        val adultReplay = ActivePlaybackTarget.ReplayVod(
-            SportsReplayEntity(replayId = "r_adult", sourceId = "s1", categoryName = "Adult 18+", title = "Adult", streamRef = "x"),
-            gameId = null,
-            originTeamKey = null,
-        )
-        assertFalse(e.cast.isTargetAllowedByRules(adultReplay, open))
-        val ratedMovie = ActivePlaybackTarget.JellyfinItemTarget(
-            item = JellyfinItem(id = "j_r", name = "Rated Movie", type = "Movie", officialRating = "R"),
-            plan = JellyfinPlaybackPlan(itemId = "j_r", mediaSourceId = "", playSessionId = "", directPlayUrl = ""),
-        )
-        assertFalse(e.cast.isTargetAllowedByRules(ratedMovie, open))
+        // Content rules are exercised at the store boundary in V340RemediationCoreVmTest.
+        e.host.allowReplay = false
+        assertFalse(e.cast.isTargetAllowedByRules(replay(), open))
     }
 
     @Test

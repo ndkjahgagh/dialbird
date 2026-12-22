@@ -105,6 +105,36 @@ class WaveP33ACoreVmTest {
         autoStartStartupLoads = false,
     )
 
+    @Test
+    fun lanEditorCatalogExposesDisplayHostWithoutStreamOrGuideSecrets() = runBlocking {
+        val db = newInMemoryDb()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            db.playlistSourceDao().upsert(PlaylistSourceEntity(
+                id = "src", name = "Fixture", sourceType = SourceType.M3U_PLAYLIST.name,
+                classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name, enabled = true,
+            ))
+            db.channelDao().insertBatch(listOf(ChannelEntity(
+                channelId = "ch", sourceId = "src", title = "Fixture channel", bucket = "News",
+                streamRef = "https://streams.example.invalid/live/sample-user/sample-password/1.ts?token=stream-token",
+            )))
+            db.extraEpgSourceDao().upsert(com.dialbird.app.data.db.ExtraEpgSourceEntity("guide", "Guide fixture", ""))
+            val secrets = InMemorySecretStore().apply {
+                setExtraEpgUrl("guide", "https://guide.example.invalid/private.xml?token=guide-token")
+            }
+            val (status, body) = createStore(db, scope, secrets = secrets).lanEditor.buildHandler().handleGetCatalog()
+            assertEquals(200, status)
+            assertTrue(body.contains("Fixture channel"))
+            assertTrue(body.contains("guide.example.invalid"))
+            for (secret in listOf("streams.example.invalid", "sample-user", "sample-password", "stream-token", "private.xml", "guide-token")) {
+                assertFalse(body.contains(secret))
+            }
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
     // M100: LAN editor snapshot uses Int.MAX_VALUE / 2 for unordered groups and preserves TV bucket order.
     @Test
     fun m100_lanEditorGroupsUseDefaultOrderMaxHalfAndPreserveTvBucketOrder() = runBlocking {

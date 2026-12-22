@@ -103,19 +103,11 @@ object ParentalLockoutPolicy {
         retryWallMs: Long,
         activeLockoutMs: Long,
     ): LockoutEvaluation {
-        val bootReliable = boot >= 0 && storedRetryBoot >= 0
         val wallWait = if (retryWallMs > 0L) (retryWallMs - nowMs).coerceIn(0L, activeLockoutMs) else 0L
-        val sameBoot = when {
-            retryEndElapsedMs <= 0L -> false
-            bootReliable -> storedRetryBoot == boot
-            // When OS boot counter is unavailable (boot < 0, e.g. Apple App Sandbox or unconfigured desktop host),
-            // monotonic elapsed time stays authoritative within and past the active lockout window so advancing
-            // or rewinding the wall clock cannot wipe an active lockout. A reboot resets uptimeMs below
-            // (retryEndElapsedMs - activeLockoutMs), cleanly falling into the !sameBoot branch.
-            else -> storedRetryBoot == boot &&
-                uptimeMs >= 0L &&
-                (retryEndElapsedMs - uptimeMs) <= activeLockoutMs
-        }
+        // A boot token can be missing or reused after power loss. Reject a monotonic
+        // deadline that would put the start of this lockout in the future.
+        val sameBoot = retryEndElapsedMs > 0L && storedRetryBoot == boot && uptimeMs >= 0L &&
+            (retryEndElapsedMs - uptimeMs) <= activeLockoutMs
         val waitMs = when {
             retryEndElapsedMs <= 0L -> wallWait
             sameBoot -> (retryEndElapsedMs - uptimeMs).coerceIn(0L, activeLockoutMs)

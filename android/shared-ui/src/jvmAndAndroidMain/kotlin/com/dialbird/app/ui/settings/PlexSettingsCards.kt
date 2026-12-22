@@ -848,22 +848,19 @@ internal fun PlexSignInSettingsDialog(
                 .heightIn(max = 540.dp)
                 .verticalScroll(rememberScrollState()),
         ) {
-            // Re-evaluate PlexQuickSignInCard's internal remember once when async QR finishes if pinCode is already visible.
-            key(state.plex.pinCode.isNotBlank() && qrMatrix != null) {
-                PlexQuickSignInCard(
-                    plex = state.plex,
-                    qrMatrixProvider = { url -> if (url == state.plex.pinLinkUrl) qrMatrix else null },
-                    onStartPinAuth = viewModel::startPlexPinAuth,
-                    onCancelPinAuth = viewModel::cancelPlexAuth,
-                    onConfigureManualServer = { url, token, name, machineId ->
-                        scope.launch {
-                            val ok = viewModel.configurePlexServerManually(url, token, name, machineId)
-                            if (ok) onDismiss()
-                        }
-                    },
-                    primaryFocusRequester = primaryFocus,
-                )
-            }
+            PlexQuickSignInCard(
+                plex = state.plex,
+                qrMatrixProvider = { url -> if (url == state.plex.pinLinkUrl) qrMatrix else null },
+                onStartPinAuth = viewModel::startPlexPinAuth,
+                onCancelPinAuth = viewModel::cancelPlexAuth,
+                onConfigureManualServer = { url, token, name, machineId ->
+                    scope.launch {
+                        val ok = viewModel.configurePlexServerManually(url, token, name, machineId)
+                        if (ok) onDismiss()
+                    }
+                },
+                primaryFocusRequester = primaryFocus,
+            )
         }
     }
 }

@@ -227,7 +227,16 @@ class WaveP32A1CoreVmTest {
         val prefsExport = InMemoryPreferencesStore()
         val prefsImport = InMemoryPreferencesStore()
         val storeExport = createStore(dbExport, scopeExport, prefsExport)
-        val storeImport = createStore(dbImport, scopeImport, prefsImport)
+        val commitStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseCommit = java.util.concurrent.CountDownLatch(1)
+        val host = object : StorePlatformHost by JvmStorePlatformHost() {
+            override fun clearStartupCatalogCache() {
+                // Called inside the commit after the DB changes and before preference reconciliation.
+                commitStarted.complete(Unit)
+                check(releaseCommit.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            }
+        }
+        val storeImport = createStore(dbImport, scopeImport, prefsImport, storePlatform = host)
         try {
             dbExport.userProfileDao().upsert(UserProfileEntity(id = "default", name = "Default"))
             ChannelGrouping.fromLinksOrNull(mapOf("ch2" to "ch1"))!!.save(prefsExport, "default")
@@ -242,11 +251,25 @@ class WaveP32A1CoreVmTest {
 
             val json = storeExport.exportBackupJson(includeCredentials = false)
 
-            // M155: Import completes on parentScope even when launched from a separate caller job.
+            // M155: cancel the caller while the commit is suspended, then await reconciliation.
+            val parent = checkNotNull(scopeImport.coroutineContext[kotlinx.coroutines.Job])
+            val previousJobs = parent.children.toSet()
             val callerJob = launch(Dispatchers.Default) {
                 storeImport.importBackupJson(json, passphrase = null, allowPlaintextCredentials = false)
             }
-            callerJob.join()
+            val commitJobs = try {
+                withTimeout(5_000) { commitStarted.await() }
+                callerJob.cancel()
+                parent.children.filterNot { it in previousJobs }.toList()
+            } finally {
+                releaseCommit.countDown()
+            }
+            withTimeout(10_000) {
+                callerJob.join()
+                commitJobs.forEach { it.join() }
+            }
+            assertTrue(callerJob.isCancelled)
+            assertTrue(commitJobs.isNotEmpty())
 
             assertEquals(mapOf("ch2" to "ch1"), ChannelGrouping.read(prefsImport, "default").toLinksMap())
             val restoredSearches = storeImport.savedGuideSearches.list("default")
@@ -406,7 +429,10 @@ class WaveP32A1CoreVmTest {
             val afterTrash = store.uiState.value.unifiedContinueWatching
             assertFalse(afterTrash.any { it.key == recProgress.itemKey })
 
-            // Deep link to trashed recording must be rejected.
+            // Deep link to trashed recording must be rejected after every startup gate is open.
+            store.hostLifecycle.isHostForeground = true
+            store.catalogProjection.hasLoadedRecordings = true
+            store.mutableUiState.update { it.copy(onboardingCompleted = true) }
             store.handleDeepLinkRecording(rec.id)
             assertNull(store.uiState.value.pendingOpenRecordingId)
         } finally {

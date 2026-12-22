@@ -7,15 +7,24 @@ import UserNotifications
 /// H52: Native Apple reminder delivery bridge implementing `AppleReminderDelegate`.
 /// - On iOS/iPadOS: schedules/cancels/posts local notifications through `UNUserNotificationCenter`.
 /// - On tvOS: local notifications support only badges, so scheduling returns `false` with an in-app notice.
-final class AppleReminderBridge: AppleReminderDelegate, @unchecked Sendable {
+final class AppleReminderBridge: NSObject, AppleReminderDelegate, @unchecked Sendable {
     static let shared = AppleReminderBridge()
+    private weak var container: DialbirdAppleContainer?
+    private var strings = AppleStringsBridge()
+
+    func configure(container: DialbirdAppleContainer, strings: AppleStringsBridge) {
+        self.container = container
+        self.strings = strings
+        #if !os(tvOS)
+        UNUserNotificationCenter.current().delegate = self
+        #endif
+    }
 
     #if !os(tvOS)
     private let lock = NSLock()
     private var pending: [String: UUID] = [:]
     private var submissions: [String: Task<Void, Never>] = [:]
 
-    private init() {}
 
     private func isCurrent(_ id: String, _ token: UUID) -> Bool {
         lock.lock()
@@ -49,7 +58,7 @@ final class AppleReminderBridge: AppleReminderDelegate, @unchecked Sendable {
         let title = reminder.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = reminder.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
         content.title = title.isEmpty ? "Dialbird" : title
-        content.body = body.isEmpty ? "Starting soon on Dialbird" : body
+        content.body = body.isEmpty ? strings.string(forKey: "notif_reminder_starting_soon", args: ["Dialbird"]) : body
         content.sound = .default
         content.userInfo = [
             "reminderId": reminder.reminderId,
@@ -107,10 +116,9 @@ final class AppleReminderBridge: AppleReminderDelegate, @unchecked Sendable {
     func warnsOnInexactAlarm() -> Bool { true }
 
     func inexactAlarmWarningMessage() -> String? {
-        "The reminder is saved in Dialbird. iOS could not schedule the notification. Check Notifications in Settings."
+        strings.string(forKey: "apple_reminder_settings")
     }
     #else
-    private init() {}
 
     func submit(reminder: ReminderEntity, immediate: Bool, result: AppleReminderCompletion) {
         result.complete(accepted: false)
@@ -123,7 +131,31 @@ final class AppleReminderBridge: AppleReminderDelegate, @unchecked Sendable {
     }
 
     func inexactAlarmWarningMessage() -> String? {
-        "Reminders on Apple TV appear while Dialbird is open."
+        strings.string(forKey: "apple_tv_reminders")
     }
     #endif
 }
+
+#if !os(tvOS)
+extension AppleReminderBridge: UNUserNotificationCenterDelegate {
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        let id = notification.request.content.userInfo["reminderId"] as? String
+        guard let id, let state = container?.uiState.value,
+              !state.isReminderPresentationBlocked,
+              state.activeReminderBanner?.reminder.reminderId != id else { return [] }
+        return [.banner, .list, .sound]
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                didReceive response: UNNotificationResponse) async {
+        let info = response.notification.request.content.userInfo
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+              let reminderId = info["reminderId"] as? String,
+              let channelId = info["channelId"] as? String else { return }
+        await MainActor.run {
+            container?.store.handleReminderDeepLink(reminderId: reminderId, channelId: channelId, gameId: "")
+        }
+    }
+}
+#endif

@@ -36,10 +36,16 @@ object DispatcharrRefreshPolicy {
         nowSec: Long,
         busy: Boolean,
         guideFailedLastSync: Boolean = false,
+        lastGuideAttemptEpochSec: Long = 0L,
+        consecutiveGuideFailures: Int = 0,
     ): DispatcharrRefreshAction {
         val changed = storedFingerprint != freshFingerprint || (!hasChannels && storedFingerprint.isBlank())
         if (changed) return if (busy) DispatcharrRefreshAction.DEFER else DispatcharrRefreshAction.FULL_SOURCE_SYNC
         if (!hasChannels) return DispatcharrRefreshAction.NONE
+        if (guideFailedLastSync && lastGuideAttemptEpochSec > 0L) {
+            val delaySec = (1800L shl (consecutiveGuideFailures - 1).coerceIn(0, 5)).coerceAtMost(21_600L)
+            if (nowSec - lastGuideAttemptEpochSec in 0L until delaySec) return DispatcharrRefreshAction.NONE
+        }
         val guideStale = guideFailedLastSync ||
             lastSyncEpochSec <= 0L ||
             nowSec < lastSyncEpochSec ||

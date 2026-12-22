@@ -32,6 +32,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
@@ -146,6 +148,7 @@ fun ClubhouseTextField(
     keyboardActions: KeyboardActions? = null,
     visualTransformation: VisualTransformation = VisualTransformation.None,
     forceLtr: Boolean = false,
+    onSearch: (() -> Unit)? = null,
 ) {
     val isTv = LocalIsTvDevice.current
 
@@ -449,8 +452,23 @@ fun ClubhouseTextField(
             }
     }
 
-    val resolvedActions = remember(keyboardActions, keyboard, focusManager) {
+    fun submitSearch() {
+        editing = false
+        keyState.resetIme()
+        keyboard?.hide()
+        onSearch?.invoke()
+    }
+    val searchKeys = if (enabled && onSearch != null) {
+        Modifier.onPreviewKeyEvent { event ->
+            if (isTv && !editing) return@onPreviewKeyEvent false
+            if (event.key != Key.Enter && event.key != Key.NumPadEnter) return@onPreviewKeyEvent false
+            if (event.type == KeyEventType.KeyUp && !event.dialbirdIsCanceled) submitSearch()
+            true
+        }
+    } else Modifier
+    val resolvedActions = remember(keyboardActions, keyboard, focusManager, onSearch) {
         keyboardActions ?: KeyboardActions(
+            onSearch = { submitSearch() },
             onDone = {
                 editing = false
                 keyState.resetIme()
@@ -527,7 +545,7 @@ fun ClubhouseTextField(
             textFieldValue = next
             if (textChanged) onValueChange(next.text)
         },
-        modifier = modifier.then(errorSemanticsMod).then(tvBehavior),
+        modifier = modifier.then(errorSemanticsMod).then(tvBehavior).then(searchKeys),
         enabled = enabled,
         readOnly = isTv && !editing,
         isError = isError,
@@ -539,7 +557,7 @@ fun ClubhouseTextField(
         placeholder = placeholder,
         supportingText = resolvedSupportingText,
         trailingIcon = resolvedTrailingIcon,
-        keyboardOptions = keyboardOptions,
+        keyboardOptions = if (onSearch == null) keyboardOptions else keyboardOptions.copy(imeAction = ImeAction.Search),
         keyboardActions = resolvedActions,
         visualTransformation = visualTransformation,
         shape = DialbirdShapeControl,

@@ -48,7 +48,8 @@ object DualEngineRoutingPolicy {
             private val INTERLACED_1080I_REGEX =
                 Regex("""(?:^|[^a-z0-9])1080i(?:\d+)?(?:[^a-z0-9]|$)""", RegexOption.IGNORE_CASE)
             private val DV_P10_REGEX =
-                Regex("""(?:dav1\.10|dv[a-z0-9._-]{0,12}p10|profile[._-]?10|dvav110)""", RegexOption.IGNORE_CASE)
+                Regex("""(?:^|[^a-z0-9])(?:dav1\.10|dv[a-z0-9._-]{0,12}p10|profile[._-]?10|dvav110)(?![0-9])""", RegexOption.IGNORE_CASE)
+            private val DV_P5_REGEX = Regex("""(?:^|[^a-z0-9])(?:dvhe|dvh1)\.05(?![0-9])""", RegexOption.IGNORE_CASE)
             private val VC1_TOKEN_REGEX =
                 Regex("""(?:^|[^a-z0-9])vc-?1(?:[^a-z0-9]|$)""", RegexOption.IGNORE_CASE)
 
@@ -60,8 +61,7 @@ object DualEngineRoutingPolicy {
                 val headersJoined = MpvStreamSecurity.stripSensitiveAuthHeaders(request.headers).entries
                     .joinToString(" ") { "${it.key}:${it.value}" }
                     .lowercase(Locale.US)
-                val channelLower = config.channelId.lowercase(Locale.US)
-                val combined = "$urlLower $headersJoined $channelLower"
+                val combined = "$urlLower $headersJoined"
                 val isMkv = ".mkv" in urlLower ||
                     "matroska" in headersJoined ||
                     "webm" in headersJoined
@@ -79,7 +79,11 @@ object DualEngineRoutingPolicy {
                         "h266" in combined ||
                         "h.266" in combined ||
                         ".vvc" in urlLower,
-                    dolbyVisionProfile = if (DV_P10_REGEX.containsMatchIn(combined)) 10 else 0,
+                    dolbyVisionProfile = when {
+                        DV_P10_REGEX.containsMatchIn(combined) -> 10
+                        DV_P5_REGEX.containsMatchIn(combined) -> 5
+                        else -> 0
+                    },
                     isVc1Mkv = isMkv && isVc1,
                     isInterlaced1080Broadcast = config.isLive && INTERLACED_1080I_REGEX.containsMatchIn(combined),
                 )
@@ -89,6 +93,18 @@ object DualEngineRoutingPolicy {
 
     private const val MEDIA3_ERROR_CODE_PARSING_CONTAINER_MALFORMED = 3001
     private const val MEDIA3_ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED = 3004
+
+    internal fun requiresScopedHeaders(request: ResolvedPlaybackRequest): Boolean =
+        (request.url.trim().startsWith("http://", true) || request.url.trim().startsWith("https://", true)) &&
+            MpvStreamSecurity.hasNonSafeRedirectHeaders(request.headers)
+
+    internal fun canAutoRoute(request: ResolvedPlaybackRequest, live: Boolean): Boolean {
+        if (requiresScopedHeaders(request)) return false
+        if (request.allowPrivateLan) return true
+        val url = request.url.trim()
+        val http = url.startsWith("http://", true) || url.startsWith("https://", true)
+        return !http || (!live && !isLikelyHttpManifestCandidate(request))
+    }
 
     fun selectInitialEngine(
         slotId: Int,
@@ -112,20 +128,10 @@ object DualEngineRoutingPolicy {
         } else {
             config.engineConfig.playbackEnginePreference
         }
-        if (effectivePref == PlaybackEnginePreference.COMPATIBILITY) {
-            return EngineTarget.LIBMPV
-        }
-        // M04 / M05: Keep HTTP(S) streams with non-allowlisted credential headers or public manifest candidates
-        // on Media3 (which enforces per-origin headers and SocketZoneGuard) rather than auto-hinting to libmpv.
-        val isHttpUrl = request.url.trim().let {
-            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
-        }
-        if (isHttpUrl && MpvStreamSecurity.hasNonSafeRedirectHeaders(request.headers)) {
-            return EngineTarget.MEDIA3
-        }
-        if (isHttpUrl && !request.allowPrivateLan && isLikelyHttpManifestCandidate(request)) {
-            return EngineTarget.MEDIA3
-        }
+        // FFmpeg cannot confine custom headers to the originating host of nested media.
+        if (requiresScopedHeaders(request)) return EngineTarget.MEDIA3
+        if (effectivePref == PlaybackEnginePreference.COMPATIBILITY) return EngineTarget.LIBMPV
+        if (!canAutoRoute(request, config.isLive)) return EngineTarget.MEDIA3
         if (effectivePref == PlaybackEnginePreference.AUTO &&
             shouldRouteHintsToLibMpv(
                 capabilities = capabilities,
@@ -191,17 +197,7 @@ object DualEngineRoutingPolicy {
             return false
         }
         if (event.httpStatusCode != null) return false
-        // M04 / M05: Do not auto-fallback HTTP(S) streams with non-allowlisted credential headers to libmpv,
-        // and let public extensionless/manifest unrecognized-format errors run Media3's TS<->HLS format flip first.
-        val isHttpUrl = request.url.trim().let {
-            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
-        }
-        if (isHttpUrl && MpvStreamSecurity.hasNonSafeRedirectHeaders(request.headers)) {
-            return false
-        }
-        if (isHttpUrl && !request.allowPrivateLan && event.isUnrecognizedFormat && isLikelyHttpManifestCandidate(request)) {
-            return false
-        }
+        if (!canAutoRoute(request, config?.isLive == true)) return false
         val isContainerOrParserError =
             event.rawErrorCode in MEDIA3_ERROR_CODE_PARSING_CONTAINER_MALFORMED..MEDIA3_ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED
         return event.isDecoderFailure ||

@@ -150,36 +150,26 @@ fun SportsScreen(
 ) {
     val nowSecState = rememberEpgNowBucketSecState()
     val replaysLocked = state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays
-    // UI-PB-P2-1: Offload O(20k) channel & provider-event filtering off the main thread.
-    val availableChannels by produceState(
-        initialValue = emptyMap<String, ChannelEntity>(),
-        state.visibleChannels,
-        state.sources,
-        state.effectiveParentRules,
-    ) {
-        value = withContext(Dispatchers.Default) {
-            val enabledSourceIds = state.sources.filter { it.enabled }.mapTo(HashSet()) { it.id }
-            state.visibleChannels
-                .filter { it.sourceId in enabledSourceIds && state.effectiveParentRules.allows(it) }
-                .associateBy { it.channelId }
-        }
-    }
-    val providerEvents by produceState(
-        initialValue = emptyList<GameEventItem>(),
-        state.providerEvents,
-        availableChannels,
-    ) {
-        value = if (state.providerEvents.isEmpty() || availableChannels.isEmpty()) {
-            emptyList()
-        } else {
-            withContext(Dispatchers.Default) {
-                state.providerEvents.mapNotNull { event ->
-                    val feeds = event.feeds.filter { it.channelId in availableChannels }
+    // An empty result and a pending projection have different tab/focus semantics.
+    val projectionKey = remember(state.visibleChannels, state.sources, state.effectiveParentRules, state.providerEvents) { Any() }
+    val projection by androidx.compose.runtime.key(projectionKey) {
+        produceState<Pair<Map<String, ChannelEntity>, List<GameEventItem>>?>(initialValue = null) {
+            value = withContext(Dispatchers.Default) {
+                val enabledSourceIds = state.sources.filter { it.enabled }.mapTo(HashSet()) { it.id }
+                val channels = state.visibleChannels
+                    .filter { it.sourceId in enabledSourceIds && state.effectiveParentRules.allows(it) }
+                    .associateBy { it.channelId }
+                val events = if (channels.isEmpty()) emptyList() else state.providerEvents.mapNotNull { event ->
+                    val feeds = event.feeds.filter { it.channelId in channels }
                     if (feeds.isEmpty()) null else event.copy(feeds = feeds, primaryChannelId = feeds.first().channelId)
                 }
+                channels to events
             }
         }
     }
+    val eventsReady = projection != null
+    val availableChannels = projection?.first.orEmpty()
+    val providerEvents = projection?.second.orEmpty()
     val catchup by remember(providerEvents, state.myTeams, state.games, availableChannels, replaysLocked, nowSecState) {
         derivedStateOf {
             if (replaysLocked) {
@@ -217,7 +207,7 @@ fun SportsScreen(
         }
     }
     val hasReplays = !replaysLocked && (catchup.isNotEmpty() || state.sportsReplays.isNotEmpty() || hasContinueWatchingReplays)
-    val shouldFallbackFromReplays = shouldResetReplaysTab(
+    val shouldFallbackFromReplays = (eventsReady || replaysLocked) && shouldResetReplaysTab(
         activeSportsTab = state.activeSportsTab,
         hasReplays = hasReplays,
         replaysLocked = replaysLocked,
@@ -235,7 +225,9 @@ fun SportsScreen(
             viewModel.selectSportsSubTab(activeTab)
         }
     }
-    var showStandings by rememberSaveable { mutableStateOf(false) }
+    val allowDetails = !state.effectiveParentRules.restricted
+    var standingsSelected by rememberSaveable(allowDetails) { mutableStateOf(false) }
+    val showStandings = allowDetails && standingsSelected
     val standingsLeagues = remember(state.availableLeagues, state.enabledLeagues) {
         val enabled = state.availableLeagues.filter { it.key in state.enabledLeagues }
         enabled.ifEmpty { state.availableLeagues }
@@ -250,7 +242,7 @@ fun SportsScreen(
             else -> standingsLeagues.firstOrNull()?.key ?: "nfl"
         }
     }
-    var boxScoreGame by remember { mutableStateOf<GameEventItem?>(null) }
+    var boxScoreGame by remember(allowDetails) { mutableStateOf<GameEventItem?>(null) }
     val boxScoreFocusRestore = rememberTvFocusRestoreScope()
     val firstTabFocus = remember { FocusRequester() }
     // UI-PB-P1-11: Restore TV focus cleanly when BoxScoreDialog dismisses.
@@ -285,16 +277,16 @@ fun SportsScreen(
                                 active = !showStandings && tab == activeTab,
                                 modifier = if (idx == 0) Modifier.focusRequester(firstTabFocus) else Modifier,
                                 onSelect = {
-                                    showStandings = false
+                                    standingsSelected = false
                                     viewModel.selectSportsSubTab(tab)
                                 },
                             )
                         }
                     }
-                    SportsTopTabItem(
+                    if (allowDetails) SportsTopTabItem(
                         label = stringResource(Res.string.sports_standings_tab),
                         active = showStandings,
-                        onSelect = { showStandings = true },
+                        onSelect = { standingsSelected = true },
                     )
                 }
                 DialbirdActionPill(stringResource(Res.string.common_refresh)) {
@@ -328,6 +320,7 @@ fun SportsScreen(
                 )
                 SportsSubTab.GAME_HUB -> GameHubTab(
                     providerEvents = providerEvents,
+                    eventsReady = eventsReady,
                     state = state,
                     viewModel = viewModel,
                     activeTimeZone = activeTimeZone,
@@ -337,6 +330,7 @@ fun SportsScreen(
                 )
                 SportsSubTab.REPLAYS -> GameReplaysTab(
                     catchup = catchup,
+                    eventsReady = eventsReady,
                     state = state,
                     viewModel = viewModel,
                 )
@@ -344,7 +338,7 @@ fun SportsScreen(
         }
     }
 
-    boxScoreGame?.let { g ->
+    if (allowDetails) boxScoreGame?.let { g ->
         BoxScoreDialog(
             game = g,
             sportsState = state.sports,

@@ -353,7 +353,17 @@ class AndroidStorePlatformHost(
 
     override suspend fun reconcileAlarmsAndRecordings() {
         RecordingScheduler.reconcile(app)
-        ReminderScheduler.rescheduleAll(app)
+        reconcileReminderAlarms()
+    }
+
+    override suspend fun reconcileReminderAlarms() {
+        try {
+            ReminderScheduler.rescheduleAll(app)
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            ReminderScheduler.enqueueReschedule(app)
+        }
     }
 
     override fun hydrateStrictHttpsPref(): Boolean = StreamUrlResolver.hydrateStrictHttpsPref(app)
@@ -611,7 +621,18 @@ class AndroidVodDownloadPlatformHost(
 ) : VodDownloadPlatformHost {
 
     private val resolvedDownloadsDir: File by lazy { resolveAppDownloadsDir(app) }
-    private val previousActiveCount = AtomicInteger(0)
+    private companion object {
+        val previousActiveCount = AtomicInteger(0)
+        val sharedTransfers by lazy {
+            com.dialbird.app.vm.VodTransferRegistry(
+                CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+            ).also { registry ->
+                VodDownloadService.registerTimeoutListener { _, _ -> registry.timeoutHandler?.invoke() }
+            }
+        }
+    }
+
+    override val transferRegistry get() = sharedTransfers
 
     override fun downloadsDirPath(): String? = resolvedDownloadsDir.absolutePath
 

@@ -827,10 +827,19 @@ class DesktopCredentialStore internal constructor(
             fallbackKeyFile: File,
             commandRunner: VaultCommandRunner = ProcessVaultCommandRunner,
             vaultAccount: String = accountFromFallbackKeyFile(fallbackKeyFile),
-        ): AesVaultKeyProvider = when (os) {
-            DesktopOs.MACOS -> MacOsKeychainKeyProvider(fallbackKeyFile, commandRunner, vaultAccount)
-            DesktopOs.LINUX -> LinuxSecretToolKeyProvider(fallbackKeyFile, commandRunner, vaultAccount)
-            DesktopOs.WINDOWS -> Local0600KeyFileProvider(fallbackKeyFile)
+        ): AesVaultKeyProvider {
+            // Restrict the local test provider to temporary vaults in an isolated Gradle worker.
+            val testRoot = System.getProperty("dialbird.test.vaultRoot")
+            if (!testRoot.isNullOrEmpty() && System.getProperty("org.gradle.test.worker") != null &&
+                testRoot == System.getProperty("java.io.tmpdir") &&
+                File(testRoot).name == "agent-vault-tests" &&
+                fallbackKeyFile.canonicalFile.toPath().startsWith(File(testRoot).canonicalFile.toPath())
+            ) return Local0600KeyFileProvider(fallbackKeyFile)
+            return when (os) {
+                DesktopOs.MACOS -> MacOsKeychainKeyProvider(fallbackKeyFile, commandRunner, vaultAccount)
+                DesktopOs.LINUX -> LinuxSecretToolKeyProvider(fallbackKeyFile, commandRunner, vaultAccount)
+                DesktopOs.WINDOWS -> Local0600KeyFileProvider(fallbackKeyFile)
+            }
         }
 
         internal fun readOrFailClosedForExistingVault(

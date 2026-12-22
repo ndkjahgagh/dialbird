@@ -463,7 +463,7 @@ internal fun RecordingDetailsAndActionsDialog(
                 DialbirdMetadataTag(text = stringResource(storageRes), tint = storageTint)
                 if (adMarkerCount > 0) {
                     DialbirdMetadataTag(
-                        text = stringResource(Res.string.recordings_badge_ad_breaks, adMarkerCount),
+                        text = org.jetbrains.compose.resources.pluralStringResource(Res.plurals.recordings_badge_ad_breaks_plural, adMarkerCount, adMarkerCount),
                         tint = DialbirdAccentText,
                     )
                 }

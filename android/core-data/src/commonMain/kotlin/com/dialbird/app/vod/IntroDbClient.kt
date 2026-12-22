@@ -75,7 +75,7 @@ class IntroDbClient(
 
         val cleanImdb = imdbId?.trim()?.takeIf { IMDB_ID_RE.matches(it) }
         val cleanTmdb = tmdbId?.takeIf { it > 0 }
-        if (cleanImdb == null && cleanTmdb == null) return emptyList()
+        if (cleanImdb == null) return emptyList()
 
         val cleanSeason = season?.takeIf { it > 0 }
         val cleanEpisode = episode?.takeIf { it > 0 }
@@ -97,8 +97,9 @@ class IntroDbClient(
         }?.let { return it }
 
         val queryParts = ArrayList<String>(4)
-        if (cleanImdb != null) queryParts.add("imdb_id=${urlEncodeFormUtf8(cleanImdb)}")
-        if (cleanTmdb != null) queryParts.add("tmdb_id=$cleanTmdb")
+        queryParts.add("imdb_id=${urlEncodeFormUtf8(cleanImdb)}")
+        if (season == null && episode == null) queryParts.add("is_movie=true")
+        else if (cleanSeason == null || cleanEpisode == null) return emptyList()
         if (cleanSeason != null) queryParts.add("season=$cleanSeason")
         if (cleanEpisode != null) queryParts.add("episode=$cleanEpisode")
         val url = "$cleanBase/segments?${queryParts.joinToString("&")}"
@@ -139,7 +140,7 @@ class IntroDbClient(
     }
 
     companion object {
-        const val DEFAULT_BASE_URL = "https://api.theintrodb.org/v1"
+        const val DEFAULT_BASE_URL = "https://api.introdb.app"
         const val EMPTY_CACHE_TTL_MS: Long = 5L * 60L * 1000L
         const val POSITIVE_CACHE_TTL_MS: Long = 6L * 60L * 60L * 1000L
         private const val CONNECT_TIMEOUT_MS = 2_500L

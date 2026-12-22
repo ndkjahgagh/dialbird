@@ -668,46 +668,21 @@ object DvrAgentRunner {
                 }
             }
             pollJob = scope.launch {
-                while (isActive && !shuttingDown.get()) {
-                    if (!ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(prefs)) {
-                        stopLatch.countDown()
-                        break
-                    }
-                    try {
+                runPollLoop(
+                    workerScope = scope,
+                    inFlight = inFlight,
+                    enabled = { ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(prefs) },
+                    stopping = shuttingDown::get,
+                    due = {
                         secretsRegistrar.registerIfChanged()
-                        val dueIds = executor.findDueScheduledIds(dbOverride = daemonDb)
-                        for (id in dueIds) {
-                            if (shuttingDown.get()) break
-                            if (inFlight.add(id)) {
-                                scope.launch {
-                                    try {
-                                        val res = executor.executeRecording(
-                                            recordingId = id,
-                                            showToast = showToasts,
-                                            dbOverride = daemonDb,
-                                        )
-                                        if (!res.success) {
-                                            System.err.println(
-                                                "DVR daemon recording $id failed (${res.finalStatus}): ${res.detail}",
-                                            )
-                                        }
-                                    } catch (c: CancellationException) {
-                                        throw c
-                                    } catch (t: Throwable) {
-                                        System.err.println("DVR daemon execution error for $id: ${t.message}")
-                                    } finally {
-                                        inFlight.remove(id)
-                                    }
-                                }
-                            }
-                        }
-                    } catch (c: CancellationException) {
-                        throw c
-                    } catch (t: Throwable) {
-                        System.err.println("DVR daemon poll error: ${t.message}")
-                    }
-                    delay(5_000L)
-                }
+                        executor.findDueScheduledIds(dbOverride = daemonDb)
+                    },
+                    execute = { id ->
+                        val result = executor.executeRecording(id, showToast = showToasts, dbOverride = daemonDb)
+                        if (!result.success) System.err.println("DVR daemon capture failed: ${result.finalStatus}")
+                    },
+                )
+                stopLatch.countDown()
             }
             stopLatch.await()
         } finally {
@@ -746,6 +721,41 @@ object DvrAgentRunner {
                 runCatching { daemonLock.close() }
                 mainCleanedUpLatch.countDown()
             }
+        }
+    }
+
+    internal suspend fun runPollLoop(
+        workerScope: CoroutineScope,
+        inFlight: MutableSet<String>,
+        enabled: () -> Boolean,
+        stopping: () -> Boolean,
+        due: suspend () -> List<String>,
+        execute: suspend (String) -> Unit,
+        intervalMs: Long = 5_000L,
+    ) {
+        while (currentCoroutineContext().isActive && !stopping() && enabled()) {
+            try {
+                for (id in due()) {
+                    if (stopping()) return
+                    if (!inFlight.add(id)) continue
+                    workerScope.launch {
+                        try {
+                            execute(id)
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (e: Exception) {
+                            System.err.println("DVR daemon execution error: ${e.javaClass.simpleName}")
+                        } finally {
+                            inFlight.remove(id)
+                        }
+                    }
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                System.err.println("DVR daemon poll error: ${e.javaClass.simpleName}")
+            }
+            delay(intervalMs)
         }
     }
 

@@ -7,32 +7,44 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.StoredStreamIdentity
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
-import okio.IOException
+import okio.ByteString.Companion.encodeUtf8
 
 /** Retain installed IDs when only a request signature rotates. Distinct feeds stay distinct. */
 class M3uChannelStorage(
     previous: List<StoredStreamIdentity>,
     secrets: SourceSecrets,
+    sourceId: String? = null,
+    protectedIds: Set<String> = emptySet(),
 ) {
-    private data class OpenedIdentity(val stored: StoredStreamIdentity, val openedRef: String)
+    private data class InstalledIdentity(
+        val id: String,
+        val requestDigest: String,
+        val endpointDigest: String,
+        val stableId: String?,
+    )
+
+    private fun digest(value: String) = value.encodeUtf8().sha256().hex()
+
+    // The lookup index must not retain the decrypted path or query for the duration of ingest.
+    private fun indexKey(key: List<String>): List<String> = listOf(digest(key.first())) + key.drop(1)
     private val cipher = StreamFieldCipher(secrets.streamStorageKey)
     private val unreadableIds = HashSet<String>()
-    private val openedRows = previous.mapNotNull { row ->
+    private val existing = previous.mapNotNull { row ->
         val opened = runCatching {
             cipher.open(row.streamRef, allowLegacyPlaintext = true)
         }.getOrNull() ?: run {
             unreadableIds.add(row.channelId)
             return@mapNotNull null
         }
-        OpenedIdentity(row, opened)
-    }
-    private val existing = openedRows.groupBy {
-        identity(it.openedRef, it.stored.tvgId, it.stored.title, it.stored.rawGroup)
-    }
+        val key = identity(opened, row.tvgId, row.title, row.rawGroup)
+        val stable = if (sourceId == null || opened.toParsedHttpUrlOrNull() == null) null else
+            SmartChannelMapper.makeDeterministicChannelId(sourceId, key.joinToString("\u0000"))
+        indexKey(key) to InstalledIdentity(row.channelId, digest(opened), digest(opened.substringBefore('?')), stable)
+    }.groupBy({ it.first }, { it.second })
     private val existingByMeta = previous
         .filter { it.tvgId.isNotBlank() || it.title.isNotBlank() }
-        .groupBy { Triple(it.tvgId, it.title, it.rawGroup) }
-    private val reserved = previous.mapTo(HashSet()) { it.channelId }
+        .groupBy({ Triple(it.tvgId, it.title, it.rawGroup) }, { it.channelId })
+    private val reserved = previous.mapTo(HashSet()) { it.channelId }.apply { addAll(protectedIds) }
     private val claimed = HashSet<String>()
     private val provisionalOwners = mutableMapOf<String, String>()
     private val filteredExactIds = mutableSetOf<String>()
@@ -52,7 +64,7 @@ class M3uChannelStorage(
         trackUnreadableOwner(channel, stable)
         if (channel.channelId in unreadableIds) filteredExactIds.add(channel.channelId)
         candidates?.remove(stable)
-        existing[key]?.forEach { candidates?.remove(it.stored.channelId) }
+        existing[indexKey(key)]?.forEach { candidates?.remove(it.id) }
         val old = installedId(channel, key) ?: channel.channelId.takeIf { it in unreadableIds }
             ?: uniqueMetadataId(channel) ?: return
         candidates?.remove(old)
@@ -66,20 +78,20 @@ class M3uChannelStorage(
         }
     }
 
-    internal suspend fun filteredRemaps(db: DialbirdDatabase, sourceId: String, filtered: Boolean): Map<String, String> {
+    internal suspend fun filteredRemaps(db: DialbirdDatabase, filtered: Boolean, preferenceIds: Set<String>): Map<String, String> {
         if (!hasInstalledRows || (filteredMoves.isEmpty() && !filtered)) return emptyMap()
         // Take this snapshot inside the commit transaction. A user may have added a
         // favorite or scheduled a recording during a long playlist download.
-        val saved = ChannelIdRemapper.collectUserReferencedIds(db) + db.channelDao().savedChannelIds()
+        val saved = ChannelIdRemapper.collectUserReferencedIds(db) + db.channelDao().savedChannelIds() + preferenceIds
         if (saved.isEmpty()) return emptyMap()
         if (filtered) {
             // A group allowlist can skip a feed before the parser callback. Use its last
             // installed path when a prior move left a legacy ID on that row.
-            for ((key, rows) in existing) {
+            for (rows in existing.values) {
                 val row = rows.singleOrNull() ?: continue
-                val old = row.stored.channelId
-                if (old !in saved || old in claimed || old in filteredMoves || row.openedRef.toParsedHttpUrlOrNull() == null) continue
-                val stable = SmartChannelMapper.makeDeterministicChannelId(sourceId, key.joinToString("\u0000"))
+                val old = row.id
+                val stable = row.stableId ?: continue
+                if (old !in saved || old in claimed || old in filteredMoves) continue
                 if (stable != old) filteredMoves[old] = stable
             }
         }
@@ -93,18 +105,19 @@ class M3uChannelStorage(
     }
 
     private fun installedId(channel: ChannelEntity, key: List<String>): String? {
-        val options = existing[key] ?: return null
+        val options = existing[indexKey(key)] ?: return null
+        val request = digest(channel.streamRef)
         options.firstOrNull {
-            it.stored.channelId == channel.channelId || it.openedRef == channel.streamRef
-        }?.let { return it.stored.channelId }
+            it.id == channel.channelId || it.requestDigest == request
+        }?.let { return it.id }
         // Stable path hashes may intentionally omit the CDN host. A second host
         // is a possible move, while rotating a signature on one endpoint is not.
-        val endpoint = channel.streamRef.substringBefore('?')
-        return options.singleOrNull { it.openedRef.substringBefore('?') == endpoint }?.stored?.channelId
+        val endpoint = digest(channel.streamRef.substringBefore('?'))
+        return options.singleOrNull { it.endpointDigest == endpoint }?.id
     }
 
     private fun uniqueMetadataId(channel: ChannelEntity): String? =
-        existingByMeta[Triple(channel.tvgId, channel.title, channel.rawGroup)]?.singleOrNull()?.channelId
+        existingByMeta[Triple(channel.tvgId, channel.title, channel.rawGroup)]?.singleOrNull()
 
     private fun noteMove(old: String, next: String) {
         val prior = pendingMoves[old]
@@ -123,7 +136,8 @@ class M3uChannelStorage(
 
     // Only the complete feed can distinguish a relocated station from a new sibling
     // listed before the original. Retain just the IDs while streaming, not whole rows.
-    internal suspend fun resolveStagedMoves(db: DialbirdDatabase, stagingId: String) {
+    internal suspend fun resolveStagedMoves(db: DialbirdDatabase, stagingId: String, preferenceIds: Set<String> = emptySet()): Set<String> {
+        var unresolved = emptySet<String>()
         // Ambiguous metadata cannot recover a legacy ID. Publishing the new rows would
         // make its saved state look orphaned to the full-sync cleanup.
         for ((old, next) in pendingMoves) {
@@ -133,9 +147,7 @@ class M3uChannelStorage(
         }
         if (conflictedIds.isNotEmpty()) {
             val saved = ChannelIdRemapper.collectUserReferencedIds(db) + db.channelDao().savedChannelIds()
-            if (conflictedIds.keys.any { it in saved }) {
-                throw IOException("Multiple playlist feeds match a saved channel. Existing catalog retained.")
-            }
+            unresolved = conflictedIds.keys.intersect(saved + preferenceIds)
             for ((old, replacement) in conflictedIds) {
                 if (replacement != null) db.channelDao().retainStagedM3uId(stagingId, old, replacement)
             }
@@ -144,6 +156,7 @@ class M3uChannelStorage(
             if (old in claimed || old in conflictedIds || next.isEmpty() || next !in claimed) continue
             if (db.channelDao().retainStagedM3uId(stagingId, next, old) == 1) claimed.add(old)
         }
+        return unresolved
     }
 
     /** A standalone import can recover an unreadable legacy ID from unique stored metadata. */
@@ -196,26 +209,26 @@ class M3uChannelStorage(
         }
     }
 
-    private fun identity(ref: String, tvgId: String, title: String, group: String): List<String> {
-        val url = ref.toParsedHttpUrlOrNull() ?: return listOf(ref, tvgId, title, group)
-        val queryParts = ArrayList<String>()
-        for (name in url.queryParameterNames.sorted()) {
-            if (name.lowercase() in STABLE_IDENTITY_QUERY_KEYS) {
-                url.queryParameterValues(name).forEach { value ->
-                    queryParts.add(if (value != null) "$name=$value" else name)
+    companion object {
+        internal fun identity(ref: String, tvgId: String, title: String, group: String): List<String> {
+            val url = ref.toParsedHttpUrlOrNull() ?: return listOf(ref, tvgId, title, group)
+            val queryParts = ArrayList<String>()
+            for (name in url.queryParameterNames.sorted()) {
+                if (name.lowercase() in STABLE_IDENTITY_QUERY_KEYS) {
+                    url.queryParameterValues(name).forEach { value ->
+                        queryParts.add(if (value != null) "$name=$value" else name)
+                    }
                 }
             }
+            val pathAndQuery = if (queryParts.isEmpty()) url.encodedPath else "${url.encodedPath}?${queryParts.joinToString("&")}"
+            val keyLocation = if (queryParts.isEmpty() && url.encodedPath.lowercase() in GENERIC_STREAM_PATHS) {
+                "${url.host.lowercase()}:${url.port}$pathAndQuery"
+            } else {
+                pathAndQuery
+            }
+            return listOf(keyLocation, tvgId, title, group)
         }
-        val pathAndQuery = if (queryParts.isEmpty()) url.encodedPath else "${url.encodedPath}?${queryParts.joinToString("&")}"
-        val keyLocation = if (queryParts.isEmpty() && url.encodedPath.lowercase() in GENERIC_STREAM_PATHS) {
-            "${url.host.lowercase()}:${url.port}$pathAndQuery"
-        } else {
-            pathAndQuery
-        }
-        return listOf(keyLocation, tvgId, title, group)
-    }
 
-    companion object {
         private val STABLE_IDENTITY_QUERY_KEYS = setOf(
             "id", "stream", "channel", "stream_id", "channel_id", "quality", "variant",
         )

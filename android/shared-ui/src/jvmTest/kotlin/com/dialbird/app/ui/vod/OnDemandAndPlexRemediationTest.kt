@@ -147,7 +147,9 @@ class OnDemandAndPlexRemediationTest {
                     object : Interceptor {
                         override suspend fun intercept(chain: Interceptor.Chain): ImageResult {
                             requests += chain.request
-                            val error = if (failWithDecodeError) {
+                            val error = if (chain.request.data.toString().endsWith("network-failure.jpg")) {
+                                java.io.IOException("Fixture transport failure")
+                            } else if (failWithDecodeError) {
                                 IllegalStateException("corrupt image")
                             } else {
                                 RuntimeException("offline test stub")
@@ -787,6 +789,8 @@ class OnDemandAndPlexRemediationTest {
             val expectedKey = plexDetailArtworkCacheKey(adultPlex, movie)
             assertTrue(expectedKey.startsWith("plex-art:v2:"))
             assertNotEquals(expectedKey, plexDetailArtworkCacheKey(kidsPlex, movie))
+            assertNotEquals(expectedKey, plexDetailArtworkCacheKey(adultPlex.copy(artworkProfileId = "profile-kids"), movie))
+            assertNotEquals(expectedKey, plexDetailArtworkCacheKey(adultPlex.copy(activeHomeUserUuid = "kids-uuid"), movie))
 
             val playCalls = mutableListOf<Pair<Long?, Boolean>>()
             val playLabel = runBlocking { getString(Res.string.common_play) }
@@ -867,6 +871,7 @@ class OnDemandAndPlexRemediationTest {
         val host = RecordingArtworkHost(failWithDecodeError = true)
         val plexKey = "plex-art:v2:plex-hash"
         val jfKey = "jf4:deadbeef:item1:Primary:280"
+        val networkFailureKey = "jf4:deadbeef:item2:Primary:280"
         val terminalErrors = AtomicInteger(0)
 
         setContent {
@@ -906,17 +911,33 @@ class OnDemandAndPlexRemediationTest {
                             isJellyfinArtwork = true,
                             modifier = Modifier.size(width = 100.dp, height = 150.dp),
                         )
+                        VodPosterArtwork(
+                            title = "Jellyfin Movie",
+                            posterUrl = "https://jf.example.com/network-failure.jpg",
+                            imageLoader = host.getOrCreateJellyfinImageLoader(null),
+                            decodeWidthPx = 280,
+                            decodeHeightPx = 420,
+                            cacheKey = networkFailureKey,
+                            retryGeneration = 3,
+                            itemKey = "jf-2",
+                            onTerminalLoadResult = { _, success, _, _ ->
+                                if (!success) terminalErrors.incrementAndGet()
+                            },
+                            isJellyfinArtwork = true,
+                            modifier = Modifier.size(width = 100.dp, height = 150.dp),
+                        )
                     }
                 }
             }
         }
         waitUntil(timeoutMillis = 5_000) {
-            host.requests.size >= 2 && terminalErrors.get() >= 2
+            host.requests.size >= 3 && terminalErrors.get() >= 3
         }
         waitForIdle()
         assertTrue(host.requests.all { it.extras[RETRY_EXTRA_KEY] == 3 })
         assertTrue(jfKey in host.evictedKeys)
         assertFalse(plexKey in host.evictedKeys)
+        assertFalse(networkFailureKey in host.evictedKeys)
     }
 
     // ==================== UI-PB-P2-6: Delete Confirmation & Episode Start Over ====================

@@ -40,7 +40,11 @@ class OpenSourceLicensesTest {
         assertEquals(OssLicense.OFL_1_1, OpenSourceLicenses.components.first { it.name == "IBM Plex Sans" }.license)
         assertEquals(OssLicense.LGPL_3, OpenSourceLicenses.components.first { it.name.contains("FFmpeg 9.0.1") }.license)
         assertEquals(OssLicense.LGPL_2_1, OpenSourceLicenses.components.first { it.name.contains("libmpv") }.license)
-        assertTrue("No GPL components permitted in release APK", OpenSourceLicenses.components.none { it.license.displayName.startsWith("GNU General Public License") })
+        assertTrue("No GPL components permitted in release APK", OpenSourceLicenses.components.none {
+            it.license == OssLicense.GPL_2_CPE ||
+                it.license.displayName.startsWith("GPL", ignoreCase = true) ||
+                it.license.displayName.startsWith("GNU General Public", ignoreCase = true)
+        })
     }
 
     @Test

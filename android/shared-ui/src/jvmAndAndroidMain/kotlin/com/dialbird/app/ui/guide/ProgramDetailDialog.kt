@@ -68,6 +68,7 @@ fun ProgramDetailDialog(
     recordings: List<Recording> = emptyList(),
     dispatcharrRecordings: List<DispatcharrServerRecording> = emptyList(),
     onStartOver: () -> Unit = onPlayCatchup,
+    onViewRecording: () -> Unit = onDismiss,
 ) {
     val palette = LocalDialbirdColors.current
     val activeLocale = rememberActiveDialbirdLocale()
@@ -98,7 +99,12 @@ fun ProgramDetailDialog(
     }
     val initialFocusKind = actionPlan.initialFocusAction?.kind
 
-    val timeRange = LocaleFormatters.bidiWrap(
+    val day = java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM, activeLocale).apply {
+        timeZone = activeTimeZone
+    }
+    val programDay = day.format(java.util.Date(program.startEpochSec * 1000L))
+    val datePrefix = if (programDay == day.format(java.util.Date(nowSec * 1000L))) "" else "$programDay · "
+    val timeRange = datePrefix + LocaleFormatters.bidiWrap(
         "${formatEpochClock(program.startEpochSec, activeTimeZone, use24Hour, activeLocale)} – ${formatEpochClock(program.endEpochSec, activeTimeZone, use24Hour, activeLocale)}",
         isRtl,
     )
@@ -213,7 +219,7 @@ fun ProgramDetailDialog(
                                 focusRequester = req,
                                 selected = action.isPrimary,
                                 accentTint = if (actionPlan.recordingStatus == GuideProgramRecordingStatus.RECORDING) palette.error else palette.accent,
-                                onClick = onRecord,
+                                onClick = onViewRecording,
                             )
                         }
                         GuideProgramActionKind.SCHEDULE_RECORDING -> {

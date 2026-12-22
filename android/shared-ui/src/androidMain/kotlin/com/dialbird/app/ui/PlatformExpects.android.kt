@@ -292,7 +292,9 @@ actual fun rememberPlatformSaveTextDocumentLauncher(
                         stagedFile == null || !stagedFile.isFile -> DocumentSaveOutcome.FAILED
                         else -> {
                             val written = runCatching {
-                                ctx.contentResolver.openOutputStream(uri)?.use { out ->
+                                val stream = runCatching { ctx.contentResolver.openOutputStream(uri, "wt") }
+                                    .getOrNull() ?: ctx.contentResolver.openOutputStream(uri, "rwt")
+                                stream?.use { out ->
                                     stagedFile.inputStream().use { input -> input.copyTo(out) }
                                 } != null
                             }.getOrDefault(false)

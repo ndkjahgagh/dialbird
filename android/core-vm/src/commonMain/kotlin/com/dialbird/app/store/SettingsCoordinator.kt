@@ -696,6 +696,11 @@ internal class SettingsCoordinator(
         if (!requireUnlocked()) return
         if (channelId != null) {
             if (!store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
+            // Retry can run in this same input event, before the Room observer emits.
+            store.uiStateHolder.update { state ->
+                val current = state.channelPrefs[channelId] ?: com.dialbird.app.data.db.ChannelPrefEntity(channelId)
+                state.copy(channelPrefs = state.channelPrefs + (channelId to current.copy(preferredEngine = pref.name)))
+            }
             store.catalogProjection.updateChannelPrefAsync(channelId) { it.copy(preferredEngine = pref.name) }
             return
         }

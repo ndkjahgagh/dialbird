@@ -172,7 +172,15 @@ class V340GoGreenDvrAgentTest {
                     .post(badPayload.toRequestBody("application/json".toMediaType()))
                     .build()
                 client.newCall(evilReq).execute().use { resp ->
-                    assertTrue("Metadata/link-local DVR stream URL must be rejected (${resp.code})", resp.code in 400..499)
+                    assertEquals(400, resp.code)
+                    assertEquals("Unsafe or invalid streamUrl", Json.parseToJsonElement(resp.body!!.string()).jsonObject["error"]!!.jsonPrimitive.content)
+                }
+                assertEquals(null, WindowsRecordingStorage.readCompanionStreamFallback(paths, "rec_evil_url"))
+                val checkDb = DialbirdDatabase.buildJvmDatabase(paths.databaseFile)
+                try {
+                    assertEquals(null, checkDb.recordingDao().find("rec_evil_url"))
+                } finally {
+                    checkDb.close()
                 }
 
                 // B069: PARTIAL recording stays protected against overwrite

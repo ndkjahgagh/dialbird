@@ -498,6 +498,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             nextUrl = if (upgradedNext != null && DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, upgradedNext)) {
                 upgradedNext
             } else {
+                if (!rawNext.isNullOrBlank()) throw okio.IOException("Invalid Dispatcharr pagination origin")
                 null
             }
         }

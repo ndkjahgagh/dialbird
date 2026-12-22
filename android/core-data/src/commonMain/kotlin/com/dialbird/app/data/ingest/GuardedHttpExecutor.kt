@@ -14,6 +14,9 @@ import okio.IOException
  * private-LAN zone pinning, HTTPS-to-HTTP downgrade blocking, and cross-origin header stripping.
  */
 object GuardedHttpExecutor {
+    internal fun rejectsForwardedBody(sameOrigin: Boolean, preserveMethod: Boolean, hasBody: Boolean): Boolean =
+        !sameOrigin && preserveMethod && hasBody
+
     data class GuardedHopContext(
         val currentUrl: ParsedHttpUrl,
         val method: String,
@@ -31,6 +34,7 @@ object GuardedHttpExecutor {
         val activeSecrets: Collection<String>,
         val httpsOnlySecrets: Collection<String>,
         val redirectCount: Int = 0,
+        val hasBody: Boolean = false,
     )
 
     sealed class RedirectDecision {
@@ -117,6 +121,7 @@ object GuardedHttpExecutor {
             leftLanZone = !isLanHost,
             carriedCredentials = carriedCredentials,
             hasCredFormBody = hasCredForm,
+            hasBody = formBody != null || rawBody != null,
             hasCredJsonBody = hasCredJson,
             activeSecrets = activeSecrets,
             httpsOnlySecrets = httpsOnlySecrets,
@@ -166,6 +171,9 @@ object GuardedHttpExecutor {
         val sameOrigin = IptvHttpSecurity.sameOrigin(context.currentUrl, nextUrl)
         val dropBody = (statusCode == 303) ||
             ((statusCode == 301 || statusCode == 302) && context.method !in setOf("GET", "HEAD"))
+        if (rejectsForwardedBody(sameOrigin, !dropBody, context.hasBody)) {
+            return RedirectDecision.Reject(IOException("Blocked cross-origin request body redirect"))
+        }
         val nextMethod = if (dropBody) "GET" else context.method
         val nextHeaders = LinkedHashMap<String, String>()
         for ((k, v) in context.headers) {
@@ -215,6 +223,7 @@ object GuardedHttpExecutor {
                 leftLanZone = context.leftLanZone || !nextIsLan,
                 hasCredFormBody = nextHasCredForm,
                 hasCredJsonBody = nextHasCredJson,
+                hasBody = !dropBody && context.hasBody,
                 redirectCount = nextCount,
             ),
             dropRequestBody = dropBody,

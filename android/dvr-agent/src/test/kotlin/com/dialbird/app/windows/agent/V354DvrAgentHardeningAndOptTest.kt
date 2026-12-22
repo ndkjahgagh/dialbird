@@ -1,6 +1,7 @@
 package com.dialbird.app.windows.agent
 
 import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
@@ -41,6 +42,21 @@ import java.util.concurrent.atomic.AtomicReference
  * Targeted regression and optimization tests for v3.5.4 DVR agent fixes (`DVR-01`..`DVR-12`, `DVR-OPT-01`..`03`).
  */
 class V354DvrAgentHardeningAndOptTest {
+    @Test
+    fun portalCaptureMaterializesAndValidatesRequests() = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-portal").toFile()
+        try {
+            val resolver = DvrStreamRequestResolver(WindowsPlatformPaths.detect(overrideRootDir = dir), false)
+            val resolved = ResolvedPlaybackRequest("https://example.org/live", "test")
+            val spec = ResolvedPlaybackRequest("stalker:id", "ua", resolvePortalLinkSuspend = { resolved })
+            assertEquals(resolved, resolver.materializeForCapture(spec))
+            assertTrue(runCatching { resolver.materializeForCapture(spec.copy(resolvePortalLinkSuspend = null)) }.isFailure)
+            assertEquals(DvrStreamRequestResolver.normalizeChannelTitle("Cafe\u0301"), DvrStreamRequestResolver.normalizeChannelTitle("Caf\u00e9"))
+            assertFalse(DvrStreamRequestResolver.normalizeChannelTitle("\u0915") == DvrStreamRequestResolver.normalizeChannelTitle("\u0915\u093e"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 
     @Test
     fun dvr01UnhandledExceptionAfterClaimFinalizesActiveRowAndCleansUp() = runBlocking {
@@ -657,7 +673,7 @@ class V354DvrAgentHardeningAndOptTest {
                 sourceId = "src-1",
                 channelTitle = "Sport 1",
                 groupKey = "sports",
-                feedKey = "missing-feed",
+                feedKey = "",
                 title = "Game",
                 startMs = 1_000L,
                 endMs = 2_000L,
@@ -666,15 +682,19 @@ class V354DvrAgentHardeningAndOptTest {
                 paths = WindowsPlatformPaths.detect(overrideRootDir = tempDir),
                 allowLoopbackStreams = false,
             )
-            assertEquals(null, resolver.resolveMatchedChannel(ambRec, db))
+            assertEquals(null, resolver.resolveMatchedChannel(ambRec, db) { true })
 
             db.channelDao().insertBatch(listOf(
                 ChannelEntity("exact-a", "src-1", "a", title = "Shared", canonicalKey = "a"),
                 ChannelEntity("exact-b", "src-1", "b", title = "Shared", canonicalKey = "b"),
             ))
-            assertEquals(null, resolver.resolveMatchedChannel(ambRec.copy(channelTitle = "Shared"), db))
+            assertEquals(null, resolver.resolveMatchedChannel(ambRec.copy(channelTitle = "Shared"), db) { true })
+            val recycled = ambRec.copy(channelId = "ch-amb-1", feedKey = "canon-same")
+            assertEquals(null, resolver.resolveMatchedChannel(recycled, db) { false })
+            assertEquals("canon-same", resolver.resolveMatchedChannel(recycled, db) { true }?.canonicalKey)
+            assertEquals(null, resolver.resolveMatchedChannel(recycled.copy(feedKey = "gone", channelTitle = "News 24"), db) { true })
             val sameCanonRec = ambRec.copy(id = "r-same", channelTitle = "News 24")
-            assertEquals("ch-dup-1", resolver.resolveMatchedChannel(sameCanonRec, db)?.channelId)
+            assertEquals("ch-dup-1", resolver.resolveMatchedChannel(sameCanonRec, db) { true }?.channelId)
         } finally {
             db.close()
             tempDir.deleteRecursively()

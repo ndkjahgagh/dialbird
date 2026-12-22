@@ -322,6 +322,11 @@ actual open class SmbRecordingStorageBase actual constructor() {
                 }
                 val actuallyEncrypted = dialect.isSmb3x && connSupportsEnc && session.shouldEncryptData()
                 if (encryptData && !actuallyEncrypted) {
+                    // A requested guest session has no encryption keys. The existing opt-in
+                    // fallback may retry guest access, but never downgrade a named account.
+                    if (config.username.isBlank()) {
+                        throw SmbNegotiatedWithoutEncryptionException("Guest session has no SMB encryption keys")
+                    }
                     throw SmbEncryptionRequiredException(
                         "SMB session did not negotiate transport encryption",
                     )

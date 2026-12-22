@@ -153,6 +153,16 @@ internal fun resolveGameCardActions(
     )
 }
 
+@Composable
+internal fun GameLongActionKind.label(): String = stringResource(
+    when (this) {
+        GameLongActionKind.OPTIONS -> Res.string.sports_card_options
+        GameLongActionKind.SET_REMINDER -> Res.string.sports_action_set_reminder
+        GameLongActionKind.REMOVE_REMINDER -> Res.string.sports_action_remove_reminder
+        GameLongActionKind.WATCH_REPLAY -> Res.string.sports_action_watch_replay
+    },
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun GameHubTab(
@@ -163,6 +173,7 @@ internal fun GameHubTab(
     isPhoneCompact: Boolean,
     onOpenBoxScore: (GameEventItem) -> Unit = {},
     onRecordFocusForBoxScore: (FocusRequester) -> Unit = {},
+    eventsReady: Boolean = true,
 ) {
     var broadcastPickerGame by remember { mutableStateOf<GameEventItem?>(null) }
     val requestNotifyPermission = rememberPlatformNotificationPermissionRequester()
@@ -197,7 +208,7 @@ internal fun GameHubTab(
             base
         }
     }
-    val restoreLeague = state.pendingContentFocusRestore &&
+    val restoreLeague = eventsReady && state.pendingContentFocusRestore &&
         (state.hasLoadedScoresOnce || state.enabledLeagues.isEmpty()) &&
         (state.enabledLeagues.isEmpty() || events.none { it.gameId == restoreGame })
     LaunchedEffect(restoreLeague) { if (restoreLeague) leagueRowState.scrollToItem(0) }
@@ -372,17 +383,8 @@ internal fun GameHubTab(
                                 preferBroadcastPickerWhenMultiple = true,
                             )
                         }
-                        val longActionLabel = resolvedActions.longActionKind?.let { kind ->
-                            stringResource(
-                                when (kind) {
-                                    GameLongActionKind.OPTIONS -> Res.string.sports_card_options
-                                    GameLongActionKind.SET_REMINDER -> Res.string.sports_action_set_reminder
-                                    GameLongActionKind.REMOVE_REMINDER -> Res.string.sports_action_remove_reminder
-                                    GameLongActionKind.WATCH_REPLAY -> Res.string.sports_action_watch_replay
-                                },
-                            )
-                        }
-                        val canShowBoxScore = (g.isLive || g.isCompleted) &&
+                        val longActionLabel = resolvedActions.longActionKind?.label()
+                        val canShowBoxScore = !state.effectiveParentRules.restricted && (g.isLive || g.isCompleted) &&
                             g.league.isNotBlank() &&
                             (g.espnEventId.isNotBlank() || g.gameId.isNotBlank())
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -457,7 +459,7 @@ internal fun GameHubTab(
             }
             if (!state.isTvDevice) {
                 PullToRefreshBox(
-                    isRefreshing = state.isSyncing,
+                    isRefreshing = state.sportsRefreshing,
                     onRefresh = { viewModel.refreshSportsData(force = true) },
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) { gridBody() }
@@ -485,7 +487,7 @@ internal fun GameHubTab(
                 broadcastPickerGame = null
                 viewModel.addGameToMultiView(g, recIdx)
             }) else null,
-            onOpenBoxScore = if ((g.isLive || g.isCompleted) && g.league.isNotBlank() && (g.espnEventId.isNotBlank() || g.gameId.isNotBlank())) ({
+            onOpenBoxScore = if (!state.effectiveParentRules.restricted && (g.isLive || g.isCompleted) && g.league.isNotBlank() && (g.espnEventId.isNotBlank() || g.gameId.isNotBlank())) ({
                 broadcastPickerGame = null
                 onOpenBoxScore(g)
             }) else null,

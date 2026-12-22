@@ -5,6 +5,9 @@ package com.dialbird.app.vm.core
  * service / notification progress hook, and local file deletion fallback).
  */
 interface VodDownloadPlatformHost {
+    /** Android supplies a process owner. Other hosts keep controller-scoped transfers. */
+    val transferRegistry: com.dialbird.app.vm.VodTransferRegistry? get() = null
+
     /** Directory path where offline VOD `.part` and completed media files are stored, or `null` if unavailable. */
     fun downloadsDirPath(): String? = null
 

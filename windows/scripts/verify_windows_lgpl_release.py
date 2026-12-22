@@ -63,6 +63,7 @@ REQUIRED_LGPL_DLL_MARKERS = (
     (b"libssh", "libssh"),
     (b"soxr_create:", "libsoxr"),
     (b"libiconv", "libiconv"),
+    (b"ALSOFT_LOGLEVEL", "openal-soft"),
     (b"libplacebo", "libplacebo"),
     (b"libbluray", "libbluray"),
     (b"fribidi", "fribidi"),
@@ -434,7 +435,11 @@ def verify_msix(msix_path, inventory, require_offer=False, expected_offer=None):
                 PurePosixPath(member).name.casefold() != FORBIDDEN_GPL_LICENSE_NAME.casefold(),
                 f"{msix_path.name}!/{member}: forbidden {FORBIDDEN_GPL_LICENSE_NAME} packaged in MSIX",
             )
-        inv_member = f"licenses/{INVENTORY_NAME}"
+        prefix = "DialbirdDesktop/" if msix_path.suffix.lower() == ".zip" else ""
+        require(all(member.startswith(prefix) and "\\" not in member and ".." not in member.split("/")
+                    and not member.startswith("/") for member in members), "Unexpected Windows package path")
+        require(len(members) == len({name.casefold() for name in members}), "Duplicate Windows package path")
+        inv_member = f"{prefix}licenses/{INVENTORY_NAME}"
         require(
             inv_member in members and archive.getinfo(inv_member).file_size > 0,
             f"{msix_path.name}: missing {inv_member}",
@@ -442,19 +447,19 @@ def verify_msix(msix_path, inventory, require_offer=False, expected_offer=None):
         packaged_inventory = json.loads(archive.read(inv_member).decode("utf-8"))
         require(packaged_inventory == inventory, f"{msix_path.name}: packaged {inv_member} differs from inventory")
         for name in inventory["notices"]:
-            lic_member = f"licenses/{name}"
+            lic_member = f"{prefix}licenses/{name}"
             require(
                 lic_member in members and archive.getinfo(lic_member).file_size > 0,
                 f"{msix_path.name}: missing or empty {lic_member}",
             )
-        notices_member = f"licenses/{NOTICES_NAME}"
+        notices_member = f"{prefix}licenses/{NOTICES_NAME}"
         notices_text = archive.read(notices_member).decode("utf-8")
         verify_notices_text(
             notices_text,
             inventory,
             label=f"{msix_path.name}!/{notices_member}",
         )
-        dll_member = inventory["binary_artifact"]["filename"]
+        dll_member = prefix + inventory["binary_artifact"]["filename"]
         require(dll_member in members, f"{msix_path.name}: missing {dll_member}")
         verify_dll_bytes(
             archive.read(dll_member),
@@ -462,15 +467,24 @@ def verify_msix(msix_path, inventory, require_offer=False, expected_offer=None):
             label=f"{msix_path.name}!/{dll_member}",
             notices_text=notices_text,
         )
+        companions = {name.casefold(): digest.lower() for name, digest in inventory.get("companion_dlls", {}).items()}
+        allowed_launchers = {"applauncher.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"}
         for member in sorted(members):
-            normalized = member.replace("\\", "/").lstrip("/")
+            normalized = member[len(prefix):]
             lower_member = normalized.casefold()
             if lower_member.endswith(".dll") and not lower_member.startswith("runtime/"):
                 if member == dll_member:
                     continue
-                verify_no_forbidden_gpl_markers(archive.read(member), label=f"{msix_path.name}!/{member}")
+                data = archive.read(member)
+                verify_no_forbidden_gpl_markers(data, label=f"{msix_path.name}!/{member}")
+                if lower_member in allowed_launchers:
+                    continue
+                require(lower_member in companions, f"{msix_path.name}!/{member}: unlisted DLL")
+                require(hashlib.sha256(data).hexdigest() == companions.pop(lower_member),
+                        f"{msix_path.name}!/{member}: companion DLL SHA-256 mismatch")
+        require(not companions, f"{msix_path.name}: missing companion DLLs {sorted(companions)}")
 
-        offer_member = f"licenses/{OFFER_NAME}"
+        offer_member = f"{prefix}licenses/{OFFER_NAME}"
         if require_offer:
             require(
                 offer_member in members and archive.getinfo(offer_member).file_size > 0,
@@ -651,6 +665,14 @@ def verify_materials(
                     sha256(stream) == entry["sha256"].lower(),
                     f"Materials file SHA-256 mismatch: {member}",
                 )
+
+            if label == "openal-soft":
+                revision = inventory["lgpl_components"][label]["revision"]
+                with ZipFile(io.BytesIO(archive.read(member))) as source:
+                    require(source.comment == revision.encode("ascii"), "Unexpected OpenAL Soft git archive revision")
+                    for required in ("alc/alc.cpp", "CMakeLists.txt", "COPYING"):
+                        require(required in source.namelist() and source.getinfo(required).file_size > 0,
+                                f"OpenAL Soft archive missing {required}")
 
         # H48: verify instructions do not reference the nonexistent 'ninja mpv-lgpl' target.
         inst_text = archive.read(instructions["path"]).decode("utf-8", "replace")

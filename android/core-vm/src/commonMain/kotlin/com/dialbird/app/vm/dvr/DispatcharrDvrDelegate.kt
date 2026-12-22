@@ -49,6 +49,7 @@ internal class DispatcharrDvrDelegate(
         rawDispatcharrRecordings.filter { canAccessDispatcharrRecording(it, state) }
 
     fun shutdownAndClear() {
+        dispatcharrRefreshGate.reset()
         dispatcharrRefreshJob?.cancel()
         dispatcharrRefreshJob = null
         rawDispatcharrRecordings = emptyList()
@@ -153,14 +154,16 @@ internal class DispatcharrDvrDelegate(
         val hasProfileFilters = !state.activeProfile.allowedGroupsJson.isNullOrBlank() ||
             !state.activeProfile.countryFilterJson.isNullOrBlank()
         if (!effRules.restricted && !hasProfileFilters) return true
-        val rawById = ctx.host.rawEnabledChannelsById().ifEmpty {
-            ctx.host.enabledChannelsById().ifEmpty { state.allEnabledChannels.associateBy { it.channelId } }
-        }
         val normName = ParentalGate.normalizeTitleForMatch(rec.channelName)
         if (normName.isEmpty()) return false
         val byNormTitle = ctx.host.rawChannelsByNormTitle()
-        val pool = byNormTitle[normName] ?: rawById.values.filter {
-            ParentalGate.normalizeTitleForMatch(it.title) == normName
+        val pool = if (byNormTitle.isNotEmpty()) {
+            byNormTitle[normName] ?: return false
+        } else {
+            val rawById = ctx.host.rawEnabledChannelsById().ifEmpty {
+                ctx.host.enabledChannelsById().ifEmpty { state.allEnabledChannels.associateBy { it.channelId } }
+            }
+            rawById.values.filter { ParentalGate.normalizeTitleForMatch(it.title) == normName }
         }
         val matches = pool.filter { it.sourceId == rec.sourceId }
         if (matches.isEmpty()) return false
@@ -171,15 +174,17 @@ internal class DispatcharrDvrDelegate(
 
     fun refreshDispatcharrDvr(silent: Boolean = true) {
         if (!ctx.ui.value.enabledModules.effectiveDvr) return
-        if (ctx.sourceSecretProvider == null || !dispatcharrRefreshGate.startOrQueue(silent)) return
-        launchDispatcharrRefresh(silent)
+        if (ctx.sourceSecretProvider == null) return
+        val token = dispatcharrRefreshGate.claim(silent) ?: return
+        launchDispatcharrRefresh(silent, token)
     }
 
-    private fun launchDispatcharrRefresh(silent: Boolean) {
+    private fun launchDispatcharrRefresh(silent: Boolean, token: Long) {
+        if (!dispatcharrRefreshGate.isCurrent(token)) return
         val provider = ctx.sourceSecretProvider ?: return
         dispatcharrRefreshJob = ctx.launchDvr(ctx.ioDispatcher, silent = silent) {
             try {
-                if (!ctx.ui.value.enabledModules.effectiveDvr) return@launchDvr
+                if (!dispatcharrRefreshGate.isCurrent(token) || !ctx.ui.value.enabledModules.effectiveDvr) return@launchDvr
                 ctx.ui.update { it.copy(isSyncingDispatcharrDvr = true) }
                 val priorRaw = rawDispatcharrRecordings
                 val priorPrivs = ctx.ui.value.dispatcharrDvrPrivilegesBySource
@@ -288,7 +293,7 @@ internal class DispatcharrDvrDelegate(
                 }
                 val sorted = recs.sortedByDescending { it.startEpochSec }
                 withContext(ctx.mainImmediate) {
-                    if (!ctx.ui.value.enabledModules.effectiveDvr) return@withContext
+                    if (!dispatcharrRefreshGate.isCurrent(token) || !ctx.ui.value.enabledModules.effectiveDvr) return@withContext
                     rawDispatcharrRecordings = sorted
                     ctx.ui.update { cur ->
                         val filtered = sorted.filter { canAccessDispatcharrRecording(it, cur) }
@@ -307,14 +312,14 @@ internal class DispatcharrDvrDelegate(
             } finally {
                 try {
                     withContext(NonCancellable + ctx.mainImmediate) {
-                        if (ctx.ui.value.isSyncingDispatcharrDvr) {
+                        if (dispatcharrRefreshGate.isCurrent(token) && ctx.ui.value.isSyncingDispatcharrDvr) {
                             ctx.ui.update { it.copy(isSyncingDispatcharrDvr = false) }
                         }
                     }
                 } finally {
-                    val nextSilent = dispatcharrRefreshGate.finish()
-                    if (nextSilent != null && ctx.ui.value.enabledModules.effectiveDvr) {
-                        launchDispatcharrRefresh(nextSilent)
+                    val nextSilent = dispatcharrRefreshGate.finish(token, ctx.ui.value.enabledModules.effectiveDvr)
+                    if (nextSilent != null) {
+                        launchDispatcharrRefresh(nextSilent, token)
                     }
                 }
             }

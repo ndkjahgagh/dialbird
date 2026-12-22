@@ -120,7 +120,7 @@ fun PlexQuickSignInCard(
     var manualName by rememberSaveable { mutableStateOf(plex.serverName) }
     var manualMachineId by rememberSaveable { mutableStateOf(plex.serverMachineId) }
     val hasPin = plex.pinCode.isNotBlank()
-    val qrMatrix = remember(plex.pinLinkUrl, plex.pinCode) {
+    val qrMatrix = remember(plex.pinLinkUrl, plex.pinCode, qrMatrixProvider) {
         if (hasPin) qrMatrixProvider(plex.pinLinkUrl) else null
     }
     val palette = LocalDialbirdColors.current
@@ -829,6 +829,7 @@ internal fun PlexLibraryBody(
                 ClubhouseTextField(
                     value = searchDraft,
                     onValueChange = { searchDraft = it },
+                    onSearch = { viewModel.searchPlex(searchDraft) },
                     singleLine = true,
                     placeholder = {
                         Text(
@@ -865,6 +866,7 @@ internal fun PlexLibraryBody(
         when {
             showLocalDownloads -> {
                 VodDownloadsBody(
+                    directoryUsage = viewModel.vodDownloadController::directoryUsageBytes,
                     downloads = plexDownloads,
                     imageLoader = imageLoader,
                     state = state,

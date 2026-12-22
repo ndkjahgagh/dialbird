@@ -24,6 +24,10 @@ import com.dialbird.app.vm.core.DvrScheduleFailure
 import com.dialbird.app.vm.core.DvrScheduleRejectedException
 import com.dialbird.app.vm.core.DvrScheduleUnavailableException
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.coroutineScope
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -39,6 +43,24 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** b5b: desktop DVR scheduler / agent fixes D-21, D-22, D-24, D-45, D-46, D-47, D-52. */
 class V343DvrSchedulerRecoveryTest {
+
+    private suspend fun captureUntilWritten(
+        id: String,
+        paths: WindowsPlatformPaths,
+        db: DialbirdDatabase,
+        scheduler: DesktopDvrScheduler,
+        target: File,
+    ) = coroutineScope {
+        val executor = WindowsDvrExecutor(paths, allowLoopbackStreams = true)
+        val result = async(kotlinx.coroutines.Dispatchers.IO) {
+            executor.executeRecording(id, showToast = false, scheduler = scheduler, dbOverride = db)
+        }
+        withTimeout(20_000L) {
+            while (!result.isCompleted && target.length() < Recording.MIN_VALID_TS_BYTES) delay(40L)
+        }
+        if (!result.isCompleted) executor.stopRecordingCapture(id)
+        result.await()
+    }
 
     private fun withPaths(prefix: String, block: suspend (WindowsPlatformPaths, DialbirdDatabase) -> Unit) = runBlocking {
         val tempDir = Files.createTempDirectory(prefix).toFile()
@@ -236,11 +258,11 @@ class V343DvrSchedulerRecoveryTest {
             val prefs = WindowsPreferencesStore(paths)
             db.playlistSourceDao().upsert(source())
             db.channelDao().insertBatch(
-                listOf(ChannelEntity("ch-1", "src-1", "http://127.0.0.1:${server.localPort}/live.ts", title = "News")),
+                listOf(ChannelEntity("ch-1", "src-1", "http://127.0.0.1:${server.localPort}/live.ts", title = "News", canonicalKey = "news")),
             )
             val now = System.currentTimeMillis()
             val dao = db.recordingDao()
-            dao.upsert(rec("rec_resume", Recording.ACTIVE, now - 600_000L, now + 2_500L))
+            dao.upsert(rec("rec_resume", Recording.ACTIVE, now - 600_000L, now + 60_000L))
             val recDir = WindowsRecordingStorage.resolveRecordingDir(dao.find("rec_resume")!!, paths, prefs).apply { mkdirs() }
             val firstPart = File(recDir, "stream.ts").apply { writeBytes(ByteArray(188 * 10) { 0x47 }) }
             val firstBytes = firstPart.readBytes()
@@ -252,8 +274,7 @@ class V343DvrSchedulerRecoveryTest {
             assertEquals(DesktopRecordingRecovery.Outcome.RESUME, outcome)
 
             val scheduler = WindowsTaskScheduler(paths, commandRunner = { Result.success("OK") })
-            val result = WindowsDvrExecutor(paths, allowLoopbackStreams = true)
-                .executeRecording("rec_resume", showToast = false, scheduler = scheduler, dbOverride = db)
+            val result = captureUntilWritten("rec_resume", paths, db, scheduler, File(recDir, "session-1/stream.ts"))
 
             val saved = dao.find("rec_resume")!!
             assertEquals(result.detail, Recording.PARTIAL, saved.status)
@@ -323,14 +344,14 @@ class V343DvrSchedulerRecoveryTest {
         withTsServer { port ->
             val prefs = WindowsPreferencesStore(paths)
             db.playlistSourceDao().upsert(source())
-            db.channelDao().insertBatch(listOf(ChannelEntity("ch-1", "src-1", "http://127.0.0.1:$port/live.ts", title = "News")))
+            db.channelDao().insertBatch(listOf(ChannelEntity("ch-1", "src-1", "http://127.0.0.1:$port/live.ts", title = "News", canonicalKey = "news")))
             val nas = SmbDvrConfig(enabled = true, host = "192.168.1.50", share = "dvr")
             val nasRel = "Dialbird\\Evening_News_rec_nas.ts"
             val now = System.currentTimeMillis()
             val dao = db.recordingDao()
             // Run 1 captured only to the NAS (nothing local), then the machine rebooted mid-window.
             dao.upsert(
-                rec("rec_nas", Recording.ACTIVE, now - 600_000L, now + 2_500L)
+                rec("rec_nas", Recording.ACTIVE, now - 600_000L, now + 60_000L)
                     .copy(smbRelativePath = nasRel, smbTargetId = SmbRecordingStorage.computeTargetId(nas)),
             )
             assertEquals(
@@ -339,8 +360,7 @@ class V343DvrSchedulerRecoveryTest {
             )
 
             val scheduler = WindowsTaskScheduler(paths, commandRunner = { Result.success("OK") })
-            WindowsDvrExecutor(paths, allowLoopbackStreams = true)
-                .executeRecording("rec_nas", showToast = false, scheduler = scheduler, dbOverride = db)
+            captureUntilWritten("rec_nas", paths, db, scheduler, File(WindowsRecordingStorage.resolveRecordingDir(dao.find("rec_nas")!!, paths, prefs), "stream.ts"))
 
             val saved = dao.find("rec_nas")!!
             assertEquals(Recording.PARTIAL, saved.status)
@@ -482,6 +502,7 @@ class V343DvrSchedulerRecoveryTest {
         assertEquals(
             DvrScheduleErrorReason.SOURCE_DISABLED,
             reasonOf {
+                db.playlistSourceDao().upsert(source("src-off").copy(enabled = false))
                 sched.scheduleRecording(rec("rec_e", Recording.SCHEDULED, start, start + 1_000L).copy(sourceId = "src-off"), 0, 0)
             },
         )

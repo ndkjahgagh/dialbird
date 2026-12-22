@@ -69,8 +69,8 @@ fun ChannelContextMenuDialog(
     onAcknowledgeExternalWarning: () -> Unit,
     onToggleFavorite: () -> Unit,
     onToggleHidden: (() -> Unit)? = null,
-    onSetDecoderOverride: (VideoDecoderMode?) -> Unit,
-    onSetEpgOffset: (Int) -> Unit,
+    onSetDecoderOverride: ((VideoDecoderMode?) -> Unit)?,
+    onSetEpgOffset: ((Int) -> Unit)?,
     onSetAudioModeOverride: ((AudioOutputMode?) -> Unit)? = null,
     onSetAudioOffsetMs: ((Int) -> Unit)? = null,
     onSetCustomEpgTvgId: ((String) -> Unit)? = null,
@@ -80,6 +80,7 @@ fun ChannelContextMenuDialog(
     availableCustomGroups: List<String> = emptyList(),
     onAssignCustomGroup: ((String?) -> Unit)? = null,
     onSearchEpgChannels: (suspend (String) -> List<EpgChannelOption>)? = null,
+    onSuggestEpgChannel: (suspend () -> String?)? = null,
     backupCandidates: List<ChannelEntity> = emptyList(),
     backupSources: List<PlaylistSourceEntity> = emptyList(),
     grouping: ChannelGrouping = ChannelGrouping.EMPTY,
@@ -461,7 +462,7 @@ fun ChannelContextMenuDialog(
                     }
                 }
 
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (onSetDecoderOverride != null) Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(stringResource(Res.string.guide_ctx_per_channel_decoder), color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     FlowRow(
                         modifier = Modifier.selectableGroup(),
@@ -523,7 +524,7 @@ fun ChannelContextMenuDialog(
                     }
                 }
 
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (onSetEpgOffset != null) Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(stringResource(Res.string.guide_ctx_epg_offset_min, curOffset), color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     FlowRow(
                         modifier = Modifier.selectableGroup(),
@@ -557,6 +558,23 @@ fun ChannelContextMenuDialog(
                             overflow = TextOverflow.Ellipsis,
                         )
                         if (onSearchEpgChannels != null) {
+                            if (onSuggestEpgChannel != null && activeCustomTvg.isBlank() &&
+                                (channel.tvgIdLower.isBlank() || channel.tvgIdLower.startsWith("dialbird-name:"))
+                            ) {
+                                var suggestion by remember(channel.channelId, channel.title) { mutableStateOf<String?>(null) }
+                                val suggest by rememberUpdatedState(onSuggestEpgChannel)
+                                LaunchedEffect(channel.channelId, channel.title) {
+                                    suggestion = suggest()
+                                }
+                                suggestion?.takeIf { epgSearchQuery.isBlank() && customTvgDraft.isBlank() }?.let { id ->
+                                    DialbirdActionPill(
+                                        stringResource(Res.string.guide_ctx_apply_suggested_epg, LocaleFormatters.bidiWrap(id, isRtl)),
+                                    ) {
+                                        customTvgDraft = id
+                                        onSetCustomEpgTvgId(id)
+                                    }
+                                }
+                            }
                             ClubhouseTextField(
                                 value = epgSearchQuery,
                                 onValueChange = { epgSearchQuery = it },

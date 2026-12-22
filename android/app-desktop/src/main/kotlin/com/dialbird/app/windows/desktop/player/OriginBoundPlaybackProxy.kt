@@ -376,7 +376,7 @@ class OriginBoundPlaybackProxy(
     ): String {
         val store = manifestLineages.computeIfAbsent(sessionId) { SessionLineageStore(secureRandom) }
         val id = store.idFor(lineage)
-        if (!sessions.containsKey(sessionId) && closed.get()) {
+        if (!sessions.containsKey(sessionId) || closed.get()) {
             manifestLineages.remove(sessionId)
         }
         return id
@@ -389,6 +389,7 @@ class OriginBoundPlaybackProxy(
     ) {
         val store = manifestLineages.computeIfAbsent(sessionId) { SessionLineageStore(secureRandom) }
         store.recordDashBase(upstreamBaseDir, lineage)
+        if (!sessions.containsKey(sessionId) || closed.get()) manifestLineages.remove(sessionId, store)
     }
 
     private fun sessionIdOf(proxyUrlOrSessionId: String): String? {
@@ -943,22 +944,24 @@ class OriginBoundPlaybackProxy(
         val checkEmpty = primaryGet && finalResp.code == 200 && session.mediaBytes.get() == 0L
         if (primaryGet) session.emptyHttpResponse = checkEmpty && contentLenHint == 0L
 
-        val sniffedBytes = if (!declaredHls && !explicitDash && !candidateXml &&
-            method != "HEAD" &&
-            finalResp.isSuccessful &&
-            contentLenHint <= MAX_PLAYLIST_BYTES
-        ) {
+        val sniffedBytes = if (method != "HEAD" && finalResp.isSuccessful) {
             ProxyManifestRewriter.peekPrefixBytes(finalResp)
         } else {
             ByteArray(0)
         }
         val sniffedText = if (sniffedBytes.isNotEmpty()) sniffedBytes.toString(StandardCharsets.UTF_8) else ""
+        if (ProxyManifestRewriter.hasAmbiguousPlaylistPrefix(sniffedBytes, sniffedText)) {
+            return writeProxyFailure(
+                output, session, ProxyFailureKind.BLOCKED_BY_POLICY,
+                403, "Unsupported playlist encoding or prefix", primaryKey, allowKeepAlive,
+            )
+        }
         val sniffedHls = sniffedText.isNotEmpty() && ProxyManifestRewriter.looksLikeHlsPlaylistText(sniffedText)
         val declaredPls = !declaredHls && !explicitDash && !candidateXml &&
             ProxyManifestRewriter.isPlsPlaylistResponse(current, contentType)
-        val sniffedPls = !declaredHls && !explicitDash && !candidateXml && !sniffedHls &&
+        val sniffedPls = !sniffedHls &&
             sniffedText.isNotEmpty() && ProxyManifestRewriter.looksLikePlsPlaylistText(sniffedText)
-        val sniffedBlockedPlaylist = !declaredHls && !explicitDash && !candidateXml && !sniffedHls && !sniffedPls &&
+        val sniffedBlockedPlaylist = !sniffedHls && !sniffedPls &&
             sniffedText.isNotEmpty() && ProxyManifestRewriter.looksLikeBlockedMpvPlaylistText(sniffedText)
         val declaredOtherPlaylist = !declaredHls && !explicitDash && !candidateXml && !sniffedHls && !declaredPls && !sniffedPls &&
             ProxyManifestRewriter.isM3uOrPlsHint(current, contentType) &&
@@ -980,7 +983,7 @@ class OriginBoundPlaybackProxy(
         val rewritesManifest = finalResp.isSuccessful && (looksLikeHls || looksLikePls || explicitDash || candidateXml)
         val shouldBufferForInspection = method != "HEAD" &&
             rewritesManifest &&
-            (!candidateXml || contentLenHint <= MAX_PLAYLIST_BYTES)
+            (looksLikeHls || looksLikePls || !candidateXml || contentLenHint <= MAX_PLAYLIST_BYTES)
         if (shouldBufferForInspection) {
             val bodyBytes = readBoundedBytes(finalResp, MAX_PLAYLIST_BYTES)
             if (bodyBytes == null) {

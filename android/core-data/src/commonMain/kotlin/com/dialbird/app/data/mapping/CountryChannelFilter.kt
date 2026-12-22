@@ -461,6 +461,9 @@ object CountryChannelFilter {
                 val hasHardDelim = sepPos < n && input[sepPos] in HARD_DELIMITERS
                 val hasSpaceOnly = nextPos < n && input[nextPos] == ' ' && !hasHardDelim
                 if (hasHardDelim) {
+                    if (input[sepPos] == '-' && sepPos == nextPos && rawToken != token &&
+                        input.getOrNull(sepPos + 1)?.isWhitespace() == false
+                    ) return input
                     val rest = trimLeadingSeparators(input.substring(sepPos + 1))
                     if (rest.isNotEmpty()) return rest
                 } else if (hasSpaceOnly && rawToken.length == 2 && rawToken == token && isSpaceSafeToken(rawToken, token)) {
@@ -542,18 +545,21 @@ object CountryChannelFilter {
                 }
             }
         }
+        // Ambiguous provider prefixes. Explicit flags, full names and ISO suffixes still work.
+        if (after < n && (token == "NA" || token == "AR")) return null
         val mapped = resolveDelimitedIsoCode(rawToken, token) ?: return null
         if (after == n) {
             // Standalone country group name like "US" or "UK" or "FR"
             return if (isSpaceSafeToken(rawToken, token) || start > 0) mapped else null
         }
         val nextChar = text[after]
+        if (nextChar == '-' && rawToken != token && text.getOrNull(after + 1)?.isWhitespace() == false) return null
         if (nextChar in HARD_DELIMITERS) return mapped
         if (nextChar == ' ') {
             var scan = after + 1
             while (scan < n && text[scan] == ' ') scan++
             if (scan < n && text[scan] in HARD_DELIMITERS) return mapped
-            if (allowSpaceDelimiter && isSpaceSafeToken(rawToken, token) && scan < n) {
+            if (allowSpaceDelimiter && rawToken == token && isSpaceSafeToken(rawToken, token) && scan < n) {
                 return mapped
             }
         }

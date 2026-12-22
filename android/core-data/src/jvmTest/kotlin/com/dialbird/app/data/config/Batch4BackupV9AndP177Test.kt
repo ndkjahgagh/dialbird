@@ -132,7 +132,7 @@ class Batch4BackupV9AndP177Test {
         )
         assertEquals(3, occurrences.size)
         assertTrue(occurrences.all { (s, e) -> e - s == 3600L })
-        assertTrue(occurrences[1].first - occurrences[0].first > 86_400L, "Saturday and Sunday must be skipped")
+        assertEquals(listOf(3 * 86_400L, 86_400L), occurrences.zipWithNext { a, b -> b.first - a.first })
     }
 
     @Test

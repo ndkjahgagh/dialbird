@@ -4,7 +4,7 @@ import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.net.DesktopSystemTrust
 import com.dialbird.app.data.net.PlatformTrust
 import com.dialbird.app.vm.core.LocaleHost
-import com.dialbird.app.windows.desktop.player.DesktopCaBundleExporter
+import com.dialbird.app.data.net.DesktopCaBundleExporter
 import com.dialbird.app.windows.desktop.player.OriginBoundPlaybackProxy
 import com.dialbird.app.windows.desktop.player.ProxyTrustStore
 import kotlinx.serialization.json.Json
@@ -120,6 +120,7 @@ class V343DesktopPackagingRuntimeTest {
     @Test
     fun playbackProxyAndSyncShareMergedOsTrustAcrossDesktopPlatforms() {
         val proxyClient = OriginBoundPlaybackProxy.defaultClient()
+        assertSame(PlatformTrust.current, ProxyTrustStore.currentTrust)
         if (DesktopSystemTrust.isWindowsOs()) {
             val trust = PlatformTrust.current
             assertNotNull("Windows desktop must merge Windows-ROOT into OkHttp trust", trust)
@@ -147,7 +148,7 @@ class V343DesktopPackagingRuntimeTest {
         assertTrue("JDK default trust must reject OS-only CA", rawRejected)
 
         for (os in listOf(DesktopOs.LINUX, DesktopOs.MACOS)) {
-            val merged = ProxyTrustStore.buildMergedTlsTrust(
+            val merged = DesktopSystemTrust.buildMergedTlsTrust(
                 os = os,
                 osCertsProvider = { listOf(osOnlyCa) },
                 defaultTrustManagerProvider = { jvmTm },
@@ -195,7 +196,7 @@ class V343DesktopPackagingRuntimeTest {
             deniedFingerprints = setOf(osDeniedSha256),
         )
 
-        val merged = ProxyTrustStore.buildMergedTlsTrust(
+        val merged = DesktopSystemTrust.buildMergedTlsTrust(
             os = DesktopOs.MACOS,
             osCertsProvider = { listOf(osValidCa, osDeniedByFpCa) },
             defaultTrustManagerProvider = { jvmTm },
@@ -224,7 +225,7 @@ class V343DesktopPackagingRuntimeTest {
             init(onlyDeniedKs)
             trustManagers.filterIsInstance<X509TrustManager>().first()
         }
-        val failClosed = ProxyTrustStore.buildMergedTlsTrust(
+        val failClosed = DesktopSystemTrust.buildMergedTlsTrust(
             os = DesktopOs.MACOS,
             osCertsProvider = { emptyList() },
             defaultTrustManagerProvider = { onlyDeniedTm },

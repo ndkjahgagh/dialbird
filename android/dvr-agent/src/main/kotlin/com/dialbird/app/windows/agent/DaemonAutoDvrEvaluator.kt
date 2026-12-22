@@ -23,7 +23,7 @@ import kotlin.math.abs
  *
  * Matches are scheduled through [scheduleFn] (the desktop [WindowsRecordingScheduler] in production), so
  * conflict, provider-quota, padding-trim and OS-task handling is identical to the GUI's; channel eligibility uses
- * the active profile's external-request policy (parental rules, hidden channels, profile group/country filters).
+ * the owner's external-request policy (parental rules, hidden channels, profile group/country filters).
  */
 class DaemonAutoDvrEvaluator(
     private val paths: WindowsPlatformPaths,
@@ -41,9 +41,12 @@ class DaemonAutoDvrEvaluator(
     suspend fun evaluateOnce(): AutoDvrEvaluationResult? {
         if (!ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) return null
         val activeProfileId = prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID)
-        // H13: Include autoRecord Follow Program rules in headless daemon evaluation alongside Auto-DVR rules.
+        val profiles = db.userProfileDao().getAll()
+        val owner = AutoDvrRuleEvaluator.resolveAutoDvrOwnerProfile(
+            profiles, profiles.firstOrNull { it.id == activeProfileId },
+        ) ?: return null
         val followAutoRecordRules = com.dialbird.app.data.config.UxPreferencesStore
-            .readFollowedProgrammes(prefs = prefs, profileId = activeProfileId, includeDeleted = false)
+            .readFollowedProgrammes(prefs = prefs, profileId = owner.id, includeDeleted = false)
             .filter { it.autoRecord && it.titleQuery.isNotBlank() }
             .map { r ->
                 com.dialbird.app.data.db.AutoDvrRuleEntity(
@@ -53,6 +56,8 @@ class DaemonAutoDvrEvaluator(
                     matchQuery = r.titleQuery.trim().take(120),
                     channelId = r.channelId?.trim()?.takeIf { it.isNotEmpty() },
                     enabled = true,
+                    prePaddingMinutes = prefs.getInt("dvr_pre_padding_min", 0),
+                    postPaddingMinutes = prefs.getInt("dvr_post_padding_min", 15),
                 )
             }
         val rules = db.autoDvrRuleDao().getEnabled() + followAutoRecordRules
@@ -87,7 +92,7 @@ class DaemonAutoDvrEvaluator(
 
         val policy = ExternalProfilePolicy.load(
             db,
-            prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID),
+            owner.id,
             parentalProvider(),
         )
         val (programs, winningSourceByChannelId) = AutoDvrRuleEvaluator.loadBoundedProgramsAndWinners(

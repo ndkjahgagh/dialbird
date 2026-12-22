@@ -308,7 +308,7 @@ class WindowsLgplReleaseTest(unittest.TestCase):
             allow_missing_dll=True,
         )
         self.assertEqual(inventory["release_channel_url"], EXPECTED_RELEASE_CHANNEL_URL)
-        for expected_comp in ("lame", "libssh", "libsoxr", "libiconv"):
+        for expected_comp in ("lame", "libssh", "libsoxr", "libiconv", "openal-soft"):
             self.assertIn(expected_comp, inventory["lgpl_components"])
         for expected_src in ("libplacebo-build-scripts", "zhongfly-mpv-winbuild-lgpl", "mpv-winbuild-recipe", "glad", "fast_float", "lame", "libssh", "libsoxr", "libiconv"):
             self.assertIn(expected_src, inventory["source_components"])
@@ -589,6 +589,25 @@ class WindowsLgplReleaseTest(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
 
+    def test_portable_zip_verifies_inventory_dll_and_only_allows_known_companions(self):
+        inventory, _, notices, dll = self.make_fixture()
+        package = self.root / "portable.zip"
+        with ZipFile(package, "w") as archive:
+            archive.write(dll, "DialbirdDesktop/libmpv-2.dll")
+            for item in notices.parent.iterdir():
+                if item.is_file():
+                    archive.write(item, "DialbirdDesktop/licenses/" + item.name)
+        verify_msix(package, inventory)
+        with ZipFile(package, "a") as archive:
+            archive.writestr("DialbirdDesktop/innocent.dll", b"unknown code")
+        with self.assertRaisesRegex(ValueError, "unlisted DLL"):
+            verify_msix(package, inventory)
+
+    def test_openal_dll_marker_needs_inventory(self):
+        inventory, _, _, dll = self.make_fixture(extra_dll_bytes=b"ALSOFT_LOGLEVEL")
+        with self.assertRaisesRegex(ValueError, "openal-soft"):
+            verify_dll_bytes(dll.read_bytes(), inventory)
+
     def test_verify_msix_scans_all_non_runtime_dlls_case_insensitively(self):
         inventory, _, notices_path, dll_path = self.make_fixture()
 
@@ -678,7 +697,20 @@ class WindowsLgplReleaseTest(unittest.TestCase):
         notices_path.write_text(updated_notices, encoding="utf-8", newline="\n")
 
         dst_zip = self.root / "DialbirdDesktop-3.5.7-windows-x86_64-lgpl-sources.zip"
-        restamp_archive(src_zip, dst_zip, notices_path, "3.5.7")
+        import io
+        from unittest.mock import patch
+        component = json.loads(DEFAULT_INVENTORY_PATH.read_text(encoding="utf-8"))["lgpl_components"]["openal-soft"]
+        inventory["lgpl_components"]["openal-soft"] = component
+        inventory["source_components"].append("openal-soft")
+        (notices_path.parent / DEFAULT_INVENTORY_PATH.name).write_text(json.dumps(inventory), encoding="utf-8")
+        source = io.BytesIO()
+        with ZipFile(source, "w") as archive:
+            archive.comment = component["revision"].encode("ascii")
+            for name in ("alc/alc.cpp", "CMakeLists.txt", "COPYING"):
+                archive.writestr(name, "fixture")
+        with patch("restamp_windows_lgpl_sources.openal_git_archive", return_value=source.getvalue()) as fetch:
+            restamp_archive(src_zip, dst_zip, notices_path, "3.5.7")
+        fetch.assert_called_once_with(component["revision"])
         dst_sha = hashlib.sha256(dst_zip.read_bytes()).hexdigest()
 
         with ZipFile(dst_zip, "r") as zf:

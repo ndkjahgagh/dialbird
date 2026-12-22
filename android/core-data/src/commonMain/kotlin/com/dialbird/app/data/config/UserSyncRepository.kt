@@ -18,6 +18,7 @@ import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -48,7 +49,9 @@ class UserSyncRepository(
     private val ioDispatcher: CoroutineDispatcher = platformIoDispatcher,
     private val nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
     private val deleteDownloadFile: (String) -> Boolean = { false },
+    private val purgeProfileDownloads: (suspend (String) -> Unit)? = null,
 ) {
+    private val identity = UserSyncIdentity(db, secretProvider)
     private val tombstoneLock = SynchronizedObject()
     private val applyMutex = Mutex()
     private val syncMutex = Mutex()
@@ -589,7 +592,7 @@ class UserSyncRepository(
             0L
         }
 
-        return UserSyncPayload(
+        return identity.export(UserSyncPayload(
             exportedAtEpochMs = exportedAtMs,
             deviceId = deviceId,
             profiles = profiles,
@@ -604,7 +607,7 @@ class UserSyncRepository(
             speedTestClearedAtEpochMs = prefs.getLong(UxPreferenceKeys.KEY_SPEED_TEST_CLEARED),
             enabledAppModules = enabledModules,
             enabledAppModulesUpdatedAtEpochMs = enabledModulesUpdatedAtMs,
-        )
+        ))
     }
 
     suspend fun applyMergedPayload(
@@ -616,6 +619,7 @@ class UserSyncRepository(
         approvalStillValid: ((Map<String, UserProfileEntity>) -> Boolean)? = null,
     ) = applyMutex.withLock {
         requireCompatiblePayload(merged)
+        val localRows = identity.forLocalApply(merged, preSyncLocal)
         val nextFavTombstones = LinkedHashMap<String, Long>()
         val nextFavUpdatedAt = LinkedHashMap<String, Long>()
         val nextProgTombstones = LinkedHashMap<String, Long>()
@@ -628,7 +632,7 @@ class UserSyncRepository(
 
         val incomingProfiles = ArrayList<SyncedProfile>()
         val deletedProfileIds = ArrayList<String>()
-        for (p in merged.profiles) {
+        for (p in localRows.profiles) {
             val cleanId = p.id.trim()
             if (cleanId.isEmpty()) continue
             val normalizedProfile = if (cleanId == p.id) p else p.copy(id = cleanId)
@@ -642,7 +646,7 @@ class UserSyncRepository(
         }
 
         val activeFavs = ArrayList<FavoriteChannelEntity>()
-        for (f in merged.favorites) {
+        for (f in localRows.favorites) {
             val k = scopedKey(f.profileId, f.channelId)
             if (f.deleted) {
                 nextFavTombstones[k] = f.updatedAtEpochMs
@@ -660,7 +664,7 @@ class UserSyncRepository(
         }
 
         val activeProgress = ArrayList<PlaybackProgressEntity>()
-        for (w in merged.watchProgress) {
+        for (w in localRows.watchProgress) {
             if (w.itemType == "dispatcharr_dvr" || w.itemKey.startsWith("dispatcharr_dvr:")) continue
             val k = scopedKey(w.profileId, w.itemKey)
             if (w.deleted) {
@@ -684,14 +688,14 @@ class UserSyncRepository(
             }
         }
 
-        for (cp in merged.channelPrefs) {
+        for (cp in localRows.channelPrefs) {
             if (cp.deleted) {
                 nextCpTombstones[cp.channelId] = cp.updatedAtEpochMs
             } else {
                 nextCpUpdatedAt[cp.channelId] = cp.updatedAtEpochMs
             }
         }
-        for (gp in merged.groupPrefs) {
+        for (gp in localRows.groupPrefs) {
             if (gp.deleted) {
                 nextGpTombstones[gp.groupKey] = gp.updatedAtEpochMs
             } else {
@@ -702,6 +706,7 @@ class UserSyncRepository(
         var latestTombstonesBeforeTx = UserSyncTombstoneState()
         val deletedProfileSet = HashSet<String>()
         val removedFiles = mutableSetOf<String>()
+        val downloadsToPurge = linkedSetOf<String>()
         db.runInWriteTransaction {
             // Read tombstones INSIDE the write transaction so concurrent local mutations right before tx lock are captured (P1-41).
             latestTombstonesBeforeTx = loadTombstones()
@@ -743,10 +748,16 @@ class UserSyncRepository(
                 db.favoriteDao().deleteAll(pid)
                 db.playbackProgressDao().deleteForProfile(pid)
                 db.recentChannelDao().clearAll(pid)
-                for (dl in db.vodDownloadDao().getForProfile(pid)) {
-                    collectDownloadLocalFiles(dl, removedFiles)
+                if (purgeProfileDownloads != null) {
+                    // Preserve the rows needed by the transfer manager, including paused downloads.
+                    // Joining a writer inside this transaction could deadlock SQLite.
+                    downloadsToPurge.add(pid)
+                } else {
+                    for (dl in db.vodDownloadDao().getForProfile(pid)) {
+                        collectDownloadLocalFiles(dl, removedFiles)
+                    }
+                    db.vodDownloadDao().deleteForProfile(pid)
                 }
-                db.vodDownloadDao().deleteForProfile(pid)
                 db.plexOfflineProgressOutboxDao().deleteForProfile(pid)
                 db.plexDownloadRuleDao().deleteForProfile(pid)
             }
@@ -925,7 +936,7 @@ class UserSyncRepository(
                     db.playbackProgressDao().deleteByKey(itemKey, pid)
                 }
             }
-            for (w in merged.watchProgress) {
+            for (w in localRows.watchProgress) {
                 if (w.itemType == "dispatcharr_dvr" || w.itemKey.startsWith("dispatcharr_dvr:")) continue
                 if (w.deleted && (w.profileId to w.itemKey) !in mergedProgMap) {
                     db.playbackProgressDao().deleteByKey(w.itemKey, w.profileId)
@@ -942,7 +953,7 @@ class UserSyncRepository(
                 .orEmpty()
             val cpUpserts = LinkedHashMap<String, ChannelPrefEntity>()
             val cpDeletes = HashSet<String>()
-            for (cp in merged.channelPrefs) {
+            for (cp in localRows.channelPrefs) {
                 val localModTs = maxOf(
                     latestTombstonesBeforeTx.channelPrefUpdatedAt[cp.channelId] ?: 0L,
                     latestTombstonesBeforeTx.channelPrefTombstones[cp.channelId] ?: 0L,
@@ -1004,7 +1015,7 @@ class UserSyncRepository(
                 .orEmpty()
             val finalGpMap = LinkedHashMap<String, GroupPrefEntity>(currentGpMap)
             var gpDeletedAny = false
-            for (gp in merged.groupPrefs) {
+            for (gp in localRows.groupPrefs) {
                 val localModTs = maxOf(
                     latestTombstonesBeforeTx.groupPrefUpdatedAt[gp.groupKey] ?: 0L,
                     latestTombstonesBeforeTx.groupPrefTombstones[gp.groupKey] ?: 0L,
@@ -1033,7 +1044,7 @@ class UserSyncRepository(
                 }
             }
             if (preSyncLocal != null) {
-                val mergedGpKeys = merged.groupPrefs.mapTo(HashSet(merged.groupPrefs.size)) { it.groupKey }
+                val mergedGpKeys = localRows.groupPrefs.mapTo(HashSet(localRows.groupPrefs.size)) { it.groupKey }
                 for (gk in currentGpMap.keys) {
                     if (gk !in mergedGpKeys) {
                         val localModTs = latestTombstonesBeforeTx.groupPrefUpdatedAt[gk] ?: 0L
@@ -1061,6 +1072,13 @@ class UserSyncRepository(
             }
         }
 
+        // Only purge accepted tombstones after all protection checks and a successful commit.
+        // A rollback must never delete media and an interrupted sync must not strand it.
+        if (purgeProfileDownloads != null && downloadsToPurge.isNotEmpty()) {
+            withContext(NonCancellable) {
+                for (pid in downloadsToPurge) purgeProfileDownloads.invoke(pid)
+            }
+        }
         if (removedFiles.isNotEmpty()) {
             val retainedPaths = HashSet<String>()
             for (dl in db.vodDownloadDao().getAll()) {
@@ -1159,7 +1177,7 @@ class UserSyncRepository(
             )
         }
 
-        merged.uxSettings?.let { incomingUx ->
+        localRows.uxSettings?.let { incomingUx ->
             val currentUx = if (UxPreferencesStore.hasPersistedUxSettings(prefs)) {
                 UxPreferencesStore.readUxSettings(prefs)
             } else {
@@ -1176,14 +1194,14 @@ class UserSyncRepository(
             IptvHttpClient.configureDoh(effectiveUx.dohEnabled, effectiveUx.dohProvider)
         }
 
-        if (merged.vodWatchlist.isNotEmpty() || deletedProfileSet.isNotEmpty()) {
+        if (localRows.vodWatchlist.isNotEmpty() || deletedProfileSet.isNotEmpty()) {
             val localInFlight = if (snapshotTimestampMs != null) {
                 UxPreferencesStore.readVodWatchlist(prefs, includeDeleted = true)
                     .filter { it.updatedAtEpochMs > snapshotTimestampMs && it.profileId !in deletedProfileSet }
             } else {
                 emptyList()
             }
-            val filteredMerged = merged.vodWatchlist.filter { it.profileId !in deletedProfileSet }
+            val filteredMerged = localRows.vodWatchlist.filter { it.profileId !in deletedProfileSet }
             val finalWatchlist = mergeByKey(
                 local = localInFlight,
                 remote = filteredMerged,
@@ -1194,14 +1212,14 @@ class UserSyncRepository(
             UxPreferencesStore.replaceVodWatchlistAll(prefs, finalWatchlist)
         }
 
-        if (merged.followedProgrammes.isNotEmpty() || deletedProfileSet.isNotEmpty()) {
+        if (localRows.followedProgrammes.isNotEmpty() || deletedProfileSet.isNotEmpty()) {
             val localInFlight = if (snapshotTimestampMs != null) {
                 UxPreferencesStore.readFollowedProgrammes(prefs, includeDeleted = true)
                     .filter { it.updatedAtEpochMs > snapshotTimestampMs && it.profileId !in deletedProfileSet }
             } else {
                 emptyList()
             }
-            val filteredMerged = merged.followedProgrammes.filter { it.profileId !in deletedProfileSet }
+            val filteredMerged = localRows.followedProgrammes.filter { it.profileId !in deletedProfileSet }
             val finalFollowed = mergeByKey(
                 local = localInFlight,
                 remote = filteredMerged,
@@ -1212,11 +1230,11 @@ class UserSyncRepository(
             UxPreferencesStore.replaceFollowedProgrammesAll(prefs, finalFollowed)
         }
 
-        if (merged.speedTestHistory.isNotEmpty() || merged.speedTestClearedAtEpochMs > 0L) {
-            UxPreferencesStore.mergeSpeedTests(prefs, merged.speedTestHistory, merged.speedTestClearedAtEpochMs)
+        if (localRows.speedTestHistory.isNotEmpty() || localRows.speedTestClearedAtEpochMs > 0L) {
+            UxPreferencesStore.mergeSpeedTests(prefs, localRows.speedTestHistory, localRows.speedTestClearedAtEpochMs)
         }
 
-        merged.enabledAppModules?.let { incomingModules ->
+        localRows.enabledAppModules?.let { incomingModules ->
             val currentModules = ModuleGatingPolicy.readPersistedModulesOrNull(prefs)?.ensureValidSelection()
             val modifiedInFlight = preSyncLocal != null && currentModules != preSyncLocal.enabledAppModules?.ensureValidSelection()
             if (!modifiedInFlight) {
@@ -1227,7 +1245,7 @@ class UserSyncRepository(
                         lastKnownEnabledModules = normalized,
                         enabledModulesUpdatedAtMs = maxOf(
                             cur.enabledModulesUpdatedAtMs,
-                            merged.enabledAppModulesUpdatedAtEpochMs,
+                            localRows.enabledAppModulesUpdatedAtEpochMs,
                         ),
                     )
                 }
@@ -1723,6 +1741,9 @@ class UserSyncRepository(
                 out.add(clean)
             }
             addIfLocal(download.localPath)
+            if (download.localPath.isNotBlank()) {
+                for (suffix in listOf(".part", ".ckpt", ".ckpt.tmp")) addIfLocal(download.localPath + suffix)
+            }
             addIfLocal(download.posterUrl)
             val rawSidecars = download.subtitleSidecarsJson.trim()
             if (rawSidecars.length > 2 && rawSidecars.startsWith("[")) {
@@ -1811,9 +1832,10 @@ class UserSyncRepository(
         ): UserSyncPayload {
             requireCompatiblePayload(local)
             requireCompatiblePayload(remote)
+            val aligned = UserSyncIdentity.align(local, remote)
             val mergedProfiles = mergeByKey(
                 local = local.profiles,
-                remote = remote.profiles,
+                remote = aligned.profiles,
                 keyOf = { it.id },
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b ->
@@ -1828,7 +1850,7 @@ class UserSyncRepository(
             ).map { chosen ->
                 if (!chosen.deleted && chosen.plexHomeUserUuid == null) {
                     val localUuid = local.profiles.firstOrNull { it.id == chosen.id }?.plexHomeUserUuid
-                    val remoteUuid = remote.profiles.firstOrNull { it.id == chosen.id }?.plexHomeUserUuid
+                    val remoteUuid = aligned.profiles.firstOrNull { it.id == chosen.id }?.plexHomeUserUuid
                     val fallbackUuid = localUuid ?: remoteUuid
                     if (fallbackUuid != null) chosen.copy(plexHomeUserUuid = fallbackUuid) else chosen
                 } else {
@@ -1837,26 +1859,26 @@ class UserSyncRepository(
             }
             val mergedFavorites = mergeByKey(
                 local = local.favorites,
-                remote = remote.favorites,
+                remote = aligned.favorites,
                 keyOf = { it.profileId to it.channelId },
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b -> if (a.deleted != b.deleted) (if (a.deleted) a else b) else if (a.sortOrder <= b.sortOrder) a else b },
             )
             val mergedProgress = mergeByKey(
                 local = local.watchProgress.filterNot { it.itemType == "dispatcharr_dvr" || it.itemKey.startsWith("dispatcharr_dvr:") },
-                remote = remote.watchProgress.filterNot { it.itemType == "dispatcharr_dvr" || it.itemKey.startsWith("dispatcharr_dvr:") },
+                remote = aligned.watchProgress.filterNot { it.itemType == "dispatcharr_dvr" || it.itemKey.startsWith("dispatcharr_dvr:") },
                 keyOf = { it.profileId to it.itemKey },
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b -> if (a.deleted != b.deleted) (if (a.deleted) a else b) else if (a.positionMs >= b.positionMs) a else b },
             )
             // A newer edit from a legacy peer cannot express a change to the chain.
             // Preserve it in the published payload too, so fresh devices receive it.
-            val knownSlots = (local.channelPrefs.asSequence() + remote.channelPrefs.asSequence())
+            val knownSlots = (local.channelPrefs.asSequence() + aligned.channelPrefs.asSequence())
                 .filter { !it.deleted && it.backupChannelIds != null }
                 .associate { it.channelId to it.backupChannelIds }
             val mergedChannelPrefs = mergeByKey(
                 local = local.channelPrefs,
-                remote = remote.channelPrefs,
+                remote = aligned.channelPrefs,
                 keyOf = { it.channelId },
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b ->
@@ -1873,7 +1895,7 @@ class UserSyncRepository(
             }
             val mergedGroupPrefs = mergeByKey(
                 local = local.groupPrefs,
-                remote = remote.groupPrefs,
+                remote = aligned.groupPrefs,
                 keyOf = { it.groupKey },
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b ->
@@ -1882,18 +1904,18 @@ class UserSyncRepository(
                 },
             )
             val mergedUxSettings = when {
-                local.uxSettings == null -> remote.uxSettings
-                remote.uxSettings == null -> local.uxSettings
+                local.uxSettings == null -> aligned.uxSettings
+                aligned.uxSettings == null -> local.uxSettings
                 else -> pickNewer(
                     a = local.uxSettings,
-                    b = remote.uxSettings,
+                    b = aligned.uxSettings,
                     timestampOf = { it.updatedAtEpochMs },
-                    tieBreak = { a, b -> if (remote.exportedAtEpochMs > local.exportedAtEpochMs) b else a },
+                    tieBreak = { a, b -> if (aligned.exportedAtEpochMs > local.exportedAtEpochMs) b else a },
                 )
             }
             val mergedWatchlist = mergeByKey(
                 local = local.vodWatchlist.map { it.canonicalWatchlistItem() },
-                remote = remote.vodWatchlist.map { it.canonicalWatchlistItem() },
+                remote = aligned.vodWatchlist.map { it.canonicalWatchlistItem() },
                 keyOf = { it.profileId to it.itemKey },
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b ->
@@ -1903,7 +1925,7 @@ class UserSyncRepository(
             )
             val mergedFollowed = mergeByKey(
                 local = local.followedProgrammes,
-                remote = remote.followedProgrammes,
+                remote = aligned.followedProgrammes,
                 keyOf = { it.profileId to it.id },
                 timestampOf = { it.updatedAtEpochMs },
                 tieBreak = { a, b ->
@@ -1911,35 +1933,37 @@ class UserSyncRepository(
                     else if (a.titleQuery <= b.titleQuery) a else b
                 },
             )
-            val speedClear = maxOf(local.speedTestClearedAtEpochMs, remote.speedTestClearedAtEpochMs)
+            val speedClear = maxOf(local.speedTestClearedAtEpochMs, aligned.speedTestClearedAtEpochMs)
             val mergedSpeedHistory = mergeByKey(
                 local = local.speedTestHistory,
-                remote = remote.speedTestHistory,
+                remote = aligned.speedTestHistory,
                 keyOf = { it.id },
                 timestampOf = { it.testedAtEpochMs },
                 tieBreak = { a, _ -> a },
             ).filter { it.testedAtEpochMs > speedClear }.sortedByDescending { it.testedAtEpochMs }
                 .take(UxPreferencesStore.DEFAULT_MAX_SPEED_TEST_ENTRIES)
             val localModulesTs = local.enabledAppModulesUpdatedAtEpochMs.takeIf { it > 0L } ?: local.exportedAtEpochMs
-            val remoteModulesTs = remote.enabledAppModulesUpdatedAtEpochMs.takeIf { it > 0L } ?: remote.exportedAtEpochMs
+            val remoteModulesTs = aligned.enabledAppModulesUpdatedAtEpochMs.takeIf { it > 0L } ?: aligned.exportedAtEpochMs
             val (mergedModules, mergedModulesUpdatedAt) = when {
-                local.enabledAppModules == null -> remote.enabledAppModules to remoteModulesTs
-                remote.enabledAppModules == null -> local.enabledAppModules to localModulesTs
-                remoteModulesTs > localModulesTs -> remote.enabledAppModules to remoteModulesTs
+                local.enabledAppModules == null -> aligned.enabledAppModules to remoteModulesTs
+                aligned.enabledAppModules == null -> local.enabledAppModules to localModulesTs
+                remoteModulesTs > localModulesTs -> aligned.enabledAppModules to remoteModulesTs
                 localModulesTs > remoteModulesTs -> local.enabledAppModules to localModulesTs
-                remote.exportedAtEpochMs > local.exportedAtEpochMs -> remote.enabledAppModules to remoteModulesTs
+                aligned.exportedAtEpochMs > local.exportedAtEpochMs -> aligned.enabledAppModules to remoteModulesTs
                 else -> local.enabledAppModules to localModulesTs
             }
-            val mergedAtMs = maxOf(local.exportedAtEpochMs, remote.exportedAtEpochMs)
+            val mergedAtMs = maxOf(local.exportedAtEpochMs, aligned.exportedAtEpochMs)
             val tombstoneCutoffMs = if (mergedAtMs > TOMBSTONE_TTL_MS) mergedAtMs - TOMBSTONE_TTL_MS else 0L
-            return UserSyncPayload(
+            val result = UserSyncPayload(
                 app = "Dialbird",
-                schemaVersion = maxOf(local.schemaVersion, remote.schemaVersion),
+                schemaVersion = maxOf(local.schemaVersion, aligned.schemaVersion),
                 exportedAtEpochMs = mergedAtMs,
-                deviceId = if (remote.exportedAtEpochMs > local.exportedAtEpochMs) remote.deviceId else local.deviceId,
+                deviceId = if (aligned.exportedAtEpochMs > local.exportedAtEpochMs) aligned.deviceId else local.deviceId,
                 profiles = compactDeletedItems(mergedProfiles, { it.deleted }, { it.updatedAtEpochMs }, MAX_PROFILE_TOMBSTONES, tombstoneCutoffMs),
                 favorites = compactDeletedItems(mergedFavorites, { it.deleted }, { it.updatedAtEpochMs }, MAX_FAVORITE_TOMBSTONES, tombstoneCutoffMs),
-                watchProgress = compactDeletedItems(mergedProgress, { it.deleted }, { it.updatedAtEpochMs }, MAX_PROGRESS_TOMBSTONES, tombstoneCutoffMs),
+                watchProgress = compactDeletedItems(mergedProgress.filter {
+                    it.deleted || it.updatedAtEpochMs >= mergedAtMs - 30L * 86_400_000L
+                }, { it.deleted }, { it.updatedAtEpochMs }, MAX_PROGRESS_TOMBSTONES, tombstoneCutoffMs),
                 channelPrefs = compactDeletedItems(mergedChannelPrefs, { it.deleted }, { it.updatedAtEpochMs }, MAX_CHANNEL_PREF_TIMESTAMPS, tombstoneCutoffMs),
                 groupPrefs = compactDeletedItems(mergedGroupPrefs, { it.deleted }, { it.updatedAtEpochMs }, MAX_GROUP_PREF_TIMESTAMPS, tombstoneCutoffMs),
                 uxSettings = mergedUxSettings,
@@ -1949,7 +1973,10 @@ class UserSyncRepository(
                 speedTestClearedAtEpochMs = speedClear,
                 enabledAppModules = mergedModules,
                 enabledAppModulesUpdatedAtEpochMs = if (mergedModules != null) mergedModulesUpdatedAt else 0L,
+                sourceKeys = aligned.sourceKeys + local.sourceKeys,
             )
+            val used = result.referencedChannels()
+            return result.copy(channelKeys = (aligned.channelKeys + local.channelKeys).filterKeys { it in used })
         }
 
         private inline fun <T> compactDeletedItems(

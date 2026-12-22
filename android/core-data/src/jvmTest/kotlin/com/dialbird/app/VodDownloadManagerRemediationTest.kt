@@ -973,7 +973,8 @@ class VodDownloadManagerRemediationTest {
             d1.await() to d2.await()
         }
         assertEquals(1, m3uFetches.get(), "Concurrent Movies + Series M3U loads must coalesce")
-        assertTrue(movCats.isNotEmpty() || serCats.isNotEmpty())
+        assertEquals(listOf("Movies"), movCats.map { it.name })
+        assertEquals(listOf("Series"), serCats.map { it.name })
         // Changing playlistUrl invalidates cache
         m3uRepo.getCategoriesAsync(m3uSource, SourceSecrets(playlistUrl = "https://cdn.example.com/v2.m3u"), VodKind.MOVIE, "UA-1")
         assertEquals(2, m3uFetches.get())
@@ -1243,7 +1244,7 @@ class VodDownloadManagerRemediationTest {
 
         // Every Authorization header had CR/LF stripped
         assertTrue(seenAuthHeaders.isNotEmpty())
-        assertTrue(seenAuthHeaders.all { '\r' !in it && '\n' !in it })
+        assertTrue(seenAuthHeaders.all { it.startsWith("Bearer tok-clean") && '\r' !in it && '\n' !in it })
     }
 
     @Test

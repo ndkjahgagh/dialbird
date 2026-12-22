@@ -217,7 +217,7 @@ class WaveP31A2RemediationTest {
             channelId = "c3", title = "Channel 4 HD", rawGroup = "UK", bucket = "UK",
             visibility = "visible", callSign = "", network = "",
         ).first
-        assertEquals("lin:CHANNEL 4", ch4)
+        assertEquals("lin:CHANNEL 4@UK", ch4)
 
         val usaNet = SmartChannelMapper.canonicalChannelIdentity(
             channelId = "c4", title = "USA Network HD", rawGroup = "US", bucket = "US Entertainment",

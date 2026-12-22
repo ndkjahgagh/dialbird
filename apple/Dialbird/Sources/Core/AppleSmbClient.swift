@@ -288,14 +288,8 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
         guard !cleanLock.isEmpty else { return false }
 
         let rawHost = config.host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let host = AppleNetworkAddressPolicy.stripBrackets(rawHost)
         let share = Self.cleanShare(config.share)
-        guard !host.isEmpty,
-              !share.isEmpty,
-              AppleNetworkAddressPolicy.validatedLanHostForUrl(host, allowLoopback: true) != nil,
-              SmbRecordingStorage.shared.isAllowedLanSmbHost(host: host) else {
-            return false
-        }
+        guard !share.isEmpty, let host = Self.smbAuthority(rawHost) else { return false }
         let credentials = Self.normalizeSmbCredentials(
             username: config.username,
             password: config.password,
@@ -501,7 +495,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
                     share: share,
                     allowFallback: cfg.allowUnencryptedSmb2Fallback
                 )
-                _ = try? await client.contentsOfDirectory(atPath: "")
+                _ = try await client.contentsOfDirectory(atPath: "")
                 return AppleResultFactories.shared.smbTestResult(
                     ok: true,
                     encrypted: negotiatedEncrypted,
@@ -610,25 +604,13 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
     fileprivate func makeClient(config: SmbDvrConfig, timeoutSeconds: TimeInterval = 15.0) throws -> (SMB2Manager, String) {
         let rawHost = config.host.trimmingCharacters(in: .whitespacesAndNewlines)
         let share = Self.cleanShare(config.share)
-        guard !rawHost.isEmpty,
-              !share.isEmpty,
-              !AppleNetworkAddressPolicy.hasControlOrInjectionChars(rawHost),
-              !rawHost.contains("@"),
-              !rawHost.contains("/"),
-              !rawHost.contains("?"),
-              !rawHost.contains("#"),
-              let urlHost = AppleNetworkAddressPolicy.validatedLanHostForUrl(rawHost, allowLoopback: true) else {
+        guard !share.isEmpty, let urlHost = Self.smbAuthority(rawHost) else {
             throw NSError(domain: "AppleSmbClient", code: -2, userInfo: [NSLocalizedDescriptionKey: "Invalid or non-LAN SMB host or share"])
-        }
-        let cleanHost = AppleNetworkAddressPolicy.stripBrackets(rawHost)
-        guard SmbRecordingStorage.shared.isAllowedLanSmbHost(host: cleanHost) else {
-            throw NSError(domain: "AppleSmbClient", code: -2, userInfo: [NSLocalizedDescriptionKey: "SMB host is not an allowed private LAN address"])
         }
         guard let comps = URLComponents(string: "smb://\(urlHost)"),
               comps.scheme == "smb",
               comps.user == nil,
               comps.password == nil,
-              comps.port == nil,
               comps.path.isEmpty,
               comps.query == nil,
               comps.fragment == nil,
@@ -830,6 +812,13 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate, @unchecked Sendable {
             try? await ops.removeItem(tempPath)
             return false
         }
+    }
+
+    private static func smbAuthority(_ raw: String) -> String? {
+        guard let endpoint = SmbRecordingStorage.shared.parseHostAndPort(rawHost: raw),
+              let host = AppleNetworkAddressPolicy.validatedLanHostForUrl(endpoint.host, allowLoopback: true),
+              SmbRecordingStorage.shared.isAllowedLanSmbHost(host: endpoint.host) else { return nil }
+        return endpoint.port == 445 ? host : "\(host):\(endpoint.port)"
     }
 
     private static func cleanShare(_ raw: String) -> String {

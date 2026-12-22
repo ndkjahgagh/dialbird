@@ -217,11 +217,17 @@ class V343DvrAgentLoggingTest {
         assertTrue("FirstPw33" in StreamUrlResolver.activeConfiguredSecrets())
     }
 
-    @Test
+    @Test(timeout = 10_000L)
     fun aDuplicateDaemonExitsBeforeTouchingTheDaemonLogFamilyOrTheVault() {
         val dataDir = newDataDir()
         val paths = WindowsPlatformPaths.detect(DesktopPlatformPaths.detect(dataDir).rootDir).ensureDirectories()
+        com.dialbird.app.data.config.ModuleGatingPolicy.persistModules(
+            WindowsPreferencesStore(paths), com.dialbird.app.data.config.EnabledAppModules(iptvLive = true, dvrRecordings = true),
+        )
         val liveDaemonLock = DvrAgentRunner.tryAcquireDaemonInstanceLock(DvrAgentRunner.resolveDaemonPaths(paths).windows)!!
+        val captured = ByteArrayOutputStream()
+        val original = System.err
+        System.setErr(PrintStream(captured, true, Charsets.UTF_8))
         try {
             val code = DvrAgentRunner.runCli(
                 arrayOf("--daemon", "--data-dir", dataDir.absolutePath),
@@ -229,9 +235,12 @@ class V343DvrAgentLoggingTest {
                 configuredSecretsRegistration = { _, _ -> fail("a duplicate daemon must not read the vault") },
             )
             assertEquals(0, code)
+            assertTrue(captured.toString(Charsets.UTF_8).contains("already running"))
+            assertNull(DvrAgentRunner.tryAcquireDaemonInstanceLock(paths))
             assertNull("no FileHandler on the live daemon's log family", DesktopDiagnosticsLogging.current())
             assertTrue(File(dataDir, "Logs").listFiles().orEmpty().none { it.name.startsWith("dvr-agent-daemon") })
         } finally {
+            System.setErr(original)
             liveDaemonLock.close()
         }
     }

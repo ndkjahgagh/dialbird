@@ -99,7 +99,11 @@ internal class PlexActivityEvents(private val clientId: String) {
         val container = root["NotificationContainer"] as? JsonObject ?: root
         fun JsonObject.field(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull
         if (container.field("type")?.let { it != "playing" } == true) return false
-        val updates = container["PlaySessionStateNotification"] as? JsonArray ?: return false
+        val updates = when (val payload = container["PlaySessionStateNotification"]) {
+            is JsonObject -> listOf(payload)
+            is JsonArray -> payload
+            else -> return false
+        }
         return updates.any { raw ->
             val event = raw as? JsonObject ?: return@any false
             val origin = event.field("clientIdentifier") ?: (event["Player"] as? JsonObject)?.field("machineIdentifier")

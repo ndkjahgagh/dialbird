@@ -454,7 +454,7 @@ class DesktopOsBridgesHardeningTest {
                 // Connect a slow/idle client (never sends newline) and verify close() forcibly closes it
                 val idleClient = Socket()
                 idleClient.connect(InetSocketAddress(realLoopback, coord.wakeupPort), 1_000)
-                idleClient.soTimeout = 2_000
+                idleClient.soTimeout = 500
                 val waitTracked = System.currentTimeMillis() + 1_500L
                 while (coord.activeClientCountForTest == 0 && System.currentTimeMillis() < waitTracked) {
                     Thread.sleep(20)
@@ -463,7 +463,7 @@ class DesktopOsBridgesHardeningTest {
                 coord.close()
                 assertEquals(0, coord.activeClientCountForTest)
                 // After coord.close(), reading from idleClient must promptly hit EOF or SocketException
-                val readResult = runCatching { idleClient.getInputStream().read() }.getOrElse { -1 }
+                val readResult = try { idleClient.getInputStream().read() } catch (_: java.net.SocketException) { -1 }
                 assertEquals(-1, readResult)
                 runCatching { idleClient.close() }
             } finally {

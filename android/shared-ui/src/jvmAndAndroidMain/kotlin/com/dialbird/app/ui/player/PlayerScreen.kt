@@ -582,6 +582,14 @@ fun PlayerScreen(
         fun stepCoalescedSeek(deltaMs: Long, isRepeat: Boolean) {
             bumpOsdTimer()
             val isLiveTimeshift = sp.isLiveStream
+            // The HUD poller sleeps while hidden. Refresh only the first key in each seek burst.
+            if (!isLiveTimeshift && !seekCoalescer.isActive && viewModel.playbackEngine.hasSlot(0)) {
+                val handle = viewModel.playbackEngine.acquireSlot(0)
+                progressState.positionMs = (handle.currentPositionMs()?.let(viewModel::playerTitlePosition) ?: progressState.positionMs).coerceAtLeast(0L)
+                progressState.durationMs = viewModel.playerTitleDuration(
+                    handle.durationMs()?.takeIf { it > 0L } ?: progressState.durationMs,
+                )
+            }
             val previewTarget = seekCoalescer.step(
                 currentPosMs = progressState.positionMs,
                 durationMs = progressState.durationMs,
@@ -1012,7 +1020,7 @@ fun PlayerScreen(
 
                         when {
                             ev.isMediaPlayPauseKey() -> {
-                                viewModel.togglePauseSinglePlayer()
+                                if (repeatCount == 0) viewModel.togglePauseSinglePlayer()
                                 showOsd = true
                                 return@onPreviewKeyEvent true
                             }

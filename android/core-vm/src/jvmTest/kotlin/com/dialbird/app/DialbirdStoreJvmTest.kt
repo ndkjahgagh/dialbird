@@ -838,8 +838,8 @@ class DialbirdStoreJvmTest {
                 while (engine.openedCalls.none { it.config.channelId == "ch-2" }) kotlinx.coroutines.yield()
             }
             gate1.complete(Unit)
-            // Drain main dispatcher deterministically so any resumed stale continuation for ch-1 would run here.
-            repeat(2) { kotlinx.coroutines.yield() }
+            // Resume after the stale continuation on the store’s own single-thread executor.
+            withContext(Dispatchers.Main) {}
 
             assertFalse(
                 "stale openSlot0 for ch-1 must be cancelled/fenced before calling handle.open",
@@ -992,8 +992,9 @@ class DialbirdStoreJvmTest {
             assertFalse(store.uiState.value.singlePlayer.isSinglePlayerOpen)
 
             // moveFavoriteOrder must no-op when restricted.
+            val previousJobs = store.jobs.activeTrackedSnapshot().toSet()
             store.moveFavoriteOrder("ch-1", 1)
-            withContext(Dispatchers.Main) { kotlinx.coroutines.yield() }
+            (store.jobs.activeTrackedSnapshot() - previousJobs).forEach { it.join() }
             assertEquals(0, db.favoriteDao().getAll().first { it.channelId == "ch-1" }.sortOrder)
 
             // Verify onCleared cancels sync, dvr, sports, and toasts controllers.

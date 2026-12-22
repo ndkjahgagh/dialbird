@@ -206,6 +206,34 @@ class V340CodexAuditCoreDataTest {
     }
 
     @Test
+    fun backupRecognizesOpaqueFilenameStemsAndAdultFilterAllowsSpanishOrdinals() {
+        for (suffix in listOf("", ".xml", ".xml.gz")) {
+            assertTrue(ConfigBackupCodec.urlMayContainCredentials("https://epg.example.com/feed/a0b1c2d3e4f56789$suffix"))
+        }
+        assertFalse(ConfigBackupCodec.urlMayContainCredentials("https://epg.example.com/feed/schedule.xml.gz"))
+        for (name in listOf("La Sexta", "Sexto", "Sexton News")) {
+            assertFalse(com.dialbird.app.data.config.ParentalGate.isAdultCategory(name), name)
+        }
+        for (name in listOf("Sex", "Sexe", "Sexo", "Sexy", "Sexual", "Sexxx")) {
+            assertTrue(com.dialbird.app.data.config.ParentalGate.isAdultCategory(name), name)
+        }
+    }
+
+    @Test
+    fun manualArchiveRequiresTheTemplateIdOnlyWhenReferenced() {
+        val channel = ChannelEntity(
+            channelId = "ch", sourceId = "s", title = "News", streamRef = "https://tv.example.com/live.ts",
+            hasCatchup = true, catchupDays = 3, catchupSource = "https://tv.example.com/archive/{catchup-id}.ts",
+        )
+        fun archive(id: String) = StreamUrlResolver.resolveManualArchivePlaybackAtDnsIndex(
+            channel, null, SourceSecrets(), startEpochSec = 1_700_000_000L,
+            nowEpochSec = 1_700_010_000L, catchupId = id,
+        )
+        assertNull(archive(" "))
+        assertTrue(assertNotNull(archive("abc")).url.contains("abc"))
+    }
+
+    @Test
     fun d08D18XtreamEditorDropsFormerHostsAndKeepsLiteralMirrorPaths() {
         val first = "https://first-mirror.example.com/channel,pack;v2"
         val second = "https://second-mirror.example.com/account"
@@ -221,6 +249,11 @@ class V340CodexAuditCoreDataTest {
             previous.xtreamBackupBaseUrl, previous.xtreamFallbackBaseUrls,
         )
         assertEquals(previous.xtreamBackupBaseUrl, renamed.backupBaseUrl)
+        val rotated = StreamUrlResolver.resolveXtreamEditorEndpoints(
+            previous, previous.xtreamBaseUrl, "updated", "updated", previous.xtreamBackupBaseUrl,
+            previous.xtreamFallbackBaseUrls,
+        )
+        assertEquals(renamed, rotated)
         assertEquals(listOf(first, second), renamed.fallbackBaseUrls)
         assertEquals(listOf(first, second), StreamUrlResolver.parseXtreamEditorFallbackUrls("$first, $second"))
         assertEquals(listOf(first, second), StreamUrlResolver.parseXtreamEditorFallbackUrls(",; $first, $second; ,"))
@@ -1119,7 +1152,10 @@ class V340CodexAuditCoreDataTest {
                 errorMessage = "XMLTV 503",
             )
             db.playlistSourceDao().updateSyncError(src.id, "XMLTV 503")
-            val guideRecoveryCheck = repo.checkDispatcharrSourcesForChanges(isBusy = { false }, nowSec = nowSec + 60L)
+            val delayed = repo.checkDispatcharrSourcesForChanges(isBusy = { false }, nowSec = nowSec + 60L)
+            assertTrue(delayed.epgRefreshedSourceIds.isEmpty())
+            assertEquals(0, epgHits.get())
+            val guideRecoveryCheck = repo.checkDispatcharrSourcesForChanges(isBusy = { false }, nowSec = nowSec + 1_840L)
             assertEquals(listOf(src.id), guideRecoveryCheck.epgRefreshedSourceIds)
             assertEquals(1, epgHits.get())
             assertEquals("", healthStore.snapshot()[src.id]!!.lastGuideError)

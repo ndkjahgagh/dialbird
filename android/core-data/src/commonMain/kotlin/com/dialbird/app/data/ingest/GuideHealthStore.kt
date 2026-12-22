@@ -42,7 +42,8 @@ data class SourceGuideHealthEntry(
     val lastAttemptEpochSec: Long = 0L,
     /** M184: Consecutive failure streak count for exponential backoff; reset to 0 on success. */
     val consecutiveFailures: Int = 0,
-    /** v3.6.0: Highest `epg_programs.endEpochSec` seen for this source (frozen horizon detection). */
+    val consecutiveGuideFailures: Int = 0,
+    /** v3.6.0: Latest `epg_programs.endEpochSec` seen for this source (frozen horizon detection). */
     val maxProgramEndEpochSec: Long = 0L,
     /** v3.6.0: Last sync epoch seconds at which `maxProgramEndEpochSec` strictly increased. */
     val lastHorizonAdvanceEpochSec: Long = 0L,
@@ -385,14 +386,10 @@ class GuideHealthStore(
             val prev = entries[sourceId] ?: SourceGuideHealthEntry(sourceId = sourceId)
             val cleanErr = if (succeeded && errorMessage.isBlank()) "" else errorMessage.trim()
             val observedMax = maxProgramEndEpochSec?.takeIf { it > 0L }
-            val nextMaxEnd = if (observedMax != null && observedMax > prev.maxProgramEndEpochSec) {
-                observedMax
-            } else {
-                prev.maxProgramEndEpochSec
-            }
+            val nextMaxEnd = observedMax ?: prev.maxProgramEndEpochSec
             val nextAdvanceSec = when {
                 observedMax == null -> prev.lastHorizonAdvanceEpochSec
-                observedMax > prev.maxProgramEndEpochSec -> attemptEpochSec
+                observedMax != prev.maxProgramEndEpochSec -> attemptEpochSec
                 prev.lastHorizonAdvanceEpochSec <= 0L && nextMaxEnd > 0L -> attemptEpochSec
                 else -> prev.lastHorizonAdvanceEpochSec
             }
@@ -401,6 +398,7 @@ class GuideHealthStore(
                 lastGuideAttemptEpochSec = attemptEpochSec,
                 lastGuideSuccessEpochSec = if (succeeded && programsKept > 0) attemptEpochSec else prev.lastGuideSuccessEpochSec,
                 lastGuideError = cleanErr,
+                consecutiveGuideFailures = if (cleanErr.isEmpty()) 0 else (prev.consecutiveGuideFailures + 1).coerceAtMost(6),
                 epgConfigured = epgConfigured,
                 programsParsedRaw = programsParsedRaw,
                 programsUnmatchedChannel = programsUnmatchedChannel,
@@ -435,6 +433,7 @@ class GuideHealthStore(
                 lastGuideAttemptEpochSec = attemptEpochSec,
                 lastGuideSuccessEpochSec = if (cleanErr.isEmpty()) attemptEpochSec else prev.lastGuideSuccessEpochSec,
                 lastGuideError = cleanErr,
+                consecutiveGuideFailures = if (cleanErr.isEmpty()) 0 else (prev.consecutiveGuideFailures + 1).coerceAtMost(6),
                 updatedAtMs = nowMs,
                 lastAttemptEpochSec = maxOf(prev.lastAttemptEpochSec, attemptEpochSec),
                 consecutiveFailures = if (cleanErr.isEmpty()) 0 else (prev.consecutiveFailures + 1).coerceAtMost(6),

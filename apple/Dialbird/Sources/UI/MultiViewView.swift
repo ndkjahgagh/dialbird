@@ -13,6 +13,7 @@ struct MultiViewView: View {
     @State private var presetName = ""
     @State private var showSavePreset = false
     @State private var showPresetsSheet = false
+    @State private var pendingPresetDeletion: (name: String, perform: () -> Void)?
 
     var body: some View {
         let st = model.uiState
@@ -406,70 +407,101 @@ struct MultiViewView: View {
                 .environment(\.colorScheme, .dark)
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    model.store.focusMultiViewTile(tileIndex: Int32(index))
-                } label: {
-                    Image(systemName: hasAudio ? "speaker.wave.2.fill" : "speaker.slash.fill")
-                        .foregroundStyle(hasAudio ? dark.liveGreen : dark.overlayTextMuted)
-                        .padding(4)
-                }
-                .buttonStyle(.dialbirdFocus(cornerRadius: 8))
-                .accessibilityLabel(model.loc(hasAudio ? "multiview_audio_on" : "multiview_muted"))
-
-                Text(displayTitle)
-                    .font(DialbirdTheme.font(12, weight: .semibold))
-                    .foregroundStyle(dark.overlayText)
-                    .lineLimit(1)
-
-                Spacer()
-
-                if isSecondarySlot {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
                     Button {
-                        model.store.swapFocusBetweenTilesZeroRebuffer(targetTileIndex: Int32(index))
+                        model.store.focusMultiViewTile(tileIndex: Int32(index))
                     } label: {
-                        Image(systemName: "arrow.left.arrow.right")
-                            .foregroundStyle(dark.accentText)
+                        Image(systemName: hasAudio ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                            .foregroundStyle(hasAudio ? dark.liveGreen : dark.overlayTextMuted)
                             .padding(4)
                     }
                     .buttonStyle(.dialbirdFocus(cornerRadius: 8))
-                    .accessibilityLabel(model.loc("multiview_swap"))
-                }
+                    .accessibilityLabel(model.loc(hasAudio ? "multiview_audio_on" : "multiview_muted"))
 
-                Button {
-                    if isZoomedOverlay {
-                        model.store.clearTileZoomZeroRebuffer()
-                    } else {
-                        model.store.focusAndZoomTileZeroRebuffer(tileIndex: Int32(index), toggleZoom: true)
+                    Text(displayTitle)
+                        .font(DialbirdTheme.font(12, weight: .semibold))
+                        .foregroundStyle(dark.overlayText)
+                        .lineLimit(1)
+
+                    Spacer()
+
+                    if isSecondarySlot {
+                        Button {
+                            model.store.swapFocusBetweenTilesZeroRebuffer(targetTileIndex: Int32(index))
+                        } label: {
+                            Image(systemName: "arrow.left.arrow.right")
+                                .foregroundStyle(dark.accentText)
+                                .padding(4)
+                        }
+                        .buttonStyle(.dialbirdFocus(cornerRadius: 8))
+                        .accessibilityLabel(model.loc("multiview_swap"))
                     }
-                } label: {
-                    Image(systemName: isZoomed ? "arrow.down.right.and.arrow.up.left" : "viewfinder")
-                        .foregroundStyle(isZoomed ? dark.accentText : dark.overlayText)
-                        .padding(4)
-                }
-                .buttonStyle(.dialbirdFocus(cornerRadius: 8))
-                .accessibilityLabel(model.loc(isZoomed ? "multiview_unzoom_tile" : "multiview_zoom_tile"))
 
-                Button {
-                    pickerShowLiveMatches = false
-                    swapTileIndex = Int32(index)
-                } label: {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .foregroundStyle(dark.overlayText)
-                        .padding(4)
-                }
-                .buttonStyle(.dialbirdFocus(cornerRadius: 8))
-                .accessibilityLabel(model.loc("multiview_replace_channel"))
+                    Button {
+                        if isZoomedOverlay {
+                            model.store.clearTileZoomZeroRebuffer()
+                        } else {
+                            model.store.focusAndZoomTileZeroRebuffer(tileIndex: Int32(index), toggleZoom: true)
+                        }
+                    } label: {
+                        Image(systemName: isZoomed ? "arrow.down.right.and.arrow.up.left" : "viewfinder")
+                            .foregroundStyle(isZoomed ? dark.accentText : dark.overlayText)
+                            .padding(4)
+                    }
+                    .buttonStyle(.dialbirdFocus(cornerRadius: 8))
+                    .accessibilityLabel(model.loc(isZoomed ? "multiview_unzoom_tile" : "multiview_zoom_tile"))
 
-                Button {
-                    model.store.promoteMultiViewTileToFullscreen(tileIndex: Int32(index))
-                } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .foregroundStyle(dark.overlayText)
-                        .padding(4)
+                    Button {
+                        pickerShowLiveMatches = false
+                        swapTileIndex = Int32(index)
+                    } label: {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .foregroundStyle(dark.overlayText)
+                            .padding(4)
+                    }
+                    .buttonStyle(.dialbirdFocus(cornerRadius: 8))
+                    .accessibilityLabel(model.loc("multiview_replace_channel"))
+
+                    Button {
+                        model.store.promoteMultiViewTileToFullscreen(tileIndex: Int32(index))
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .foregroundStyle(dark.overlayText)
+                            .padding(4)
+                    }
+                    .buttonStyle(.dialbirdFocus(cornerRadius: 8))
+                    .accessibilityLabel(model.loc("multiview_fullscreen"))
                 }
-                .buttonStyle(.dialbirdFocus(cornerRadius: 8))
-                .accessibilityLabel(model.loc("multiview_fullscreen"))
+                HStack(spacing: 4) {
+                    Button {
+                        model.store.focusMultiViewTile(tileIndex: Int32(index))
+                    } label: {
+                        Image(systemName: hasAudio ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                    }
+                    .accessibilityLabel(model.loc(hasAudio ? "multiview_audio_on" : "multiview_muted"))
+                    Menu {
+                        if isSecondarySlot {
+                            Button(model.loc("multiview_swap")) {
+                                model.store.swapFocusBetweenTilesZeroRebuffer(targetTileIndex: Int32(index))
+                            }
+                        }
+                        Button(model.loc(isZoomed ? "multiview_unzoom_tile" : "multiview_zoom_tile")) {
+                            if isZoomedOverlay { model.store.clearTileZoomZeroRebuffer() }
+                            else { model.store.focusAndZoomTileZeroRebuffer(tileIndex: Int32(index), toggleZoom: true) }
+                        }
+                        Button(model.loc("multiview_replace_channel")) {
+                            pickerShowLiveMatches = false
+                            swapTileIndex = Int32(index)
+                        }
+                        Button(model.loc("multiview_fullscreen")) {
+                            model.store.promoteMultiViewTileToFullscreen(tileIndex: Int32(index))
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel(model.loc("a11y_channel_options_for", displayTitle))
+                }
             }
             .padding(isPipSecondary ? 6 : 10)
             .background(dark.overlayCard)
@@ -483,20 +515,22 @@ struct MultiViewView: View {
         )
     }
 
-    static func swapPickerChannels(_ channels: [ChannelEntity], query: String) -> [ChannelEntity] {
+    nonisolated static func swapPickerChannels(_ channels: [ChannelEntity], query: String) -> [ChannelEntity] {
         let limit = 120
         guard !query.isEmpty else { return Array(channels.prefix(limit)) }
         var matches: [ChannelEntity] = []
         matches.reserveCapacity(min(limit, channels.count))
-        for channel in channels where channel.title.localizedCaseInsensitiveContains(query)
-            || channel.bucket.localizedCaseInsensitiveContains(query) {
+        for channel in channels {
+            if Task.isCancelled { return [] }
+            guard channel.title.localizedCaseInsensitiveContains(query) ||
+                channel.bucket.localizedCaseInsensitiveContains(query) else { continue }
             matches.append(channel)
             if matches.count == limit { break }
         }
         return matches
     }
 
-    private func recomputeSwapPickerLists(_ st: MainUiState) {
+    private func recomputeSwapPickerLists(_ st: MainUiState) async {
         let q = swapSearch.trimmingCharacters(in: .whitespacesAndNewlines)
         let sportsAllowed = st.enabledModules.effectiveSports && !st.effectiveParentRules.restricted
         if pickerShowLiveMatches && sportsAllowed {
@@ -507,7 +541,12 @@ struct MultiViewView: View {
             cachedSwapChannels = []
         } else {
             cachedSwapMatches = []
-            cachedSwapChannels = Self.swapPickerChannels(st.visibleChannels, query: q)
+            let snapshot = UncheckedSendable(value: st)
+            let worker = Task.detached(priority: .userInitiated) {
+                UncheckedSendable(value: Self.swapPickerChannels(snapshot.value.visibleChannels, query: q))
+            }
+            let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+            if !Task.isCancelled { cachedSwapChannels = result.value }
         }
     }
 
@@ -599,7 +638,7 @@ struct MultiViewView: View {
                     try? await Task.sleep(nanoseconds: 120_000_000)
                     guard !Task.isCancelled else { return }
                 }
-                recomputeSwapPickerLists(model.uiState)
+                await recomputeSwapPickerLists(model.uiState)
             }
         }
     }
@@ -641,12 +680,28 @@ struct MultiViewView: View {
                         }
                         Spacer()
                         Button(role: .destructive) {
-                            model.store.deleteMultiViewPreset(id: preset.id)
+                            pendingPresetDeletion = (preset.name, { model.store.deleteMultiViewPreset(id: preset.id) })
                         } label: {
                             Image(systemName: "trash")
                         }
+                        .accessibilityLabel(model.loc("common_delete"))
+                        .disabled(st.isMutationRestricted)
                     }
+                    .buttonStyle(.bordered)
                 }
+            }
+            .onDisappear { pendingPresetDeletion = nil }
+            .onChange(of: st.activeProfile.id) { _, _ in pendingPresetDeletion = nil }
+            .alert(model.loc("multiview_delete_preset_title"), isPresented: Binding(
+                get: { pendingPresetDeletion != nil }, set: { if !$0 { pendingPresetDeletion = nil } }
+            ), presenting: pendingPresetDeletion) { pending in
+                Button(model.loc("common_delete"), role: .destructive) {
+                    guard !model.uiState.isMutationRestricted else { return }
+                    pending.perform()
+                }
+                Button(model.loc("common_cancel"), role: .cancel) {}
+            } message: { pending in
+                Text(model.loc("multiview_delete_preset_body", pending.name))
             }
             .navigationTitle(model.loc("multiview_presets_title"))
             .toolbar {

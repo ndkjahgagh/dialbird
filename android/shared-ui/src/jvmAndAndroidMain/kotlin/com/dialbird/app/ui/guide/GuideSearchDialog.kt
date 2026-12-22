@@ -27,6 +27,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.foundation.focusGroup
+import com.dialbird.app.ui.PlatformBackHandler
+import com.dialbird.app.ui.PlatformSystemInfo
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -132,7 +138,6 @@ private class SearchBackKeyGuard {
 private fun <T> rememberGuideHits(
     query: String,
     scope: Any,
-    refreshKey: Any? = null,
     retrySeq: Int = 0,
     search: suspend (String) -> List<T>,
 ): GuideSearchOutcome<T> {
@@ -141,7 +146,7 @@ private fun <T> rememberGuideHits(
     var outcome by remember(query, scope) { mutableStateOf<GuideSearchOutcome<T>>(GuideSearchOutcome.Loading) }
     var lastRetrySeq by remember(query, scope) { mutableIntStateOf(retrySeq) }
     val currentSearch by rememberUpdatedState(search)
-    LaunchedEffect(query, scope, refreshKey, retrySeq) {
+    LaunchedEffect(query, scope, retrySeq) {
         if (query.isBlank()) return@LaunchedEffect
         val isManualRetry = retrySeq != lastRetrySeq
         if (isManualRetry) {
@@ -200,8 +205,7 @@ internal fun GuideProgramSearchDialog(
         onSearchChannels(it).distinctBy { ch -> ch.channelId }
     }
     val channelHits = channelOutcome.itemsOrNull
-    val liveRefresh = if (saved == null) remember(catalog.games, catalog.epgSummaryEpochSec) { Any() } else Unit
-    val combinedSearchOutcome = rememberGuideHits(term, scope, refreshKey = liveRefresh, retrySeq = retrySeq) { q ->
+    val combinedSearchOutcome = rememberGuideHits(term, scope, retrySeq = retrySeq) { q ->
         val preset = saved
         if (preset != null) {
             listOf(
@@ -226,14 +230,23 @@ internal fun GuideProgramSearchDialog(
         }
     }
     val combinedSearchHits = combinedSearchOutcome.itemsOrNull?.firstOrNull()
-    val filteredPrograms = remember(saved != null, combinedSearchHits) {
+    var liveHits by remember(term, scope, combinedSearchHits) { mutableStateOf(combinedSearchHits?.liveNowHits.orEmpty()) }
+    LaunchedEffect(term, scope, combinedSearchHits) {
+        if (saved != null || combinedSearchHits == null) return@LaunchedEffect
+        while (true) {
+            delay(60_000L)
+            val refreshed = guideSearchOutcome { guideStore.searchLiveNowMatches(term, limit = 60) }
+            refreshed.itemsOrNull?.let { liveHits = it }
+        }
+    }
+    val filteredPrograms = remember(saved != null, combinedSearchHits, liveHits) {
         if (combinedSearchHits == null) {
             null
         } else {
             buildFilteredGuideProgramSearch(
                 isSavedPreset = saved != null,
                 programHits = combinedSearchHits.programHits,
-                liveNowHits = combinedSearchHits.liveNowHits,
+                liveNowHits = liveHits,
             )
         }
     }
@@ -513,10 +526,17 @@ internal fun GuideProgramSearchDialog(
                     Text(stringResource(if (tv) Res.string.guide_tab_empty else Res.string.guide_search_no_results), color = DialbirdTextMuted, fontSize = 13.sp)
                 }
                 else -> {
+                    var resultsFocused by remember { mutableStateOf(false) }
+                    PlatformBackHandler(enabled = tv && resultsFocused) {
+                        pending = null
+                        runCatching { tabTargets.getValue(selectedTab).requestFocus() }
+                    }
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp).onPreviewKeyEvent { event ->
-                            if (!tv) return@onPreviewKeyEvent false
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)
+                            .onFocusChanged { resultsFocused = it.hasFocus }.focusGroup()
+                            .onPreviewKeyEvent { event ->
+                            if (!tv || (event.key == Key.Back && PlatformSystemInfo.sdkInt > 0)) return@onPreviewKeyEvent false
                             if (event.isBackOrEscapeKey()) {
                                 return@onPreviewKeyEvent when (event.type) {
                                     KeyEventType.KeyDown -> {

@@ -11,7 +11,7 @@ import java.io.InputStream
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
-private const val XZ_DICT_MEMORY_LIMIT_KB = 16_384
+private const val XZ_DICT_MEMORY_LIMIT_KB = 16_384 + 1_024
 
 class BoundedInputStream(
     delegate: InputStream,

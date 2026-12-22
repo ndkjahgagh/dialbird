@@ -169,6 +169,12 @@ final class AppleStringsBridge: NSObject, AppleStringsDelegate, @unchecked Senda
         return dialbirdFormatString(template, args: [Int64(count)] + args)
     }
 
+    func syncText(resource: String, count: Int32, fallback: String, args: [Any]) -> String {
+        let result = count < 0 ? string(forKey: resource, fallback: fallback, args: args)
+                               : pluralString(forKey: resource, count: Int(count), args: args)
+        return result.isEmpty || result == resource ? fallback : result
+    }
+
     func str(key: VmStringKey, args: [Any]) -> String {
         string(forKey: key.name.lowercased(), args: args)
     }

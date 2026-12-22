@@ -47,6 +47,18 @@ import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 import java.util.TimeZone
 
+// Keep sensitive drafts in memory only. Lazy grid disposal must not cancel an approval.
+internal class UserSyncDrafts(config: UserSyncConfig) {
+    val isSaving = mutableStateOf(false)
+    val selectedBackend = mutableStateOf(if (config.enabled) config.backend else UserSyncBackend.NONE)
+    val webDavUrl = mutableStateOf(config.webDavBaseUrl)
+    val webDavUser = mutableStateOf(config.webDavUsername)
+    val webDavPass = mutableStateOf("")
+    val allowLanHttp = mutableStateOf(config.webDavAllowPrivateLanHttp)
+    val smbPath = mutableStateOf(config.smbRelativePath.ifBlank { "DialbirdSync/dialbird-sync.json" })
+    val passphrase = mutableStateOf("")
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun UserSyncSettingsCard(
@@ -66,23 +78,22 @@ internal fun UserSyncSettingsCard(
     onConfirmProfileSync: suspend (String?, Long) -> UserSyncResult,
     onDismissProfileSync: (Long) -> Unit,
     onClearSync: () -> Unit,
+    scope: kotlinx.coroutines.CoroutineScope = rememberCoroutineScope(),
+    drafts: UserSyncDrafts = remember(syncConfig) { UserSyncDrafts(syncConfig) },
 ) {
-    val scope = rememberCoroutineScope()
     val isTv = LocalIsTvDevice.current
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val saveBtnFocus = remember { FocusRequester() }
     val clearBtnFocus = remember { FocusRequester() }
-    var isSaving by remember { mutableStateOf(false) }
+    var isSaving by drafts.isSaving
     var confirmClearSync by remember { mutableStateOf(false) }
-    var selectedBackend by remember(syncConfig.backend, syncConfig.enabled) {
-        mutableStateOf(if (syncConfig.enabled) syncConfig.backend else UserSyncBackend.NONE)
-    }
-    var webDavUrl by remember(syncConfig.webDavBaseUrl) { mutableStateOf(syncConfig.webDavBaseUrl) }
-    var webDavUser by remember(syncConfig.webDavUsername) { mutableStateOf(syncConfig.webDavUsername) }
-    var webDavPass by remember { mutableStateOf("") }
-    var allowLanHttp by remember(syncConfig.webDavAllowPrivateLanHttp) { mutableStateOf(syncConfig.webDavAllowPrivateLanHttp) }
-    var smbPath by remember(syncConfig.smbRelativePath) { mutableStateOf(syncConfig.smbRelativePath.ifBlank { "DialbirdSync/dialbird-sync.json" }) }
-    var passphraseDraft by remember { mutableStateOf("") }
+    var selectedBackend by drafts.selectedBackend
+    var webDavUrl by drafts.webDavUrl
+    var webDavUser by drafts.webDavUser
+    var webDavPass by drafts.webDavPass
+    var allowLanHttp by drafts.allowLanHttp
+    var smbPath by drafts.smbPath
+    var passphraseDraft by drafts.passphrase
     val busy = isSaving || syncStatus.isSyncing || syncStatus.isTesting
 
     RestoreFocusOnOverlayDismiss(

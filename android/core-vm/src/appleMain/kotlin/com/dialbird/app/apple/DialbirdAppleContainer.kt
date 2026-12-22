@@ -16,6 +16,10 @@ import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.ParentalControlsMessageResolver
+import com.dialbird.app.data.config.DefaultParentalMessageResolver
+import com.dialbird.app.data.config.CloneClientErrorCode
+import com.dialbird.app.data.config.CloneClientException
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexSecretStore
 import com.dialbird.app.data.config.PreferencesEditor
@@ -231,13 +235,22 @@ interface AppleDvrDelegate {
 }
 
 /** Optional Swift-side LAN discovery / TLS clone bridge for iOS/iPadOS/tvOS. */
+class AppleCloneResponse(val value: String?, val failure: CloneClientErrorCode?, val status: Int) {
+    internal fun requireValue(): String {
+        if (failure != null || value.isNullOrBlank()) {
+            throw CloneClientException(failure ?: CloneClientErrorCode.EMPTY_RESPONSE, status, "TV clone request failed")
+        }
+        return value
+    }
+}
+
 interface AppleLanBridgeDelegate {
     fun resolveLocalLanIp(): String
     fun generateQrMatrix(url: String, sizePx: Int): QrMatrix?
     fun readAssetText(assetName: String): String
     fun discoverSharingTvs(): List<DiscoveredCloneTv>
-    fun probeServerCertificateFingerprint(host: String, port: Int): String
-    fun pullBackupJson(host: String, port: Int, pin: String, expectedFingerprintPrefix: String): String
+    fun probeServerCertificateFingerprint(host: String, port: Int): AppleCloneResponse
+    fun pullBackupJson(host: String, port: Int, pin: String, expectedFingerprintPrefix: String): AppleCloneResponse
 }
 
 /** NSUserDefaults-backed [PreferencesStore] for iOS, iPadOS, and tvOS. */
@@ -357,13 +370,17 @@ internal class AppleSecretStore(
         private const val USER_SYNC_KEY = "user_sync_config"
     }
 
+    private fun writeCredential(key: String, value: String?) {
+        check(keychain.updateCredential(key, value)) { "Keychain update failed" }
+    }
+
     override fun getSecrets(sourceId: String): SourceSecrets = synchronized(lock) {
         val raw = keychain.getString("$SOURCE_PREFIX$sourceId") ?: return@synchronized SourceSecrets()
         runCatching { json.decodeFromString(SourceSecrets.serializer(), raw) }.getOrDefault(SourceSecrets())
     }
 
     override fun setSecrets(sourceId: String, secrets: SourceSecrets) = synchronized(lock) {
-        keychain.setString("$SOURCE_PREFIX$sourceId", json.encodeToString(SourceSecrets.serializer(), secrets))
+        writeCredential("$SOURCE_PREFIX$sourceId", json.encodeToString(SourceSecrets.serializer(), secrets))
     }
 
     override fun rawSecretSnapshot(sourceIds: Collection<String>): Map<String, String?> = synchronized(lock) {
@@ -372,12 +389,12 @@ internal class AppleSecretStore(
 
     override fun restoreRawSecretSnapshot(snapshot: Map<String, String?>) = synchronized(lock) {
         for ((id, raw) in snapshot) {
-            keychain.setString("$SOURCE_PREFIX$id", raw)
+            writeCredential("$SOURCE_PREFIX$id", raw)
         }
     }
 
     override fun deleteSecrets(sourceId: String) = synchronized(lock) {
-        keychain.setString("$SOURCE_PREFIX$sourceId", null)
+        writeCredential("$SOURCE_PREFIX$sourceId", null)
     }
 
     override fun allSecrets(): Map<String, SourceSecrets> = synchronized(lock) {
@@ -398,11 +415,11 @@ internal class AppleSecretStore(
     }
 
     override fun setExtraEpgUrl(id: String, url: String) = synchronized(lock) {
-        keychain.setString("$EXTRA_EPG_PREFIX$id", url)
+        writeCredential("$EXTRA_EPG_PREFIX$id", url)
     }
 
     override fun deleteExtraEpgUrl(id: String) = synchronized(lock) {
-        keychain.setString("$EXTRA_EPG_PREFIX$id", null)
+        writeCredential("$EXTRA_EPG_PREFIX$id", null)
     }
 
     override fun allExtraEpgUrls(): Map<String, String> = synchronized(lock) {
@@ -416,7 +433,7 @@ internal class AppleSecretStore(
     }
 
     override fun markPendingDeletion(id: String) = synchronized(lock) {
-        keychain.setString("$PENDING_DEL_PREFIX$id", "1")
+        writeCredential("$PENDING_DEL_PREFIX$id", "1")
     }
 
     override fun pendingDeletions(): Set<String> = synchronized(lock) {
@@ -426,7 +443,7 @@ internal class AppleSecretStore(
     }
 
     override fun clearPendingDeletion(id: String) = synchronized(lock) {
-        keychain.setString("$PENDING_DEL_PREFIX$id", null)
+        writeCredential("$PENDING_DEL_PREFIX$id", null)
     }
 
     override fun getSmbDvrConfig(): SmbDvrConfig = synchronized(lock) {
@@ -435,11 +452,11 @@ internal class AppleSecretStore(
     }
 
     override fun setSmbDvrConfig(config: SmbDvrConfig) = synchronized(lock) {
-        keychain.setString(SMB_KEY, json.encodeToString(SmbDvrConfig.serializer(), config))
+        writeCredential(SMB_KEY, json.encodeToString(SmbDvrConfig.serializer(), config))
     }
 
     override fun clearSmbDvrConfig() = synchronized(lock) {
-        keychain.setString(SMB_KEY, null)
+        writeCredential(SMB_KEY, null)
     }
 
     override fun getJellyfinConfig(): JellyfinConfig = synchronized(lock) {
@@ -448,11 +465,11 @@ internal class AppleSecretStore(
     }
 
     override fun setJellyfinConfig(config: JellyfinConfig) = synchronized(lock) {
-        keychain.setString(JELLYFIN_KEY, json.encodeToString(JellyfinConfig.serializer(), config))
+        writeCredential(JELLYFIN_KEY, json.encodeToString(JellyfinConfig.serializer(), config))
     }
 
     override fun clearJellyfinConfig() = synchronized(lock) {
-        keychain.setString(JELLYFIN_KEY, null)
+        writeCredential(JELLYFIN_KEY, null)
     }
 
     private var cachedPlexConfig: PlexConfig? = null
@@ -503,17 +520,17 @@ internal class AppleSecretStore(
     }
 
     override fun setTmdbConfig(config: TmdbConfig) = synchronized(lock) {
-        keychain.setString(TMDB_KEY, json.encodeToString(TmdbConfig.serializer(), config))
+        writeCredential(TMDB_KEY, json.encodeToString(TmdbConfig.serializer(), config))
     }
 
     override fun clearTmdbConfig() = synchronized(lock) {
-        keychain.setString(TMDB_KEY, null)
+        writeCredential(TMDB_KEY, null)
     }
 
     override fun readBackupExtensions(): String? = synchronized(lock) { keychain.getString("backup_extensions_v9") }
 
     override fun writeBackupExtensions(value: String?) = synchronized(lock) {
-        keychain.setString("backup_extensions_v9", value)
+        writeCredential("backup_extensions_v9", value)
     }
 
     override fun getUserSyncConfig(): UserSyncConfig = synchronized(lock) {
@@ -522,11 +539,11 @@ internal class AppleSecretStore(
     }
 
     override fun setUserSyncConfig(config: UserSyncConfig) = synchronized(lock) {
-        keychain.setString(USER_SYNC_KEY, json.encodeToString(UserSyncConfig.serializer(), config))
+        writeCredential(USER_SYNC_KEY, json.encodeToString(UserSyncConfig.serializer(), config))
     }
 
     override fun clearUserSyncConfig() = synchronized(lock) {
-        keychain.setString(USER_SYNC_KEY, null)
+        writeCredential(USER_SYNC_KEY, null)
     }
 }
 
@@ -676,8 +693,11 @@ class AppleDvrPlatform(
 
     /**
      * H11: Reconciles local Apple-scheduled / Companion-owned rows in Room against the Companion's
-     * authoritative `/api/dvr/recordings` snapshot so rows never stay stuck in Scheduled/Recording.
+     * visible recording list. Profile filters and concurrent schedules can omit valid rows.
      */
+    private val removalLock = SynchronizedObject()
+    private val activeRemovals = mutableSetOf<String>()
+
     suspend fun reconcileCompanionRows(items: List<Recording>) {
         withContext(Dispatchers.IO) {
             val db = dbProvider() ?: return@withContext
@@ -688,6 +708,7 @@ class AppleDvrPlatform(
                 for (row in localRows) {
                     // M171: Release orphaned DELETING rows left behind by an interrupted kill/suspend.
                     if (row.status == Recording.DELETING) {
+                        if (synchronized(removalLock) { row.id in activeRemovals }) continue
                         val remote = byId[row.id]
                         if (remote != null) {
                             dao.releaseDeleting(row.id, remote.status)
@@ -714,9 +735,8 @@ class AppleDvrPlatform(
                         if (updated != row) {
                             dao.upsert(updated)
                         }
-                    } else if (row.status != Recording.DELETING) {
-                        dao.deleteCompanionSyncedRow(row.id)
                     }
+                    // Missing rows require explicit deletion, never infer it from a filtered snapshot.
                 }
             }
         }
@@ -726,7 +746,16 @@ class AppleDvrPlatform(
         delegate?.stopRecording(recordingId)
     }
 
-    override suspend fun removeRecording(item: Recording, forceRemoveRowOnly: Boolean): RecordingRemoveResult =
+    override suspend fun removeRecording(item: Recording, forceRemoveRowOnly: Boolean): RecordingRemoveResult {
+        if (!synchronized(removalLock) { activeRemovals.add(item.id) }) return RecordingRemoveResult.BlockedActive
+        return try {
+            removeClaimedRecording(item, forceRemoveRowOnly)
+        } finally {
+            synchronized(removalLock) { activeRemovals.remove(item.id) }
+        }
+    }
+
+    private suspend fun removeClaimedRecording(item: Recording, forceRemoveRowOnly: Boolean): RecordingRemoveResult =
         withContext(Dispatchers.IO) {
             val dao = dbProvider()?.recordingDao()
             val isSharedNas = item.sourceId == Recording.NAS_SHARED_SOURCE_ID
@@ -1021,9 +1050,11 @@ class AppleLanPlatform(
     override fun activeLocaleTag(): String = localeHost.activeLocaleTag()
     override fun discoverSharingTvs(): List<DiscoveredCloneTv> = bridge?.discoverSharingTvs().orEmpty()
     override fun probeServerCertificateFingerprint(host: String, port: Int): String =
-        bridge?.probeServerCertificateFingerprint(host, port).orEmpty()
+        bridge?.probeServerCertificateFingerprint(host, port)?.requireValue()
+            ?: throw CloneClientException(CloneClientErrorCode.NETWORK_ERROR, message = "TV clone unavailable")
     override fun pullBackupJson(host: String, port: Int, pin: String, expectedFingerprintPrefix: String): String =
-        bridge?.pullBackupJson(host, port, pin, expectedFingerprintPrefix).orEmpty()
+        bridge?.pullBackupJson(host, port, pin, expectedFingerprintPrefix)?.requireValue()
+            ?: throw CloneClientException(CloneClientErrorCode.NETWORK_ERROR, message = "TV clone unavailable")
 }
 
 class AppleStorePlatformHost(
@@ -1035,6 +1066,8 @@ class AppleStorePlatformHost(
     private val sportsBundleJsonLoader: () -> String? = { null },
     private val onLocalPlaybackActive: (Boolean) -> Unit = {},
     storageDirPath: String? = null,
+    private val syncMessages: com.dialbird.app.data.ingest.SyncMessageResolver? = null,
+    private val reminderDelegate: AppleReminderDelegate? = null,
 ) : StorePlatformHost {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val baseDir: String = storageDirPath?.trim()?.takeIf { it.isNotEmpty() }
@@ -1050,6 +1083,18 @@ class AppleStorePlatformHost(
         db = db,
         secretProvider = secretProvider,
         httpClient = httpClient,
+        messageResolver = syncMessages,
+        userPrefs = prefs,
+        replaceReminderAlarms = { changes ->
+            reminderDelegate?.let { delegate ->
+                changes.keys.forEach(delegate::cancel)
+                changes.values.filterNot { it.fired }.forEach { row ->
+                    delegate.submit(row, false, object : AppleReminderCompletion {
+                        override fun complete(accepted: Boolean) = Unit
+                    })
+                }
+            }
+        },
         guideHealthStore = GuideHealthStore(storagePath = "$baseDir/${GuideHealthStore.FILE_NAME}".toPath()),
     )
 
@@ -1081,7 +1126,7 @@ class AppleStorePlatformHost(
         if (!defaults.boolForKey(LEGACY_SAVED_STATE_PURGED_KEY)) {
             for (rawKey in defaults.dictionaryRepresentation().keys) {
                 val k = rawKey as? String ?: continue
-                if (k.startsWith("saved_state_") || k.startsWith("saved_state_list_")) {
+                if (k.startsWith("dialbird.saved_state_") || k.startsWith("saved_state_")) {
                     defaults.removeObjectForKey(k)
                 }
             }
@@ -1568,7 +1613,7 @@ class AppleStorePlatformHost(
     }
 
     private companion object {
-        const val LEGACY_SAVED_STATE_PURGED_KEY = "dialbird_migration.legacy_saved_state_purged_v1"
+        const val LEGACY_SAVED_STATE_PURGED_KEY = "dialbird_migration.legacy_saved_state_purged_v2"
         const val MAX_STARTUP_CACHE_BYTES = 4L * 1024L * 1024L
         const val MAX_LRU_ENTRIES = 500
         const val MAX_VERIFIED_DISK_BYTES = 128L * 1024L
@@ -1720,6 +1765,8 @@ class DialbirdAppleContainer(
     val db: DialbirdDatabase = DialbirdDatabase.buildAppleDatabase(dbPath = dbPath)
     val localeHost: LocaleHost = AppleLocaleHost(prefs = prefs, onLocaleChanged = onLocaleChanged)
     private val appleStorePlatform = AppleStorePlatformHost(
+        syncMessages = strings as? com.dialbird.app.data.ingest.SyncMessageResolver,
+        reminderDelegate = reminderDelegate,
         prefs = prefs,
         isTvDeviceFlag = isTvDevice,
         appVersion = appVersion,
@@ -1739,6 +1786,7 @@ class DialbirdAppleContainer(
     )
     private val parentalControls: ParentalControls = ParentalControls(
         prefs = parentalPrefs,
+        messageResolver = strings as? ParentalControlsMessageResolver ?: DefaultParentalMessageResolver,
         elapsed = appleStorePlatform::elapsedRealtimeMs,
         bootCount = appleStorePlatform::bootCount,
     )

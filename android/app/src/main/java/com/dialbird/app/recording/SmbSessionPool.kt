@@ -311,8 +311,8 @@ class SmbSessionPool(
                 toClose.add(lease.session)
             } else {
                 collectExpiredLocked(clockMs(), toClose)
-                val deque = idleByRoute.getOrPut(lease.routeKey) { ArrayDeque() }
-                while (deque.size >= maxIdlePerRoute) {
+                val deque = idleByRoute[lease.routeKey]
+                while (deque != null && deque.size >= maxIdlePerRoute) {
                     toClose.add(deque.removeFirst().session)
                     totalIdleCount--
                 }
@@ -320,7 +320,7 @@ class SmbSessionPool(
                     val eldest = evictOldestIdleLocked() ?: break
                     toClose.add(eldest)
                 }
-                deque.addLast(
+                idleByRoute.getOrPut(lease.routeKey) { ArrayDeque() }.addLast(
                     IdleEntry(
                         routeKey = lease.routeKey,
                         session = lease.session,

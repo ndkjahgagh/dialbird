@@ -526,7 +526,8 @@ class IptvVodControllerTest {
         val fromSelected = MainUiState(
             iptvVod = IptvVodUiState(categories = listOf(VodCategory("c7", "Sel", VodKind.MOVIE)), selectedCategoryId = "c7"),
         )
-        assertEquals("Sel", e.vod.resolveVodCategoryName(item(categoryId = "zz"), fromSelected))
+        assertEquals("", e.vod.resolveVodCategoryName(item(categoryId = "zz"), fromSelected))
+        assertEquals("Sel", e.vod.resolveVodCategoryName(item(categoryId = ""), fromSelected))
         val mixedCategories = fromSelected.iptvVod.copy(
             selectedSourceId = "s1",
             categories = fromSelected.iptvVod.categories + VodCategory("c1", "Restricted", VodKind.MOVIE),

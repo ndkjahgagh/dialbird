@@ -23,6 +23,29 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class RecordingSchedulerAndStorageTest {
+    @Test
+    fun deniedExactAccessArmsBothFutureStartsWithoutReplacingEither() {
+        val scheduled = mutableMapOf<String, Long>()
+        val future = mapOf("first" to 600_000L, "second" to 1_200_000L)
+        repeat(2) {
+            for ((id, start) in future) {
+                RecordingScheduler.rearmWithFallback(
+                    hasExactAccess = { false },
+                    exact = { error("Exact alarm unavailable") },
+                    inexact = { scheduled[id] = start },
+                )
+            }
+            assertEquals(future, scheduled)
+        }
+        var hasAccess = true
+        var retried = false
+        RecordingScheduler.rearmWithFallback(
+            hasExactAccess = { hasAccess },
+            exact = { hasAccess = false; throw SecurityException("revoked") },
+            inexact = { retried = true },
+        )
+        assertTrue(retried)
+    }
 
     // -------------------------------------------------------------------------
     // PL-P1-10: Synchronized readPendingNasManifestRemovals & bounded receiver

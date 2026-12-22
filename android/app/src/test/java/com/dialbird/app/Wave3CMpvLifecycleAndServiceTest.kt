@@ -507,14 +507,13 @@ class Wave3CMpvLifecycleAndServiceTest {
         exporter.ensureCaBundlePem()
         assertEquals(1, exporter.exportAttempts)
 
-        // Case B: Missing/empty APEX dir falls back to system cacerts (DER) + KeyStore merge (deduplicated)
+        // Case B: An available store takes precedence over raw system files, which may contain disabled anchors.
         val emptyApex = tempFolder.newFolder("empty_apex")
         val fallbackSystem = tempFolder.newFolder("fallback_system")
         File(fallbackSystem, "sys_der.0").writeBytes(sampleCerts[1].encoded)
         val memKeyStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
             load(null, null)
-            setCertificateEntry("dup_sys", sampleCerts[1])
-            setCertificateEntry("ks_extra", sampleCerts[0])
+            setCertificateEntry("system:enabled", sampleCerts[0])
         }
         val fallbackOut = File(tempFolder.newFolder("out_fallback"), "cacerts.pem")
         val fallbackExporter = AndroidCaBundleExporter(
@@ -525,9 +524,9 @@ class Wave3CMpvLifecycleAndServiceTest {
         )
         val fbRes = fallbackExporter.ensureCaBundlePem() as AndroidCaBundleExporter.CaBundleResult.Success
         assertFalse(fbRes.usedApexConscrypt)
-        assertTrue(fbRes.usedSystemFallback)
+        assertFalse(fbRes.usedSystemFallback)
         assertTrue(fbRes.usedAndroidCaStore)
-        assertEquals(2, fbRes.certificateCount)
+        assertEquals(1, fbRes.certificateCount)
 
         // Case C: Fail closed when all CA sources are empty/unreadable
         val emptySys = tempFolder.newFolder("empty_sys")

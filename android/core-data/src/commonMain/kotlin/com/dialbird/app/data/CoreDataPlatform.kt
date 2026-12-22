@@ -80,3 +80,5 @@ internal class SynchronizedHashMap<K, V> {
         synchronized(lock) { map.clear() }
     }
 }
+
+internal expect val appleHlsTranscoding: Boolean

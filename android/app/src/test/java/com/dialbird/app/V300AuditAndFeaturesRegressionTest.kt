@@ -280,13 +280,11 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals(403, handler.handleProbe("""{"channelIds":["c1"]}""").first)
         assertEquals(403, handler.handleCancelProbe().first)
 
-        // Unlocked: catalog JSON has no passwords/tokens/stream URLs
+        // The store integration test verifies catalog sanitization against seeded URLs.
         restricted = false
         val (catStatus, catBody) = handler.handleGetCatalog()
         assertEquals(200, catStatus)
         assertTrue(catBody.contains("ESPN HD"))
-        assertFalse(catBody.contains("http://"))
-        assertFalse(catBody.contains("password"))
 
         val (chStatus, _) = handler.handlePatchChannels(
             """{"patches":[{"channelId":"c1","customTitle":"ESPN 4K","hidden":true}]}"""
@@ -373,14 +371,14 @@ class V300AuditAndFeaturesRegressionTest {
         val srcB = PlaylistSourceEntity("srcB", "Source B", "M3U_PLAYLIST", enabled = true, classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name, priority = 20)
         val target = testChannel("ch_main", sourceId = "srcA", title = "US| ESPN 4K", canonicalKey = "espn")
         val deadPeer = testChannel("ch_dead", sourceId = "srcB", title = "ESPN FHD", canonicalKey = "espn")
-        val copyHealthy = testChannel("ch_copy", sourceId = "srcB", title = "UK: ESPN (Backup 1)", canonicalKey = "")
+        val copyHealthy = testChannel("ch_copy", sourceId = "srcB", title = "US: ESPN (Backup 1)", canonicalKey = "")
         val copy4kVerified = testChannel("ch_copy_4k", sourceId = "srcB", title = "ESPN HEVC", canonicalKey = "")
         val verifiedMap = mapOf(
             "ch_copy_4k" to VerifiedStreamStats(3840, 2160, 60, "HDR10", "ESPN HEVC".hashCode(), 10_000L),
         )
         val ranked = SmartChannelMapper.selectFailoverPeers(
             target = target,
-            candidates = listOf(deadPeer, copyHealthy, copy4kVerified),
+            candidates = listOf(deadPeer, copyHealthy, copy4kVerified, testChannel("cross_country", sourceId = "srcB", title = "UK: ESPN (Backup 1)", canonicalKey = "")),
             sourcesById = mapOf("srcA" to srcA, "srcB" to srcB),
             limit = 4,
             healthTiers = mapOf("ch_dead" to (2 to 3)),
@@ -388,6 +386,7 @@ class V300AuditAndFeaturesRegressionTest {
         )
         assertEquals("ch_copy_4k", ranked.first().channelId)
         assertTrue(ranked.any { it.channelId == "ch_copy" })
+        assertFalse(ranked.any { it.channelId == "cross_country" })
     }
 
     @Test

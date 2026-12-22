@@ -54,11 +54,12 @@ class PureXzAndJsonParityJvmTest {
         }
 
         // Also verify incompressible random-like payload triggering LZMA2 uncompressed chunks
-        val uncompressible = ByteArray(90_000) { idx -> ((idx * 131 + 17) xor (idx ushr 3)).toByte() }
+        val uncompressible = kotlin.random.Random(48291).nextBytes(90_000)
         val out2 = ByteArrayOutputStream()
         XZOutputStream(out2, LZMA2Options(1), XZ.CHECK_CRC64).use { xz ->
             xz.write(uncompressible)
         }
+        assertTrue(out2.size() >= uncompressible.size)
         val dec2 = PureXzSource(Buffer().write(out2.toByteArray())).buffer().use { it.readByteArray() }
         assertTrue(uncompressible.contentEquals(dec2))
     }

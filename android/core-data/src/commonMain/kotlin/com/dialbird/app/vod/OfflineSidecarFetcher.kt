@@ -471,6 +471,7 @@ internal object OfflineSidecarFetcher {
         posterSourceUrl: String? = null,
         trustedOriginUrl: String? = null,
         remainingQuotaBytes: Long = Long.MAX_VALUE,
+        onFileCreated: (Path) -> Unit = {},
     ): Pair<String, String> {
         val normalizedDir = downloadsDir.normalized()
         // Never promote posterSourceUrl to effectiveTrustedOrigin when trustedOriginUrl is absent.
@@ -507,6 +508,7 @@ internal object OfflineSidecarFetcher {
                 val ext = subtitleExtensionForCodec(sub.codec)
                 val suffix = if (sub.streamId > 0L) "sub_${sub.streamId}" else "sub_${sub.codec.ifBlank { "track" }}_$idx"
                 val subTarget = resolveSafeSiblingPath(normalizedDir, downloadId, suffix, ext)
+                val newSub = !fileSystem.exists(subTarget)
                 val writtenBytes = downloadBoundedSiblingFile(
                     url = safeSubUrl,
                     targetPath = subTarget,
@@ -518,6 +520,7 @@ internal object OfflineSidecarFetcher {
                     allowPrivateLan = isLan && isSameTrustedOrigin,
                 )
                 if (writtenBytes > 0L) {
+                    if (newSub) onFileCreated(subTarget)
                     if (remainingBudget != Long.MAX_VALUE) {
                         remainingBudget = (remainingBudget - writtenBytes).coerceAtLeast(0L)
                     }
@@ -558,6 +561,7 @@ internal object OfflineSidecarFetcher {
                     stripAuthFromUrl(candidatePoster)
                 }
                 val posterTarget = resolveSafeSiblingPath(normalizedDir, downloadId, "poster", "jpg")
+                val newPoster = !fileSystem.exists(posterTarget)
                 val writtenPoster = downloadBoundedSiblingFile(
                     url = safePosterUrl,
                     targetPath = posterTarget,
@@ -569,6 +573,7 @@ internal object OfflineSidecarFetcher {
                     allowPrivateLan = isLan && isSameTrustedOrigin,
                 )
                 if (writtenPoster > 0L) {
+                    if (newPoster) onFileCreated(posterTarget)
                     updatedPosterUrl = posterTarget.toString()
                 }
             }
@@ -612,7 +617,7 @@ internal object OfflineSidecarFetcher {
         val partPath = "${targetPath}.part".toPath()
         var promoted = false
         return try {
-            openStreamFn(url, userAgent, headers, allowPrivateLan).use { resp ->
+            openStreamFn(url, userAgent, headers, allowPrivateLan).useCancellableResponse use@{ resp ->
                 if (resp.code !in 200..299) return@use -1L
                 if (resp.contentLength > maxBytes) return@use -1L
                 val ct = resp.contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()

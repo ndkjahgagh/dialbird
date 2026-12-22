@@ -1,8 +1,7 @@
-package com.dialbird.app.windows.desktop.player
+package com.dialbird.app.data.net
 
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.detectDesktopOs
-import com.dialbird.app.data.net.DesktopSystemTrust
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -36,7 +35,7 @@ import javax.net.ssl.X509TrustManager
  * (`checkValidity`), and macOS Deny / Never Trust trust-settings exclusions across all OSes, and
  * fails CLOSED on export or validation errors rather than disabling `tls-verify`.
  */
-internal object DesktopCaBundleExporter {
+object DesktopCaBundleExporter {
     private const val MAX_PEM_BYTES = 16 * 1024 * 1024
     private const val MAX_SINGLE_CERT_FILE_BYTES = 256_000L
     private const val MAX_DIR_CERT_FILES = 512
@@ -82,10 +81,10 @@ internal object DesktopCaBundleExporter {
     private val validatedBundleCache = ConcurrentHashMap<String, CachedValidatedBundle>()
     private val exportedBundleCache = ConcurrentHashMap<ExportCacheKey, CachedExportResult>()
 
-    internal val validationParseCountForTest = AtomicInteger(0)
-    internal val exportCountForTest = AtomicInteger(0)
+    val validationParseCountForTest = AtomicInteger(0)
+    val exportCountForTest = AtomicInteger(0)
 
-    internal fun clearCachesForTest() {
+    fun clearCachesForTest() {
         validatedBundleCache.clear()
         exportedBundleCache.clear()
         validationParseCountForTest.set(0)
@@ -98,7 +97,7 @@ internal object DesktopCaBundleExporter {
         val sha256Fingerprint: String,
     )
 
-    internal data class MacOsTrustPolicy(
+    data class MacOsTrustPolicy(
         val deniedSubjectNames: Set<String> = emptySet(),
         val deniedFingerprints: Set<String> = emptySet(),
         val explicitSslTrustedSubjectNames: Set<String> = emptySet(),
@@ -241,7 +240,7 @@ internal object DesktopCaBundleExporter {
         )
     }
 
-    internal fun exportCaBundlePem(
+    fun exportCaBundlePem(
         targetFile: File,
         os: DesktopOs = detectDesktopOs(),
         trustManagerCertsProvider: () -> List<X509Certificate> = ::loadDefaultTrustManagerCerts,
@@ -303,7 +302,7 @@ internal object DesktopCaBundleExporter {
         )
     }
 
-    internal fun validatePemBundleFile(file: File): List<X509Certificate> {
+    fun validatePemBundleFile(file: File): List<X509Certificate> {
         if (!file.isFile) {
             throw IllegalStateException("CA PEM bundle does not exist: $file")
         }
@@ -327,7 +326,7 @@ internal object DesktopCaBundleExporter {
         return parsed
     }
 
-    internal fun parseAndValidatePurePem(pemText: String): List<X509Certificate> {
+    fun parseAndValidatePurePem(pemText: String): List<X509Certificate> {
         if (pemText.isBlank()) {
             throw IllegalStateException("CA PEM bundle is empty")
         }
@@ -370,7 +369,7 @@ internal object DesktopCaBundleExporter {
         return certs
     }
 
-    internal fun formatPurePemBundle(certs: List<X509Certificate>): String {
+    fun formatPurePemBundle(certs: List<X509Certificate>): String {
         val encoder = Base64.getMimeEncoder(64, "\n".toByteArray(StandardCharsets.US_ASCII))
         return buildString(certs.size * 1500) {
             for (cert in certs) {
@@ -388,7 +387,7 @@ internal object DesktopCaBundleExporter {
      * - Must pass `checkValidity(now)` (excludes expired and not-yet-valid certificates).
      * - Must not match any explicitly denied fingerprint or subject label (macOS Deny / Never Trust).
      */
-    internal fun filterAndDeduplicateCaCertificates(
+    fun filterAndDeduplicateCaCertificates(
         certs: List<X509Certificate>,
         now: Date = Date(),
         deniedFingerprints: Set<String> = emptySet(),
@@ -458,7 +457,7 @@ internal object DesktopCaBundleExporter {
      * `kSecTrustSettingsResultTrustAsRoot`, or unrestricted `Number of trust settings : 0` without
      * a single-host `Policy String`) are placed in the explicit SSL trust set.
      */
-    internal fun parseMacOsTrustSettings(
+    fun parseMacOsTrustSettings(
         userDump: String?,
         adminDump: String?,
     ): MacOsTrustPolicy {
@@ -482,8 +481,8 @@ internal object DesktopCaBundleExporter {
             fun finalizeSetting() {
                 if (!inSetting) return
                 val policyAllowed = settingPolicyOid == null || isSslOrBasicX509Policy(settingPolicyOid!!)
-                val res = settingResult
-                if (policyAllowed && res != null) {
+                val res = settingResult ?: "kSecTrustSettingsResultTrustRoot"
+                if (policyAllowed) {
                     if (isMacDenyTrustResult(res)) {
                         certHasDeny = true
                     } else if (settingPolicyString.isNullOrBlank() && isMacTrustRootResult(res)) {
@@ -555,7 +554,7 @@ internal object DesktopCaBundleExporter {
                     inSetting && key == "policy string" -> {
                         settingPolicyString = value
                     }
-                    inSetting && (key == "trust settings result" || key == "result") -> {
+                    inSetting && (key == "trust settings result" || key == "result" || key == "result type") -> {
                         settingResult = value
                     }
                 }
@@ -586,7 +585,7 @@ internal object DesktopCaBundleExporter {
      * - All surviving certificates pass [filterAndDeduplicateCaCertificates] (`basicConstraints >= 0`
      *   and `checkValidity(now)`).
      */
-    internal fun filterMacOsKeychainCertificates(
+    fun filterMacOsKeychainCertificates(
         systemRootCerts: List<X509Certificate>,
         systemKeychainCerts: List<X509Certificate>,
         trustPolicy: MacOsTrustPolicy,
@@ -699,7 +698,7 @@ internal object DesktopCaBundleExporter {
 
     private fun loadDefaultLinuxCaCerts(): List<X509Certificate> = loadLinuxCaCerts()
 
-    internal fun loadLinuxCaCerts(
+    fun loadLinuxCaCerts(
         sslCertFileEnv: String? = System.getenv("SSL_CERT_FILE"),
         sslCertDirEnv: String? = System.getenv("SSL_CERT_DIR"),
         distroBundlePaths: List<String> = DEFAULT_LINUX_BUNDLE_PATHS,

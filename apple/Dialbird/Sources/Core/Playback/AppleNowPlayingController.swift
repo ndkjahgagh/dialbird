@@ -31,17 +31,16 @@ extension ApplePlaybackEngine {
             return
         }
         handlesLock.lock()
-        let primary = handles[0]
+        let current = handles
         handlesLock.unlock()
         switch type {
         case .began:
             audioSessionLock.lock()
             audioSessionActive = false
             audioSessionLock.unlock()
-            let wasPlaying = slotState(slotId: 0)?.isPlaying ?? false
-            wasPlayingBeforeAudioInterruption = wasPlaying
-            if wasPlaying {
-                primary?.pause()
+            for (id, handle) in current where slotState(slotId: id)?.playWhenReady == true {
+                interruptedSlots[id] = (handle, handle.currentOpenGeneration())
+                handle.pause()
             }
         case .ended:
             let shouldResume: Bool
@@ -50,11 +49,13 @@ extension ApplePlaybackEngine {
             } else {
                 shouldResume = false
             }
-            let resume = wasPlayingBeforeAudioInterruption && shouldResume
-            wasPlayingBeforeAudioInterruption = false
-            if resume {
+            let resume = interruptedSlots
+            interruptedSlots.removeAll()
+            if shouldResume && !resume.isEmpty {
                 activateAudioSessionIfNeeded()
-                primary?.play()
+                for (id, entry) in resume where current[id] === entry.handle && entry.handle.isCurrentGeneration(entry.generation) {
+                    entry.handle.play()
+                }
             }
         @unknown default:
             break
@@ -71,6 +72,7 @@ extension ApplePlaybackEngine {
 
         if reason == .oldDeviceUnavailable {
             // Pause playback when headphones / AirPods / Bluetooth audio disconnect (Apple HIG).
+            interruptedSlots.removeAll()
             allHandles.forEach { $0.pause() }
         }
 
@@ -202,7 +204,7 @@ extension ApplePlayerSlotHandle {
             cc.togglePlayPauseCommand.isEnabled = true
             let toggleTarget = cc.togglePlayPauseCommand.addTarget { [weak self] _ in
                 guard let self else { return .commandFailed }
-                let currentlyPlaying = self.engine?.slotState(slotId: self.slotId)?.isPlaying ?? false
+                let currentlyPlaying = self.engine?.slotState(slotId: self.slotId)?.playWhenReady ?? false
                 self.engine?.notifyExternalPlaybackCommand(slotId: self.slotId, wantPlay: !currentlyPlaying)
                 if currentlyPlaying { self.pause() } else { self.play() }
                 return .success

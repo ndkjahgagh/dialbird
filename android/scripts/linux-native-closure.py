@@ -243,14 +243,54 @@ def deb_depends_value() -> str:
     return ",".join(sorted([*HOST_ABI_PACKAGES, *ADDITIONAL_DEB_DEPENDENCIES]))
 
 
+def required_abi_versions(root: Path) -> dict[str, str]:
+    """Collect requirements, ignoring versions merely defined by a bundled ELF."""
+    maxima = {}
+    for candidate in root.rglob("*"):
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        with candidate.open("rb") as src:
+            if src.read(4) != b"\x7fELF":
+                continue
+        result = subprocess.run(
+            ["readelf", "--wide", "--version-info", str(candidate)], check=True,
+            capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"}, timeout=30,
+        )
+        needs = False
+        for line in result.stdout.splitlines():
+            if line.startswith("Version "):
+                needs = line.startswith("Version needs section")
+            if needs and (match := re.search(r"\bName:\s+(GLIBCXX|GLIBC)_([0-9]+(?:\.[0-9]+)+)\b", line)):
+                family, version = match.groups()
+                maxima[family] = max(maxima.get(family, ()), tuple(map(int, version.split("."))))
+    return {name: ".".join(map(str, version)) for name, version in maxima.items()}
+
+
+def deb_versioned_dependencies(versions: dict[str, str]) -> str:
+    dependencies = {name: name for name in [*HOST_ABI_PACKAGES, *ADDITIONAL_DEB_DEPENDENCIES]}
+    if "GLIBC" in versions:
+        dependencies["libc6"] = f"libc6 (>= {versions['GLIBC']})"
+    if "GLIBCXX" in versions:
+        # GLIBCXX_3.4.* versions are symbol names, not libstdc++6 package versions.
+        symbols = subprocess.check_output(
+            ["dpkg-query", "--control-show", "libstdc++6", "symbols"], text=True, timeout=15,
+        )
+        marker = f"GLIBCXX_{versions['GLIBCXX']}"
+        entry = re.search(rf"^\s*{re.escape(marker)}@{re.escape(marker)}\s+(\S+)", symbols, re.MULTILINE)
+        if not entry:
+            raise ValueError(f"Unable to establish libstdc++6 package version for {marker}")
+        dependencies["libstdc++6"] = f"libstdc++6 (>= {entry.group(1)})"
+    return ", ".join(dependencies[name] for name in sorted(dependencies))
+
+
 def normalize_deb_dependencies(deb_path: Path) -> None:
     """Replace jpackage's builder-specific transitive ldd Depends (e.g. libflac8/libpcre3)
     with the portable HOST_ABI_PACKAGES + ADDITIONAL_DEB_DEPENDENCIES set."""
     deb_path = deb_path.resolve(strict=True)
-    clean_depends = ", ".join(sorted([*HOST_ABI_PACKAGES, *ADDITIONAL_DEB_DEPENDENCIES]))
     with tempfile.TemporaryDirectory(prefix="dialbird-deb-norm-") as tmp:
         unpack_dir = Path(tmp) / "pkg"
         subprocess.run(["dpkg-deb", "-R", str(deb_path), str(unpack_dir)], check=True, timeout=120)
+        clean_depends = deb_versioned_dependencies(required_abi_versions(unpack_dir))
         control_path = unpack_dir / "DEBIAN" / "control"
         lines = control_path.read_text(encoding="utf-8").splitlines()
         replaced = False
@@ -287,11 +327,16 @@ def platform_machine() -> str:
     return os.uname().machine if hasattr(os, "uname") else "x86_64"
 
 
-def rpm_requires_list(arch=None) -> list[str]:
+def rpm_requires_list(arch=None, versions=None) -> list[str]:
     sonames = {RPM_SONAME_BY_PACKAGE[package] for package in HOST_ABI_PACKAGES}
     sonames.update(RPM_SONAME_BY_PACKAGE[package] for package in ADDITIONAL_DEB_DEPENDENCIES
                    if package in RPM_SONAME_BY_PACKAGE)
-    return sorted(rpm_capability(soname, arch) for soname in sonames) + sorted(ADDITIONAL_RPM_PACKAGES)
+    requires = [rpm_capability(soname, arch) for soname in sonames]
+    suffix = "(64bit)" if (arch or platform_machine()).lower() in RPM_64BIT_ARCHES else ""
+    for family, version in (versions or {}).items():
+        soname = {"GLIBC": "libc.so.6", "GLIBCXX": "libstdc++.so.6"}[family]
+        requires.append(f"{soname}({family}_{version}){suffix}")
+    return sorted(requires) + sorted(ADDITIONAL_RPM_PACKAGES)
 
 
 def rpm_requires_value(arch=None) -> str:
@@ -435,7 +480,8 @@ def normalize_rpm_dependencies(rpm_path: Path) -> None:
                 raise ValueError(f"rpm2cpio failed for {rpm_path}")
         spec_path = tmp_path / "normalized.spec"
         spec_path.write_text(
-            build_rpm_spec(header, description, prefixes, provides, rpm_requires_list(arch), scriptlets, files, staging),
+            build_rpm_spec(header, description, prefixes, provides, rpm_requires_list(arch, required_abi_versions(staging)),
+                           scriptlets, files, staging),
             encoding="utf-8",
         )
         out_dir = tmp_path / "out"
@@ -458,6 +504,7 @@ def main():
     options.add_argument("--normalize-deb", type=Path, metavar="DEB")
     options.add_argument("--rpm-requires", action="store_true")
     options.add_argument("--normalize-rpm", type=Path, metavar="RPM")
+    parser.add_argument("--payload", type=Path, help="Include versioned RPM capabilities for this ELF tree")
     parser.add_argument("--bundled-only", action="store_true")
     parser.add_argument("--deb-package", type=Path, metavar="DEB")
     parser.add_argument("--rpm-package", type=Path, metavar="RPM")
@@ -470,7 +517,10 @@ def main():
         if args.deb_depends:
             print(deb_depends_value())
         elif args.rpm_requires:
-            print(rpm_requires_value())
+            if args.payload is not None and not args.payload.is_dir():
+                raise ValueError(f"Payload directory not found: {args.payload}")
+            versions = required_abi_versions(args.payload) if args.payload is not None else {}
+            print(",".join(rpm_requires_list(versions=versions)))
         elif args.normalize_deb is not None:
             normalize_deb_dependencies(args.normalize_deb)
         elif args.normalize_rpm is not None:

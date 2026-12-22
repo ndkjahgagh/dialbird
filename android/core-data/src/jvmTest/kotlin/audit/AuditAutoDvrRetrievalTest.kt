@@ -10,6 +10,8 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.recording.AutoDvrRuleEvaluator
 import com.dialbird.app.recording.AutoDvrRuleTypes
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.RecordingDetailCodes
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -43,6 +45,32 @@ class AuditAutoDvrRetrievalTest {
                 db.channelDao().insertBatch(channels)
             }
         }
+    }
+
+    @Test
+    fun userStopBlocksReschedulingButTechnicalFailureIsRetryable() {
+        val failed = Recording(
+            channelId = "ch1", sourceId = source.id, channelTitle = "Channel 1", groupKey = "", feedKey = "",
+            title = episode.title, startMs = 100_000L, endMs = 1_200_000L, status = Recording.FAILED,
+        )
+        fun count(code: String) = AutoDvrRuleEvaluator.planNewProgramsToSchedule(
+            listOf(rule("Concert")), listOf(episode), channels, listOf(failed.copy(detailCode = code)), 0L,
+        ).candidates.size
+        assertEquals(1, count(RecordingDetailCodes.STREAM_ERROR))
+        assertEquals(0, count(RecordingDetailCodes.STOPPED_BY_USER))
+    }
+
+    @Test
+    fun followRulesIgnoreDescriptionHitsDuringRetrievalAndPlanning() = runBlocking {
+        val unrelated = episode.copy(title = "News", subtitle = "Concert", description = "Concert")
+        db.epgProgramDao().insertBatch(listOf(unrelated))
+        val keyword = rule("Concert")
+        val follow = keyword.copy(id = "follow_1")
+        assertEquals(1, load(keyword).first.size)
+        assertEquals(0, load(follow).first.size)
+        assertEquals(0, AutoDvrRuleEvaluator.planNewProgramsToSchedule(
+            listOf(follow), listOf(unrelated), channels, emptyList(), 0L,
+        ).candidates.size)
     }
 
     @After

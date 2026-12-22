@@ -705,6 +705,7 @@ data class MainUiState(
     val games: List<GameEventItem> = emptyList(),
     val providerEvents: List<GameEventItem> = emptyList(),
     val scoresStale: Boolean = false,
+    val sportsRefreshing: Boolean = false,
     val hasLoadedScoresOnce: Boolean = false,
     val lastScoresRefreshEpochSec: Double = 0.0,
     val unhealthyChannelIds: Set<String> = emptySet(),
@@ -952,13 +953,24 @@ data class MainUiState(
         }
     }
 
-    /** Precomputed O(1) source IDs that have at least one enabled catch-up-capable channel (P2-04). */
-    val catchupCapableSourceIds: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+    @kotlin.concurrent.Volatile
+    private var cachedCatchupIds: Set<String>? = null
+
+    internal fun inheritCatalogCaches(previous: MainUiState) {
+        if (allEnabledChannels === previous.allEnabledChannels && sources === previous.sources) {
+            cachedCatchupIds = previous.cachedCatchupIds
+        }
+    }
+
+    val catchupCapableSourceIds: Set<String>
+        get() = cachedCatchupIds ?: computeCatchupSourceIds().also { cachedCatchupIds = it }
+
+    private fun computeCatchupSourceIds(): Set<String> {
         val eligibleSourceIds = sources
             .asSequence()
             .filter { it.enabled && it.sourceType != SourceType.STALKER.name }
             .mapTo(HashSet()) { it.id }
-        if (eligibleSourceIds.isEmpty()) {
+        return if (eligibleSourceIds.isEmpty()) {
             emptySet()
         } else {
             buildSet {

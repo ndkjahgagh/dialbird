@@ -162,6 +162,14 @@ function Publish-VerifiedRelease {
 
     $paths = @($Artifacts | Group-Object -Property { $_.Sha256 + [IO.Path]::GetExtension($_.StagePath) } |
         ForEach-Object { $_.Group[0].StagePath })
+    $sourceZips = @($paths | Where-Object { $_ -like "*-android-lgpl-sources.zip" })
+    if ($sourceZips.Count) {
+        if ($sourceZips.Count -ne 1) { throw "Expected one Android LGPL source archive" }
+        $paths = @($paths | Where-Object { $_ -notin $sourceZips })
+        $sourceVerifier = Join-Path $PSScriptRoot "android_lgpl_sources.py"
+        $sourceResult = Invoke-ReleaseNativeCommand -FilePath $PythonExe -ArgumentList (@("-B", $sourceVerifier) + $sourceZips + $paths)
+        if ($sourceResult.ExitCode -ne 0) { throw "Release source verification failed. $($sourceResult.Output)" }
+    }
     Test-ReleaseArchiveMedia -Packages $paths
     $verifierResult = Invoke-ReleaseNativeCommand -FilePath $PythonExe -ArgumentList (@("-B", $script:ReleaseMediaVerifier) + $paths)
     if ($verifierResult.ExitCode -ne 0) {

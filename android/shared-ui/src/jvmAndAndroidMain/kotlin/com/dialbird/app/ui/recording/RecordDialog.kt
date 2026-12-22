@@ -72,6 +72,7 @@ import java.util.TimeZone
 internal sealed interface RecordWindowResult {
     data class Valid(val startMs: Long, val endMs: Long) : RecordWindowResult
     data object ErrFutureTime : RecordWindowResult
+    data object ErrProgrammeEnded : RecordWindowResult
     data object ErrDurationRange : RecordWindowResult
 }
 
@@ -91,7 +92,7 @@ internal fun validateRecordWindow(
     }
     val endMs = if (fromGuide) {
         val guideEndMs = (guideEndSec ?: 0L) * 1000L
-        if (guideEndMs <= startMs) return RecordWindowResult.ErrDurationRange
+        if (guideEndMs <= startMs) return RecordWindowResult.ErrProgrammeEnded
         guideEndMs
     } else {
         val count = durationMinutesText.toIntOrNull()?.takeIf { it in 1..720 }
@@ -233,6 +234,7 @@ fun RecordDialog(
     val firstStepperFocus = remember { FocusRequester() }
     val alarmSettingsFallback = stringResource(Res.string.recordings_alarm_settings_fallback)
     val errFutureTime = stringResource(Res.string.recordings_err_future_time)
+    val errProgrammeEnded = stringResource(Res.string.recordings_programme_ended)
     val errDurationRange = stringResource(Res.string.recordings_err_duration_range)
     val errRecordFailed = stringResource(Res.string.common_error_prefix, stringResource(Res.string.recordings_status_failed))
     val grantExactAlarm = rememberPlatformExactAlarmSettingsLauncher(
@@ -306,6 +308,10 @@ fun RecordDialog(
                             error = errFutureTime
                             return@DialbirdActionPill
                         }
+                        RecordWindowResult.ErrProgrammeEnded -> {
+                            error = errProgrammeEnded
+                            return@DialbirdActionPill
+                        }
                         RecordWindowResult.ErrDurationRange -> {
                             error = errDurationRange
                             return@DialbirdActionPill
@@ -369,7 +375,8 @@ fun RecordDialog(
                         }
                         return@DialbirdActionPill
                     }
-                    if (!targetingServer && ms <= now && !confirmPreemption && viewModel.recordingWillInterruptViewing(channel)) {
+                    val localStart = if (timed || fromGuide) maxOf(now, ms - prePaddingMin * 60_000L) else ms
+                    if (!targetingServer && localStart <= now && !confirmPreemption && viewModel.recordingWillInterruptViewing(channel)) {
                         confirmPreemption = true
                         return@DialbirdActionPill
                     }

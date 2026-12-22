@@ -56,12 +56,13 @@ internal object TvPosterCache {
     private val posterSecretLock = Any()
     private val posterDiskLock = Any()
 
-    internal val blockHttpsToHttpDowngradeEnabled: Boolean = true
+    private val posterHttpClient by lazy { buildPosterClient() }
 
-    private val posterHttpClient by lazy {
-        IptvHttpClient.createGuardedClient(
+    internal fun buildPosterClient(dns: okhttp3.Dns = okhttp3.Dns.SYSTEM): okhttp3.OkHttpClient {
+        return IptvHttpClient.createGuardedClient(
+            upstreamDns = dns,
             defaultAllowPrivateLan = false,
-            blockHttpsToHttpDowngrade = blockHttpsToHttpDowngradeEnabled,
+            blockHttpsToHttpDowngrade = true,
         ).newBuilder()
             .addNetworkInterceptor { chain ->
                 val req = chain.request()

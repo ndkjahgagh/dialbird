@@ -131,7 +131,12 @@ internal object DesktopOsDarkModeMonitor {
             val res = commandRunner(cmd, timeoutMs)
             val parsed = if (res != null && res.exitCode == 0) parse(res.stdout) else null
             if (useBackoff) {
-                if (parsed != null) {
+                val noPreference = res != null && res.exitCode == 0 && when (cmd) {
+                    XDG_PORTAL_COLOR_SCHEME_CMD -> Regex("""(?:uint32\s+)?(\d+)""").find(res.stdout)?.groupValues?.get(1) == "0"
+                    GSETTINGS_COLOR_SCHEME_CMD -> res.stdout.trim().trim('\'', '"').equals("default", true)
+                    else -> false
+                }
+                if (parsed != null || noPreference) {
                     linuxProbeBackoffUntilMs.remove(cmd)
                 } else {
                     linuxProbeBackoffUntilMs[cmd] = nowMs + LINUX_UNSUPPORTED_BACKOFF_MS

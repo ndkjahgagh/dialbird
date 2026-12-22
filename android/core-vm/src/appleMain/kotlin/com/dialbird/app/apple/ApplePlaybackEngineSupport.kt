@@ -1,11 +1,21 @@
 package com.dialbird.app.apple
 
 import com.dialbird.app.GuideSearchTime
+import com.dialbird.app.MainUiState
+import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.ingest.SyncMessageResolver
+import com.dialbird.app.data.ingest.SyncStringKey
+import com.dialbird.app.player.MpvTrackList
+import com.dialbird.app.player.api.ExternalSubtitleConfig
 import com.dialbird.app.SavedGuideSearch
 import com.dialbird.app.data.config.QrMatrix
+import com.dialbird.app.data.config.ParentalControlsMessageResolver
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.ingest.DispatcharrUrls
+import com.dialbird.app.data.ingest.HdHomeRunClient
+import com.dialbird.app.data.ingest.StalkerPortal
 import com.dialbird.app.data.config.TmdbConfig
 import com.dialbird.app.data.config.UserSyncBackend
 import com.dialbird.app.data.config.UserSyncConfig
@@ -50,13 +60,58 @@ import kotlinx.coroutines.withContext
  * since Kotlin/Native maps `vararg` to `KotlinArray<Any?>` whereas `List<Any>` bridges to `[Any]`.
  */
 interface AppleStringsDelegate {
+    fun syncText(resource: String, count: Int, fallback: String, args: List<Any>): String
     fun str(key: VmStringKey, args: List<Any>): String
     fun quantity(key: VmPluralKey, count: Int, args: List<Any>): String
 }
 
 /** Wraps an [AppleStringsDelegate] into a [Strings] implementation consumable by [DialbirdAppleContainer]. */
 object AppleStringsBridgeFactory {
-    fun create(delegate: AppleStringsDelegate): Strings = object : Strings {
+    private fun SyncStringKey.resourceKey(): String = when (this) {
+        SyncStringKey.ERR_CREDS_UNAVAILABLE -> "err_sync_creds_unavailable"
+        SyncStringKey.ERR_CREDS_UNLOCK_RETRY -> "err_sync_creds_unlock_retry"
+        SyncStringKey.ERR_DISPATCHARR_URL_INVALID -> "err_sync_dispatcharr_url_invalid"
+        SyncStringKey.ERR_PORTAL_GUIDE_UNAVAILABLE -> "err_sync_portal_guide_unavailable"
+        SyncStringKey.ERR_SOURCE_NOT_FOUND -> "err_sync_source_not_found"
+        SyncStringKey.ERR_LOCAL_DOC_UNAVAILABLE -> "err_sync_local_doc_unavailable"
+        SyncStringKey.ERR_PLAYLIST_DOC_UNAVAILABLE -> "err_sync_playlist_doc_unavailable"
+        SyncStringKey.ERR_EMPTY_PLAYLIST -> "err_sync_empty_playlist"
+        SyncStringKey.ERR_AMBIGUOUS_SAVED_CHANNELS -> "err_sync_ambiguous_saved_channels"
+        SyncStringKey.ERR_INVALID_PLAYLIST -> "err_sync_invalid_playlist"
+        SyncStringKey.ERR_REPLAY_INCOMPLETE -> "err_sync_replay_incomplete"
+        SyncStringKey.ERR_PORTAL_REPLAYS_UNAVAILABLE -> "err_sync_portal_replays_unavailable"
+        SyncStringKey.ERR_PLAYLIST_URL_BLANK -> "err_sync_playlist_url_blank"
+        SyncStringKey.ERR_PLAYLIST_CATALOG_LIMIT -> "err_sync_playlist_catalog_limit"
+        SyncStringKey.ERR_SELECT_DOC_AGAIN -> "err_sync_select_doc_again"
+        SyncStringKey.ERR_NO_LIVE_CHANNELS -> "err_sync_no_live_channels"
+        SyncStringKey.ERR_EMPTY_XMLTV_RESPONSE -> "err_sync_empty_xmltv_response"
+        SyncStringKey.ERR_EMPTY_XMLTV_PRESERVED -> "err_sync_empty_xmltv_preserved"
+        SyncStringKey.ERR_EPG_URL_SAFE -> "err_sync_epg_url_safe"
+        SyncStringKey.ERR_DISPATCHARR_AUTH -> "err_sync_dispatcharr_auth"
+        SyncStringKey.ERR_DISPATCHARR_PROFILE -> "err_sync_dispatcharr_profile"
+        SyncStringKey.ERR_NOT_DISPATCHARR -> "source_dispatcharr_err_not_dispatcharr"
+        SyncStringKey.ERR_PROVIDER_TIMEOUT -> "err_sync_provider_timeout"
+        SyncStringKey.ERR_PROVIDER_CONNECT -> "err_sync_provider_connect"
+        SyncStringKey.ERR_PROVIDER_HOST -> "err_sync_provider_host"
+        SyncStringKey.ERR_PROVIDER_SSL -> "err_sync_provider_ssl"
+        SyncStringKey.ERR_GENERIC_FAILED -> "err_sync_generic_failed"
+        SyncStringKey.PLURAL_READ_ENTRIES_NONE_SHOWN -> "source_read_entries_none_shown"
+        SyncStringKey.PLURAL_INSECURE_LIVE_ENTRIES -> "source_insecure_live_entries"
+    }
+
+    fun create(delegate: AppleStringsDelegate): Strings = object : Strings, SyncMessageResolver, ParentalControlsMessageResolver {
+        override fun alreadyEnabled(): String = str(VmStringKey.PARENTAL_ALREADY_ENABLED)
+        override fun pinDigitRequirement(): String =
+            delegate.syncText("parental_pin_digit_requirement", -1, "PIN", emptyList())
+        override fun tryAgainSeconds(seconds: Int): String =
+            quantity(VmPluralKey.PARENTAL_TRY_AGAIN_SECONDS, seconds, seconds)
+
+        override fun resolveString(key: SyncStringKey, fallback: String, vararg args: Any): String =
+            delegate.syncText(key.resourceKey(), -1, fallback, args.toList())
+
+        override fun resolvePlural(key: SyncStringKey, count: Int, fallback: String, vararg args: Any): String =
+            delegate.syncText(key.resourceKey(), count, fallback, args.toList())
+
         override fun str(key: VmStringKey, vararg args: Any): String =
             delegate.str(key, args.toList())
 
@@ -415,6 +470,27 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         isDecoderFailure: Boolean,
         isCodecResourceExhausted: Boolean,
         retryAfterHeader: String?,
+    ) = publishSlotError(slotId, errorCode, localizedMessage, httpStatusCode, transportErrorMessage,
+        isBehindLiveWindow, isUnrecognizedFormat, isAudioDecoderError, isDecoderFailure,
+        isCodecResourceExhausted, retryAfterHeader, false)
+
+    fun emitUnsupportedDrm(slotId: Int, message: String) =
+        publishSlotError(slotId, PlaybackErrorCode.UNAVAILABLE, message, null, null,
+            false, false, false, false, false, null, true)
+
+    private fun publishSlotError(
+        slotId: Int,
+        errorCode: PlaybackErrorCode,
+        localizedMessage: String?,
+        httpStatusCode: Int?,
+        transportErrorMessage: String?,
+        isBehindLiveWindow: Boolean,
+        isUnrecognizedFormat: Boolean,
+        isAudioDecoderError: Boolean,
+        isDecoderFailure: Boolean,
+        isCodecResourceExhausted: Boolean,
+        retryAfterHeader: String?,
+        isDrmUnsupported: Boolean,
     ) {
         _slots.update { cur ->
             val prev = cur[slotId] ?: return@update cur
@@ -430,6 +506,7 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
             )
         }
         val event = SlotErrorEvent(
+            isDrmUnsupported = isDrmUnsupported,
             errorCode = errorCode,
             rawErrorCode = httpStatusCode ?: 0,
             localizedMessage = localizedMessage,
@@ -450,6 +527,17 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
  * Ergonomic builders for multi-field KMP entities whose default parameters are not bridged to Swift.
  */
 object AppleModelBuilders {
+    // Validate with the URL parsers used when opening the source.
+    fun validStalkerSource(url: String, mac: String): Boolean =
+        StalkerPortal.validMac(mac) && runCatching { StalkerPortal.endpointsParsed(url) }.isSuccess
+
+    fun hdHomeRunBase(url: String): String? =
+        HdHomeRunClient.normalizeBase(url).takeIf { it.isNotEmpty() && HdHomeRunClient.isValidLanBase(it) }
+
+    fun dispatcharrBase(url: String): String? = DispatcharrUrls.normalizeBaseUrl(url)?.baseUrl
+
+    fun dispatcharrProfileFromUrl(url: String): String = DispatcharrUrls.normalizeBaseUrl(url)?.profileFromPath.orEmpty()
+
     fun makePlaylistSource(
         id: String,
         name: String,
@@ -766,6 +854,15 @@ object AppleModelBuilders {
         isHearingImpaired = isHearingImpaired,
     )
 
+    fun withTrackIdentity(track: MediaTrackOption, external: Boolean, index: Int): MediaTrackOption =
+        track.copy(isExternal = external, streamIndex = index.takeIf { !external && it >= 0 })
+
+    fun withSidecarRoles(tracks: List<MediaTrackOption>, sidecars: List<ExternalSubtitleConfig>): List<MediaTrackOption> =
+        MpvTrackList.attachSidecarRoles(tracks, sidecars)
+
+    fun programsForChannels(state: MainUiState, ids: List<String>): Map<String, List<EpgProgramEntity>> =
+        ids.associateWith { state.epgByChannelId[it].orEmpty() }
+
     fun makeSavedGuideSearch(
         name: String,
         query: String,
@@ -798,11 +895,12 @@ object AppleModelBuilders {
         url: String,
         userAgent: String,
         headers: Map<String, String>,
+        allowPrivateLan: Boolean,
     ): ResolvedPlaybackRequest = ResolvedPlaybackRequest(
         url = url,
         userAgent = userAgent,
         headers = headers,
-        allowPrivateLan = true,
+        allowPrivateLan = allowPrivateLan,
     )
 
     fun makeRecordingPlaybackConfig(

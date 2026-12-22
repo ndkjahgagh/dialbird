@@ -5,6 +5,7 @@ import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.desktop.DesktopOs
+import com.dialbird.app.data.net.DesktopCaBundleExporter
 import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.net.MulticastScope

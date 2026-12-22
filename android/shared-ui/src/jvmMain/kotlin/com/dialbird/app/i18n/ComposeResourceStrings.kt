@@ -313,9 +313,13 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.USER_SYNC_REACHABLE -> Res.string.user_sync_reachable
     VmStringKey.USER_SYNC_UNREACHABLE -> Res.string.user_sync_unreachable
     VmStringKey.USER_SYNC_COUNTS -> Res.string.user_sync_counts
+    VmStringKey.USER_SYNC_RESTART_REQUIRED -> Res.string.user_sync_restart_required
     VmStringKey.TMDB_KEY_SAVED -> Res.string.tmdb_key_saved
     VmStringKey.TMDB_KEY_CLEARED -> Res.string.tmdb_key_cleared
     VmStringKey.VOD_DOWNLOAD_FAILED -> Res.string.vod_download_failed
+    VmStringKey.VOD_DOWNLOAD_WIFI -> Res.string.vod_download_wifi
+    VmStringKey.VOD_DOWNLOAD_QUOTA -> Res.string.vod_download_quota
+    VmStringKey.VOD_DOWNLOAD_STORAGE -> Res.string.vod_download_storage
     VmStringKey.VOD_ERR_LOAD_FAILED -> Res.string.vod_err_load_failed
     VmStringKey.FOLLOWED_PROGRAMME_TOAST -> Res.string.followed_programme_toast
     VmStringKey.SPORTS_STANDINGS_UNAVAILABLE -> Res.string.sports_standings_unavailable
@@ -352,7 +356,20 @@ fun VmPluralKey.toComposeResource(): PluralStringResource = when (this) {
  */
 class ComposeResourceStrings(
     private val languageTagProvider: () -> String = { "" },
-) : Strings {
+) : Strings, com.dialbird.app.data.config.ParentalControlsMessageResolver {
+
+    override fun alreadyEnabled(): String = runBlocking {
+        fetchStringTemplate(environmentOrNullForTag(currentNormalizedTag()), Res.string.parental_already_enabled)
+    }
+
+    override fun pinDigitRequirement(): String = runBlocking {
+        fetchStringTemplate(environmentOrNullForTag(currentNormalizedTag()), Res.string.parental_pin_digit_requirement)
+    }
+
+    override fun tryAgainSeconds(seconds: Int): String {
+        val tag = currentNormalizedTag()
+        return resolvePlural(tag, environmentOrNullForTag(tag), Res.plurals.parental_try_again_seconds, seconds, arrayOf(seconds))
+    }
 
     private val templateCache = ConcurrentHashMap<Pair<String, StringResource>, String>()
     private val pluralTemplateCache = ConcurrentHashMap<Triple<String, PluralStringResource, Int>, String>()

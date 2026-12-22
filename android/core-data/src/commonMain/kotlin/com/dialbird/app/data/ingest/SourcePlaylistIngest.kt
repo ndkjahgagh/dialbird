@@ -49,12 +49,22 @@ internal class PlaylistIngestContext(
     val filterDsl: com.dialbird.app.data.mapping.SourceFilterDsl.CompiledFilter? = null,
     val udpxyBaseUrl: String? = null,
     private val pruneCandidates: MutableSet<String>? = null,
+    val preferenceIds: Set<String> = emptySet(),
+    val protectedIds: Set<String> = emptySet(),
 ) {
+    var remapped = ChannelIdRemapper.Effects()
+    var unresolvedIds = emptySet<String>()
     var sawVisible: Boolean = false
     var rawCount: Int = 0
     var fallbackNotice: String = ""
 
-    fun guardEmptyCatalogOverwrite() {
+    private var parsedBeforeFilter = 0
+
+    fun guardEmptyCatalogOverwrite(parsed: Int = parsedBeforeFilter) {
+        if (parsed > 0 && rawCount == 0 && (allowedGroupKeys.isNotEmpty() || filterDsl != null)) {
+            throw IOException(pluralMsg(SyncStringKey.PLURAL_READ_ENTRIES_NONE_SHOWN, parsed,
+                "Read $parsed live entries. No channels match your selected groups or filter."))
+        }
         // D-H1: Never wipe a previously populated source when provider returns 0 channels.
         if (resolvedPrevSourceCount > 0 && rawCount == 0) {
             throw IOException(msg(SyncStringKey.ERR_INVALID_PLAYLIST, "Invalid playlist. Existing catalog retained."))
@@ -74,6 +84,7 @@ internal class PlaylistIngestContext(
     }
 
     fun mapChannel(candidate: MappedChannelCandidate, m3u: M3uChannelStorage? = null): ChannelEntity? {
+        parsedBeforeFilter++
         if (!acceptsGroup(candidate.rawGroup)) return null
         if (source.sourceType != SourceType.DISPATCHARR.name &&
             filterDsl != null &&
@@ -168,7 +179,7 @@ internal class SourcePlaylistIngest(
     private val msg: (SyncStringKey, String) -> String,
     private val pluralMsg: (SyncStringKey, Int, String) -> String,
     private val persistStreamStorageKeyPreCommit: (sourceId: String, initialKey: String, targetKey: String, keyRotated: Boolean) -> Unit,
-    private val remapChannelIdsLocked: suspend (Map<String, String>) -> Unit,
+    private val remapChannelIdsLocked: suspend (Map<String, String>) -> ChannelIdRemapper.Effects,
     private val retryTransient: suspend (maxRetries: Int, block: suspend () -> Any?) -> Any?,
 ) {
     private fun isLocalPlaylistDocument(url: String): Boolean =
@@ -230,13 +241,13 @@ internal class SourcePlaylistIngest(
                     ctx.guardEmptyCatalogOverwrite()
                     vis = ctx.finishGroups(vis)
                     val xtreamRemap = if (ctx.resolvedPrevSourceCount > 0) {
-                        ChannelIdRemapper.computeRemapByStreamRef(db, source.id, seenIds)
+                        ChannelIdRemapper.computeRemapByStreamRef(db, source.id, seenIds, ctx.preferenceIds)
                     } else {
                         emptyMap()
                     }
                     db.channelDao().commitStagingChannels(stagingId, source.id)
                     db.playlistSourceDao().saveProvisionalCounts(source.id, ctx.rawCount, vis)
-                    remapChannelIdsLocked(xtreamRemap)
+                    ctx.remapped = remapChannelIdsLocked(xtreamRemap)
                     if (!stats.replayRefreshFailed) {
                         db.sportsReplayDao().replaceSourceReplays(source.id, stats.sportsReplays)
                     }
@@ -314,6 +325,7 @@ internal class SourcePlaylistIngest(
         val portal = StalkerPortal(secured, ctx.ua, httpClient).connectAsync()
         val batch = ArrayList<ChannelStagingEntity>(500)
         val epgIds = mutableMapOf<String, String>()
+        val seenGuideIds = HashSet<String>()
         val seen = HashSet<String>()
         var visibleCount = 0
         try {
@@ -322,7 +334,9 @@ internal class SourcePlaylistIngest(
                 SyncRequests.checkActive()
                 val channel = ctx.mapChannel(candidate)
                 if (channel != null && seen.add(channel.channelId)) {
-                    epgIds[candidate.streamRef.removePrefix("stalker:")] = channel.tvgId
+                    if (channel.tvgId.isNotBlank() && seenGuideIds.add(channel.tvgId.lowercase())) {
+                        epgIds[candidate.streamRef.removePrefix("stalker:")] = channel.tvgId
+                    }
                     if (channel.visibility == "visible") {
                         ctx.sawVisible = true
                         visibleCount++
@@ -481,7 +495,7 @@ internal class SourcePlaylistIngest(
         }
 
         suspend fun parseAndCommit(stream: BufferedSource): Pair<M3uStreamStats, Int> {
-            val storage = M3uChannelStorage(db.channelDao().storedIdentities(source.id), storedSecrets)
+            val storage = M3uChannelStorage(db.channelDao().storedIdentities(source.id), storedSecrets, source.id, ctx.protectedIds)
             val batch = ArrayList<ChannelStagingEntity>(500)
             val seenIds = HashSet<String>()
             var visible = 0
@@ -503,6 +517,7 @@ internal class SourcePlaylistIngest(
                     tokenContext,
                     includeSportsReplayVod = source.includeSportsReplayVod,
                     allowPrivateLan = allowLanM3u,
+                    lanOrigin = if (allowLanM3u) XtreamClient.lanPinForUrl(storedSecrets.playlistUrl) else null,
                     rewriteStreamUrl = udpxyRewrite,
                     acceptLiveGroup = if (ctx.allowedGroupKeys.isEmpty()) null else ctx::acceptsGroup,
                 ) { candidate ->
@@ -527,7 +542,7 @@ internal class SourcePlaylistIngest(
                     batch.clear()
                 }
                 return db.runWithDeferredFtsRebuild(deferChannelsFts = true) {
-                    ctx.guardEmptyCatalogOverwrite()
+                    ctx.guardEmptyCatalogOverwrite(stats.parsedCount)
                     visible = ctx.finishGroups(visible)
                     if ((stats.parsedCount == 0 && stats.discoveredReplays.isEmpty() && !stats.validHeader) ||
                         (hasExistingChannels && stats.parsedCount == 0 && stats.discoveredReplays.isEmpty())
@@ -535,7 +550,7 @@ internal class SourcePlaylistIngest(
                         throw IOException(msg(SyncStringKey.ERR_INVALID_PLAYLIST, "Invalid playlist. Existing catalog retained."))
                     }
                     val replays = stats.discoveredReplays.map { it.copy(streamRef = cipher.seal(it.streamRef)) }
-                    storage.resolveStagedMoves(db, stagingId)
+                    ctx.unresolvedIds = storage.resolveStagedMoves(db, stagingId, ctx.preferenceIds)
                     // Stage 2: Durably persist streamStorageKey BEFORE atomic Room commit so published
                     // sealed rows never reference a lost key (while failed fetches/parses never mutate Keystore).
                     persistStreamStorageKeyPreCommit(
@@ -545,7 +560,7 @@ internal class SourcePlaylistIngest(
                         keyRotated,
                     )
                     db.channelDao().commitStagingChannels(stagingId, source.id)
-                    remapChannelIdsLocked(storage.filteredRemaps(db, source.id, ctx.allowedGroupKeys.isNotEmpty() || ctx.filterDsl != null))
+                    ctx.remapped = remapChannelIdsLocked(storage.filteredRemaps(db, ctx.allowedGroupKeys.isNotEmpty() || ctx.filterDsl != null, ctx.preferenceIds))
                     db.playlistSourceDao().saveProvisionalCounts(source.id, ctx.rawCount, visible)
                     db.sportsReplayDao().replaceSourceReplays(source.id, replays)
                     stats to visible
@@ -684,6 +699,7 @@ internal class SourcePlaylistIngest(
             val seenIds = HashSet<String>()
             val newIdByTvgLower = HashMap<String, String>()
             val newIdByNum = HashMap<Int, String?>()
+            val titles = HashMap<String, String>()
             // Parse, seal, and stage OUTSIDE runWithDeferredFtsRebuild so UI writes are not blocked (P1-45).
             try {
                 db.channelDao().deleteStagingBySource(stagingId)
@@ -697,8 +713,9 @@ internal class SourcePlaylistIngest(
                     ctx.rawCount++
                     val ent = com.dialbird.app.data.mapping.SmartChannelMapper.mapDispatcharrCandidate(source, cand)
                     if (seenIds.add(ent.channelId)) {
-                        if (!ent.tvgIdLower.startsWith("dialbird-name:") && ent.tvgIdLower !in newIdByTvgLower) {
-                            newIdByTvgLower[ent.tvgIdLower] = ent.channelId
+                        titles[ent.channelId] = ent.title
+                        if (ent.tvgIdLower.isNotBlank() && !ent.tvgIdLower.startsWith("dialbird-name:")) {
+                            newIdByTvgLower[ent.tvgIdLower] = if (ent.tvgIdLower in newIdByTvgLower) "" else ent.channelId
                         }
                         ent.channelNumber?.let { num ->
                             if (newIdByNum.containsKey(num)) newIdByNum[num] = null else newIdByNum[num] = ent.channelId
@@ -752,14 +769,16 @@ internal class SourcePlaylistIngest(
                             sourceId = source.id,
                             seenIds = seenIds,
                             newIdByTvgLower = newIdByTvgLower,
+                            preferenceIds = ctx.preferenceIds,
                             newIdByNum = newIdByNum,
+                            dispatcharrTitles = titles,
                         )
                     } else {
                         emptyMap()
                     }
                     db.channelDao().commitStagingChannels(stagingId, source.id)
                     db.playlistSourceDao().saveProvisionalCounts(source.id, ctx.rawCount, vis)
-                    remapChannelIdsLocked(dspRemap)
+                    ctx.remapped = remapChannelIdsLocked(dspRemap)
                     db.sportsReplayDao().replaceSourceReplays(source.id, emptyList())
                 }
             } catch (e: Exception) {
@@ -800,7 +819,6 @@ internal class SourcePlaylistIngest(
         val batch = ArrayList<ChannelStagingEntity>(128)
         val seenIds = HashSet<String>()
         val newIdByTvgLower = HashMap<String, String>()
-        val newIdByNum = HashMap<Int, String?>()
         var vis = 0
         // Map and stage OUTSIDE runWithDeferredFtsRebuild so UI writes are not blocked (P1-45).
         try {
@@ -811,9 +829,6 @@ internal class SourcePlaylistIngest(
                 if (ent != null && seenIds.add(ent.channelId)) {
                     if (ent.tvgIdLower.isNotEmpty() && !ent.tvgIdLower.startsWith("dialbird-name:") && ent.tvgIdLower !in newIdByTvgLower) {
                         newIdByTvgLower[ent.tvgIdLower] = ent.channelId
-                    }
-                    ent.channelNumber?.let { num ->
-                        if (newIdByNum.containsKey(num)) newIdByNum[num] = null else newIdByNum[num] = ent.channelId
                     }
                     if (ent.visibility == "visible") {
                         ctx.sawVisible = true
@@ -839,14 +854,14 @@ internal class SourcePlaylistIngest(
                         sourceId = source.id,
                         seenIds = seenIds,
                         newIdByTvgLower = newIdByTvgLower,
-                        newIdByNum = newIdByNum,
+                        preferenceIds = ctx.preferenceIds,
                     )
                 } else {
                     emptyMap()
                 }
                 db.channelDao().commitStagingChannels(stagingId, source.id)
                 db.playlistSourceDao().saveProvisionalCounts(source.id, ctx.rawCount, vis)
-                remapChannelIdsLocked(hdhrRemap)
+                ctx.remapped = remapChannelIdsLocked(hdhrRemap)
                 db.sportsReplayDao().replaceSourceReplays(source.id, emptyList())
             }
         } catch (e: Exception) {

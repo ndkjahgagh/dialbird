@@ -229,6 +229,26 @@ class LinuxNativeClosureTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "libavcodec.so.61 requires unbundled libdav1d.so.7"):
                     closure.verify_stage(self.stage, {"libc6", "libfreetype6"})
 
+    def test_runtime_abi_versions_come_from_elf_needs_and_compare_numerically(self):
+        (self.stage / "launcher").write_bytes(b"\x7fELF")
+        output = """Version definition section:
+  Name: GLIBC_9.99
+Version needs section '.gnu.version_r':
+  Name: GLIBC_2.9
+  Name: GLIBC_2.34
+  Name: GLIBCXX_3.4.30
+"""
+        with patch.object(closure.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output)):
+            versions = closure.required_abi_versions(self.stage)
+        self.assertEqual({"GLIBC": "2.34", "GLIBCXX": "3.4.30"}, versions)
+        with patch.object(closure.subprocess, "check_output", return_value=" GLIBCXX_3.4.30@GLIBCXX_3.4.30 12"):
+            deps = closure.deb_versioned_dependencies(versions)
+        self.assertIn("libc6 (>= 2.34)", deps)
+        self.assertIn("libstdc++6 (>= 12)", deps)
+        rpm = closure.rpm_requires_list("x86_64", versions)
+        self.assertIn("libc.so.6(GLIBC_2.34)(64bit)", rpm)
+        self.assertIn("libstdc++.so.6(GLIBCXX_3.4.30)(64bit)", rpm)
+
     def test_deb_depends_emits_single_whitespace_free_argfile_token(self):
         val = closure.deb_depends_value()
         self.assertFalse(any(ch.isspace() for ch in val), f"Unexpected whitespace in --deb-depends output: {val!r}")

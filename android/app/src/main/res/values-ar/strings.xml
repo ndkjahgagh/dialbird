@@ -299,6 +299,7 @@
     <string name="err_sync_select_doc_again">حدد مستند قائمة التشغيل مجددًا لمنح إذن القراءة</string>
     <string name="err_sync_playlist_doc_unavailable">مستند قائمة التشغيل غير متاح</string>
     <string name="err_sync_empty_playlist">استجابة قائمة تشغيل فارغة</string>
+    <string name="err_sync_ambiguous_saved_channels">تعذّرت مطابقة بعض القنوات المحفوظة. راجع المفضلة وروابط القنوات.</string>
     <string name="err_sync_invalid_playlist">قائمة تشغيل غير صالحة. تم الاحتفاظ بالكتالوج الحالي.</string>
     <string name="err_sync_no_live_channels">لا توجد قنوات مباشرة في هذا المصدر.</string>
     <string name="err_sync_empty_xmltv_response">استجابة XMLTV فارغة</string>
@@ -485,4 +486,11 @@
     <string name="sports_standings_failed">تعذر تحميل الترتيب</string>
     <string name="followed_programme_toast">برنامج متابَع: %1$s على %2$s</string>
     <string name="err_playback_seek_unsupported">تعذر بدء التشغيل — قد لا يدعم الخادم التقديم/الترجيع لهذا الفيديو. جرّب إعادة المحاولة أو التنزيل للمشاهدة دون اتصال.</string>
+    <string name="recordings_outcome_partial">تسجيل جزئي</string>
+    <string name="recordings_outcome_failed">فشل التسجيل</string>
+    <string name="recordings_detail_stopped_by_user">أوقفه المستخدم.</string>
+    <string name="vod_download_wifi">اتصل بشبكة Wi-Fi للتنزيل.</string>
+    <string name="vod_download_quota">تم بلوغ حد التخزين دون اتصال.</string>
+    <string name="vod_download_storage">لا توجد مساحة كافية للتنزيل.</string>
+    <string name="user_sync_restart_required">اكتملت المزامنة. أعد تشغيل Dialbird لتطبيق جميع التغييرات.</string>
 </resources>

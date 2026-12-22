@@ -179,6 +179,7 @@ internal fun IptvVodLibraryBody(
                 ClubhouseTextField(
                     value = searchDraft,
                     onValueChange = { searchDraft = it },
+                    onSearch = { viewModel.updateIptvVodSearchQuery(searchDraft) },
                     singleLine = true,
                     placeholder = { Text(stringResource(Res.string.vod_search_placeholder), color = DialbirdTextMuted, fontSize = 13.sp) },
                     modifier = Modifier
@@ -265,6 +266,7 @@ internal fun IptvVodLibraryBody(
             ClubhouseTextField(
                 value = searchDraft,
                 onValueChange = { searchDraft = it },
+                onSearch = { viewModel.updateIptvVodSearchQuery(searchDraft) },
                 singleLine = true,
                 placeholder = { Text(stringResource(Res.string.vod_search_placeholder), color = DialbirdTextMuted, fontSize = 13.sp) },
                 modifier = Modifier

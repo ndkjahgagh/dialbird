@@ -342,7 +342,7 @@ object RecordingScheduler {
         return finalStatus == Recording.FAILED || finalStatus == Recording.PARTIAL
     }
 
-    internal fun notifyRecordingOutcome(
+    internal suspend fun notifyRecordingOutcome(
         context: Context,
         item: Recording,
         finalStatus: String,
@@ -374,7 +374,18 @@ object RecordingScheduler {
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val title = "$finalStatus · ${item.title.ifBlank { item.channelTitle }}"
+        val status = localized.getString(
+            if (finalStatus == Recording.PARTIAL) R.string.recordings_outcome_partial else R.string.recordings_outcome_failed,
+        )
+        val restricted = runCatching {
+            val profileId = context.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+                .getString(com.dialbird.app.vm.ProfileController.PREF_ACTIVE_PROFILE_ID, null)
+            com.dialbird.app.vm.ExternalProfilePolicy.load(
+                DialbirdDatabase.getInstance(context), profileId, com.dialbird.app.data.config.ParentalControls(context),
+            ).mutationRestricted
+        }.getOrDefault(true)
+        val name = if (restricted) localized.getString(R.string.app_name) else item.title.ifBlank { item.channelTitle }
+        val title = "$status · $name"
         val body = reason.ifBlank { localized.getString(R.string.recordings_detail_interrupted) }
         manager.notify(
             "outcome_${item.id}",
@@ -908,23 +919,32 @@ object RecordingScheduler {
 
     internal fun rearmPublic(context: Context, item: Recording) = rearm(context, item)
 
-    private fun rearm(context: Context, item: Recording) {
-        try {
-            arm(context, item)
-        } catch (e: SecurityException) {
-            if (hasExactAccess(context)) throw e
-            runCatching {
-                context.getSystemService(AlarmManager::class.java)
-                    ?.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.startMs, alarm(context, item.id))
-            }
-        } catch (e: IllegalStateException) {
-            if (hasExactAccess(context)) throw e
-            runCatching {
-                context.getSystemService(AlarmManager::class.java)
-                    ?.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.startMs, alarm(context, item.id))
+    internal fun rearmWithFallback(
+        hasExactAccess: () -> Boolean,
+        exact: () -> Unit,
+        inexact: () -> Unit,
+    ) {
+        if (hasExactAccess()) {
+            try {
+                exact()
+                return
+            } catch (e: SecurityException) {
+                if (hasExactAccess()) throw e
+            } catch (e: IllegalStateException) {
+                if (hasExactAccess()) throw e
             }
         }
+        runCatching { inexact() }
     }
+
+    private fun rearm(context: Context, item: Recording) = rearmWithFallback(
+        hasExactAccess = { hasExactAccess(context) },
+        exact = { arm(context, item) },
+        inexact = {
+            context.getSystemService(AlarmManager::class.java)
+                ?.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.startMs, alarm(context, item.id))
+        },
+    )
 
     /** Restore future alarms and continue interrupted windows without replacing any saved media. */
     suspend fun reconcile(context: Context, systemAction: String? = null) = withContext(Dispatchers.IO) {
@@ -1201,6 +1221,7 @@ class RecordingAlarmReceiver : BroadcastReceiver() {
                             id,
                             RecordingScheduler.expiredReason(appContext, item),
                             RecordingScheduler.expiredDetailCode(item),
+                            allowSmbProbe = false,
                         )
                     }
                 }

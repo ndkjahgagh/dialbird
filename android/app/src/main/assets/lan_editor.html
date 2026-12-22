@@ -119,6 +119,7 @@ td input,td select{width:100%;min-width:95px}
     <div class="ov"><table>
       <thead><tr><th data-i18n="colPick">Pick</th><th data-i18n="colCluster">Group / Cluster</th><th data-i18n="colChannel">Channel</th><th data-i18n="colSource">Source</th><th data-i18n="colQuality">Quality</th><th data-i18n="colProbeResult">Probe Result</th><th data-i18n="colAction">Action</th></tr></thead>
       <tbody id="dupBody"></tbody>
+      <tfoot><tr><td colspan="7" id="dupCount" aria-live="polite"></td></tr></tfoot>
     </table></div>
   </div>
 
@@ -362,7 +363,7 @@ function hydrateBackupSelect(sel){
   }
   if(curId&&!seenCur){
     var curCh=CAT.channels.find(function(x){return x.channelId===curId;});
-    if(curCh)appendOpt(curCh);
+    appendOpt(curCh||{channelId:curId,title:curId});
   }
   sel.innerHTML='';
   sel.appendChild(frag);
@@ -380,13 +381,13 @@ function renderChannels(){
     var id=esc(c.channelId);
     var b=c.verifiedBadge||(c.heightPx?c.heightPx+'p':'');
     return'<tr data-id="'+id+'"><td><b>'+esc(c.title)+'</b><br><span class="muted">'+esc(c.sourceName)+(b?' <span class="tag">'+esc(b)+'</span>':'')+'</span></td>'+
-      '<td><input class="ct" value="'+esc(c.customTitle)+'" placeholder="'+esc(c.title)+'"/></td>'+
-      '<td><input class="cg" value="'+esc(c.customGroup)+'" placeholder="'+esc(c.bucket||c.rawGroup)+'"/></td>'+
-      '<td><input class="tvg" value="'+esc(c.customTvgId)+'" placeholder="'+esc(c.tvgId)+'"/></td>'+
-      '<td><select class="bk" onfocus="hydrateBackupSelect(this)" onmousedown="hydrateBackupSelect(this)">'+backupOptions(c.backupChannelId)+'</select></td>'+
-      '<td><input class="fav" type="checkbox"'+(c.favorite?' checked':'')+' style="width:auto"/></td>'+
-      '<td><input class="vis" type="checkbox"'+(!c.hidden?' checked':'')+' style="width:auto"/></td>'+
-      '<td><button class="sec" onclick="saveChannelRow(this)">'+esc(T.colSave)+'</button></td></tr>';
+      '<td><input class="ct" aria-label="'+esc(T.colCustomTitle+' · '+(c.customTitle||c.title))+'" value="'+esc(c.customTitle)+'" placeholder="'+esc(c.title)+'"/></td>'+
+      '<td><input class="cg" aria-label="'+esc(T.colCustomGroup+' · '+(c.customTitle||c.title))+'" value="'+esc(c.customGroup)+'" placeholder="'+esc(c.bucket||c.rawGroup)+'"/></td>'+
+      '<td><input class="tvg" aria-label="'+esc(T.colCustomTvg+' · '+(c.customTitle||c.title))+'" value="'+esc(c.customTvgId)+'" placeholder="'+esc(c.tvgId)+'"/></td>'+
+      '<td><select class="bk" aria-label="'+esc(T.colBackup+' · '+(c.customTitle||c.title))+'" onfocus="hydrateBackupSelect(this)" onmousedown="hydrateBackupSelect(this)">'+backupOptions(c.backupChannelId)+'</select></td>'+
+      '<td><input class="fav" aria-label="'+esc(T.colFav+' · '+(c.customTitle||c.title))+'" type="checkbox"'+(c.favorite?' checked':'')+' style="width:auto"/></td>'+
+      '<td><input class="vis" aria-label="'+esc(T.colShow+' · '+(c.customTitle||c.title))+'" type="checkbox"'+(!c.hidden?' checked':'')+' style="width:auto"/></td>'+
+      '<td><button class="sec" aria-label="'+esc(T.colSave+' · '+(c.customTitle||c.title))+'" onclick="saveChannelRow(this)">'+esc(T.colSave)+'</button></td></tr>';
   }).join('');
 }
 function pushUndo(lbl,chPatches,grpPatches){
@@ -404,6 +405,10 @@ async function saveChannelRow(btn){
   if(!orig)return;
   var patch={channelId:id,customTitle:tr.querySelector('.ct').value.trim(),customGroup:tr.querySelector('.cg').value.trim(),customTvgId:tr.querySelector('.tvg').value.trim(),backupChannelId:tr.querySelector('.bk').value,favorite:tr.querySelector('.fav').checked,hidden:!tr.querySelector('.vis').checked};
   var prev={channelId:id,customTitle:orig.customTitle||'',customGroup:orig.customGroup||'',customTvgId:orig.customTvgId||'',backupChannelId:orig.backupChannelId||'',favorite:!!orig.favorite,hidden:!!orig.hidden};
+  if(patch.backupChannelId===prev.backupChannelId){
+    delete patch.backupChannelId;
+    delete prev.backupChannelId;
+  }
   busy=true;btn.disabled=true;
   try{
     var oldCustomGroup=orig.customGroup||'';
@@ -457,10 +462,10 @@ async function refreshAfterFailure(err){
 function renderGroups(){
   document.getElementById('grpBody').innerHTML=CAT.groups.map(function(g){
     return'<tr data-gk="'+esc(g.groupKey)+'"><td><b>'+esc(g.groupKey)+'</b></td><td>'+esc(g.channelCount)+'</td>'+
-      '<td><input class="rn" maxlength="60" placeholder="'+esc(T.renamePlaceholder)+'"/></td>'+
-      '<td><input class="gvis" type="checkbox"'+(!g.hidden?' checked':'')+' style="width:auto"/></td>'+
-      '<td><button class="sec" onclick="moveGrp(this,-1)">↑</button> <button class="sec" onclick="moveGrp(this,1)">↓</button></td>'+
-      '<td><button class="sec" onclick="saveGroupRow(this)">'+esc(T.colSave)+'</button></td></tr>';
+      '<td><input class="rn" aria-label="'+esc(T.colRenameTo+' · '+g.groupKey)+'" maxlength="60" placeholder="'+esc(T.renamePlaceholder)+'"/></td>'+
+      '<td><input class="gvis" aria-label="'+esc(T.colVisible+' · '+g.groupKey)+'" type="checkbox"'+(!g.hidden?' checked':'')+' style="width:auto"/></td>'+
+      '<td><button class="sec" aria-label="'+esc(T.colOrder+' ↑'+' · '+(g.groupKey))+'" onclick="moveGrp(this,-1)">↑</button> <button class="sec" aria-label="'+esc(T.colOrder+' ↓'+' · '+(g.groupKey))+'" onclick="moveGrp(this,1)">↓</button></td>'+
+      '<td><button class="sec" aria-label="'+esc(T.colSave+' · '+(g.groupKey))+'" onclick="saveGroupRow(this)">'+esc(T.colSave)+'</button></td></tr>';
   }).join('');
 }
 async function moveGrp(btn,delta){
@@ -581,10 +586,11 @@ function dupClusters(){
 }
 function renderDups(){
   var rows=dupClusters();
+  document.getElementById('dupCount').textContent=rows.length>200?'200 / '+rows.length:'';
   document.getElementById('dupBody').innerHTML=rows.slice(0,200).map(function(x){
     var c=x.c,p=PROBE[c.channelId];
     var pHtml=p?(p.ok?'<span class="tag">'+esc(T.probeOk)+' '+esc(p.statusCode)+' ('+esc(p.latencyMs)+'ms)</span>':'<span class="tag err">'+esc(T.probeFail)+' '+esc(p.statusCode||p.error)+'</span>'):'<span class="tag dim">'+esc(T.notProbed)+'</span>';
-    return'<tr><td><input type="checkbox" class="dpk" value="'+esc(c.channelId)+'" style="width:auto"/></td>'+
+    return'<tr><td><input type="checkbox" class="dpk" aria-label="'+esc(T.colChannel+' · '+(c.customTitle||c.title))+'" value="'+esc(c.channelId)+'" style="width:auto"/></td>'+
       '<td>'+esc(x.k)+'</td><td>'+esc(c.customTitle||c.title)+'</td><td>'+esc(c.sourceName)+'</td><td>'+esc(c.verifiedBadge||c.heightPx||'-')+'</td>'+
       '<td>'+pHtml+'</td><td><button class="sec" data-cid="'+esc(c.channelId)+'" data-hid="'+(c.hidden?'0':'1')+'" onclick="quickHide(this)">'+esc(c.hidden?T.unhideBtn:T.hideBtn)+'</button></td></tr>';
   }).join('')||'<tr><td colspan="7" class="muted">'+esc(T.noDups)+'</td></tr>';

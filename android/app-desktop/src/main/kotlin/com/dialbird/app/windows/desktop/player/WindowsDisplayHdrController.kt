@@ -140,6 +140,12 @@ class WindowsDisplayHdrController(
     private var shutdownHook: Thread? = null
     private val closed = AtomicBoolean(false)
     private val crashMarkerChecked = AtomicBoolean(false)
+    private val detachedMonitors = linkedSetOf<String>()
+    @Volatile private var pendingMonitorRestore = false
+
+    internal fun recoverCrashMarkerAsync() {
+        if (markerFile?.isFile == true) scheduleCoalescedAsyncReconcile()
+    }
     private val asyncDirty = AtomicBoolean(false)
     private val drainScheduled = AtomicBoolean(false)
     private val executorLock = Any()
@@ -207,7 +213,7 @@ class WindowsDisplayHdrController(
     }
 
     fun onDisplayTopologyChanged() {
-        if (!closed.get() && (toggledToHdrByDialbird || synchronized(stateLock) { activeSlotHdr.isNotEmpty() })) {
+        if (!closed.get() && (pendingMonitorRestore || toggledToHdrByDialbird || synchronized(stateLock) { activeSlotHdr.isNotEmpty() })) {
             scheduleCoalescedAsyncReconcile()
         }
     }
@@ -344,13 +350,16 @@ class WindowsDisplayHdrController(
         val file = markerFile ?: return
         runCatching {
             file.parentFile?.mkdirs()
-            file.writeText(monitorKey.trim(), StandardCharsets.UTF_8)
+            file.writeText((detachedMonitors + monitorKey.trim()).joinToString("\n"), StandardCharsets.UTF_8)
         }
     }
 
     private fun deleteCrashMarker() {
         val file = markerFile ?: return
-        runCatching { if (file.exists()) file.delete() }
+        runCatching {
+            if (detachedMonitors.isNotEmpty()) file.writeText(detachedMonitors.joinToString("\n"), StandardCharsets.UTF_8)
+            else if (file.exists()) file.delete()
+        }
     }
 
     /** M178: If a prior session crashed while Dialbird had switched a monitor to HDR, adopt ownership so exit/stop restores SDR. */
@@ -358,28 +367,30 @@ class WindowsDisplayHdrController(
         if (!crashMarkerChecked.compareAndSet(false, true)) return
         val file = markerFile ?: return
         if (!file.isFile) return
-        val savedKey = runCatching { file.readText(StandardCharsets.UTF_8).trim() }.getOrNull()
-        if (savedKey == null) {
+        val savedKeys = runCatching { file.readLines(StandardCharsets.UTF_8) }.getOrNull()
+        if (savedKeys == null) {
             crashMarkerChecked.set(false)
             return
         }
-        if (savedKey.isEmpty()) {
-            deleteCrashMarker()
-            return
+        detachedMonitors.addAll(savedKeys.map { it.trim() }.filter { it.isNotEmpty() })
+        retryDetachedMonitorsLocked()
+    }
+
+    private fun retryDetachedMonitorsLocked() {
+        if (detachedMonitors.isEmpty()) return
+        for (key in detachedMonitors.toList()) {
+            val cap = runCatching { backend.queryMonitorCapability(key, activeTargetHwnd) }.getOrNull() ?: continue
+            if (!cap.currentlyEnabled) {
+                detachedMonitors.remove(key)
+            } else if (!toggledToHdrByDialbird) {
+                detachedMonitors.remove(key)
+                toggledToHdrByDialbird = true
+                activeMonitorKey = key
+                registerShutdownHookLocked()
+            }
         }
-        val cap = runCatching { backend.queryMonitorCapability(savedKey, activeTargetHwnd) }.getOrNull()
-        if (cap == null) {
-            // A detached monitor or transient query failure must not discard restoration ownership.
-            crashMarkerChecked.set(false)
-            return
-        }
-        if (cap.currentlyEnabled) {
-            toggledToHdrByDialbird = true
-            activeMonitorKey = savedKey
-            registerShutdownHookLocked()
-        } else {
-            deleteCrashMarker()
-        }
+        pendingMonitorRestore = detachedMonitors.isNotEmpty()
+        if (!toggledToHdrByDialbird) deleteCrashMarker()
     }
 
     private fun restoreActiveMonitorLocked(): Boolean {
@@ -402,6 +413,7 @@ class WindowsDisplayHdrController(
     }
 
     private fun reconcileFromCurrentStateLocked(): HdrToggleDecision {
+        if (pendingMonitorRestore) retryDetachedMonitorsLocked()
         adoptOrClearCrashMarkerLocked()
         if (!crashMarkerChecked.get()) return HdrToggleDecision.NO_OP
         val (autoEnabled, anyHdrActive, targetHwnd) = synchronized(stateLock) {

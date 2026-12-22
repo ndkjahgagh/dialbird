@@ -341,13 +341,13 @@ internal class JellyfinPlaybackSessionDelegate(
         }
         jellyfinProgressJob = ctx.scope.launch {
             while (isActive &&
-                ctx.host.isHostForeground() &&
+                (ctx.host.isHostForeground() || ctx.ui.value.isInPictureInPictureMode) &&
                 !ctx.ui.value.cast.isConnected &&
                 ctx.ui.value.singlePlayer.isSinglePlayerOpen &&
                 ctx.playback.activeTarget is ActivePlaybackTarget.JellyfinItemTarget
             ) {
                 delay(PROGRESS_HEARTBEAT_INTERVAL_MS)
-                if (!isActive || !ctx.host.isHostForeground() || ctx.ui.value.cast.isConnected) break
+                if (!isActive || (!ctx.host.isHostForeground() && !ctx.ui.value.isInPictureInPictureMode) || ctx.ui.value.cast.isConnected) break
                 val curTarget = ctx.playback.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget ?: break
                 if (curTarget.plan.playSessionId != target.plan.playSessionId) break
                 if (ctx.host.slot0Status() == SlotPlaybackStatus.ENDED) {
@@ -424,9 +424,11 @@ internal class JellyfinPlaybackSessionDelegate(
         playMethod: JellyfinPlayMethod? = null,
         audioStreamIndex: Int? = plan.selectedAudioStreamIndex,
         subtitleStreamIndex: Int? = plan.selectedSubtitleStreamIndex,
+        handoffStartPositionMs: Long? = null,
     ) {
         if (plan.playSessionId.isBlank()) return
-        val client = ctx.jellyfinClientInstance ?: return
+        val client = ctx.jellyfinClientInstance ?: if (handoffStartPositionMs != null) ctx.getOrCreateJellyfinClient() else return
+        val handoffOwner = ctx.ui.value.activeProfile.id
         val sessionGen = ctx.jellyfinSessionGen.get()
         val devName = ctx.jellyfinDeviceName()
         val effectiveMethod = JellyfinClient.resolveEffectivePlayMethod(plan, isTranscoding, playMethod)
@@ -438,6 +440,23 @@ internal class JellyfinPlaybackSessionDelegate(
                     ?: return@withLock
                 if (!cfg.isConfigured || ctx.jellyfinSessionGen.get() != sessionGen) return@withLock
                 if (plan.playSessionId in ctx.stoppedJellyfinSessions) return@withLock
+                if (stopped && handoffStartPositionMs != null) {
+                    val current = ctx.ui.value
+                    if (handoffOwner != current.activeProfile.id || current.isProfileSelectionRequired ||
+                        current.jellyfin.userId != cfg.userId || current.jellyfin.serverUrl != cfg.serverUrl
+                    ) return@withLock
+                    // The local session was stopped on background. Open this distinct handoff
+                    // before closing it at the returned position, under the same identity lock.
+                    client.reportPlaybackStartAsync(
+                        config = cfg,
+                        plan = plan,
+                        positionMs = handoffStartPositionMs,
+                        isTranscoding = isTranscoding,
+                        deviceName = devName,
+                        playMethod = effectiveMethod,
+                    )
+                    if (ctx.jellyfinSessionGen.get() != sessionGen) return@withLock
+                }
                 if (stopped) {
                     if (ctx.stoppedJellyfinSessions.size >= 32) {
                         ctx.stoppedJellyfinSessions.iterator().let { it.next(); it.remove() }

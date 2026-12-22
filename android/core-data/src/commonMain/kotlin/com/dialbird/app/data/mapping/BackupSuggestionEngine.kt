@@ -35,19 +35,7 @@ object BackupSuggestionEngine {
         val norm = SmartChannelMapper.normalizeProviderText(rawTitle).lowercase()
         if (norm.isEmpty()) return emptySet()
         val out = LinkedHashSet<String>()
-        val cur = StringBuilder()
-        for (ch in norm) {
-            if (ch in 'a'..'z' || ch in '0'..'9') {
-                cur.append(ch)
-            } else if (cur.isNotEmpty()) {
-                val raw = cur.toString()
-                cur.setLength(0)
-                val mapped = TOKEN_ALIASES[raw] ?: raw
-                if (mapped !in NOISE_TOKENS) out.add(mapped)
-            }
-        }
-        if (cur.isNotEmpty()) {
-            val raw = cur.toString()
+        for (raw in com.dialbird.app.data.UnicodeTextUtils.splitAlnum(norm)) {
             val mapped = TOKEN_ALIASES[raw] ?: raw
             if (mapped !in NOISE_TOKENS) out.add(mapped)
         }

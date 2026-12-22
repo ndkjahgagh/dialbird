@@ -170,10 +170,14 @@ final class AppleLanBridge: NSObject, AppleLanBridgeDelegate, @unchecked Sendabl
         return Array(found.values)
     }
 
-    func probeServerCertificateFingerprint(host: String, port: Int32) -> String {
+    private static func failure(_ code: CloneClientErrorCode, status: Int = 0) -> AppleCloneResponse {
+        AppleCloneResponse(value: nil, failure: code, status: Int32(status))
+    }
+
+    func probeServerCertificateFingerprint(host: String, port: Int32) -> AppleCloneResponse {
         guard let urlHost = LanDvrCompanionClient.validatedLanHostForUrl(host),
               port > 0 && port <= 65535,
-              let url = URL(string: "https://\(urlHost):\(port)/api/clone-export") else { return "" }
+              let url = URL(string: "https://\(urlHost):\(port)/api/clone-export") else { return Self.failure(.invalidHost) }
         let delegate = CompanionPinnedSessionDelegate(expectedFingerprintHex: nil, allowTrustOnFirstUseProbe: true)
         let semaphore = DispatchSemaphore(value: 0)
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
@@ -185,19 +189,21 @@ final class AppleLanBridge: NSObject, AppleLanBridgeDelegate, @unchecked Sendabl
             semaphore.signal()
         }
         task.resume()
-        _ = semaphore.wait(timeout: .now() + 6)
-        return delegate.observedFingerprintHex ?? ""
+        guard semaphore.wait(timeout: .now() + 6) == .success, let fingerprint = delegate.observedFingerprintHex else {
+            return Self.failure(.networkError)
+        }
+        return AppleCloneResponse(value: fingerprint, failure: nil, status: 0)
     }
 
-    func pullBackupJson(host: String, port: Int32, pin: String, expectedFingerprintPrefix: String) -> String {
+    func pullBackupJson(host: String, port: Int32, pin: String, expectedFingerprintPrefix: String) -> AppleCloneResponse {
         let cleanPin = expectedFingerprintPrefix.filter { $0.isHexDigit }.uppercased()
-        guard cleanPin.count == 64,
-              let urlHost = LanDvrCompanionClient.validatedLanHostForUrl(host),
+        guard cleanPin.count == 64 else { return Self.failure(.invalidFingerprint) }
+        guard let urlHost = LanDvrCompanionClient.validatedLanHostForUrl(host),
               port > 0 && port <= 65535,
-              let url = URL(string: "https://\(urlHost):\(port)/api/clone-export") else { return "" }
+              let url = URL(string: "https://\(urlHost):\(port)/api/clone-export") else { return Self.failure(.invalidHost) }
         let delegate = CompanionPinnedSessionDelegate(expectedFingerprintHex: cleanPin, allowTrustOnFirstUseProbe: false)
         let semaphore = DispatchSemaphore(value: 0)
-        let resultBox = LockedBox<String>("")
+        let resultBox = LockedBox<AppleCloneResponse>(Self.failure(.networkError))
 
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
@@ -207,17 +213,31 @@ final class AppleLanBridge: NSObject, AppleLanBridgeDelegate, @unchecked Sendabl
         req.setValue(pin, forHTTPHeaderField: "x-setup-pin")
         let task = session.dataTask(with: req) { data, resp, _ in
             defer { semaphore.signal() }
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200, let data,
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let ok = obj["ok"] as? Bool, ok,
-                  let backupJson = obj["backupJson"] as? String else {
+            guard let http = resp as? HTTPURLResponse else {
+                if let observed = delegate.observedFingerprintHex, observed.uppercased() != cleanPin {
+                    resultBox.set(Self.failure(.fingerprintMismatch))
+                }
                 return
             }
-            resultBox.set(backupJson)
+            guard http.statusCode == 200 else {
+                resultBox.set(Self.failure(http.statusCode == 401 ? .invalidPin : .serverRejected, status: http.statusCode))
+                return
+            }
+            guard let data, data.count <= 2 * 1024 * 1024 else {
+                resultBox.set(Self.failure(data == nil ? .emptyResponse : .responseTooLarge))
+                return
+            }
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let ok = obj["ok"] as? Bool, ok,
+                  let backupJson = obj["backupJson"] as? String else {
+                resultBox.set(Self.failure(.emptyResponse))
+                return
+            }
+            resultBox.set(AppleCloneResponse(value: backupJson, failure: nil, status: Int32(http.statusCode)))
         }
         task.resume()
-        _ = semaphore.wait(timeout: .now() + 12)
-        return resultBox.get() ?? ""
+        guard semaphore.wait(timeout: .now() + 12) == .success else { return Self.failure(.networkError) }
+        return resultBox.get() ?? Self.failure(.networkError)
     }
 }
 

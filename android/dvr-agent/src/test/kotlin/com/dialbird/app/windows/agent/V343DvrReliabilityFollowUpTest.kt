@@ -164,7 +164,7 @@ class V343DvrReliabilityFollowUpTest {
                     enabled = false,
                 ),
             )
-            db.channelDao().insertBatch(listOf(ChannelEntity("ch-1", "src-1", "http://192.168.1.50/live.ts", title = "News")))
+            db.channelDao().insertBatch(listOf(ChannelEntity("ch-1", "src-1", "http://192.168.1.50/live.ts", title = "News", canonicalKey = "news")))
             val now = System.currentTimeMillis()
             db.recordingDao().upsert(rec("rec_disabled", Recording.SCHEDULED, now - 1_000L, now + 60_000L))
 
@@ -220,7 +220,7 @@ class V343DvrReliabilityFollowUpTest {
                         enabled = true,
                     ),
                 )
-                db.channelDao().insertBatch(listOf(ChannelEntity("ch-1", "src-1", "http://127.0.0.1:$port/live.ts", title = "News")))
+                db.channelDao().insertBatch(listOf(ChannelEntity("ch-1", "src-1", "http://127.0.0.1:$port/live.ts", title = "News", canonicalKey = "news")))
                 val now = System.currentTimeMillis()
                 db.recordingDao().upsert(rec("rec_cap", Recording.SCHEDULED, now - 1_000L, now + windowMs))
                 val scheduler = WindowsTaskScheduler(paths, commandRunner = { Result.success("OK") })
@@ -270,7 +270,7 @@ class V343DvrReliabilityFollowUpTest {
 
     // ---- Item 6: a clean cancel while the stream is being resolved ---------------------------------------------
 
-    private suspend fun cancelWhileResolving(db: DialbirdDatabase, paths: WindowsPlatformPaths, id: String) {
+    private suspend fun cancelWhileResolving(db: DialbirdDatabase, paths: WindowsPlatformPaths, id: String, userStop: Boolean = false) {
         val entered = CompletableDeferred<Unit>()
         val executor = WindowsDvrExecutor(paths)
         executor.beforeResolveRequestForTest = {
@@ -284,6 +284,7 @@ class V343DvrReliabilityFollowUpTest {
             }
             withTimeout(15_000L) { entered.await() }
             assertEquals("the row was claimed before resolving", Recording.ACTIVE, db.recordingDao().find(id)!!.status)
+            if (userStop) db.recordingDao().transitionWithCode(id, Recording.ACTIVE, Recording.ACTIVE, "", RecordingDetailCodes.STOPPED_BY_USER)
             job.cancelAndJoin()
         }
     }
@@ -305,7 +306,7 @@ class V343DvrReliabilityFollowUpTest {
                 .writeBytes(ByteArray(188 * 10) { 0x47 })
             dao.upsert(rec("rec_fresh", Recording.SCHEDULED, now - 60_000L, now + 600_000L, channelId = "ch-2"))
 
-            cancelWhileResolving(db, paths, "rec_resumed")
+            cancelWhileResolving(db, paths, "rec_resumed", userStop = true)
             dao.find("rec_resumed")!!.let {
                 assertEquals("the media captured before the interruption is kept", Recording.PARTIAL, it.status)
                 assertEquals(RecordingDetailCodes.INTERRUPTED_RESUMED, it.detailCode)
@@ -313,6 +314,8 @@ class V343DvrReliabilityFollowUpTest {
             }
 
             cancelWhileResolving(db, paths, "rec_fresh")
+            assertEquals(Recording.SCHEDULED, dao.find("rec_fresh")!!.status)
+            cancelWhileResolving(db, paths, "rec_fresh", userStop = true)
             dao.find("rec_fresh")!!.let {
                 assertEquals(Recording.FAILED, it.status)
                 assertEquals(RecordingDetailCodes.STOPPED_BY_USER, it.detailCode)

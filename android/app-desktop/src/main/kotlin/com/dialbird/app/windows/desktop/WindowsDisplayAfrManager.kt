@@ -146,7 +146,7 @@ class WindowsDisplayAfrManager(
             )
             val geometryChanged = cachedModeKey != null && cachedModeKey != cacheKey
             val deviceChanged = baselineDeviceName != null && baselineDeviceName != deviceName
-            if (baselineMode == null || deviceChanged || geometryChanged) {
+            if (appliedMode == null || baselineMode == null || deviceChanged || geometryChanged) {
                 // Display device, resolution, bit depth, or orientation changed externally (hotplug / Display Settings):
                 // refresh baseline geometry so AFR matches the new display mode and never restores stale geometry.
                 baselineDeviceName = deviceName

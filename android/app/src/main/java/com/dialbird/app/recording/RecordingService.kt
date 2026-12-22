@@ -378,13 +378,7 @@ class RecordingService : Service() {
             val store = withContext(Dispatchers.IO) {
                 val cs = CredentialStore.getInstance(this@RecordingService)
                 runCatching {
-                    syncSecretRedactionRegistry(
-                        allSecrets = cs.allSecrets().values,
-                        extraEpgUrls = cs.allExtraEpgUrls().values,
-                        smbDvrConfig = cs.getSmbDvrConfig(),
-                        jellyfinConfig = cs.getJellyfinConfig(),
-                        plexConfig = cs.getPlexConfig(),
-                    )
+                    syncSecretRedactionRegistry(cs)
                 }
                 cs
             }
@@ -1012,11 +1006,20 @@ class RecordingService : Service() {
                                             effectiveItem.copy(smbRelativePath = null, smbTargetId = null).hasSavedMedia(this@RecordingService)
                                         is SmbSizeResult.Unreachable -> {
                                             val validExternalEstimate = if (didFallback) extBytesBeforeFallback else writtenBytes
-                                            validExternalEstimate >= RecordingStorage.MIN_VALID_TS_BYTES ||
+                                            (item.status == Recording.ACTIVE && item.smbRelativePath == finalSmbPath &&
+                                                !finalSmbPath.isNullOrBlank()) ||
+                                                validExternalEstimate >= RecordingStorage.MIN_VALID_TS_BYTES ||
                                                 safIndeterminateWithWrittenBytes ||
                                                 effectiveItem.copy(smbRelativePath = null, smbTargetId = null).hasSavedMedia(this@RecordingService)
                                         }
-                                        is SmbSizeResult.NotFound, null -> safIndeterminateWithWrittenBytes ||
+                                        is SmbSizeResult.NotFound -> {
+                                            persistSmbPath = null
+                                            persistSmbTargetId = null
+                                            safIndeterminateWithWrittenBytes ||
+                                                effectiveItem.copy(smbRelativePath = null, smbTargetId = null)
+                                                    .hasSavedMedia(this@RecordingService, allowSmbProbe = false)
+                                        }
+                                        null -> safIndeterminateWithWrittenBytes ||
                                             effectiveItem.hasSavedMedia(
                                                 this@RecordingService,
                                                 allowSmbProbe = !isTimeoutShutdown.get(),
@@ -1059,16 +1062,14 @@ class RecordingService : Service() {
                                 detailCode = RecordingDetailCodes.INTERRUPTED
                                 incomplete = true
                             }
-                            if (!playable && detail.isEmpty()) {
+                            if (!playable && task.stopped) {
+                                detail = locStr(R.string.recordings_detail_stopped_by_user)
+                                detailCode = RecordingDetailCodes.STOPPED_BY_USER
+                            } else if (!playable && detail.isEmpty()) {
                                 detail = locStr(R.string.recordings_detail_no_complete_media)
                                 detailCode = detailCode ?: RecordingDetailCodes.STREAM_ERROR
                             }
-                            val status = when {
-                                !playable && disabled -> Recording.SKIPPED
-                                !playable -> Recording.FAILED
-                                incomplete -> Recording.PARTIAL
-                                else -> Recording.COMPLETE
-                            }
+                            val status = recordingOutcomeStatus(playable, disabled, incomplete || smbUnreachableAtFinalize)
                             val finalFailovers = failoverCountRef.get()
                             val finalAdMarkers = latestAdMarkersJson.get() ?: item.adMarkersJson
                             val finalDetail = when {
@@ -1097,7 +1098,7 @@ class RecordingService : Service() {
                                 transitionStatus = { dao.transitionWithCode(id, Recording.ACTIVE, status, finalDetail, finalCode) },
                                 requireExternalPathPersisted = playable && (!persistSmbPath.isNullOrBlank() || !persistSafUri.isNullOrBlank()),
                             )
-                            if (finalStateCommitted && RecordingScheduler.shouldNotifyRecordingOutcome(status, finalCode)) {
+                            if (finalStateCommitted && !task.stopped && RecordingScheduler.shouldNotifyRecordingOutcome(status, finalCode)) {
                                 runCatching {
                                     RecordingScheduler.notifyRecordingOutcome(
                                         context = applicationContext,
@@ -1108,11 +1109,11 @@ class RecordingService : Service() {
                                     )
                                 }
                             }
-                            if (finalStateCommitted && !persistSmbPath.isNullOrBlank() && effectiveItem.matchesSmbConfig(smbConfigSnapshot)) {
+                            if (finalStateCommitted && !finalSmbPath.isNullOrBlank() && effectiveItem.matchesSmbConfig(smbConfigSnapshot)) {
                                 // Never publish split SMB+internal recordings (fallback OR process-restart split) to peer TVs.
                                 val splitWithInternalFallback = hasInternalMedia
-                                val finalSubdir = SmbRecordingStorage.sanitizeRelativeFilePath(persistSmbPath)?.substringBeforeLast('\\', "")
-                                if (playable && !splitWithInternalFallback) {
+                                val finalSubdir = SmbRecordingStorage.sanitizeRelativeFilePath(finalSmbPath)?.substringBeforeLast('\\', "")
+                                if (playable && !persistSmbPath.isNullOrBlank() && !splitWithInternalFallback && !smbUnreachableAtFinalize) {
                                     val finalRecord = effectiveItem.copy(
                                         smbRelativePath = persistSmbPath,
                                         smbTargetId = persistSmbTargetId,
@@ -1515,20 +1516,8 @@ class RecordingService : Service() {
         }
 
         internal fun syncSecretRedactionRegistry(
-            allSecrets: Collection<com.dialbird.app.data.config.SourceSecrets>,
-            extraEpgUrls: Collection<String>,
-            smbDvrConfig: com.dialbird.app.data.config.SmbDvrConfig?,
-            jellyfinConfig: com.dialbird.app.data.config.JellyfinConfig?,
-            plexConfig: com.dialbird.app.data.config.PlexConfig?,
-        ) {
-            StreamUrlResolver.updateActiveConfiguredSecrets(
-                allSecrets = allSecrets,
-                extraEpgUrls = extraEpgUrls,
-                smbDvrConfig = smbDvrConfig,
-                jellyfinConfig = jellyfinConfig,
-                plexConfig = plexConfig,
-            )
-        }
+            provider: com.dialbird.app.data.config.SourceSecretProvider,
+        ) = StreamUrlResolver.refreshConfiguredSecrets(provider)
 
         internal suspend fun awaitFinalizationsWithinGrace(
             finalizations: List<CompletableDeferred<Unit>>,
@@ -1591,4 +1580,11 @@ class RecordingService : Service() {
             }
         }
     }
+}
+
+internal fun recordingOutcomeStatus(playable: Boolean, disabled: Boolean, incomplete: Boolean): String = when {
+    !playable && disabled -> Recording.SKIPPED
+    !playable -> Recording.FAILED
+    incomplete -> Recording.PARTIAL
+    else -> Recording.COMPLETE
 }

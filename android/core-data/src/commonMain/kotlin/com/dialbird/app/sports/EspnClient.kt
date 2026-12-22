@@ -262,7 +262,7 @@ class EspnClient(
         enabledLeagues: Set<String> = emptySet(),
         alertOnly: Boolean = false,
     ): EspnFetchSnapshot = SyncRequests.run {
-        val localTz = TimeZone.currentSystemDefault()
+        val localTz = if (alertOnly) TimeZone.of("America/New_York") else TimeZone.currentSystemDefault()
         val nowMs = nowMillis()
         val staleCutoffMs = nowMs - CACHE_MAX_AGE_MS
         synchronized(cacheLock) {
@@ -273,7 +273,7 @@ class EspnClient(
         val localDt = Instant.fromEpochMilliseconds(nowMs).toLocalDateTime(localTz)
         val todayDate = localDt.date
         val todayHour = localDt.hour
-        // P53: Alert-only background polling only needs today (plus yesterday before 04:00 local)
+        // P53: Alert-only background polling only needs today (plus yesterday before 04:00 Eastern)
         // and only the leagues of followed teams.
         val dayOffsets = if (alertOnly) {
             if (todayHour < 4) listOf(-1, 0) else listOf(0)
@@ -897,7 +897,8 @@ class EspnClient(
             wins = byName["wins"] ?: byName["w"].orEmpty(),
             losses = byName["losses"] ?: byName["l"].orEmpty(),
             ties = byName["ties"] ?: byName["t"] ?: byName["otlosses"] ?: byName["otl"].orEmpty(),
-            winPercent = byName["winpercent"] ?: byName["pct"] ?: byName["points"].orEmpty(),
+            winPercent = byName["winpercent"] ?: byName["pct"].orEmpty(),
+            points = byName["points"] ?: byName["pts"].orEmpty(),
             gamesBack = byName["gamesbehind"] ?: byName["gb"].orEmpty(),
             streak = byName["streak"] ?: byName["strk"].orEmpty(),
             pointsFor = byName["pointsfor"] ?: byName["pf"].orEmpty(),

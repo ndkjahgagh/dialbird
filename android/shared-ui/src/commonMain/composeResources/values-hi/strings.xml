@@ -328,6 +328,7 @@
     <string name="guide_ctx_no_epg_matches">कोई इंडेक्स किया गया EPG चैनल मेल नहीं खाया। दूसरी खोज आज़माएँ या मैनुअल tvg-id का उपयोग करें।</string>
     <string name="guide_ctx_showing_epg_matches">%2$d में से %1$d मिलान दिखाए जा रहे हैं — परिणाम सीमित करने के लिए खोज को और सटीक करें।</string>
     <string name="guide_ctx_custom_tvgid_label">कस्टम EPG tvg-id</string>
+    <string name="guide_ctx_apply_suggested_epg">सुझाई गई गाइड %1$s का उपयोग करें</string>
     <string name="guide_ctx_apply_epg_id">EPG ID लागू करें</string>
 
     <!-- Browse Screens (Favorites & All Channels) -->
@@ -793,7 +794,7 @@
     <string name="settings_hidden_channels_subtitle">टीवी गाइड या चैनल डायरेक्टरी से पहले छिपाए गए किसी भी चैनल को वापस लाएँ।</string>
     <string name="settings_restore_channel">%1$s वापस लाएँ</string>
     <string name="settings_delete_source_title">IPTV स्रोत हटाएँ?</string>
-    <string name="settings_delete_source_body">क्या इस डिवाइस से "%1$s" और इसके सिंक किए गए चैनल, गाइड डेटा तथा सहेजे गए क्रेडेंशियल हटाएँ?</string>
+    <string name="settings_delete_source_body">क्या इस डिवाइस से "%1$s" और इसके सिंक किए गए चैनल, गाइड डेटा तथा सहेजे गए क्रेडेंशियल हटाएँ? इस स्रोत की शेड्यूल की गई रिकॉर्डिंग रद्द हो जाएँगी।</string>
     <string name="settings_delete_source_confirm">स्रोत हटाएँ</string>
 
     <!-- Settings: Backup & Restore -->
@@ -1273,6 +1274,7 @@
     <string name="err_sync_select_doc_again">पढ़ने की अनुमति देने के लिए प्लेलिस्ट दस्तावेज़ फिर से चुनें</string>
     <string name="err_sync_playlist_doc_unavailable">प्लेलिस्ट दस्तावेज़ उपलब्ध नहीं है</string>
     <string name="err_sync_empty_playlist">खाली प्लेलिस्ट प्रतिक्रिया</string>
+    <string name="err_sync_ambiguous_saved_channels">कुछ सहेजे गए चैनलों का मिलान नहीं हो सका। अपने पसंदीदा चैनल और चैनलों के लिंक देखें।</string>
     <string name="err_sync_invalid_playlist">अमान्य प्लेलिस्ट। मौजूदा कैटलॉग सुरक्षित रखा गया है।</string>
     <string name="err_sync_no_live_channels">इस स्रोत में कोई लाइव चैनल नहीं है।</string>
     <string name="err_sync_empty_xmltv_response">खाली XMLTV प्रतिक्रिया</string>
@@ -1359,7 +1361,10 @@
     <string name="settings_dvr_ad_skip_subtitle">MPEG-TS स्ट्रीम रिकॉर्ड करते समय प्रसारण SCTE-35 विज्ञापन संकेत पहचानें</string>
     <string name="settings_dvr_ad_skip_title">DVR विज्ञापन स्किप</string>
     <string name="source_default_name_hdhomerun">HDHomeRun OTA ट्यूनर</string>
-    <string name="source_groups_badge_active">%1$d समूह</string>
+    <plurals name="source_groups_badge_active">
+        <item quantity="one">%1$d समूह</item>
+        <item quantity="other">%1$d समूह</item>
+    </plurals>
     <string name="source_groups_dialog_all_subtitle">सभी चैनल समूह इम्पोर्ट किए जाएँगे।</string>
     <string name="source_groups_choose_hint">इम्पोर्ट करने के लिए समूह चुनें या सभी समूह इम्पोर्ट करें।</string>
     <string name="source_groups_limit">आप अधिकतम %1$d समूह चुन सकते हैं। आपने %2$d समूह चुने हैं।</string>
@@ -1941,10 +1946,10 @@
     <string name="vod_tmdb_rating_badge">TMDB ★ %1$s</string>
     <string name="vod_cast_label">कलाकार</string>
     <string name="vod_director_label">निर्देशक</string>
-    <string name="vod_person_filter_active">व्यक्ति फ़िल्टर: %1$s</string>
+    <string name="vod_person_filter_active">%1$s के साथ सूचीबद्ध शीर्षक</string>
     <!-- v3.3.0 Settings: Engine Default, TMDB Key & Self-Hosted Sync -->
     <string name="settings_engine_default_title">डिफ़ॉल्ट प्लेबैक इंजन</string>
-    <string name="settings_engine_default_subtitle">ग्लोबल डिफ़ॉल्ट के रूप में ऑटो, प्राथमिक (Media3 / नेटिव) या संगतता (libmpv / फ़ॉलबैक) चुनें।</string>
+    <string name="settings_engine_default_subtitle">डिफ़ॉल्ट प्लेयर चुनें। Android पर प्रमाणीकरण हेडर वाली स्ट्रीम संगतता मोड (libmpv) में भी Media3 का उपयोग करती हैं।</string>
     <string name="settings_tmdb_title">TMDB मेटाडेटा संवर्धन (वैकल्पिक)</string>
     <string name="settings_tmdb_subtitle">वैकल्पिक: रेटिंग, सारांश और कलाकार/निर्देशक चिप्स पाने के लिए अपना TMDB API रीड एक्सेस टोकन दें। टोकन के बिना कोई नेटवर्क कॉल नहीं होती।</string>
     <string name="settings_tmdb_token_label">TMDB API रीड एक्सेस टोकन</string>
@@ -2141,7 +2146,7 @@
     <string name="settings_watched_threshold_title">पूर्ण देखने की सीमा</string>
     <string name="settings_watched_threshold_subtitle">शीर्षक को स्वतः पूर्ण चिह्नित करने से पहले देखा गया प्रतिशत</string>
     <string name="settings_doh_title">सार्वजनिक DNS-over-HTTPS (DoH)</string>
-    <string name="settings_doh_subtitle">निजी LAN, Plex और स्थानीय NAS को छोड़कर बाहरी सार्वजनिक होस्ट लुकअप एन्क्रिप्ट करें</string>
+    <string name="settings_doh_subtitle">सार्वजनिक DNS क्वेरी एन्क्रिप्ट करें। LAN, Plex, स्थानीय NAS और libmpv सिस्टम DNS का उपयोग करते हैं।</string>
     <string name="settings_doh_provider_label">DoH प्रदाता</string>
     <string name="settings_speed_test_title">नेटवर्क स्पीड टेस्ट और 30s जाँच</string>
     <string name="settings_speed_test_run">स्पीड टेस्ट चलाएँ</string>
@@ -2306,7 +2311,7 @@
     <string name="player_picture_brightness">चमक</string>
     <string name="player_picture_saturation">संतृप्ति</string>
     <string name="player_picture_gamma">गामा</string>
-    <string name="player_picture_hue">रंगت</string>
+    <string name="player_picture_hue">रंगत</string>
     <string name="player_picture_sharpen">तीक्ष्णता</string>
     <string name="followed_programme_toast">फ़ॉलो किया गया कार्यक्रम: %2$s पर %1$s</string>
     <string name="sports_standings_unavailable">%1$s के लिए अंक तालिका उपलब्ध नहीं है</string>
@@ -2336,4 +2341,14 @@
     <string name="settings_schedule_start_time">प्रारंभ समय</string>
     <string name="settings_schedule_end_time">समाप्ति समय</string>
     <string name="settings_schedule_equal_time_hint">प्रारंभ और समाप्ति समय एक समान नहीं हो सकते।</string>
+    <string name="vod_download_wifi">डाउनलोड के लिए वाई-फ़ाई से कनेक्ट करें।</string>
+    <string name="vod_download_quota">ऑफ़लाइन स्टोरेज की सीमा पूरी हो गई है।</string>
+    <string name="vod_download_storage">डाउनलोड के लिए पर्याप्त जगह नहीं है।</string>
+    <string name="recordings_seek_unavailable">इस भाग की अवधि अभी उपलब्ध नहीं है।</string>
+    <string name="profiles_kids_locked_no_pin_body">माता-पिता के नियंत्रण में पिन सेट होने तक कोई भी सेटिंग खोल सकता है।</string>
+    <string name="recordings_programme_ended">यह कार्यक्रम समाप्त हो गया है।</string>
+    <string name="favorites_hidden_count">अनुपलब्ध होने के कारण छिपे · %1$d</string>
+    <string name="pin_digits_entered">दर्ज अंक · %1$d</string>
+    <string name="source_allow_private_lan_playlist">इस प्लेलिस्ट को मेरे स्थानीय नेटवर्क के डिवाइसों तक पहुँचने दें</string>
+    <string name="user_sync_restart_required">सिंक पूरा हुआ। सभी बदलाव लागू करने के लिए Dialbird फिर शुरू करें।</string>
 </resources>

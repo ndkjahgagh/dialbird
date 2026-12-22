@@ -67,8 +67,14 @@ class V343ParentalStoreSealingTest {
     @Test
     fun editedCiphertextOrPlaintextReplacementFailsClosed() = withPaths { paths ->
         ParentalControls(open(paths)).setPin("2468")
-        paths.parentalPrefsFile.writeText(paths.parentalPrefsFile.readText().replace("payload\": \"", "payload\": \"AAAA"))
-        assertTrue(ParentalControls(open(paths)).rules().enabled)
+        val original = paths.parentalPrefsFile.readText()
+        val damaged = Regex(""""payload"\s*:\s*"""").replaceFirst(original, "\"payload\":\"AAAA")
+        assertFalse(original == damaged)
+        paths.parentalPrefsFile.writeText(damaged)
+        val compromised = ParentalControls(open(paths))
+        assertTrue(compromised.rules().enabled)
+        assertTrue(compromised.integrityFailed())
+        assertFalse(compromised.verify("2468"))
 
         paths.parentalPrefsFile.writeText("""{"version":1,"entries":{"groups":{"type":"set","setVal":[]}}}""")
         val replaced = ParentalControls(open(paths))

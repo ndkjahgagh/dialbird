@@ -649,7 +649,9 @@ class PlexJellyfinRemediationTest {
                 wifiOnly = true,
             )
             assertEquals(VodDownloadEntity.STATUS_PAUSED, paused.status)
-            assertTrue(File("${paused.localPath}.ckpt").readText().endsWith(":stopped"))
+            assertEquals(0L, paused.bytesDownloaded)
+            assertFalse(File("${paused.localPath}.ckpt").exists())
+            assertFalse(File("${paused.localPath}.part").exists())
             wifiConnected.set(true)
             val resumed = activeDownloader.downloadTranscoded(
                 downloadId = "dl_pause_reset",
@@ -953,7 +955,7 @@ class PlexJellyfinRemediationTest {
             val quotaRes = tinyQuotaMgr.evaluateAndSync(cfg, baseUrl)
             assertEquals(0, quotaRes.enqueuedCount)
             assertEquals(1, quotaRes.skippedQuota)
-            assertTrue(fetchedPaths.none { "/library/metadata/show-quota-2/allLeaves" in it })
+            assertTrue(fetchedPaths.any { "/library/metadata/show-quota-2/allLeaves" in it })
         } finally {
             db.close()
             dir.deleteRecursively()
@@ -1201,25 +1203,15 @@ class PlexJellyfinRemediationTest {
         assertEquals(1, stopCount)
 
         // 2. PlexWatchHistory isolates non-IOException failures per section
-        val whHttp = OkHttpClient.Builder()
-            .dns(fakePublicDns())
-            .addInterceptor { chain ->
-                val req = chain.request()
-                if (req.url.encodedPath == "/library/sections/1/all") {
-                    throw IllegalStateException("Unexpected section boom")
-                }
-                jsonResponse(
-                    req, 200,
-                    """{"MediaContainer":{"Metadata":[{"ratingKey":"ep-9","key":"/library/metadata/ep-9","type":"episode","title":"Survived","viewCount":1,"lastViewedAt":500}]}}""",
-                )
-            }
-            .build()
-        val history = PlexClient(IptvHttpClient(whHttp)).fetchWatchHistory(
-            baseUrl = "https://203-0-113-42.abc.plex.direct:32400",
-            token = "tok",
-            clientIdentifier = "cid",
-            sections = listOf(PlexLibrarySection("1", "Broken", "movie"), PlexLibrarySection("2", "TV", "show")),
-        )
+        val sections = listOf(PlexLibrarySection("1", "Broken", "movie"), PlexLibrarySection("2", "TV", "show"))
+        val attempted = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val history = com.dialbird.app.plex.collectWatchHistory(sections) { section ->
+            attempted.add(section.key)
+            if (section.key == "1") throw IllegalStateException("Unexpected section boom")
+            listOf(PlexMediaItem(ratingKey = "ep-9", key = "/library/metadata/ep-9", type = "episode",
+                title = "Survived", viewCount = 1, lastViewedAt = 100L))
+        }
+        assertEquals(setOf("1", "2"), attempted.toSet())
         assertEquals(listOf("ep-9"), history.map { it.ratingKey })
 
         // 3. PlexMediaStream.isDolbyVision rejects "Advanced Simple" / "dvvideo", accepts DV profiles

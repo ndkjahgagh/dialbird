@@ -24,9 +24,8 @@ import java.util.concurrent.ConcurrentHashMap
  * Exports Android system/user CA certificates into a pure PEM bundle (`tls-ca-file`) once off
  * the main thread for libmpv / mbedtls TLS verification.
  *
- * Checks `/apex/com.android.conscrypt/cacerts` first, falls back to `/system/etc/security/cacerts`,
- * and merges `KeyStore.getInstance("AndroidCAStore")` when available, deduplicating certificates
- * and stripping any OpenSSL human-readable headers so mbedtls receives strictly pure PEM blocks.
+ * Reads AndroidCAStore system aliases, respecting disabled roots. Directory-backed bundles
+ * are used only when the platform trust store cannot be loaded.
  *
  * Hardens temp PEM permissions to owner-only (`0600`) prior to atomic rename and caches validated
  * bundle paths in memory per process boot (invalidating only if the cached file disappears) so
@@ -187,13 +186,16 @@ internal class AndroidCaBundleExporter(
         return mutex.withLock {
             lookupValidCachedSuccess()?.let { return@withLock it }
             withContext(ioDispatcher) {
-                lookupValidDiskCachedSuccess()?.let { diskHit ->
-                    cachedSuccess = diskHit
-                    processCache[cacheKey] = diskHit
-                    return@withContext diskHit
+                val activeStore = runCatching { androidKeyStoreProvider() }.getOrNull()
+                if (activeStore == null) {
+                    lookupValidDiskCachedSuccess()?.let { diskHit ->
+                        cachedSuccess = diskHit
+                        processCache[cacheKey] = diskHit
+                        return@withContext diskHit
+                    }
                 }
                 exportAttemptsCount++
-                val result = runCatching { exportBlocking() }.getOrElse { err ->
+                val result = runCatching { exportBlocking(activeStore) }.getOrElse { err ->
                     CaBundleResult.Failure("CA bundle export failed: ${err.message ?: err::class.simpleName}", err)
                 }
                 if (result is CaBundleResult.Success) {
@@ -209,7 +211,7 @@ internal class AndroidCaBundleExporter(
         }
     }
 
-    private fun exportBlocking(): CaBundleResult {
+    private fun exportBlocking(activeStore: KeyStore?): CaBundleResult {
         val certFactory = CertificateFactory.getInstance("X.509")
         val digest = MessageDigest.getInstance("SHA-256")
         val uniqueCerts = LinkedHashMap<String, X509Certificate>()
@@ -227,28 +229,13 @@ internal class AndroidCaBundleExporter(
             return true
         }
 
-        // 1. Prefer Android 14+ updatable APEX Conscrypt CA store
-        val apexLoaded = loadCertificatesFromDirectory(apexConscryptDir, certFactory, ::addCert)
-        if (apexLoaded > 0) {
-            usedApex = true
+        // A readable AndroidCAStore is authoritative, even when every anchor is disabled.
+        if (activeStore != null) {
+            usedKeyStore = loadCertificatesFromKeyStore(activeStore, ::addCert) > 0
         } else {
-            // 2. Fallback to legacy /system/etc/security/cacerts
-            val systemLoaded = loadCertificatesFromDirectory(systemCacertsDir, certFactory, ::addCert)
-            if (systemLoaded > 0) {
-                usedSystem = true
-            }
-        }
-
-        // 3. Only consult AndroidCAStore when APEX Conscrypt did not populate certificates (or when
-        //    user-installed "user:*" CAs were explicitly requested). Matches network_security_config.xml
-        //    <certificates src="system" /> while avoiding an expensive KeyStore load on Android 14+.
-        if (apexLoaded == 0 || includeUserCAs) {
-            val ks = runCatching { androidKeyStoreProvider() }.getOrNull()
-            if (ks != null) {
-                val ksLoaded = loadCertificatesFromKeyStore(ks, ::addCert)
-                if (ksLoaded > 0) {
-                    usedKeyStore = true
-                }
+            usedApex = loadCertificatesFromDirectory(apexConscryptDir, certFactory, ::addCert) > 0
+            if (!usedApex) {
+                usedSystem = loadCertificatesFromDirectory(systemCacertsDir, certFactory, ::addCert) > 0
             }
         }
 
@@ -359,7 +346,9 @@ internal class AndroidCaBundleExporter(
         var count = 0
         while (aliases.hasMoreElements()) {
             val alias = aliases.nextElement() ?: continue
-            if (!includeUserCAs && alias.startsWith("user:", ignoreCase = true)) continue
+            if (!alias.startsWith("system:", ignoreCase = true) &&
+                !(includeUserCAs && alias.startsWith("user:", ignoreCase = true))
+            ) continue
             val cert = runCatching { keyStore.getCertificate(alias) }.getOrNull() as? X509Certificate ?: continue
             if (onCert(cert)) count++
         }

@@ -52,17 +52,11 @@ class PlexPlaybackContinuityTest {
     }
 
     @Test fun lookupIsReadOnlyAndDeniedSubtitleAddIsNotResubmitted() = runBlocking {
-        val methods = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val requests = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
         val http = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
-            methods.add(request.method)
-            assertEquals("/library/metadata/42/subtitles", request.url.encodedPath)
-            assertEquals("eng", request.url.queryParameter("language"))
-            assertEquals("1", request.url.queryParameter("forced"))
-            assertEquals("fixture-token", request.header("X-Plex-Token"))
-            assertNull(request.url.queryParameter("X-Plex-Token"))
+            requests.add(request)
             val lookup = request.method == "GET"
-            if (!lookup) assertEquals("provider://choice?lang=en&id=1", request.url.queryParameter("key"))
             val payload = if (lookup) """{"MediaContainer":{"Stream":[{"key":"provider://choice?lang=en&id=1",
                 "languageCode":"eng","providerTitle":"Fixture","codec":"srt","forced":true}]}}""" else "{}"
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
@@ -72,9 +66,18 @@ class PlexPlaybackContinuityTest {
         val client = PlexClient(IptvHttpClient(http))
         val base = "https://203-0-113-20.abc.plex.direct:32400"
         val selected = client.findSubtitles(base, "fixture-token", "client", "42", "eng", true, false).single()
-        assertEquals(listOf("GET"), methods.toList())
+        assertEquals(listOf("GET"), requests.map { it.method })
         assertFailsWith<java.io.IOException> { client.addSubtitle(base, "fixture-token", "client", selected) }
-        assertEquals(listOf("GET", "PUT"), methods.toList())
+        assertEquals(listOf("GET", "PUT"), requests.map { it.method })
+        for (request in requests) {
+            assertEquals("/library/metadata/42/subtitles", request.url.encodedPath)
+            assertEquals("eng", request.url.queryParameter("language"))
+            assertEquals("1", request.url.queryParameter("forced"))
+            assertEquals("fixture-token", request.header("X-Plex-Token"))
+            assertNull(request.url.queryParameter("X-Plex-Token"))
+            val lookup = request.method == "GET"
+            if (!lookup) assertEquals("provider://choice?lang=en&id=1", request.url.queryParameter("key"))
+        }
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)

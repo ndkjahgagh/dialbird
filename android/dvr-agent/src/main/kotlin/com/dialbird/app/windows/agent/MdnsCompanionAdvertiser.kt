@@ -57,6 +57,19 @@ class MdnsCompanionAdvertiser(
     val instanceFqdn: String = "${sanitizeLabel(instanceName)}.$serviceFqdn"
     val hostFqdn: String = "${sanitizeLabel(hostLabel)}.$LOCAL_DOMAIN"
 
+    private fun localAddressForPeer(peer: InetAddress): Inet4Address? {
+        if (hasCustomAddressProvider || peer !is Inet4Address) return null
+        return joinedInterfaces.flatMap { it.interfaceAddresses }
+            .filter { entry ->
+                val ip = entry.address as? Inet4Address ?: return@filter false
+                val bits = entry.networkPrefixLength.toInt()
+                bits in 1..32 && (0 until bits).all { bit ->
+                    val mask = 128 ushr (bit % 8)
+                    (ip.address[bit / 8].toInt() xor peer.address[bit / 8].toInt()) and mask == 0
+                }
+            }.maxByOrNull { it.networkPrefixLength }?.address as? Inet4Address
+    }
+
     fun start() {
         if (!running.compareAndSet(false, true)) return
         val mcastGroup = InetAddress.getByName(MDNS_GROUP_V4)
@@ -90,7 +103,7 @@ class MdnsCompanionAdvertiser(
                 if (!shouldAllowResponse(isUnicast = wantsUnicast, peerKey = peerKey)) continue
 
                 if (wantsUnicast) {
-                    val ipv4 = addressProvider() ?: continue
+                    val ipv4 = localAddressForPeer(pkt.address) ?: addressProvider() ?: continue
                     val respBytes = buildAnnouncementPacket(
                         ipv4 = ipv4,
                         ttlSeconds = DEFAULT_TTL_SEC,

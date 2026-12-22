@@ -36,6 +36,11 @@ import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdObsidian
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.shared.ui.generated.resources.Res
+import com.dialbird.shared.ui.generated.resources.pin_digits_entered
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import com.dialbird.shared.ui.generated.resources.common_clear
 import com.dialbird.shared.ui.generated.resources.common_delete
 import org.jetbrains.compose.resources.stringResource
@@ -115,8 +120,13 @@ internal fun DialbirdPinDotsDisplay(
     minSlots: Int = 4,
     modifier: Modifier = Modifier,
 ) {
+    val digitCount = stringResource(Res.string.pin_digits_entered, length)
     Box(
         modifier = modifier
+            .semantics {
+                contentDescription = digitCount
+                liveRegion = LiveRegionMode.Polite
+            }
             .fillMaxWidth()
             .clip(DialbirdPinBoxShape)
             .background(DialbirdObsidian)

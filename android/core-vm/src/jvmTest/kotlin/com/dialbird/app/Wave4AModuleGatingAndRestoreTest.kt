@@ -65,6 +65,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -574,6 +575,7 @@ class Wave4AModuleGatingAndRestoreTest {
                 lanBaseUrls = listOf("http://192.168.1.50:32400"),
                 serverAccessToken = "srv-tok",
                 allowSmbDirectPath = true,
+                smbPathMappings = listOf(com.dialbird.app.data.config.PlexSmbPathMapping("/volume/media", "media")),
                 smbHostOverride = "192.168.1.50",
                 smbUsername = "mediauser",
                 smbPassword = "secret",
@@ -600,7 +602,12 @@ class Wave4AModuleGatingAndRestoreTest {
                 prefs = prefs,
                 secretStore = secrets,
                 plexSecretStore = secrets,
-                httpClient = IptvHttpClient(okhttp3.OkHttpClient.Builder().addInterceptor { throw java.io.IOException("Offline test") }.build()),
+                httpClient = IptvHttpClient(okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                    check(chain.request().url.encodedPath == "/identity")
+                    okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200).message("OK")
+                        .body("""{"MediaContainer":{"machineIdentifier":"m-1"}}""".toResponseBody(null)).build()
+                }.build()),
                 dbProvider = { db },
                 playbackEngine = LocalFakePlaybackEngine(),
                 plexPlatform = fakePlexPlatform,
@@ -610,6 +617,24 @@ class Wave4AModuleGatingAndRestoreTest {
                 autoStartStartupLoads = false,
             )
             try {
+                store.mutableUiState.update { it.copy(
+                    enabledModules = it.enabledModules.copy(plex = true),
+                    plex = it.plex.copy(isConfigured = true, homeSessionLocked = false),
+                ) }
+                suspend fun resolveRoute() = withContext(mainDisp) {
+                    store.plexController.raceEndpoints(
+                        forceRefresh = true, sampleServerFilePath = "/volume/media/Movies/AgeOfUltron.mkv",
+                    )
+                }
+                assertEquals(PlexRouteTier.LAN_SMB, resolveRoute()?.tier)
+                assertTrue(probedThreads.isNotEmpty())
+                assertFalse(probedThreads.contains("wave4a-smb-main"))
+                probedThreads.clear()
+                probeResult.set(false)
+                assertEquals(PlexRouteTier.LAN_HTTP, resolveRoute()?.tier)
+                assertTrue(probedThreads.isNotEmpty())
+                assertFalse(probedThreads.contains("wave4a-smb-main"))
+
                 val httpFallback = "http://192.168.1.50:32400/library/parts/200/file.mkv?X-Plex-Token=srv-tok"
                 val smbPlan = PlexPlaybackPlan(
                     ratingKey = "555",

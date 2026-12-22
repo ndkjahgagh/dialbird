@@ -1,6 +1,33 @@
 import SwiftUI
 import DialbirdCore
 
+struct DispatcharrLogin {
+    var xcUser = ""
+    var xcPassword = ""
+    var apiUser = ""
+    var apiPassword = ""
+    var token = ""
+
+    init(_ secrets: SourceSecrets? = nil) {
+        guard let secrets else { return }
+        xcUser = secrets.xtreamUsername
+        xcPassword = secrets.xtreamPassword
+        apiUser = secrets.dispatcharrApiUsername
+        apiPassword = secrets.dispatcharrApiPassword
+        token = secrets.dispatcharrApiToken
+    }
+
+    var hasCredentials: Bool { !xcUser.isEmpty || !apiUser.isEmpty || !token.isEmpty }
+
+    mutating func trim() {
+        xcUser = xcUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        xcPassword = xcPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        apiUser = apiUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        apiPassword = apiPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 struct SourcesManagerSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -19,7 +46,9 @@ struct SourcesManagerSheet: View {
     @State private var macField = ""
     @State private var userAgentField = ""
     @State private var dispatcharrProfileField = ""
-    @State private var dispatcharrTokenField = ""
+    @State private var dispatcharrLogin = DispatcharrLogin()
+    @State private var autoConnections = true
+    @State private var pendingDelete: PlaylistSourceEntity?
     @State private var exportHeaderNameField = ""
     @State private var exportHeaderValueField = ""
     @State private var sharedConnectionAccountField = ""
@@ -73,10 +102,7 @@ struct SourcesManagerSheet: View {
                                 }
                                 Button(model.loc("common_delete"), role: .destructive) {
                                     guard !model.uiState.isMutationRestricted else { return }
-                                    if editingId == src.id {
-                                        resetEditor()
-                                    }
-                                    model.store.deleteSource(sourceId: src.id)
+                                    pendingDelete = src
                                 }
                                 .buttonStyle(.bordered)
                                 .disabled(restricted)
@@ -86,7 +112,18 @@ struct SourcesManagerSheet: View {
                 }
 
                 Section(editingId == nil ? model.loc("source_editor_add_title") : model.loc("common_edit")) {
-                    Picker(model.loc("source_editor_add_title"), selection: $type) {
+                    Picker(model.loc("source_editor_add_title"), selection: Binding(
+                        get: { type },
+                        set: { next in
+                            guard type != next else { return }
+                            dispatcharrLogin = DispatcharrLogin()
+                            autoConnections = true
+                            userField = ""
+                            passField = ""
+                            if next == .dispatcharr { maxConnections = min(5, maxConnections) }
+                            type = next
+                        }
+                    )) {
                         Text("Xtream").tag(SourceType.xtream)
                         Text("M3U").tag(SourceType.m3uPlaylist)
                         Text("Stalker").tag(SourceType.stalker)
@@ -94,9 +131,21 @@ struct SourcesManagerSheet: View {
                         Text("Dispatcharr").tag(SourceType.dispatcharr)
                     }
                     TextField(model.loc("source_field_display_name"), text: $name)
-                    TextField(urlPlaceholder, text: $urlField).autocorrectionDisabled()
+                    TextField(urlPlaceholder, text: Binding(
+                        get: { urlField },
+                        set: { updated in
+                            // Avoid reusing a stored login on a replacement server.
+                            if type == .dispatcharr, let previous = editingSecrets,
+                               let oldBase = AppleModelBuilders.shared.dispatcharrBase(url: previous.dispatcharrUrl),
+                               AppleModelBuilders.shared.dispatcharrBase(url: urlField) == oldBase,
+                               AppleModelBuilders.shared.dispatcharrBase(url: updated) != oldBase {
+                                dispatcharrLogin = DispatcharrLogin()
+                            }
+                            urlField = updated
+                        }
+                    )).textInputAutocapitalization(.never).autocorrectionDisabled()
                     if type == .xtream {
-                        TextField(model.loc("source_field_backup_url"), text: $backupUrlField).autocorrectionDisabled()
+                        TextField(model.loc("source_field_backup_url"), text: $backupUrlField).textInputAutocapitalization(.never).autocorrectionDisabled()
                         TextField(
                             model.loc("source_field_backup_dns"),
                             text: Binding(
@@ -109,8 +158,8 @@ struct SourcesManagerSheet: View {
                         )
                         .autocorrectionDisabled()
                     }
-                    if type == .xtream || type == .dispatcharr || type == .stalker {
-                        TextField(model.loc("source_field_username"), text: $userField).autocorrectionDisabled()
+                    if type == .xtream || type == .stalker {
+                        TextField(model.loc("source_field_username"), text: $userField).textInputAutocapitalization(.never).autocorrectionDisabled()
                         SecureField(model.loc("source_field_password"), text: $passField)
                     }
                     if type == .stalker {
@@ -118,31 +167,44 @@ struct SourcesManagerSheet: View {
                     }
                     if type == .dispatcharr {
                         TextField(model.loc("source_dispatcharr_profile_label"), text: $dispatcharrProfileField).autocorrectionDisabled()
-                        SecureField(model.loc("source_dispatcharr_api_token_label"), text: $dispatcharrTokenField)
+                        TextField(model.loc("source_dispatcharr_xc_user_label"), text: $dispatcharrLogin.xcUser)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        SecureField(model.loc("source_dispatcharr_xc_pass_label"), text: $dispatcharrLogin.xcPassword)
+                        TextField(model.loc("source_dispatcharr_api_user_label"), text: $dispatcharrLogin.apiUser)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        SecureField(model.loc("source_dispatcharr_api_pass_label"), text: $dispatcharrLogin.apiPassword)
+                        SecureField(model.loc("source_dispatcharr_api_token_label"), text: $dispatcharrLogin.token)
                     }
-                    if type == .m3uPlaylist || type == .dispatcharr {
+                    if type == .m3uPlaylist {
                         TextField(model.loc("source_header_name_label"), text: $exportHeaderNameField).autocorrectionDisabled()
                         SecureField(model.loc("source_header_value_label"), text: $exportHeaderValueField)
                     }
-                    TextField(model.loc("source_field_epg_url"), text: $epgUrlField).autocorrectionDisabled()
-                    TextField(model.loc("source_epg_offset_label"), text: $epgOffsetField)
-                    #if os(tvOS)
-                    HStack {
-                        Text("\(model.loc("source_field_max_connections")): \(maxConnections)")
-                        Spacer()
-                        Button("-") {
-                            if maxConnections > 1 { maxConnections -= 1 }
-                        }
-                        .buttonStyle(.bordered)
-                        Button("+") {
-                            if maxConnections < 16 { maxConnections += 1 }
-                        }
-                        .buttonStyle(.bordered)
+                    if type != .dispatcharr {
+                        TextField(model.loc("source_field_epg_url"), text: $epgUrlField).textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
-                    #else
-                    Stepper("\(model.loc("source_field_max_connections")): \(maxConnections)", value: $maxConnections, in: 1...16)
-                    #endif
-                    TextField(model.loc("source_shared_conn_label"), text: $sharedConnectionAccountField).autocorrectionDisabled()
+                    TextField(model.loc("source_epg_offset_label"), text: $epgOffsetField)
+                    if type == .dispatcharr {
+                        Toggle(model.loc("source_dispatcharr_connections_auto"), isOn: $autoConnections)
+                    }
+                    if type != .dispatcharr || !autoConnections {
+                        #if os(tvOS)
+                        HStack {
+                            Text("\(model.loc("source_field_max_connections")): \(maxConnections)")
+                            Spacer()
+                            Button("-") {
+                                if maxConnections > 1 { maxConnections -= 1 }
+                            }
+                            .buttonStyle(.bordered)
+                            Button("+") {
+                                if maxConnections < (type == .dispatcharr ? 5 : 16) { maxConnections += 1 }
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        #else
+                        Stepper("\(model.loc("source_field_max_connections")): \(maxConnections)", value: $maxConnections, in: 1...(type == .dispatcharr ? 5 : 16))
+                        #endif
+                    }
+                    TextField(model.loc("source_shared_conn_label"), text: $sharedConnectionAccountField).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Text(model.loc("source_shared_conn_hint"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -201,7 +263,7 @@ struct SourcesManagerSheet: View {
                         }
                     }
 
-                    TextField(model.loc("source_ua_override_label"), text: $userAgentField).autocorrectionDisabled()
+                    TextField(model.loc("source_ua_override_label"), text: $userAgentField).textInputAutocapitalization(.never).autocorrectionDisabled()
 
                     if let err = saveError, !err.isEmpty {
                         Text(err)
@@ -254,7 +316,24 @@ struct SourcesManagerSheet: View {
             }
             .id(request.id)
         }
-        .onChange(of: model.uiState.activeProfile.id) { _, _ in groupRequest = nil }
+        .alert(model.loc("settings_delete_source_title"), isPresented: Binding(
+            get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }
+        ), presenting: pendingDelete) { source in
+            Button(model.loc("settings_delete_source_confirm"), role: .destructive) {
+                guard !model.uiState.isMutationRestricted,
+                      model.uiState.sources.contains(where: { $0.id == source.id }) else { return }
+                if editingId == source.id { resetEditor() }
+                model.store.deleteSource(sourceId: source.id)
+            }
+            Button(model.loc("common_cancel"), role: .cancel) {}
+        } message: { source in
+            Text(model.loc("settings_delete_source_body", source.name))
+        }
+        .onChange(of: model.uiState.activeProfile.id) { _, _ in
+            groupRequest = nil
+            pendingDelete = nil
+            resetEditor()
+        }
     }
 
     private var urlPlaceholder: String {
@@ -333,7 +412,8 @@ struct SourcesManagerSheet: View {
         name = src.name
         type = SourceType.companion.fromString(raw: src.sourceType)
         classificationMode = ClassificationMode.companion.fromString(raw: src.classificationMode)
-        maxConnections = max(1, Int(src.maxConnections))
+        autoConnections = type == .dispatcharr && sec.configuredMaxConnections == nil
+        maxConnections = min(type == .dispatcharr ? 5 : 16, max(1, Int(sec.configuredMaxConnections?.int32Value ?? src.maxConnections)))
         epgOffsetField = "\(src.epgOffsetMinutes)"
         userAgentField = src.userAgent
         epgUrlField = sec.epgUrl
@@ -341,7 +421,7 @@ struct SourcesManagerSheet: View {
         fallbackUrlsField = sec.xtreamFallbackBaseUrls.joined(separator: ", ")
         fallbackUrlsModified = false
         dispatcharrProfileField = sec.dispatcharrProfile
-        dispatcharrTokenField = sec.dispatcharrApiToken
+        dispatcharrLogin = DispatcharrLogin(type == .dispatcharr ? sec : nil)
         exportHeaderNameField = sec.exportHeaderName
         exportHeaderValueField = sec.exportHeaderValue
         sharedConnectionAccountField = sec.sharedConnectionAccount
@@ -371,8 +451,8 @@ struct SourcesManagerSheet: View {
             macField = ""
         case .dispatcharr:
             urlField = sec.dispatcharrUrl
-            userField = sec.dispatcharrApiUsername
-            passField = sec.dispatcharrApiPassword
+            userField = ""
+            passField = ""
             macField = ""
         default:
             urlField = sec.playlistUrl
@@ -398,7 +478,8 @@ struct SourcesManagerSheet: View {
         macField = ""
         userAgentField = ""
         dispatcharrProfileField = ""
-        dispatcharrTokenField = ""
+        dispatcharrLogin = DispatcharrLogin()
+        autoConnections = true
         exportHeaderNameField = ""
         exportHeaderValueField = ""
         sharedConnectionAccountField = ""
@@ -421,14 +502,59 @@ struct SourcesManagerSheet: View {
 
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanUrl = urlField.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanEpgUrl = epgUrlField.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanEpgUrl = type == .dispatcharr ? "" : epgUrlField.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUser = userField.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMac = macField.trimmingCharacters(in: .whitespacesAndNewlines)
+        let passwordBlank = passField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let builders = AppleModelBuilders.shared
+        var login = type == .dispatcharr ? dispatcharrLogin : DispatcharrLogin()
+        login.trim()
+        var dispatcharrBase = ""
+        var profile = ""
+        var hdhrBase = ""
+        if type == .dispatcharr {
+            guard let base = builders.dispatcharrBase(url: cleanUrl) else {
+                saveError = model.loc("source_dispatcharr_err_url")
+                return
+            }
+            guard login.xcUser.isEmpty == login.xcPassword.isEmpty else {
+                saveError = model.loc("source_dispatcharr_err_creds_pair")
+                return
+            }
+            guard login.apiUser.isEmpty == login.apiPassword.isEmpty else {
+                saveError = model.loc("source_dispatcharr_api_user_label") + " / " + model.loc("source_dispatcharr_api_pass_label")
+                return
+            }
+            if login.hasCredentials && StreamUrlResolver.shared.isStrictHttpsCredentialsEnabled() && !base.lowercased().hasPrefix("https://") {
+                saveError = model.loc("source_dispatcharr_err_https_required")
+                return
+            }
+            dispatcharrBase = base
+            profile = dispatcharrProfileField.trimmingCharacters(in: .whitespacesAndNewlines)
+            if profile.isEmpty { profile = builders.dispatcharrProfileFromUrl(url: cleanUrl) }
+        } else if type == .hdhomerun {
+            guard let base = builders.hdHomeRunBase(url: cleanUrl) else {
+                saveError = model.loc("source_hdhr_err_lan_host")
+                return
+            }
+            hdhrBase = base
+        } else if type == .stalker {
+            guard builders.validStalkerSource(url: cleanUrl, mac: cleanMac) else {
+                saveError = model.loc("source_err_stalker_fields")
+                return
+            }
+            guard cleanUser.isEmpty == passwordBlank else {
+                saveError = model.loc("source_err_stalker_optional")
+                return
+            }
+        }
         let cleanHeaderName = exportHeaderNameField.trimmingCharacters(in: .whitespacesAndNewlines)
         let sanitizedHeaderValue = StreamUrlResolver.shared.sanitizeHeaderValue(rawValue: exportHeaderValueField)
         let trimmedOffset = epgOffsetField.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedExpiry = manualExpiryDateField.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if type == .xtream && (!StreamUrlResolver.shared.isSafeHttpUrl(url: cleanUrl) ||
-            userField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || passField.isEmpty) {
+            cleanUser.isEmpty || passwordBlank) {
             saveError = model.loc("source_err_xtream_fields")
             return
         }
@@ -440,7 +566,7 @@ struct SourcesManagerSheet: View {
             saveError = model.loc("source_err_xmltv_http")
             return
         }
-        if type == .m3uPlaylist || type == .dispatcharr {
+        if type == .m3uPlaylist {
             if !exportHeaderValueField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sanitizedHeaderValue.isEmpty {
                 saveError = model.loc("source_err_header_value")
                 return
@@ -466,17 +592,23 @@ struct SourcesManagerSheet: View {
         }
 
         let id = editingId ?? UUID().uuidString.lowercased()
-        let prev = editingSource
+        let prev = model.uiState.sources.first { $0.id == id }
+        guard editingId == nil || prev != nil else {
+            saveError = model.loc("source_err_save_failed")
+            return
+        }
         let prevSec = editingSecrets
         let clampedOffset = Self.parseClampedEpgOffsetMinutes(epgOffsetField)
         let isDispatcharr = type == .dispatcharr
+        let connectionLimit = Int32(max(1, min(isDispatcharr ? 5 : 16, maxConnections)))
+        let automatic = isDispatcharr && autoConnections
         let src = AppleModelBuilders.shared.makePlaylistSource(
             id: id,
             name: trimmedName.isEmpty ? type.name : trimmedName,
             sourceType: type.name,
             classificationMode: isDispatcharr ? ClassificationMode.curatedPassthrough.name : classificationMode.name,
             priority: prev?.priority ?? Int32(model.uiState.sources.count),
-            maxConnections: Int32(max(1, maxConnections)),
+            maxConnections: automatic ? 0 : connectionLimit,
             includeUnmatchedGroups: isDispatcharr ? true : includeUnmatchedGroups,
             includeSportsReplayVod: isDispatcharr ? false : includeSportsReplayVod,
             userAgent: userAgentField.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -489,34 +621,34 @@ struct SourcesManagerSheet: View {
         let xtreamEndpoints = type == .xtream ? StreamUrlResolver.shared.resolveXtreamEditorEndpoints(
             previous: previousXtream,
             primaryUrl: cleanUrl,
-            username: userField,
+            username: cleanUser,
             password: passField,
             backupUrl: backupUrlField,
             fallbackUrls: fallbackUrlsModified
                 ? StreamUrlResolver.shared.parseXtreamEditorFallbackUrls(text: fallbackUrlsField)
                 : previousXtream?.xtreamFallbackBaseUrls ?? []
         ) : nil
-        let allowExportHeaders = type == .m3uPlaylist || type == .dispatcharr
+        let allowExportHeaders = type == .m3uPlaylist
         let secrets = AppleModelBuilders.shared.makeSourceSecrets(
             playlistUrl: type == .m3uPlaylist ? cleanUrl : "",
             epgUrl: cleanEpgUrl,
             xtreamBaseUrl: xtreamEndpoints?.primaryBaseUrl ?? "",
             xtreamBackupBaseUrl: xtreamEndpoints?.backupBaseUrl ?? "",
-            xtreamUsername: type == .xtream ? userField : "",
-            xtreamPassword: type == .xtream ? passField : "",
+            xtreamUsername: type == .xtream ? cleanUser : login.xcUser,
+            xtreamPassword: type == .xtream ? passField : login.xcPassword,
             portalUrl: type == .stalker ? cleanUrl : "",
-            portalMac: type == .stalker ? macField : "",
-            portalUser: type == .stalker ? userField : "",
+            portalMac: type == .stalker ? cleanMac : "",
+            portalUser: type == .stalker ? cleanUser : "",
             portalPassword: type == .stalker ? passField : "",
-            hdhomerunHost: type == .hdhomerun ? cleanUrl : "",
-            dispatcharrUrl: type == .dispatcharr ? cleanUrl : "",
-            dispatcharrProfile: type == .dispatcharr ? dispatcharrProfileField.trimmingCharacters(in: .whitespacesAndNewlines) : "",
-            dispatcharrApiUsername: type == .dispatcharr ? userField : "",
-            dispatcharrApiPassword: type == .dispatcharr ? passField : "",
-            dispatcharrApiToken: type == .dispatcharr ? dispatcharrTokenField.trimmingCharacters(in: .whitespacesAndNewlines) : "",
+            hdhomerunHost: hdhrBase,
+            dispatcharrUrl: dispatcharrBase,
+            dispatcharrProfile: profile,
+            dispatcharrApiUsername: login.apiUser,
+            dispatcharrApiPassword: login.apiPassword,
+            dispatcharrApiToken: login.token,
             exportHeaderName: allowExportHeaders ? cleanHeaderName : "",
             exportHeaderValue: allowExportHeaders ? sanitizedHeaderValue : "",
-            configuredMaxConnections: KotlinInt(value: Int32(max(1, maxConnections))),
+            configuredMaxConnections: automatic ? nil : KotlinInt(value: connectionLimit),
             sharedConnectionAccount: sharedConnectionAccountField.trimmingCharacters(in: .whitespacesAndNewlines),
             xtreamFallbackBaseUrls: xtreamEndpoints?.fallbackBaseUrls ?? []
         )

@@ -272,13 +272,20 @@ internal class FollowAndWatchlistDelegate(
             }
             return emptyList()
         }
+        val candidates = if (globalRules.isNotEmpty()) st.allEnabledChannels else
+            st.allEnabledChannels.filter { it.channelId.lowercase() in rulesByChannelLower }
         // H13: Query Room over the full 7-day EPG horizon instead of only ui.epgByChannelId (which holds current+next).
+        val priorAlerts = withContext(ctx.ioDispatcher) {
+            ctx.db.reminderDao().getPending().filter { it.followRuleId() != null }
+        }
+        val channelsWithAlerts = priorAlerts.mapTo(hashSetOf()) { it.channelId }
+        val evaluatedGuideChannels = programsByChannel?.keys?.toHashSet() ?: HashSet<String>()
         val effectiveProgramsByChannel: Map<String, List<EpgProgramEntity>> = programsByChannel ?: run {
-            val merged = LinkedHashMap<String, MutableList<EpgProgramEntity>>(st.epgByChannelId.size + 16)
+            val merged = LinkedHashMap<String, MutableList<EpgProgramEntity>>(candidates.size.coerceAtMost(256))
             // Summary rows already use display time. Preserve it if the Room
             // scan is unavailable or has no corresponding provider airing.
             for ((channelId, programs) in st.epgByChannelId) {
-                if (programs.isNotEmpty()) merged[channelId] = programs.toMutableList()
+                if (programs.isNotEmpty() && (globalRules.isNotEmpty() || channelId.lowercase() in rulesByChannelLower)) merged[channelId] = programs.toMutableList()
             }
             val syntheticRules = (globalRules + rulesByChannelLower.values.flatten()).map { rule ->
                 AutoDvrRuleEntity(
@@ -288,6 +295,13 @@ internal class FollowAndWatchlistDelegate(
                     matchQuery = rule.titleQuery.trim().take(120),
                     channelId = rule.channelId?.trim()?.takeIf { it.isNotEmpty() },
                     enabled = true,
+                )
+            } + channelsWithAlerts.map { id ->
+                // Include non-matching guide rows for channels with pending alerts. This lets a
+                // replacement broadcast disarm the old alert even if the title vanished entirely.
+                AutoDvrRuleEntity(
+                    id = "pending_$id", label = "", ruleType = AutoDvrRuleTypes.CHANNEL_SHOW,
+                    matchQuery = "", channelId = id, enabled = true,
                 )
             }
             val roomLoaded = withContext(ctx.ioDispatcher) {
@@ -299,12 +313,12 @@ internal class FollowAndWatchlistDelegate(
                     } ?: 0L
                     val maxChOff = (st.channelPrefs.values.maxOfOrNull {
                         abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L)
-                    } ?: 0L) + (st.allEnabledChannels.maxOfOrNull { abs(it.tvgShiftMinutes.toLong()) } ?: 0L)
+                    } ?: 0L) + (candidates.maxOfOrNull { abs(it.tvgShiftMinutes.toLong()) } ?: 0L)
                     val padSec = (maxSrcOff + maxChOff).coerceAtMost(24L * 60L) * 60L
                     AutoDvrRuleEvaluator.loadBoundedProgramsAndWinners(
                         db = ctx.db,
                         rules = syntheticRules,
-                        channels = st.allEnabledChannels,
+                        channels = candidates,
                         channelPrefs = st.channelPrefs,
                         allSourcesById = allSourcesById,
                         enabledSourcesById = enabledSourcesById,
@@ -322,7 +336,7 @@ internal class FollowAndWatchlistDelegate(
                     bySourceAndTvg.getOrPut(prog.sourceId to prog.tvgIdLower) { ArrayList(4) }.add(prog)
                     byTvgAnySource.getOrPut(prog.tvgIdLower) { ArrayList(4) }.add(prog)
                 }
-                for (ch in st.allEnabledChannels) {
+                for (ch in candidates) {
                     val tvgKey = st.channelPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
                         ?: ch.tvgIdLower
                     if (tvgKey.isEmpty()) continue
@@ -333,7 +347,9 @@ internal class FollowAndWatchlistDelegate(
                         bySourceAndTvg[ch.sourceId to tvgKey] ?: byTvgAnySource[tvgKey]
                     }
                     if (!hits.isNullOrEmpty()) {
+                        evaluatedGuideChannels.add(ch.channelId)
                         val dest = merged.getOrPut(ch.channelId) { ArrayList(hits.size) }
+                        if (ch.channelId in channelsWithAlerts) dest.clear()
                         val indices = HashMap<Long, Int>(dest.size + hits.size)
                         dest.forEachIndexed { index, row -> indices[row.providerStartEpochSec()] = index }
                         val offset = (st.channelPrefs[ch.channelId]?.epgOffsetMinutes ?: 0) + ch.tvgShiftMinutes
@@ -350,15 +366,17 @@ internal class FollowAndWatchlistDelegate(
             }
             merged
         }
-        val channelsById = st.allEnabledChannels.associateBy { it.channelId }
+        val channelsById = candidates.associateBy { it.channelId }
         val allowsChannel = ctx.host.compileChannelPredicate(effectiveRules, st.channelPrefs)
         val matches = ArrayList<FollowedProgrammeMatch>()
         val seenMatches = HashSet<String>()
+        val pendingFollows = priorAlerts.mapTo(hashSetOf()) { it.reminderId }
+        val currentAlerts = hashSetOf<String>()
         var recordingsByChannel: MutableMap<String, MutableList<Recording>>? = null
         suspend fun loadRecordingsByChannel(): MutableMap<String, MutableList<Recording>> {
             recordingsByChannel?.let { return it }
             val dbRecs = withContext(ctx.ioDispatcher) {
-                runSuspendCatching { ctx.db.recordingDao().getAll() }.getOrDefault(emptyList())
+                runSuspendCatching { ctx.db.recordingDao().getAllIncludingDismissed() }.getOrDefault(emptyList())
             }
             val grouped = HashMap<String, MutableList<Recording>>()
             val seenIds = HashSet<String>(dbRecs.size + st.recordings.size)
@@ -375,12 +393,6 @@ internal class FollowAndWatchlistDelegate(
             recordingsByChannel = grouped
             return grouped
         }
-        fun isDuplicateRecording(rec: Recording, targetStartMs: Long): Boolean =
-            (rec.status == Recording.SCHEDULED ||
-                rec.status == Recording.ACTIVE ||
-                rec.status == Recording.COMPLETE ||
-                rec.status == Recording.PARTIAL) &&
-                abs(rec.startMs - targetStartMs) <= 15L * 60_000L
         fun isSessionStillCurrent(): Boolean {
             val cur = ctx.ui.value
             return cur.activeProfile.id == expectedProfileId &&
@@ -418,33 +430,37 @@ internal class FollowAndWatchlistDelegate(
                     // H13: Persist a ReminderEntity for future followed airings so background reminder schedulers fire even if the app closes.
                     if (rule.notifyEnabled && prog.startEpochSec > nowEpochSec && isSessionStillCurrent()) {
                         val remId = "follow_${rule.id}_${chId}_${prog.providerStartEpochSec()}"
-                        val triggerSec = (prog.startEpochSec - leadSec).coerceAtLeast(nowEpochSec)
-                        // A fresh guide evaluation cancels this scan. Keep an already
-                        // started upsert and platform registration together in the
-                        // controller scope so a refresh cannot strand an unbooked row.
-                        ctx.scope.async(ctx.ioDispatcher) {
-                            runSuspendCatching {
-                                val dao = ctx.db.reminderDao()
-                                val previous = dao.getById(remId)
-                                val row = ReminderEntity(
-                                    reminderId = remId, title = prog.title, subtitle = chTitle,
-                                    channelId = chId, triggerEpochSec = triggerSec,
-                                )
-                                // Avoid moving an already due reminder forward at each tick.
-                                if (previous?.fired != true && previous != row && isSessionStillCurrent() &&
-                                    (previous == null || triggerSec > nowEpochSec || previous.triggerEpochSec > nowEpochSec)
-                                ) {
-                                    dao.upsert(row)
-                                    if (ctx.ui.value.followedProgrammes.none { it.id == rule.id && it.notifyEnabled && !it.deleted } &&
-                                        ctx.ui.value.activeProfile.id == expectedProfileId) {
-                                        dao.deleteById(remId)
-                                        ctx.host.cancelFollowAlert(remId)
-                                    } else {
-                                        ctx.host.registerFollowAlert(row)
+                        currentAlerts.add(remId)
+                        if (pendingFollows.size < 200 || remId in pendingFollows) {
+                            pendingFollows.add(remId)
+                            val triggerSec = (prog.startEpochSec - leadSec).coerceAtLeast(nowEpochSec)
+                            // A fresh guide evaluation cancels this scan. Keep an already
+                            // started upsert and platform registration together in the
+                            // controller scope so a refresh cannot strand an unbooked row.
+                            ctx.scope.async(ctx.ioDispatcher) {
+                                runSuspendCatching {
+                                    val dao = ctx.db.reminderDao()
+                                    val previous = dao.getById(remId)
+                                    val row = ReminderEntity(
+                                        reminderId = remId, title = prog.title, subtitle = chTitle,
+                                        channelId = chId, triggerEpochSec = triggerSec,
+                                    )
+                                    // Avoid moving an already due reminder forward at each tick.
+                                    if (previous?.fired != true && previous != row && isSessionStillCurrent() &&
+                                        (previous == null || triggerSec > nowEpochSec || previous.triggerEpochSec > nowEpochSec)
+                                    ) {
+                                        dao.upsert(row)
+                                        if (ctx.ui.value.followedProgrammes.none { it.id == rule.id && it.notifyEnabled && !it.deleted } &&
+                                            ctx.ui.value.activeProfile.id == expectedProfileId) {
+                                            dao.deleteById(remId)
+                                            ctx.host.cancelFollowAlert(remId)
+                                        } else {
+                                            ctx.host.registerFollowAlert(row)
+                                        }
                                     }
                                 }
-                            }
-                        }.await()
+                            }.await()
+                        }
                     }
                     var scheduledDvr = false
                     val canAttemptDvr = rule.autoRecord &&
@@ -465,7 +481,9 @@ internal class FollowAndWatchlistDelegate(
                                 if (chId != rawCh.channelId) grouped[chId]?.let(::addAll)
                             }
                             val targetStartMs = prog.startEpochSec * 1000L
-                            confirmedDuplicate = existingForChannel.any { isDuplicateRecording(it, targetStartMs) }
+                            confirmedDuplicate = existingForChannel.any {
+                                AutoDvrRuleEvaluator.blocksFollowRecording(it, prog.title, targetStartMs, prog.endEpochSec * 1000L)
+                            }
                             if (!confirmedDuplicate && isSessionStillCurrent()) {
                                 scheduledDvr = ctx.host.scheduleFollowedProgrammeRecording(
                                     channel = ch,
@@ -514,6 +532,22 @@ internal class FollowAndWatchlistDelegate(
                             autoRecordScheduled = scheduledDvr,
                         ),
                     )
+                }
+            }
+        }
+        if (evaluatedGuideChannels.isNotEmpty() && isSessionStillCurrent()) {
+            val activeRules = rules.filter { it.notifyEnabled }.associateBy { it.id }
+            withContext(ctx.ioDispatcher) {
+                val dao = ctx.db.reminderDao()
+                for (row in priorAlerts) {
+                    if (row.triggerEpochSec <= nowEpochSec || row.triggerEpochSec > nowEpochSec + 7L * 86_400L ||
+                        row.channelId !in evaluatedGuideChannels || row.reminderId in currentAlerts
+                    ) continue
+                    val rule = activeRules[row.followRuleId()] ?: continue
+                    if (rule.channelId?.let { it.isNotBlank() && !it.equals(row.channelId, true) } == true) continue
+                    if (!isSessionStillCurrent() || dao.getById(row.reminderId) != row) continue
+                    dao.deleteById(row.reminderId)
+                    ctx.host.cancelFollowAlert(row.reminderId)
                 }
             }
         }

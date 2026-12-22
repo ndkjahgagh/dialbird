@@ -16,6 +16,22 @@ import java.io.IOException
 import java.nio.file.Files
 
 class AuditRemediationDesktopAgentTest {
+    @Test
+    fun daemonPollCoalescesRunningWorkAndStopsOnDisable() = kotlinx.coroutines.test.runTest {
+        var polls = 0
+        var executions = 0
+        val active = mutableSetOf<String>()
+        DvrAgentRunner.runPollLoop(
+            workerScope = this, inFlight = active,
+            enabled = { polls < 4 }, stopping = { false }, intervalMs = 100L,
+            due = { polls++; listOf("one", "one") },
+            execute = { executions++; kotlinx.coroutines.delay(150L) },
+        )
+        assertEquals(4, polls)
+        assertEquals(2, executions)
+        assertTrue(active.isEmpty())
+    }
+
 
     @Test
     fun wp01_cleanAndCorruptPrefsDoNotExplicitlyEnableDvrAndRootsHaveDistinctTaskNames() {
@@ -128,6 +144,7 @@ class AuditRemediationDesktopAgentTest {
             val prefs = WindowsPreferencesStore(winPaths)
             assertFalse(ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(prefs))
             assertEquals(0, DvrAgentRunner.runCli(arrayOf("--recover", "--data-dir", cleanDir.absolutePath)))
+            assertFalse("The module gate must prevent database creation", winPaths.databaseFile.exists())
 
             // Zero-arg MSIX StartupTask defaults to DAEMON, and unconfigured DAEMON must exit 0 without creating dirs.
             assertEquals(DvrAgentRunner.AgentCliMode.DAEMON, DvrAgentRunner.parseCliArgs(emptyArray())?.mode)

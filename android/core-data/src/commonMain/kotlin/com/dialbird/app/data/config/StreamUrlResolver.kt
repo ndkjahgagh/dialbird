@@ -66,6 +66,7 @@ expect open class StreamUrlResolverPlatformBase()
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class StreamUrlResolverBase() : StreamUrlResolverPlatformBase {
     internal fun resolveStalkerBlocking(
+        cacheKey: String,
         secrets: SourceSecrets,
         userAgent: String,
         command: String,
@@ -615,6 +616,22 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         return out
     }
 
+    /** Read every vault before replacing the process-wide registry, even in background processes. */
+    fun refreshConfiguredSecrets(
+        provider: SourceSecretProvider,
+        plexConfig: PlexConfig? = provider.getPlexConfig(),
+        userSyncConfig: UserSyncConfig? = provider.getUserSyncConfig(),
+        tmdbConfig: TmdbConfig? = provider.getTmdbConfig(),
+    ) = updateActiveConfiguredSecrets(
+        allSecrets = provider.allSecrets().values,
+        extraEpgUrls = provider.allExtraEpgUrls().values,
+        smbDvrConfig = provider.getSmbDvrConfig(),
+        jellyfinConfig = provider.getJellyfinConfig(),
+        plexConfig = plexConfig,
+        userSyncConfig = userSyncConfig,
+        tmdbConfig = tmdbConfig,
+    )
+
     fun updateActiveConfiguredSecrets(
         allSecrets: Collection<SourceSecrets>,
         extraEpgUrls: Collection<String> = emptyList(),
@@ -911,10 +928,8 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         fallbackUrls: List<String>,
     ): XtreamEditorEndpoints {
         val primary = normalizeXtreamBaseUrl(primaryUrl)
-        val retiredHosts = if (previous != null &&
-            (normalizeXtreamBaseUrl(previous.xtreamBaseUrl) != primary ||
-                previous.xtreamUsername != username || previous.xtreamPassword != password)
-        ) {
+        // Rotating the login preserves mirrors. Only a provider change retires its old hosts.
+        val retiredHosts = if (previous != null && normalizeXtreamBaseUrl(previous.xtreamBaseUrl) != primary) {
             resolveXtreamBaseCandidates(previous)
                 .mapNotNull { it.toParsedHttpUrlOrNull()?.host?.let(::normalizeHost) }
                 .toSet()
@@ -1083,7 +1098,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 ua,
                 resolvePortalLink = {
                     val command = StreamFieldCipher.open(channel.streamRef, secrets)
-                    resolveStalkerBlocking(secrets, ua, command, replay = false)
+                    resolveStalkerBlocking(stalkerCacheKey, secrets, ua, command, replay = false)
                 },
                 allowPrivateLan = allowPrivateLan,
                 resolvePortalLinkSuspend = {
@@ -1192,7 +1207,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 "stalker:${replay.replayId}",
                 ua,
                 resolvePortalLink = {
-                    resolveStalkerBlocking(secrets, ua, StreamFieldCipher.open(replay.streamRef, secrets), replay = true)
+                    resolveStalkerBlocking(stalkerCacheKey, secrets, ua, StreamFieldCipher.open(replay.streamRef, secrets), replay = true)
                 },
                 allowPrivateLan = allowPrivateLan,
                 resolvePortalLinkSuspend = {
@@ -1345,6 +1360,9 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         val durationSec = (endSec - startSec).coerceAtLeast(60L)
         val durationMin = ((durationSec + 59L) / 60L).coerceAtLeast(1L)
 
+        val effectiveCatchupId = sanitizeHeaderValue(catchupId)
+        val rawTemplate = StreamFieldCipher.open(channel.catchupSource, secrets).trim()
+        if (CatchupTemplateEngine.requiresCatchupId(rawTemplate) && effectiveCatchupId.isEmpty()) return null
         val request = buildCatchupPlaybackRequest(
             channel = channel,
             source = source,
@@ -1356,7 +1374,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
             nowEpochSec = nowEpochSec,
             globalDefaultUserAgent = globalDefaultUserAgent,
             backupDnsIndex = backupDnsIndex,
-            catchupId = sanitizeHeaderValue(catchupId),
+            catchupId = effectiveCatchupId,
             xtreamTimeshiftFormatOverride = xtreamTimeshiftFormatOverride,
         )
         if (containsCredentialPlaceholder(request.url)) return null

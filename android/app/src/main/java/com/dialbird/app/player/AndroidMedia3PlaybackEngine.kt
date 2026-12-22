@@ -930,7 +930,7 @@ class AndroidMedia3PlaybackEngine(
 
         override fun ownsCapacityLease(): Boolean {
             val slot = pool.getSlot(slotId) ?: return false
-            return StreamCapacity.device.owns(slot)
+            return slot.lastPlaybackRequest?.quota == null || StreamCapacity.device.owns(slot)
         }
 
         override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot {

@@ -323,12 +323,18 @@ object WindowsRecordingStorage {
 
     private fun isEncryptedVaultFile(file: File): Boolean {
         if (!file.isFile) return false
-        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return false
+        val raw = file.readText(Charsets.UTF_8) // An I/O failure must never be mistaken for a corrupt envelope.
         if (raw.isBlank()) return false
         val header = runCatching {
             companionJson.decodeFromString(EncryptedVaultHeader.serializer(), raw)
         }.getOrNull() ?: return false
         return header.version >= 1 && !header.ciphertextBase64.isNullOrBlank()
+    }
+
+    private fun quarantineMalformedVault(file: File) {
+        if (!file.exists()) return
+        val backup = File(file.parentFile, ".${file.name}.corrupt.${System.nanoTime()}")
+        java.nio.file.Files.move(file.toPath(), backup.toPath())
     }
 
     private fun deleteSidecarVaultFiles(file: File) {
@@ -359,13 +365,13 @@ object WindowsRecordingStorage {
         val vaultFile = sharedCompanionVaultFile(paths, createDir = true)
         if (vaultFile.isFile && !isEncryptedVaultFile(vaultFile)) {
             // Remove any corrupted/unencrypted file before writing the encrypted shared vault envelope.
-            runCatching { vaultFile.delete() }
+            quarantineMalformedVault(vaultFile)
         }
         val payload = CompanionStreamFallback(streamUrl = streamUrl, userAgent = userAgent, sourceId = sourceId)
         val encoded = companionJson.encodeToString(CompanionStreamFallback.serializer(), payload)
         vaultBackend.write(vaultFile, recordingId, encoded)
         if (!isEncryptedVaultFile(vaultFile)) {
-            runCatching { vaultFile.delete() }
+            quarantineMalformedVault(vaultFile)
             throw IllegalStateException("Companion stream fallback was not persisted as an encrypted vault envelope")
         }
         // Clean up any legacy per-recording file superseded by the shared vault entry.
@@ -387,9 +393,8 @@ object WindowsRecordingStorage {
         if (!WindowsTaskScheduler.isValidRecordingId(recordingId)) return null
         val vaultFile = sharedCompanionVaultFile(paths, createDir = false)
         if (vaultFile.isFile) {
-            if (!isEncryptedVaultFile(vaultFile)) {
-                runCatching { vaultFile.delete() }
-                deleteSidecarVaultFiles(vaultFile)
+            if (!runCatching { isEncryptedVaultFile(vaultFile) }.getOrElse { return null }) {
+                quarantineMalformedVault(vaultFile)
             } else {
                 val fromShared = runCatching {
                     val raw = vaultBackend.read(vaultFile, recordingId) ?: return@runCatching null
@@ -417,11 +422,10 @@ object WindowsRecordingStorage {
         if (!WindowsTaskScheduler.isValidRecordingId(recordingId)) return
         val vaultFile = sharedCompanionVaultFile(paths, createDir = false)
         if (vaultFile.isFile) {
-            if (isEncryptedVaultFile(vaultFile)) {
+            if (runCatching { isEncryptedVaultFile(vaultFile) }.getOrElse { return }) {
                 runCatching { DesktopVaultBackend.delete(vaultFile, recordingId) }
             } else {
-                runCatching { vaultFile.delete() }
-                deleteSidecarVaultFiles(vaultFile)
+                quarantineMalformedVault(vaultFile)
             }
         }
         // Also delete any legacy per-recording file and its sidecar lock/key files.
@@ -445,9 +449,8 @@ object WindowsRecordingStorage {
         var pruned = 0
         val vaultFile = File(dir, SHARED_COMPANION_VAULT_FILE_NAME)
         if (vaultFile.isFile) {
-            if (!isEncryptedVaultFile(vaultFile)) {
-                runCatching { vaultFile.delete() }
-                deleteSidecarVaultFiles(vaultFile)
+            if (!runCatching { isEncryptedVaultFile(vaultFile) }.getOrElse { return 0 }) {
+                quarantineMalformedVault(vaultFile)
             } else {
                 runCatching {
                     val store = DesktopCredentialStore(vaultFile)
@@ -488,13 +491,13 @@ object WindowsRecordingStorage {
 
     fun isValidWritableDirectory(dir: File?): Boolean {
         if (dir == null) return false
-        if (dir.exists()) return dir.isDirectory && dir.canWrite()
-        return runCatching { dir.mkdirs() }.getOrDefault(false) && dir.isDirectory && dir.canWrite()
+        return dir.isDirectory && dir.canWrite()
     }
 
     fun resolveConfiguredRootDir(paths: WindowsPlatformPaths, prefs: PreferencesStore): File {
         val configured = parseLocalDirectoryPath(prefs.getString(Recording.PREF_DVR_SAF_TREE_URI))
-        if (configured != null && isValidWritableDirectory(configured)) {
+        if (configured != null) {
+            if (!isValidWritableDirectory(configured)) throw java.io.IOException("Configured recording volume is offline")
             return configured
         }
         paths.ensureDirectories()
@@ -1023,6 +1026,7 @@ object WindowsRecordingStorage {
         var allDeleted = true
         var handledExplicitLocalUri = false
         val explicitTarget = parseLocalDirectoryPath(recording.safDocumentUri)
+        if (explicitTarget != null && !explicitTarget.exists() && explicitTarget.parentFile?.isDirectory != true) return false
         explicitTarget?.let { direct ->
             if (direct.isFile && isVerifiedDirectMediaFile(direct, recording, roots)) {
                 handledExplicitLocalUri = true

@@ -141,6 +141,24 @@ class WaveP33B1AndroidPlayerTest {
             ),
         )
 
+        val compatibility = authedReq.copy(preferredEngine = PlaybackEnginePreference.COMPATIBILITY)
+        assertEquals(
+            DualEngineRoutingPolicy.EngineTarget.MEDIA3,
+            DualEngineRoutingPolicy.selectInitialEngine(0, false, compatibility, autoCfg),
+        )
+        val clear = authedReq.copy(headers = emptyMap())
+        assertFalse(DualEngineRoutingPolicy.canAutoRoute(clear, live = true))
+        assertTrue(DualEngineRoutingPolicy.canAutoRoute(clear.copy(allowPrivateLan = true), live = true))
+        fun hints(path: String) = DualEngineRoutingPolicy.StreamRoutingHints.fromRequest(
+            clear.copy(url = "https://cdn.example.invalid/$path"),
+            autoCfg.copy(channelId = "1080i"),
+        )
+        assertEquals(5, hints("dvhe.05.06.mp4").dolbyVisionProfile)
+        assertEquals(5, hints("dvh1.05.mp4").dolbyVisionProfile)
+        assertEquals(0, hints("profile_1080p.ts").dolbyVisionProfile)
+        assertEquals(10, hints("profile_10.ts").dolbyVisionProfile)
+        assertFalse(hints("channel.ts").isInterlaced1080Broadcast)
+
         val publicExtensionless = ResolvedPlaybackRequest(
             url = "https://evil.example.invalid/live/1080i/stream",
             userAgent = "Dialbird/3.5",

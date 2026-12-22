@@ -464,7 +464,8 @@ enum AppleNetworkAddressPolicy {
         let bare = stripIpv6Zone(unbracketed)
         let normalized = bare.hasSuffix(".") ? String(bare.dropLast()) : bare
 
-        if normalized.hasSuffix(".local") ||
+        if (!normalized.contains(".") && !normalized.contains(":")) ||
+            normalized.hasSuffix(".local") ||
             normalized.hasSuffix(".lan") ||
             normalized.hasSuffix(".home") ||
             normalized.hasSuffix(".home.arpa") ||
@@ -603,24 +604,35 @@ enum AppleNetworkAddressPolicy {
     /// Resolves `host` via `getaddrinfo` (or returns the literal IP if already canonical) and filters
     /// addresses according to `allowPrivateLan`, rejecting loopback/metadata always and rejecting
     /// private LAN IPs when `allowPrivateLan == false`.
-    static func resolveAndValidateUpstreamIPs(
+    static func resolveAndValidateUpstreamIPs(host: String, allowPrivateLan: Bool) -> [String]? {
+        guard case .approved(let ips) = resolveUpstream(host: host, allowPrivateLan: allowPrivateLan) else { return nil }
+        return ips
+    }
+
+    enum UpstreamResolution {
+        case approved([String])
+        case blocked
+        case dnsFailure
+    }
+
+    static func resolveUpstream(
         host rawHost: String,
         allowPrivateLan: Bool
-    ) -> [String]? {
+    ) -> UpstreamResolution {
         let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !hasControlOrInjectionChars(trimmed) else { return nil }
+        guard !trimmed.isEmpty, !hasControlOrInjectionChars(trimmed) else { return .blocked }
         let bare = stripIpv6Zone(stripBrackets(trimmed))
-        guard !bare.isEmpty, !isLoopbackOrMetadataHost(bare) else { return nil }
-        if !allowPrivateLan && isPrivateOrLanHost(bare) { return nil }
+        guard !bare.isEmpty, !isLoopbackOrMetadataHost(bare) else { return .blocked }
+        if !allowPrivateLan && isPrivateOrLanHost(bare) { return .blocked }
 
         if parseCanonicalIpv4(bare) != nil || parseIpv6Bytes(bare) != nil {
-            return [bare]
+            return .approved([bare])
         }
 
         let lowerBare = bare.lowercased()
         let cacheHost = lowerBare.hasSuffix(".") ? String(lowerBare.dropLast()) : lowerBare
         if let cached = AppleDnsCache.shared.get(host: cacheHost, allowPrivateLan: allowPrivateLan) {
-            return cached
+            return .approved(cached)
         }
         let cacheGeneration = AppleDnsCache.shared.currentGeneration()
 
@@ -629,7 +641,7 @@ enum AppleNetworkAddressPolicy {
         hints.ai_socktype = SOCK_STREAM
         var resPtr: UnsafeMutablePointer<addrinfo>?
         let rc = getaddrinfo(bare, nil, &hints, &resPtr)
-        guard rc == 0, let first = resPtr else { return nil }
+        guard rc == 0, let first = resPtr else { return .dnsFailure }
         defer { freeaddrinfo(first) }
 
         var ipv4List: [String] = []
@@ -662,14 +674,14 @@ enum AppleNetworkAddressPolicy {
             }
         }
         let ordered = ipv4List + ipv6List
-        guard !ordered.isEmpty else { return nil }
+        guard !ordered.isEmpty else { return .blocked }
         AppleDnsCache.shared.set(
             host: cacheHost,
             allowPrivateLan: allowPrivateLan,
             ips: ordered,
             expectedGeneration: cacheGeneration
         )
-        return ordered
+        return .approved(ordered)
     }
 }
 
@@ -702,9 +714,15 @@ final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
     private let maxRedirects: Int
     private let blockHttpsDowngrade: Bool
     private let lock = NSLock()
-    /// Keyed by `ObjectIdentifier(task)` so `shared` can safely serve multiple `URLSession` instances
-    /// without per-session `taskIdentifier` collisions.
-    private var hopStates: [ObjectIdentifier: HopState] = [:]
+    private final class TaskState {
+        weak var task: URLSessionTask?
+        let state: HopState
+        init(_ task: URLSessionTask, state: HopState) {
+            self.task = task
+            self.state = state
+        }
+    }
+    private var hopStates: [ObjectIdentifier: TaskState] = [:]
 
     init(
         customAuthHeaderNames: Set<String> = [],
@@ -836,8 +854,8 @@ final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
         let taskKey = ObjectIdentifier(task)
         lock.lock()
         var state: HopState
-        if let existing = hopStates[taskKey] {
-            state = existing
+        if let existing = hopStates[taskKey], existing.task === task {
+            state = existing.state
         } else {
             let origUrl = task.originalRequest?.url
             let origOrigin = origUrl.flatMap(AppleStreamSecurity.NormalizedOrigin.init(url:))
@@ -875,7 +893,8 @@ final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
         if eval.request != nil {
             state.stillSameOrigin = eval.nextSameOrigin
             state.leftLanZone = eval.nextLeftLanZone
-            hopStates[taskKey] = state
+            if hopStates.count > 128 { hopStates = hopStates.filter { $0.value.task != nil } }
+            hopStates[taskKey] = TaskState(task, state: state)
         } else {
             hopStates.removeValue(forKey: taskKey)
         }

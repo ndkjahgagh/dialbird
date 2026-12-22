@@ -475,7 +475,7 @@ def verify_static(apple_root):
         privacy_specs = [
             (
                 apple_root / "Dialbird/Resources/PrivacyInfo.xcprivacy",
-                {"NSPrivacyAccessedAPICategoryUserDefaults", "NSPrivacyAccessedAPICategorySystemBootTime"},
+                {"NSPrivacyAccessedAPICategoryUserDefaults", "NSPrivacyAccessedAPICategorySystemBootTime", "NSPrivacyAccessedAPICategoryDiskSpace"},
             ),
             (
                 apple_root / "DialbirdTopShelf/Resources/PrivacyInfo.xcprivacy",
@@ -483,7 +483,7 @@ def verify_static(apple_root):
             ),
             (
                 apple_root / "DialbirdCore/PrivacyInfo.xcprivacy",
-                {"NSPrivacyAccessedAPICategoryUserDefaults", "NSPrivacyAccessedAPICategorySystemBootTime"},
+                {"NSPrivacyAccessedAPICategoryUserDefaults", "NSPrivacyAccessedAPICategorySystemBootTime", "NSPrivacyAccessedAPICategoryDiskSpace"},
             ),
         ]
         for manifest_path, req_cats in privacy_specs:
@@ -492,6 +492,13 @@ def verify_static(apple_root):
             require(plist.get("NSPrivacyTracking") is False, f"{manifest_path} must declare NSPrivacyTracking=false")
             api_types = plist.get("NSPrivacyAccessedAPITypes") or []
             declared = {entry.get("NSPrivacyAccessedAPIType") for entry in api_types if isinstance(entry, dict)}
+            disk = "NSPrivacyAccessedAPICategoryDiskSpace"
+            if disk in req_cats:
+                require(any(
+                    isinstance(entry, dict) and entry.get("NSPrivacyAccessedAPIType") == disk
+                    and "E174.1" in (entry.get("NSPrivacyAccessedAPITypeReasons") or [])
+                    for entry in api_types
+                ), f"{manifest_path} missing DiskSpace reason E174.1")
             missing_cats = sorted(req_cats - declared)
             require(not missing_cats, f"{manifest_path} missing required API categories: {missing_cats}")
 

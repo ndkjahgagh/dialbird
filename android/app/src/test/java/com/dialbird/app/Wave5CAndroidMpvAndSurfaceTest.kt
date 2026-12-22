@@ -386,21 +386,21 @@ class Wave5CAndroidMpvAndSurfaceTest {
                 swFallbackAttempted = false,
             ),
         )
-        // Buffering resets baseline cleanly
-        assertEquals(
-            AndroidMpvPlaybackEngine.SmoothnessEscalation.NONE,
-            detector.evaluate(
-                totalDroppedFrames = 100,
-                expectedFps = 60f,
-                nowMs = 11_000L,
-                isPlaying = true,
-                isBuffering = true,
-                firstFrameRendered = true,
-                activeVo = "gpu",
-                decoderMode = VideoDecoderMode.SOFTWARE,
-                swFallbackAttempted = true,
-            ),
+        // Buffering breaks consecutive severe windows even if escalation is otherwise possible.
+        fun sample(drops: Int, atMs: Long, buffering: Boolean) = detector.evaluate(
+            totalDroppedFrames = drops,
+            expectedFps = 60f,
+            nowMs = atMs,
+            isPlaying = true,
+            isBuffering = buffering,
+            firstFrameRendered = true,
+            activeVo = "gpu",
+            decoderMode = VideoDecoderMode.HARDWARE,
+            swFallbackAttempted = false,
         )
+        assertEquals(AndroidMpvPlaybackEngine.SmoothnessEscalation.NONE, sample(100, 11_000L, false))
+        assertEquals(AndroidMpvPlaybackEngine.SmoothnessEscalation.NONE, sample(120, 13_000L, true))
+        assertEquals(AndroidMpvPlaybackEngine.SmoothnessEscalation.NONE, sample(140, 15_000L, false))
     }
 
     @Test

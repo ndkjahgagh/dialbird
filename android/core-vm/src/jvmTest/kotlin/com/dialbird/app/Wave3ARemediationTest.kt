@@ -39,7 +39,7 @@ class Wave3ARemediationTest {
     }
 
     @Test
-    fun compositeJobRegistryCatchesUncaughtBackgroundExceptions() = runBlocking {
+    fun compositeJobRegistryCatchesUncaughtBackgroundExceptions() = kotlinx.coroutines.test.runTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val registry = CompositeJobRegistry()
         val job1 = registry.launchKeyed(scope, "boom-keyed") {

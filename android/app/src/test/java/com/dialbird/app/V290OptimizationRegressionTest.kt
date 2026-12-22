@@ -505,8 +505,9 @@ class V290OptimizationRegressionTest {
         val baseUrl = StreamUrlResolver.resolveCatchupPlayback(ch, prog, src, secrets, catchupOffsetMinutes = 0, nowEpochSec = 1_750_010_000L)!!.url
         val shiftedPlus = StreamUrlResolver.resolveCatchupPlayback(ch, prog, src, secrets, catchupOffsetMinutes = 15, nowEpochSec = 1_750_010_000L)!!.url
         val shiftedMinus = StreamUrlResolver.resolveCatchupPlayback(ch, prog, src, secrets, catchupOffsetMinutes = -30, nowEpochSec = 1_750_010_000L)!!.url
-        assertNotEquals(baseUrl, shiftedPlus)
-        assertNotEquals(baseUrl, shiftedMinus)
+        assertTrue(baseUrl.endsWith("/60/2025-06-15:15-06/42.ts"))
+        assertTrue(shiftedPlus.endsWith("/60/2025-06-15:15-21/42.ts"))
+        assertTrue(shiftedMinus.endsWith("/60/2025-06-15:14-36/42.ts"))
 
         val secretStore = InMemorySecretStore().apply { setSecrets("xt1", secrets) }
         val offsets = mapOf("xt1" to -30)

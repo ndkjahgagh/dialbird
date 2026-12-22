@@ -525,7 +525,7 @@ fun AllChannelsScreen(
                 },
             )
 
-            if (!state.hasLoadedCatalog && filtered.isEmpty() && state.epgSearchResults.isEmpty() && state.liveNowSearchResults.isEmpty()) {
+            if ((!state.hasLoadedCatalog || isFilteringInFlight) && filtered.isEmpty() && state.epgSearchResults.isEmpty() && state.liveNowSearchResults.isEmpty()) {
                 val shimmer = rememberShimmerProgress()
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     repeat(6) {
@@ -686,6 +686,12 @@ fun AllChannelsScreen(
             activeTimeZone = activeTimeZone,
             use24Hour = state.use24HourTime,
             reminders = state.reminders,
+            recordings = if (state.enabledModules.effectiveDvr) state.recordings else emptyList(),
+            dispatcharrRecordings = if (state.enabledModules.effectiveDvr) state.dispatcharrRecordings else emptyList(),
+            onViewRecording = {
+                selectedEpgHit = null
+                if (state.enabledModules.effectiveDvr) viewModel.selectSection(NavSection.RECORDINGS)
+            },
             allowCatchup = allowCatchup,
             isFollowedProgramme = isFollowed,
             canRecord = state.enabledModules.effectiveDvr && canMutate,

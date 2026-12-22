@@ -281,6 +281,7 @@ struct HybridRootView: View {
                     }
                 }
                 .buttonStyle(.dialbirdFocus(cornerRadius: 10))
+                .accessibilityLabel(model.loc(railCollapsed ? "apple_expand_rail" : "apple_collapse_rail"))
             }
             .padding(.horizontal, railCollapsed ? 10 : 14)
             .padding(.top, 14)
@@ -312,6 +313,7 @@ struct HybridRootView: View {
                             )
                         }
                         .buttonStyle(.dialbirdFocus(cornerRadius: 10))
+                        .accessibilityLabel(model.loc(item.titleKey))
                         .accessibilityAddTraits(st.activeSection == item.section ? [.isSelected] : [])
                     }
                 }
@@ -352,6 +354,7 @@ struct HybridRootView: View {
                 .padding(.vertical, 8)
             }
             .buttonStyle(.dialbirdFocus(cornerRadius: 10))
+            .accessibilityLabel(model.loc("settings_cat_profiles") + ", " + st.activeProfile.name)
 
             if !railCollapsed {
                 VStack(alignment: .leading, spacing: 4) {

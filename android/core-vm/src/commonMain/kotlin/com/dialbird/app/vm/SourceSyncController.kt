@@ -144,6 +144,12 @@ class SourceSyncController(
     val syncStatusText: StateFlow<String> = _syncStatusText.asStateFlow()
 
     @Volatile private var syncJob: Job? = null
+        set(value) {
+            field = value
+            value?.invokeOnCompletion {
+                if (syncJob === value) activeSyncScope = null
+            }
+        }
     @Volatile private var launchSyncGraceJob: Job? = null
 
     /** M89: Tracks the active sync's scope so source edits/toggles/deletes can resume interrupted other-source syncs. */
@@ -320,15 +326,7 @@ class SourceSyncController(
 
     fun refreshActiveConfiguredSecrets() {
         runCatching {
-            StreamUrlResolver.updateActiveConfiguredSecrets(
-                allSecrets = secretStore.allSecrets().values,
-                extraEpgUrls = secretStore.allExtraEpgUrls().values,
-                smbDvrConfig = secretStore.getSmbDvrConfig(),
-                jellyfinConfig = secretStore.getJellyfinConfig(),
-                plexConfig = secretStore.getPlexConfig(),
-                userSyncConfig = secretStore.getUserSyncConfig(),
-                tmdbConfig = secretStore.getTmdbConfig(),
-            )
+            StreamUrlResolver.refreshConfiguredSecrets(secretStore)
         }
     }
 
@@ -792,28 +790,35 @@ class SourceSyncController(
             host.openSettings()
             return
         }
-        scope.launch(ioDispatcher) {
-            var blockedByParental = false
-            val needsSync = configMutex.withLock {
-                if (ui.value.isMutationRestricted) {
-                    blockedByParental = true
-                    return@withLock null
-                }
-                val existing = db.extraEpgSourceDao().getById(id) ?: return@withLock null
-                val nextEnabled = !existing.enabled
+        scope.launch {
+            runSuspendCatching { toggleExtraEpgSourceAndAwait(id) }
+                .onFailure { showToast(str(VmStringKey.ERR_SYNC_COULD_NOT_FINISH)) }
+        }
+    }
+
+    internal suspend fun toggleExtraEpgSourceAndAwait(id: String) = withContext(ioDispatcher) {
+        var blockedByParental = false
+        val needsSync = configMutex.withLock {
+            if (ui.value.isMutationRestricted) {
+                blockedByParental = true
+                return@withLock null
+            }
+            val existing = checkNotNull(db.extraEpgSourceDao().getById(id))
+            val nextEnabled = !existing.enabled
+            SyncRepository.globalSyncMutex.withLock {
                 db.extraEpgSourceDao().setEnabled(id, nextEnabled)
-                if (nextEnabled && existing.programCount == 0) existing.copy(enabled = true, epgUrl = "") else null
+                SyncRepository.invalidateGuideProjection()
             }
-            if (blockedByParental) {
-                showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
-                return@launch
-            }
-            if (needsSync != null) {
-                syncExtraEpgSourcesLocked(listOf(needsSync))
-            }
-            withContext(mainImmediate) {
-                host.rebuildEpgAndSportsIndex()
-            }
+            if (nextEnabled && existing.programCount == 0) existing.copy(enabled = true, epgUrl = "") else null
+        }
+        if (blockedByParental) {
+            error(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+        }
+        if (needsSync != null) {
+            syncExtraEpgSourcesLocked(listOf(needsSync))
+        }
+        withContext(mainImmediate) {
+            host.rebuildEpgAndSportsIndex()
         }
     }
 
@@ -822,38 +827,46 @@ class SourceSyncController(
             host.openSettings()
             return
         }
-        scope.launch(ioDispatcher) {
-            var blockedByParental = false
-            configMutex.withLock {
-                if (ui.value.isMutationRestricted) {
-                    blockedByParental = true
-                    return@withLock
-                }
-                SyncRepository.globalSyncMutex.withLock {
-                    if (db.playlistSourceDao().getById(id) == null) {
-                        db.epgProgramDao().deleteBySource(id)
-                    }
-                    db.extraEpgSourceDao().deleteById(id)
-                    runCatching { secretStore.deleteExtraEpgUrl(id) }
-                    refreshActiveConfiguredSecrets()
-                }
-            }
-            if (blockedByParental) {
-                showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
-                return@launch
-            }
-            val extraHosts = buildExtraEpgDisplayHosts()
-            withContext(mainImmediate) {
-                ui.update { it.copy(extraEpgDisplayHosts = extraHosts) }
-                host.rebuildEpgAndSportsIndex()
-            }
-            showToast(str(VmStringKey.ERR_EXTRA_EPG_REMOVED))
+        scope.launch {
+            runSuspendCatching { deleteExtraEpgSourceAndAwait(id) }
+                .onFailure { showToast(str(VmStringKey.ERR_SYNC_COULD_NOT_FINISH)) }
         }
+    }
+
+    internal suspend fun deleteExtraEpgSourceAndAwait(id: String) = withContext(ioDispatcher) {
+        var blockedByParental = false
+        configMutex.withLock {
+            if (ui.value.isMutationRestricted) {
+                blockedByParental = true
+                return@withLock
+            }
+            SyncRepository.globalSyncMutex.withLock {
+                checkNotNull(db.extraEpgSourceDao().getById(id))
+                if (db.playlistSourceDao().getById(id) == null) {
+                    db.epgProgramDao().deleteBySource(id)
+                    db.epgProgramDao().deleteStagingBySource("${id}__staging")
+                }
+                db.extraEpgSourceDao().deleteById(id)
+                SyncRepository.invalidateGuideProjection()
+                secretStore.deleteExtraEpgUrl(id)
+                refreshActiveConfiguredSecrets()
+            }
+        }
+        if (blockedByParental) {
+            error(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+        }
+        val extraHosts = buildExtraEpgDisplayHosts()
+        withContext(mainImmediate) {
+            ui.update { it.copy(extraEpgDisplayHosts = extraHosts) }
+            host.rebuildEpgAndSportsIndex()
+        }
+        showToast(str(VmStringKey.ERR_EXTRA_EPG_REMOVED))
     }
 
     fun syncExtraEpgSourcesNow() {
         cancelPendingLaunchSync()
         if (syncJob?.isActive == true) return
+        activeSyncScope = null
         syncJob = scope.launch {
             val enabled = withContext(ioDispatcher) { db.extraEpgSourceDao().getEnabled() }
             if (enabled.isEmpty()) return@launch
@@ -891,6 +904,32 @@ class SourceSyncController(
         syncDueSources(LaunchSyncPlan(LaunchSyncAction.EPG_ONLY, setOf(id), emptySet()))
     }
 
+    private suspend fun refreshEpgOnly(): List<String> {
+        val summary = syncRepository.syncEpgOnlyEnabledSources(ui.value.defaultUserAgent)
+        val extraError = withContext(ioDispatcher) {
+            val enabled = db.extraEpgSourceDao().getEnabled()
+            if (enabled.isEmpty()) null else syncExtraEpgSourcesLocked(enabled)
+        }
+        host.rebuildEpgAndSportsIndex()
+        return summary.errorMessages + listOfNotNull(extraError)
+    }
+
+    internal suspend fun syncEpgForEditor(): String = withContext(mainImmediate) {
+        check(!ui.value.isMutationRestricted && !ui.value.isSyncing && syncJob?.isActive != true)
+        cancelPendingLaunchSync()
+        beginSync(str(VmStringKey.SETTINGS_BG_SYNC_EPG_RUNNING))
+        var status = str(VmStringKey.ERR_SYNC_INTERRUPTED)
+        try {
+            val errors = refreshEpgOnly()
+            status = errors.firstOrNull() ?: str(VmStringKey.SETTINGS_BG_SYNC_EPG_DONE)
+            runPostSyncHooks(refreshSports = true, forceSports = false)
+            check(errors.isEmpty())
+            status
+        } finally {
+            endSync(status)
+        }
+    }
+
     fun syncEpgOnlyNow() {
         cancelPendingLaunchSync()
         if (syncJob?.isActive == true) return
@@ -905,15 +944,7 @@ class SourceSyncController(
                 }
             }
             val synced = try {
-                val summary = syncRepository.syncEpgOnlyEnabledSources(ui.value.defaultUserAgent)
-                val enabledExtra = withContext(ioDispatcher) { db.extraEpgSourceDao().getEnabled() }
-                val extraError = if (enabledExtra.isNotEmpty()) {
-                    withContext(ioDispatcher) { syncExtraEpgSourcesLocked(enabledExtra) }
-                } else {
-                    null
-                }
-                host.rebuildEpgAndSportsIndex()
-                val allErrors = summary.errorMessages + listOfNotNull(extraError)
+                val allErrors = refreshEpgOnly()
                 val doneStatus = if (allErrors.isEmpty()) {
                     str(VmStringKey.SETTINGS_BG_SYNC_EPG_DONE)
                 } else {
@@ -1443,11 +1474,14 @@ class SourceSyncController(
                         return@withLock
                     }
                     val remindersToCancel = withContext(ioDispatcher) {
-                        val srcChannelIds = db.channelDao().getBySource(sourceId).map { it.channelId }.toSet()
+                        val srcChannelIds = db.channelDao().getChannelIdsForSource(sourceId).toSet()
                         if (srcChannelIds.isEmpty()) emptyList()
                         else db.reminderDao().getPending().filter { it.channelId in srcChannelIds }.map { it.reminderId }
                     }
-                    syncRepository.deleteSource(sourceId)
+                    val cancelledBookings = syncRepository.deleteSource(sourceId)
+                    withContext(ioDispatcher) {
+                        cancelledBookings.forEach { id -> runCatching { platform.cancelRecordingAlarm(id) } }
+                    }
                     remindersToCancel.forEach(platform::cancelReminderAlarm)
                     withContext(ioDispatcher) { refreshActiveConfiguredSecrets() }
                 }

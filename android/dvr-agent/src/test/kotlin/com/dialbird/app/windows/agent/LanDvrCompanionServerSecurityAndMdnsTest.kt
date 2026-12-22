@@ -261,8 +261,8 @@ class LanDvrCompanionServerSecurityAndMdnsTest {
             val ssrfSchedJson = """
                 {
                   "id":"apple_ssrf_1",
-                  "channelId":"unknown-ch",
-                  "sourceId":"unknown-src",
+                  "channelId":"win-ch-1",
+                  "sourceId":"win-src-1",
                   "title":"Bad Stream",
                   "startMs":${clockMs.get() + 60_000L},
                   "endMs":${clockMs.get() + 120_000L},
@@ -275,7 +275,11 @@ class LanDvrCompanionServerSecurityAndMdnsTest {
                     .header("Authorization", "Bearer $bearer")
                     .post(ssrfSchedJson.toRequestBody("application/json".toMediaType()))
                     .build(),
-            ).execute().use { resp -> assertEquals(400, resp.code) }
+            ).execute().use { resp ->
+                assertEquals(400, resp.code)
+                assertEquals("Unsafe or invalid streamUrl", Json.parseToJsonElement(resp.body!!.string()).jsonObject["error"]!!.jsonPrimitive.content)
+            }
+            assertEquals(null, WindowsRecordingStorage.readCompanionStreamFallback(paths, "apple_ssrf_1"))
 
             // Path traversal / invalid id on cancel must return 400.
             client.newCall(

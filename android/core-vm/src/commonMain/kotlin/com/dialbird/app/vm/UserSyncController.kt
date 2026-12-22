@@ -65,6 +65,7 @@ class UserSyncController(
     private val syncApprovalError: suspend (String?, List<SyncParentalRelaxation>) -> String? =
         { _, _ -> strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) },
     private val profileSessionGeneration: () -> Long = { 0L },
+    private val purgeProfileDownloads: (suspend (String) -> Unit)? = null,
 ) : DomainController(parent) {
     private val syncMutex = Mutex()
     private val configMutex = Mutex()
@@ -80,6 +81,7 @@ class UserSyncController(
             secretProvider = secretProvider,
             webDavTransport = webDavTransport,
             deleteDownloadFile = deleteDownloadFile,
+            purgeProfileDownloads = purgeProfileDownloads,
             ioDispatcher = ioDispatcher,
         )
     }
@@ -505,6 +507,7 @@ class UserSyncController(
             UserSyncResult.Failed(redactSyncError(t.message ?: t::class.simpleName, cfg, smbCfg))
         }
 
+        var applyFailure: String? = null
         try {
             when (result) {
                 is UserSyncResult.NotConfigured -> {
@@ -555,7 +558,9 @@ class UserSyncController(
                         onSyncApplied()
                     } catch (c: CancellationException) {
                         throw c
-                    } catch (_: Throwable) {
+                    } catch (_: Exception) {
+                        applyFailure = strings.str(VmStringKey.USER_SYNC_RESTART_REQUIRED)
+                        withContext(mainImmediate) { toasts.showToast(checkNotNull(applyFailure)) }
                     }
                     val sameRemote = updatedCfg != null && updatedCfg.isConfigured &&
                         updatedCfg.backend == cfg.backend &&
@@ -593,7 +598,7 @@ class UserSyncController(
                                             updatedCfg.lastSyncEpochMs
                                         },
                                         lastSyncSummary = if (sameRemote) summary else cur.userSyncStatus.lastSyncSummary,
-                                        lastSyncError = null,
+                                        lastSyncError = applyFailure,
                                         pendingParentalRelaxations = emptyList(),
                                         pendingParentalReviewId = 0L,
                                     ),
@@ -603,7 +608,7 @@ class UserSyncController(
                                         isSyncing = false,
                                         lastSyncEpochMs = result.syncedAtEpochMs,
                                         lastSyncSummary = summary,
-                                        lastSyncError = null,
+                                        lastSyncError = applyFailure,
                                         pendingParentalRelaxations = emptyList(),
                                         pendingParentalReviewId = 0L,
                                     ),
@@ -664,7 +669,7 @@ class UserSyncController(
                 }
             }
         }
-        result
+        applyFailure?.let { UserSyncResult.Failed(it) } ?: result
     }
 
     fun recordFavoriteChange(profileId: String, channelId: String, deleted: Boolean) {
@@ -749,15 +754,7 @@ class UserSyncController(
 
     private fun refreshActiveConfiguredSecrets(userSyncConfig: UserSyncConfig) {
         runCatching {
-            StreamUrlResolver.updateActiveConfiguredSecrets(
-                allSecrets = secretProvider.allSecrets().values,
-                extraEpgUrls = secretProvider.allExtraEpgUrls().values,
-                smbDvrConfig = secretProvider.getSmbDvrConfig(),
-                jellyfinConfig = secretProvider.getJellyfinConfig(),
-                plexConfig = secretProvider.getPlexConfig(),
-                userSyncConfig = userSyncConfig,
-                tmdbConfig = secretProvider.getTmdbConfig(),
-            )
+            StreamUrlResolver.refreshConfiguredSecrets(secretProvider, userSyncConfig = userSyncConfig)
         }
     }
 

@@ -573,6 +573,13 @@ internal class ParentalSessionCoordinator(
                 base
             }
         }
+        if (curSnap.effectiveParentRules.restricted && !effRules.restricted) {
+            store.jellyfin.jellyfinHomeStale = true
+            val source = curSnap.vodCapableSources.firstOrNull { it.id == curSnap.iptvVod.selectedSourceId }
+            if (source != null && curSnap.enabledModules.iptvVod) {
+                store.vod.loadIptvVodCategoriesInternal(source, curSnap.iptvVod.selectedKind, forceRefresh = true)
+            }
+        }
         val postUpdateGen = store.catalogProjection.catalogProjectionGen.incrementAndGet()
         val shouldResyncJellyfinAuth = curSnap.enabledModules.jellyfin && curSnap.jellyfin.isConfigured && !(effRules.restricted && effRules.lockReplays)
         val shouldResyncPlexAuth = curSnap.enabledModules.plex && curSnap.plex.isConfigured && !(effRules.restricted && effRules.lockReplays)
@@ -608,7 +615,7 @@ internal class ParentalSessionCoordinator(
             if (latestState.parent != rules) return@launchKeyed
             if (store.catalogProjection.catalogProjectionGen.get() != postUpdateGen && latestState.hasLoadedCatalog) return@launchKeyed
             if (!store.uiStateHolder.value.enabledModules.iptvLive) {
-                val cwItems = store.catalogProjection.rawContinueWatching
+                val cwItems = store.catalogProjection.allProgressRows
                 withContext(store.mainImmediate) {
                     store.uiStateHolder.update { cur -> store.catalogProjection.projectWatchProgress(cur, cwItems) }
                 }
@@ -779,6 +786,14 @@ internal class ParentalSessionCoordinator(
         }
     }
 
+    private class EpgPreferenceCache(
+        val channels: List<ChannelEntity>,
+        val rules: ParentRules,
+        val preferences: Map<String, ChannelPrefEntity>,
+        val sanitized: Map<String, ChannelPrefEntity>,
+    )
+    private val epgPreferenceCache = com.dialbird.app.vm.core.VmAtomicReference<EpgPreferenceCache?>(null)
+
     fun sanitizeChannelPrefsForParental(
         chPrefs: Map<String, ChannelPrefEntity>,
         rules: ParentRules,
@@ -795,6 +810,13 @@ internal class ParentalSessionCoordinator(
             }
             return sanitized
         }
+        epgPreferenceCache.get()?.let { cached ->
+            if (cached.channels === rawChannels && cached.rules == rules && cached.preferences === chPrefs) return cached.sanitized
+        }
+        fun cache(result: Map<String, ChannelPrefEntity>): Map<String, ChannelPrefEntity> {
+            epgPreferenceCache.set(EpgPreferenceCache(rawChannels, rules, chPrefs, result))
+            return result
+        }
         val blockedCustomTvgs = HashSet<String>()
         val allowedNativeTvgs = HashSet<String>()
         for (ch in rawChannels) {
@@ -806,7 +828,7 @@ internal class ParentalSessionCoordinator(
                 blockedCustomTvgs.add(tvg)
             }
         }
-        if (blockedCustomTvgs.isEmpty()) return chPrefs
+        if (blockedCustomTvgs.isEmpty()) return cache(chPrefs)
         var mutated = false
         val sanitized = HashMap<String, ChannelPrefEntity>(chPrefs.size)
         for ((chId, pref) in chPrefs) {
@@ -818,7 +840,7 @@ internal class ParentalSessionCoordinator(
                 sanitized[chId] = pref
             }
         }
-        return if (mutated) sanitized else chPrefs
+        return cache(if (mutated) sanitized else chPrefs)
     }
 
     fun filterRecordingsForState(

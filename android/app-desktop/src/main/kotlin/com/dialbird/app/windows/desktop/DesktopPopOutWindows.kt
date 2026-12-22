@@ -3,7 +3,10 @@ package com.dialbird.app.windows.desktop
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -127,8 +130,7 @@ internal class DesktopFullscreenToggleState(
     private val windowState: WindowState,
     initialPrePlacement: WindowPlacement = WindowPlacement.Floating,
 ) {
-    var isFullscreen by mutableStateOf(false)
-        private set
+    val isFullscreen: Boolean get() = windowState.placement == WindowPlacement.Fullscreen
     private var preFullscreenPlacement by mutableStateOf(initialPrePlacement)
     private var consumeNextEscapeKeyUp by mutableStateOf(false)
 
@@ -139,13 +141,11 @@ internal class DesktopFullscreenToggleState(
         } else {
             WindowPlacement.Floating
         }
-        isFullscreen = true
         windowState.placement = WindowPlacement.Fullscreen
     }
 
     fun exitFullscreen() {
         if (!isFullscreen) return
-        isFullscreen = false
         windowState.placement = preFullscreenPlacement
     }
 
@@ -832,7 +832,9 @@ private fun PopOutMultiViewTileSurface(
     onDoubleClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var keyboardFocus by remember(tileIndex) { mutableStateOf(false) }
     val borderColor = when {
+        keyboardFocus -> Color.White
         isAudio -> videoAccent
         isFocused -> DialbirdLiveGreen
         else -> Color(0x335E7790)
@@ -846,12 +848,14 @@ private fun PopOutMultiViewTileSurface(
             .clip(RoundedCornerShape(6.dp))
             .background(Color.Black)
             .border(2.dp, borderColor, RoundedCornerShape(6.dp))
-            .pointerInput(tileIndex) {
-                detectTapGestures(
-                    onTap = { onClick() },
-                    onDoubleTap = { onDoubleClick() },
-                )
-            },
+            .onFocusChanged { keyboardFocus = it.isFocused }
+            .semantics { contentDescription = channel.title }
+            .combinedClickable(
+                role = Role.Button,
+                onClick = onClick,
+                onDoubleClick = onDoubleClick,
+                onLongClick = onDoubleClick,
+            ),
     ) {
         if (showPicture) {
             WindowsLiveVideoSurface(

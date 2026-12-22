@@ -33,6 +33,26 @@ class VodMetadataEnricher(
     private val tmdbConfigProvider: () -> TmdbConfig? = { secretProvider?.getTmdbConfig() },
     internal val rawExecutor: (suspend (HttpRequestSpec) -> HttpRawResponse)? = null,
 ) {
+    /** Called only by the opt-in skip-segment integration. Resolve the series, not an episode. */
+    suspend fun resolveImdbId(kind: VodKind, title: String, year: String, explicitTmdbId: Int?): String? {
+        val key = buildCacheKey(kind, title, year)
+        val entry = cacheDao.getByKey(key) ?: if (explicitTmdbId == null) enrichOrGetCached(kind, title, year) else null
+        val id = explicitTmdbId ?: entry?.tmdbId ?: return null
+        if (entry?.tmdbId == id) entry.imdbId?.takeIf { it.startsWith("tt") }?.let { return it }
+        val config = tmdbConfigProvider()?.takeIf { it.isConfigured } ?: return null
+        val token = StreamUrlResolver.sanitizeHeaderValue(config.apiReadAccessToken)
+        if (token.isBlank() || id <= 0) return null
+        val type = if (kind == VodKind.MOVIE) "movie" else "tv"
+        val response = executeTmdbGet("$TMDB_BASE_URL/$type/$id/external_ids", token)
+        if (response.code !in 200..299) return null
+        val ids = json.parseToJsonElement(response.bodyText) as? JsonObject ?: return null
+        val imdb = (ids["imdb_id"] as? JsonPrimitive)?.contentOrNull
+            ?.takeIf { Regex("""tt\d{5,12}""").matches(it) } ?: return null
+        val current = cacheDao.getByKey(key)
+        if (current?.tmdbId == id) cacheDao.upsert(current.copy(imdbId = imdb))
+        return imdb
+    }
+
     suspend fun enrichOrGetCached(
         kind: VodKind,
         title: String,
@@ -186,7 +206,7 @@ class VodMetadataEnricher(
             val entry = VodMetadataCacheEntity(
                 cacheKey = cacheKey,
                 tmdbId = tmdbId,
-                imdbId = null,
+                imdbId = cached?.takeIf { it.tmdbId == tmdbId }?.imdbId,
                 title = resolvedTitle,
                 year = resolvedYear,
                 overview = overview,
@@ -270,14 +290,13 @@ class VodMetadataEnricher(
         private val YEAR_RE = Regex("""\b((?:19|20)\d{2})\b""")
         private val LEADING_PREFIX_RE = Regex(
             """^(?:\[(?:EN|ENG|US|UK|FR|ES|DE|PT|IT|AR|4K|UHD|HD)\]\s*|(?:\|?(?:EN|ENG|US|UK|FR|ES|DE|PT|IT|AR|4K|UHD|FHD|HD)\|?)\s*[:|\-]\s+)""",
-            RegexOption.IGNORE_CASE,
         )
         private val BRACKETED_RELEASE_BLOCK_RE = Regex(
-            """\s*[\[(][^\]\)]*(?:4K|UHD|FHD|HD|SD|2160P|1080P|720P|480P|IMAX|REMUX|BLU-?RAY|BDRIP|WEBRIP|WEB-DL|HDR10\+?|HDR|DV|DOLBY\s*VISION|ATMOS|TRUEHD|DTS(?:-HD)?|AAC|AC3|EAC3|HEVC|H\.?265|H\.?264|X265|X264|10BIT|MULTI|DUAL\s*AUDIO|SUB|DUB|VOSTFR|EXTENDED|UNRATED|DIRECTOR'?S\s*CUT|REMASTERED|PROPER|REPACK)[^\]\)]*[\])]\s*""",
+            """\s*[\[(][^\]\)]*\b(?:4K|UHD|FHD|HD|SD|2160P|1080P|720P|480P|IMAX|REMUX|BLU-?RAY|BDRIP|WEBRIP|WEB-DL|HDR10\+?|HDR|DV|DOLBY\s*VISION|ATMOS|TRUEHD|DTS(?:-HD)?|AAC|AC3|EAC3|HEVC|H\.?265|H\.?264|X265|X264|10BIT|MULTI|DUAL\s*AUDIO|SUB|DUB|VOSTFR|EXTENDED|UNRATED|DIRECTOR'?S\s*CUT|REMASTERED|PROPER|REPACK)\b[^\]\)]*[\])]\s*""",
             RegexOption.IGNORE_CASE,
         )
         private val TRAILING_RELEASE_TOKENS_RE = Regex(
-            """(?:\s+(?:4K|UHD|FHD|HD|SD|2160P|1080P|720P|480P|IMAX|REMUX|BLU-?RAY|BDRIP|WEBRIP|WEB-DL|HDR10\+?|HDR|DV|DOLBY\s*VISION|ATMOS|TRUEHD|DTS(?:-HD)?|AAC|AC3|EAC3|HEVC|H\.?265|H\.?264|X265|X264|10BIT|MULTI|DUAL\s*AUDIO|SUBBED|DUBBED|VOSTFR|EXTENDED|UNRATED|REMASTERED|PROPER|REPACK|3D))+$""",
+            """(?:\s+(?:4K|UHD|FHD|HD|SD|2160P|1080P|720P|480P|IMAX|REMUX|BLU-?RAY|BDRIP|WEBRIP|WEB-DL|HDR10\+?|HDR|DV|DOLBY\s*VISION|ATMOS|TRUEHD|DTS(?:-HD)?|AAC|AC3|EAC3|HEVC|H\.?265|H\.?264|X265|X264|10BIT|MULTI|DUAL\s*AUDIO|SUBBED|DUBBED|VOSTFR|EXTENDED|UNRATED|REMASTERED|PROPER|REPACK))+$""",
             RegexOption.IGNORE_CASE,
         )
         private val SCENE_DOT_DETECTOR_RE = Regex(

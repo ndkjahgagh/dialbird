@@ -29,7 +29,11 @@ internal class HostLifecycleCoordinator(
     private val store: DialbirdStore,
     initialSeedBootstrapGateComplete: Boolean,
 ) {
+    // Capture before the first foreground callback can mark this new session dirty.
+    val previousShutdownWasClean = store.prefs.getBoolean(StoreBootstrapCoordinator.PREF_DB_CLEAN_SHUTDOWN, true)
     @Volatile var isHostForeground: Boolean = false
+    @Volatile var backgroundedSinceLaunch: Boolean = false
+        private set
     @Volatile var hasCompletedSeedBootstrapGate: Boolean = initialSeedBootstrapGateComplete
     @Volatile var deferredForegroundStartPending: Boolean = false
     var deferredLangSyncStatusUpdate: Boolean = false
@@ -138,6 +142,8 @@ internal class HostLifecycleCoordinator(
 
     fun onForegroundStart() {
         isHostForeground = true
+        backgroundedSinceLaunch = false
+        store.prefs.edit(commit = false) { putBoolean(StoreBootstrapCoordinator.PREF_DB_CLEAN_SHUTDOWN, false) }
         activeBgHandoffAttemptId = 0L
         val effectiveLang = store.localeHost.readEffectiveLanguageTag()
         val langChanged = effectiveLang != store.uiStateHolder.value.appLanguageTag
@@ -178,11 +184,16 @@ internal class HostLifecycleCoordinator(
         }
         if (mods.effectiveDvr) {
             store.jobs.launchTracked(store.parentScope) { store.storePlatform.reconcileAlarmsAndRecordings() }
+        } else if (mods.iptvLive) {
+            store.jobs.launchTracked(store.parentScope) { store.storePlatform.reconcileReminderAlarms() }
         }
         val st = store.uiStateHolder.value
         store.sports.setSportsForeground(mods.effectiveSports && !st.isInPictureInPictureMode)
         if (mods.iptvLive && !st.isInPictureInPictureMode) store.reminders.startReminderWatcher()
         val sp = st.singlePlayer
+        if (mods.jellyfin && sp.isSinglePlayerOpen && !pausedByBackgroundStop && !st.cast.isConnectingOrConnected) {
+            (store.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget)?.let(store.jellyfin::startJellyfinProgressHeartbeat)
+        }
         var ranDeepLinkCheck = false
         if (sp.isSinglePlayerOpen && wasBgAudio) {
             if (!sp.isLiveStream) store.singlePlayback.startWatchProgressTracker()
@@ -249,6 +260,8 @@ internal class HostLifecycleCoordinator(
     ) {
         store.parentalSession.parentSession++
         isHostForeground = false
+        backgroundedSinceLaunch = true
+        store.prefs.edit(commit = false) { putBoolean(StoreBootstrapCoordinator.PREF_DB_CLEAN_SHUTDOWN, true) }
         deferredForegroundStartPending = false
         store.uiStateHolder.update { cur -> if (cur.isHostForeground) cur.copy(isHostForeground = false) else cur }
         store.sync.stopDispatcharrWatcher()
@@ -352,11 +365,15 @@ internal class HostLifecycleCoordinator(
         store.reminders.syncForegroundReminderHandler()
         if (isHostForeground) {
             if (effectivelyHidden) {
+                store.jobs.cancel(ParentalSessionCoordinator.JOB_EPG_RELOAD)
                 store.sync.stopDispatcharrWatcher()
                 store.sports.setSportsForeground(false)
             } else {
                 val mods = store.uiStateHolder.value.enabledModules
-                if (mods.iptvLive) store.sync.startDispatcharrWatcherIfNeeded()
+                if (mods.iptvLive) {
+                    store.sync.startDispatcharrWatcherIfNeeded()
+                    store.epgGuide.rebuildEpgAndSportsIndex(fromForeground = true)
+                }
                 if (mods.effectiveSports) store.sports.setSportsForeground(true)
             }
         }

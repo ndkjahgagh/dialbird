@@ -35,6 +35,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -283,7 +284,7 @@ fun OnDemandScreen(
     val palette = LocalDialbirdColors.current
 
     Column(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().testTag("library-content"),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         // Header + source switcher (shown when >1 VOD source is active, plus refresh pill)
@@ -500,8 +501,13 @@ fun OnDemandScreen(
             }
         }
 
-        if (!downloadsTabSelected && !watchlistTabSelected && state.personFilterQuery.isNotBlank()) {
+        if (!downloadsTabSelected && !watchlistTabSelected && activeKey != "plex" && state.personFilterQuery.isNotBlank()) {
+            val clearFocus = remember { FocusRequester() }
+            LaunchedEffect(state.personFilterQuery, activeKey) {
+                if (state.isTvDevice) runCatching { clearFocus.requestFocus() }
+            }
             VodPersonFilterBanner(
+                clearFocus = clearFocus,
                 personQuery = state.personFilterQuery,
                 onClear = { viewModel.filterVodByPerson("") },
             )
@@ -534,6 +540,7 @@ fun OnDemandScreen(
             )
         } else if (downloadsTabSelected) {
             VodDownloadsBody(
+                directoryUsage = viewModel.vodDownloadController::directoryUsageBytes,
                 downloads = accessibleDownloads,
                 state = state,
                 imageLoader = defaultImageLoader,
@@ -803,6 +810,7 @@ fun OnDemandScreen(
 @Composable
 internal fun VodPersonFilterBanner(
     personQuery: String,
+    clearFocus: FocusRequester? = null,
     onClear: () -> Unit,
 ) {
     Row(
@@ -828,6 +836,7 @@ internal fun VodPersonFilterBanner(
         DialbirdActionPill(
             label = stringResource(Res.string.common_clear),
             accentTint = DialbirdGold,
+            focusRequester = clearFocus,
             onClick = onClear,
         )
     }

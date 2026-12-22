@@ -324,12 +324,16 @@ class SmbLoopbackHttpProxyTest {
                 Thread.sleep(5L)
             }
 
+            assertTrue("Proxy must have accepted the idle socket", proxy2.activeSocketCount() >= 2)
             proxy2.close()
 
             assertTrue(sessionClosed2.await(2, TimeUnit.SECONDS))
             // Idle socket that never sent a request must also see EOF/reset when proxy closes active sockets.
-            val idleRead = runCatching { idleSock.getInputStream().read() }.getOrDefault(-1)
-            assertEquals(-1, idleRead)
+            try {
+                assertEquals(-1, idleSock.getInputStream().read())
+            } catch (reset: java.net.SocketException) {
+                assertTrue(reset.message.orEmpty().contains("reset", ignoreCase = true))
+            }
             val deadline = System.currentTimeMillis() + 2_000L
             while ((proxy2.availableStreamPermits() < 1 || proxy2.activeSocketCount() > 0) &&
                 System.currentTimeMillis() < deadline
