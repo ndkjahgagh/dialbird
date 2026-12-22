@@ -110,6 +110,7 @@ internal class SinglePlaybackCoordinator(
     val recovery = SinglePlaybackRecoveryDelegate(store, this)
     val upNext = SinglePlaybackUpNextDelegate(store, this)
 
+    @Volatile
     var singlePlayerTargetSeq: Long = 0L
     private val openSlot0Gen = VmAtomicLong(0L)
 
@@ -1297,11 +1298,35 @@ internal class SinglePlaybackCoordinator(
         if (!snapshot.effectiveParentRules.restricted) return open()
         val sequence = singlePlayerTargetSeq
         store.jobs.launchKeyed(store.parentScope, "checkLiveTune", store.mainImmediate) {
-            val allowed = store.epgGuide.allowsCurrentBroadcast(store.resolveAuthoritativeChannel(channel))
-            val current = store.uiStateHolder.value
-            if (sequence != singlePlayerTargetSeq || snapshot.activeProfile.id != current.activeProfile.id ||
-                snapshot.effectiveParentRules != current.effectiveParentRules || snapshot.catalogRevision != current.catalogRevision ||
-                snapshot.channelPrefs != current.channelPrefs || snapshot.sources != current.sources) return@launchKeyed
+            var checkSnapshot = store.uiStateHolder.value
+            if (sequence != singlePlayerTargetSeq ||
+                snapshot.activeProfile.id != checkSnapshot.activeProfile.id ||
+                snapshot.effectiveParentRules != checkSnapshot.effectiveParentRules ||
+                checkSnapshot.isProfileSelectionRequired
+            ) {
+                return@launchKeyed
+            }
+            var allowed = false
+            var attempts = 0
+            while (true) {
+                allowed = store.epgGuide.allowsCurrentBroadcast(store.resolveAuthoritativeChannel(channel))
+                val current = store.uiStateHolder.value
+                if (sequence != singlePlayerTargetSeq ||
+                    checkSnapshot.activeProfile.id != current.activeProfile.id ||
+                    checkSnapshot.effectiveParentRules != current.effectiveParentRules ||
+                    current.isProfileSelectionRequired
+                ) {
+                    return@launchKeyed
+                }
+                if (checkSnapshot.catalogRevision == current.catalogRevision &&
+                    checkSnapshot.channelPrefs == current.channelPrefs &&
+                    checkSnapshot.sources == current.sources
+                ) {
+                    break
+                }
+                checkSnapshot = current
+                if (++attempts >= 5) return@launchKeyed
+            }
             if (allowed) open() else store.selectSection(NavSection.SETTINGS)
         }
     }

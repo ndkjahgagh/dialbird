@@ -1282,4 +1282,62 @@ class DialbirdStoreJvmTest {
             assertEquals(UserAgentPresets.DIALBIRD, prefs.getString("default_user_agent"))
         }
     }
+
+    @Test
+    fun restrictedLiveTuneSurvivesConcurrentCatalogRevisionAndStillHonorsCloseOrProfileSwitch() {
+        val chAllowed = ChannelEntity(
+            channelId = "ch-allowed",
+            sourceId = "src-1",
+            streamRef = "https://example.invalid/allowed.ts",
+            title = "Allowed Ch",
+            rawGroup = "Family",
+            bucket = "Family",
+            visibility = "visible",
+        )
+        withStoreTestEnv(channels = listOf(chAllowed), isTvDevice = true) { store, engine, db, _, _ ->
+            store.finishOnboarding()
+            store.onForegroundStart()
+            assertEquals(null, store.submitParentPin("1234", create = true))
+            val kids = store.createProfile(name = "Kids", isKidsProfile = true)
+            store.changeParentRules(ParentRules(enabled = true, unlocked = true, maxRating = "TV-G"))
+            store.lockParentalControls()
+            withTimeout(10_000) {
+                store.uiState.first {
+                    it.effectiveParentRules.restricted &&
+                        it.allEnabledChannels.any { c -> c.channelId == "ch-allowed" }
+                }
+            }
+
+            // Trigger an async Room channelPref emission + DB-backed open simultaneously so
+            // catalogRevision/channelPrefs updates concurrently while checkLiveTune suspends in allowsCurrentBroadcast.
+            db.channelPrefDao().upsert(com.dialbird.app.data.db.ChannelPrefEntity(channelId = "other-ch", hidden = false))
+            store.openChannelInSinglePlayer(chAllowed)
+            withTimeout(10_000) {
+                store.uiState.first { it.singlePlayer.isSinglePlayerOpen && it.singlePlayer.activeChannelId == "ch-allowed" }
+                engine.slots.first { it[0]?.channelId == "ch-allowed" }
+            }
+
+            // Superseding with closeSinglePlayer() immediately after open still fences checkLiveTune cleanly.
+            store.closeSinglePlayer(resumeGuidePreview = false)
+            withTimeout(5_000) {
+                store.uiState.first { !it.singlePlayer.isSinglePlayerOpen }
+                engine.slots.first { it[0] == null }
+            }
+            store.openChannelInSinglePlayer(chAllowed)
+            store.closeSinglePlayer(resumeGuidePreview = false)
+            kotlinx.coroutines.delay(100L)
+            assertEquals(false, store.uiState.value.singlePlayer.isSinglePlayerOpen)
+            assertNull(engine.slots.value[0])
+
+            // Superseding with switchProfile() immediately after open also fences checkLiveTune cleanly.
+            store.openChannelInSinglePlayer(chAllowed)
+            assertTrue(store.switchProfile(kids.id))
+            withTimeout(5_000) {
+                store.uiState.first { it.activeProfile.id == kids.id }
+            }
+            kotlinx.coroutines.delay(100L)
+            assertEquals(false, store.uiState.value.singlePlayer.isSinglePlayerOpen)
+            assertNull(engine.slots.value[0])
+        }
+    }
 }
