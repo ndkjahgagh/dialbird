@@ -1,6 +1,7 @@
 package com.dialbird.app.ui
 
 import android.graphics.Bitmap
+import android.provider.Settings
 import android.view.KeyEvent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -51,9 +52,14 @@ import com.dialbird.app.player.PlaybackErrorCode
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
+import okhttp3.HttpUrl
+import okhttp3.OkHttpClient
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.theme.LocalMotionEnabled
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.vod.VodCatalogItem
@@ -149,6 +155,7 @@ class OnDemandTvFocusTest {
         withXtreamSource: Boolean = false,
         jellyfinConfigured: Boolean = true,
         imageTag: String = "",
+        artworkHost: PlatformArtworkHost? = null,
     ): MainViewModel {
         var vmRef: MainViewModel? = null
         compose.setTvContent {
@@ -160,9 +167,24 @@ class OnDemandTvFocusTest {
                 vm.configureDeviceFormFactor(isTv = true, pipSupported = false)
                 vm.finishOnboarding()
             }
-            CompositionLocalProvider(LocalIsTvDevice provides true) {
+            val motionEnabled = runCatching {
+                val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+                Settings.Global.getFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
+            }.getOrDefault(true)
+            CompositionLocalProvider(
+                LocalIsTvDevice provides true,
+                LocalMotionEnabled provides motionEnabled,
+            ) {
                 DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
-                    DialbirdRootApp(viewModel = vm)
+                    if (artworkHost != null) {
+                        ProvideAndroidPlatformUi(viewModel = vm) {
+                            CompositionLocalProvider(LocalPlatformArtworkHost provides artworkHost) {
+                                DialbirdRootApp(viewModel = vm.store)
+                            }
+                        }
+                    } else {
+                        DialbirdRootApp(viewModel = vm)
+                    }
                 }
             }
         }
@@ -406,11 +428,41 @@ class OnDemandTvFocusTest {
             }
         }.apply { isDaemon = true; start() }
 
+        val appContext = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
+        val expectedPort = server.localPort
+        val testHttpClient = OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .addInterceptor { chain ->
+                val url = chain.request().url
+                if (url.scheme != "http" || url.host != "127.0.0.1" || url.port != expectedPort) {
+                    throw java.io.IOException("Test artwork host blocked unexpected origin: $url")
+                }
+                chain.proceed(chain.request())
+            }
+            .build()
+        val testImageLoader = ImageLoader.Builder(appContext)
+            .components {
+                add(dialbirdOkHttpFetcherFactory { testHttpClient })
+            }
+            .build()
+        val testArtworkHost = object : PlatformArtworkHost {
+            override fun defaultImageLoader(): ImageLoader = SingletonImageLoader.get(appContext)
+            override fun getOrCreateJellyfinImageLoader(allowedOrigin: HttpUrl?): ImageLoader? {
+                if (allowedOrigin == null) return null
+                if (allowedOrigin.scheme != "http" || allowedOrigin.host != "127.0.0.1" || allowedOrigin.port != expectedPort) {
+                    return null
+                }
+                return testImageLoader
+            }
+        }
+
         try {
             val vm = mountTvRoot(
                 initialSection = NavSection.VOD_LIBRARY,
                 serverUrl = "http://127.0.0.1:${server.localPort}",
                 imageTag = "imgtag1",
+                artworkHost = testArtworkHost,
             )
             compose.waitUntil(timeoutMillis = 5_000L) { served.get() > 0 }
             onRailNode("Library").requestFocus()
@@ -426,6 +478,7 @@ class OnDemandTvFocusTest {
             assertNotNull("Expected detail dialog to open after artwork loaded", vm.uiState.value.jellyfin.selectedDetailItem)
         } finally {
             running.set(false)
+            runCatching { testImageLoader.shutdown() }
             runCatching { server.close() }
             serverThread.join(1000)
         }
@@ -438,7 +491,14 @@ class OnDemandTvFocusTest {
         compose.setTvContent {
             val inputMode = LocalInputModeManager.current
             LaunchedEffect(inputMode) { inputMode.requestInputMode(InputMode.Keyboard) }
-            CompositionLocalProvider(LocalIsTvDevice provides true) {
+            val motionEnabled = runCatching {
+                val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+                Settings.Global.getFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
+            }.getOrDefault(true)
+            CompositionLocalProvider(
+                LocalIsTvDevice provides true,
+                LocalMotionEnabled provides motionEnabled,
+            ) {
                 DialbirdAppTheme(palette = CinemaGlassDarkPalette) {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(24.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {

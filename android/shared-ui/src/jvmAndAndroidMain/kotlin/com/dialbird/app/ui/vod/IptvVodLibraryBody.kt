@@ -1,9 +1,11 @@
 package com.dialbird.app.ui.vod
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -28,6 +30,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,12 +45,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.launch
 import coil3.ImageLoader
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
@@ -92,7 +93,28 @@ internal fun filterIptvVodItemsByPerson(
     }
 }
 
-@OptIn(ExperimentalComposeUiApi::class)
+@OptIn(ExperimentalFoundationApi::class)
+private class TvVodGridBringIntoViewSpec(
+    private val bottomClearancePx: Float,
+) : BringIntoViewSpec {
+    override fun calculateScrollDistance(
+        offset: Float,
+        size: Float,
+        containerSize: Float,
+    ): Float {
+        if (containerSize <= 0f || size <= 0f) return 0f
+        if (size >= containerSize) return offset
+        val maxBottom = (containerSize - bottomClearancePx).coerceAtLeast(size)
+        val trailingEdge = offset + size
+        return when {
+            offset < 0f -> offset
+            trailingEdge > maxBottom -> trailingEdge - maxBottom
+            else -> 0f
+        }
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun IptvVodLibraryBody(
     state: MainUiState,
@@ -385,7 +407,7 @@ internal fun IptvVodLibraryBody(
                 }
             }
         } else {
-            val minCell = if (state.isTvDevice) 118.dp else if (isPhoneCompact) 104.dp else 132.dp
+            val minCell = if (state.isTvDevice) 104.dp else if (isPhoneCompact) 104.dp else 132.dp
             BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 val gridSpacing = 10.dp
                 val columns = (((maxWidth - 8.dp + gridSpacing) / (minCell + gridSpacing)).toInt()).coerceAtLeast(1)
@@ -408,11 +430,12 @@ internal fun IptvVodLibraryBody(
                     withFrameNanos { }
                     focusRestore.rememberRequester("vod_${visibleVodItems[target].id}").requestFocusSafely()
                 }
-                val gridScope = rememberCoroutineScope()
                 val tvBottomClearancePx = with(LocalDensity.current) { 24.dp.toPx() }
-                val leadingFullSpanItems =
-                    (if (vod.searchQuery.isBlank() && state.unifiedContinueWatching.isNotEmpty()) 1 else 0) +
-                    (if (vod.searchQuery.isBlank() && activeWatchlist.isNotEmpty()) 1 else 0)
+                val defaultBringIntoViewSpec = LocalBringIntoViewSpec.current
+                val gridBringIntoViewSpec = remember(state.isTvDevice, tvBottomClearancePx, defaultBringIntoViewSpec) {
+                    if (state.isTvDevice) TvVodGridBringIntoViewSpec(tvBottomClearancePx) else defaultBringIntoViewSpec
+                }
+                CompositionLocalProvider(LocalBringIntoViewSpec provides gridBringIntoViewSpec) {
                 LazyVerticalGrid(
                     state = gridState,
                     columns = GridCells.Fixed(columns),
@@ -463,7 +486,6 @@ internal fun IptvVodLibraryBody(
                         val inWatchlist = remember(item.id, itemKind, item.sourceId, state.vodWatchlist) {
                             viewModel.isInVodWatchlist(item.id, itemKind, item.sourceId)
                         }
-                        val wasFocusedRef = remember(item.id) { booleanArrayOf(false) }
                         VodPosterCardBase(
                             title = item.title,
                             subtitle = item.year.ifBlank { item.categoryName },
@@ -487,27 +509,6 @@ internal fun IptvVodLibraryBody(
                             isJellyfinArtwork = false,
                             modifier = Modifier
                                 .focusRequester(focusRestore.rememberRequester("vod_${item.id}"))
-                                .onFocusChanged { focusState ->
-                                    val nowFocused = focusState.isFocused
-                                    if (state.isTvDevice && nowFocused && !wasFocusedRef[0]) {
-                                        wasFocusedRef[0] = true
-                                        val gridIndex = leadingFullSpanItems + idx
-                                        gridScope.launch {
-                                            val layoutInfo = gridState.layoutInfo
-                                            val visible = layoutInfo.visibleItemsInfo.firstOrNull { it.index == gridIndex }
-                                            if (visible != null) {
-                                                val itemBottom = visible.offset.y + visible.size.height
-                                                val maxVisibleBottom = layoutInfo.viewportEndOffset - tvBottomClearancePx
-                                                val overflow = itemBottom - maxVisibleBottom
-                                                if (overflow > 1f) {
-                                                    gridState.scrollBy(overflow)
-                                                }
-                                            }
-                                        }
-                                    } else if (!nowFocused) {
-                                        wasFocusedRef[0] = false
-                                    }
-                                }
                                 .focusProperties {
                                     start = if (isFirstCol) FocusRequester.Cancel else FocusRequester.Default
                                     end = if (isLastCol) FocusRequester.Cancel else FocusRequester.Default
@@ -552,6 +553,7 @@ internal fun IptvVodLibraryBody(
                             )
                         }
                     }
+                }
                 }
             }
         }

@@ -2,8 +2,11 @@ package com.dialbird.app
 
 import com.dialbird.app.data.config.LanOnboardingServer
 import com.dialbird.app.data.config.LanPlaylistEditorHandler
+import com.dialbird.app.data.desktop.DesktopOs
+import com.dialbird.app.data.desktop.detectDesktopOs
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.net.CompositeX509TrustManager
+import com.dialbird.app.data.net.DesktopCaBundleExporter
 import com.dialbird.app.data.net.DesktopSystemTrust
 import com.dialbird.app.data.net.PlatformTrust
 import java.io.ByteArrayInputStream
@@ -354,14 +357,119 @@ class V343DesktopPackagingTrustTest {
     }
 
     @Test
+    fun nonWindowsMergedTrustIncludesValidatedOsCertsAndRejectsEmptyOrDenied() {
+        val jdkTm = DesktopSystemTrust.defaultJvmTrustManager()
+        assertNull(
+            DesktopSystemTrust.buildMergedTlsTrust(
+                os = DesktopOs.LINUX,
+                osCertsProvider = { emptyList() },
+                defaultTrustManagerProvider = { jdkTm },
+            ),
+        )
+        assertNull(
+            DesktopSystemTrust.buildMergedTlsTrust(
+                os = DesktopOs.MACOS,
+                osCertsProvider = { emptyList() },
+                defaultTrustManagerProvider = { jdkTm },
+                macTrustPolicyProvider = { null },
+            ),
+        )
+
+        val kpg = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
+        val osCaKp = kpg.generateKeyPair()
+        val osLeafKp = kpg.generateKeyPair()
+        val untrustedKp = kpg.generateKeyPair()
+        val osCaDn = "CN=OS Synthetic Test Root CA"
+        val osCa = signTestEcCert(10, osCaDn, osCaDn, osCaKp.public, osCaKp.private, isCa = true)
+        val osLeaf = signTestEcCert(11, osCaDn, "CN=leaf.os-ca.invalid", osLeafKp.public, osCaKp.private, isCa = false)
+        val untrustedRoot = signTestEcCert(12, "CN=Untrusted Root CA", "CN=Untrusted Root CA", untrustedKp.public, untrustedKp.private, isCa = true)
+
+        val linuxTrust = assertNotNull(
+            DesktopSystemTrust.buildMergedTlsTrust(
+                os = DesktopOs.LINUX,
+                osCertsProvider = { listOf(osCa) },
+                defaultTrustManagerProvider = { jdkTm },
+            ),
+        )
+        assertEquals("jvm+os-ca-linux", linuxTrust.description)
+        assertTrue(osCa in linuxTrust.trustManager.acceptedIssuers.toSet())
+        assertFailsWith<CertificateException> { jdkTm.checkServerTrusted(arrayOf(osLeaf, osCa), "ECDHE_ECDSA") }
+        linuxTrust.trustManager.checkServerTrusted(arrayOf(osLeaf, osCa), "ECDHE_ECDSA")
+        assertFailsWith<CertificateException> {
+            linuxTrust.trustManager.checkServerTrusted(arrayOf(untrustedRoot), "ECDHE_ECDSA")
+        }
+
+        val macTrust = assertNotNull(
+            DesktopSystemTrust.buildMergedTlsTrust(
+                os = DesktopOs.MACOS,
+                osCertsProvider = { listOf(osCa) },
+                defaultTrustManagerProvider = { jdkTm },
+                macTrustPolicyProvider = { null },
+            ),
+        )
+        assertEquals("jvm+os-ca-macos", macTrust.description)
+        assertTrue(osCa in macTrust.trustManager.acceptedIssuers.toSet())
+        macTrust.trustManager.checkServerTrusted(arrayOf(osLeaf, osCa), "ECDHE_ECDSA")
+        assertFailsWith<CertificateException> {
+            macTrust.trustManager.checkServerTrusted(arrayOf(untrustedRoot), "ECDHE_ECDSA")
+        }
+
+        val denyPolicy = DesktopCaBundleExporter.MacOsTrustPolicy(
+            deniedFingerprints = setOf(DesktopSystemTrust.certSha256Hex(osCa)),
+        )
+        val macDeniedTrust = assertNotNull(
+            DesktopSystemTrust.buildMergedTlsTrust(
+                os = DesktopOs.MACOS,
+                osCertsProvider = { emptyList() },
+                defaultTrustManagerProvider = { trustManagerFrom(osCa) },
+                macTrustPolicyProvider = { denyPolicy },
+            ),
+        )
+        assertEquals("jvm+os-ca-macos", macDeniedTrust.description)
+        assertFailsWith<CertificateException> {
+            macDeniedTrust.trustManager.checkServerTrusted(arrayOf(osLeaf, osCa), "ECDHE_ECDSA")
+        }
+
+        val hostNonWinTrust = DesktopSystemTrust.platformTlsTrust(isWindows = false)
+        val hostOs = detectDesktopOs()
+        if (hostOs == DesktopOs.WINDOWS) {
+            assertNull(hostNonWinTrust)
+        } else {
+            val expectedHost = DesktopSystemTrust.buildMergedTlsTrust(os = hostOs)
+            if (expectedHost == null) {
+                assertNull(hostNonWinTrust)
+            } else {
+                val actualHost = assertNotNull(hostNonWinTrust)
+                assertEquals(expectedHost.description, actualHost.description)
+                assertTrue(actualHost.description.startsWith("jvm+os-ca-"))
+            }
+        }
+    }
+
+    @Test
     fun windowsRootStoreIsReadableOnWindowsAndSharedClientsUseIt() {
         if (!DesktopSystemTrust.isWindowsOs()) {
-            assertNull(PlatformTrust.current)
+            val hostOs = detectDesktopOs()
+            val expected = DesktopSystemTrust.buildMergedTlsTrust(os = hostOs)
+            if (expected == null) {
+                assertNull(PlatformTrust.current)
+                return
+            }
+            val trust = assertNotNull(PlatformTrust.current)
+            assertEquals(expected.description, trust.description)
+            assertTrue(
+                trust.description.startsWith("jvm+os-ca-"),
+                "Expected jvm+os-ca-* description on $hostOs, got ${trust.description}",
+            )
+            assertSame(trust.trustManager, IptvHttpClient.sharedBaseClient.x509TrustManager)
+            assertSame(trust.trustManager, IptvHttpClient.createGuardedClient().x509TrustManager)
+            assertSame(trust.trustManager, IptvHttpClient.createArtworkHttpClient().x509TrustManager)
             return
         }
         // Full JDK test runtime ships jdk.crypto.mscapi; the packaged runtime does too (jlink module lists).
         assertTrue(DesktopSystemTrust.loadWindowsRootCertificates().isNotEmpty(), "Windows-ROOT must be readable")
         val trust = assertNotNull(PlatformTrust.current)
+        assertEquals("jvm+windows-root", trust.description)
         assertSame(trust.trustManager, IptvHttpClient.sharedBaseClient.x509TrustManager)
         assertSame(trust.trustManager, IptvHttpClient.createGuardedClient().x509TrustManager)
         assertSame(trust.trustManager, IptvHttpClient.createArtworkHttpClient().x509TrustManager)
