@@ -15,6 +15,7 @@ import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.UxPersonalizationAndDiagnosticsController
 import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineScope
@@ -427,7 +428,7 @@ internal class SinglePlaybackProgressDelegate(
             } else {
                 saveWatchProgressInternal("offline_vod", offline.downloadId, offline.title, null, posMs, durMs, profileId = offline.profileId)
             }
-            if (offline.sourceId == "plex" && (markCompleted || posMs >= 5_000L)) {
+            if ((offline.sourceId == "plex" || offline.sourceId == "jellyfin") && (markCompleted || posMs >= 5_000L)) {
                 // M84: Do not mark a multi-part Plex title watched if the downloaded file is shorter than the full item.
                 val plexState = store.uiStateHolder.value.plex
                 val residentTotalMs = (sequenceOf(plexState.detailItem).filterNotNull() +
@@ -439,19 +440,30 @@ internal class SinglePlaybackProgressDelegate(
                     ?.durationMs ?: 0L
                 val isPartialOfflineFile = durMs > 0L && residentTotalMs > durMs + 60_000L
                 val reachedThreshold = !isPartialOfflineFile && (markCompleted || hasReachedWatchedThreshold(posMs, durMs))
-                val pinnedProfileId = offline.profileId
-                val pinnedMachineId = offline.plexServerMachineId
-                val pinnedUserUuid = offline.plexUserUuid
+                val reportedMs = if (markCompleted && durMs > 0L) durMs else posMs
                 store.jobs.launchTracked(store.parentScope) {
-                    store.plexController.queueOfflineProgress(
-                        ratingKey = offline.itemId,
-                        positionMs = if (markCompleted && durMs > 0L) durMs else posMs,
-                        durationMs = durMs,
-                        markedWatched = reachedThreshold,
-                        expectedProfileId = pinnedProfileId,
-                        serverMachineIdOverride = pinnedMachineId,
-                        userUuidOverride = pinnedUserUuid,
-                    )
+                    if (offline.sourceId == "jellyfin") {
+                        val owner = OfflineDownloadMetadataCodec.decode(offline.markersJson)
+                        store.jellyfin.queueOfflineProgress(
+                            profileId = offline.profileId,
+                            serverUrl = owner.serverIdentity,
+                            userId = owner.userIdentity,
+                            itemId = offline.itemId,
+                            positionMs = reportedMs,
+                            durationMs = durMs,
+                            markedWatched = reachedThreshold,
+                        )
+                    } else {
+                        store.plexController.queueOfflineProgress(
+                            ratingKey = offline.itemId,
+                            positionMs = reportedMs,
+                            durationMs = durMs,
+                            markedWatched = reachedThreshold,
+                            expectedProfileId = offline.profileId,
+                            serverMachineIdOverride = offline.plexServerMachineId,
+                            userUuidOverride = offline.plexUserUuid,
+                        )
+                    }
                 }
             }
             return

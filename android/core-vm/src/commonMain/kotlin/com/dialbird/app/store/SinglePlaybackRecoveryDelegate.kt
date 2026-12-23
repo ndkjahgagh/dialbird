@@ -1292,6 +1292,9 @@ internal class SinglePlaybackRecoveryDelegate(
                     }
                 }.getOrNull()
                 val liveState = store.slotState0Internal()
+                if (transcodePlan != null && (store.activeTarget !== curTarget || liveState?.prepGen != expectedGen)) {
+                    store.jellyfin.discardPlaybackPlan(transcodePlan)
+                }
                 if (transcodePlan?.transcodeHlsUrl != null &&
                     liveState != null &&
                     liveState.prepGen == expectedGen &&

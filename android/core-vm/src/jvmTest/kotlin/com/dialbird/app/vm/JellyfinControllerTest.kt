@@ -11,15 +11,18 @@ import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinDiscoveredServer
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinLibraryView
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
+import com.dialbird.app.jellyfin.JellyfinPlayMethod
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
 import com.dialbird.app.jellyfin.MediaSegmentType
 import com.dialbird.app.player.PlaybackConstants
+import com.dialbird.app.plex.PlexOfflineOutboxSyncer
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.core.JellyfinPlatform
 import com.dialbird.app.vm.core.JellyfinSecretStore
@@ -670,6 +673,7 @@ class JellyfinControllerTest {
         initial: MainUiState = MainUiState(),
         secrets: FakeSecrets = FakeSecrets(configured),
         ioDispatcher: kotlinx.coroutines.CoroutineDispatcher = dispatcher,
+        dbProvider: (() -> DialbirdDatabase)? = null,
         handler: (okhttp3.Request, String) -> Response,
     ): Env {
         // Use backgroundScope so active heartbeats never hang runTest teardown if an assertion fails.
@@ -702,6 +706,7 @@ class JellyfinControllerTest {
             clientFactory = { created++; JellyfinClient(IptvHttpClient(okClient)) },
             ioDispatcher = ioDispatcher,
             mainImmediate = dispatcher,
+            dbProvider = dbProvider,
         )
         return Env(c, ui, host, playback, platform, secrets, toasts) { created }
     }
@@ -954,6 +959,87 @@ class JellyfinControllerTest {
         )
         assertNull(e.c.client)
         assertTrue(requests.any { it.first.endsWith("/Sessions/Playing/Stopped") })
+    }
+
+    @Test fun jellyfinReportsReachTheServerInTheOrderTheyWereMade() = runTest(dispatcher) {
+        val requests = CopyOnWriteArrayList<String>()
+        val e = mockEnv(initial = configuredUi()) { req, _ ->
+            requests += req.url.encodedPath.substringAfterLast('/')
+            // The first report is the slowest to arrive.
+            if (requests.size == 1) Thread.sleep(150L)
+            json(req, "", 204)
+        }
+        e.c.getOrCreateJellyfinClient()
+        val active = target()
+        e.playback.activeTarget = active
+        e.playback.position = 9_000L
+        e.c.reportPlaybackStart(active, 0L)
+        e.c.onPlaybackPauseChanged(isPaused = true, positionMs = 8_000L)
+        e.c.stopActiveJellyfinSessionIfNeeded(active)
+        e.playback.activeTarget = null
+        awaitCondition { "Stopped" in requests }
+        // The player closed before the start could be sent, so only the reports for a closed player remain.
+        assertEquals(listOf("Progress", "Stopped"), requests.toList())
+
+        requests.clear()
+        e.playback.activeTarget = active
+        e.c.reportPlaybackStart(active, 9_000L)
+        runCurrent()
+        e.c.onPlaybackPauseChanged(isPaused = false, positionMs = 9_500L)
+        e.c.stopActiveJellyfinSessionIfNeeded(active)
+        awaitCondition { "Stopped" in requests }
+        assertEquals(listOf("Playing", "Progress", "Stopped"), requests.toList())
+    }
+
+    @Test fun unopenedConversionIsReleasedButADirectPlanIsNot() = runTest(dispatcher) {
+        val requests = CopyOnWriteArrayList<String>()
+        val e = mockEnv(initial = configuredUi()) { req, _ ->
+            requests += "${req.method} ${req.url.queryParameter("playSessionId")}"
+            json(req, "", 204)
+        }
+        e.c.getOrCreateJellyfinClient()
+        e.c.discardPlaybackPlan(target("direct").plan)
+        e.c.discardPlaybackPlan(target("converted").plan.copy(playMethod = JellyfinPlayMethod.TRANSCODE))
+        awaitCondition { requests.isNotEmpty() }
+        advanceUntilIdle()
+        assertEquals(listOf("DELETE converted"), requests.toList())
+    }
+
+    @Test fun stopThatCannotBeDeliveredIsQueuedAndSentLater() = runTest(dispatcher) {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val stops = CopyOnWriteArrayList<String>()
+            var online = false
+            val e = mockEnv(
+                initial = configuredUi { it.copy(userId = "u1") }.let { it.copy(enabledModules = it.enabledModules.copy(jellyfin = true)) },
+                dbProvider = { db },
+            ) { req, body ->
+                if (!online) throw java.io.IOException("unreachable")
+                if (req.method == "POST") stops += body
+                json(req, """{"Id":"m1","Name":"Film","Type":"Movie","UserData":{}}""")
+            }
+            e.c.getOrCreateJellyfinClient()
+            val dao = db.plexOfflineProgressOutboxDao()
+            val server = PlexOfflineOutboxSyncer.jellyfinServerId(configured.serverUrl)
+            suspend fun pending() = dao.getPendingOwnerBatch(server, "u1", 10)
+            e.c.stopActiveJellyfinSessionIfNeeded(target(), posMs = 61_000L)
+            var queued = pending()
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (queued.isEmpty() && System.nanoTime() < deadline) {
+                runCurrent()
+                Thread.sleep(15L)
+                queued = pending()
+            }
+            assertEquals(listOf("m1" to 61_000L), queued.map { it.ratingKey to it.positionMs })
+            assertFalse(queued.single().markedWatched)
+
+            online = true
+            e.c.flushOfflineProgress()
+            awaitCondition { stops.isNotEmpty() }
+            assertTrue(stops.single().contains("610000000"))
+        } finally {
+            db.close()
+        }
     }
 
     // ---- home feed and search run side by side ----

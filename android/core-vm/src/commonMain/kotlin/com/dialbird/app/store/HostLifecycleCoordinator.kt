@@ -172,6 +172,7 @@ internal class HostLifecycleCoordinator(
         if (mods.plex) {
             store.plexController.onForeground()
         }
+        store.jellyfin.flushOfflineProgress()
         val wasBgAudio = backgroundLiveAudioActive
         backgroundLiveAudioActive = false
         store.singlePlayback.backgroundLiveAudioReloadCount = 0

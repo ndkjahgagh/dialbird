@@ -632,6 +632,7 @@ class JellyfinClient(
         }
     }
 
+    /** A failed result means the server may not know where playback stopped. */
     suspend fun reportPlaybackStoppedAsync(
         config: JellyfinConfig,
         plan: JellyfinPlaybackPlan,
@@ -641,10 +642,10 @@ class JellyfinClient(
         playMethod: JellyfinPlayMethod? = null,
         audioStreamIndex: Int? = plan.selectedAudioStreamIndex,
         subtitleStreamIndex: Int? = plan.selectedSubtitleStreamIndex,
-    ) {
+    ): Result<Unit> {
         synchronized(cacheLock) { itemCache.remove(itemCacheKey(config, plan.itemId)) }
-        if (!config.isConfigured) return
-        val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull() ?: return
+        val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull()
+        if (!config.isConfigured || base == null) return Result.failure(IOException("Jellyfin is not configured"))
         val resolvedMethod = resolveEffectivePlayMethod(plan, isTranscoding, playMethod)
         val body = buildPlaybackReportJson(
             plan = plan,
@@ -655,14 +656,23 @@ class JellyfinClient(
             audioStreamIndex = audioStreamIndex,
             subtitleStreamIndex = subtitleStreamIndex,
         )
-        runSuspendCatching {
+        val result = runSuspendCatching {
             executeJsonAsync("POST", "$base/Sessions/Playing/Stopped", base, config.accessToken, config.deviceId, deviceName, bodyJson = body)
+            Unit
         }
         if ((isTranscoding || resolvedMethod == JellyfinPlayMethod.TRANSCODE || resolvedMethod == JellyfinPlayMethod.DIRECT_STREAM) &&
             plan.playSessionId.isNotBlank()
         ) {
             stopActiveTranscodeAsync(config, plan.playSessionId, deviceName)
         }
+        return result
+    }
+
+    suspend fun markPlayedAsync(config: JellyfinConfig, itemId: String, deviceName: String = "Dialbird") {
+        val base = normalizeServerUrl(config.serverUrl)
+        val url = "$base/Users/${urlEncodeFormUtf8(config.userId)}/PlayedItems/${urlEncodeFormUtf8(itemId)}"
+        executeJsonAsync("POST", url, base, config.accessToken, config.deviceId, deviceName)
+        synchronized(cacheLock) { itemCache.remove(itemCacheKey(config, itemId)) }
     }
 
     suspend fun stopActiveTranscodeAsync(

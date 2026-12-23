@@ -1,11 +1,13 @@
 package com.dialbird.app.plex
 
+import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlexDownloadRuleEntity
 import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.vod.VodDownloadManager
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -13,6 +15,7 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import okio.Path.Companion.toPath
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -154,4 +157,50 @@ class PlexOfflineOwnershipTest {
     @Test fun availableOwnerAtPosition200Control() = checkQueue(199)
     @Test fun availableOwnerAtPosition201StillSyncs() = checkQueue(200)
     @Test fun unauthorizedOwnerCannotStarveAnotherOwner() = checkQueue(200, rejected = true)
+
+    @Test
+    fun jellyfinProgressReplaysOnlyForItsOwnServerAndUserAndNeverUndoesTheServer() = runBlocking {
+        val jellyfin = JellyfinConfig(enabled = true, serverUrl = "$base/jf/", userId = "u1", accessToken = "synthetic", deviceId = "d")
+        val sent = CopyOnWriteArrayList<String>()
+        var offline = true
+        val jellyfinClient = JellyfinClient(IptvHttpClient(OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            if (offline) throw java.io.IOException("unreachable")
+            val id = req.url.pathSegments.last()
+            if (req.method == "POST") {
+                val body = Buffer().also { req.body?.writeTo(it) }.readUtf8()
+                sent += if ("PlayedItems" in req.url.encodedPath) "played:$id" else
+                    "stopped:" + Regex("\"ItemId\":\"(\\w+)\"").find(body)!!.groupValues[1] + ":" +
+                        Regex("\"PositionTicks\":(\\d+)").find(body)!!.groupValues[1]
+            }
+            val data = when (id) {
+                "newer" -> """"LastPlayedDate":"1970-01-01T00:01:40Z","PlaybackPositionTicks":70000"""
+                "seen" -> """"Played":true"""
+                else -> """"LastPlayedDate":"1970-01-01T00:00:01Z""""
+            }
+            Response.Builder().request(req).code(if (id == "gone") 404 else 200).message("Fixture").protocol(Protocol.HTTP_1_1)
+                .body("""{"Id":"$id","Name":"Film","Type":"Movie","UserData":{$data}}""".toResponseBody()).build()
+        }.build()))
+        val server = PlexOfflineOutboxSyncer.jellyfinServerId("$base/jf")
+        fun row(key: String, user: String = "u1", serverId: String = server, watched: Boolean = false) =
+            pending(user, key, 50_000L).copy(serverMachineId = serverId, markedWatched = watched)
+        val rows = listOf(
+            row("part"), row("done", watched = true), row("newer"), row("seen"), row("gone"),
+            row("part", user = "u2"), row("part", serverId = PlexOfflineOutboxSyncer.jellyfinServerId("$base/other")),
+        )
+        rows.forEach { outbox.upsert(it) }
+        suspend fun flush() = PlexOfflineOutboxSyncer.flushJellyfin(db, { jellyfinClient }, jellyfin, "TV", { 200_000L })
+        suspend fun unsent() = rows.filter {
+            outbox.getByKey(it.profileId, it.plexUserUuid, it.serverMachineId, it.ratingKey)?.syncedAtEpochMs == null
+        }
+
+        assertEquals(0, flush())
+        assertEquals(rows, unsent())
+
+        offline = false
+        assertEquals(0, PlexOfflineOutboxSyncer.flushPending(db, client, config, base, "TV", { 200_000L }))
+        assertEquals(4, flush())
+        assertEquals(setOf("stopped:part:100000", "played:done"), sent.toSet())
+        assertEquals(rows.takeLast(2), unsent())
+    }
 }

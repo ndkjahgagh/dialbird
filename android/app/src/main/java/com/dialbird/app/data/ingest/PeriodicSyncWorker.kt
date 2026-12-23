@@ -182,18 +182,15 @@ class PeriodicSyncWorker(
         val model = Build.MODEL.orEmpty().trim()
         val deviceName = if (model.isNotEmpty()) "Dialbird ($model)" else "Dialbird"
 
-        val pending = runSuspendCatching { db.plexOfflineProgressOutboxDao().getPending(limit = 1) }.getOrDefault(emptyList())
-        if (pending.isNotEmpty()) {
-            PlexOfflineOutboxSyncer.flushPending(
-                db = db,
-                plexClient = plexClient,
-                config = cfg,
-                baseUrl = winner.baseUrl,
-                deviceName = deviceName,
-                nowEpochMs = { System.currentTimeMillis() },
-                shouldContinue = { !isStopped },
-            )
-        }
+        PlexOfflineOutboxSyncer.flushPending(
+            db = db,
+            plexClient = plexClient,
+            config = cfg,
+            baseUrl = winner.baseUrl,
+            deviceName = deviceName,
+            nowEpochMs = { System.currentTimeMillis() },
+            shouldContinue = { !isStopped },
+        )
         if (isStopped) return false
 
         val downloadsDir = resolveAppDownloadsDir(applicationContext).absolutePath.toPath()

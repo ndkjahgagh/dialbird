@@ -1,17 +1,22 @@
 package com.dialbird.app.plex
 
+import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlexOfflineProgressOutboxDao
 import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
+import com.dialbird.app.jellyfin.JellyfinClient
+import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
+import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.serialization.SerializationException
 import okio.IOException
 
 /**
- * Conflict-safe replay of queued offline Plex playback progress and watched completions.
- * Shared between [com.dialbird.app.vm.PlexController] and background sync workers so neither
- * duplicates timeline/scrobble reconciliation logic.
+ * Conflict-safe replay of queued offline playback progress and watched completions, for Plex and for
+ * Jellyfin, whose rows carry a [jellyfinServerId] and the Jellyfin user. Shared between the media
+ * controllers and background sync workers so neither duplicates the reconciliation logic.
  */
 object PlexOfflineOutboxSyncer {
     private const val TARGETS_PER_FLUSH = 200
@@ -23,6 +28,9 @@ object PlexOfflineOutboxSyncer {
         val serverMachineId: String,
         val ratingKey: String,
     )
+
+    /** What the server already knows about an item. */
+    private class ServerProgress(val watched: Boolean, val lastPlayedMs: Long, val positionMs: Long)
 
     suspend fun flushPending(
         db: DialbirdDatabase,
@@ -39,7 +47,96 @@ object PlexOfflineOutboxSyncer {
         // Strict serverMachineId gate: never replay outbox actions without a verified target server ID.
         if (targetServerId.isEmpty()) return 0
         if (config.serverMachineId.isNotBlank() && targetServerId != config.serverMachineId.trim()) return 0
+        return flush(
+            db = db,
+            targetServerId = targetServerId,
+            nowEpochMs = nowEpochMs,
+            shouldContinue = shouldContinue,
+            tokenFor = { plexToken(config, it.plexUserUuid.trim()) },
+            fetch = { entry, token ->
+                plexClient.fetchMetadataDetail(baseUrl, token, config.clientIdentifier, entry.ratingKey, forceRefresh = true)
+                    ?.let { ServerProgress(it.isWatched, it.lastViewedAt * 1000L, it.viewOffsetMs) }
+            },
+            send = { entry, token ->
+                plexClient.reportTimeline(
+                    baseUrl = baseUrl,
+                    token = token,
+                    clientIdentifier = config.clientIdentifier,
+                    sessionIdentifier = "outbox-${entry.profileId}-${entry.ratingKey}-${entry.updatedAtEpochMs}",
+                    ratingKey = entry.ratingKey,
+                    state = "stopped",
+                    timeMs = entry.positionMs,
+                    durationMs = entry.durationMs,
+                    deviceName = deviceName,
+                )
+                // The user's watched threshold was already applied when the row was queued.
+                if (entry.markedWatched) plexClient.scrobble(baseUrl, token, config.clientIdentifier, entry.ratingKey)
+            },
+        )
+    }
 
+    /** Blank when [serverUrl] is not a server address. */
+    fun jellyfinServerId(serverUrl: String): String =
+        OfflineDownloadMetadataCodec.canonicalizeServerUrl(serverUrl).let { if (it.isEmpty()) "" else "jellyfin:$it" }
+
+    suspend fun flushJellyfin(
+        db: DialbirdDatabase,
+        client: () -> JellyfinClient,
+        config: JellyfinConfig,
+        deviceName: String,
+        nowEpochMs: () -> Long,
+        shouldContinue: () -> Boolean = { true },
+    ): Int {
+        val serverId = jellyfinServerId(config.serverUrl)
+        if (!config.isConfigured || serverId.isEmpty()) return 0
+        return flush(
+            db = db,
+            targetServerId = serverId,
+            nowEpochMs = nowEpochMs,
+            shouldContinue = shouldContinue,
+            tokenFor = { if (it.plexUserUuid.trim().equals(config.userId.trim(), ignoreCase = true)) config.accessToken else "" },
+            fetch = { entry, _ ->
+                client().fetchItemDetailAsync(config, entry.ratingKey, deviceName, forceRefresh = true)
+                    .let { ServerProgress(it.played, it.lastPlayedEpochMs, it.resumePositionMs) }
+            },
+            send = { entry, _ ->
+                if (entry.markedWatched) {
+                    client().markPlayedAsync(config, entry.ratingKey, deviceName)
+                } else {
+                    client().reportPlaybackStoppedAsync(
+                        config = config,
+                        plan = JellyfinPlaybackPlan(entry.ratingKey, entry.ratingKey, playSessionId = "", directPlayUrl = ""),
+                        positionMs = entry.positionMs,
+                        isTranscoding = false,
+                        deviceName = deviceName,
+                    ).getOrThrow()
+                }
+            },
+        )
+    }
+
+    private fun plexToken(config: PlexConfig, userUuid: String): String = when {
+        userUuid.isNotEmpty() -> config.effectiveTokenForUser(
+            userUuid = userUuid,
+            strict = config.hasTrackedHomeUsers ||
+                (config.activeHomeUserUuid.isNotBlank() && !userUuid.equals(config.activeHomeUserUuid, ignoreCase = true)),
+        )
+        // Never borrow an active managed Home user's token when entry UUID is blank.
+        config.hasTrackedHomeUsers -> config.ownerUserUuid.trim()
+            .let { if (it.isEmpty()) "" else config.effectiveTokenForUser(userUuid = it, strict = true) }
+        else -> config.serverAccessToken.trim().ifBlank { config.accountToken.trim() }
+    }
+
+    /** Rows whose [tokenFor] is blank belong to someone who is not signed in, and stay queued. */
+    private suspend fun flush(
+        db: DialbirdDatabase,
+        targetServerId: String,
+        nowEpochMs: () -> Long,
+        shouldContinue: () -> Boolean,
+        tokenFor: (PlexOfflineProgressOutboxEntity) -> String,
+        fetch: suspend (PlexOfflineProgressOutboxEntity, token: String) -> ServerProgress?,
+        send: suspend (PlexOfflineProgressOutboxEntity, token: String) -> Unit,
+    ): Int {
         val dao = db.plexOfflineProgressOutboxDao()
         // M38: Prune synced historical outbox rows older than 30 days even when no new rows are pending.
         runSuspendCatching { dao.pruneSyncedOlderThan(nowEpochMs() - 30L * 86_400_000L) }
@@ -81,203 +178,72 @@ object PlexOfflineOutboxSyncer {
         for ((groupMembers, entry) in roundRobin) {
             if (!shouldContinue()) break
             if (groupMembers.all { it.retryCount >= MAX_RETRY_ATTEMPTS }) {
-                for (member in groupMembers) {
-                    runSuspendCatching {
-                        dao.abandonIfRevisionMatches(
-                            profileId = member.profileId,
-                            plexUserUuid = member.plexUserUuid,
-                            serverMachineId = member.serverMachineId,
-                            ratingKey = member.ratingKey,
-                            expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                        )
-                    }
-                }
+                dao.abandon(groupMembers)
                 continue
             }
-            val entryUserUuid = entry.plexUserUuid.trim()
-            val token = when {
-                entryUserUuid.isNotEmpty() -> {
-                    val strictUser = config.hasTrackedHomeUsers ||
-                        (config.activeHomeUserUuid.isNotBlank() && !entryUserUuid.equals(config.activeHomeUserUuid, ignoreCase = true))
-                    config.effectiveTokenForUser(
-                        userUuid = entryUserUuid,
-                        strict = strictUser,
-                    )
-                }
-                config.hasTrackedHomeUsers -> {
-                    // Never borrow an active managed Home user's token when entry UUID is blank.
-                    val ownerUuid = config.ownerUserUuid.trim()
-                    if (ownerUuid.isNotEmpty()) {
-                        config.effectiveTokenForUser(userUuid = ownerUuid, strict = true)
-                    } else {
-                        ""
-                    }
-                }
-                else -> config.serverAccessToken.trim().ifBlank { config.accountToken.trim() }
-            }
+            val token = tokenFor(entry)
             if (token.isBlank()) continue
-            val syncRes = runSuspendCatching {
-                val metadataRes = runSuspendCatching {
-                    plexClient.fetchMetadataDetail(
-                        baseUrl = baseUrl,
-                        token = token,
-                        clientIdentifier = config.clientIdentifier,
-                        ratingKey = entry.ratingKey,
-                        forceRefresh = true,
-                    )
-                }
-                val existingServer = metadataRes.getOrElse { err ->
-                    // Never flatten transient network/5xx errors into null and overwrite potentially newer server state.
-                    throw err
-                }
-                if (existingServer == null) {
-                    // Server returned 200 OK with empty metadata (item deleted on PMS): evict cleanly.
-                    val syncedAt = nowEpochMs()
-                    for (member in groupMembers) {
-                        dao.markSyncedIfRevisionMatches(
-                            profileId = member.profileId,
-                            plexUserUuid = member.plexUserUuid,
-                            serverMachineId = member.serverMachineId,
-                            ratingKey = member.ratingKey,
-                            expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                            syncedAtEpochMs = syncedAt,
-                        )
-                    }
-                    return@runSuspendCatching true
-                }
-                val serverWatched = existingServer.isWatched
-                val serverHasNewerPartialProgress = !entry.markedWatched &&
-                    !serverWatched &&
-                    if (existingServer.lastViewedAt > 0L) {
-                        existingServer.lastViewedAt >= entry.updatedAtEpochMs / 1000L
-                    } else {
-                        existingServer.viewOffsetMs > entry.positionMs
-                    }
+            val failure = runSuspendCatching {
+                // Transient network/5xx errors must not look like missing state and overwrite newer server progress.
+                val server = fetch(entry, token)
                 // Conflict-safe: never clear an existing watched state or overwrite newer server progress.
-                if ((!entry.markedWatched && serverWatched) || serverHasNewerPartialProgress) {
-                    val syncedAt = nowEpochMs()
+                val serverWins = server == null || (!entry.markedWatched && (
+                    server.watched ||
+                        if (server.lastPlayedMs > 0L) {
+                            server.lastPlayedMs / 1000L >= entry.updatedAtEpochMs / 1000L
+                        } else {
+                            server.positionMs > entry.positionMs
+                        }
+                    ))
+                if (!serverWins) send(entry, token)
+                dao.markSynced(groupMembers, nowEpochMs())
+                flushedCount++
+            }.exceptionOrNull() ?: continue
+            when {
+                // Item permanently deleted on server (HTTP 404/410): evict instead of infinite poison-pill retry loop.
+                isPermanentNotFoundError(failure) -> runSuspendCatching { dao.markSynced(groupMembers, nowEpochMs()) }
+                // H07: Offline/unreachable server or timeout must not burn retry budget or loop through remaining rows.
+                isTransportFailure(failure) -> break
+                isPermanentClientRejection(failure) -> {
+                    val message = (failure.message ?: failure::class.simpleName ?: "Sync failed").take(240)
                     for (member in groupMembers) {
-                        dao.markSyncedIfRevisionMatches(
-                            profileId = member.profileId,
-                            plexUserUuid = member.plexUserUuid,
-                            serverMachineId = member.serverMachineId,
-                            ratingKey = member.ratingKey,
-                            expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                            syncedAtEpochMs = syncedAt,
-                        )
+                        runSuspendCatching {
+                            dao.recordAttemptFailureIfRevisionMatches(
+                                profileId = member.profileId,
+                                plexUserUuid = member.plexUserUuid,
+                                serverMachineId = member.serverMachineId,
+                                ratingKey = member.ratingKey,
+                                expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
+                                lastError = message,
+                            )
+                        }
                     }
-                    return@runSuspendCatching true
+                    dao.abandon(groupMembers.filter { it.retryCount + 1 >= MAX_RETRY_ATTEMPTS })
                 }
-                val sessionId = "outbox-${entry.profileId}-${entry.ratingKey}-${entry.updatedAtEpochMs}"
-                plexClient.reportTimeline(
-                    baseUrl = baseUrl,
-                    token = token,
-                    clientIdentifier = config.clientIdentifier,
-                    sessionIdentifier = sessionId,
-                    ratingKey = entry.ratingKey,
-                    state = "stopped",
-                    timeMs = entry.positionMs,
-                    durationMs = entry.durationMs,
-                    deviceName = deviceName,
-                )
-                // The user's watched threshold was already applied when the row was queued.
-                if (entry.markedWatched) {
-                    plexClient.scrobble(
-                        baseUrl = baseUrl,
-                        token = token,
-                        clientIdentifier = config.clientIdentifier,
-                        ratingKey = entry.ratingKey,
-                    )
-                }
-                val syncedAt = nowEpochMs()
-                for (member in groupMembers) {
-                    dao.markSyncedIfRevisionMatches(
-                        profileId = member.profileId,
-                        plexUserUuid = member.plexUserUuid,
-                        serverMachineId = member.serverMachineId,
-                        ratingKey = member.ratingKey,
-                        expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                        syncedAtEpochMs = syncedAt,
-                    )
-                }
-                true
+                // H07: Transient server/auth failures (401/403/429/5xx) keep the row pending without
+                // burning retryCount; only age-based expiry (MAX_TRANSIENT_AGE_MS) evicts abandoned rows.
+                entry.updatedAtEpochMs > 0L && nowEpochMs() - entry.updatedAtEpochMs >= MAX_TRANSIENT_AGE_MS ->
+                    dao.abandon(groupMembers)
             }
-            var stopLoopOnTransportFailure = false
-            syncRes.onSuccess { didFlush ->
-                if (didFlush) flushedCount++
-            }.onFailure { err ->
-                when {
-                    isPermanentNotFoundError(err) -> {
-                        // Item permanently deleted on server (HTTP 404/410): evict instead of infinite poison-pill retry loop.
-                        val evictedAt = nowEpochMs()
-                        for (member in groupMembers) {
-                            runSuspendCatching {
-                                dao.markSyncedIfRevisionMatches(
-                                    profileId = member.profileId,
-                                    plexUserUuid = member.plexUserUuid,
-                                    serverMachineId = member.serverMachineId,
-                                    ratingKey = member.ratingKey,
-                                    expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                                    syncedAtEpochMs = evictedAt,
-                                )
-                            }
-                        }
-                    }
-                    isTransportFailure(err) -> {
-                        // H07: Offline/unreachable server or timeout must not burn retry budget or loop through remaining rows.
-                        stopLoopOnTransportFailure = true
-                    }
-                    isPermanentClientRejection(err) -> {
-                        val errMsg = (err.message ?: err::class.simpleName ?: "Sync failed").take(240)
-                        val now = nowEpochMs()
-                        for (member in groupMembers) {
-                            runSuspendCatching {
-                                dao.recordAttemptFailureIfRevisionMatches(
-                                    profileId = member.profileId,
-                                    plexUserUuid = member.plexUserUuid,
-                                    serverMachineId = member.serverMachineId,
-                                    ratingKey = member.ratingKey,
-                                    expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                                    lastError = errMsg,
-                                )
-                                if (member.retryCount + 1 >= MAX_RETRY_ATTEMPTS) {
-                                    dao.abandonIfRevisionMatches(
-                                        profileId = member.profileId,
-                                        plexUserUuid = member.plexUserUuid,
-                                        serverMachineId = member.serverMachineId,
-                                        ratingKey = member.ratingKey,
-                                        expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    else -> {
-                        // H07: Transient server/auth failures (401/403/429/5xx) keep the row pending without
-                        // burning retryCount; only age-based expiry (MAX_TRANSIENT_AGE_MS) evicts abandoned rows.
-                        val now = nowEpochMs()
-                        if (entry.updatedAtEpochMs > 0L && (now - entry.updatedAtEpochMs) >= MAX_TRANSIENT_AGE_MS) {
-                            for (member in groupMembers) {
-                                runSuspendCatching {
-                                    dao.abandonIfRevisionMatches(
-                                        profileId = member.profileId,
-                                        plexUserUuid = member.plexUserUuid,
-                                        serverMachineId = member.serverMachineId,
-                                        ratingKey = member.ratingKey,
-                                        expectedUpdatedAtEpochMs = member.updatedAtEpochMs,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if (stopLoopOnTransportFailure) break
         }
         return flushedCount
     }
 
-    private fun extractPlexHttpStatus(err: Throwable): Int? {
+    private suspend fun PlexOfflineProgressOutboxDao.markSynced(members: List<PlexOfflineProgressOutboxEntity>, atMs: Long) {
+        for (it in members) {
+            markSyncedIfRevisionMatches(it.profileId, it.plexUserUuid, it.serverMachineId, it.ratingKey, it.updatedAtEpochMs, atMs)
+        }
+    }
+
+    private suspend fun PlexOfflineProgressOutboxDao.abandon(members: List<PlexOfflineProgressOutboxEntity>) {
+        for (it in members) {
+            runSuspendCatching {
+                abandonIfRevisionMatches(it.profileId, it.plexUserUuid, it.serverMachineId, it.ratingKey, it.updatedAtEpochMs)
+            }
+        }
+    }
+
+    private fun extractHttpStatus(err: Throwable): Int? {
         var cur: Throwable? = err
         var depth = 0
         while (cur != null && depth++ < 8) {
@@ -293,12 +259,12 @@ object PlexOfflineOutboxSyncer {
     }
 
     private fun isPermanentNotFoundError(err: Throwable): Boolean {
-        val code = extractPlexHttpStatus(err)
+        val code = extractHttpStatus(err)
         return code == 404 || code == 410
     }
 
     private fun isPermanentClientRejection(err: Throwable): Boolean {
-        val code = extractPlexHttpStatus(err)
+        val code = extractHttpStatus(err)
         if (code == 400 || code == 422) return true
         var cur: Throwable? = err
         var depth = 0
@@ -310,7 +276,7 @@ object PlexOfflineOutboxSyncer {
     }
 
     private fun isTransportFailure(err: Throwable): Boolean {
-        if (extractPlexHttpStatus(err) != null) return false
+        if (extractHttpStatus(err) != null) return false
         var cur: Throwable? = err
         var depth = 0
         while (cur != null && depth++ < 8) {

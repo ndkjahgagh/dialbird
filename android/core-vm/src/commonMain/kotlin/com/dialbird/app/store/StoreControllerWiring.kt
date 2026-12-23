@@ -684,6 +684,7 @@ internal fun DialbirdStore.createJellyfin(): JellyfinController = JellyfinContro
     ioDispatcher = ioDispatcher,
     mainImmediate = mainImmediate,
     prefs = prefs,
+    dbProvider = dbProvider,
 )
 
 

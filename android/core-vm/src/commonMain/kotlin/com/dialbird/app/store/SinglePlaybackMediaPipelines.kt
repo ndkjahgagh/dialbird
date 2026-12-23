@@ -54,7 +54,6 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 
@@ -667,7 +666,10 @@ internal class SinglePlaybackMediaPipelines(
                     resolvedQueue = seasonFetch.await()
                 }
                 val curState = store.uiStateHolder.value
-                if (store.jellyfin.jellyfinPlaybackPlanGen.get() != planGen || !isStillAllowed(curState)) return@launch
+                if (store.jellyfin.jellyfinPlaybackPlanGen.get() != planGen || !isStillAllowed(curState)) {
+                    planResult.onSuccess(store.jellyfin::discardPlaybackPlan)
+                    return@launch
+                }
                 val allowedQueue = resolvedQueue.filter { ep ->
                     isJellyfinEpisodeAllowed(ep, resolvedViewName, curState)
                 }
@@ -702,7 +704,7 @@ internal class SinglePlaybackMediaPipelines(
                     else -> PlaybackConstants.TIME_UNSET
                 }
                 if (playback.tryRouteToCast(target, resumePosMs)) return@launch
-                if (!store.hostLifecycle.isHostForeground) return@launch
+                if (!store.hostLifecycle.isHostForeground) return@launch store.jellyfin.discardPlaybackPlan(plan)
 
                 val adjacentEps = jellyfinEpisodeOptions(allowedQueue, item.id)
                 val epPrefix = if (item.seasonNumber != null && item.episodeNumber != null) {
@@ -896,32 +898,7 @@ internal class SinglePlaybackMediaPipelines(
         )
         store.jellyfin.loadMediaSegmentsForPlayback(target.item.id)
         store.jellyfin.loadSeekMetadataForPlayback(target)
-        val jfClient = store.jellyfin.client
-        val sessionGen = store.jellyfin.jellyfinSessionGen.get()
-        if (jfClient != null && target.plan.playSessionId.isNotBlank()) {
-            store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
-                try {
-                    val jfCfg = store.jellyfinSecretStore.getJellyfinConfig()
-                    if (!jfCfg.isConfigured || store.jellyfin.jellyfinSessionGen.get() != sessionGen) return@launchTracked
-                    store.jellyfin.jellyfinReportMutex.withLock {
-                        if (store.jellyfin.jellyfinSessionGen.get() != sessionGen || store.activeTarget !== target) return@withLock
-                        store.jellyfin.reopenPlaybackSession(target.plan.playSessionId)
-                        SyncRequests.run {
-                            jfClient.reportPlaybackStartAsync(
-                                config = jfCfg,
-                                plan = target.plan,
-                                positionMs = initialStartPositionMs.coerceAtLeast(0L),
-                                isTranscoding = target.usingTranscode,
-                                deviceName = store.jellyfin.jellyfinDeviceName(),
-                            )
-                        }
-                    }
-                } catch (c: CancellationException) {
-                    throw c
-                } catch (_: Exception) {
-                }
-            }
-        }
+        store.jellyfin.reportPlaybackStart(target, initialStartPositionMs)
         store.jellyfin.recordSessionStartPosition(target.plan.playSessionId, initialStartPositionMs)
         store.jellyfin.startJellyfinProgressHeartbeat(target)
     }
@@ -987,6 +964,7 @@ internal class SinglePlaybackMediaPipelines(
                     } else {
                         emptyMap()
                     }
+                    store.jellyfin.discardPlaybackPlan(plan)
                     Triple(plan.directPlayUrl, headers, plan.allowPrivateLan)
                 }.getOrNull()
             }

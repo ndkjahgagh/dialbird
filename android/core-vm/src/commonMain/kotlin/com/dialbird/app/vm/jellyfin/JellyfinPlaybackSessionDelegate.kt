@@ -8,6 +8,7 @@ import com.dialbird.app.JellyfinTrickplayTileSpec
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
 import com.dialbird.app.data.ingest.SyncRequests
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.net.urlEncodeFormUtf8
@@ -16,19 +17,23 @@ import com.dialbird.app.jellyfin.JellyfinMediaSegment
 import com.dialbird.app.jellyfin.JellyfinPlayMethod
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
 import com.dialbird.app.player.PlaybackConstants
+import com.dialbird.app.plex.PlexOfflineOutboxSyncer
+import com.dialbird.app.vm.core.vmCurrentTimeMs
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.ControllerAccessPolicy
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 
 /**
  * Handles Jellyfin playback session lifecycle: media segments, auto-skip, trickplay sprite specs,
@@ -38,6 +43,8 @@ internal class JellyfinPlaybackSessionDelegate(
     private val ctx: JellyfinControllerContext,
 ) {
     private var jellyfinProgressJob: Job? = null
+    private var outboxFlushJob: Job? = null
+    private val outboxMutex = Mutex()
     private var jellyfinSegmentsJob: Job? = null
     private var jellyfinSeekMetadataJob: Job? = null
     private val autoSkippedSegmentIds = LinkedHashSet<String>()
@@ -96,6 +103,7 @@ internal class JellyfinPlaybackSessionDelegate(
         val isTranscoding: Boolean,
         val deviceName: String,
         val playMethod: JellyfinPlayMethod,
+        val profileId: String,
     )
 
     val activeMediaSegments: List<JellyfinMediaSegment>
@@ -223,6 +231,7 @@ internal class JellyfinPlaybackSessionDelegate(
         cancelProgressHeartbeat()
         cancelPendingJellyfinPlaybackPlan()
         cancelPendingEpisodeQueue()
+        outboxFlushJob?.cancel()
     }
 
     fun loadMediaSegmentsForPlayback(itemId: String) {
@@ -354,24 +363,16 @@ internal class JellyfinPlaybackSessionDelegate(
         devName: String,
     ) {
         val effectiveMethod = JellyfinClient.resolveEffectivePlayMethod(prevJfTarget.plan, prevJfTarget.usingTranscode)
-        ctx.scope.launch(ctx.ioDispatcher) {
-            ctx.jellyfinReportMutex.withLock {
-                if (prevJfTarget.plan.playSessionId !in ctx.stoppedJellyfinSessions) {
-                    if (ctx.stoppedJellyfinSessions.size >= 32) {
-                        ctx.stoppedJellyfinSessions.iterator().let { it.next(); it.remove() }
-                    }
-                    ctx.stoppedJellyfinSessions.add(prevJfTarget.plan.playSessionId)
-                    runSuspendCatching {
-                        oldJfClient.reportPlaybackStoppedAsync(
-                            config = previousJellyfinForStop,
-                            plan = prevJfTarget.plan,
-                            positionMs = prevJfPosMs,
-                            isTranscoding = prevJfTarget.usingTranscode,
-                            deviceName = devName,
-                            playMethod = effectiveMethod,
-                        )
-                    }
-                }
+        launchOrdered {
+            if (ctx.markSessionStopped(prevJfTarget.plan.playSessionId)) {
+                oldJfClient.reportPlaybackStoppedAsync(
+                    config = previousJellyfinForStop,
+                    plan = prevJfTarget.plan,
+                    positionMs = prevJfPosMs,
+                    isTranscoding = prevJfTarget.usingTranscode,
+                    deviceName = devName,
+                    playMethod = effectiveMethod,
+                )
             }
             runCatching { oldJfClient.clearCache() }
         }
@@ -498,69 +499,167 @@ internal class JellyfinPlaybackSessionDelegate(
     ) {
         if (plan.playSessionId.isBlank()) return
         val client = ctx.jellyfinClientInstance ?: if (handoffStartPositionMs != null) ctx.getOrCreateJellyfinClient() else return
-        val handoffOwner = ctx.ui.value.activeProfile.id
-        val sessionGen = ctx.jellyfinSessionGen.get()
+        val profileId = ctx.ui.value.activeProfile.id
         val devName = ctx.jellyfinDeviceName()
         val effectiveMethod = JellyfinClient.resolveEffectivePlayMethod(plan, isTranscoding, playMethod)
-        ctx.scope.launch(ctx.ioDispatcher) {
+        val sessionGen = ctx.jellyfinSessionGen.get()
+        launchReport { cfg ->
+            if (plan.playSessionId in ctx.stoppedJellyfinSessions || ctx.isSessionRetired(plan.playSessionId)) return@launchReport
+            if (!stopped) {
+                client.reportPlaybackProgressAsync(
+                    config = cfg,
+                    plan = plan,
+                    positionMs = positionMs,
+                    isPaused = isPaused,
+                    isTranscoding = isTranscoding,
+                    deviceName = devName,
+                    playMethod = effectiveMethod,
+                    audioStreamIndex = audioStreamIndex,
+                    subtitleStreamIndex = subtitleStreamIndex,
+                )
+                return@launchReport
+            }
+            if (handoffStartPositionMs != null) {
+                val current = ctx.ui.value
+                if (profileId != current.activeProfile.id || current.isProfileSelectionRequired ||
+                    current.jellyfin.userId != cfg.userId || current.jellyfin.serverUrl != cfg.serverUrl
+                ) return@launchReport
+                // The local session was stopped on background. Open this distinct handoff
+                // before closing it at the returned position, under the same identity lock.
+                client.reportPlaybackStartAsync(
+                    config = cfg,
+                    plan = plan,
+                    positionMs = handoffStartPositionMs,
+                    isTranscoding = isTranscoding,
+                    deviceName = devName,
+                    playMethod = effectiveMethod,
+                )
+                if (ctx.jellyfinSessionGen.get() != sessionGen) return@launchReport
+            }
+            ctx.markSessionStopped(plan.playSessionId)
+            val sent = client.reportPlaybackStoppedAsync(
+                config = cfg,
+                plan = plan,
+                positionMs = positionMs,
+                isTranscoding = isTranscoding,
+                deviceName = devName,
+                playMethod = effectiveMethod,
+                audioStreamIndex = audioStreamIndex,
+                subtitleStreamIndex = subtitleStreamIndex,
+            )
+            if (sent.isFailure) queueUnsentStop(profileId, cfg, plan.itemId, positionMs)
+            ctx.jellyfinHomeStale = true
+        }
+    }
+
+    /**
+     * Joins the fair report mutex before returning, so reports reach the server in the order they were made.
+     * The yield moves [block] off the caller's thread.
+     */
+    private fun launchOrdered(block: suspend () -> Unit) {
+        ctx.scope.launch(ctx.ioDispatcher, CoroutineStart.UNDISPATCHED) {
             ctx.jellyfinReportMutex.withLock {
-                val cfg = runSuspendCatching { ctx.secretStore.getJellyfinConfig() }
-                    .onFailure { if (it is CancellationException) throw it }
-                    .getOrNull()
-                    ?: return@withLock
-                if (!cfg.isConfigured || ctx.jellyfinSessionGen.get() != sessionGen) return@withLock
-                if (plan.playSessionId in ctx.stoppedJellyfinSessions) return@withLock
-                if (ctx.isSessionRetired(plan.playSessionId)) return@withLock
-                if (stopped && handoffStartPositionMs != null) {
-                    val current = ctx.ui.value
-                    if (handoffOwner != current.activeProfile.id || current.isProfileSelectionRequired ||
-                        current.jellyfin.userId != cfg.userId || current.jellyfin.serverUrl != cfg.serverUrl
-                    ) return@withLock
-                    // The local session was stopped on background. Open this distinct handoff
-                    // before closing it at the returned position, under the same identity lock.
-                    client.reportPlaybackStartAsync(
+                yield()
+                block()
+            }
+        }
+    }
+
+    private fun launchReport(block: suspend (JellyfinConfig) -> Unit) {
+        val sessionGen = ctx.jellyfinSessionGen.get()
+        launchOrdered {
+            val cfg = runSuspendCatching { ctx.secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
+            if (cfg.isConfigured && ctx.jellyfinSessionGen.get() == sessionGen) block(cfg)
+        }
+    }
+
+    fun reportPlaybackStart(target: ActivePlaybackTarget.JellyfinItemTarget, positionMs: Long) {
+        val client = ctx.jellyfinClientInstance ?: return
+        if (target.plan.playSessionId.isBlank()) return
+        launchReport { cfg ->
+            if (ctx.playback.activeTarget !== target) return@launchReport
+            // A session stopped on background may be starting again.
+            ctx.stoppedJellyfinSessions.remove(target.plan.playSessionId)
+            client.reportPlaybackStartAsync(
+                config = cfg,
+                plan = target.plan,
+                positionMs = positionMs.coerceAtLeast(0L),
+                isTranscoding = target.usingTranscode,
+                deviceName = ctx.jellyfinDeviceName(),
+            )
+        }
+    }
+
+    /** Releases a conversion the server prepared for a plan that was never opened. */
+    fun discardPlaybackPlan(plan: JellyfinPlaybackPlan) {
+        val client = ctx.jellyfinClientInstance ?: return
+        if (plan.playMethod == JellyfinPlayMethod.DIRECT_PLAY || plan.playSessionId.isBlank()) return
+        launchReport { cfg -> client.stopActiveTranscodeAsync(cfg, plan.playSessionId, ctx.jellyfinDeviceName()) }
+    }
+
+    /** The server applies its own watched rule to a stop report, so only the position is kept. */
+    private suspend fun queueUnsentStop(profileId: String, cfg: JellyfinConfig, itemId: String, positionMs: Long) {
+        if (positionMs < MIN_QUEUED_POSITION_MS) return
+        queueOfflineProgress(profileId, cfg.serverUrl, cfg.userId, itemId, positionMs, durationMs = 0L, markedWatched = false)
+    }
+
+    suspend fun queueOfflineProgress(
+        profileId: String,
+        serverUrl: String,
+        userId: String,
+        itemId: String,
+        positionMs: Long,
+        durationMs: Long,
+        markedWatched: Boolean,
+    ) {
+        val db = ctx.dbProvider ?: return
+        val serverId = PlexOfflineOutboxSyncer.jellyfinServerId(serverUrl)
+        if (serverId.isEmpty() || userId.isBlank() || itemId.isBlank()) return
+        withContext(ctx.ioDispatcher) {
+            runSuspendCatching {
+                db().plexOfflineProgressOutboxDao().queueNewProgress(
+                    PlexOfflineProgressOutboxEntity(
+                        profileId = profileId,
+                        plexUserUuid = userId.trim(),
+                        serverMachineId = serverId,
+                        ratingKey = itemId.trim(),
+                        positionMs = positionMs,
+                        durationMs = durationMs,
+                        markedWatched = markedWatched,
+                        updatedAtEpochMs = vmCurrentTimeMs(),
+                    ),
+                )
+            }
+        }
+        // Longer than the save interval, so a playing download is sent once, after it stops.
+        outboxFlushJob?.cancel()
+        outboxFlushJob = ctx.scope.launch {
+            delay(OUTBOX_FLUSH_DELAY_MS)
+            flushOfflineProgress()
+        }
+    }
+
+    fun flushOfflineProgress() {
+        val db = ctx.dbProvider ?: return
+        val sessionGen = ctx.jellyfinSessionGen.get()
+        fun current() = ctx.jellyfinSessionGen.get() == sessionGen && ctx.ui.value.enabledModules.jellyfin
+        if (!current() || !ctx.ui.value.jellyfin.isConfigured) return
+        // Not under the report mutex: a long queue must not hold up the reports of what is playing now.
+        ctx.scope.launch(ctx.ioDispatcher) {
+            outboxMutex.withLock {
+                val sent = runSuspendCatching {
+                    val cfg = ctx.secretStore.getJellyfinConfig()
+                    if (!current()) return@withLock
+                    PlexOfflineOutboxSyncer.flushJellyfin(
+                        db = db(),
+                        client = ctx::getOrCreateJellyfinClient,
                         config = cfg,
-                        plan = plan,
-                        positionMs = handoffStartPositionMs,
-                        isTranscoding = isTranscoding,
-                        deviceName = devName,
-                        playMethod = effectiveMethod,
+                        deviceName = ctx.jellyfinDeviceName(),
+                        nowEpochMs = ::vmCurrentTimeMs,
+                        shouldContinue = ::current,
                     )
-                    if (ctx.jellyfinSessionGen.get() != sessionGen) return@withLock
-                }
-                if (stopped) {
-                    if (ctx.stoppedJellyfinSessions.size >= 32) {
-                        ctx.stoppedJellyfinSessions.iterator().let { it.next(); it.remove() }
-                    }
-                    ctx.stoppedJellyfinSessions.add(plan.playSessionId)
-                    runSuspendCatching {
-                        client.reportPlaybackStoppedAsync(
-                            config = cfg,
-                            plan = plan,
-                            positionMs = positionMs,
-                            isTranscoding = isTranscoding,
-                            deviceName = devName,
-                            playMethod = effectiveMethod,
-                            audioStreamIndex = audioStreamIndex,
-                            subtitleStreamIndex = subtitleStreamIndex,
-                        )
-                    }.onFailure { if (it is CancellationException) throw it }
-                    ctx.jellyfinHomeStale = true
-                } else {
-                    runSuspendCatching {
-                        client.reportPlaybackProgressAsync(
-                            config = cfg,
-                            plan = plan,
-                            positionMs = positionMs,
-                            isPaused = isPaused,
-                            isTranscoding = isTranscoding,
-                            deviceName = devName,
-                            playMethod = effectiveMethod,
-                            audioStreamIndex = audioStreamIndex,
-                            subtitleStreamIndex = subtitleStreamIndex,
-                        )
-                    }.onFailure { if (it is CancellationException) throw it }
-                }
+                }.getOrDefault(0)
+                if (sent > 0) ctx.jellyfinHomeStale = true
             }
         }
     }
@@ -599,40 +698,35 @@ internal class JellyfinPlaybackSessionDelegate(
             isTranscoding = activeJfTarget.usingTranscode,
             deviceName = devName,
             playMethod = effectiveMethod,
+            profileId = ctx.ui.value.activeProfile.id,
         )
     }
 
     suspend fun executeShutdownStopSnapshot(snapshot: PendingStopSnapshot) {
+        val plan = snapshot.plan
         withContext(NonCancellable + ctx.ioDispatcher) {
+            var unsent: JellyfinConfig? = null
             withTimeoutOrNull(SHUTDOWN_STOP_TIMEOUT_MS) {
+                val cfg = runSuspendCatching { ctx.secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
+                if (!cfg.isConfigured) return@withTimeoutOrNull
+                unsent = cfg
                 ctx.jellyfinReportMutex.withLock {
-                    if (snapshot.plan.playSessionId.isBlank() ||
-                        snapshot.plan.playSessionId !in ctx.stoppedJellyfinSessions
-                    ) {
-                        if (snapshot.plan.playSessionId.isNotBlank()) {
-                            if (ctx.stoppedJellyfinSessions.size >= 32) {
-                                ctx.stoppedJellyfinSessions.iterator().let { it.next(); it.remove() }
-                            }
-                            ctx.stoppedJellyfinSessions.add(snapshot.plan.playSessionId)
-                        }
-                        val cfg = runSuspendCatching { ctx.secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
-                        if (cfg.isConfigured) {
-                            runSuspendCatching {
-                                snapshot.client.reportPlaybackStoppedAsync(
-                                    config = cfg,
-                                    plan = snapshot.plan,
-                                    positionMs = snapshot.positionMs,
-                                    isTranscoding = snapshot.isTranscoding,
-                                    deviceName = snapshot.deviceName,
-                                    playMethod = snapshot.playMethod,
-                                    audioStreamIndex = snapshot.plan.selectedAudioStreamIndex,
-                                    subtitleStreamIndex = snapshot.plan.selectedSubtitleStreamIndex,
-                                )
-                            }
-                        }
+                    if (plan.playSessionId.isNotBlank() && !ctx.markSessionStopped(plan.playSessionId)) {
+                        unsent = null
+                        return@withLock
                     }
+                    val sent = snapshot.client.reportPlaybackStoppedAsync(
+                        config = cfg,
+                        plan = plan,
+                        positionMs = snapshot.positionMs,
+                        isTranscoding = snapshot.isTranscoding,
+                        deviceName = snapshot.deviceName,
+                        playMethod = snapshot.playMethod,
+                    )
+                    if (sent.isSuccess) unsent = null
                 }
             }
+            unsent?.let { queueUnsentStop(snapshot.profileId, it, plan.itemId, snapshot.positionMs) }
             runCatching { snapshot.client.clearCache() }
         }
     }
@@ -641,5 +735,7 @@ internal class JellyfinPlaybackSessionDelegate(
         private const val PREF_JELLYFIN_SKIP_MODE = "jellyfin_skip_mode"
         private const val PROGRESS_HEARTBEAT_INTERVAL_MS = 15_000L
         private const val SHUTDOWN_STOP_TIMEOUT_MS = 2_500L
+        private const val OUTBOX_FLUSH_DELAY_MS = 15_000L
+        private const val MIN_QUEUED_POSITION_MS = 5_000L
     }
 }
