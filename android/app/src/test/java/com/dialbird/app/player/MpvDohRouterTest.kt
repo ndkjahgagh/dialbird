@@ -189,7 +189,9 @@ class MpvDohRouterTest {
             val client = OkHttpClient.Builder().proxy(Proxy.NO_PROXY).build()
             try {
                 MpvDohRouter(fakeDns) { MpvProxyFixture.withUpstream(upstream) }.use { router ->
-                    val session = checkNotNull(router.register(live, listOf(cdnSubtitle), dohEnabled = false))
+                    // The provider below speaks plain HTTP.
+                    val plainSubtitle = cdnSubtitle.copy(url = cdnSubtitle.url.replace("https://", "http://"))
+                    val session = checkNotNull(router.register(live, listOf(plainSubtitle), dohEnabled = false))
                     val open = listOf(session.request.url, session.subtitles.single().url).map { url ->
                         client.newCall(Request.Builder().url(url).build()).execute().also { it.body.source().skip(1024) }
                     }

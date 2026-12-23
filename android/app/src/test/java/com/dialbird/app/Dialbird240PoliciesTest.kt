@@ -67,6 +67,20 @@ class Dialbird240PoliciesTest {
             ?: error("Could not locate app/src/main/res from working dir ${File(".").absolutePath}")
     }
 
+    /** Every shared string file of one language, as the app packages them. */
+    private fun parseSharedStrings(dirName: String): ParsedResources {
+        val files = File(locateSharedComposeResDir(), dirName).listFiles { file -> file.extension == "xml" }.orEmpty().sorted()
+        assertTrue("No shared strings in $dirName", files.isNotEmpty())
+        val parsed = files.map { parseStringsXml(it) }
+        val merged = ParsedResources(
+            translatableStrings = parsed.flatMap { it.translatableStrings.entries }.associate { it.toPair() },
+            nonTranslatableStrings = parsed.flatMapTo(LinkedHashSet()) { it.nonTranslatableStrings },
+            plurals = parsed.flatMap { it.plurals.entries }.associate { it.toPair() },
+        )
+        assertEquals("Duplicate shared string in $dirName", parsed.sumOf { it.translatableStrings.size }, merged.translatableStrings.size)
+        return merged
+    }
+
     private fun parseStringsXml(file: File): ParsedResources {
         assertTrue("Missing resource file: ${file.absolutePath}", file.isFile)
         val factory = DocumentBuilderFactory.newInstance().apply {
@@ -167,7 +181,7 @@ class Dialbird240PoliciesTest {
     fun allSevenLocaleStringResourcesHaveFullParityFormatSafetyCldrPluralsAndNoUnescapedApostrophes() {
         verifyResourceTreeParity(
             label = "shared-ui",
-            parse = { dirName -> parseStringsXml(File(locateSharedComposeResDir(), "$dirName/strings.xml")) },
+            parse = ::parseSharedStrings,
             minTranslatableStrings = 2009,
             minPlurals = 27,
             requireEscapedApostrophes = false,
@@ -186,6 +200,7 @@ class Dialbird240PoliciesTest {
     fun stringsPresentInBothCataloguesHaveTheSameTextInEveryLanguage() {
         fun comparable(raw: String): String = raw
             .replace("\\'", "'")
+            .replace("\\\"", "\"")
             .replace('\u2019', '\'')
             .replace("%%", "%")
             .trim()
@@ -193,7 +208,7 @@ class Dialbird240PoliciesTest {
         val differences = ArrayList<String>()
         for (dirName in listOf("values", "values-es", "values-pt-rBR", "values-fr", "values-hi", "values-zh-rCN", "values-ar")) {
             val appResources = parseAppStrings(dirName)
-            val sharedResources = parseStringsXml(File(locateSharedComposeResDir(), "$dirName/strings.xml"))
+            val sharedResources = parseSharedStrings(dirName)
             val app = appResources.translatableStrings
             val shared = sharedResources.translatableStrings
             val common = app.keys.intersect(shared.keys)
@@ -244,7 +259,7 @@ class Dialbird240PoliciesTest {
         var percentSigns = 0
         for (dirName in listOf("values", "values-es", "values-pt-rBR", "values-fr", "values-hi", "values-zh-rCN", "values-ar")) {
             val generated = parseStringsXml(File(DialbirdGlobalStateRule.resolveSharedStringsDir(), "$dirName/strings.xml"))
-            val shared = parseStringsXml(File(locateSharedComposeResDir(), "$dirName/strings.xml"))
+            val shared = parseSharedStrings(dirName)
             for ((key, text) in generated.translatableStrings) {
                 assertEquals("$dirName/$key", shownByCompose(shared.translatableStrings.getValue(key)), shownByAndroid(text))
                 if ("%%" in text) percentSigns++
