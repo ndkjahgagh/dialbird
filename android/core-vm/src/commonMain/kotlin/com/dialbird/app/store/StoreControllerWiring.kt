@@ -964,10 +964,8 @@ internal fun DialbirdStore.createCastStoreOps(): CastStoreOps = object : CastSto
         }
     }
     override fun cancelSlot0LocalTimersBeforeCast() {
-        jobs.cancel(SettingsCoordinator.JOB_ERROR_RECOVERY)
-        jobs.cancel(SettingsCoordinator.JOB_STALL_WATCHDOG)
+        singlePlayback.cancelSlot0Recovery()
         jobs.cancel(HostLifecycleCoordinator.JOB_AFR_RESYNC)
-        jobs.cancel(HostLifecycleCoordinator.JOB_SUSTAINED_PLAY)
         jobs.cancel(HostLifecycleCoordinator.JOB_WATCH_PROGRESS)
         hostLifecycle.backgroundLiveAudioActive = false
         playbackServiceHook.stop()

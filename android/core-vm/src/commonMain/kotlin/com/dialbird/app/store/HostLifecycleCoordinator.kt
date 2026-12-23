@@ -303,10 +303,8 @@ internal class HostLifecycleCoordinator(
         store.dismissReminderBanner(acknowledge = false)
         store.lan.stopLanOnboarding()
         val wasRecovering = store.jobs.isActive(SettingsCoordinator.JOB_ERROR_RECOVERY)
-        store.jobs.cancel(SettingsCoordinator.JOB_ERROR_RECOVERY)
-        store.jobs.cancel(SettingsCoordinator.JOB_STALL_WATCHDOG)
+        store.singlePlayback.cancelSlot0Recovery()
         store.jobs.cancel(SettingsCoordinator.JOB_ZAP_DEBOUNCE)
-        store.jobs.cancel(JOB_SUSTAINED_PLAY)
         val wasAfrPaused = pausedByAfrResync
         pausedByAfrResync = false
         store.jobs.cancel(JOB_AFR_RESYNC)
@@ -406,10 +404,8 @@ internal class HostLifecycleCoordinator(
             if (keepLiveAudio) return true
             if (st.singlePlayer.isLiveStream) {
                 val wasRecovering = store.jobs.isActive(SettingsCoordinator.JOB_ERROR_RECOVERY)
-                store.jobs.cancel(SettingsCoordinator.JOB_ERROR_RECOVERY)
-                store.jobs.cancel(SettingsCoordinator.JOB_STALL_WATCHDOG)
+                store.singlePlayback.cancelSlot0Recovery()
                 store.jobs.cancel(SettingsCoordinator.JOB_ZAP_DEBOUNCE)
-                store.jobs.cancel(JOB_SUSTAINED_PLAY)
                 val wasAfrPaused = pausedByAfrResync
                 pausedByAfrResync = false
                 store.jobs.cancel(JOB_AFR_RESYNC)

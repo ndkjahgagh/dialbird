@@ -337,6 +337,12 @@ internal class SinglePlaybackCoordinator(
         }
     }
 
+    fun cancelSlot0Recovery() {
+        store.jobs.cancel(SettingsCoordinator.JOB_ERROR_RECOVERY)
+        store.jobs.cancel(SettingsCoordinator.JOB_STALL_WATCHDOG)
+        store.jobs.cancel(HostLifecycleCoordinator.JOB_SUSTAINED_PLAY)
+    }
+
     fun cancelPendingSlot0Open() {
         openSlot0Gen.incrementAndGet()
         store.jobs.cancel(HostLifecycleCoordinator.JOB_OPEN_SLOT0)
@@ -1261,8 +1267,7 @@ internal class SinglePlaybackCoordinator(
         store.castBridge.castToLocalHandoffJob = null
         store.jobs.cancel(HostLifecycleCoordinator.JOB_WATCH_PROGRESS)
         store.jobs.cancel(SettingsCoordinator.JOB_ZAP_DEBOUNCE)
-        store.jobs.cancel(SettingsCoordinator.JOB_ERROR_RECOVERY)
-        store.jobs.cancel(SettingsCoordinator.JOB_STALL_WATCHDOG)
+        cancelSlot0Recovery()
         store.jobs.cancel(HostLifecycleCoordinator.JOB_AFR_RESYNC)
         resetSessionTrackAndUpNextState()
         store.hostLifecycle.pausedByBackgroundStop = false
@@ -2710,11 +2715,9 @@ internal class SinglePlaybackCoordinator(
         cancelPendingSlot0Open()
         store.jobs.cancel(HostLifecycleCoordinator.JOB_WATCH_PROGRESS)
         store.jobs.cancel(SettingsCoordinator.JOB_ZAP_DEBOUNCE)
-        store.jobs.cancel(SettingsCoordinator.JOB_ERROR_RECOVERY)
-        store.jobs.cancel(SettingsCoordinator.JOB_STALL_WATCHDOG)
+        cancelSlot0Recovery()
         store.jobs.cancel(HostLifecycleCoordinator.JOB_AFR_RESYNC)
         resetSessionTrackAndUpNextState()
-        store.jobs.cancel(HostLifecycleCoordinator.JOB_SUSTAINED_PLAY)
         store.hostLifecycle.pausedByBackgroundStop = false
         store.hostLifecycle.pausedByAfrResync = false
         store.hostLifecycle.backgroundLiveAudioActive = false
