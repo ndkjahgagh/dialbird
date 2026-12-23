@@ -51,8 +51,8 @@ internal class PlexEndpointRouter(
     }
 
     /**
-     * H42: Runs [block] against [initialEndpoint]; on a transport failure (`IOException` / timeout),
-     * invalidates the stale route, forces a single re-race, and retries once (bounded, never loops).
+     * H42: Runs [block] against [initialEndpoint]; when that route is dead, invalidates it, forces a
+     * single re-race, and retries once (bounded, never loops). A slow server keeps its route.
      */
     suspend fun <T> executeWithRouteRetry(
         initialEndpoint: PlexEndpointProbeResult,
@@ -63,10 +63,21 @@ internal class PlexEndpointRouter(
         } catch (err: Throwable) {
             if (err is CancellationException && err !is TimeoutCancellationException) throw err
             if (!isTransportFailure(err)) throw err
-            invalidateEndpointIfMatches(initialEndpoint.baseUrl)
-            val reraced = raceEndpoints(forceRefresh = true) ?: throw err
+            val reraced = recoverRoute(initialEndpoint, err) ?: throw err
             reraced to block(reraced)
         }
+    }
+
+    /** Replaces the route after a transport failure, unless a timed-out server still answers for itself. */
+    suspend fun recoverRoute(failed: PlexEndpointProbeResult, err: Throwable): PlexEndpointProbeResult? {
+        if (isTimeout(err) && isAnswering(failed)) return null
+        invalidateEndpointIfMatches(failed.baseUrl)
+        return raceEndpoints(forceRefresh = true)
+    }
+
+    private suspend fun isAnswering(endpoint: PlexEndpointProbeResult): Boolean = withContext(ctx.ioDispatcher) {
+        runSuspendCatching { ctx.getOrCreateClient().probeIdentity(endpoint.baseUrl, token = "").machineIdentifier }
+            .getOrNull() == endpoint.machineIdentifier
     }
 
     fun raceEndpointsAsync(forceRefresh: Boolean = false) {
@@ -278,6 +289,13 @@ internal class PlexEndpointRouter(
 
     companion object {
         private const val FOREGROUND_ROUTE_STALE_MS = 3L * 60_000L
+
+        // OkHttp, Ktor and NSURLSession agree only on these words.
+        private fun isTimeout(err: Throwable): Boolean = generateSequence(err) { it.cause }.take(8).any { cause ->
+            listOf(cause::class.simpleName, cause.message).any {
+                it?.contains("timeout", ignoreCase = true) == true || it?.contains("timed out", ignoreCase = true) == true
+            }
+        }
 
         internal fun isTransportFailure(err: Throwable): Boolean {
             var cur: Throwable? = err
