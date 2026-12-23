@@ -530,7 +530,10 @@ class V340CoreDataPlexTest {
         for (fine in listOf(granted, granted.copy(audioStreamId = 2L, videoCodec = "h265", audioCodec = "dts"))) {
             assertTrue(planGranted(fine, PlexPlaybackMode.AUTO).isDirectStream)
         }
-        assertEquals(9L, planGranted(granted.copy(audioStreamId = 9L), PlexPlaybackMode.CONTROLLED_TRANSCODE).selectedAudioStreamId)
+        // Another track in the conversion is matched in the player but never becomes the viewer's choice.
+        val otherTrack = planGranted(granted.copy(audioStreamId = 9L), PlexPlaybackMode.CONTROLLED_TRANSCODE)
+        assertEquals(9L, otherTrack.grantedAudioStreamId)
+        assertEquals(2L, otherTrack.selectedAudioStreamId)
         val response = PlexClient.parseTranscodeDecisionResponse(
             """{"MediaContainer":{"Metadata":[{"Media":[{"Part":[{"Stream":[
                 {"id":"2","streamType":2,"codec":"truehd"},{"id":"9","streamType":2,"codec":"aac","selected":true,"decision":"copy"}

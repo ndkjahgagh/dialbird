@@ -342,6 +342,8 @@ data class PlexPlaybackPlan(
     val smbPath: String? = null,
     val externalSubtitles: List<PlexExternalSubtitle> = emptyList(),
     val selectedAudioStreamId: Long? = null,
+    /** The track a conversion really carries, when the server named one. It is not the viewer's choice. */
+    val grantedAudioStreamId: Long? = null,
     val selectedSubtitleStreamId: Long? = null,
     val bitrateKbps: Int = 0,
     val container: String = "",

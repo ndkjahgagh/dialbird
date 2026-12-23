@@ -292,7 +292,7 @@ class PlexPlaybackPlanner(
             isTranscode = true,
             subtitlesBurnedIn = burned,
             externalSubtitles = if (burned) emptyList() else ctx.plan.externalSubtitles,
-            selectedAudioStreamId = decision.audioStreamId ?: ctx.plan.selectedAudioStreamId,
+            grantedAudioStreamId = decision.audioStreamId,
             bitrateKbps = decision.bitrateKbps.takeIf { it in 1..targetBitrateKbps } ?: targetBitrateKbps,
             container = decision.container.ifBlank { "mpegts" },
             headers = headers,
