@@ -181,15 +181,10 @@ jobs:
 
       - name: Require native libmpv tests to execute
         run: |
-          $suites = "LibMpvPlaybackEngineIntegrationTest", "LibMpvLifecycleAndHttpStatusTest", "V340RemediationDesktopTest", "Wave6ADesktopEngineAndWasapiTest"
-          foreach ($suite in $suites) {
-            $files = @(Get-ChildItem app-desktop/build/test-results/test -Filter "TEST-*.$suite.xml")
-            if ($files.Count -ne 1) { throw "Missing or ambiguous native test results for $suite" }
-            [xml]$report = Get-Content -LiteralPath $files[0].FullName -Raw
-            if ([int]$report.testsuite.tests -eq 0 -or [int]$report.testsuite.skipped -ne 0) {
-              throw "Native tests missing or skipped in $suite"
-            }
-          }
+          python -B scripts/require_executed_tests.py app-desktop/build/test-results/test `
+            --require LibMpvPlaybackEngineIntegrationTest LibMpvLifecycleAndHttpStatusTest V340RemediationDesktopTest Wave6ADesktopEngineAndWasapiTest WindowsSavedRecordingPlayerTest `
+            --warn-skipped V343DesktopGlReadbackOrientationTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows test reports
         if: failure()

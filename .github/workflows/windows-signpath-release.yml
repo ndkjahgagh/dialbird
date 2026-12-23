@@ -242,6 +242,14 @@ jobs:
           .\gradlew.bat --no-daemon --max-workers=2 --stacktrace :core-data:jvmTest :core-vm:jvmTest :dvr-agent:test :app-desktop:test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Require native libmpv tests to execute
+        working-directory: android
+        run: |
+          python -B scripts/require_executed_tests.py app-desktop/build/test-results/test `
+            --require LibMpvPlaybackEngineIntegrationTest LibMpvLifecycleAndHttpStatusTest V340RemediationDesktopTest Wave6ADesktopEngineAndWasapiTest WindowsSavedRecordingPlayerTest `
+            --warn-skipped V343DesktopGlReadbackOrientationTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build verified unsigned Windows Portable ZIP and MSIX
         id: build
         env:

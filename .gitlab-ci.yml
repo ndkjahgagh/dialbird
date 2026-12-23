@@ -50,7 +50,9 @@ gradle_verify:
       - .gradle/wrapper
   before_script:
     - |
-      apt-get update -qq && apt-get install -y -qq unzip wget python3 libfontconfig1 libfreetype6 >/dev/null
+      # Skiko and AWT link against GL and X11; the window tests need a display.
+      apt-get update -qq && apt-get install -y -qq unzip wget python3 libfontconfig1 libfreetype6 \
+        xvfb xauth libgl1 libx11-6 libxext6 libxrender1 libxtst6 libxi6 >/dev/null
     - export ANDROID_HOME="/opt/android-sdk"
     - export ANDROID_SDK_ROOT="${ANDROID_HOME}"
     - |
@@ -69,7 +71,7 @@ gradle_verify:
   script:
     - cd android
     - |
-      ./gradlew --no-daemon --max-workers=2 --continue \
+      xvfb-run -a -s "-screen 0 1920x1080x24" ./gradlew --no-daemon --max-workers=2 --continue \
         :core-model:jvmTest \
         :core-player-api:jvmTest \
         :core-data:jvmTest \
@@ -278,7 +280,9 @@ desktop_linux_package:
       allow_failure: true
   before_script:
     - |
-      apt-get update -qq && apt-get install -y -qq binutils curl fakeroot dpkg rpm rpm2cpio cpio patchelf python3 libfontconfig1 libfreetype6 >/dev/null
+      # The packaged libmpv, Skiko and AWT libraries resolve these from the host, not from the bundle.
+      apt-get update -qq && apt-get install -y -qq binutils curl fakeroot dpkg rpm rpm2cpio cpio patchelf python3 libfontconfig1 libfreetype6 \
+        libasound2 libpulse0 libegl1 libxcb1 libgl1 libx11-6 libxext6 libxrender1 libxtst6 libxi6 >/dev/null
     - chmod +x android/gradlew
   script:
     - |
