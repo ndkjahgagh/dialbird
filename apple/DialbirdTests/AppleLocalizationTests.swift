@@ -59,6 +59,20 @@ final class AppleLocalizationTests: XCTestCase {
         XCTAssertTrue(translated.contains("Zeitüberschreitung"))
     }
 
+    func testUnnamedChapterLabelIsSingularAndNumberedInEveryLanguage() {
+        let bridge = AppleStringsBridge()
+        for locale in DialbirdLocales.supported {
+            bridge.setLanguageTag(locale.tag)
+            let label = bridge.string(forKey: "player_chapter_number", args: [Int64(3)])
+            XCTAssertTrue(label.contains("3"), "\(locale.tag): \(label)")
+            XCTAssertNotEqual(label, "player_chapter_number", locale.tag)
+        }
+        for (tag, expected) in [("en", "Chapter 3"), ("es", "Capítulo 3"), ("fr", "Chapitre 3"), ("ru", "Глава 3")] {
+            bridge.setLanguageTag(tag)
+            XCTAssertEqual(bridge.string(forKey: "player_chapter_number", args: [Int64(3)]), expected)
+        }
+    }
+
     func testDialbirdTimeFormatterCachingAndConsistency() throws {
         let utc = try XCTUnwrap(TimeZone(identifier: "UTC"))
         let t24 = DialbirdTimeFormatter.formatClockTime(epochSec: 1_700_000_000, use24Hour: true, timeZone: utc)

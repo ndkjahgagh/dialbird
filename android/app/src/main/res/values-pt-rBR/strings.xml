@@ -464,6 +464,7 @@
     <string name="vod_download_failed">Falha no download</string>
     <string name="plex_download_unlock">Desbloqueie o Plex Home para baixar</string>
     <string name="plex_download_token_missing">O token do usuário do Plex Home está indisponível</string>
+    <string name="plex_download_version_missing">Esta versão não está mais no servidor Plex.</string>
     <string name="user_sync_passphrase_short">Use pelo menos 8 caracteres na senha de sincronização</string>
     <string name="user_sync_saved">Configurações de sincronização criptografada salvas</string>
     <string name="user_sync_updated">Configurações de sincronização atualizadas</string>

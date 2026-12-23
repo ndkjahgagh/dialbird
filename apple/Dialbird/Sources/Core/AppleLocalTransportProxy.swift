@@ -124,9 +124,13 @@ enum AppleStreamSecurity {
         return roots
     }
 
+    /// Compares scalars because Swift reads CR LF as one character, which a search for either would miss.
+    static func containsLineBreakOrNull(_ raw: String) -> Bool {
+        raw.unicodeScalars.contains { $0.value == 0x0D || $0.value == 0x0A || $0.value == 0x00 }
+    }
+
     static func isAllowedPlaybackURL(_ url: URL) -> Bool {
-        let raw = url.absoluteString
-        guard !raw.unicodeScalars.contains(where: { $0.value == 0x0D || $0.value == 0x0A || $0.value == 0x00 }),
+        guard !containsLineBreakOrNull(url.absoluteString),
               let scheme = url.scheme?.lowercased(),
               !scheme.isEmpty else {
             return false

@@ -9,6 +9,7 @@ import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.DesktopPlatformPaths
 import com.dialbird.app.data.desktop.detectDesktopOs
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.nio.file.Files
@@ -17,6 +18,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.Collections
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -106,6 +108,8 @@ class WindowsTlsKeyStore internal constructor(
     private var cachedPairedClients: CachedPairedClients? = null
 
     internal val pairedClientsVaultReadCount = AtomicInteger(0)
+
+    private val usesDpapi: Boolean get() = os == DesktopOs.WINDOWS && keyProviderFactory == null
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -252,22 +256,56 @@ class WindowsTlsKeyStore internal constructor(
 
     /**
      * M02: Rotates the LAN Companion pairing secret and optionally revokes all previously paired clients.
+     *
+     * With [clearClients] nothing in the old vault is needed, so one that cannot be decrypted is moved aside and
+     * replaced. It stays in place, and this throws, when the new vault cannot be written or its key may only be
+     * temporarily out of reach.
      */
     fun rotateCompanionPairingSecret(clearClients: Boolean = false): String = WindowsDpapi.withLockedFile(pairedClientsFile) {
-        val current = readClientsVaultLocked()
+        var setAside: File? = null
+        val current = try {
+            readClientsVaultLocked()
+        } catch (e: RuntimeException) {
+            val unreadable = e !is CancellationException && (e is IllegalStateException || e is SerializationException)
+            if (!clearClients || !unreadable || !canReplaceUnreadableVault(pairedClientsFile)) throw e
+            setAside = moveUnreadableVaultAside(pairedClientsFile)
+            CompanionClientsVault()
+        }
         val bytes = ByteArray(24).also(SecureRandom()::nextBytes)
         val secret = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
         val nextClients = if (clearClients) emptyList() else current.clients
         val next = current.copy(clients = nextClients, pairingSecret = secret)
         cachedPairedClients = null
-        writeEncryptedJsonLocked(
-            file = pairedClientsFile,
-            plainJson = json.encodeToString(CompanionClientsVault.serializer(), next),
-            entropy = CLIENTS_ENTROPY,
-            description = "Dialbird LAN Companion Clients",
-        )
+        try {
+            writeEncryptedJsonLocked(
+                file = pairedClientsFile,
+                plainJson = json.encodeToString(CompanionClientsVault.serializer(), next),
+                entropy = CLIENTS_ENTROPY,
+                description = "Dialbird LAN Companion Clients",
+            )
+        } catch (t: Throwable) {
+            setAside?.let { original ->
+                runCatching { Files.move(original.toPath(), pairedClientsFile.toPath()) }.onFailure { t.addSuppressed(it) }
+            }
+            throw t
+        }
         updatePairedClientsCacheLocked(nextClients)
         secret
+    }
+
+    /** A missing key is only treated as lost, and replaced, when the OS key store answered. */
+    private fun canReplaceUnreadableVault(file: File): Boolean {
+        if (usesDpapi) return true
+        val provider = keyProviderFor(file)
+        val existing = provider.readExistingKey() ?: return provider.isKeyStoreAvailable()
+        existing.fill(0)
+        return true
+    }
+
+    private fun moveUnreadableVaultAside(file: File): File {
+        val target = File(file.parentFile ?: File("."), ".${file.name}.unreadable.${System.currentTimeMillis()}")
+        Files.move(file.toPath(), target.toPath())
+        return target
     }
 
     /**
@@ -433,7 +471,7 @@ class WindowsTlsKeyStore internal constructor(
             file = file,
             plainBytes = plainBytes,
             os = os,
-            useDpapi = os == DesktopOs.WINDOWS && keyProviderFactory == null,
+            useDpapi = usesDpapi,
             dpapiEntropy = entropy,
             dpapiDescription = description,
             keyProvider = keyProviderFor(file),

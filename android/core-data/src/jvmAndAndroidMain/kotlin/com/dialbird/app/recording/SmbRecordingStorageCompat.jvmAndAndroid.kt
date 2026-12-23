@@ -245,6 +245,9 @@ actual open class SmbRecordingStorageBase actual constructor() {
     internal fun shouldAllowSmb2Fallback(error: Throwable, allowFallback: Boolean): Boolean =
         allowFallback && error is SmbNegotiatedWithoutEncryptionException
 
+    /** A named account must sign its unencrypted session; a guest session has no signing key. */
+    internal fun smb2FallbackRequiresSigning(username: String): Boolean = username.isNotBlank()
+
     private fun buildSmbClient(
         encryptData: Boolean,
         signingRequired: Boolean = false,
@@ -334,11 +337,10 @@ actual open class SmbRecordingStorageBase actual constructor() {
             if (!shouldAllowSmb2Fallback(encryptedErr, config.allowUnencryptedSmb2Fallback)) {
                 throw encryptedErr
             }
-            val authenticated = config.username.isNotBlank()
             try {
                 openWithEncryption(
                     encryptData = false,
-                    signingRequired = authenticated,
+                    signingRequired = smb2FallbackRequiresSigning(config.username),
                     restrictToSmb3 = false,
                 )
             } catch (fallbackErr: Exception) {

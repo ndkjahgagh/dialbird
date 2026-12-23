@@ -35,7 +35,7 @@ class GuideSliceLoadPagingTest {
     /** A 12-row viewport with the bottom row focused, as when Down is held. */
     private data class Viewport(val firstRow: Int, val focusedRow: Int = firstRow + 11)
 
-    private inner class Grid(scope: TestScope, private val loadMs: Long, private val failing: Boolean = false) {
+    private inner class Grid(scope: TestScope, private val loadMs: Long, private val failures: Int = 0) {
         val viewport = MutableStateFlow(Viewport(0))
         val cache = GuideWindowSliceCache()
         val requests = mutableListOf<List<String>>()
@@ -58,7 +58,7 @@ class GuideSliceLoadPagingTest {
                     load = { missing, _, _ ->
                         requests += missing.map { it.channelId }
                         delay(loadMs)
-                        if (failing) error("query failed")
+                        if (requests.size <= failures) error("query failed")
                         emptyMap<String, List<EpgProgramEntity>>()
                     },
                 )
@@ -139,11 +139,51 @@ class GuideSliceLoadPagingTest {
 
     @Test
     fun failedLoadIsReportedAndNotCached() = runTest {
-        val grid = Grid(this, loadMs = 10L, failing = true)
+        val grid = Grid(this, loadMs = 10L, failures = Int.MAX_VALUE)
         runCurrent()
         delay(20L)
         assertTrue("ch-0" in grid.failed)
         assertTrue(grid.pending.isEmpty())
+        assertFalse(grid.isLoaded(0))
+    }
+
+    @Test
+    fun failedLoadRecoversWhileTheRangeStaysTheSame() = runTest {
+        val grid = Grid(this, loadMs = 10L, failures = 1)
+        runCurrent()
+        delay(20L)
+        assertTrue("ch-0" in grid.failed)
+        // Moving focus within the page neither restarts nor cancels the waiting retry.
+        grid.viewport.value = Viewport(0, focusedRow = 5)
+        runCurrent()
+        assertEquals(1, grid.requests.size)
+        delay(3_000L)
+        assertEquals(2, grid.requests.size)
+        assertEquals(grid.requests[0], grid.requests[1])
+        assertTrue(grid.isLoaded(0))
+        assertTrue(grid.failed.isEmpty())
+        assertTrue(grid.pending.isEmpty())
+    }
+
+    @Test
+    fun repeatedFailuresStopRetryingAndStayReported() = runTest {
+        val grid = Grid(this, loadMs = 10L, failures = Int.MAX_VALUE)
+        runCurrent()
+        delay(600_000L)
+        assertEquals("the first load and three retries", 4, grid.requests.size)
+        assertTrue("ch-0" in grid.failed)
+        assertTrue(grid.pending.isEmpty())
+    }
+
+    @Test
+    fun aNewRangeCancelsTheRetryOfTheOldOne() = runTest {
+        val grid = Grid(this, loadMs = 10L, failures = 1)
+        runCurrent()
+        delay(20L)
+        grid.viewport.value = Viewport(60)
+        delay(60_000L)
+        assertEquals(2, grid.requests.size)
+        assertTrue(grid.isLoaded(60))
         assertFalse(grid.isLoaded(0))
     }
 }

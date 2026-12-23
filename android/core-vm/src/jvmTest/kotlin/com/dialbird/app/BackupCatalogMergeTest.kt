@@ -4,9 +4,11 @@ import com.dialbird.app.data.config.BackupPlaybackSettings
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.vm.core.VmStringKey
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -34,6 +36,73 @@ class BackupCatalogMergeTest {
         assertEquals(listOf("a"), decoded.favoriteFolders["default"]?.single()?.channelIds)
         assertEquals(listOf("plex:1"), decoded.vodCollections["default"]?.single()?.itemKeys)
         assertEquals("http://relay.invalid:4022", decoded.networkRelay?.udpxyBaseUrl)
+    }
+
+    @Test
+    fun aRecurringRuleWithoutSearchTextRestoresOnlyWhenItsScheduleIsComplete() = runIsolatedStoreTest { store, db, _, _, _, _ ->
+        fun backup(rule: AutoDvrRuleEntity) = ConfigBackupCodec.exportJson(
+            sources = emptyList(), secretProvider = InMemorySecretStore(), favoriteIds = emptyList(), groupPrefs = emptyList(),
+            myTeams = emptyList(), settings = BackupPlaybackSettings(use24HourTime = true), includeCredentials = false,
+            autoDvrRules = listOf(rule),
+        )
+        val daily = AutoDvrRuleEntity(
+            id = "daily", label = "", ruleType = AutoDvrRuleTypes.RECURRING, matchQuery = "", channelId = "ch",
+            recurrenceRule = "DAILY", recurrenceStartMinutes = 600, recurrenceDurationMinutes = 60,
+        )
+        for (invalid in listOf(
+            daily.copy(ruleType = AutoDvrRuleTypes.KEYWORD),
+            daily.copy(channelId = null),
+            daily.copy(recurrenceRule = ""),
+            daily.copy(recurrenceStartMinutes = -1),
+            daily.copy(recurrenceDurationMinutes = 0),
+        )) {
+            val error = assertFailsWith<LocalizedBackupRestoreException> { store.importBackupJson(backup(invalid)) }
+            assertEquals(store.str(VmStringKey.ERR_BACKUP_INVALID_AUTODVR), error.message)
+        }
+        assertEquals(emptyList(), db.autoDvrRuleDao().getAll())
+
+        store.importBackupJson(backup(daily))
+        val restored = db.autoDvrRuleDao().getAll().single()
+        assertEquals("", restored.matchQuery)
+        assertEquals("DAILY", restored.label)
+        assertEquals("DAILY", restored.recurrenceRule)
+        assertEquals(600, restored.recurrenceStartMinutes)
+        assertEquals(60, restored.recurrenceDurationMinutes)
+    }
+
+    @Test
+    fun channelFiltersSurviveBackupAndRestore() = runIsolatedStoreTest { store, db, _, prefs, _, _ ->
+        val key = com.dialbird.app.data.ingest.SyncRepository.PREF_SOURCE_FILTER_DSL_JSON
+        fun backup(filters: Map<String, String>) = ConfigBackupCodec.exportJson(
+            sources = listOf(source(1), source(2)), secretProvider = InMemorySecretStore(), favoriteIds = emptyList(),
+            groupPrefs = emptyList(), myTeams = emptyList(), settings = BackupPlaybackSettings(use24HourTime = true),
+            includeCredentials = false, sourceFilters = filters,
+        )
+        suspend fun etag(index: Int) = db.playlistSourceDao().getById(source(index).id)?.playlistEtag
+        for (index in 1..3) db.playlistSourceDao().upsert(source(index).copy(playlistEtag = "etag-$index"))
+        prefs.edit { putString(key, """{"provider-2":"-old","provider-3":"kept"}""") }
+
+        store.importBackupJson(backup(mapOf("provider-1" to "News, -Shopping")))
+        assertEquals("News, -Shopping", store.getSourceFilterDsl("provider-1"))
+        assertEquals("", store.getSourceFilterDsl("provider-2"))
+        assertEquals("kept", store.getSourceFilterDsl("provider-3"))
+        assertEquals("", etag(1), "a changed filter must read the playlist again")
+        assertEquals("", etag(2), "a cleared filter must read the playlist again")
+
+        val exported = ConfigBackupCodec.decodeJson(store.exportBackupJson(includeCredentials = false), allowPlaintextCredentials = false)
+        assertEquals(
+            mapOf("provider-1" to "News, -Shopping", "provider-2" to "", "provider-3" to "kept"),
+            exported.sources.associate { it.id to it.filterExpression },
+        )
+
+        // An older backup has no filter field, so the saved filter and its cached playlist stay.
+        db.playlistSourceDao().upsert(source(1).copy(playlistEtag = "etag-new"))
+        store.importDecodedBackup(exported.copy(sources = exported.sources.map { it.copy(filterExpression = null) }))
+        assertEquals("News, -Shopping", store.getSourceFilterDsl("provider-1"))
+        assertEquals("etag-new", etag(1))
+
+        assertFailsWith<LocalizedBackupRestoreException> { store.importBackupJson(backup(mapOf("provider-1" to "-"))) }
+        assertEquals("News, -Shopping", store.getSourceFilterDsl("provider-1"))
     }
 
     private fun source(index: Int) = PlaylistSourceEntity(

@@ -566,11 +566,16 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             XCTAssertFalse(isAllowed, "Expected blocked URL for \(raw)")
         }
 
-        // Foundation may percent-encode line breaks; an accepted URL must never carry them raw.
+        // Foundation rejects or percent-encodes line breaks, depending on its version. No URL may carry them raw.
         for raw in ["https://example.com/stream.ts\r\nX-Injected: 1", "https://example.com/stream.ts\nEvil: true"] {
-            guard let url = URL(string: raw), AppleStreamSecurity.isAllowedPlaybackURL(url) else { continue }
+            XCTAssertTrue(AppleStreamSecurity.containsLineBreakOrNull(raw), raw)
+            guard let url = URL(string: raw) else { continue }
             XCTAssertFalse(url.absoluteString.unicodeScalars.contains { $0.value == 0x0D || $0.value == 0x0A }, raw)
+            XCTAssertEqual(url.host, "example.com", raw)
         }
+        XCTAssertTrue(AppleStreamSecurity.containsLineBreakOrNull("https://example.com/a\rb"))
+        XCTAssertTrue(AppleStreamSecurity.containsLineBreakOrNull("https://example.com/a\0b"))
+        XCTAssertFalse(AppleStreamSecurity.containsLineBreakOrNull("https://example.com/a%0D%0Ab"))
     }
 
     func testAppleOriginBoundRedirectHeaderStrippingAndUpstreamAuth() throws {

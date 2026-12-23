@@ -1089,7 +1089,10 @@ class DvrControllerTest {
             c.refreshDispatcharrDvr(silent = true)
             until { refusedByB.get() > 0 && !ui.value.isSyncingDispatcharrDvr }
             assertTrue("an unreachable new server must not bring back the old list", ui.value.dispatcharrRecordings.isEmpty())
+            // The same refusal is still on screen from the step above, so clear it and wait for a new one.
+            toasts.dismissToast()
             c.stopDispatcharrRecording(rec)
+            until { toasts.state.value?.message == VmStringKey.DISPATCHARR_DVR_ERR_ACTION_FAILED.name || stops.size > 2 }
             assertEquals(2, stops.size)
         } finally {
             withContext(NonCancellable) {

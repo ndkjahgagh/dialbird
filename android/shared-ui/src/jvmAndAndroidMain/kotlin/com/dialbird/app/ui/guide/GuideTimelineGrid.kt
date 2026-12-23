@@ -227,6 +227,9 @@ internal class GuideWindowSliceCache(
 private const val GUIDE_SLICE_OVERSCAN_ROWS = 5
 private const val GUIDE_SLICE_PAGE_ROWS = 8
 
+/** Waits before each retry of a failed programme load; the rows stay unavailable once these are used up. */
+private val GUIDE_SLICE_RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L, 15_000L)
+
 /** Rows [firstIdx]..[lastIdx] to keep loaded, plus the focused channel when its row lies outside them. */
 internal data class GuideSliceLoadRange(
     val firstIdx: Int,
@@ -257,7 +260,10 @@ internal fun guideSliceLoadRange(
     )
 }
 
-/** Loads the uncovered rows of each new range into [sliceCache]. A newer range cancels an unfinished load. */
+/**
+ * Loads the uncovered rows of each new range into [sliceCache] and retries a failed load a few times, because moving
+ * between rows of the same page does not produce a new range. A newer range cancels an unfinished load or retry.
+ */
 internal suspend fun collectGuideSliceLoads(
     ranges: Flow<GuideSliceLoadRange>,
     channels: List<ChannelEntity>,
@@ -282,23 +288,28 @@ internal suspend fun collectGuideSliceLoads(
         val missingIds = missing.mapTo(HashSet()) { it.channelId }
         val fetchFrom = windowStartSec - 1800L
         val fetchTo = windowEndSec + 1800L
-        onPendingChanged(missingIds, true)
-        val loaded = try {
-            load(missing, fetchFrom, fetchTo)
-        } catch (c: CancellationException) {
-            throw c
-        } catch (_: Throwable) {
-            null
-        } finally {
-            onPendingChanged(missingIds, false)
-        }
-        if (loaded != null) {
-            val range = fetchFrom..fetchTo
-            for (ch in missing) {
-                sliceCache.putFetched(ch.channelId, range, loaded[ch.channelId].orEmpty())
+        var retries = 0
+        while (true) {
+            onPendingChanged(missingIds, true)
+            val loaded = try {
+                load(missing, fetchFrom, fetchTo)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                null
+            } finally {
+                onPendingChanged(missingIds, false)
             }
+            if (loaded != null) {
+                val range = fetchFrom..fetchTo
+                for (ch in missing) {
+                    sliceCache.putFetched(ch.channelId, range, loaded[ch.channelId].orEmpty())
+                }
+            }
+            onLoadFinished(missingIds, loaded == null)
+            if (loaded != null || retries == GUIDE_SLICE_RETRY_DELAYS_MS.size) break
+            delay(GUIDE_SLICE_RETRY_DELAYS_MS[retries++])
         }
-        onLoadFinished(missingIds, loaded == null)
     }
 }
 

@@ -637,7 +637,7 @@ class SourceSyncController(
     /** The saved include/exclude filter text for [sourceId], or "" when the source is unfiltered. */
     fun sourceFilterExpression(sourceId: String): String = readSourceFilters()[sourceId].orEmpty()
 
-    private fun readSourceFilters(): Map<String, String> =
+    internal fun readSourceFilters(): Map<String, String> =
         prefs.getString(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON)?.takeIf { it.isNotBlank() }?.let { raw ->
             runCatching { prefJson.decodeFromString<Map<String, String>>(raw) }.getOrNull()
         }.orEmpty()

@@ -307,6 +307,7 @@ internal fun VodDownloadsBody(
                                     com.dialbird.app.vod.VodDownloadManager.ERR_WIFI_REQUIRED -> Res.string.vod_download_wifi
                                     com.dialbird.app.vod.VodDownloadManager.ERR_QUOTA_EXCEEDED -> Res.string.vod_download_quota
                                     com.dialbird.app.vod.VodDownloadManager.ERR_INSUFFICIENT_STORAGE -> Res.string.vod_download_storage
+                                    com.dialbird.app.vod.VodDownloadManager.ERR_PLEX_VERSION_MISSING -> Res.string.plex_download_version_missing
                                     else -> Res.string.vod_download_failed
                                 },
                             )

@@ -713,17 +713,7 @@ class VodDownloadController(
             ratingKey = item.ratingKey,
         )
         // Another version is a different file, so a finished copy of the first one must not stand in for it.
-        val chosenVersion = item.primaryMedia
-        val baseDownloadId = if (chosenVersion == null || chosenVersion === item.media.first()) {
-            titleDownloadId
-        } else {
-            VodDownloadManager.iptvIdentityKey(
-                profileId,
-                titleDownloadId,
-                "plex_version",
-                (chosenVersion.startPart?.id ?: chosenVersion.id).toString(),
-            )
-        }
+        val baseDownloadId = VodDownloadManager.plexVersionDownloadId(profileId, titleDownloadId, item.media, item.primaryMedia)
         val title = if (item.grandparentTitle.isNotBlank() && item.parentIndex != null && item.index != null) {
             "${item.grandparentTitle} · S${item.parentIndex}E${item.index} · ${item.title}"
         } else {
@@ -761,7 +751,7 @@ class VodDownloadController(
         // An independent row keeps the playable original and all other qualities
         // available across quota failure, cancellation, app restart and retry.
         val downloadId = if (useHlsTranscoder) {
-            VodDownloadManager.iptvIdentityKey(profileId, baseDownloadId, "plex_hls", mode.name)
+            VodDownloadManager.plexTranscodeDownloadId(profileId, baseDownloadId, mode)
         } else baseDownloadId
         val streamRef = resolvedRequest?.url ?: item.primaryPart?.key.orEmpty()
 
@@ -1193,7 +1183,7 @@ class VodDownloadController(
                         toasts.showToast(strings.str(VmStringKey.PLEX_DOWNLOAD_TOKEN_MISSING))
                         return@startDownloadJob
                     }
-                    val fullItem = withContext(ioDispatcher) {
+                    val fetchedItem = withContext(ioDispatcher) {
                         runSuspendCatching {
                             plexClient.fetchMetadataDetail(
                                 baseUrl = route!!.first,
@@ -1203,7 +1193,30 @@ class VodDownloadController(
                                 forceRefresh = false,
                             )
                         }.getOrNull()
-                    } ?: PlexMediaItem(
+                    }
+                    // Fresh metadata marks the server's default version, not the one this download was started for.
+                    val version = fetchedItem?.let { VodDownloadManager.plexTranscodeVersion(existing, it.media) }
+                    if (version == null && VodDownloadManager.isOtherPlexTranscodeVersion(existing)) {
+                        val detail = if (fetchedItem == null || fetchedItem.media.isEmpty()) {
+                            "Plex version details are unavailable"
+                        } else {
+                            VodDownloadManager.ERR_PLEX_VERSION_MISSING
+                        }
+                        withContext(ioDispatcher) {
+                            db.vodDownloadDao().updateProgress(
+                                downloadId = cleanId,
+                                bytesDownloaded = existing.bytesDownloaded,
+                                totalBytes = existing.totalBytes,
+                                status = VodDownloadEntity.STATUS_FAILED,
+                                errorDetail = detail,
+                                updatedAtEpochMs = kotlin.time.Clock.System.now().toEpochMilliseconds(),
+                            )
+                        }
+                        refreshDownloadsSnapshotForProfile(profileId)
+                        toasts.showToast(scrubErrorDetail(detail))
+                        return@startDownloadJob
+                    }
+                    val fullItem = version?.startPart?.let { fetchedItem?.withSelectedVersion(it.id) } ?: fetchedItem ?: PlexMediaItem(
                         ratingKey = existing.itemId,
                         key = "/library/metadata/${existing.itemId}",
                         type = if (existing.itemKind == "plex_episode") "episode" else "movie",
@@ -1454,6 +1467,7 @@ class VodDownloadController(
             VodDownloadManager.ERR_WIFI_REQUIRED -> VmStringKey.VOD_DOWNLOAD_WIFI
             VodDownloadManager.ERR_QUOTA_EXCEEDED -> VmStringKey.VOD_DOWNLOAD_QUOTA
             VodDownloadManager.ERR_INSUFFICIENT_STORAGE -> VmStringKey.VOD_DOWNLOAD_STORAGE
+            VodDownloadManager.ERR_PLEX_VERSION_MISSING -> VmStringKey.PLEX_DOWNLOAD_VERSION_MISSING
             else -> VmStringKey.VOD_DOWNLOAD_FAILED
         },
     )

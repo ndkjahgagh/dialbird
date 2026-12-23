@@ -174,6 +174,44 @@ class M3uFeedIdentityTest {
     }
 
     @Test
+    fun aNewStationAtTheOldAddressCannotTakeTheIdOfAStationStillInThePlaylist() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            db.favoriteDao().upsert(FavoriteChannelEntity("installed", 1L))
+            val newcomer = feed("a").copy(title = "Sports")
+            val dao = db.channelDao()
+            suspend fun commit(storage: M3uChannelStorage, vararg incoming: ChannelEntity): List<ChannelEntity> {
+                for (row in incoming) {
+                    dao.insertStagingBatch(listOf(storage.prepareForStaging(row).toStaging("stage")))
+                }
+                db.runInWriteTransaction {
+                    storage.resolveStagedMoves(db, "stage")
+                    dao.commitStagingChannels("stage", "test")
+                }
+                return dao.getBySource("test")
+            }
+
+            // The original is listed twice, so neither copy proves which one moved.
+            val duplicated = commit(M3uChannelStorage(listOf(previous()), secrets, "test"), feed("b"), feed("c"), newcomer)
+            assertEquals(setOf("News", "Sports"), duplicated.map { it.title }.toSet())
+            assertEquals(3, duplicated.size)
+            duplicated.forEach { assertNotEquals("installed", it.channelId) }
+
+            // The original moved and is hidden by the Smart filter. Its saved state follows it.
+            val storage = M3uChannelStorage(listOf(previous()), secrets, "test")
+            storage.preserveFilteredIds(feed("b"), null)
+            assertNotEquals("installed", commit(storage, newcomer).single().channelId)
+            val movedId = M3uChannelStorage(emptyList(), secrets, "test").prepare(feed("b")).channelId
+            assertEquals(
+                mapOf("installed" to movedId),
+                storage.filteredRemaps(db, filtered = false, preferenceIds = emptySet()),
+            )
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun aRenamedFeedHiddenByTheSmartFilterMovesItsSavedStateToTheNewId() = runBlocking {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
         try {

@@ -2243,6 +2243,7 @@
     <string name="player_subtitle_sync_reset">إعادة تعيين</string>
     <string name="player_stats_rebuffers_line">التقطعات: %1$d · نقص الصوت: %2$d</string>
     <string name="player_switch_stream_button">البث</string>
+    <string name="player_chapter_number">الفصل %1$d</string>
     <string name="player_chapters_button">الفصول</string>
     <string name="player_auto_skip_label">تخطي تلقائي %1$s</string>
     <string name="player_gesture_brightness">السطوع %1$d%</string>
@@ -2329,6 +2330,7 @@
     <string name="vod_download_failed">فشل التنزيل</string>
     <string name="plex_download_unlock">افتح قفل Plex Home للتنزيل</string>
     <string name="plex_download_token_missing">رمز مستخدم Plex Home غير متاح</string>
+    <string name="plex_download_version_missing">لم يعد هذا الإصدار موجودًا على خادم Plex.</string>
     <string name="user_sync_passphrase_short">استخدم 8 أحرف على الأقل لعبارة مرور المزامنة</string>
     <string name="user_sync_saved">تم حفظ إعدادات المزامنة المشفّرة</string>
     <string name="user_sync_updated">تم تحديث إعدادات المزامنة</string>

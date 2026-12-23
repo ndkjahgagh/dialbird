@@ -2131,6 +2131,7 @@
     <string name="player_subtitle_sync_reset">Restablecer</string>
     <string name="player_stats_rebuffers_line">Rebúferes: %1$d · Subdesbordamientos de audio: %2$d</string>
     <string name="player_switch_stream_button">Señal</string>
+    <string name="player_chapter_number">Capítulo %1$d</string>
     <string name="player_chapters_button">Capítulos</string>
     <string name="player_auto_skip_label">Omitiendo automáticamente %1$s</string>
     <string name="player_gesture_brightness">Brillo %1$d%</string>
@@ -2217,6 +2218,7 @@
     <string name="vod_download_failed">Error en la descarga</string>
     <string name="plex_download_unlock">Desbloquea Plex Home para descargar</string>
     <string name="plex_download_token_missing">El token de usuario de Plex Home no está disponible</string>
+    <string name="plex_download_version_missing">Esta versión ya no está en el servidor Plex.</string>
     <string name="user_sync_passphrase_short">Usa al menos 8 caracteres para la frase de sincronización</string>
     <string name="user_sync_saved">Se guardaron los ajustes de sincronización cifrada</string>
     <string name="user_sync_updated">Se actualizaron los ajustes de sincronización</string>

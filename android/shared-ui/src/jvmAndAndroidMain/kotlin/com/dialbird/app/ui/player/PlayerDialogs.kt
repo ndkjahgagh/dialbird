@@ -103,6 +103,7 @@ import com.dialbird.shared.ui.generated.resources.player_catchup_diag_url_status
 import com.dialbird.shared.ui.generated.resources.player_catchup_diag_window_bounds
 import com.dialbird.shared.ui.generated.resources.player_ch_down
 import com.dialbird.shared.ui.generated.resources.player_ch_up
+import com.dialbird.shared.ui.generated.resources.player_chapter_number
 import com.dialbird.shared.ui.generated.resources.player_chapters_button
 import com.dialbird.shared.ui.generated.resources.player_copy_playback_details
 import com.dialbird.shared.ui.generated.resources.player_engine_active_badge
@@ -1502,7 +1503,7 @@ internal fun JellyfinChaptersDialog(
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = ch.name.ifBlank { "${stringResource(Res.string.player_chapters_button)} ${ch.index + 1}" },
+                            text = ch.name.ifBlank { stringResource(Res.string.player_chapter_number, ch.index + 1) },
                             color = PlayerWhite,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,

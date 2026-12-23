@@ -2023,7 +2023,7 @@ struct PlayerOverlayView: View {
                         showChaptersSheet = false
                     } label: {
                         HStack {
-                            Text(ch.name.isEmpty ? "\(model.loc("player_chapters")) \(ch.index + 1)" : ch.name)
+                            Text(ch.name.isEmpty ? model.loc("player_chapter_number", Int64(ch.index + 1)) : ch.name)
                                 .font(DialbirdTheme.font(14, weight: .semibold))
                             Spacer()
                             Text(DialbirdTimeFormatter.formatDuration(ms: ch.startMs))

@@ -464,6 +464,7 @@
     <string name="vod_download_failed">فشل التنزيل</string>
     <string name="plex_download_unlock">افتح قفل Plex Home للتنزيل</string>
     <string name="plex_download_token_missing">رمز مستخدم Plex Home غير متاح</string>
+    <string name="plex_download_version_missing">لم يعد هذا الإصدار موجودًا على خادم Plex.</string>
     <string name="user_sync_passphrase_short">استخدم 8 أحرف على الأقل لعبارة مرور المزامنة</string>
     <string name="user_sync_saved">تم حفظ إعدادات المزامنة المشفّرة</string>
     <string name="user_sync_updated">تم تحديث إعدادات المزامنة</string>

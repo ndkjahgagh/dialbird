@@ -3,6 +3,8 @@ package com.dialbird.app.recording
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.sports.GameEventItem
+import com.dialbird.app.sports.GameFeedOption
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -83,5 +85,35 @@ class AutoDvrTeamRebookTest {
     fun neighbouringRecordingOnOneChannelDoesNotSuppressTheGameOnAnother() {
         val neighbour = recording(kickoffSec - 3_600L, kickoffSec + 120L, "Evening News", Recording.SCHEDULED)
         assertEquals(listOf("b"), plan(listOf(neighbour), heightA = 1080, heightB = 480).map { it.channel.channelId })
+    }
+
+    @Test
+    fun shortRecordingInsideTheGameOnOneChannelDoesNotSuppressTheGameOnAnother() {
+        val short = recording(kickoffSec + 3_600L, kickoffSec + 5_400L, "Local Headlines", Recording.SCHEDULED)
+        assertEquals(listOf("b"), plan(listOf(short), heightA = 1080, heightB = 480).map { it.channel.channelId })
+    }
+
+    @Test
+    fun showBookedStraightAfterTheAiringDoesNotSuppressAGameWithALongerEstimatedEnd() {
+        val airingEndSec = kickoffSec + 9_000L
+        val postgame = recording(airingEndSec, airingEndSec + 1_800L, "Postgame Show", Recording.SCHEDULED)
+        val game = GameEventItem(
+            gameId = "game_1",
+            league = "nba",
+            title = "Lions at Bears",
+            startTs = kickoffSec,
+            feeds = listOf(GameFeedOption(channelId = "a", sourceId = "src_1", title = "Sports a")),
+        )
+        val booked = AutoDvrRuleEvaluator.planNewProgramsToSchedule(
+            rules = listOf(rule),
+            upcomingPrograms = listOf(airing("a", "Lions at Bears").copy(endEpochSec = airingEndSec)),
+            channels = listOf(channel("a", 1080)),
+            existingRecordings = listOf(postgame),
+            nowSec = nowSec,
+            matchedGames = listOf(game),
+        ).candidates
+        assertEquals(listOf(Triple("a", kickoffSec, airingEndSec)), booked.map {
+            Triple(it.channel.channelId, it.startEpochSec, it.endEpochSec)
+        })
     }
 }

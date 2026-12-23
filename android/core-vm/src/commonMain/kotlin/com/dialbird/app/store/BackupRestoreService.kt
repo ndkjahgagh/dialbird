@@ -23,6 +23,7 @@ import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.config.CommercialSkipMode
 import com.dialbird.app.data.config.CommercialSkipPolicy
+import com.dialbird.app.data.config.BackupSourceEntry
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.FavoriteChannelFolder
 import com.dialbird.app.data.config.VodCollection
@@ -76,6 +77,7 @@ import com.dialbird.app.data.ingest.DispatcharrUrls
 import com.dialbird.app.data.ingest.HdHomeRunClient
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.data.mapping.ChannelGrouping
+import com.dialbird.app.data.mapping.SourceFilterDsl
 import com.dialbird.app.data.mapping.TitleOptimizer
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.player.AudioOutputMode
@@ -324,6 +326,7 @@ internal class BackupRestoreService(
                 smbDvrConfig = store.smbSecretStoreInternal.getSmbDvrConfig(),
                 jellyfinConfig = store.jellyfinSecretStore.getJellyfinConfig(),
                 sourceCatchupOffsets = st.sourceCatchupOffsets,
+                sourceFilters = store.sync.readSourceFilters(),
                 profileFavorites = allProfileFavorites,
                 profiles = allProfiles,
                 plexConfig = plexConfigForBackup,
@@ -362,6 +365,7 @@ internal class BackupRestoreService(
                 smbDvrConfig = store.smbSecretStoreInternal.getSmbDvrConfig(),
                 jellyfinConfig = store.jellyfinSecretStore.getJellyfinConfig(),
                 sourceCatchupOffsets = st.sourceCatchupOffsets,
+                sourceFilters = store.sync.readSourceFilters(),
                 profileFavorites = allProfileFavorites,
                 profiles = allProfiles,
                 plexConfig = plexConfigForBackup,
@@ -564,8 +568,16 @@ internal class BackupRestoreService(
             if (decoded.autoDvrRules.size > ConfigBackupCodec.MAX_AUTO_DVR_RULES) {
                 failBackupValidation(store.str(VmStringKey.ERR_BACKUP_TOO_MANY_AUTODVR))
             }
+            // Dropping an unusable filter would import the channels it was meant to hide.
+            if (decoded.sources.any { !SourceFilterDsl.isValid(restoredSourceFilter(it).orEmpty()) }) {
+                failBackupValidation(store.str(VmStringKey.ERR_BACKUP_INVALID_JSON))
+            }
             for (rule in decoded.autoDvrRules) {
-                if (rule.id.isBlank() || rule.matchQuery.isBlank()) {
+                // A recurring rule follows the clock, so it needs a channel and a time instead of a search term.
+                val clockRule = AutoDvrRuleTypes.normalize(rule.ruleType) == AutoDvrRuleTypes.RECURRING &&
+                    !rule.channelId.isNullOrBlank() && rule.recurrenceRule.isNotBlank() &&
+                    rule.recurrenceStartMinutes in 0..1439 && rule.recurrenceDurationMinutes in 1..480
+                if (rule.id.isBlank() || (rule.matchQuery.isBlank() && !clockRule)) {
                     failBackupValidation(store.str(VmStringKey.ERR_BACKUP_INVALID_AUTODVR))
                 }
             }
@@ -714,6 +726,7 @@ internal class BackupRestoreService(
                         failBackupValidation(store.str(VmStringKey.ERR_BACKUP_ID_COLLISION))
                     }
 
+                    val savedSourceFilters = store.sync.readSourceFilters()
                     val preserveMetaAndValidatorsIds = HashSet<String>()
                     val replacements = if (payload.includesCredentials) {
                         payload.sources.mapNotNull { source ->
@@ -744,7 +757,8 @@ internal class BackupRestoreService(
                                     ClassificationMode.fromString(existing.classificationMode) == targetClassification &&
                                     existing.includeUnmatchedGroups == targetUnmatched &&
                                     existing.includeSportsReplayVod == targetReplays &&
-                                    SourceGroupFilter.parseAllowedKeys(existing.includedGroupsJson) == SourceGroupFilter.parseAllowedKeys(targetIncludedJson)
+                                    SourceGroupFilter.parseAllowedKeys(existing.includedGroupsJson) == SourceGroupFilter.parseAllowedKeys(targetIncludedJson) &&
+                                    sourceFilterUnchanged(source, savedSourceFilters)
                                 val sameEpgIdentity = existingSec != null &&
                                     existingSec.playlistUrl.trim() == cleanSec.playlistUrl.trim() &&
                                     existingSec.epgUrl.trim() == cleanSec.epgUrl.trim() &&
@@ -785,7 +799,8 @@ internal class BackupRestoreService(
                             val sameAllFilters = ClassificationMode.fromString(existing.classificationMode) == targetClassification &&
                                 existing.includeUnmatchedGroups == targetUnmatched &&
                                 existing.includeSportsReplayVod == targetReplays &&
-                                SourceGroupFilter.parseAllowedKeys(existing.includedGroupsJson) == SourceGroupFilter.parseAllowedKeys(targetIncludedJson)
+                                SourceGroupFilter.parseAllowedKeys(existing.includedGroupsJson) == SourceGroupFilter.parseAllowedKeys(targetIncludedJson) &&
+                                sourceFilterUnchanged(s, savedSourceFilters)
                             if (sameAllFilters) return@mapNotNull null
                             val existingSec = runCatching { store.secretStore.getSecrets(s.id) }.getOrNull() ?: return@mapNotNull null
                             if (existingSec.epgCacheScope.isEmpty()) return@mapNotNull null
@@ -1143,6 +1158,12 @@ internal class BackupRestoreService(
                                 if (clampedOff == 0) remove(src.id) else put(src.id, clampedOff)
                             }
                         }
+                        val restoredFilters = store.sync.readSourceFilters().toMutableMap()
+                        for (src in payload.sources) {
+                            val filter = restoredSourceFilter(src) ?: continue
+                            if (filter.isEmpty()) restoredFilters.remove(src.id) else restoredFilters[src.id] = filter
+                        }
+                        val encodedFilters = if (restoredFilters.isEmpty()) null else store.prefJson.encodeToString<Map<String, String>>(restoredFilters)
                         val encodedKeys = store.prefJson.encodeToString(safeKeys)
                         val encodedCaps = store.prefJson.encodeToString(safeCaps)
                         val encodedTitleWords = if (safeTitleOptWords == TitleOptimizer.DEFAULT_WORDS) null else store.prefJson.encodeToString(safeTitleOptWords)
@@ -1234,6 +1255,8 @@ internal class BackupRestoreService(
                             putBoolean("onboarding_completed", onboardingDone)
                             if (encodedOffsets == null) remove("source_catchup_offsets_json")
                             else putString("source_catchup_offsets_json", encodedOffsets)
+                            if (encodedFilters == null) remove(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON)
+                            else putString(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON, encodedFilters)
                         }
                         // P1-20: Fall back to BackupPlaybackSettings's 7 UX fields when payload.uxSettings is absent.
                         val uxToRestore = payload.uxSettings?.normalized()
@@ -1676,6 +1699,13 @@ internal class BackupRestoreService(
         }.await()
     }
 
+    /** The filter a restored source gets, or null when the backup does not say and the saved one stays. */
+    private fun restoredSourceFilter(source: BackupSourceEntry): String? =
+        if (SourceType.fromString(source.sourceType) == SourceType.DISPATCHARR) "" else source.filterExpression?.trim()
+
+    private fun sourceFilterUnchanged(source: BackupSourceEntry, saved: Map<String, String>): Boolean =
+        restoredSourceFilter(source).let { it == null || it == saved[source.id].orEmpty() }
+
     private suspend fun restoreDatabaseRows(
         payload: DialbirdBackupPayload,
         existingExtraUrls: Map<String, String> = emptyMap(),
@@ -1698,6 +1728,7 @@ internal class BackupRestoreService(
             failBackupValidation(store.str(VmStringKey.ERR_BACKUP_TOO_MANY_AUTODVR))
         }
 
+        val savedSourceFilters = store.sync.readSourceFilters()
         for (s in payload.sources) {
             val existing = store.db.playlistSourceDao().getById(s.id)
             val sType = SourceType.fromString(s.sourceType)
@@ -1713,7 +1744,8 @@ internal class BackupRestoreService(
                 ClassificationMode.fromString(existing.classificationMode) == targetClassification &&
                 existing.includeUnmatchedGroups == targetUnmatched &&
                 existing.includeSportsReplayVod == targetReplays &&
-                SourceGroupFilter.parseAllowedKeys(existing.includedGroupsJson) == SourceGroupFilter.parseAllowedKeys(targetIncludedJson)
+                SourceGroupFilter.parseAllowedKeys(existing.includedGroupsJson) == SourceGroupFilter.parseAllowedKeys(targetIncludedJson) &&
+                sourceFilterUnchanged(s, savedSourceFilters)
             val knownLimit = if (sType == SourceType.XTREAM && preserveExistingMeta) {
                 existing?.providerConnectionLimit?.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
             } else null
@@ -1833,7 +1865,8 @@ internal class BackupRestoreService(
                 payload.autoDvrRules.map { r ->
                     AutoDvrRuleEntity(
                         id = r.id.trim(),
-                        label = r.label.trim().take(80).ifBlank { r.matchQuery.trim().take(80) },
+                        label = r.label.trim().take(80).ifBlank { r.matchQuery.trim().take(80) }
+                            .ifBlank { r.recurrenceRule.trim().take(80) },
                         ruleType = AutoDvrRuleTypes.normalize(r.ruleType),
                         matchQuery = r.matchQuery.trim().take(120),
                         channelId = r.channelId?.trim()?.takeIf { it.isNotEmpty() },

@@ -15,9 +15,11 @@ import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexMediaVersion
 import com.dialbird.app.vm.core.JvmVodDownloadPlatformHost
+import com.dialbird.app.vod.VodDownloadManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Response
@@ -27,6 +29,7 @@ import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -51,9 +54,20 @@ class PlexOfflineCopyTest {
         ),
     )
 
+    private val twoVersions = movie.copy(
+        media = movie.media + PlexMediaVersion(
+            id = 2L, container = "mp4",
+            parts = listOf(PlexMediaPart(id = 2L, key = "/library/parts/2/file.mp4", container = "mp4")),
+        ),
+    )
+
     private class Env(val store: DialbirdStore, val db: DialbirdDatabase, val dir: File, val requests: List<String>)
 
-    private fun plexTest(onPart: (String) -> Unit = {}, block: suspend (Env) -> Unit) {
+    private fun plexTest(
+        onPart: (String) -> Unit = {},
+        respond: (HttpUrl) -> String? = { null },
+        block: suspend (Env) -> Unit,
+    ) {
         val dir = Files.createTempDirectory("dialbird-plex-offline-").toFile()
         val requests = CopyOnWriteArrayList<String>()
         val episodes = (1..3).joinToString(",") {
@@ -64,7 +78,7 @@ class PlexOfflineCopyTest {
                 val onServer = chain.request().url.host == "192.168.1.50"
                 val path = chain.request().url.encodedPath
                 requests += path
-                val body = when {
+                val body = respond(chain.request().url) ?: when {
                     path == "/identity" -> """{"MediaContainer":{"machineIdentifier":"m1","version":"1.41.0"}}"""
                     path == "/library/metadata/100/allLeaves" -> """{"MediaContainer":{"Metadata":[$episodes]}}"""
                     path.startsWith("/library/parts/") -> {
@@ -136,12 +150,7 @@ class PlexOfflineCopyTest {
 
     @Test
     fun aChosenVersionIsNotReplacedByADownloadOfAnotherVersion() = plexTest { env ->
-        val title = movie.copy(
-            media = movie.media + PlexMediaVersion(
-                id = 2L, container = "mp4",
-                parts = listOf(PlexMediaPart(id = 2L, key = "/library/parts/2/file.mp4", container = "mp4")),
-            ),
-        )
+        val title = twoVersions
         suspend fun plan() = env.store.plexController.planPlayback(
             title, part = title.primaryPart, modeOverride = PlexPlaybackMode.FORCE_DIRECT_PLAY, registerActiveSession = false,
         ).second
@@ -170,6 +179,140 @@ class PlexOfflineCopyTest {
         assertTrue(env.store.plexController.selectPlaybackPart(title, 1L))
         assertEquals(first.absoluteFile, File(plan().primaryUrl).absoluteFile)
     }
+
+    private val transcode = PlexDownloadMode.TRANSCODED_720P_4M
+
+    private fun transcodeId(item: PlexMediaItem) = VodDownloadManager.plexDownloadId(
+        item, transcode, UserProfileEntity.DEFAULT_ID, serverMachineId = "m1", plexUserUuid = "",
+    )
+
+    @Test
+    fun aChosenVersionIsNotReplacedByATranscodedCopyOfAnotherVersion() = plexTest { env ->
+        suspend fun plan() = env.store.plexController.planPlayback(
+            twoVersions, part = twoVersions.primaryPart, modeOverride = PlexPlaybackMode.FORCE_DIRECT_PLAY, registerActiveSession = false,
+        ).second
+        val first = env.dir.resolve("first.ts").apply { writeText("first") }
+        val second = env.dir.resolve("second.ts").apply { writeText("second") }
+        env.db.vodDownloadDao().upsert(finished(transcodeId(twoVersions), first.absolutePath, updatedAt = 5L))
+        assertTrue(plan().isOffline)
+
+        assertTrue(env.store.plexController.selectPlaybackPart(twoVersions, 2L))
+        val streamed = plan()
+        assertFalse(streamed.isOffline)
+        assertTrue(streamed.primaryUrl.startsWith("$base/library/parts/2/file.mp4"), streamed.primaryUrl)
+
+        // An older ID does not say which version it holds.
+        env.db.vodDownloadDao().upsert(finished("unnamed", first.absolutePath, updatedAt = 6L))
+        assertFalse(plan().isOffline)
+
+        env.db.vodDownloadDao().upsert(finished(transcodeId(twoVersions.withSelectedVersion(2L)), second.absolutePath, updatedAt = 1L))
+        assertEquals(second.absoluteFile, File(plan().primaryUrl).absoluteFile)
+        assertTrue(env.store.plexController.selectPlaybackPart(twoVersions, 1L))
+        assertEquals(first.absoluteFile, File(plan().primaryUrl).absoluteFile)
+    }
+
+    /** Answers metadata with [media] and records the version each transcode request asks for. */
+    private class TranscodeServer(private val media: String?) {
+        val refuse = AtomicBoolean(false)
+        val asked = CopyOnWriteArrayList<Pair<String, String?>>()
+
+        fun respond(url: HttpUrl): String? {
+            val path = url.encodedPath
+            return when {
+                path == "/library/metadata/42" && media != null ->
+                    """{"MediaContainer":{"Metadata":[{"ratingKey":"42","key":"/library/metadata/42","type":"movie","title":"Movie","Media":[$media]}]}}"""
+                path.endsWith("/decision") -> {
+                    asked += "decision" to url.queryParameter("mediaIndex")
+                    if (refuse.get()) """{"MediaContainer":{"generalDecisionCode":2000,"generalDecisionText":"Busy"}}"""
+                    else """{"MediaContainer":{"generalDecisionCode":1001}}"""
+                }
+                path.endsWith("/start.m3u8") -> {
+                    asked += "start" to url.queryParameter("mediaIndex")
+                    "#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+                }
+                path.endsWith("/seg0.ts") -> "PAYLOAD"
+                else -> null
+            }
+        }
+    }
+
+    private val firstMedia = """{"id":1,"container":"mp4","Part":[{"id":1,"key":"/library/parts/1/file.mp4","container":"mp4"}]}"""
+    private val secondMedia = """{"id":2,"container":"mp4","Part":[{"id":2,"key":"/library/parts/2/file.mp4","container":"mp4"}]}"""
+
+    /** The second version marked as the server's own default. */
+    private val secondMediaDefault = secondMedia.replaceFirst("{", """{"selected":true,""")
+
+    private suspend fun Env.awaitStatus(id: String, status: String): VodDownloadEntity {
+        val reached = awaitCondition(10_000L) { db.vodDownloadDao().getById(id)?.status == status }
+        val row = assertNotNull(db.vodDownloadDao().getById(id))
+        assertTrue(reached, "${row.status}: ${row.errorDetail}")
+        return row
+    }
+
+    @Test
+    fun aResumedTranscodeKeepsTheVersionItWasStartedFor() {
+        val server = TranscodeServer("$firstMedia,$secondMedia").apply { refuse.set(true) }
+        plexTest(respond = server::respond) { env ->
+            val id = env.store.vodDownloadController.enqueuePlexDownload(twoVersions.withSelectedVersion(2L), transcode)
+            assertEquals(transcodeId(twoVersions.withSelectedVersion(2L)), id)
+            env.awaitStatus(id, VodDownloadEntity.STATUS_FAILED)
+            assertEquals(listOf<Pair<String, String?>>("decision" to "1"), server.asked.toList())
+
+            server.asked.clear()
+            server.refuse.set(false)
+            env.store.resumeVodDownload(id)
+            env.awaitStatus(id, VodDownloadEntity.STATUS_COMPLETED)
+            assertEquals(listOf<Pair<String, String?>>("decision" to "1", "start" to "1"), server.asked.toList())
+        }
+    }
+
+    @Test
+    fun aResumedTranscodeOfTheFirstVersionIgnoresTheServersDefault() {
+        val server = TranscodeServer("$firstMedia,$secondMediaDefault")
+        plexTest(respond = server::respond) { env ->
+            val id = transcodeId(twoVersions)
+            env.db.vodDownloadDao().upsert(paused(id, env))
+            env.store.resumeVodDownload(id)
+            env.awaitStatus(id, VodDownloadEntity.STATUS_COMPLETED)
+            assertEquals(listOf<Pair<String, String?>>("decision" to "0", "start" to "0"), server.asked.toList())
+        }
+    }
+
+    @Test
+    fun aTranscodeIsNotResumedAsAnotherVersionWhenItsOwnIsGone() {
+        val server = TranscodeServer(firstMedia)
+        plexTest(respond = server::respond) { env ->
+            val id = transcodeId(twoVersions.withSelectedVersion(2L))
+            env.db.vodDownloadDao().upsert(paused(id, env))
+            env.store.resumeVodDownload(id)
+            val row = env.awaitStatus(id, VodDownloadEntity.STATUS_FAILED)
+            assertEquals(VodDownloadManager.ERR_PLEX_VERSION_MISSING, row.errorDetail)
+            assertTrue(server.asked.isEmpty(), server.asked.toString())
+        }
+    }
+
+    @Test
+    fun withoutMetadataOnlyATranscodeOfTheFirstVersionIsResumed() {
+        val server = TranscodeServer(media = null)
+        plexTest(respond = server::respond) { env ->
+            val second = transcodeId(twoVersions.withSelectedVersion(2L))
+            env.db.vodDownloadDao().upsert(paused(second, env))
+            env.store.resumeVodDownload(second)
+            env.awaitStatus(second, VodDownloadEntity.STATUS_FAILED)
+            assertTrue(server.asked.isEmpty(), server.asked.toString())
+
+            for (id in listOf(transcodeId(twoVersions), "older_id")) {
+                server.asked.clear()
+                env.db.vodDownloadDao().upsert(paused(id, env))
+                env.store.resumeVodDownload(id)
+                env.awaitStatus(id, VodDownloadEntity.STATUS_COMPLETED)
+                assertEquals(listOf<Pair<String, String?>>("decision" to "0", "start" to "0"), server.asked.toList())
+            }
+        }
+    }
+
+    private fun paused(id: String, env: Env) = finished(id, env.dir.resolve("$id.ts").absolutePath)
+        .copy(status = VodDownloadEntity.STATUS_PAUSED, streamRef = "")
 
     @Test
     fun aCopyIsFoundAgainAfterTheDownloadsDirectoryMoved() = plexTest { env ->

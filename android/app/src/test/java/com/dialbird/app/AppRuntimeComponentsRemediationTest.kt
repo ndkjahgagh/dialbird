@@ -67,6 +67,23 @@ class AppRuntimeComponentsRemediationTest {
     }
 
     @Test
+    fun sharedPrefsCastPrefsForgetsAnUnreachableSessionWhenTheReferenceChanges() {
+        val castPrefs = SharedPrefsCastPrefs(InMemorySharedPreferences())
+        castPrefs.putLastCastRef("{}", "sid-1")
+        assertNull(castPrefs.unreachableCastSessionId())
+
+        castPrefs.markCastSessionUnreachable("sid-1")
+        assertEquals("sid-1", castPrefs.unreachableCastSessionId())
+        assertEquals("sid-1", castPrefs.lastCastSessionId())
+        castPrefs.putLastCastRef("{}", "sid-1")
+        assertNull(castPrefs.unreachableCastSessionId())
+
+        castPrefs.markCastSessionUnreachable("sid-1")
+        castPrefs.clearLastCastRef()
+        assertNull(castPrefs.unreachableCastSessionId())
+    }
+
+    @Test
     fun castLiveHistoryGateCommitsZeroPositionLiveStreamAfterMonotonicDwellAndResetsOnInterruption() {
         var nowMs = 1_000L
         val target = CastTargetRef(

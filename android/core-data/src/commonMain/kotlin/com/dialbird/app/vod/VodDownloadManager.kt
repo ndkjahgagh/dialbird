@@ -25,6 +25,7 @@ import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexExternalSubtitle
 import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.plex.PlexMediaVersion
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
@@ -741,6 +742,7 @@ class VodDownloadManager(
         const val ERR_QUOTA_EXCEEDED = "Offline download storage quota exceeded"
         const val ERR_INSUFFICIENT_STORAGE = "INSUFFICIENT_STORAGE"
         const val ERR_USER_PAUSED = "USER_PAUSED"
+        const val ERR_PLEX_VERSION_MISSING = "PLEX_VERSION_MISSING"
 
         @Serializable
         internal data class VodDownloadCheckpoint(
@@ -856,8 +858,10 @@ class VodDownloadManager(
                 identity.writeUtf8(field)
             }
             // Fits the 32-character filename component without another lossy compaction.
-            return "iv2-" + identity.readByteString().sha256().hex().take(28)
+            return IDENTITY_KEY_PREFIX + identity.readByteString().sha256().hex().take(28)
         }
+
+        private const val IDENTITY_KEY_PREFIX = "iv2-"
 
         private fun String.isSimpleScope(): Boolean =
             isNotEmpty() && all { it in 'a'..'z' || it in '0'..'9' || it == '-' }
@@ -894,6 +898,56 @@ class VodDownloadManager(
         ): String = sanitizeIdComponent(
             "${profileId}_${serverMachineId.ifBlank { "default" }}_${plexUserUuid.ifBlank { "owner" }}_${itemKind}_$ratingKey",
         )
+
+        /** The first version keeps the title's own ID. Another version is a different file, so it gets its own. */
+        fun plexVersionDownloadId(
+            profileId: String,
+            titleDownloadId: String,
+            media: List<PlexMediaVersion>,
+            version: PlexMediaVersion?,
+        ): String = if (version == null || version === media.firstOrNull()) {
+            titleDownloadId
+        } else {
+            iptvIdentityKey(profileId, titleDownloadId, "plex_version", (version.startPart?.id ?: version.id).toString())
+        }
+
+        fun plexTranscodeDownloadId(profileId: String, baseDownloadId: String, mode: PlexDownloadMode): String =
+            iptvIdentityKey(profileId, baseDownloadId, "plex_hls", mode.name)
+
+        /** The ID a download of [item]'s selected version gets in [mode]. */
+        fun plexDownloadId(
+            item: PlexMediaItem,
+            mode: PlexDownloadMode,
+            profileId: String,
+            serverMachineId: String,
+            plexUserUuid: String,
+        ): String {
+            val isEpisode = item.type.equals("episode", ignoreCase = true) || item.grandparentRatingKey.isNotBlank()
+            val titleId = buildScopedPlexDownloadId(
+                profileId, serverMachineId, plexUserUuid, if (isEpisode) "plex_episode" else "plex_movie", item.ratingKey,
+            )
+            val baseId = plexVersionDownloadId(profileId, titleId, item.media, item.primaryMedia)
+            return if (mode == PlexDownloadMode.ORIGINAL) baseId else plexTranscodeDownloadId(profileId, baseId, mode)
+        }
+
+        /** The version in [media] that a transcoded [row] was made from, or null when its ID names none of them. */
+        fun plexTranscodeVersion(row: VodDownloadEntity, media: List<PlexMediaVersion>): PlexMediaVersion? {
+            val mode = PlexDownloadMode.fromString(row.downloadMode)
+            val titleId = row.plexTitleDownloadId()
+            return media.firstOrNull { version ->
+                val baseId = plexVersionDownloadId(row.profileId, titleId, media, version)
+                plexTranscodeDownloadId(row.profileId, baseId, mode) == row.downloadId
+            }
+        }
+
+        /** True when a transcoded [row] was made from a version other than the title's first. Older IDs name no version. */
+        fun isOtherPlexTranscodeVersion(row: VodDownloadEntity): Boolean =
+            row.downloadId.startsWith(IDENTITY_KEY_PREFIX) && row.downloadId != plexTranscodeDownloadId(
+                row.profileId, row.plexTitleDownloadId(), PlexDownloadMode.fromString(row.downloadMode),
+            )
+
+        private fun VodDownloadEntity.plexTitleDownloadId(): String =
+            buildScopedPlexDownloadId(profileId, plexServerMachineId, plexUserUuid, itemKind, itemId)
 
         fun buildScopedJellyfinDownloadId(
             profileId: String,

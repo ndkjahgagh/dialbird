@@ -239,9 +239,15 @@ internal class PlexPlaybackDelegate(
         }
     }
 
-    /** A finished original names its source file. Transcoded copies and sealed references do not. */
-    private fun isOriginalOfAnotherVersion(row: VodDownloadEntity, item: PlexMediaItem, chosenPartId: Long): Boolean {
-        if (row.downloadMode != PlexDownloadMode.ORIGINAL.name) return false
+    /**
+     * A finished original names its source file, unless the reference is sealed. A transcoded copy names its
+     * version only through its ID. One with an older ID could be any version, so it does not stand in for a choice.
+     */
+    private fun isCopyOfAnotherVersion(row: VodDownloadEntity, item: PlexMediaItem, chosenPartId: Long): Boolean {
+        if (row.downloadMode != PlexDownloadMode.ORIGINAL.name) {
+            if (item.media.size < 2 || item.media.none { version -> version.parts.any { it.id == chosenPartId } }) return false
+            return VodDownloadManager.plexTranscodeVersion(row, item.media)?.parts?.any { it.id == chosenPartId } != true
+        }
         val source = row.streamRef.substringBefore('?')
         val copied = item.media.firstOrNull { version ->
             version.parts.any { it.key.isNotBlank() && source.endsWith(it.key.substringBefore('?')) }
@@ -324,7 +330,7 @@ internal class PlexPlaybackDelegate(
                 VodDownloadManager.findScopedPlexDownload(
                     candidates = ctx.db.vodDownloadDao().findAllByItem(k, item.ratingKey, profileId)
                         .filter { it.status == VodDownloadEntity.STATUS_COMPLETED && it.localPath.isNotBlank() }
-                        .filterNot { chosenPartId != null && isOriginalOfAnotherVersion(it, item, chosenPartId) }
+                        .filterNot { chosenPartId != null && isCopyOfAnotherVersion(it, item, chosenPartId) }
                         .mapNotNull(ctx.resolveOfflineDownload),
                     serverMachineId = cfg.serverMachineId,
                     plexUserUuid = cfg.activeHomeUserUuid,

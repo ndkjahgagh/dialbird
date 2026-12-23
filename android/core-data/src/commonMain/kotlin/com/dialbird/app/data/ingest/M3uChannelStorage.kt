@@ -174,7 +174,9 @@ class M3uChannelStorage(
 
     /** Unambiguous renames, preferring the exact address over one that differs only by its signature. */
     private fun uniqueUrlMoves(): Map<String, UrlMove> =
-        (locationMoves + requestMoves).filter { (old, move) -> !move.ambiguous && old !in claimed && old !in conflictedIds }
+        (locationMoves + requestMoves).filter { (old, move) ->
+            !move.ambiguous && old !in claimed && old !in conflictedIds && old !in pendingMoves
+        }
 
     private fun promoteFilteredUrlMoves() {
         val targets = filteredMoves.values.toHashSet()
@@ -216,8 +218,9 @@ class M3uChannelStorage(
             if (old in claimed || old in conflictedIds || next.isEmpty() || next !in claimed) continue
             if (db.channelDao().retainStagedM3uId(stagingId, next, old) == 1) claimed.add(old)
         }
-        // A station that kept its title at a new address was settled above. What remains at
-        // an unchanged address is the same feed under a new title, group or guide ID.
+        // An unchanged address proves a rename only when no incoming row still carries the
+        // installed station's own title, group and guide ID. Otherwise that station moved,
+        // and whatever is at its old address is a different one.
         for ((old, move) in uniqueUrlMoves()) {
             val next = move.stagedId ?: continue
             if (db.channelDao().retainStagedM3uId(stagingId, next, old) == 1) claimed.add(old)

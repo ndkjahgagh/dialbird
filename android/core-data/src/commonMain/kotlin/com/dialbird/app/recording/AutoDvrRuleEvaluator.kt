@@ -627,13 +627,14 @@ object AutoDvrRuleEvaluator {
             if (ruleUnpinned && ruleType == AutoDvrRuleTypes.TEAM) {
                 // A game that is already booked (or dismissed) on one channel must not be booked again on
                 // another channel that lists it under a different title. This runs before the main loop
-                // because the other channel's airing can sort first.
+                // because the other channel's airing can sort first. The booking must cover most of the
+                // airing itself: a short show next to or inside the game is not a booking of the game.
                 for (cand in ruleCandidates) {
                     val candStartMs = cand.startEpochSec * 1000L
                     val candEndMs = cand.endEpochSec * 1000L
                     val alreadyBooked = occupied.any { slot ->
                         slot.channelId == cand.channel.channelId &&
-                            overlapsMajority(slot.rawStartMs, slot.rawEndMs, candStartMs, candEndMs)
+                            (minOf(slot.rawEndMs, candEndMs) - maxOf(slot.rawStartMs, candStartMs)) * 2L > candEndMs - candStartMs
                     }
                     if (alreadyBooked) ruleAcceptedWindows.add(Triple(candStartMs, candEndMs, ""))
                 }

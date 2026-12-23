@@ -12,6 +12,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -24,6 +25,7 @@ import com.dialbird.app.data.db.StorageMaintenancePolicy.StorageBreakdown
 import com.dialbird.app.data.db.StorageMaintenancePolicy.VacuumEligibility
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.DialbirdConfirmDialog
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.settings.LocalSettingRequesters
 import com.dialbird.app.ui.settings.OptionChipGroup
 import com.dialbird.app.ui.settings.SettingTarget
@@ -31,6 +33,7 @@ import com.dialbird.app.ui.settings.settingTargetAnchor
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.vod.formatDownloadBytes
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.CancellationException
@@ -53,6 +56,7 @@ internal fun StorageMaintenanceSection(
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var confirmingClean by remember { mutableStateOf(false) }
+    val cleanFocus = remember { FocusRequester() }
     var breakdown by remember { mutableStateOf<StorageBreakdown?>(null) }
     var status by remember { mutableStateOf<StringResource?>(null) }
 
@@ -78,6 +82,12 @@ internal fun StorageMaintenanceSection(
         if (breakdown != null) breakdown = onMeasure()
     }
 
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = confirmingClean,
+        restoreTarget = cleanFocus,
+        enabled = LocalIsTvDevice.current,
+    )
+
     OptionChipGroup(
         title = stringResource(Res.string.settings_storage_title),
         subtitle = stringResource(Res.string.settings_storage_subtitle),
@@ -99,6 +109,7 @@ internal fun StorageMaintenanceSection(
         DialbirdActionPill(
             label = stringResource(Res.string.settings_storage_clean),
             enabled = allowed,
+            focusRequester = cleanFocus,
             onClick = { if (!busy) confirmingClean = true },
         )
         DialbirdActionPill(

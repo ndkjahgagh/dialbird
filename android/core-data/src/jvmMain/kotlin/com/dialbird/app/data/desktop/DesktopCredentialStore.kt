@@ -64,6 +64,9 @@ class DesktopCredentialStore internal constructor(
         fun readExistingKey(): ByteArray? = getOrCreateKey()
         fun createKeyOnFirstUse(): ByteArray = getOrCreateKey()
         fun getOrCreateKey(): ByteArray
+
+        /** False while the OS key store cannot be queried, so a missing key may only be out of reach. */
+        fun isKeyStoreAvailable(): Boolean = true
     }
 
     internal data class VaultCommandResult(
@@ -409,6 +412,8 @@ class DesktopCredentialStore internal constructor(
             created
         }
 
+        override fun isKeyStoreAvailable(): Boolean = delegate.isKeyStoreAvailable()
+
         fun clearCache() {
             synchronized(lock) {
                 cachedKey?.fill(0)
@@ -447,6 +452,8 @@ class DesktopCredentialStore internal constructor(
         private val keychainAccount: String = accountFromFallbackKeyFile(fallbackKeyFile),
     ) : AesVaultKeyProvider {
         private val fallback = Local0600KeyFileProvider(fallbackKeyFile)
+
+        override fun isKeyStoreAvailable(): Boolean = lookupKey() !is VaultKeyLookupResult.ToolUnavailable
 
         internal fun lookupKey(): VaultKeyLookupResult {
             val res = commandRunner.run(
@@ -586,6 +593,8 @@ class DesktopCredentialStore internal constructor(
                         res.stderr.isNotBlank() &&
                         LINUX_SECRET_SERVICE_UNAVAILABLE_RE.containsMatchIn(res.stderr)
                     )
+
+        override fun isKeyStoreAvailable(): Boolean = lookupKey() !is VaultKeyLookupResult.ToolUnavailable
 
         internal fun lookupKey(): VaultKeyLookupResult {
             val bin = secretToolExecutable()

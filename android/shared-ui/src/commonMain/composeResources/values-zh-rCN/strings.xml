@@ -2103,6 +2103,7 @@
     <string name="player_subtitle_sync_reset">重置</string>
     <string name="player_stats_rebuffers_line">重新缓冲：%1$d · 音频欠载：%2$d</string>
     <string name="player_switch_stream_button">切换流</string>
+    <string name="player_chapter_number">第 %1$d 章</string>
     <string name="player_chapters_button">章节</string>
     <string name="player_auto_skip_label">自动跳过 %1$s</string>
     <string name="player_gesture_brightness">亮度 %1$d%</string>
@@ -2189,6 +2190,7 @@
     <string name="vod_download_failed">下载失败</string>
     <string name="plex_download_unlock">请解锁 Plex Home 后再下载</string>
     <string name="plex_download_token_missing">Plex Home 用户令牌不可用</string>
+    <string name="plex_download_version_missing">此版本已不在 Plex 服务器上。</string>
     <string name="user_sync_passphrase_short">同步口令至少需要 8 个字符</string>
     <string name="user_sync_saved">已保存加密同步设置</string>
     <string name="user_sync_updated">同步设置已更新</string>

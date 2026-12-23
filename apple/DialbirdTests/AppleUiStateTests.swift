@@ -157,6 +157,41 @@ final class AppleUiStateTests: XCTestCase {
 
     // MARK: - Plex versions
 
+    func testADownloadedPlexVersionDoesNotStandInForAnotherVersion() throws {
+        func title(_ media: String) throws -> PlexMediaItem {
+            let json = """
+            {"MediaContainer":{"Metadata":[{"ratingKey":"42","key":"/library/metadata/42","type":"movie","title":"Movie","Media":[\(media)]}]}}
+            """
+            return try XCTUnwrap(PlexClient.Companion.shared.parseMetadataListResponse(rawJson: json).first)
+        }
+        let first = #"{"id":1,"Part":[{"id":10,"key":"/library/parts/10/a.mkv"}]}"#
+        let second = #"{"id":2,"Part":[{"id":20,"key":"/library/parts/20/a.mp4"}]}"#
+        func downloadId(_ item: PlexMediaItem, _ mode: PlexDownloadMode) -> String? {
+            OfflineDownloadPresentation.plexVersionDownloadId(
+                for: item, mode: mode, profileId: "p1", serverMachineId: " srv ", plexUserUuid: "user"
+            )
+        }
+        let movie = try title(first + "," + second)
+        let other = movie.withSelectedVersion(partId: 20)
+        for mode in [PlexDownloadMode.original, PlexDownloadMode.companion.fromString(raw: "TRANSCODED_720P_4M")] {
+            func match(_ row: VodDownloadEntity, _ item: PlexMediaItem) -> String? {
+                OfflineDownloadPresentation.plexRow(
+                    in: [row], profileId: "p1", serverMachineId: "srv", plexUserUuid: "user",
+                    ratingKey: "42", downloadMode: mode.name, downloadId: downloadId(item, mode)
+                )?.downloadId
+            }
+            let firstId = try XCTUnwrap(downloadId(movie, mode))
+            let otherId = try XCTUnwrap(downloadId(other, mode))
+            XCTAssertNotEqual(firstId, otherId)
+            XCTAssertEqual(match(makeDownload(id: firstId, mode: mode.name), movie), firstId)
+            XCTAssertNil(match(makeDownload(id: firstId, mode: mode.name), other))
+            XCTAssertEqual(match(makeDownload(id: otherId, mode: mode.name), other), otherId)
+            XCTAssertNil(match(makeDownload(id: otherId, mode: mode.name), movie))
+        }
+        let single = try title(first)
+        XCTAssertNil(downloadId(single, .original), "one version keeps matching by title")
+    }
+
     func testPlexVersionsAreOfferedOnlyWhenThereIsAChoice() throws {
         func title(_ media: String) throws -> PlexMediaItem {
             let json = """

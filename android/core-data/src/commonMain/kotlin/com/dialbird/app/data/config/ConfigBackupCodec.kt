@@ -87,6 +87,8 @@ data class BackupSourceEntry(
     val includedGroupsJson: String? = null,
     val manualExpiryEpochSec: Long? = null,
     val secrets: SourceSecrets? = null,
+    /** Include/exclude filter text; "" means unfiltered and null means the backup predates this field. */
+    val filterExpression: String? = null,
 )
 
 @Serializable
@@ -830,6 +832,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         smbDvrConfig: SmbDvrConfig? = null,
         jellyfinConfig: JellyfinConfig? = null,
         sourceCatchupOffsets: Map<String, Int> = emptyMap(),
+        sourceFilters: Map<String, String> = emptyMap(),
         profileFavorites: List<FavoriteChannelEntity> = emptyList(),
         profiles: List<UserProfileEntity> = emptyList(),
         plexConfig: PlexConfig? = null,
@@ -862,6 +865,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             smbDvrConfig = smbDvrConfig,
             jellyfinConfig = jellyfinConfig,
             sourceCatchupOffsets = sourceCatchupOffsets,
+            sourceFilters = sourceFilters,
             profileFavorites = profileFavorites,
             profiles = profiles,
             plexConfig = plexConfig,
@@ -903,6 +907,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         smbDvrConfig: SmbDvrConfig? = null,
         jellyfinConfig: JellyfinConfig? = null,
         sourceCatchupOffsets: Map<String, Int> = emptyMap(),
+        sourceFilters: Map<String, String> = emptyMap(),
         profileFavorites: List<FavoriteChannelEntity> = emptyList(),
         profiles: List<UserProfileEntity> = emptyList(),
         plexConfig: PlexConfig? = null,
@@ -1051,6 +1056,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                     includedGroupsJson = s.includedGroupsJson,
                     manualExpiryEpochSec = SourceExpiryPolicy.sanitizeEpochSec(s.manualExpiryEpochSec),
                     secrets = if (includeCredentials) secretProvider.getSecrets(s.id).copy(streamStorageKey = "", epgCacheScope = "") else null,
+                    filterExpression = sourceFilters[s.id].orEmpty(),
                 )
             },
             favoriteChannelIds = favoriteIds.ifEmpty {

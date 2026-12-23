@@ -6,6 +6,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
@@ -16,6 +17,7 @@ import androidx.compose.ui.test.isFocusable
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.data.db.StorageMaintenancePolicy.QuickCleanResult
@@ -126,6 +128,26 @@ class StorageMaintenanceSectionTest {
         assertEquals(2, measures)
         onNodeWithText(label(Res.string.settings_storage_clean_done)).assertIsDisplayed()
         assertEquals(0, onAllNodesWithText("7.0 MB").fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun closingTheCleanConfirmationReturnsFocusToItsButton() = runComposeUiTest {
+        show(onQuickClean = { QuickCleanResult.CLEARED })
+        val measure = onNode(hasText(label(Res.string.settings_storage_measure)) and isFocusable())
+        val clean = onNode(hasText(label(Res.string.settings_storage_clean)) and isFocusable())
+        for (choice in listOf(Res.string.common_cancel, Res.string.common_clear)) {
+            // Focus rests elsewhere when the dialog opens, so only an explicit restore can reach the clean button.
+            measure.performSemanticsAction(SemanticsActions.RequestFocus)
+            waitForIdle()
+            measure.assertIsFocused()
+            clean.performSemanticsAction(SemanticsActions.OnClick)
+            waitForIdle()
+            onNodeWithText(label(Res.string.settings_storage_clean_body)).assertIsDisplayed()
+            onNode(hasText(label(choice)) and isFocusable()).performClick()
+            waitForIdle()
+            onNodeWithText(label(Res.string.settings_storage_clean_body)).assertDoesNotExist()
+            clean.assertIsFocused()
+        }
     }
 
     @Test

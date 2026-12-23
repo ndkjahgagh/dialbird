@@ -651,6 +651,9 @@ class RecordingSmbAndSportsRemediationTest {
         assertEquals("CONFERENCE", SmbRecordingStorage.sanitizeAsciiFileComponent("CONFERENCE", 64, "rec"))
 
         // Authenticated SMB2 fallback enables signing; guest does not
+        assertTrue(SmbRecordingStorage.smb2FallbackRequiresSigning("user"))
+        assertFalse(SmbRecordingStorage.smb2FallbackRequiresSigning(""))
+        assertFalse(SmbRecordingStorage.smb2FallbackRequiresSigning("  "))
         assertTrue(SmbRecordingStorage.buildSmbConfig(encryptData = false, signingRequired = true).isSigningRequired)
         assertFalse(SmbRecordingStorage.buildSmbConfig(encryptData = false, signingRequired = false).isSigningRequired)
 

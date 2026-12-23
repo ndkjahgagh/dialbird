@@ -100,7 +100,8 @@ class CastLease(private val capacity: StreamCapacity) {
 
     /**
      * Restores the lease of a cast that outlived the process, so [recording] can pre-empt it.
-     * [connect] is only called when that cast would leave no connection for the recording.
+     * [connect] is only called when that cast would leave no connection for the recording. It can take
+     * seconds, so a session it could not reach is not tried again until the app saves a new reference.
      */
     suspend fun reclaim(
         prefs: CastPrefs,
@@ -118,7 +119,13 @@ class CastLease(private val capacity: StreamCapacity) {
         if (capacity.accountUsage(quota.account) + 2 <= recording.limit &&
             capacity.totalUsage() + 2 <= ProviderQuota.DEVICE_LIMIT
         ) return
-        val watch = connect(sessionId, ref) ?: return
+        if (prefs.unreachableCastSessionId() == sessionId) return
+        val watch = connect(sessionId, ref)
+        if (watch == null) {
+            // A controller that took over meanwhile has reached the session itself.
+            if (!isHeld()) prefs.markCastSessionUnreachable(sessionId)
+            return
+        }
         if (isHeld()) return
         if (hold(quota, prefs::clearLastCastRef, watch)) PlaybackActivityGate.setCastPlaybackActive(true)
     }

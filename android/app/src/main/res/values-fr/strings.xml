@@ -464,6 +464,7 @@
     <string name="vod_download_failed">Échec du téléchargement</string>
     <string name="plex_download_unlock">Déverrouillez Plex Home pour télécharger</string>
     <string name="plex_download_token_missing">Le jeton utilisateur Plex Home est indisponible</string>
+    <string name="plex_download_version_missing">Cette version n’est plus sur le serveur Plex.</string>
     <string name="user_sync_passphrase_short">La phrase secrète de synchronisation doit comporter au moins 8 caractères</string>
     <string name="user_sync_saved">Paramètres de synchronisation chiffrée enregistrés</string>
     <string name="user_sync_updated">Paramètres de synchronisation mis à jour</string>

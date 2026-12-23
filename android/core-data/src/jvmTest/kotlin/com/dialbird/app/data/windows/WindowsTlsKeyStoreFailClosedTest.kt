@@ -87,6 +87,92 @@ class WindowsTlsKeyStoreFailClosedTest {
         }
     }
 
+    private class MissingKeyProvider(private val available: Boolean) : DesktopCredentialStore.AesVaultKeyProvider {
+        private var key: ByteArray? = null
+        override fun readExistingKey(): ByteArray? = key?.copyOf()
+        override fun createKeyOnFirstUse(): ByteArray = PlatformCrypto.randomBytes(32).also { key = it.copyOf() }
+        override fun getOrCreateKey(): ByteArray = readExistingKey() ?: createKeyOnFirstUse()
+        override fun isKeyStoreAvailable(): Boolean = available
+    }
+
+    private fun pairedVault(dir: File): Pair<String, ByteArray> {
+        val writer = store(dir, FixedKeyProvider(PlatformCrypto.randomBytes(32)))
+        val secret = writer.getOrCreateCompanionPairingSecret()
+        writer.upsertPairedClient(PairedCompanionClient("tv", "TV", null, "tok", 1L))
+        return secret to writer.pairedClientsFile.readBytes()
+    }
+
+    private fun setAsideFiles(dir: File) = dir.listFiles().orEmpty().filter { ".unreadable." in it.name }
+
+    @Test
+    fun confirmedResetReplacesAVaultThatCannotBeDecrypted() {
+        val providers = listOf(FixedKeyProvider(PlatformCrypto.randomBytes(32)), MissingKeyProvider(available = true))
+        for (provider in providers) {
+            val dir = Files.createTempDirectory("tls-reset-badkey").toFile()
+            try {
+                val (oldSecret, before) = pairedVault(dir)
+                val s = store(dir, provider)
+                val secret = s.rotateCompanionPairingSecret(clearClients = true)
+                assertTrue(secret.isNotBlank() && secret != oldSecret)
+                val reopened = store(dir, provider)
+                assertEquals(secret, reopened.companionPairingSecretOrNull())
+                assertEquals(emptyList(), reopened.listPairedClients())
+                assertContentEquals(before, setAsideFiles(dir).single().readBytes())
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun rotationThatKeepsClientsLeavesAnUndecryptableVaultUntouched() {
+        val dir = Files.createTempDirectory("tls-rotate-badkey").toFile()
+        try {
+            val (_, before) = pairedVault(dir)
+            val s = store(dir, FixedKeyProvider(PlatformCrypto.randomBytes(32)))
+            assertFailsWith<IllegalStateException> { s.rotateCompanionPairingSecret(clearClients = false) }
+            assertContentEquals(before, s.pairedClientsFile.readBytes())
+            assertTrue(setAsideFiles(dir).isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resetKeepsTheVaultWhileItsKeyIsOutOfReachOrTheWriteFails() {
+        val unwritable = object : DesktopCredentialStore.AesVaultKeyProvider {
+            override fun readExistingKey(): ByteArray? = null
+            override fun createKeyOnFirstUse(): ByteArray = throw IllegalStateException("cannot store key")
+            override fun getOrCreateKey(): ByteArray = createKeyOnFirstUse()
+        }
+        for (provider in listOf(SecretServiceDownProvider, MissingKeyProvider(available = false), unwritable)) {
+            val dir = Files.createTempDirectory("tls-reset-nokey").toFile()
+            try {
+                val (_, before) = pairedVault(dir)
+                val s = store(dir, provider)
+                assertFailsWith<IllegalStateException> { s.rotateCompanionPairingSecret(clearClients = true) }
+                assertContentEquals(before, s.pairedClientsFile.readBytes())
+                assertTrue(setAsideFiles(dir).isEmpty())
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun osKeyProvidersReportAnUnreachableKeyStore() {
+        fun runner(exitCode: Int, spawnError: Throwable? = null) = object : DesktopCredentialStore.VaultCommandRunner {
+            override fun run(cmd: List<String>, stdinText: String?) =
+                DesktopCredentialStore.VaultCommandResult(exitCode, stdout = "", stderr = "", spawnError = spawnError)
+        }
+        val fallback = File("unused.key")
+        val down = runner(127, java.io.IOException("not found"))
+        assertFalse(DesktopCredentialStore.LinuxSecretToolKeyProvider(fallback, down, "acct").isKeyStoreAvailable())
+        assertFalse(DesktopCredentialStore.MacOsKeychainKeyProvider(fallback, down, "acct").isKeyStoreAvailable())
+        assertTrue(DesktopCredentialStore.LinuxSecretToolKeyProvider(fallback, runner(1), "acct").isKeyStoreAvailable())
+        assertTrue(DesktopCredentialStore.MacOsKeychainKeyProvider(fallback, runner(44), "acct").isKeyStoreAvailable())
+    }
+
     @Test
     fun tlsKeyLoadSaveDeleteAndAtomicLoadOrCreateRoundTrip() {
         val dir = Files.createTempDirectory("tls-roundtrip").toFile()

@@ -309,6 +309,7 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.VOD_DOWNLOAD_COMPLETED -> Res.string.vod_download_completed
     VmStringKey.PLEX_DOWNLOAD_UNLOCK -> Res.string.plex_download_unlock
     VmStringKey.PLEX_DOWNLOAD_TOKEN_MISSING -> Res.string.plex_download_token_missing
+    VmStringKey.PLEX_DOWNLOAD_VERSION_MISSING -> Res.string.plex_download_version_missing
     VmStringKey.USER_SYNC_PASSPHRASE_SHORT -> Res.string.user_sync_passphrase_short
     VmStringKey.USER_SYNC_SAVED -> Res.string.user_sync_saved
     VmStringKey.USER_SYNC_UPDATED -> Res.string.user_sync_updated

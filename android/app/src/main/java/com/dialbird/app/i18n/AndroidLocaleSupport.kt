@@ -453,6 +453,7 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.VOD_DOWNLOAD_COMPLETED -> R.string.vod_download_completed
     VmStringKey.PLEX_DOWNLOAD_UNLOCK -> R.string.plex_download_unlock
     VmStringKey.PLEX_DOWNLOAD_TOKEN_MISSING -> R.string.plex_download_token_missing
+    VmStringKey.PLEX_DOWNLOAD_VERSION_MISSING -> R.string.plex_download_version_missing
     VmStringKey.USER_SYNC_PASSPHRASE_SHORT -> R.string.user_sync_passphrase_short
     VmStringKey.USER_SYNC_SAVED -> R.string.user_sync_saved
     VmStringKey.USER_SYNC_UPDATED -> R.string.user_sync_updated

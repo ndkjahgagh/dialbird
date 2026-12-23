@@ -415,7 +415,7 @@ internal class DesktopAppServices(
                     tlsStore.companionPairingSecretOrNull { e ->
                         System.err.println(
                             "DialbirdDesktop: LAN DVR companion pairing disabled; pairing vault could not be keyed or decrypted " +
-                                "(${e.javaClass.simpleName}). If this persists after the OS keyring is available, remove the paired-clients vault to reset pairing.",
+                                "(${e.javaClass.simpleName}). If this persists after the OS keyring is available, reset LAN DVR pairing from the tray or Settings.",
                         )
                     }
                 },

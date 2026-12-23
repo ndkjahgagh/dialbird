@@ -48,17 +48,39 @@ enum OfflineDownloadPresentation {
         status == VodDownloadEntity.companion.STATUS_FAILED || status == VodDownloadEntity.companion.STATUS_PAUSED
     }
 
+    /// The download ID of the selected version, or nil when the title has only one and needs no narrower match.
+    static func plexVersionDownloadId(
+        for item: PlexMediaItem,
+        mode: PlexDownloadMode,
+        profileId: String,
+        serverMachineId: String,
+        plexUserUuid: String
+    ) -> String? {
+        guard item.media.count > 1 else { return nil }
+        // The shared enqueue trims both before it builds the ID.
+        return VodDownloadManager.companion.plexDownloadId(
+            item: item,
+            mode: mode,
+            profileId: profileId,
+            serverMachineId: serverMachineId.trimmingCharacters(in: .whitespacesAndNewlines),
+            plexUserUuid: plexUserUuid.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
     /// Each quality of a Plex title is an independent download, so the mode is part of the match.
+    /// So is each version, which `downloadId` names when the title has several.
     static func plexRow(
         in downloads: [VodDownloadEntity],
         profileId: String,
         serverMachineId: String,
         plexUserUuid: String,
         ratingKey: String,
-        downloadMode: String
+        downloadMode: String,
+        downloadId: String? = nil
     ) -> VodDownloadEntity? {
         func clean(_ value: String) -> String { value.trimmingCharacters(in: .whitespacesAndNewlines) }
-        return downloads.first {
+        let candidates = downloadId.map { id in downloads.filter { $0.downloadId == id } } ?? downloads
+        return candidates.first {
             $0.sourceId == "plex"
                 && $0.profileId == profileId
                 && $0.itemId == ratingKey

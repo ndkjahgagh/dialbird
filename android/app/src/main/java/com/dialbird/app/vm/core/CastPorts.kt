@@ -119,6 +119,9 @@ interface CastPrefs {
     fun clearLastCastRef()
     /** One edit: put the ref JSON and the session id, then apply(). */
     fun putLastCastRef(json: String, sessionId: String)
+    /** The saved session that a background reconnect could not reach. Reset when the saved reference changes. */
+    fun unreachableCastSessionId(): String? = null
+    fun markCastSessionUnreachable(sessionId: String) = Unit
     fun isCastWarningAcknowledged(scopeKey: String): Boolean
     fun acknowledgeCastWarning(scopeKey: String)
 }
@@ -130,13 +133,19 @@ class SharedPrefsCastPrefs(private val prefs: SharedPreferences) : CastPrefs {
         prefs.edit {
             remove(KEY_LAST_CAST_REF_JSON)
             remove(KEY_LAST_CAST_SESSION_ID)
+            remove(KEY_UNREACHABLE_CAST_SESSION_ID)
         }
     }
     override fun putLastCastRef(json: String, sessionId: String) {
         prefs.edit {
             putString(KEY_LAST_CAST_REF_JSON, json)
             putString(KEY_LAST_CAST_SESSION_ID, sessionId)
+            remove(KEY_UNREACHABLE_CAST_SESSION_ID)
         }
+    }
+    override fun unreachableCastSessionId(): String? = prefs.getString(KEY_UNREACHABLE_CAST_SESSION_ID, null)
+    override fun markCastSessionUnreachable(sessionId: String) {
+        prefs.edit { putString(KEY_UNREACHABLE_CAST_SESSION_ID, sessionId) }
     }
     override fun isCastWarningAcknowledged(scopeKey: String): Boolean {
         val key = scopePrefKey(scopeKey) ?: return false
@@ -150,6 +159,7 @@ class SharedPrefsCastPrefs(private val prefs: SharedPreferences) : CastPrefs {
     companion object {
         const val KEY_LAST_CAST_REF_JSON = "last_cast_target_ref_json"
         const val KEY_LAST_CAST_SESSION_ID = "last_cast_session_id"
+        private const val KEY_UNREACHABLE_CAST_SESSION_ID = "last_cast_unreachable_session_id"
         internal const val KEY_WARNING_ACK_PREFIX = "cast_credential_warning_ack_v3_"
 
         internal fun scopePrefKey(scopeKey: String): String? {

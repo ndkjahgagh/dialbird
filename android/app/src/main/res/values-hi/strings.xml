@@ -464,6 +464,7 @@
     <string name="vod_download_failed">डाउनलोड विफल</string>
     <string name="plex_download_unlock">डाउनलोड करने के लिए Plex Home अनलॉक करें</string>
     <string name="plex_download_token_missing">Plex Home उपयोगकर्ता टोकन उपलब्ध नहीं है</string>
+    <string name="plex_download_version_missing">यह संस्करण अब Plex सर्वर पर नहीं है।</string>
     <string name="user_sync_passphrase_short">सिंक पासफ़्रेज़ में कम से कम 8 वर्ण रखें</string>
     <string name="user_sync_saved">एन्क्रिप्टेड सिंक सेटिंग सहेजी गईं</string>
     <string name="user_sync_updated">सिंक सेटिंग अपडेट की गईं</string>

@@ -1403,7 +1403,7 @@ struct PlexDetailSheet: View {
                                 }
                                 .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                                 if child.type.caseInsensitiveCompare("episode") == .orderedSame {
-                                    downloadControl(child, mode: .original, state: st) {
+                                    downloadControl(applyingChosenVersion(child) ?? child, mode: .original, state: st) {
                                         Image(systemName: "arrow.down.circle")
                                             .accessibilityLabel(model.loc("plex_download_original"))
                                     }
@@ -1479,7 +1479,14 @@ struct PlexDetailSheet: View {
             serverMachineId: st.plex.serverMachineId,
             plexUserUuid: st.plex.activeHomeUserUuid,
             ratingKey: target.ratingKey,
-            downloadMode: mode.name
+            downloadMode: mode.name,
+            downloadId: OfflineDownloadPresentation.plexVersionDownloadId(
+                for: target,
+                mode: mode,
+                profileId: st.activeProfile.id,
+                serverMachineId: st.plex.serverMachineId,
+                plexUserUuid: st.plex.activeHomeUserUuid
+            )
         )
         if let row {
             HStack(spacing: 6) {

@@ -6,6 +6,7 @@ import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.vm.core.CastPrefs
 import com.google.android.gms.cast.MediaStatus
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
@@ -20,8 +21,15 @@ class CastLeaseTest {
     private class FakePrefs(var sid: String?, var json: String?) : CastPrefs {
         override fun lastCastSessionId() = sid
         override fun lastCastRefJson() = json
-        override fun clearLastCastRef() { sid = null; json = null }
-        override fun putLastCastRef(json: String, sessionId: String) { this.json = json; sid = sessionId }
+        var unreachable: String? = null
+        override fun clearLastCastRef() { sid = null; json = null; unreachable = null }
+        override fun putLastCastRef(json: String, sessionId: String) {
+            this.json = json
+            sid = sessionId
+            unreachable = null
+        }
+        override fun unreachableCastSessionId() = unreachable
+        override fun markCastSessionUnreachable(sessionId: String) { unreachable = sessionId }
         override fun isCastWarningAcknowledged(scopeKey: String) = false
         override fun acknowledgeCastWarning(scopeKey: String) = Unit
     }
@@ -91,6 +99,33 @@ class CastLeaseTest {
         assertEquals(0, capacity.totalUsage())
         assertEquals("sid-1", prefs.sid)
         assertFalse(PlaybackActivityGate.isPlaybackActiveNow())
+    }
+
+    @Test
+    fun aSessionThatIsGoneDelaysOnlyTheFirstRecording() = runBlocking {
+        val quota = ProviderQuota("s1", 1)
+        reclaim(quota, running = false)
+        reclaim(quota, running = false)
+        assertEquals(1, connects.size)
+        assertEquals("sid-1", prefs.sid)
+
+        prefs.putLastCastRef(checkNotNull(prefs.json), "sid-1")
+        reclaim(quota)
+        assertEquals(2, connects.size)
+        assertTrue(capacity.owns(lease.owner))
+    }
+
+    @Test
+    fun aCancelledReconnectIsTriedAgain() = runBlocking {
+        val quota = ProviderQuota("s1", 1)
+        assertNull(
+            withTimeoutOrNull(50L) {
+                lease.reclaim(prefs, quota, quotaFor = { quota }) { _, _ -> awaitCancellation() }
+            },
+        )
+        reclaim(quota)
+        assertEquals(1, connects.size)
+        assertTrue(capacity.owns(lease.owner))
     }
 
     @Test
