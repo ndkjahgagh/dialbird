@@ -978,6 +978,7 @@ class IptvPlayerPool(
         gainPercentProvider: () -> Int = { config.clampedAudioGainPercent },
         enableLowLatencyProvider: () -> Boolean = { false },
         singleLiveTsProvider: () -> Boolean = { false },
+        changingChannelProvider: () -> Boolean = { false },
         stallDetector: AudioTrackStallDetector = AudioTrackStallDetector(),
         trackedAudioTrackRef: AtomicReference<AudioTrack?> = AtomicReference(),
         onLoudnessProcessorCreated: (BroadcastLoudnessAudioProcessor) -> Unit = {},
@@ -1008,6 +1009,7 @@ class IptvPlayerPool(
         gainPercentProvider = gainPercentProvider,
         enableLowLatencyProvider = enableLowLatencyProvider,
         singleLiveTsProvider = singleLiveTsProvider,
+        changingChannelProvider = changingChannelProvider,
         isPrimaryOrFocusedTileProvider = {
             slots[slotIndex]?.isPrimaryOrFocusedMultiViewTile
                 ?: isMultiViewVideoPrimary(slotIndex, lastMultiViewLayoutParams?.focusedSlotIndex, focusedAudioSlot)
@@ -1539,6 +1541,7 @@ class IptvPlayerPool(
                 cur != null && cur.trackedAudio === trackedAudio && cur.isLiveStream &&
                     !cur.isMultiViewMode && cur.currentFormat == StreamFormat.PROGRESSIVE_TS
             },
+            changingChannelProvider = { slots[slotIndex]?.zapDecoders?.active == true },
             stallDetector = stallDetector,
             trackedAudioTrackRef = trackedAudio,
             onLoudnessProcessorCreated = { createdLoudnessProcessor = it },

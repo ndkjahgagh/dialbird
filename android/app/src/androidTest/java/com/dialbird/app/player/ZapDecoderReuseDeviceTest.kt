@@ -50,7 +50,7 @@ class ZapDecoderReuseDeviceTest {
     private var nextChannel = 0
 
     /** Sends the clip, then null packets, so each connection stays open until the viewer closes it. */
-    private class LiveFeed(private val clip: ByteArray) : Closeable {
+    private class LiveFeed(private val clip: ByteArray, private val smallClip: ByteArray) : Closeable {
         private val address = NetworkInterface.getNetworkInterfaces().toList()
             .flatMap { it.inetAddresses.toList() }
             .filterIsInstance<Inet4Address>()
@@ -79,10 +79,11 @@ class ZapDecoderReuseDeviceTest {
             try {
                 runCatching {
                     val input = peer.getInputStream().bufferedReader()
+                    val small = SMALL_PATH in input.readLine().orEmpty()
                     while (!input.readLine().isNullOrEmpty()) { /* drain headers */ }
                     val out = peer.getOutputStream()
                     out.write("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n".toByteArray())
-                    out.write(clip)
+                    out.write(if (small) smallClip else clip)
                     val filler = ByteArray(188) { -1 }
                     filler[0] = 0x47
                     filler[1] = 0x1F
@@ -103,7 +104,8 @@ class ZapDecoderReuseDeviceTest {
 
     @Before
     fun setUp() {
-        feed = LiveFeed(instrumentation.context.assets.open("multiview-av.ts").use { it.readBytes() })
+        fun clip(name: String) = instrumentation.context.assets.open(name).use { it.readBytes() }
+        feed = LiveFeed(clip("multiview-av.ts"), smallClip = clip("one-second.ts"))
         rule.runOnUiThread {
             pool = IptvPlayerPool(instrumentation.targetContext)
             openSlot()
@@ -235,6 +237,20 @@ class ZapDecoderReuseDeviceTest {
     }
 
     @Test
+    fun aChannelWithAnotherPictureSizeGetsItsOwnDecoder() {
+        zapToPicture()
+        val fullWidth = onMain { slot.videoWidth }
+        val channel = zap(base = "${feed.base}/$SMALL_PATH")
+        assertTrue("The decoder is kept until the new size is known", onMain { slot.zapDecoders.active })
+        await("a frame of $channel") { slot.firstFrameRendered && slot.renderedChannel.value == channel }
+        assertTrue("The clips must differ in size", onMain { slot.videoWidth } in 1 until fullWidth)
+        assertEquals(2, videoInits.get())
+        onMain { assertNull(slot.player.playerError) }
+        zapToPicture()
+        assertEquals(3, videoInits.get())
+    }
+
+    @Test
     fun stoppingBetweenTwoChannelsReleasesTheKeptDecoder() {
         zapToPicture()
         onMain {
@@ -300,4 +316,8 @@ class ZapDecoderReuseDeviceTest {
     }
 
     private fun median(values: List<Long>) = values.sorted()[values.size / 2]
+
+    private companion object {
+        const val SMALL_PATH = "small"
+    }
 }

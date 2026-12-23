@@ -116,13 +116,16 @@ class ZapDecoderRetentionTest {
 
     @Test
     fun aKeptDecoderIsReplacedWhenItsFixedSettingsDoNotSuitTheNextStream() {
-        fun fresh(low: Boolean, wantsLow: Boolean, rate: Boolean, wantsRate: Boolean) =
-            ZapDecoderRetention.needsFreshConfiguration(low, wantsLow, rate, wantsRate)
+        fun fresh(low: Boolean, wantsLow: Boolean, rate: Boolean, wantsRate: Boolean, zap: Boolean = true, sameSize: Boolean = true) =
+            ZapDecoderRetention.needsFreshConfiguration(low, wantsLow, rate, wantsRate, zap, sameSize)
         assertFalse(fresh(low = false, wantsLow = false, rate = false, wantsRate = false))
         assertFalse(fresh(low = true, wantsLow = true, rate = true, wantsRate = true))
         assertTrue(fresh(low = false, wantsLow = true, rate = false, wantsRate = false))
         assertTrue(fresh(low = true, wantsLow = false, rate = false, wantsRate = false))
         assertTrue(fresh(low = false, wantsLow = false, rate = false, wantsRate = true))
         assertFalse(fresh(low = false, wantsLow = false, rate = true, wantsRate = false))
+        assertTrue(fresh(low = false, wantsLow = false, rate = false, wantsRate = false, sameSize = false))
+        // Within one channel an adaptive stream may still change size without a new decoder.
+        assertFalse(fresh(low = false, wantsLow = false, rate = false, wantsRate = false, zap = false, sameSize = false))
     }
 }

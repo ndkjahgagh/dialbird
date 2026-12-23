@@ -177,6 +177,7 @@ internal object DialbirdRenderersFactory {
         gainPercentProvider: () -> Int,
         enableLowLatencyProvider: () -> Boolean,
         singleLiveTsProvider: () -> Boolean,
+        changingChannelProvider: () -> Boolean,
         isPrimaryOrFocusedTileProvider: () -> Boolean,
         forceTemporalDecimationProvider: () -> Boolean,
         firstFrameRenderedProvider: () -> Boolean,
@@ -417,6 +418,8 @@ internal object DialbirdRenderersFactory {
                                 wantsLowLatency = enableLowLatencyProvider(),
                                 configuredUhdRate = configuredUhdRate,
                                 wantsUhdRate = wantsUhdRate(codecInfo, newFormat),
+                                newChannel = changingChannelProvider(),
+                                sameSize = oldFormat.width == newFormat.width && oldFormat.height == newFormat.height,
                             )
                         ) {
                             return DecoderReuseEvaluation(

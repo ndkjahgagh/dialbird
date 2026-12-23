@@ -26,9 +26,10 @@ internal data class ZapDecoderConditions(
  *
  * `ExoPlayer.stop()` always closes the old stream, but outside foreground mode it also releases
  * the decoders. This holds foreground mode from the zap until the next channel shows a frame, fails
- * or is stopped, so every other stop and error still releases them. Main thread only.
+ * or is stopped, so every other stop and error still releases them. Main thread only, except [active].
  */
 internal class ZapDecoderRetention(private val setForegroundMode: (Boolean) -> Unit) {
+    @Volatile
     var active = false
         private set
 
@@ -78,13 +79,19 @@ internal class ZapDecoderRetention(private val setForegroundMode: (Boolean) -> U
         /**
          * Some codec settings are fixed at configuration. A kept decoder must be replaced when the
          * next stream needs different ones, even if the formats are otherwise compatible.
+         *
+         * Some decoders also keep the old picture size and draw a smaller channel into one corner of the
+         * last frame, so a new channel only takes over a decoder that already runs at its size.
          */
         fun needsFreshConfiguration(
             configuredLowLatency: Boolean,
             wantsLowLatency: Boolean,
             configuredUhdRate: Boolean,
             wantsUhdRate: Boolean,
-        ): Boolean = configuredLowLatency != wantsLowLatency || (wantsUhdRate && !configuredUhdRate)
+            newChannel: Boolean,
+            sameSize: Boolean,
+        ): Boolean = configuredLowLatency != wantsLowLatency || (wantsUhdRate && !configuredUhdRate) ||
+            (newChannel && !sameSize)
     }
 }
 
