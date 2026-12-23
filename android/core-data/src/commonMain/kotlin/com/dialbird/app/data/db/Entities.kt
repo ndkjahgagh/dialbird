@@ -367,8 +367,6 @@ data class EpgProgramStagingEntity(
     @ColumnInfo(defaultValue = "0") val isPreviouslyShown: Boolean = false,
     @ColumnInfo(defaultValue = "0") val isPremiere: Boolean = false,
     @ColumnInfo(defaultValue = "") val originalAirDate: String = "",
-    /** The live row this one repeats, whose text is then left out here. Zero for a new or changed row. */
-    @ColumnInfo(defaultValue = "0") val liveId: Long = 0L,
 )
 
 fun EpgProgramEntity.toStaging(

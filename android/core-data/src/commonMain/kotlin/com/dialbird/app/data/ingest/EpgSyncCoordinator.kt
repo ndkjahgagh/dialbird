@@ -7,8 +7,9 @@ import com.dialbird.app.data.db.ChannelGuideAliasRow
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.UnchangedRows
 import com.dialbird.app.data.db.commitStagedGuide
-import com.dialbird.app.data.db.toStaging
+import com.dialbird.app.data.db.stageAgainstLive
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
@@ -195,14 +196,15 @@ internal object EpgSyncCoordinator {
         unavailableMessage: () -> String,
     ): EpgSyncOutcome {
         val stagingId = "${source.id}__staging"
+        val unchanged = UnchangedRows()
         return try {
             db.epgProgramDao().deleteStagingBySource(stagingId)
             val totalInserted = portal.guideStreamingAsync(stagingId, epgIds, batchSize = 500) { chunk ->
-                db.epgProgramDao().stageAgainstLive(source.id, chunk.map { it.toStaging(stagingSourceId = stagingId) })
+                db.stageAgainstLive(source.id, stagingId, chunk, unchanged)
             }
             if (totalInserted > 0) {
-                val guideChanged = db.commitStagedGuide(stagingId, source.id) {
-                    db.epgProgramDao().commitStagingPrograms(stagingId, source.id)
+                val guideChanged = db.commitStagedGuide(stagingId, source.id, mapOf(0L to unchanged)) {
+                    db.epgProgramDao().commitStagingPrograms(stagingId, source.id, mapOf(0L to unchanged))
                 }
                 if (guideChanged) onPublished()
                 EpgSyncOutcome(
@@ -286,6 +288,7 @@ internal object EpgSyncCoordinator {
         val feedStagingId = "${source.id}__staging_feed"
         val keys = GuideFeedKeys.forSource(source.id, epgUrls)
         val pendingIds = LinkedHashMap<Long, Map<String, String>>()
+        val unchanged = HashMap<Long, UnchangedRows>()
         val refreshedBodyKeys = LinkedHashSet<Long>()
         val succeededFeedKeys = LinkedHashSet<Long>()
         var stagedAnyHigherFeed = false
@@ -328,6 +331,7 @@ internal object EpgSyncCoordinator {
                 promoteToParentStaging: Boolean,
                 feedKey: Long,
             ): XmltvParseStats {
+                val same = UnchangedRows()
                 val stats = condRes.response.use { resp ->
                     XmltvStreamParser.parseAndStreamBatchesAsync(
                         source = resp.source,
@@ -343,10 +347,7 @@ internal object EpgSyncCoordinator {
                         sourceLocalIds = sourceLocalIds,
                         deferCatchupPublication = true,
                     ) { batch ->
-                        db.epgProgramDao().stageAgainstLive(
-                            source.id,
-                            batch.map { it.toStaging(stagingSourceId = targetStaging, feedKeyOverride = feedKey) },
-                        )
+                        db.stageAgainstLive(source.id, targetStaging, batch, same, feedKey)
                     }
                 }
                 val validNonEmptyFeed = stats.programsKept > 0 || stats.programsParsedRaw > 0 || stats.programsSkipped > 0
@@ -367,6 +368,7 @@ internal object EpgSyncCoordinator {
                 }
                 if (stats.programsKept > 0) {
                     pendingIds[feedKey] = stats.catchupIdsByProgramKey
+                    unchanged[feedKey] = same
                 }
                 return stats
             }
@@ -377,7 +379,7 @@ internal object EpgSyncCoordinator {
                     db.epgProgramDao().deleteStagingBySource(feedStagingId)
                     return 0
                 }
-                guideChanged = db.commitStagedGuide(stagingId, source.id, winStart, keys.values - refreshedBodyKeys) {
+                guideChanged = db.commitStagedGuide(stagingId, source.id, unchanged, winStart, keys.values - refreshedBodyKeys) {
                     if (existingCount > 0) {
                         db.epgProgramDao().commitStagingProgramsPreservingUnrefreshed(
                             stagingSourceId = stagingId,
@@ -387,6 +389,7 @@ internal object EpgSyncCoordinator {
                             configuredKeys = keys.values.toList(),
                             partialRefresh = succeededFeedKeys.size < keys.size,
                             refreshedBodyKeys = refreshedBodyKeys.toList(),
+                            unchanged = unchanged,
                         )
                     } else {
                         db.epgProgramDao().commitStagingPrograms(stagingId, source.id)

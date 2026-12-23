@@ -17,7 +17,8 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.db.runWithDeferredFtsRebuild
 import com.dialbird.app.data.db.commitStagedGuide
-import com.dialbird.app.data.db.toStaging
+import com.dialbird.app.data.db.stageAgainstLive
+import com.dialbird.app.data.db.UnchangedRows
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.platformIoDispatcher
 import com.dialbird.app.recording.ProviderQuota
@@ -1544,6 +1545,8 @@ class SyncRepository(
                                     )
                                 }
                                 is ConditionalBufferedResult.Modified -> {
+                                    val same = UnchangedRows()
+                                    val unchanged = mapOf(feedKey to same)
                                     val stats = condRes.response.use { resp ->
                                         db.epgProgramDao().deleteStagingBySource(stagingId)
                                         XmltvStreamParser.parseAndStreamBatchesAsync(
@@ -1559,14 +1562,11 @@ class SyncRepository(
                                             fallbackTargets = fallbackTargets,
                                             deferCatchupPublication = true,
                                         ) { batch ->
-                                            db.epgProgramDao().stageAgainstLive(
-                                                src.id,
-                                                batch.map { it.toStaging(stagingSourceId = stagingId, feedKeyOverride = feedKey) },
-                                            )
+                                            db.stageAgainstLive(src.id, stagingId, batch, same, feedKey)
                                         }
                                     }
                                     if (stats.programsKept > 0) {
-                                        val guideChanged = db.commitStagedGuide(stagingId, src.id, winStart) {
+                                        val guideChanged = db.commitStagedGuide(stagingId, src.id, unchanged, winStart) {
                                             db.epgProgramDao().commitStagingProgramsPreservingUnrefreshed(
                                                 stagingSourceId = stagingId,
                                                 liveSourceId = src.id,
@@ -1575,6 +1575,7 @@ class SyncRepository(
                                                 configuredKeys = listOf(feedKey),
                                                 partialRefresh = false,
                                                 refreshedBodyKeys = listOf(feedKey),
+                                                unchanged = unchanged,
                                             )
                                         }
                                         StreamUrlResolver.publishProgrammeIds(src.id, mapOf(feedKey to stats.catchupIdsByProgramKey))

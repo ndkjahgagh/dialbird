@@ -9,6 +9,7 @@ import androidx.room.migration.Migration
 import androidx.room.useReaderConnection
 import androidx.room.useWriterConnection
 import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.execSQL
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.recording.Recording
@@ -16,7 +17,6 @@ import com.dialbird.app.recording.RecordingDao
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import okio.IOException
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class DialbirdDatabaseCompanionBase()
@@ -433,7 +433,6 @@ abstract class DialbirdDatabase : RoomDatabase() {
                 // No query uses these indexes, yet every refresh rewrote them.
                 connection.execSQL("DROP INDEX IF EXISTS `index_channels_visibility_sortOrder`")
                 connection.execSQL("DROP INDEX IF EXISTS `index_epg_programs_staging_sourceId_feedKey`")
-                connection.execSQL("ALTER TABLE `epg_programs_staging` ADD COLUMN `liveId` INTEGER NOT NULL DEFAULT 0")
                 connection.execSQL("ALTER TABLE `playlist_sources` ADD COLUMN `lineupDigest` TEXT NOT NULL DEFAULT ''")
                 // Rows from old releases can hold credential placeholders that no longer expand. Read each playlist
                 // once more, so a saved validator always belongs to rows that this format wrote.
@@ -697,6 +696,34 @@ abstract class DialbirdDatabase : RoomDatabase() {
     }
 }
 
+private const val PROGRAM_COLUMNS =
+    "id, sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, category, isLive, isNew, iconUrl, " +
+        "normBlob, isSpecificMatchup, feedKey, catchupId, contentRating, isPreviouslyShown, isPremiere, originalAirDate"
+
+/** Reads [PROGRAM_COLUMNS] by position. Room's own mapping of a raw query looks each column up again for every row. */
+private fun SQLiteStatement.readProgram() = EpgProgramEntity(
+    id = getLong(0),
+    sourceId = getText(1),
+    tvgIdLower = getText(2),
+    startEpochSec = getLong(3),
+    endEpochSec = getLong(4),
+    title = getText(5),
+    subtitle = getText(6),
+    description = getText(7),
+    category = getText(8),
+    isLive = getLong(9) != 0L,
+    isNew = getLong(10) != 0L,
+    iconUrl = getText(11),
+    normBlob = getText(12),
+    isSpecificMatchup = getLong(13) != 0L,
+    feedKey = getLong(14),
+    catchupId = getText(15),
+    contentRating = getText(16),
+    isPreviouslyShown = getLong(17) != 0L,
+    isPremiere = getLong(18) != 0L,
+    originalAirDate = getText(19),
+)
+
 /**
  * Single streamed pass per 900-tvg chunk for EPG LIKE fallback (`M195`), pinned to
  * `index_epg_programs_tvgIdLower_startEpochSec_endEpochSec` with unary `+e.sourceId = ?`
@@ -731,11 +758,7 @@ suspend fun DialbirdDatabase.searchWinningProgramsLikeStreamed(
         currentCoroutineContext().ensureActive()
         val placeholders = List(chunk.size) { "?" }.joinToString(",")
         val sql =
-            "SELECT e.id, e.sourceId, e.tvgIdLower, e.startEpochSec, e.endEpochSec, e.title, " +
-                "e.subtitle, e.description, e.category, e.isLive, e.isNew, e.iconUrl, " +
-                "e.normBlob, e.isSpecificMatchup, e.feedKey, e.catchupId, " +
-                "e.contentRating, e.isPreviouslyShown, e.isPremiere, e.originalAirDate " +
-                "FROM epg_programs e INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec " +
+            "SELECT $PROGRAM_COLUMNS FROM epg_programs e INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec " +
                 "WHERE e.tvgIdLower IN ($placeholders) AND e.endEpochSec >= ? AND +e.sourceId = ? " +
                 "AND (e.title LIKE ? ESCAPE '\\' OR e.subtitle LIKE ? ESCAPE '\\' OR e.description LIKE ? ESCAPE '\\')"
         useReaderConnection { transactor ->
@@ -753,30 +776,7 @@ suspend fun DialbirdDatabase.searchWinningProgramsLikeStreamed(
                 while (stmt.step()) {
                     if ((scanned and 255) == 0 && job?.isActive == false) break
                     scanned++
-                    onMatch(
-                        EpgProgramEntity(
-                            id = stmt.getLong(0),
-                            sourceId = stmt.getText(1),
-                            tvgIdLower = stmt.getText(2),
-                            startEpochSec = stmt.getLong(3),
-                            endEpochSec = stmt.getLong(4),
-                            title = stmt.getText(5),
-                            subtitle = stmt.getText(6),
-                            description = stmt.getText(7),
-                            category = stmt.getText(8),
-                            isLive = stmt.getLong(9) != 0L,
-                            isNew = stmt.getLong(10) != 0L,
-                            iconUrl = stmt.getText(11),
-                            normBlob = stmt.getText(12),
-                            isSpecificMatchup = stmt.getLong(13) != 0L,
-                            feedKey = stmt.getLong(14),
-                            catchupId = stmt.getText(15),
-                            contentRating = stmt.getText(16),
-                            isPreviouslyShown = stmt.getLong(17) != 0L,
-                            isPremiere = stmt.getLong(18) != 0L,
-                            originalAirDate = stmt.getText(19),
-                        ),
-                    )
+                    onMatch(stmt.readProgram())
                 }
             }
         }
@@ -847,6 +847,41 @@ suspend fun <R> DialbirdDatabase.runWithDeferredFtsRebuild(
     }
 }
 
+/** Stages the [rows] of one feed that the guide of [liveSourceId] does not hold yet, and notes the others in [unchanged]. */
+suspend fun DialbirdDatabase.stageAgainstLive(
+    liveSourceId: String,
+    stagingSourceId: String,
+    rows: List<EpgProgramEntity>,
+    unchanged: UnchangedRows,
+    feedKey: Long = 0L,
+) {
+    // Three variables a row, below the 999 that older Android releases allow.
+    for (chunk in rows.chunked(300)) {
+        val sql = "SELECT $PROGRAM_COLUMNS FROM epg_programs INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec " +
+            "WHERE (tvgIdLower, startEpochSec, endEpochSec) IN (VALUES " + List(chunk.size) { "(?,?,?)" }.joinToString(",") +
+            ") AND sourceId = ?"
+        val liveIds = HashMap<EpgProgramEntity, Long>()
+        useReaderConnection { connection ->
+            connection.usePrepared(sql) { statement ->
+                var index = 1
+                for (row in chunk) {
+                    statement.bindText(index++, row.tvgIdLower)
+                    statement.bindLong(index++, row.startEpochSec)
+                    statement.bindLong(index++, row.endEpochSec)
+                }
+                statement.bindText(index, liveSourceId)
+                while (statement.step()) statement.readProgram().let { liveIds[it.copy(id = 0L, normBlob = "")] = it.id }
+            }
+        }
+        val changed = chunk.filter { row ->
+            val liveId = liveIds[row.copy(sourceId = liveSourceId, feedKey = feedKey)]
+            if (liveId != null) unchanged.add(liveId, row.startEpochSec, row.endEpochSec)
+            liveId == null
+        }
+        if (changed.isNotEmpty()) epgProgramDao().insertStagingBatch(changed.map { it.toStaging(stagingSourceId, feedKey) })
+    }
+}
+
 // Above this share, rebuilding the index in one go was faster than updating it row by row.
 private const val FTS_TRIGGER_MAX_PERCENT = 15L
 
@@ -857,6 +892,7 @@ private const val FTS_TRIGGER_MAX_PERCENT = 15L
 suspend fun DialbirdDatabase.commitStagedGuide(
     stagingSourceId: String,
     liveSourceId: String,
+    unchanged: Map<Long, UnchangedRows>,
     winStart: Long = Long.MAX_VALUE,
     untouchedFeedKeys: List<Long> = emptyList(),
     commit: suspend () -> Unit,
@@ -866,8 +902,9 @@ suspend fun DialbirdDatabase.commitStagedGuide(
     runWithScopedEpgFtsRefresh(
         sourceId = liveSourceId,
         changedRows = {
-            if (dao.countLostReferences(stagingSourceId, liveSourceId) > 0) throw IOException("The guide changed during its refresh")
-            dao.countStagedChanges(stagingSourceId, liveSourceId, winStart, untouchedFeedKeys)
+            val minStart = unchanged.values.minOfOrNull { it.minStart } ?: Long.MAX_VALUE
+            dao.countRowsInCommit(stagingSourceId, liveSourceId, minStart, winStart, untouchedFeedKeys) -
+                unchanged.values.sumOf { it.count }
         },
         block = commit,
     )
