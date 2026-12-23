@@ -86,6 +86,7 @@ import com.dialbird.app.player.LiveBufferProfile
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.MultiViewBudget
 import com.dialbird.app.player.MultiViewBudgetPolicy
+import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.player.PlaybackRecoveryPolicy
@@ -724,7 +725,7 @@ class DialbirdStore(
             isDecoderFailure = sp.isDecoderFailure,
         )
         val effDecMode = (sp.videoDecoderOverride ?: st.videoDecoderMode).name
-        return storePlatform.formatRedactedPlaybackDiagnostics(
+        return PlaybackDiagnosticsClipboardFormatter.formatRedactedSummary(
             appVersion = storePlatform.appVersionName(),
             category = category,
             errorCode = sp.errorCode,
@@ -734,6 +735,7 @@ class DialbirdStore(
             fallbackDecoderMode = effDecMode,
             audioOutputMode = st.audioOutputMode.name,
             loudnessMode = st.broadcastLoudnessMode.name,
+            redactor = storePlatform::redactDiagnosticText,
         )
     }
 

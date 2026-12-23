@@ -7,6 +7,7 @@ import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.i18n.ComposeResourceStrings
 import com.dialbird.app.i18n.DesktopAppLocale
+import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.PlaybackFailureCategory
 import com.dialbird.app.ui.PlatformSystemInfo
@@ -104,7 +105,7 @@ class V343DesktopI18nDiagnosticsTest {
             assertFalse(redacted, redacted.contains(pctPassword))
             assertTrue(redacted, redacted.contains("***") || redacted.contains("[redacted]"))
 
-            val details = host.formatRedactedPlaybackDiagnostics(
+            val details = PlaybackDiagnosticsClipboardFormatter.formatRedactedSummary(
                 appVersion = "3.4.3",
                 category = PlaybackFailureCategory.AUTH,
                 errorCode = PlaybackErrorCode.NONE,
@@ -114,6 +115,7 @@ class V343DesktopI18nDiagnosticsTest {
                 fallbackDecoderMode = "auto",
                 audioOutputMode = "auto",
                 loudnessMode = "off",
+                redactor = host::redactDiagnosticText,
             )
             assertFalse(details, details.contains(password))
             assertFalse(details, details.contains(pctPassword))

@@ -36,9 +36,6 @@ import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
-import com.dialbird.app.player.PlaybackErrorCode
-import com.dialbird.app.player.PlaybackFailureCategory
-import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.VerifiedStreamStats
 import com.dialbird.app.player.VerifiedStreamStatsFormatter
 import com.dialbird.app.player.VerifiedStreamStatsStore
@@ -354,30 +351,6 @@ class WindowsStorePlatformHost(
      */
     override fun redactDiagnosticText(raw: String): String =
         redactFeedbackText(defaults.redactDiagnosticText(raw))
-
-    // Explicit override: the `by defaults` delegate would otherwise bind its own (secret-less) redactor.
-    override fun formatRedactedPlaybackDiagnostics(
-        appVersion: String,
-        category: PlaybackFailureCategory,
-        errorCode: PlaybackErrorCode,
-        httpStatusCode: Int?,
-        errorSummary: String?,
-        diag: StreamDiagnosticsSnapshot?,
-        fallbackDecoderMode: String,
-        audioOutputMode: String,
-        loudnessMode: String,
-    ): String = PlaybackDiagnosticsClipboardFormatter.formatRedactedSummary(
-        appVersion = appVersion,
-        category = category,
-        errorCode = errorCode,
-        httpStatusCode = httpStatusCode,
-        errorSummary = errorSummary,
-        diag = diag,
-        fallbackDecoderMode = fallbackDecoderMode,
-        audioOutputMode = audioOutputMode,
-        loudnessMode = loudnessMode,
-        redactor = ::redactDiagnosticText,
-    )
 
     override fun deviceCapabilities(): DeviceCapabilitySnapshot = DeviceCapabilitySnapshot(
         videoCodecs = setOf("h264", "hevc", "vp9", "vp8", "av1", "mpeg2video"),
