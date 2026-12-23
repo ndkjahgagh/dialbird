@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="reminder_exact_title">Os lembretes podem atrasar</string>
+    <string name="reminder_exact_body">O Android não está permitindo que o Dialbird use alarmes exatos, então um lembrete pode chegar vários minutos atrasado. Permita alarmes e lembretes para recebê-los na hora.</string>
+</resources>

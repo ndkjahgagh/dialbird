@@ -2340,11 +2340,21 @@ struct PlayerSideGuide: View {
     @Environment(\.dialbirdTheme) private var theme
     @Binding var isPresented: Bool
 
+    /// Counts body evaluations in debug builds, so a test can show that position updates do not cause any.
+    @MainActor static var bodyEvaluations = 0
+
+    @MainActor private static func noteBodyEvaluation() {
+        #if DEBUG
+        bodyEvaluations += 1
+        #endif
+    }
+
     static func currentProgram(_ programs: [EpgProgramEntity]?, nowSec: Int64) -> EpgProgramEntity? {
         programs?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
     }
 
     var body: some View {
+        let _ = Self.noteBodyEvaluation()
         let st = model.uiState
         VStack(alignment: .leading, spacing: 10) {
             HStack {

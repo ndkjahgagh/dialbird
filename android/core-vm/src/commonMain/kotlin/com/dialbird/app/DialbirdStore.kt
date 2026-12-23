@@ -1374,6 +1374,19 @@ class DialbirdStore(
         if (!uiStateHolder.value.enabledModules.effectiveDvr) return
         dvr.updateAutoDvrRule(id, label, ruleType, matchQuery, channelId, prePad, postPad)
     }
+    fun saveRecurringRule(
+        id: String?,
+        label: String,
+        channelId: String,
+        recurrenceRules: List<String>,
+        startMinutes: Int,
+        durationMinutes: Int,
+        prePad: Int,
+        postPad: Int,
+    ) {
+        if (!uiStateHolder.value.enabledModules.effectiveDvr) return
+        dvr.saveRecurringRule(id, label, channelId, recurrenceRules, startMinutes, durationMinutes, prePad, postPad)
+    }
     fun addMyTeamsAutoDvrRules() {
         if (!uiStateHolder.value.enabledModules.effectiveDvr) return
         dvr.addMyTeamsAutoDvrRules()

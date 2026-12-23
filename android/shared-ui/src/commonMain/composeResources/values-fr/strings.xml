@@ -3,94 +3,117 @@
     <!-- Core Plurals -->
     <plurals name="channels">
         <item quantity="one">%1$d chaîne</item>
+        <item quantity="many">%1$d de chaînes</item>
         <item quantity="other">%1$d chaînes</item>
     </plurals>
     <plurals name="sources">
         <item quantity="one">%1$d source</item>
+        <item quantity="many">%1$d de sources</item>
         <item quantity="other">%1$d sources</item>
     </plurals>
     <plurals name="epg_programs">
         <item quantity="one">%1$d programme EPG</item>
+        <item quantity="many">%1$d de programmes EPG</item>
         <item quantity="other">%1$d programmes EPG</item>
     </plurals>
     <plurals name="favorites">
         <item quantity="one">%1$d favori</item>
+        <item quantity="many">%1$d de favoris</item>
         <item quantity="other">%1$d favoris</item>
     </plurals>
     <plurals name="team_records">
         <item quantity="one">%1$d fiche d'équipe</item>
+        <item quantity="many">%1$d de fiches d'équipe</item>
         <item quantity="other">%1$d fiches d'équipe</item>
     </plurals>
     <plurals name="common_synced_channels">
         <item quantity="one">%1$d chaîne synchronisée</item>
+        <item quantity="many">%1$d de chaînes synchronisées</item>
         <item quantity="other">%1$d chaînes synchronisées</item>
     </plurals>
     <plurals name="common_synced_live_channels">
         <item quantity="one">%1$d chaîne en direct synchronisée</item>
+        <item quantity="many">%1$d de chaînes en direct synchronisées</item>
         <item quantity="other">%1$d chaînes en direct synchronisées</item>
     </plurals>
     <plurals name="source_max_streams">
         <item quantity="one">%1$d flux</item>
+        <item quantity="many">%1$d de flux</item>
         <item quantity="other">%1$d flux</item>
     </plurals>
     <plurals name="source_replay_count">
         <item quantity="one">%1$d rediffusion</item>
+        <item quantity="many">%1$d de rediffusions</item>
         <item quantity="other">%1$d rediffusions</item>
     </plurals>
     <plurals name="source_read_entries_none_shown">
         <item quantity="one">%1$d entrée en direct lue. Aucune n'a pu être affichée.</item>
+        <item quantity="many">%1$d d'entrées en direct lues. Aucune n'a pu être affichée.</item>
         <item quantity="other">%1$d entrées en direct lues. Aucune n'a pu être affichée.</item>
     </plurals>
     <plurals name="source_insecure_live_entries">
         <item quantity="one">La lecture exige HTTPS pour %1$d adresse de chaîne avec identifiants. Demandez des URL de flux sécurisées à votre fournisseur.</item>
+        <item quantity="many">La lecture exige HTTPS pour %1$d adresses de chaîne avec identifiants. Demandez des URL de flux sécurisées à votre fournisseur.</item>
         <item quantity="other">La lecture exige HTTPS pour %1$d adresses de chaîne avec identifiants. Demandez des URL de flux sécurisées à votre fournisseur.</item>
     </plurals>
     <plurals name="onboarding_leagues_prompt">
         <item quantity="one">Choisissez les ligues affichées dans vos filtres d'événements (%1$d sélectionnée).</item>
+        <item quantity="many">Choisissez les ligues affichées dans vos filtres d'événements (%1$d sélectionnées).</item>
         <item quantity="other">Choisissez les ligues affichées dans vos filtres d'événements (%1$d sélectionnées).</item>
     </plurals>
     <plurals name="onboarding_teams_prompt">
         <item quantity="one">Suivez des équipes pour voir leurs calendriers et diffusions. %1$d sélectionnée.</item>
+        <item quantity="many">Suivez des équipes pour voir leurs calendriers et diffusions. %1$d sélectionnées.</item>
         <item quantity="other">Suivez des équipes pour voir leurs calendriers et diffusions. %1$d sélectionnées.</item>
     </plurals>
     <plurals name="onboarding_source_channels">
         <item quantity="one">%1$s · %2$d ch.</item>
+        <item quantity="many">%1$s · %2$d de ch.</item>
         <item quantity="other">%1$s · %2$d ch.</item>
     </plurals>
     <plurals name="sports_upcoming_count">
         <item quantity="one">%1$d à venir</item>
+        <item quantity="many">%1$d à venir</item>
         <item quantity="other">%1$d à venir</item>
     </plurals>
     <plurals name="sports_team_games_count">
         <item quantity="one">%1$d match prévu / récent</item>
+        <item quantity="many">%1$d de matchs prévus / récents</item>
         <item quantity="other">%1$d matchs prévus / récents</item>
     </plurals>
     <plurals name="multiview_choose_up_to_channels">
         <item quantity="one">Choisissez jusqu'à %1$d chaîne pour cette disposition. La vignette sélectionnée contrôle le son.</item>
+        <item quantity="many">Choisissez jusqu'à %1$d de chaînes pour cette disposition. La vignette sélectionnée contrôle le son.</item>
         <item quantity="other">Choisissez jusqu'à %1$d chaînes pour cette disposition. La vignette sélectionnée contrôle le son.</item>
     </plurals>
     <plurals name="multiview_tiles_of_max">
         <item quantity="one">%1$d vignette sur %2$d</item>
+        <item quantity="many">%1$d de vignettes sur %2$d</item>
         <item quantity="other">%1$d vignettes sur %2$d</item>
     </plurals>
     <plurals name="multiview_save_current_layout">
         <item quantity="one">Enregistrer la disposition (%1$s · %2$d chaîne)</item>
+        <item quantity="many">Enregistrer la disposition (%1$s · %2$d de chaînes)</item>
         <item quantity="other">Enregistrer la disposition (%1$s · %2$d chaînes)</item>
     </plurals>
     <plurals name="multiview_limited_tiles_notice">
         <item quantity="one">Limité à %1$d vignette par les connexions du compte</item>
+        <item quantity="many">Limité à %1$d vignettes par les connexions du compte</item>
         <item quantity="other">Limité à %1$d vignettes par les connexions du compte</item>
     </plurals>
     <plurals name="multiview_layout_supports_tiles">
         <item quantity="one">Cette disposition prend en charge %1$d vignette</item>
+        <item quantity="many">Cette disposition prend en charge %1$d vignettes</item>
         <item quantity="other">Cette disposition prend en charge %1$d vignettes</item>
     </plurals>
     <plurals name="parental_try_again_seconds">
         <item quantity="one">Réessayez dans %1$d seconde.</item>
+        <item quantity="many">Réessayez dans %1$d secondes.</item>
         <item quantity="other">Réessayez dans %1$d secondes.</item>
     </plurals>
     <plurals name="settings_backup_restored_sanitized">
         <item quantity="one">%1$d source restaurée (sans identifiants — ressaisissez les identifiants dans Paramètres pour synchroniser).</item>
+        <item quantity="many">%1$d de sources restaurées (sans identifiants — ressaisissez les identifiants dans Paramètres pour synchroniser).</item>
         <item quantity="other">%1$d sources restaurées (sans identifiants — ressaisissez les identifiants dans Paramètres pour synchroniser).</item>
     </plurals>
 
@@ -1373,6 +1396,7 @@
     <string name="source_default_name_hdhomerun">Tuner HDHomeRun OTA</string>
     <plurals name="source_groups_badge_active">
         <item quantity="one">%1$d groupe</item>
+        <item quantity="many">%1$d de groupes</item>
         <item quantity="other">%1$d groupes</item>
     </plurals>
     <string name="source_groups_dialog_all_subtitle">Tous les groupes de chaînes seront importés.</string>
@@ -1456,14 +1480,17 @@
     <string name="player_buffer_badge">Tampon %1$s</string>
     <plurals name="recordings_nas_sync_merged_plural">
         <item quantity="one">%1$d enregistrement partagé synchronisé depuis le NAS.</item>
+        <item quantity="many">%1$d d'enregistrements partagés synchronisés depuis le NAS.</item>
         <item quantity="other">%1$d enregistrements partagés synchronisés depuis le NAS.</item>
     </plurals>
     <plurals name="source_groups_dialog_filtered_subtitle_plural">
         <item quantity="one">Importation de %1$d groupe sélectionné uniquement. Les groupes non sélectionnés sont ignorés avant la synchronisation.</item>
+        <item quantity="many">Importation de %1$d de groupes sélectionnés uniquement. Les groupes non sélectionnés sont ignorés avant la synchronisation.</item>
         <item quantity="other">Importation de %1$d groupes sélectionnés uniquement. Les groupes non sélectionnés sont ignorés avant la synchronisation.</item>
     </plurals>
     <plurals name="source_groups_filter_saved_plural">
         <item quantity="one">%1$d groupe sélectionné enregistré. Resynchronisation…</item>
+        <item quantity="many">%1$d de groupes sélectionnés enregistrés. Resynchronisation…</item>
         <item quantity="other">%1$d groupes sélectionnés enregistrés. Resynchronisation…</item>
     </plurals>
     <string name="settings_bg_sync_card_title">Actualisation en arrière-plan et cache de démarrage</string>
@@ -1700,6 +1727,7 @@
     <string name="jellyfin_err_playback_failed">Impossible de démarrer la lecture Jellyfin</string>
     <plurals name="jellyfin_artwork_load_failed">
         <item quantity="one">Impossible de charger la jaquette (%1$s · %2$d échec)</item>
+        <item quantity="many">Impossible de charger les jaquettes (%1$s · %2$d d'échecs)</item>
         <item quantity="other">Impossible de charger les jaquettes (%1$s · %2$d échecs)</item>
     </plurals>
     <string name="jellyfin_retry_artwork">Réessayer les jaquettes</string>
@@ -2232,42 +2260,52 @@
     <!-- Remediation Plurals & Localized Strings -->
     <plurals name="settings_mv_cap_tiles_plural">
         <item quantity="one">%1$d vignette</item>
+        <item quantity="many">%1$d de vignettes</item>
         <item quantity="other">%1$d vignettes</item>
     </plurals>
     <plurals name="settings_startup_cache_channels_plural">
         <item quantity="one">%1$d chaîne</item>
+        <item quantity="many">%1$d de chaînes</item>
         <item quantity="other">%1$d chaînes</item>
     </plurals>
     <plurals name="settings_startup_cache_epg_plural">
         <item quantity="one">%1$d guide EPG</item>
+        <item quantity="many">%1$d de guides EPG</item>
         <item quantity="other">%1$d guides EPG</item>
     </plurals>
     <plurals name="tv_clone_sas_verify_prompt_plural">
         <item quantity="one">Saisissez le code de sécurité affiché sur la TV source (au moins le %1$d premier caractère). Votre code PIN n'est envoyé que s'il correspond.</item>
+        <item quantity="many">Saisissez le code de sécurité affiché sur la TV source (au moins les %1$d premiers caractères). Votre code PIN n'est envoyé que s'il correspond.</item>
         <item quantity="other">Saisissez le code de sécurité affiché sur la TV source (au moins les %1$d premiers caractères). Votre code PIN n'est envoyé que s'il correspond.</item>
     </plurals>
     <plurals name="tv_clone_sas_err_short_plural">
         <item quantity="one">Saisissez au moins %1$d caractère du code de sécurité.</item>
+        <item quantity="many">Saisissez au moins %1$d de caractères du code de sécurité.</item>
         <item quantity="other">Saisissez au moins %1$d caractères du code de sécurité.</item>
     </plurals>
     <plurals name="source_dispatcharr_tuners_plural">
         <item quantity="one">%1$d tuner signalé</item>
+        <item quantity="many">%1$d de tuners signalés</item>
         <item quantity="other">%1$d tuners signalés</item>
     </plurals>
     <plurals name="source_dispatcharr_channels_plural">
         <item quantity="one">%1$d chaîne</item>
+        <item quantity="many">%1$d de chaînes</item>
         <item quantity="other">%1$d chaînes</item>
     </plurals>
     <plurals name="recordings_detail_failover_recovered_plural">
         <item quantity="one">Repris via un flux de secours (%1$d basculement)</item>
+        <item quantity="many">Repris via un flux de secours (%1$d de basculements)</item>
         <item quantity="other">Repris via un flux de secours (%1$d basculements)</item>
     </plurals>
     <plurals name="recordings_err_device_limit_plural">
         <item quantity="one">Jusqu'à %1$d enregistrement à la fois sur cet appareil.</item>
+        <item quantity="many">Jusqu'à %1$d d'enregistrements peuvent se chevaucher simultanément sur cet appareil.</item>
         <item quantity="other">Jusqu'à %1$d enregistrements peuvent se chevaucher simultanément sur cet appareil.</item>
     </plurals>
     <plurals name="recordings_badge_ad_breaks_plural">
         <item quantity="one">%1$d pub</item>
+        <item quantity="many">%1$d de pubs</item>
         <item quantity="other">%1$d pubs</item>
     </plurals>
     <string name="sports_espn_quarter_fmt">Q%1$s</string>

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recurring_type">重复时段</string>
+    <string name="recurring_days">星期</string>
+    <string name="recurring_every_day">每天</string>
+    <string name="recurring_weekdays">周一至周五</string>
+    <string name="recurring_start_title">开始时间</string>
+    <string name="recurring_end_title">结束时间</string>
+    <string name="recurring_next_day">%1$s（次日）</string>
+    <string name="recurring_zone_note">时间以此设备的时钟（%1$s）为准，并随夏令时调整。</string>
+    <string name="recurring_split_note">所选日期将保存为名称和时间相同的多条规则。</string>
+    <string name="recurring_err_channel">请选择要录制的频道。</string>
+    <string name="recurring_err_days">请至少选择一天。</string>
+    <string name="recurring_err_time">开始和结束时间不能相同，且每次录制最长 8 小时。</string>
+    <string name="recurring_err_overlap">此时段与同一频道的规则“%1$s”重叠。</string>
+    <string name="recurring_monthly">每月 %1$d 日</string>
+</resources>

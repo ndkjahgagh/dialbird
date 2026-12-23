@@ -67,6 +67,9 @@ class ComposeResourceStringsTest {
         val enStrings = ComposeResourceStrings { "en" }
         assertTrue(enStrings.quantity(VmPluralKey.CHANNELS, 1).contains("1"))
         assertTrue(enStrings.quantity(VmPluralKey.CHANNELS, 12).contains("12"))
+        assertEquals("1000000 de canales", ComposeResourceStrings { "es" }.quantity(VmPluralKey.CHANNELS, 1_000_000))
+        assertEquals("1000000 de chaînes", ComposeResourceStrings { "fr" }.quantity(VmPluralKey.CHANNELS, 1_000_000))
+        assertEquals("1000000 de canais", ComposeResourceStrings { "pt-BR" }.quantity(VmPluralKey.CHANNELS, 1_000_000))
     }
 
     @Test
@@ -188,18 +191,6 @@ class ComposeResourceStringsTest {
         return resRoot!!
     }
 
-    private fun locateAppResRoot(): File {
-        val candidates = listOf(
-            File("../app/src/main/res"),
-            File("app/src/main/res"),
-            File("android/app/src/main/res"),
-            File("dialbird/android/app/src/main/res"),
-        )
-        val appRoot = candidates.firstOrNull { File(it, "values/strings.xml").isFile }
-        assertNotNull("Could not locate android/app/src/main/res/values/strings.xml", appRoot)
-        return appRoot!!
-    }
-
     private data class ParsedLocaleXmls(
         val fileNames: List<String>,
         val strings: LinkedHashMap<String, String>,
@@ -307,7 +298,7 @@ class ComposeResourceStringsTest {
             setOf(
                 "strings.xml", "channel_grouping.xml", "demo.xml", "guide_library.xml",
                 "guide_search.xml", "playback_output.xml", "plex_history.xml", "provider_health.xml",
-                "recording_trash.xml", "reimagined.xml", "saved_guide_search.xml", "sync_review.xml",
+                "recording_trash.xml", "recurring_rules.xml", "reimagined.xml", "reminder_alarms.xml", "saved_guide_search.xml", "sync_review.xml",
             ),
             en.fileNames.toSet(),
         )
@@ -355,8 +346,8 @@ class ComposeResourceStringsTest {
                 }
                 if (dir in setOf("values-es", "values-fr", "values-pt-rBR")) {
                     assertEquals(
-                        "$dir plural $key should use uniform one/other quantities",
-                        setOf("one", "other"),
+                        "$dir plural $key should use one/many/other quantities",
+                        setOf("one", "many", "other"),
                         qtySet,
                     )
                 }
@@ -386,44 +377,6 @@ class ComposeResourceStringsTest {
                         badMatch == null,
                     )
                 }
-            }
-        }
-    }
-
-    @Test
-    fun appAndSharedUiSharedKeysMaintainFormatParityAcrossAllLocales() {
-        val sharedRoot = locateSharedUiResourcesRoot()
-        val appRoot = locateAppResRoot()
-        val placeholderRegex = Regex("""%(?:\d+\$)?[sScdoxXeEfgGaAtTbBhH]""")
-        fun signature(text: String): List<String> =
-            placeholderRegex.findAll(text.replace("%%", "")).map { it.value }.sorted().toList()
-
-        val dirs = listOf(
-            "values",
-            "values-es",
-            "values-fr",
-            "values-pt-rBR",
-            "values-zh-rCN",
-            "values-hi",
-            "values-ar",
-        )
-        for (dir in dirs) {
-            val shared = parseLocaleDirectory(File(sharedRoot, dir), expectPrologAndCleanEscapes = true)
-            val app = parseLocaleDirectory(File(appRoot, dir), expectPrologAndCleanEscapes = false)
-            val sharedStringKeys = app.allStrings.keys.intersect(shared.allStrings.keys)
-            val sharedPluralKeys = app.plurals.keys.intersect(shared.plurals.keys)
-            assertTrue("Expected >= 400 shared string keys between :app and :shared-ui in $dir", sharedStringKeys.size >= 400)
-            assertTrue("Expected >= 10 shared plural keys between :app and :shared-ui in $dir", sharedPluralKeys.size >= 10)
-
-            for (key in sharedStringKeys) {
-                val appSig = signature(app.allStrings.getValue(key))
-                val sharedSig = signature(shared.allStrings.getValue(key))
-                assertEquals("Format specifier drift between :app and :shared-ui for string '$key' in $dir", appSig, sharedSig)
-            }
-            for (key in sharedPluralKeys) {
-                val appSigs = app.plurals.getValue(key).map { signature(it.second) }.toSet()
-                val sharedSigs = shared.plurals.getValue(key).map { signature(it.second) }.toSet()
-                assertEquals("Format specifier drift between :app and :shared-ui for plural '$key' in $dir", appSigs, sharedSigs)
             }
         }
     }

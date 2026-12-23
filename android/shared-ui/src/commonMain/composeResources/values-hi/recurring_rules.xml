@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recurring_type">दोहराया जाने वाला समय</string>
+    <string name="recurring_days">दिन</string>
+    <string name="recurring_every_day">हर दिन</string>
+    <string name="recurring_weekdays">सोमवार से शुक्रवार</string>
+    <string name="recurring_start_title">शुरू होने का समय</string>
+    <string name="recurring_end_title">समाप्त होने का समय</string>
+    <string name="recurring_next_day">%1$s (अगले दिन)</string>
+    <string name="recurring_zone_note">समय इस डिवाइस की घड़ी (%1$s) के अनुसार चलता है, डेलाइट सेविंग के बदलाव सहित।</string>
+    <string name="recurring_split_note">ये दिन एक ही नाम और समय वाले अलग-अलग नियमों के रूप में सहेजे जाते हैं।</string>
+    <string name="recurring_err_channel">रिकॉर्ड करने के लिए एक चैनल चुनें।</string>
+    <string name="recurring_err_days">कम से कम एक दिन चुनें।</string>
+    <string name="recurring_err_time">शुरू और समाप्त होने का समय अलग होना चाहिए, और रिकॉर्डिंग अधिकतम 8 घंटे की हो सकती है।</string>
+    <string name="recurring_err_overlap">यह समय इसी चैनल के नियम “%1$s” से टकराता है।</string>
+    <string name="recurring_monthly">हर महीने की %1$d तारीख</string>
+</resources>

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recurring_type">Horaire récurrent</string>
+    <string name="recurring_days">Jours</string>
+    <string name="recurring_every_day">Tous les jours</string>
+    <string name="recurring_weekdays">Du lundi au vendredi</string>
+    <string name="recurring_start_title">Heure de début</string>
+    <string name="recurring_end_title">Heure de fin</string>
+    <string name="recurring_next_day">%1$s (le lendemain)</string>
+    <string name="recurring_zone_note">Les heures suivent l’horloge de cet appareil (%1$s), changements d’heure compris.</string>
+    <string name="recurring_split_note">Ces jours sont enregistrés comme des règles distinctes avec le même nom et le même horaire.</string>
+    <string name="recurring_err_channel">Choisissez une chaîne à enregistrer.</string>
+    <string name="recurring_err_days">Choisissez au moins un jour.</string>
+    <string name="recurring_err_time">Le début et la fin doivent être différents, et un enregistrement peut durer 8 heures au maximum.</string>
+    <string name="recurring_err_overlap">Cet horaire chevauche la règle « %1$s » sur la même chaîne.</string>
+    <string name="recurring_monthly">Chaque mois, le %1$d</string>
+</resources>

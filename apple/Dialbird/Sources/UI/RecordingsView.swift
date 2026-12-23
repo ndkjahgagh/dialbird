@@ -85,13 +85,21 @@ struct RecordingsView: View {
                     .tint(theme.accent)
                     .disabled(st.isMutationRestricted)
                 }
+                Button {
+                    guard !st.isMutationRestricted else { return }
+                    editingRule = AutoDvrRuleEditTarget(rule: nil)
+                } label: {
+                    Label(model.loc("recurring_add"), systemImage: "calendar.badge.plus")
+                }
+                .buttonStyle(.bordered)
+                .disabled(st.isMutationRestricted)
 
                 ForEach(st.autoDvrRules, id: \.id) { rule in
                     DialbirdSurfaceCard(padding: 12) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(rule.label).font(DialbirdTheme.font(14, weight: .semibold)).foregroundStyle(theme.textPrimary)
-                                Text("\(rule.ruleType) · -\(rule.prePaddingMinutes)m / +\(rule.postPaddingMinutes)m")
+                                Text(ruleSummary(rule, state: st))
                                     .font(DialbirdTheme.font(11))
                                     .foregroundStyle(theme.textMuted)
                             }
@@ -200,11 +208,28 @@ struct RecordingsView: View {
         .sheet(item: $editingRule) { target in
             EditAutoDvrRuleSheet(
                 rule: target.rule,
+                existingRules: st.autoDvrRules,
+                defaultPrePad: Int(st.dvrPrePaddingMin),
+                defaultPostPad: Int(st.dvrPostPaddingMin),
                 channels: ApplePlaybackState.shared.permittedChannels(store: model.store, state: st),
                 isRestricted: st.isMutationRestricted,
+                onSaveRecurring: { label, channelId, recurrenceRules, start, duration, prePad, postPad in
+                    model.store.saveRecurringRule(
+                        id: target.rule?.id,
+                        label: label,
+                        channelId: channelId,
+                        recurrenceRules: recurrenceRules,
+                        startMinutes: Int32(start),
+                        durationMinutes: Int32(duration),
+                        prePad: Int32(prePad),
+                        postPad: Int32(postPad)
+                    )
+                    editingRule = nil
+                },
                 onSave: { label, ruleType, matchQuery, channelId, prePad, postPad in
+                    guard let ruleId = target.rule?.id else { return }
                     model.store.updateAutoDvrRule(
-                        id: target.rule.id,
+                        id: ruleId,
                         label: label,
                         ruleType: ruleType,
                         matchQuery: matchQuery,
@@ -222,6 +247,20 @@ struct RecordingsView: View {
                 activeSavedPlayback = nil
             }
         }
+    }
+
+    private func ruleSummary(_ rule: AutoDvrRuleEntity, state st: MainUiState) -> String {
+        var parts = [model.loc(RecurringRuleFormat.typeKey(rule.ruleType))]
+        if RecurringRuleFormat.isRecurring(rule.ruleType) {
+            parts.append(RecurringRuleFormat.summary(
+                rule,
+                use24Hour: st.use24HourTime,
+                locale: model.activeLocale,
+                localize: { key, args in model.stringsBridge.string(forKey: key, args: args) }
+            ))
+        }
+        parts.append("-\(rule.prePaddingMinutes)m / +\(rule.postPaddingMinutes)m")
+        return parts.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     @ViewBuilder
@@ -1200,18 +1239,21 @@ private struct SavedRecordingPlayerSheet: View {
     }
 }
 
+/// Without a rule the sheet creates a repeating rule.
 private struct AutoDvrRuleEditTarget: Identifiable {
-    let rule: AutoDvrRuleEntity
-    var id: String { rule.id }
+    let rule: AutoDvrRuleEntity?
+    var id: String { rule?.id ?? "" }
 }
 
 private struct EditAutoDvrRuleSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
 
-    let rule: AutoDvrRuleEntity
+    let rule: AutoDvrRuleEntity?
+    let existingRules: [AutoDvrRuleEntity]
     let channels: [ChannelEntity]
     let isRestricted: Bool
+    let onSaveRecurring: (String, String, [String], Int, Int, Int, Int) -> Void
     let onSave: (String, String, String, String?, Int, Int) -> Void
     let onDismiss: () -> Void
 
@@ -1221,41 +1263,94 @@ private struct EditAutoDvrRuleSheet: View {
     @State private var selectedChannelId: String?
     @State private var prePad: Int
     @State private var postPad: Int
+    @State private var days: Set<Int>
+    @State private var startMinutes: Int
+    @State private var endMinutes: Int
 
     init(
-        rule: AutoDvrRuleEntity,
+        rule: AutoDvrRuleEntity?,
+        existingRules: [AutoDvrRuleEntity],
+        defaultPrePad: Int,
+        defaultPostPad: Int,
         channels: [ChannelEntity],
         isRestricted: Bool,
+        onSaveRecurring: @escaping (String, String, [String], Int, Int, Int, Int) -> Void,
         onSave: @escaping (String, String, String, String?, Int, Int) -> Void,
         onDismiss: @escaping () -> Void
     ) {
         self.rule = rule
+        self.existingRules = existingRules
+        self.onSaveRecurring = onSaveRecurring
         self.channels = channels
         self.isRestricted = isRestricted
         self.onSave = onSave
         self.onDismiss = onDismiss
-        _label = State(initialValue: rule.label)
-        _ruleType = State(initialValue: rule.ruleType.uppercased())
-        _matchQuery = State(initialValue: rule.matchQuery)
-        _selectedChannelId = State(initialValue: rule.channelId)
-        _prePad = State(initialValue: max(0, min(15, Int(rule.prePaddingMinutes))))
-        _postPad = State(initialValue: max(0, min(120, Int(rule.postPaddingMinutes))))
+        _label = State(initialValue: rule?.label ?? "")
+        _ruleType = State(initialValue: rule?.ruleType.uppercased() ?? "RECURRING")
+        _matchQuery = State(initialValue: rule?.matchQuery ?? "")
+        _selectedChannelId = State(initialValue: rule?.channelId)
+        _prePad = State(initialValue: max(0, min(15, rule.map { Int($0.prePaddingMinutes) } ?? defaultPrePad)))
+        _postPad = State(initialValue: max(0, min(120, rule.map { Int($0.postPaddingMinutes) } ?? defaultPostPad)))
+        let schedule = RecurringSchedule.shared
+        let stored = rule.flatMap { RecurringRuleFormat.isRecurring($0.ruleType) ? $0 : nil }
+        let start = stored.map { $0.recurrenceStartMinutes }.flatMap { (0..<1440).contains($0) ? $0 : nil }
+            ?? schedule.DEFAULT_START_MINUTES
+        let duration = stored.map { $0.recurrenceDurationMinutes }
+            .flatMap { schedule.isValidDuration(durationMinutes: $0) ? $0 : nil } ?? schedule.DEFAULT_DURATION_MINUTES
+        _days = State(initialValue: stored.map { RecurringRuleFormat.days($0.recurrenceRule) } ?? [])
+        _startMinutes = State(initialValue: Int(start))
+        _endMinutes = State(initialValue: Int(schedule.endMinutes(startMinutes: start, durationMinutes: duration)))
+    }
+
+    private var monthlyDay: Int {
+        guard let rule, RecurringRuleFormat.isRecurring(rule.ruleType) else { return 0 }
+        return Int(RecurringSchedule.shared.dayOfMonth(recurrenceRule: rule.recurrenceRule))
+    }
+
+    private var recurringProblem: RecurringRuleFormat.Problem? {
+        RecurringRuleFormat.problem(
+            channelId: selectedChannelId,
+            days: days,
+            monthlyDay: monthlyDay,
+            start: startMinutes,
+            end: endMinutes,
+            existingRules: existingRules,
+            excludingRuleId: rule?.id
+        )
+    }
+
+    private func saveRecurring() {
+        guard !isRestricted, recurringProblem == nil, let channelId = selectedChannelId else { return }
+        let schedule = RecurringSchedule.shared
+        onSaveRecurring(
+            label.trimmingCharacters(in: .whitespacesAndNewlines),
+            channelId,
+            days.isEmpty
+                ? ["MONTHLY:\(monthlyDay)"]
+                : schedule.rulesForDays(days: RecurringRuleFormat.kotlinDays(days), preferred: rule?.recurrenceRule ?? ""),
+            startMinutes,
+            Int(schedule.durationBetween(startMinutes: Int32(startMinutes), endMinutes: Int32(endMinutes))),
+            prePad,
+            postPad
+        )
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    Picker(model.loc("recordings_auto_dvr_type_label"), selection: $ruleType) {
-                        Text(model.loc("recordings_auto_dvr_type_team")).tag("TEAM")
-                        Text(model.loc("recordings_auto_dvr_type_keyword")).tag("KEYWORD")
-                        Text(model.loc("recordings_auto_dvr_type_channel_show")).tag("CHANNEL_SHOW")
-                        if rule.ruleType.uppercased() == "RECURRING" {
-                            Text(model.loc("recordings_status_scheduled")).tag("RECURRING")
+                    if rule != nil {
+                        Picker(model.loc("recordings_auto_dvr_type_label"), selection: $ruleType) {
+                            Text(model.loc("recordings_auto_dvr_type_team")).tag("TEAM")
+                            Text(model.loc("recordings_auto_dvr_type_keyword")).tag("KEYWORD")
+                            Text(model.loc("recordings_auto_dvr_type_channel_show")).tag("CHANNEL_SHOW")
+                            Text(model.loc("recurring_type")).tag("RECURRING")
                         }
                     }
                     TextField(model.loc("recordings_auto_dvr_label_field"), text: $label)
-                    TextField(model.loc("recordings_auto_dvr_query_keyword"), text: $matchQuery)
+                    if ruleType != "RECURRING" {
+                        TextField(model.loc("recordings_auto_dvr_query_keyword"), text: $matchQuery)
+                    }
                 }
 
                 if ruleType == "CHANNEL_SHOW" || ruleType == "RECURRING" {
@@ -1265,6 +1360,16 @@ private struct EditAutoDvrRuleSheet: View {
                             set: { selectedChannelId = $0.isEmpty ? nil : $0 }
                         ))
                     }
+                }
+
+                if ruleType == "RECURRING" {
+                    RecurringScheduleSection(
+                        days: $days,
+                        monthlyDay: monthlyDay,
+                        start: $startMinutes,
+                        end: $endMinutes,
+                        problem: recurringProblem
+                    )
                 }
 
                 Section {
@@ -1299,30 +1404,35 @@ private struct EditAutoDvrRuleSheet: View {
                     #endif
                 }
             }
-            .navigationTitle(model.loc("recordings_auto_dvr_edit_title"))
+            .navigationTitle(model.loc(rule == nil ? "recurring_add" : "recordings_auto_dvr_edit_title"))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_cancel"), action: onDismiss)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(model.loc("common_save")) {
+                        if ruleType == "RECURRING" {
+                            saveRecurring()
+                            return
+                        }
                         let cleanQuery = matchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !isRestricted, !cleanQuery.isEmpty else { return }
-                        let requiresChannel = ruleType == "CHANNEL_SHOW" || ruleType == "RECURRING"
+                        let requiresChannel = ruleType == "CHANNEL_SHOW"
                         if requiresChannel, (selectedChannelId ?? "").isEmpty { return }
                         onSave(
                             label.trimmingCharacters(in: .whitespacesAndNewlines),
                             ruleType,
                             cleanQuery,
-                            requiresChannel ? selectedChannelId : (ruleType == rule.ruleType.uppercased() ? rule.channelId : nil),
+                            requiresChannel ? selectedChannelId : (ruleType == rule?.ruleType.uppercased() ? rule?.channelId : nil),
                             prePad,
                             postPad
                         )
                     }
                     .disabled(
-                        isRestricted ||
-                            matchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                            ((ruleType == "CHANNEL_SHOW" || ruleType == "RECURRING") && (selectedChannelId ?? "").isEmpty)
+                        isRestricted || (ruleType == "RECURRING"
+                            ? recurringProblem != nil
+                            : matchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                                (ruleType == "CHANNEL_SHOW" && (selectedChannelId ?? "").isEmpty))
                     )
                 }
             }

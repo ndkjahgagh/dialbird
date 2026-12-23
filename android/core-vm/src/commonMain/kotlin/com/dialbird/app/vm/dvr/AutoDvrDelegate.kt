@@ -7,9 +7,11 @@ import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.recording.AutoDvrRuleEvaluator
 import com.dialbird.app.recording.AutoDvrRuleTypes
+import com.dialbird.app.recording.Recording
 import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlin.math.abs
@@ -41,6 +43,8 @@ internal class AutoDvrDelegate(
         val cleanQuery = matchQuery.trim().take(120)
         if (cleanQuery.isEmpty()) return
         val normalizedType = AutoDvrRuleTypes.normalize(ruleType)
+        // A repeating rule needs a schedule, see [saveRecurringRule].
+        if (normalizedType == AutoDvrRuleTypes.RECURRING) return
         val cleanChannelId = channelId?.trim()?.takeIf { it.isNotEmpty() }
         if (normalizedType == AutoDvrRuleTypes.CHANNEL_SHOW && cleanChannelId == null) return
         if (ctx.ui.value.autoDvrRules.size >= ConfigBackupCodec.MAX_AUTO_DVR_RULES) {
@@ -103,8 +107,10 @@ internal class AutoDvrDelegate(
         val clampedPre = DvrPaddingPolicy.clampPre(prePad)
         val clampedPost = DvrPaddingPolicy.clampPost(postPad)
         ctx.launchDvr(ctx.ioDispatcher) {
+            var previous: AutoDvrRuleEntity? = null
             val updated = ctx.configMutex.withLock {
                 if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@launchDvr
+                previous = ctx.db.autoDvrRuleDao().getAll().firstOrNull { it.id == cleanId }
                 ctx.db.autoDvrRuleDao().updateRule(
                     id = cleanId,
                     label = cleanLabel,
@@ -116,8 +122,133 @@ internal class AutoDvrDelegate(
                 )
             }
             if (updated > 0) {
+                previous?.let { old ->
+                    val edited = ctx.db.autoDvrRuleDao().getAll().firstOrNull { it.id == cleanId }
+                    if (edited != old) releaseBookingsOf(old, edited)
+                }
                 evaluateAutoDvrRules()
             }
+        }
+    }
+
+    /**
+     * Creates or edits a repeating rule. [recurrenceRules] comes from [RecurringSchedule.rulesForDays]; the
+     * first entry goes to the rule [id] when editing and every other entry becomes a rule of its own.
+     */
+    fun saveRecurringRule(
+        id: String?,
+        label: String,
+        channelId: String,
+        recurrenceRules: List<String>,
+        startMinutes: Int,
+        durationMinutes: Int,
+        prePad: Int,
+        postPad: Int,
+    ) {
+        if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+            ctx.host.openSettings()
+            return
+        }
+        val cleanChannelId = channelId.trim()
+        val recurrences = recurrenceRules.map { it.trim().uppercase() }.distinct()
+        if (cleanChannelId.isEmpty() || recurrences.isEmpty() || !recurrences.all(RecurringSchedule::isValidRecurrence)) return
+        if (startMinutes !in 0..1439 || !RecurringSchedule.isValidDuration(durationMinutes)) return
+        val editedId = id?.trim()?.takeIf { it.isNotEmpty() }
+        ctx.launchDvr(ctx.ioDispatcher) {
+            var previous: AutoDvrRuleEntity? = null
+            var current: AutoDvrRuleEntity? = null
+            val saved = ctx.configMutex.withLock {
+                if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@launchDvr
+                ctx.db.runInWriteTransaction {
+                    val dao = ctx.db.autoDvrRuleDao()
+                    val existing = dao.getAll()
+                    val edited = editedId?.let { target -> existing.firstOrNull { it.id == target } }
+                    // Deleted while the editor was open.
+                    if (editedId != null && edited == null) return@runInWriteTransaction null
+                    val added = recurrences.size - if (edited != null) 1 else 0
+                    if (added > 0 && existing.size + added > ConfigBackupCodec.MAX_AUTO_DVR_RULES) return@runInWriteTransaction false
+                    val name = label.trim().take(80).ifBlank {
+                        ctx.db.channelDao().getById(cleanChannelId)?.title?.trim()?.take(80).orEmpty()
+                    }.ifBlank { cleanChannelId.take(80) }
+                    val base = AutoDvrRuleEntity(
+                        id = "",
+                        label = name,
+                        ruleType = AutoDvrRuleTypes.RECURRING,
+                        // Older versions refuse a backup that has a rule without search text.
+                        matchQuery = name,
+                        channelId = cleanChannelId,
+                        prePaddingMinutes = DvrPaddingPolicy.clampPre(prePad),
+                        postPaddingMinutes = DvrPaddingPolicy.clampPost(postPad),
+                        enabled = edited?.enabled ?: true,
+                        createdAtEpochMs = ctx.nowMs(),
+                        recurrenceStartMinutes = startMinutes,
+                        recurrenceDurationMinutes = durationMinutes,
+                    )
+                    val rows = recurrences.mapIndexed { index, recurrence ->
+                        if (index == 0 && edited != null) {
+                            base.copy(
+                                id = edited.id,
+                                createdAtEpochMs = edited.createdAtEpochMs,
+                                newOnly = edited.newOnly,
+                                recurrenceRule = recurrence,
+                            )
+                        } else {
+                            base.copy(
+                                id = "autodvr_${PlatformCrypto.generateUuid().take(8)}",
+                                recurrenceRule = recurrence,
+                            )
+                        }
+                    }
+                    if (edited != null && rows.first() != edited) {
+                        previous = edited
+                        current = rows.first()
+                    }
+                    dao.upsertAll(rows)
+                    true
+                }
+            }
+            when (saved) {
+                null -> return@launchDvr
+                false -> ctx.showToast(ctx.str(VmStringKey.ERR_LIMIT_AUTODVR_RULES, ConfigBackupCodec.MAX_AUTO_DVR_RULES))
+                true -> {
+                    previous?.let { releaseBookingsOf(it, current) }
+                    evaluateAutoDvrRules()
+                }
+            }
+        }
+    }
+
+    /**
+     * Removes the upcoming recordings that repeating rule [old] booked, so that the [edited] rule can book its
+     * own: a booking left at the old time would count as a duplicate wherever the two times overlap.
+     *
+     * Disabling a rule keeps its bookings, and a disabled rule books nothing again. So while it is disabled,
+     * only a new time or channel removes them; after a rename they take the new name, which finds them later.
+     */
+    private suspend fun releaseBookingsOf(old: AutoDvrRuleEntity, edited: AutoDvrRuleEntity?) {
+        if (AutoDvrRuleTypes.normalize(old.ruleType) != AutoDvrRuleTypes.RECURRING) return
+        // An evaluation that already read the old rule would book it again.
+        autoDvrEvalJob?.cancelAndJoin()
+        val starts = AutoDvrRuleEvaluator
+            .expandRecurringOccurrencesUtc(old, ctx.nowMs() / 1000L, horizonDays = 8, maxOccurrences = 16)
+            .mapTo(HashSet()) { it.first * 1000L }
+        val oldTitle = old.label.ifBlank { old.matchQuery }
+        val keep = edited != null && !edited.enabled && edited.ruleType == old.ruleType &&
+            edited.channelId == old.channelId && edited.recurrenceRule == old.recurrenceRule &&
+            edited.recurrenceStartMinutes == old.recurrenceStartMinutes &&
+            edited.recurrenceDurationMinutes == old.recurrenceDurationMinutes
+        for (booking in ctx.db.recordingDao().getAll()) {
+            if (booking.status != Recording.SCHEDULED || booking.channelId != old.channelId) continue
+            if (booking.title != oldTitle.ifBlank { booking.channelTitle }) continue
+            if (booking.startMs + booking.prePaddingMinutes * 60_000L !in starts) continue
+            if (keep) {
+                val title = edited.label.ifBlank { edited.matchQuery }.ifBlank { booking.channelTitle }
+                if (title != booking.title) ctx.db.recordingDao().updateScheduledTitle(booking.id, title)
+                continue
+            }
+            ctx.platform.removeRecording(booking, forceRemoveRowOnly = false)
+            // The dismissed marker is for recordings the user removes; here it would block the new booking.
+            ctx.db.recordingDao().deleteDismissedAtSlot(booking.channelId, booking.startMs)
         }
     }
 
@@ -189,7 +320,21 @@ internal class AutoDvrDelegate(
         if (id.isBlank()) return
         ctx.launchDvr(ctx.ioDispatcher) {
             if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@launchDvr
-            ctx.db.autoDvrRuleDao().setEnabled(id, enabled)
+            val overlapping = ctx.configMutex.withLock {
+                if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@launchDvr
+                ctx.db.runInWriteTransaction {
+                    val dao = ctx.db.autoDvrRuleDao()
+                    val rules = if (enabled) dao.getAll() else emptyList()
+                    val conflict = rules.firstOrNull { it.id == id && !it.enabled }
+                        ?.let { RecurringSchedule.overlapWhenEnabled(rules, it) }
+                    if (conflict == null) dao.setEnabled(id, enabled)
+                    conflict
+                }
+            }
+            if (overlapping != null) {
+                ctx.showToast(ctx.str(VmStringKey.RECURRING_ERR_OVERLAP, overlapping.label))
+                return@launchDvr
+            }
             if (enabled) {
                 evaluateAutoDvrRules()
             }

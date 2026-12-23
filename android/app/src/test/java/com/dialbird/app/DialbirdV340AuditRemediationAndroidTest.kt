@@ -776,8 +776,8 @@ class DialbirdV340AuditRemediationAndroidTest {
 
     @Test
     fun d59_romanceLocalesDefineValidManyQuantityOnAllAppPlurals() {
-        val resDir = File(com.dialbird.app.testing.DialbirdGlobalStateRule.resolveAppDir(), "src/main/res")
-        assertTrue("Could not locate app/src/main/res at ${resDir.path}", File(resDir, "values/strings.xml").isFile)
+        val resDir = com.dialbird.app.testing.DialbirdGlobalStateRule.resolveSharedStringsDir()
+        assertTrue("Could not locate the generated Android strings at ${resDir.path}", File(resDir, "values/strings.xml").isFile)
 
         val basePlurals = parsePluralsXml(File(resDir, "values/strings.xml"))
         assertTrue("Expected non-empty base plurals set", basePlurals.isNotEmpty())

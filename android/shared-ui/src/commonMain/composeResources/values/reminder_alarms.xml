@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="reminder_exact_title">Reminders may be late</string>
+    <string name="reminder_exact_body">Android is not letting Dialbird use exact alarms, so a reminder can arrive several minutes late. Allow alarms and reminders to get them on time.</string>
+</resources>

@@ -47,7 +47,9 @@ import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.DialbirdTimePickerDialog
 import com.dialbird.app.ui.theme.*
+import com.dialbird.app.vm.dvr.RecurringSchedule
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
@@ -57,6 +59,7 @@ private val AUTO_DVR_TYPE_OPTIONS = listOf(
     AutoDvrRuleTypes.TEAM to Res.string.recordings_auto_dvr_type_team,
     AutoDvrRuleTypes.KEYWORD to Res.string.recordings_auto_dvr_type_keyword,
     AutoDvrRuleTypes.CHANNEL_SHOW to Res.string.recordings_auto_dvr_type_channel_show,
+    AutoDvrRuleTypes.RECURRING to Res.string.recurring_type,
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -65,6 +68,8 @@ internal fun AutoDvrRulesCard(
     rules: List<AutoDvrRuleEntity>,
     channelsById: Map<String, ChannelEntity>,
     hasFavoriteTeams: Boolean,
+    use24HourTime: Boolean,
+    locale: Locale,
     addRuleFocusRequester: FocusRequester? = null,
     onAutoRecordMyTeams: () -> Unit,
     onAddRule: () -> Unit,
@@ -124,7 +129,7 @@ internal fun AutoDvrRulesCard(
                     val typeLabelRes = when (AutoDvrRuleTypes.normalize(rule.ruleType)) {
                         AutoDvrRuleTypes.TEAM -> Res.string.recordings_auto_dvr_type_team
                         AutoDvrRuleTypes.CHANNEL_SHOW -> Res.string.recordings_auto_dvr_type_channel_show
-                        AutoDvrRuleTypes.RECURRING -> Res.string.recordings_status_scheduled
+                        AutoDvrRuleTypes.RECURRING -> Res.string.recurring_type
                         else -> Res.string.recordings_auto_dvr_type_keyword
                     }
                     val channelTitle = rule.channelId?.let { channelsById[it]?.title }
@@ -132,7 +137,13 @@ internal fun AutoDvrRulesCard(
                         if (rule.prePaddingMinutes > 0) add(stringResource(Res.string.recordings_pre_pad_tag, rule.prePaddingMinutes))
                         if (rule.postPaddingMinutes > 0) add(stringResource(Res.string.recordings_overtime_pad_tag, rule.postPaddingMinutes))
                     }.joinToString(" / ")
+                    val scheduleText = if (AutoDvrRuleTypes.normalize(rule.ruleType) == AutoDvrRuleTypes.RECURRING) {
+                        recurringScheduleSummary(rule, use24HourTime, locale)
+                    } else {
+                        ""
+                    }
                     val metaText = buildList {
+                        if (scheduleText.isNotEmpty()) add(scheduleText)
                         if (!rule.matchQuery.equals(rule.label, ignoreCase = true)) add(rule.matchQuery)
                         if (!channelTitle.isNullOrBlank()) add(channelTitle)
                         if (padSummary.isNotEmpty()) add(padSummary)
@@ -327,6 +338,18 @@ internal fun AddAutoDvrRuleDialog(
     defaultPrePad: Int,
     defaultPostPad: Int,
     initialRule: AutoDvrRuleEntity? = null,
+    existingRules: List<AutoDvrRuleEntity> = emptyList(),
+    use24HourTime: Boolean = false,
+    locale: Locale = Locale.getDefault(),
+    onSaveRecurring: (
+        label: String,
+        channelId: String,
+        recurrenceRules: List<String>,
+        startMinutes: Int,
+        durationMinutes: Int,
+        prePad: Int,
+        postPad: Int,
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
     onSave: (label: String, ruleType: String, query: String, channelId: String?, prePad: Int, postPad: Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -356,11 +379,76 @@ internal fun AddAutoDvrRuleDialog(
     var channelSearch by remember(initialRule?.id) { mutableStateOf("") }
     var validationError by remember(initialRule?.id) { mutableStateOf<String?>(null) }
 
+    val initialRecurring = initialRule?.takeIf { AutoDvrRuleTypes.normalize(it.ruleType) == AutoDvrRuleTypes.RECURRING }
+    val monthlyDay = initialRecurring?.let { RecurringSchedule.dayOfMonth(it.recurrenceRule) } ?: 0
+    var recurringDays by remember(initialRule?.id) {
+        mutableStateOf(initialRecurring?.let { RecurringSchedule.daysOf(it.recurrenceRule) }.orEmpty())
+    }
+    var startMinutes by remember(initialRule?.id) {
+        mutableIntStateOf(
+            initialRecurring?.recurrenceStartMinutes?.takeIf { it in 0..1439 } ?: RecurringSchedule.DEFAULT_START_MINUTES,
+        )
+    }
+    var endMinutes by remember(initialRule?.id) {
+        val duration = initialRecurring?.recurrenceDurationMinutes?.takeIf(RecurringSchedule::isValidDuration)
+            ?: RecurringSchedule.DEFAULT_DURATION_MINUTES
+        mutableIntStateOf(RecurringSchedule.endMinutes(startMinutes, duration))
+    }
+    val startTimeFocus = remember { FocusRequester() }
+    val endTimeFocus = remember { FocusRequester() }
+    // The time field whose picker is open, and the control that has focus when the form is shown again.
+    var pickingTime by remember(initialRule?.id) { mutableStateOf<FocusRequester?>(null) }
+    var returnFocus by remember(initialRule?.id) { mutableStateOf<FocusRequester?>(null) }
+    val formScroll = rememberScrollState()
+
+    val errRecurringChannel = stringResource(Res.string.recurring_err_channel)
+    val errRecurringDays = stringResource(Res.string.recurring_err_days)
+    val errRecurringTime = stringResource(Res.string.recurring_err_time)
+    val overlappingRule = remember(existingRules, selectedChannelId, recurringDays, startMinutes, endMinutes, initialRule?.id) {
+        selectedChannelId?.let { channelId ->
+            RecurringSchedule.overlappingRule(
+                rules = existingRules,
+                channelId = channelId,
+                days = recurringDays,
+                startMinutes = startMinutes,
+                durationMinutes = RecurringSchedule.durationBetween(startMinutes, endMinutes),
+                excludeRuleId = initialRule?.id.orEmpty(),
+            )
+        }
+    }
+    val errRecurringOverlap = stringResource(Res.string.recurring_err_overlap, overlappingRule?.label.orEmpty())
     val errQuery = stringResource(Res.string.recordings_auto_dvr_err_query)
     val errChannel = stringResource(Res.string.recordings_auto_dvr_err_channel)
-    val firstTypeFocus = remember { FocusRequester() }
+    val typeFocus = remember { AUTO_DVR_TYPE_OPTIONS.map { FocusRequester() } }
+    val channelButtonFocus = remember { FocusRequester() }
     val channelSearchFocus = remember { FocusRequester() }
     val filteredChannels = rememberDebouncedFilteredChannels(channels = channels, query = channelSearch)
+
+    val openTimeField = pickingTime
+    if (openTimeField != null) {
+        val isStart = openTimeField === startTimeFocus
+        val shown = if (isStart) startMinutes else endMinutes
+        DialbirdTimePickerDialog(
+            initialHour = shown / 60,
+            initialMinute = shown % 60,
+            is24Hour = use24HourTime,
+            title = stringResource(if (isStart) Res.string.recurring_start_title else Res.string.recurring_end_title),
+            onTimeSelected = { hour, minute ->
+                val picked = hour * 60 + minute
+                if (isStart) {
+                    // Moving the start keeps the length; the end is a separate choice.
+                    endMinutes = RecurringSchedule.endMinutes(picked, RecurringSchedule.durationBetween(startMinutes, endMinutes))
+                    startMinutes = picked
+                } else {
+                    endMinutes = picked
+                }
+                validationError = null
+                pickingTime = null
+            },
+            onDismiss = { pickingTime = null },
+        )
+        return
+    }
 
     // UI-P0-10: Single AdaptiveDialogScaffold switching inline between form and channel picker (no nested dialog!).
     AdaptiveDialogScaffold(
@@ -373,7 +461,7 @@ internal fun AddAutoDvrRuleDialog(
         ),
         onDismissRequest = { if (pickingChannel) pickingChannel = false else onDismiss() },
         maxWidth = 560.dp,
-        initialFocusRequester = if (pickingChannel) channelSearchFocus else firstTypeFocus,
+        initialFocusRequester = if (pickingChannel) channelSearchFocus else returnFocus ?: typeFocus.first(),
         footer = if (pickingChannel) {
             {
                 FlowRow(
@@ -396,6 +484,33 @@ internal fun AddAutoDvrRuleDialog(
                         selected = true,
                         accentTint = DialbirdGold,
                     ) {
+                        if (ruleType == AutoDvrRuleTypes.RECURRING) {
+                            val channelId = selectedChannelId?.trim().orEmpty()
+                            val duration = RecurringSchedule.durationBetween(startMinutes, endMinutes)
+                            validationError = when {
+                                channelId.isEmpty() -> errRecurringChannel
+                                recurringDays.isEmpty() && monthlyDay == 0 -> errRecurringDays
+                                !RecurringSchedule.isValidDuration(duration) -> errRecurringTime
+                                overlappingRule != null -> errRecurringOverlap
+                                else -> null
+                            }
+                            if (validationError != null) return@DialbirdActionPill
+                            onSaveRecurring(
+                                label.trim(),
+                                channelId,
+                                if (recurringDays.isEmpty()) {
+                                    listOf("MONTHLY:$monthlyDay")
+                                } else {
+                                    RecurringSchedule.rulesForDays(recurringDays, initialRecurring?.recurrenceRule.orEmpty())
+                                },
+                                startMinutes,
+                                duration,
+                                prePad,
+                                postPad,
+                            )
+                            onDismiss()
+                            return@DialbirdActionPill
+                        }
                         val cleanQuery = matchQuery.trim()
                         if (cleanQuery.isEmpty()) {
                             validationError = errQuery
@@ -407,7 +522,6 @@ internal fun AddAutoDvrRuleDialog(
                                 selectedChannelTitle != null ||
                                     initialRule?.let { rule -> AutoDvrRuleTypes.normalize(rule.ruleType) } == ruleType
                             }
-                            ruleType == AutoDvrRuleTypes.RECURRING -> selectedChannelId
                             initialRule != null && ruleType == AutoDvrRuleTypes.normalize(initialRule.ruleType) -> initialRule.channelId
                             else -> null
                         }
@@ -452,7 +566,7 @@ internal fun AddAutoDvrRuleDialog(
             }
         } else {
             Column(
-                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxWidth().verticalScroll(formScroll),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -462,20 +576,16 @@ internal fun AddAutoDvrRuleDialog(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        val options = if (initialRule?.ruleType.equals(AutoDvrRuleTypes.RECURRING, ignoreCase = true)) {
-                            AUTO_DVR_TYPE_OPTIONS + (AutoDvrRuleTypes.RECURRING to Res.string.recordings_status_scheduled)
-                        } else {
-                            AUTO_DVR_TYPE_OPTIONS
-                        }
-                        options.forEachIndexed { idx, (typeKey, resId) ->
+                        AUTO_DVR_TYPE_OPTIONS.forEachIndexed { idx, (typeKey, resId) ->
                             DialbirdActionPill(
                                 label = stringResource(resId),
                                 selected = ruleType == typeKey,
                                 selectable = true,
                                 accentTint = DialbirdGold,
-                                focusRequester = if (idx == 0) firstTypeFocus else null,
+                                focusRequester = typeFocus[idx],
                             ) {
                                 ruleType = typeKey
+                                returnFocus = typeFocus[idx]
                                 validationError = null
                             }
                         }
@@ -487,17 +597,19 @@ internal fun AddAutoDvrRuleDialog(
                     AutoDvrRuleTypes.CHANNEL_SHOW -> Res.string.recordings_auto_dvr_query_show
                     else -> Res.string.recordings_auto_dvr_query_keyword
                 }
-                ClubhouseTextField(
-                    value = matchQuery,
-                    onValueChange = {
-                        matchQuery = it
-                        validationError = null
-                    },
-                    label = { Text(stringResource(queryLabelRes)) },
-                    singleLine = true,
-                    isError = validationError == errQuery,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (ruleType != AutoDvrRuleTypes.RECURRING) {
+                    ClubhouseTextField(
+                        value = matchQuery,
+                        onValueChange = {
+                            matchQuery = it
+                            validationError = null
+                        },
+                        label = { Text(stringResource(queryLabelRes)) },
+                        singleLine = true,
+                        isError = validationError == errQuery,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 ClubhouseTextField(
                     value = label,
                     onValueChange = { label = it },
@@ -520,11 +632,37 @@ internal fun AddAutoDvrRuleDialog(
                             label = stringResource(Res.string.recordings_choose_channel),
                             selected = selectedChannelTitle == null,
                             accentTint = DialbirdGold,
+                            focusRequester = channelButtonFocus,
                             enabled = channels.isNotEmpty(),
                         ) {
+                            returnFocus = channelButtonFocus
                             pickingChannel = true
                         }
                     }
+                }
+                if (ruleType == AutoDvrRuleTypes.RECURRING) {
+                    RecurringScheduleFields(
+                        days = recurringDays,
+                        monthlyDay = monthlyDay,
+                        startMinutes = startMinutes,
+                        endMinutes = endMinutes,
+                        use24Hour = use24HourTime,
+                        locale = locale,
+                        startFocusRequester = startTimeFocus,
+                        endFocusRequester = endTimeFocus,
+                        onDaysChange = {
+                            recurringDays = it
+                            validationError = null
+                        },
+                        onPickStart = {
+                            returnFocus = startTimeFocus
+                            pickingTime = startTimeFocus
+                        },
+                        onPickEnd = {
+                            returnFocus = endTimeFocus
+                            pickingTime = endTimeFocus
+                        },
+                    )
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {

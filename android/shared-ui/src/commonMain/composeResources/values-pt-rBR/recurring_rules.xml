@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recurring_type">Horário recorrente</string>
+    <string name="recurring_days">Dias</string>
+    <string name="recurring_every_day">Todos os dias</string>
+    <string name="recurring_weekdays">Segunda a sexta</string>
+    <string name="recurring_start_title">Horário de início</string>
+    <string name="recurring_end_title">Horário de término</string>
+    <string name="recurring_next_day">%1$s (dia seguinte)</string>
+    <string name="recurring_zone_note">Os horários seguem o relógio deste dispositivo (%1$s), incluindo mudanças de horário de verão.</string>
+    <string name="recurring_split_note">Esses dias são salvos como regras separadas com o mesmo nome e horário.</string>
+    <string name="recurring_err_channel">Escolha um canal para gravar.</string>
+    <string name="recurring_err_days">Escolha pelo menos um dia.</string>
+    <string name="recurring_err_time">O início e o término devem ser diferentes, e uma gravação pode durar no máximo 8 horas.</string>
+    <string name="recurring_err_overlap">Este horário se sobrepõe à regra “%1$s” no mesmo canal.</string>
+    <string name="recurring_monthly">Mensal, no dia %1$d</string>
+</resources>

@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 import UIKit
 import DialbirdCore
 @testable import Dialbird
@@ -289,6 +290,96 @@ final class AppleUiStateTests: XCTestCase {
         XCTAssertNil(PlayerSideGuide.currentProgram(nil, nowSec: 100))
     }
 
+    /// The host stands in for the player overlay: its body runs on every position update and contains the side guide.
+    @MainActor
+    func testSideGuideIsNotRebuiltByPositionUpdates() async throws {
+        let model = try XCTUnwrap(AppModel.running)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let position = SideGuidePosition()
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: SideGuideHost(position: position).environment(model))
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertGreaterThan(PlayerSideGuide.bodyEvaluations, 0)
+
+        let guideBefore = PlayerSideGuide.bodyEvaluations
+        let hostBefore = position.hostEvaluations
+        for step in 1...20 {
+            position.ms = step * 500
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertGreaterThanOrEqual(position.hostEvaluations - hostBefore, 15, "the host must follow the position")
+        // The running app can still publish a few state changes of its own.
+        XCTAssertLessThanOrEqual(PlayerSideGuide.bodyEvaluations - guideBefore, 5)
+    }
+
+    // MARK: - Repeating recording rules
+
+    func testRepeatingRuleSummaryNamesDaysAndMarksTheNextDay() {
+        let locale = Locale(identifier: "en_GB")
+        func summary(_ recurrence: String, start: Int32, duration: Int32) -> String {
+            RecurringRuleFormat.summary(
+                makeRecurringRule(recurrence, start: start, duration: duration), use24Hour: true, locale: locale,
+                localize: { key, args in ([key] + args.map { "\($0)" }).joined(separator: " ") }
+            )
+        }
+        XCTAssertEqual(summary("WEEKLY:7", start: 600, duration: 60), "Sunday · 10:00–11:00")
+        XCTAssertEqual(summary("WEEKDAYS", start: 1380, duration: 120), "recurring_weekdays · recurring_next_day 23:00–01:00")
+        XCTAssertEqual(summary("MONTHLY:3", start: 0, duration: 30), "recurring_monthly 3 · 00:00–00:30")
+        XCTAssertEqual(summary("WEEKLY:9", start: 0, duration: 30), "")
+        XCTAssertEqual(RecurringRuleFormat.typeKey("RECURRING"), "recurring_type")
+        XCTAssertEqual(RecurringRuleFormat.weekOrder(locale: Locale(identifier: "en_US")), [7, 1, 2, 3, 4, 5, 6])
+        XCTAssertEqual(RecurringRuleFormat.weekOrder(locale: locale), [1, 2, 3, 4, 5, 6, 7])
+    }
+
+    func testRepeatingRuleProblemsAreReportedInOrder() {
+        let other = makeRecurringRule("DAILY", start: 1380, duration: 120)
+        func problem(
+            channel: String? = "ch", days: Set<Int> = [1], monthlyDay: Int = 0, start: Int = 600, end: Int = 660,
+            excluding: String? = nil
+        ) -> RecurringRuleFormat.Problem? {
+            RecurringRuleFormat.problem(
+                channelId: channel, days: days, monthlyDay: monthlyDay, start: start, end: end,
+                existingRules: [other], excludingRuleId: excluding
+            )
+        }
+        XCTAssertNil(problem())
+        XCTAssertEqual(problem(channel: nil, days: []), .channel)
+        XCTAssertEqual(problem(days: []), .days)
+        XCTAssertNil(problem(days: [], monthlyDay: 5))
+        XCTAssertEqual(problem(end: 600), .time)
+        XCTAssertEqual(problem(start: 0, end: 481), .time)
+        XCTAssertEqual(problem(start: 30, end: 90), .overlap("Show"))
+        XCTAssertNil(problem(start: 30, end: 90, excluding: "rule"))
+        XCTAssertNil(problem(channel: "elsewhere", start: 30, end: 90))
+    }
+
+    /// The shared store refuses the switch in the rule list and names the other rule in a toast.
+    func testARefusedRuleSwitchNamesTheOtherRuleInEveryLanguage() {
+        let late = AutoDvrRuleEntity(
+            id: "late", label: "Late", ruleType: "RECURRING", matchQuery: "Late", channelId: "ch",
+            prePaddingMinutes: 0, postPaddingMinutes: 0, enabled: false, createdAtEpochMs: 0, newOnly: false,
+            recurrenceRule: "WEEKLY:1", recurrenceStartMinutes: 30, recurrenceDurationMinutes: 60
+        )
+        let early = makeRecurringRule("DAILY", start: 0, duration: 60)
+        XCTAssertEqual(RecurringSchedule.shared.overlapWhenEnabled(rules: [late, early], rule: late)?.label, "Show")
+
+        let bridge = AppleStringsBridge()
+        for locale in DialbirdLocales.supported {
+            bridge.setLanguageTag(locale.tag)
+            let message = bridge.str(key: .recurringErrOverlap, args: ["Show"])
+            XCTAssertTrue(message.contains("Show"), "\(locale.tag): \(message)")
+        }
+        bridge.setLanguageTag("en")
+        XCTAssertEqual(
+            bridge.str(key: .recurringErrOverlap, args: ["Show"]), "This time overlaps the rule “Show” on the same channel."
+        )
+    }
+
     // MARK: - Jellyfin server discovery
 
     func testServerDiscoveryIsOfferedOnlyInBuildsSignedForMulticast() {
@@ -347,6 +438,14 @@ final class AppleUiStateTests: XCTestCase {
     #endif
 
     // MARK: - Fixtures
+
+    private func makeRecurringRule(_ recurrence: String, start: Int32, duration: Int32) -> AutoDvrRuleEntity {
+        AutoDvrRuleEntity(
+            id: "rule", label: "Show", ruleType: "RECURRING", matchQuery: "Show", channelId: "ch",
+            prePaddingMinutes: 2, postPaddingMinutes: 30, enabled: true, createdAtEpochMs: 0, newOnly: false,
+            recurrenceRule: recurrence, recurrenceStartMinutes: start, recurrenceDurationMinutes: duration
+        )
+    }
 
     private func makeReminder(id: String, channelId: String, gameId: String = "", start: Int64) -> ReminderEntity {
         ReminderEntity(
@@ -422,5 +521,33 @@ final class AppleUiStateTests: XCTestCase {
             updatedAtEpochMs: 0, downloadMode: mode, subtitleSidecarsJson: "[]", markersJson: "[]",
             plexServerMachineId: server, plexUserUuid: user, localPosterPath: "", localBackdropPath: ""
         )
+    }
+}
+
+@Observable
+private final class SideGuidePosition {
+    var ms = 0
+    @ObservationIgnored var hostEvaluations = 0
+}
+
+private struct SideGuideHost: View {
+    let position: SideGuidePosition
+    @Environment(\.dialbirdTheme) private var theme
+    @State private var showSideGuide = true
+
+    var body: some View {
+        let _ = (position.hostEvaluations += 1)
+        let dark = theme.darkOverlayTheme
+        ZStack {
+            Text("\(position.ms)")
+            if showSideGuide {
+                HStack {
+                    Spacer()
+                    PlayerSideGuide(isPresented: $showSideGuide)
+                        .environment(\.dialbirdTheme, dark)
+                        .environment(\.colorScheme, .dark)
+                }
+            }
+        }
     }
 }

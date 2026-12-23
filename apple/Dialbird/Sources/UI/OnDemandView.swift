@@ -149,10 +149,16 @@ extension View {
     }
 }
 
+private struct IptvSeasonPick {
+    let key: String
+    let season: Int
+}
+
 struct OnDemandView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
     @State private var pendingDelete: VodDownloadEntity?
+    @State private var iptvSeasonPick: IptvSeasonPick?
 
     var body: some View {
         let st = model.uiState
@@ -934,9 +940,35 @@ struct OnDemandView: View {
                             Button(model.loc("common_retry")) { model.store.openIptvVodDetail(item: detail.item) }
                         }
                         let seasonNums = detail.seasons.keys.map { $0.intValue }.sorted()
-                        ForEach(seasonNums, id: \.self) { seasonNum in
-                            Text("\(model.loc("vod_season_label", Int64(seasonNum)))")
-                                .font(DialbirdTheme.font(15, weight: .bold))
+                        let seasonsKey = "\(detail.item.id)|\(seasonNums)"
+                        let seasonNum = iptvSeasonPick.flatMap { $0.key == seasonsKey ? $0.season : nil }
+                            ?? Int(IptvSeasonSelection.shared.initialSeason(state: st, detail: detail))
+                        if !seasonNums.isEmpty {
+                            ScrollViewReader { proxy in
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack {
+                                        ForEach(seasonNums, id: \.self) { season in
+                                            Button {
+                                                iptvSeasonPick = IptvSeasonPick(key: seasonsKey, season: season)
+                                            } label: {
+                                                DialbirdPill(
+                                                    title: model.loc("vod_season_label", Int64(season)),
+                                                    isSelected: season == seasonNum
+                                                )
+                                            }
+                                            .buttonStyle(.dialbirdPillFocus)
+                                            .id(season)
+                                        }
+                                    }
+                                }
+                                // Kept once per loaded season list, so a progress update never moves the selection.
+                                .onChange(of: seasonsKey, initial: true) { _, key in
+                                    if iptvSeasonPick?.key != key {
+                                        iptvSeasonPick = IptvSeasonPick(key: key, season: seasonNum)
+                                    }
+                                    proxy.scrollTo(seasonNum, anchor: .center)
+                                }
+                            }
                             let eps = detail.seasons[KotlinInt(value: Int32(seasonNum))] ?? []
                             ForEach(Array(eps.enumerated()), id: \.offset) { idx, ep in
                                 HStack(spacing: 8) {
@@ -975,6 +1007,8 @@ struct OnDemandView: View {
                     model.enrichVodMetadata(kind: detail.item.kind, title: detail.item.title, year: detail.item.year)
                 }
             }
+            // Opening the series again starts at the season watched since.
+            .onDisappear { iptvSeasonPick = nil }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_close")) { model.store.dismissIptvVodDetail() }

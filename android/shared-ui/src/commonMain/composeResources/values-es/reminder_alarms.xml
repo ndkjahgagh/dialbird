@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="reminder_exact_title">Los recordatorios pueden retrasarse</string>
+    <string name="reminder_exact_body">Android no permite que Dialbird use alarmas exactas, así que un recordatorio puede llegar varios minutos tarde. Permite alarmas y recordatorios para recibirlos a tiempo.</string>
+</resources>

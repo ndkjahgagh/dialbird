@@ -149,6 +149,11 @@ final class AppModel {
 
     var store: DialbirdStore { container.store }
 
+    #if DEBUG
+    /// The running app's model, for tests hosted in the app: a second one would open the same database.
+    static weak var running: AppModel?
+    #endif
+
     init() {
         AppleCryptoBridge.shared.register()
         ApplePinnedHttpBridge.shared.register(provider: ApplePinnedHttpProvider.shared)
@@ -311,6 +316,9 @@ final class AppModel {
 
         startObservers()
         startNetworkMonitor()
+        #if DEBUG
+        Self.running = self
+        #endif
     }
 
     private func startNetworkMonitor() {

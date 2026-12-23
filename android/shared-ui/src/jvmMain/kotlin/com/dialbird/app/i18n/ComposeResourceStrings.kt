@@ -268,6 +268,7 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.RECORDINGS_NAS_SYNC_FAILED -> Res.string.recordings_nas_sync_failed
     VmStringKey.RECORDINGS_NAS_SYNC_NOT_CONFIGURED -> Res.string.recordings_nas_sync_not_configured
     VmStringKey.RECORDINGS_NAS_SYNC_UP_TO_DATE -> Res.string.recordings_nas_sync_up_to_date
+    VmStringKey.RECURRING_ERR_OVERLAP -> Res.string.recurring_err_overlap
     VmStringKey.SETTINGS_BACKUP_PASSPHRASE_INVALID -> Res.string.settings_backup_passphrase_invalid
     VmStringKey.SETTINGS_BACKUP_PASSPHRASE_REQUIRED -> Res.string.settings_backup_passphrase_required
     VmStringKey.SETTINGS_BACKUP_RESTORED_WITH_CREDS -> Res.string.settings_backup_restored_with_creds

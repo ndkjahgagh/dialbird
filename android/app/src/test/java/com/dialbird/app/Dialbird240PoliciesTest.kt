@@ -24,6 +24,7 @@ import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.player.FailoverCircuitBreaker
 import com.dialbird.app.player.MultiViewBudgetPolicy
 import com.dialbird.app.player.PlaybackEventDisposition
+import com.dialbird.app.testing.DialbirdGlobalStateRule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -113,6 +114,20 @@ class Dialbird240PoliciesTest {
         return ParsedResources(translatableStrings, nonTranslatableStrings, plurals)
     }
 
+    /** What `:app` packages: its own strings plus the ones generated from shared-ui. */
+    private fun parseAppStrings(dirName: String): ParsedResources {
+        val own = parseStringsXml(File(locateAppResDir(), "$dirName/strings.xml"))
+        val generated = parseStringsXml(File(DialbirdGlobalStateRule.resolveSharedStringsDir(), "$dirName/strings.xml"))
+        val ownKeys = own.translatableStrings.keys + own.nonTranslatableStrings + own.plurals.keys
+        val generatedKeys = generated.translatableStrings.keys + generated.nonTranslatableStrings + generated.plurals.keys
+        assertEquals("Strings defined twice in $dirName", emptySet<String>(), ownKeys.intersect(generatedKeys))
+        return ParsedResources(
+            translatableStrings = own.translatableStrings + generated.translatableStrings,
+            nonTranslatableStrings = own.nonTranslatableStrings + generated.nonTranslatableStrings,
+            plurals = own.plurals + generated.plurals,
+        )
+    }
+
     private val formatSpecRegex = Regex("""%(?:(\d+)\$)?([-#+ 0,(<]*)(\d+)?(?:\.(\d+))?([bBhHsScCdoxXeEfgGaAtT%n])""")
 
     private fun extractFormatArgTypes(raw: String): Map<Int, Char> {
@@ -151,13 +166,15 @@ class Dialbird240PoliciesTest {
     @Test
     fun allSevenLocaleStringResourcesHaveFullParityFormatSafetyCldrPluralsAndNoUnescapedApostrophes() {
         verifyResourceTreeParity(
-            resDir = locateSharedComposeResDir(),
+            label = "shared-ui",
+            parse = { dirName -> parseStringsXml(File(locateSharedComposeResDir(), "$dirName/strings.xml")) },
             minTranslatableStrings = 2009,
             minPlurals = 27,
             requireEscapedApostrophes = false,
         )
         verifyResourceTreeParity(
-            resDir = locateAppResDir(),
+            label = "app",
+            parse = ::parseAppStrings,
             minTranslatableStrings = 443,
             minPlurals = 13,
             requireEscapedApostrophes = true,
@@ -175,18 +192,81 @@ class Dialbird240PoliciesTest {
 
         val differences = ArrayList<String>()
         for (dirName in listOf("values", "values-es", "values-pt-rBR", "values-fr", "values-hi", "values-zh-rCN", "values-ar")) {
-            val app = parseStringsXml(File(locateAppResDir(), "$dirName/strings.xml")).translatableStrings
-            val shared = parseStringsXml(File(locateSharedComposeResDir(), "$dirName/strings.xml")).translatableStrings
+            val appResources = parseAppStrings(dirName)
+            val sharedResources = parseStringsXml(File(locateSharedComposeResDir(), "$dirName/strings.xml"))
+            val app = appResources.translatableStrings
+            val shared = sharedResources.translatableStrings
             val common = app.keys.intersect(shared.keys)
-            assertTrue("The catalogues no longer overlap in $dirName", common.isNotEmpty())
+            assertTrue("Expected >= 400 shared string keys in $dirName, got ${common.size}", common.size >= 400)
             common.filter { comparable(app.getValue(it)) != comparable(shared.getValue(it)) }
                 .mapTo(differences) { "$dirName/$it" }
+            for (key in common) {
+                assertEquals(
+                    "Format specifier drift for string '$key' in $dirName",
+                    extractFormatArgTypes(shared.getValue(key)),
+                    extractFormatArgTypes(app.getValue(key)),
+                )
+            }
+
+            val commonPlurals = appResources.plurals.keys.intersect(sharedResources.plurals.keys)
+            assertTrue("Expected >= 10 shared plural keys in $dirName, got ${commonPlurals.size}", commonPlurals.size >= 10)
+            for (key in commonPlurals) {
+                val appForms = appResources.plurals.getValue(key)
+                val sharedForms = sharedResources.plurals.getValue(key)
+                if (appForms.mapValues { comparable(it.value) } != sharedForms.mapValues { comparable(it.value) }) {
+                    differences += "$dirName/$key"
+                }
+                assertEquals(
+                    "Format specifier drift for plural '$key' in $dirName",
+                    sharedForms.mapValues { extractFormatArgTypes(it.value) },
+                    appForms.mapValues { extractFormatArgTypes(it.value) },
+                )
+            }
         }
         assertEquals("Strings that differ between the two catalogues", emptyList<String>(), differences)
     }
 
+    /** A stray `%` or a missing escape would crash `getString` or change the text, so compare what the user sees. */
+    @Test
+    fun generatedAndroidStringsShowTheSameTextAsSharedUi() {
+        val composeArgument = Regex("""%(\d+)\$([ds])""")
+        fun argument(conversion: String, index: Int): Any = if (conversion == "d") 40 + index else "arg$index"
+        fun shownByCompose(text: String): String =
+            composeArgument.replace(text) { argument(it.groupValues[2], it.groupValues[1].toInt()).toString() }
+        fun shownByAndroid(text: String): String {
+            val unescaped = text.replace("\\'", "'").replace("\\\"", "\"").replace("\\@", "@").replace("\\?", "?")
+            val arguments = composeArgument.findAll(unescaped)
+                .associate { it.groupValues[1].toInt() to argument(it.groupValues[2], it.groupValues[1].toInt()) }
+            if (arguments.isEmpty()) return unescaped
+            return String.format(Locale.ROOT, unescaped, *Array(arguments.keys.max()) { arguments[it + 1] ?: "" })
+        }
+
+        var percentSigns = 0
+        for (dirName in listOf("values", "values-es", "values-pt-rBR", "values-fr", "values-hi", "values-zh-rCN", "values-ar")) {
+            val generated = parseStringsXml(File(DialbirdGlobalStateRule.resolveSharedStringsDir(), "$dirName/strings.xml"))
+            val shared = parseStringsXml(File(locateSharedComposeResDir(), "$dirName/strings.xml"))
+            for ((key, text) in generated.translatableStrings) {
+                assertEquals("$dirName/$key", shownByCompose(shared.translatableStrings.getValue(key)), shownByAndroid(text))
+                if ("%%" in text) percentSigns++
+            }
+            for ((key, forms) in generated.plurals) {
+                assertEquals(
+                    "$dirName/$key",
+                    shared.plurals.getValue(key).mapValues { shownByCompose(it.value) },
+                    forms.mapValues { shownByAndroid(it.value) },
+                )
+            }
+        }
+        assertTrue("Expected the generated strings to include text with a percent sign", percentSigns > 0)
+        assertTrue(
+            "The launcher label must be generated",
+            "app_name" in parseAppStrings("values").nonTranslatableStrings,
+        )
+    }
+
     private fun verifyResourceTreeParity(
-        resDir: File,
+        label: String,
+        parse: (String) -> ParsedResources,
         minTranslatableStrings: Int,
         minPlurals: Int,
         requireEscapedApostrophes: Boolean,
@@ -199,20 +279,19 @@ class Dialbird240PoliciesTest {
             }
         }
 
-        val baseFile = File(resDir, "values/strings.xml")
-        val base = parseStringsXml(baseFile)
+        val base = parse("values")
 
-        assertTrue("Expected at least $minTranslatableStrings translatable strings in ${baseFile.path} (got ${base.translatableStrings.size})", base.translatableStrings.size >= minTranslatableStrings)
-        assertTrue("Expected at least $minPlurals plurals in ${baseFile.path} (got ${base.plurals.size})", base.plurals.size >= minPlurals)
-        assertTrue("Expected translatable=\"false\" keys in ${baseFile.path}", base.nonTranslatableStrings.isNotEmpty())
+        assertTrue("Expected at least $minTranslatableStrings translatable strings in $label values (got ${base.translatableStrings.size})", base.translatableStrings.size >= minTranslatableStrings)
+        assertTrue("Expected at least $minPlurals plurals in $label values (got ${base.plurals.size})", base.plurals.size >= minPlurals)
+        assertTrue("Expected translatable=\"false\" keys in $label values", base.nonTranslatableStrings.isNotEmpty())
 
         // Base file apostrophe sanity check
         for ((key, value) in base.translatableStrings) {
-            assertApostropheHygiene("${baseFile.path} key '$key'", value)
+            assertApostropheHygiene("$label values key '$key'", value)
         }
         for ((key, items) in base.plurals) {
             for ((qty, value) in items) {
-                assertApostropheHygiene("${baseFile.path} plural '$key'[$qty]", value)
+                assertApostropheHygiene("$label values plural '$key'[$qty]", value)
             }
         }
 
@@ -233,8 +312,7 @@ class Dialbird240PoliciesTest {
         val requiredArabicQuantities = setOf("zero", "one", "two", "few", "many", "other")
 
         for (dirName in translatedDirs) {
-            val file = File(resDir, "$dirName/strings.xml")
-            val loc = parseStringsXml(file)
+            val loc = parse(dirName)
 
             // Zero translatable="false" leaks
             assertEquals("$dirName must not declare translatable=\"false\" entries", emptySet<String>(), loc.nonTranslatableStrings)

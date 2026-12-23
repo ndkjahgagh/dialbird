@@ -25,6 +25,7 @@ import com.dialbird.app.data.ingest.DispatcharrDvrClient
 import com.dialbird.app.data.ingest.DispatcharrRecordingStatus
 import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.recording.AutoDvrRuleEvaluator
 import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingRemoveResult
@@ -38,6 +39,7 @@ import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.dvr.RecurringSchedule
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -1407,6 +1409,239 @@ class DvrControllerTest {
             parent.cancel()
             db.close()
             tempDir.deleteRecursively()
+        }
+    }
+
+    /** Runs [block] against a real database whose platform keeps bookings the way the devices do. */
+    private fun withRecurringRules(
+        rules: List<AutoDvrRuleEntity>,
+        onToasts: (ToastController) -> Unit = {},
+        block: suspend (DvrController, DialbirdDatabase, List<Recording>, List<String>) -> Unit,
+    ) = runBlocking {
+        val tempDir = java.nio.file.Files.createTempDirectory("dialbird-recurring-test-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dvr.db"))
+        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        var controller: DvrController? = null
+        try {
+            val ch = ChannelEntity(
+                channelId = "ch", sourceId = "src-1", streamRef = "https://example.invalid/ch.ts", title = "Channel One",
+                visibility = "visible",
+            )
+            db.playlistSourceDao().upsert(
+                PlaylistSourceEntity(
+                    id = "src-1", name = "Test", sourceType = SourceType.M3U_PLAYLIST.name,
+                    classificationMode = "RAW_PROVIDER_SMART_FILTER", enabled = true,
+                ),
+            )
+            db.channelDao().insertBatch(listOf(ch))
+            db.autoDvrRuleDao().upsertAll(rules)
+            val booked = java.util.concurrent.CopyOnWriteArrayList<Recording>()
+            val removed = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val platform = object : DvrPlatform by FakePlatform() {
+                override suspend fun scheduleAutoDvrRecording(
+                    item: Recording,
+                    prePaddingMinutes: Int,
+                    postPaddingMinutes: Int,
+                    trims: List<com.dialbird.app.recording.ScheduledWindowTrim>,
+                ) {
+                    booked += item
+                }
+
+                override suspend fun removeRecording(item: Recording, forceRemoveRowOnly: Boolean): RecordingRemoveResult {
+                    removed += item.id
+                    db.recordingDao().claimDeleting(item.id)
+                    db.recordingDao().dismissClaimedScheduled(item.id)
+                    return RecordingRemoveResult.Removed
+                }
+            }
+            val toasts = ToastController(parent, mainImmediate = Dispatchers.Default)
+            onToasts(toasts)
+            val c = DvrController(
+                parent = parent,
+                ui = FakeUi(MainUiState(allEnabledChannels = listOf(ch), sources = db.playlistSourceDao().getAll())),
+                host = FakeHost(),
+                platform = platform,
+                secretStore = FakeSecrets(),
+                dbProvider = { db },
+                configMutex = Mutex(),
+                toasts = toasts,
+                strings = FakeStrings,
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = Dispatchers.Default,
+                nowMs = { NOW_MS },
+            )
+            controller = c
+            block(c, db, booked, removed)
+        } finally {
+            withContext(NonCancellable) {
+                controller?.onCleared()
+                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+            }
+            parent.cancel()
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    private fun startsOf(rule: AutoDvrRuleEntity): List<Long> =
+        AutoDvrRuleEvaluator.expandRecurringOccurrencesUtc(rule, NOW_MS / 1000L).map { it.first * 1000L }
+
+    @Test
+    fun aNewRepeatingRuleIsStoredPerDayPatternAndBooked() = withRecurringRules(emptyList()) { c, db, booked, _ ->
+        c.saveRecurringRule(
+            id = null, label = " ", channelId = "ch", recurrenceRules = RecurringSchedule.rulesForDays(setOf(1, 3)),
+            startMinutes = 23 * 60, durationMinutes = 90, prePad = 5, postPad = 10,
+        )
+        withTimeout(10_000) { while (db.autoDvrRuleDao().getAll().isEmpty()) delay(10) }
+        val rows = db.autoDvrRuleDao().getAll()
+        withTimeout(10_000) {
+            while (!rows.all { row -> startsOf(row).first() in booked.map { it.startMs } }) delay(10)
+        }
+        assertEquals(setOf("WEEKLY:1", "WEEKLY:3"), rows.map { it.recurrenceRule }.toSet())
+        for (row in rows) {
+            assertEquals(AutoDvrRuleTypes.RECURRING, row.ruleType)
+            assertEquals("Channel One", row.label)
+            assertEquals("Channel One", row.matchQuery)
+            assertEquals("ch", row.channelId)
+            assertEquals(23 * 60, row.recurrenceStartMinutes)
+            assertEquals(90, row.recurrenceDurationMinutes)
+            assertEquals(5, row.prePaddingMinutes)
+            assertEquals(10, row.postPaddingMinutes)
+            assertTrue(row.enabled)
+        }
+    }
+
+    @Test
+    fun aRepeatingRuleWithoutAUsableScheduleIsNotStored() = withRecurringRules(emptyList()) { c, db, _, _ ->
+        c.addAutoDvrRule(label = "Show", ruleType = AutoDvrRuleTypes.RECURRING, matchQuery = "Show", channelId = "ch")
+        fun save(channel: String = "ch", rules: List<String> = listOf("DAILY"), start: Int = 600, duration: Int = 60, id: String? = null) =
+            c.saveRecurringRule(id, "Bad", channel, rules, start, duration, 0, 0)
+        save(channel = " ")
+        save(rules = emptyList())
+        save(rules = listOf("WEEKLY:9"))
+        save(start = 1440)
+        save(duration = 0)
+        save(duration = 481)
+        save(id = "deleted-meanwhile")
+        c.saveRecurringRule(null, "Good", "ch", listOf("DAILY"), 600, 60, 0, 0)
+        withTimeout(10_000) { while (db.autoDvrRuleDao().getAll().isEmpty()) delay(10) }
+        delay(200)
+        assertEquals(listOf("Good"), db.autoDvrRuleDao().getAll().map { it.label })
+    }
+
+    @Test
+    fun movingARepeatingRuleReplacesItsUpcomingBookings() {
+        val old = AutoDvrRuleEntity(
+            id = "rule", label = "Show", ruleType = AutoDvrRuleTypes.RECURRING, matchQuery = "Show", channelId = "ch",
+            prePaddingMinutes = 2, postPaddingMinutes = 0, createdAtEpochMs = 123L,
+            recurrenceRule = "DAILY", recurrenceStartMinutes = 600, recurrenceDurationMinutes = 60,
+        )
+        withRecurringRules(listOf(old)) { c, db, booked, removed ->
+            val oldStart = startsOf(old)[1]
+            fun booking(id: String, title: String, rawStart: Long) = Recording(
+                id = id, channelId = "ch", sourceId = "src-1", channelTitle = "Channel One", groupKey = "", feedKey = "",
+                title = title, startMs = rawStart - 120_000L, endMs = rawStart + 3_600_000L, prePaddingMinutes = 2,
+            )
+            db.recordingDao().insert(booking("from-rule", "Show", oldStart))
+            db.recordingDao().insert(booking("by-hand", "Show", oldStart + 5 * 3_600_000L))
+
+            // Half an hour later, so the old booking overlaps the new time.
+            c.saveRecurringRule("rule", "Show", "ch", listOf("DAILY"), 630, 60, 2, 0)
+            withTimeout(10_000) { while (booked.size < 5) delay(10) }
+
+            assertEquals(listOf("from-rule"), removed)
+            assertNull(db.recordingDao().find("from-rule"))
+            assertEquals(Recording.SCHEDULED, db.recordingDao().find("by-hand")?.status)
+            val saved = db.autoDvrRuleDao().getAll().single()
+            assertEquals(old.copy(recurrenceStartMinutes = 630), saved)
+            assertTrue(startsOf(saved)[1] in booked.map { it.startMs })
+        }
+    }
+
+    @Test
+    fun movingADisabledRepeatingRuleReplacesItsBookingsOnceItIsEnabledAgain() {
+        val old = AutoDvrRuleEntity(
+            id = "rule", label = "Show", ruleType = AutoDvrRuleTypes.RECURRING, matchQuery = "Show", channelId = "ch",
+            prePaddingMinutes = 0, postPaddingMinutes = 0, createdAtEpochMs = 123L,
+            recurrenceRule = "DAILY", recurrenceStartMinutes = 600, recurrenceDurationMinutes = 60,
+        )
+        withRecurringRules(listOf(old)) { c, db, booked, removed ->
+            val oldStart = startsOf(old)[1]
+            db.recordingDao().insert(
+                Recording(
+                    id = "from-rule", channelId = "ch", sourceId = "src-1", channelTitle = "Channel One", groupKey = "", feedKey = "",
+                    title = "Show", startMs = oldStart, endMs = oldStart + 3_600_000L,
+                ),
+            )
+            c.toggleAutoDvrRule("rule", false)
+            withTimeout(10_000) { while (db.autoDvrRuleDao().getEnabled().isNotEmpty()) delay(10) }
+            assertEquals(Recording.SCHEDULED, db.recordingDao().find("from-rule")?.status)
+
+            // A new name and padding keep the booking: nothing would book it again while the rule is off.
+            c.saveRecurringRule("rule", "Renamed", "ch", listOf("DAILY"), 600, 60, 5, 5)
+            withTimeout(10_000) { while (db.recordingDao().find("from-rule")?.title != "Renamed") delay(10) }
+            assertEquals(Recording.SCHEDULED, db.recordingDao().find("from-rule")?.status)
+            assertEquals(oldStart, db.recordingDao().find("from-rule")?.startMs)
+            assertTrue(removed.isEmpty())
+
+            // Half an hour later, so the old booking overlaps the new time.
+            c.saveRecurringRule("rule", "Show", "ch", listOf("DAILY"), 630, 60, 0, 0)
+            withTimeout(10_000) { while (db.recordingDao().find("from-rule") != null) delay(10) }
+            assertEquals(listOf("from-rule"), removed)
+            assertTrue(booked.isEmpty())
+
+            c.toggleAutoDvrRule("rule", true)
+            val newStart = startsOf(old.copy(recurrenceStartMinutes = 630))[1]
+            withTimeout(10_000) { while (booked.none { it.startMs == newStart }) delay(10) }
+            assertEquals(old.copy(recurrenceStartMinutes = 630), db.autoDvrRuleDao().getAll().single())
+        }
+    }
+
+    @Test
+    fun aRepeatingRuleThatOverlapsAnotherOneCannotBeEnabled() {
+        fun rule(id: String, label: String, recurrence: String, start: Int, enabled: Boolean) = AutoDvrRuleEntity(
+            id = id, label = label, ruleType = AutoDvrRuleTypes.RECURRING, matchQuery = label, channelId = "ch",
+            enabled = enabled, recurrenceRule = recurrence, recurrenceStartMinutes = start, recurrenceDurationMinutes = 60,
+        )
+        val early = rule("early", "Early news", "DAILY", 600, enabled = true)
+        val late = rule("late", "Late news", "WEEKDAYS", 630, enabled = false)
+        lateinit var toasts: ToastController
+        withRecurringRules(listOf(early, late), onToasts = { toasts = it }) { c, db, booked, _ ->
+            suspend fun enabledIds() = db.autoDvrRuleDao().getEnabled().map { it.id }
+
+            c.toggleAutoDvrRule("late", true)
+            withTimeout(10_000) {
+                while (toasts.state.value?.message != "${VmStringKey.RECURRING_ERR_OVERLAP}:Early news") delay(10)
+            }
+            assertEquals(listOf("early"), enabledIds())
+            assertTrue(booked.isEmpty())
+
+            c.toggleAutoDvrRule("early", false)
+            withTimeout(10_000) { while (enabledIds().isNotEmpty()) delay(10) }
+            c.toggleAutoDvrRule("late", true)
+            withTimeout(10_000) { while (enabledIds() != listOf("late")) delay(10) }
+        }
+    }
+
+    @Test
+    fun savingAnUnchangedRepeatingRuleKeepsItsBookings() {
+        val rule = AutoDvrRuleEntity(
+            id = "rule", label = "Show", ruleType = AutoDvrRuleTypes.RECURRING, matchQuery = "Show", channelId = "ch",
+            prePaddingMinutes = 0, postPaddingMinutes = 0, createdAtEpochMs = 123L,
+            recurrenceRule = "DAILY", recurrenceStartMinutes = 600, recurrenceDurationMinutes = 60,
+        )
+        withRecurringRules(listOf(rule)) { c, db, booked, removed ->
+            val start = startsOf(rule)[1]
+            db.recordingDao().insert(
+                Recording(
+                    id = "kept", channelId = "ch", sourceId = "src-1", channelTitle = "Channel One", groupKey = "", feedKey = "",
+                    title = "Show", startMs = start, endMs = start + 3_600_000L,
+                ),
+            )
+            c.saveRecurringRule("rule", "Show", "ch", listOf("DAILY"), 600, 60, 0, 0)
+            withTimeout(10_000) { while (booked.isEmpty()) delay(10) }
+            assertEquals(emptyList<String>(), removed)
+            assertFalse(start in booked.map { it.startMs })
         }
     }
 

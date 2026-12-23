@@ -5,11 +5,110 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Properties
 import java.util.zip.ZipFile
+import javax.xml.parsers.DocumentBuilderFactory
+import org.w3c.dom.Element
 
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
+}
+
+/**
+ * Writes the Android copy of every shared-ui string that `:app` refers to, so each translation is written once.
+ *
+ * Services, notifications and the manifest need real Android resources. Compose resources load through a suspending
+ * cache on the default dispatcher, which is not safe to block on from there.
+ */
+abstract class GenerateSharedStrings : DefaultTask() {
+    /** The `values*` XML files of shared-ui. */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sharedStrings: ConfigurableFileCollection
+
+    /** `:app` code, manifests and resources: their references decide which strings are written. */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val appSources: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        val codeReference = Regex("""(?<!android\.)\bR\.(?:string|plurals)\.(\w+)""")
+        val xmlReference = Regex("""@(?:string|plurals)/(\w+)""")
+        val referenced = HashSet<String>()
+        val ownNames = HashSet<String>()
+        for (file in appSources.files) {
+            val pattern = if (file.extension == "xml") xmlReference else codeReference
+            pattern.findAll(file.readText()).mapTo(referenced) { it.groupValues[1] }
+            if (file.extension == "xml" && file.parentFile.name.startsWith("values")) {
+                textElements(file).mapTo(ownNames) { it.getAttribute("name") }
+            }
+        }
+
+        val output = outputDirectory.get().asFile
+        output.deleteRecursively()
+        for ((directory, files) in sharedStrings.files.groupBy { it.parentFile.name }.toSortedMap()) {
+            val elements = files.sortedBy { it.name }.flatMap(::textElements)
+            val duplicates = elements.map { it.getAttribute("name") }.filter { it in ownNames }
+            if (duplicates.isNotEmpty()) {
+                throw GradleException("Remove these strings from app/src/main/res, shared-ui already defines them: $duplicates")
+            }
+            val body = elements.filter { it.getAttribute("name") in referenced }.joinToString("\n", transform = ::toAndroidXml)
+            File(output, directory).mkdirs()
+            File(output, "$directory/strings.xml").writeText(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n$body\n</resources>\n",
+            )
+        }
+    }
+
+    private fun textElements(file: File): List<Element> {
+        val children = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file).documentElement.childNodes
+        return (0 until children.length).map(children::item).filterIsInstance<Element>()
+            .filter { it.tagName == "string" || it.tagName == "plurals" }
+    }
+
+    private fun toAndroidXml(element: Element): String {
+        val name = element.getAttribute("name")
+        if (element.tagName == "string") {
+            val attribute = if (element.getAttribute("translatable") == "false") " translatable=\"false\"" else ""
+            return "    <string name=\"$name\"$attribute>${toAndroidText(element.textContent)}</string>"
+        }
+        val items = element.getElementsByTagName("item")
+        return (0 until items.length).map { items.item(it) as Element }.joinToString(
+            separator = "\n",
+            prefix = "    <plurals name=\"$name\">\n",
+            postfix = "\n    </plurals>",
+        ) { "        <item quantity=\"${it.getAttribute("quantity")}\">${toAndroidText(it.textContent)}</item>" }
+    }
+
+    /** Compose only replaces `%1$d` and `%1$s`. Android also needs quotes escaped and, in formatted text, a doubled `%`. */
+    private fun toAndroidText(text: String): String {
+        val argument = Regex("""%\d+\$[ds]""")
+        val percentSafe = if (argument.containsMatchIn(text)) text.replace(Regex("""%(?!\d+\$[ds])"""), "%%") else text
+        val escaped = percentSafe.replace("'", "\\'").replace("\"", "\\\"")
+        val leadingSafe = if (escaped.startsWith("@") || escaped.startsWith("?")) "\\$escaped" else escaped
+        return leadingSafe.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    }
+}
+
+/** Tells the unit tests where the generated strings are, and makes them wait for the task. */
+class SharedStringsArgument(
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    val directory: Provider<Directory>,
+) : CommandLineArgumentProvider {
+    override fun asArguments(): Iterable<String> =
+        listOf("-Ddialbird.sharedStringsDir=${directory.get().asFile.absolutePath}")
+}
+
+val generateSharedStrings = tasks.register<GenerateSharedStrings>("generateSharedStrings") {
+    sharedStrings.from(
+        fileTree(rootProject.file("shared-ui/src/commonMain/composeResources")) { include("values*/*.xml") },
+    )
+    appSources.from(fileTree("src") { include("**/*.kt", "**/*.java", "*/AndroidManifest.xml", "*/res/**/*.xml") })
 }
 
 val localProps = Properties().apply {
@@ -198,6 +297,7 @@ android {
         unitTests.all {
             it.systemProperty("dialbird.appDir", projectDir.absolutePath)
             it.systemProperty("dialbird.androidDir", rootProject.projectDir.absolutePath)
+            it.jvmArgumentProviders.add(SharedStringsArgument(generateSharedStrings.flatMap { task -> task.outputDirectory }))
         }
     }
 
@@ -480,6 +580,9 @@ fun isCandidateShippingTask(taskName: String): Boolean =
         !taskName.contains("AndroidTest")
 
 androidComponents {
+    onVariants { variant ->
+        variant.sources.res?.addGeneratedSourceDirectory(generateSharedStrings, GenerateSharedStrings::outputDirectory)
+    }
     // AGP only enables unit tests for the instrumented build type by default.
     beforeVariants(selector().withBuildType("release")) { variant ->
         variant.hostTests.getValue(HostTestBuilder.UNIT_TEST_TYPE).enable = true

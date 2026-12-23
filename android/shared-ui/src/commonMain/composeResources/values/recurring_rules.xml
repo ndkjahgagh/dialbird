@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recurring_type">Repeating time</string>
+    <string name="recurring_days">Days</string>
+    <string name="recurring_every_day">Every day</string>
+    <string name="recurring_weekdays">Monday to Friday</string>
+    <string name="recurring_start_title">Start time</string>
+    <string name="recurring_end_title">End time</string>
+    <string name="recurring_next_day">%1$s (next day)</string>
+    <string name="recurring_zone_note">Times follow this device’s clock (%1$s), including daylight saving changes.</string>
+    <string name="recurring_split_note">These days are saved as separate rules with the same name and time.</string>
+    <string name="recurring_err_channel">Choose a channel to record.</string>
+    <string name="recurring_err_days">Choose at least one day.</string>
+    <string name="recurring_err_time">The start and end must differ, and a recording can last at most 8 hours.</string>
+    <string name="recurring_err_overlap">This time overlaps the rule “%1$s” on the same channel.</string>
+    <string name="recurring_monthly">Monthly on day %1$d</string>
+</resources>

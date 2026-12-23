@@ -47,6 +47,7 @@ import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformLifecycleObserver
 import com.dialbird.app.ui.PlatformRepeatWhileStarted
 import com.dialbird.app.ui.PlatformSystemInfo
+import com.dialbird.app.ui.ReminderAlarmNotice
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.rememberPlatformExactAlarmSettingsLauncher
@@ -398,6 +399,8 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                     rules = state.autoDvrRules,
                     channelsById = channelsById,
                     hasFavoriteTeams = hasFavoriteTeams,
+                    use24HourTime = state.use24HourTime,
+                    locale = activeLocale,
                     addRuleFocusRequester = focusRestore.rememberRequester("add_rule"),
                     onAutoRecordMyTeams = { viewModel.addMyTeamsAutoDvrRules() },
                     onAddRule = {
@@ -414,6 +417,12 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             }
             val activeFollowedProgrammes = state.followedProgrammes.filterNot { it.deleted }
             if (activeFollowedProgrammes.isNotEmpty()) {
+                // Upcoming recordings show their own card with the same button.
+                if (!canSchedule && PlatformSystemInfo.sdkInt >= 31 && activeFollowedProgrammes.any { it.notifyEnabled } &&
+                    allowed.none { it.status == Recording.SCHEDULED }
+                ) {
+                    item(key = "reminder_alarm", contentType = "rec_alarm") { ReminderAlarmNotice() }
+                }
                 item(key = "followed_programmes_card", contentType = "followed_programmes") {
                     FollowedProgrammesCard(
                         rules = activeFollowedProgrammes,
@@ -571,6 +580,12 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             channels = state.visibleChannels,
             defaultPrePad = state.dvrPrePaddingMin,
             defaultPostPad = state.dvrPostPaddingMin,
+            existingRules = state.autoDvrRules,
+            use24HourTime = state.use24HourTime,
+            locale = activeLocale,
+            onSaveRecurring = { label, channelId, recurrenceRules, start, duration, prePad, postPad ->
+                viewModel.saveRecurringRule(null, label, channelId, recurrenceRules, start, duration, prePad, postPad)
+            },
             onSave = { label, ruleType, query, channelId, prePad, postPad ->
                 viewModel.addAutoDvrRule(
                     label = label,
@@ -590,6 +605,12 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             defaultPrePad = state.dvrPrePaddingMin,
             defaultPostPad = state.dvrPostPaddingMin,
             initialRule = rule,
+            existingRules = state.autoDvrRules,
+            use24HourTime = state.use24HourTime,
+            locale = activeLocale,
+            onSaveRecurring = { label, channelId, recurrenceRules, start, duration, prePad, postPad ->
+                viewModel.saveRecurringRule(rule.id, label, channelId, recurrenceRules, start, duration, prePad, postPad)
+            },
             onSave = { label, ruleType, query, channelId, prePad, postPad ->
                 viewModel.updateAutoDvrRule(
                     id = rule.id,

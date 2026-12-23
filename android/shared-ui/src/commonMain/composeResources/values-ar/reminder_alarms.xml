@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="reminder_exact_title">قد تتأخر التذكيرات</string>
+    <string name="reminder_exact_body">لا يسمح Android لتطبيق Dialbird باستخدام المنبهات الدقيقة، لذا قد يصل التذكير متأخرًا عدة دقائق. اسمح بالمنبهات والتذكيرات لتصلك في وقتها.</string>
+</resources>

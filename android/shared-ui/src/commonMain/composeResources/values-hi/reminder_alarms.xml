@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="reminder_exact_title">रिमाइंडर देर से आ सकते हैं</string>
+    <string name="reminder_exact_body">Android, Dialbird को सटीक अलार्म इस्तेमाल नहीं करने दे रहा, इसलिए रिमाइंडर कई मिनट देर से आ सकता है। समय पर पाने के लिए अलार्म और रिमाइंडर की अनुमति दें।</string>
+</resources>

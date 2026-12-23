@@ -412,6 +412,7 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.RECORDINGS_NAS_SYNC_FAILED -> R.string.recordings_nas_sync_failed
     VmStringKey.RECORDINGS_NAS_SYNC_NOT_CONFIGURED -> R.string.recordings_nas_sync_not_configured
     VmStringKey.RECORDINGS_NAS_SYNC_UP_TO_DATE -> R.string.recordings_nas_sync_up_to_date
+    VmStringKey.RECURRING_ERR_OVERLAP -> R.string.recurring_err_overlap
     VmStringKey.SETTINGS_BACKUP_PASSPHRASE_INVALID -> R.string.settings_backup_passphrase_invalid
     VmStringKey.SETTINGS_BACKUP_PASSPHRASE_REQUIRED -> R.string.settings_backup_passphrase_required
     VmStringKey.SETTINGS_BACKUP_RESTORED_WITH_CREDS -> R.string.settings_backup_restored_with_creds

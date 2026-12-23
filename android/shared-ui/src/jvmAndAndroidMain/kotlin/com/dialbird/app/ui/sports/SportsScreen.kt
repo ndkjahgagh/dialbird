@@ -51,6 +51,7 @@ import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.shortLabelRes
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.PrimaryActionKind
+import com.dialbird.app.ui.ReminderAlarmNotice
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.theme.ClubhouseFocus
@@ -300,6 +301,9 @@ fun SportsScreen(
             Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
         }
 
+        if (!showStandings && !state.isMutationRestricted && state.reminders.any { !it.fired && it.gameId.isNotBlank() }) {
+            ReminderAlarmNotice()
+        }
         if (showStandings) {
             LeagueStandingsTab(
                 state = state,

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recurring_type">وقت متكرر</string>
+    <string name="recurring_days">الأيام</string>
+    <string name="recurring_every_day">كل يوم</string>
+    <string name="recurring_weekdays">من الاثنين إلى الجمعة</string>
+    <string name="recurring_start_title">وقت البدء</string>
+    <string name="recurring_end_title">وقت الانتهاء</string>
+    <string name="recurring_next_day">%1$s (اليوم التالي)</string>
+    <string name="recurring_zone_note">تتبع الأوقات ساعة هذا الجهاز (%1$s)، بما في ذلك تغييرات التوقيت الصيفي.</string>
+    <string name="recurring_split_note">تُحفظ هذه الأيام كقواعد منفصلة بالاسم والوقت نفسيهما.</string>
+    <string name="recurring_err_channel">اختر قناة للتسجيل.</string>
+    <string name="recurring_err_days">اختر يومًا واحدًا على الأقل.</string>
+    <string name="recurring_err_time">يجب أن يختلف وقت البدء عن وقت الانتهاء، ولا يمكن أن يتجاوز التسجيل 8 ساعات.</string>
+    <string name="recurring_err_overlap">يتداخل هذا الوقت مع القاعدة "%1$s" على القناة نفسها.</string>
+    <string name="recurring_monthly">شهريًا في اليوم %1$d</string>
+</resources>

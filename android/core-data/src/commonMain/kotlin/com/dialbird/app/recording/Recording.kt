@@ -188,6 +188,9 @@ interface RecordingDao {
     @Query("UPDATE recordings SET startMs=:startMs, endMs=:endMs, prePaddingMinutes=:prePad, postPaddingMinutes=:postPad WHERE id=:id AND status='Scheduled'")
     suspend fun updateScheduledWindow(id: String, startMs: Long, endMs: Long, prePad: Int, postPad: Int): Int
 
+    @Query("UPDATE recordings SET title=:title WHERE id=:id AND status='Scheduled'")
+    suspend fun updateScheduledTitle(id: String, title: String): Int
+
     // M51: Remap a scheduled recording's channelId by primary key (safe against chained old1->old2->new3 swaps).
     @Query("UPDATE recordings SET channelId=:newChannelId WHERE id=:id AND status='Scheduled'")
     suspend fun updateScheduledChannelId(id: String, newChannelId: String): Int

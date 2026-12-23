@@ -15,6 +15,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import com.dialbird.app.ui.DialbirdConfirmDialog
+import com.dialbird.app.ui.ReminderAlarmNotice
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -312,6 +313,12 @@ fun ProgramDetailDialog(
                         }
                     }
                 }
+            }
+            if (actionPlan.actions.any {
+                    it.kind == GuideProgramActionKind.SET_REMINDER || it.kind == GuideProgramActionKind.CANCEL_REMINDER
+                }
+            ) {
+                ReminderAlarmNotice()
             }
         }
     }

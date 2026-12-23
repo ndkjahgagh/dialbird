@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="reminder_exact_title">提醒可能会延迟</string>
+    <string name="reminder_exact_body">Android 未允许 Dialbird 使用精确闹钟，提醒可能会晚几分钟。请允许“闹钟和提醒”权限，以便准时收到提醒。</string>
+</resources>
