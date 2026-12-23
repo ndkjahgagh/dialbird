@@ -31,6 +31,17 @@ class ProviderEventsTest {
         assertEquals(archived, events.single { it.isCompleted }.catchupProgram)
     }
 
+    @Test fun guideFillerIsNotAnEvent() {
+        val team = channel("a", "Rangers Sports Network")
+        fun listed(title: String) = ProviderEvents.discover(
+            listOf(team),
+            mapOf("a" to listOf(EpgProgramEntity(sourceId = "a", tvgIdLower = "rsn", startEpochSec = 199000, endEpochSec = 201000, title = title))),
+            200000L,
+        ).map { it.title }
+        assertEquals(emptyList<String>(), listed("Next game: Texas Rangers at Kansas City Royals at 02/19/2027 2:35 PM EST"))
+        assertEquals(listOf("Texas Rangers at Kansas City Royals"), listed("Texas Rangers at Kansas City Royals"))
+    }
+
     @Test fun rejectsMoviesShowsAndPreviewsInSportsDirectories() {
         for (title in listOf("Grand Prix (1966)", "Ford v Ferrari (2019)", "Rocky (1976)", "Rush (2013)",
                 "Alien vs. Predator (2004)", "WWE Raw 11.23.26", "UFC 322 Countdown", "Wimbledon S01E01")) {

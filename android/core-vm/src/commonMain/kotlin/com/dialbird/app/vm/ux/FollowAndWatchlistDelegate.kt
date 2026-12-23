@@ -11,6 +11,7 @@ import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.recording.AutoDvrRuleEvaluator
 import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.Recording
@@ -419,6 +420,7 @@ internal class FollowAndWatchlistDelegate(
                 if (!ParentalGate.allowsEpgProgramRating(prog.contentRating, effectiveRules)) continue
                 for (rule in candidateRules) {
                     if (!UxPreferencesStore.matchesFollowedProgramme(rule, prog.title, chId)) continue
+                    if (SmartChannelMapper.isGuideFiller(prog.title)) continue
                     val dedupKey = "${rule.id}|$chId|${prog.providerStartEpochSec()}"
                     if (!seenMatches.add(dedupKey)) continue
                     val leadSec = rule.notifyBeforeMinutes.coerceIn(0, 120) * 60L

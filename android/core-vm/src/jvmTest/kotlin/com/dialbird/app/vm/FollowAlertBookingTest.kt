@@ -239,6 +239,17 @@ class FollowAlertBookingTest {
     }
 
     @Test
+    fun guideFillerNamingAFollowedTitleGetsNoAlert() = withEnv { env ->
+        val real = nowSec + 14_400L
+        env.db.epgProgramDao().insertBatch(
+            listOf(airing("a", nowSec + 7_200L).copy(title = "Next game: Big Match at 7:00 PM"), airing("b", real)),
+        )
+        env.evaluate()
+        assertEquals(listOf("b"), env.ui.value.upcomingFollowedMatches.map { it.channelId })
+        assertEquals(listOf(alertId("b", real)), env.pendingIds())
+    }
+
+    @Test
     fun followAddedDuringASettingsReloadIsKept() = withEnv { env ->
         env.prefs.onSpeedHistoryRead = { assertNotNull(env.controller.toggleFollowProgramme("New Show")) }
         env.controller.reloadUxAndProfilePrefs("default")

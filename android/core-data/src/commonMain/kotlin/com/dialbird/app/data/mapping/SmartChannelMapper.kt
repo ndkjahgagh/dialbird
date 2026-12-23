@@ -407,6 +407,12 @@ object SmartChannelMapper {
         """(?:\b(?:no\s+(?:live\s+)?(?:event|game|match|stream)|off[\s-]*air|coming\s+soon|starting\s+soon|to\s+be\s+announced|tba|placeholder|standby|stay\s+tuned|only\s+on\s+live)\b|\|\s*upcoming\b|\bupcoming\s*$)""",
         RegexOption.IGNORE_CASE,
     )
+    private val GUIDE_FILLER_RE = Regex(
+        """\bno (live )?(games?|events?|match(es)?|fights?|races?|broadcasts?) """ +
+            """(right now|scheduled|today|tonight|currently|available|airing|at this time)\b|""" +
+            """^\s*(next|upcoming) (game|event|match|fight|race)\s*[:\-–—]|^\s*upcoming\s*[:\-–—]""",
+        RegexOption.IGNORE_CASE,
+    )
     private val ENDED_EVENT_RE = Regex("""^\s*(?:end|ended|off\s*air)\s*\|""", RegexOption.IGNORE_CASE)
     private val COLON_SLOT_ONLY_RE = Regex("""^\s*:[^:]{1,40}\s*$""")
     private val TRAILING_EMPTY_DELIM_RE = Regex("""[|:\-]\s*$""")
@@ -847,6 +853,9 @@ object SmartChannelMapper {
     }
 
     fun isEventContext(group: String): Boolean = eventContext.containsMatchIn(group)
+
+    /** Guides fill the gaps on team and event channels with titles that name the team but show nothing to record. */
+    fun isGuideFiller(title: String): Boolean = GUIDE_FILLER_RE.containsMatchIn(title)
 
     fun isNamedProviderEvent(title: String): Boolean =
         (namedEventKeyword.containsMatchIn(title) || hasUnicodeMatchup(title)) && !nonEvent.containsMatchIn(title)
