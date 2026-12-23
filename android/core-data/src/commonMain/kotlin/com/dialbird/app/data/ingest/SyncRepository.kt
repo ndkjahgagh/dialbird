@@ -65,6 +65,8 @@ enum class SyncStringKey {
     ERR_PORTAL_REPLAYS_UNAVAILABLE,
     ERR_PLAYLIST_URL_BLANK,
     ERR_PLAYLIST_CATALOG_LIMIT,
+    ERR_PLAYLIST_PARTIAL,
+    ERR_PLAYLIST_SHRANK,
     ERR_SELECT_DOC_AGAIN,
     PLURAL_INSECURE_LIVE_ENTRIES,
     ERR_NO_LIVE_CHANNELS,
@@ -1205,6 +1207,7 @@ class SyncRepository(
                     val rebound = SmartChannelMapper.reclassifyExistingChannels(src, existing, marketPrefs)
                     if (rebound.isNotEmpty()) {
                         db.channelDao().updateReclassifiedChannels(rebound)
+                        db.playlistSourceDao().clearLineupDigest(src.id)
                     }
                 }
                 deduplicateLocked()
@@ -1244,6 +1247,7 @@ class SyncRepository(
         ).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
         val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
         val stagingId = "${source.id}__staging"
+        var heldReadCount = 0
 
         return runCatching {
             val sType = SourceType.fromString(source.sourceType)
@@ -1280,6 +1284,13 @@ class SyncRepository(
             pruneCandidates?.removeAll(protectedIds)
             val ingestCtx = PlaylistIngestContext(
                 preferenceIds = preferenceIds,
+                savedIds = if (sType == SourceType.XTREAM || sType == SourceType.STALKER) {
+                    ChannelIdRemapper.collectUserReferencedIds(db) + preferenceIds
+                } else {
+                    emptySet()
+                },
+                confirmedReadCount = effectiveGuideHealthStore.snapshot()[source.id]?.heldReadCount ?: 0,
+                onHeld = { heldReadCount = it },
                 protectedIds = protectedIds,
                 source = source,
                 secrets = secrets,
@@ -1384,6 +1395,8 @@ class SyncRepository(
             }
             if (exc is CancellationException) throw exc
             SyncRequests.checkActive()
+            // Saved only now, so that a backup address tried in the same refresh cannot confirm the short list.
+            if (heldReadCount > 0) effectiveGuideHealthStore.recordHeldReadCount(source.id, heldReadCount)
             val safeErr = providerError(exc, secrets)
             PlaylistSyncInternalResult(updatedSource = source, playlistError = safeErr)
         }

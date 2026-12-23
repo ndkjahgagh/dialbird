@@ -434,6 +434,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
                 connection.execSQL("DROP INDEX IF EXISTS `index_channels_visibility_sortOrder`")
                 connection.execSQL("DROP INDEX IF EXISTS `index_epg_programs_staging_sourceId_feedKey`")
                 connection.execSQL("ALTER TABLE `epg_programs_staging` ADD COLUMN `liveId` INTEGER NOT NULL DEFAULT 0")
+                connection.execSQL("ALTER TABLE `playlist_sources` ADD COLUMN `lineupDigest` TEXT NOT NULL DEFAULT ''")
                 // Rows from old releases can hold credential placeholders that no longer expand. Read each playlist
                 // once more, so a saved validator always belongs to rows that this format wrote.
                 connection.execSQL(

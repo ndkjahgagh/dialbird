@@ -1258,6 +1258,8 @@
     <string name="err_sync_portal_guide_unavailable">门户节目单不可用，您可手动添加 XMLTV 地址。</string>
     <string name="err_sync_playlist_url_blank">播放列表地址为空</string>
     <string name="err_sync_playlist_catalog_limit">播放列表超出目录上限，已保留现有频道。</string>
+    <string name="err_sync_playlist_partial">此播放列表过大，仅导入了一部分。请选择分组以导入所需频道。</string>
+    <string name="err_sync_playlist_shrank">提供商发送的频道不到平时的一半，已保留现有频道。再次刷新即可接受较短的列表。</string>
     <string name="err_sync_local_doc_unavailable">无法访问本地文档</string>
     <string name="err_sync_select_doc_again">请重新选择播放列表文档以授予读取权限</string>
     <string name="err_sync_playlist_doc_unavailable">播放列表文档不可用</string>

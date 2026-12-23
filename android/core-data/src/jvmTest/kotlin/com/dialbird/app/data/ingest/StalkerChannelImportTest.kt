@@ -8,6 +8,7 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.FavoriteChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.TvgSourcePair
@@ -216,5 +217,24 @@ class StalkerChannelImportTest {
         val items = StalkerPortal(secrets, "agent", client).connectAsync()
             .vodItemsPageAsync(portal.id, categoryId = "9", categoryName = "Films").items
         assertEquals(mapOf("Late film" to true, "Family film" to false), items.associate { it.title to it.isAdult })
+    }
+
+    @Test
+    fun aRenumberedPortalChannelKeepsItsFavorite() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            db.playlistSourceDao().upsert(portal)
+            val store = InMemorySecretStore().apply { setSecrets(portal.id, secrets) }
+            val repo = SyncRepository(db = db, secretProvider = store, httpClient = client)
+            assertNull(repo.syncSingleSource(portal.id))
+            db.favoriteDao().upsert(FavoriteChannelEntity(db.channelDao().getBySource(portal.id).single().channelId))
+
+            channels = """[{"id":"6","name":"Beta","cmd":"live:6","tv_genre_id":"1"},{"id":"7","name":"Alpha","cmd":"live:7","tv_genre_id":"1"}]"""
+            assertNull(repo.syncSingleSource(portal.id))
+            val alpha = db.channelDao().getBySource(portal.id).single { it.title == "Alpha" }
+            assertEquals(listOf(alpha.channelId), db.favoriteDao().getAllIdsAcrossProfiles())
+        } finally {
+            db.close()
+        }
     }
 }

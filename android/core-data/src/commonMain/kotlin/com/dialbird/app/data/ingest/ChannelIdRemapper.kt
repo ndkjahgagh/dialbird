@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.ReminderEntity
+import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.data.db.DialbirdDatabase
@@ -73,25 +74,45 @@ internal object ChannelIdRemapper {
         return ids
     }
 
-    suspend fun computeRemapByStreamRef(
+    /** Saved channels of this source that the refresh did not list, as they are stored now. */
+    private suspend fun missingSavedRows(
         db: DialbirdDatabase,
         sourceId: String,
         seenIds: Set<String>,
-        preferenceIds: Set<String> = emptySet(),
+        preferenceIds: Set<String>,
+    ): List<ChannelEntity> = db.channelDao().getByIds((collectUserReferencedIds(db) + preferenceIds).toList())
+        .filter { it.sourceId == sourceId && it.channelId !in seenIds }
+
+    /**
+     * Follows a saved channel to its current ID by stream reference. When the provider renumbered it, follows it to
+     * the only new channel with the same name and either the same group or the same guide ID.
+     * [stillOffered] marks channels that are missing only because an import rule hides them.
+     */
+    suspend fun computeRemapByIdentity(
+        db: DialbirdDatabase,
+        sourceId: String,
+        stagingId: String,
+        seenIds: Set<String>,
+        preferenceIds: Set<String>,
+        stillOffered: (ChannelEntity) -> Boolean,
     ): Map<String, String> {
-        val refIds = collectUserReferencedIds(db) + preferenceIds
-        if (refIds.isEmpty()) return emptyMap()
-        val oldRows = refIds.chunked(500)
-            .flatMap { chunk -> db.channelDao().getByIds(chunk) }
-            .filter { it.sourceId == sourceId && it.channelId !in seenIds }
-        return buildMap {
-            for (old in oldRows) {
-                val candidateNewId = SmartChannelMapper.makeDeterministicChannelId(sourceId, old.streamRef)
-                if (candidateNewId in seenIds && candidateNewId != old.channelId) {
-                    put(old.channelId, candidateNewId)
-                }
-            }
-        }
+        val missing = missingSavedRows(db, sourceId, seenIds, preferenceIds)
+        val byRef = missing.associate { it.channelId to SmartChannelMapper.makeDeterministicChannelId(sourceId, it.streamRef) }
+            .filterValues { it in seenIds }
+        val renumbered = missing.filter { it.channelId !in byRef && !stillOffered(it) }
+        if (renumbered.isEmpty()) return byRef
+        fun name(title: String) = SmartChannelMapper.normalizeProviderText(title).lowercase()
+        val wanted = renumbered.mapTo(HashSet()) { name(it.title) }
+        val stagedByName = db.channelDao().stagedIdentities(stagingId).groupBy { name(it.title) }.filterKeys { it in wanted }
+        val byIdentity = renumbered.mapNotNull { old ->
+            val sharedGuide = old.tvgIdLower.takeIf { it.isNotBlank() && !it.startsWith("dialbird-name:") }
+            stagedByName[name(old.title)].orEmpty()
+                .singleOrNull { it.rawGroup == old.rawGroup || it.tvgId == sharedGuide }
+                ?.let { old.channelId to it.channelId }
+        }.toMap()
+        val installed = db.channelDao().getByIds(byIdentity.values.toList()).mapTo(HashSet()) { it.channelId }
+        val claims = (byRef.values + byIdentity.values).groupingBy { it }.eachCount()
+        return byRef + byIdentity.filterValues { it !in installed && claims[it] == 1 }
     }
 
     suspend fun computeRemapByTvgOrNumber(
@@ -104,13 +125,8 @@ internal object ChannelIdRemapper {
         dispatcharrTitles: Map<String, String>? = null,
         preferenceIds: Set<String> = emptySet(),
     ): Map<String, String> {
-        val refIds = collectUserReferencedIds(db) + preferenceIds
-        if (refIds.isEmpty()) return emptyMap()
-        val oldRows = refIds.chunked(500)
-            .flatMap { chunk -> db.channelDao().getByIds(chunk) }
-            .filter { it.sourceId == sourceId && it.channelId !in seenIds }
         return buildMap {
-            for (old in oldRows) {
+            for (old in missingSavedRows(db, sourceId, seenIds, preferenceIds)) {
                 val candidateNewId = newIdByTvgLower[old.tvgIdLower]
                     ?: old.channelNumber?.let { newIdByNum[it] }
                 if (dispatcharrTitles != null) {

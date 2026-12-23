@@ -47,6 +47,8 @@ data class SourceGuideHealthEntry(
     val maxProgramEndEpochSec: Long = 0L,
     /** v3.6.0: Last sync epoch seconds at which `maxProgramEndEpochSec` strictly increased. */
     val lastHorizonAdvanceEpochSec: Long = 0L,
+    /** Entries in a much shorter playlist that was held back. A second one of this size is accepted. */
+    val heldReadCount: Int = 0,
 )
 
 data class GuideHealthSummary(
@@ -335,10 +337,18 @@ class GuideHealthStore(
                 updatedAtMs = nowMs,
                 lastAttemptEpochSec = maxOf(prev.lastAttemptEpochSec, syncEpochSec),
                 consecutiveFailures = if (cleanErr.isEmpty()) 0 else (prev.consecutiveFailures + 1).coerceAtMost(6),
+                heldReadCount = 0,
             )
             trimLocked()
             persistLocked()
         }
+    }
+
+    fun recordHeldReadCount(sourceId: String, readCount: Int) = synchronized(lock) {
+        ensureLoadedLocked()
+        entries[sourceId] = (entries[sourceId] ?: SourceGuideHealthEntry(sourceId = sourceId)).copy(heldReadCount = readCount)
+        trimLocked()
+        persistLocked()
     }
 
     fun recordPlaylistFailure(

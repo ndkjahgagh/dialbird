@@ -711,6 +711,7 @@ class SourceSyncController(
                             db.playlistSourceDao().upsert(
                                 existing.copy(
                                     includedGroupsJson = encoded,
+                                    lastSyncReadCount = -1,
                                     playlistEtag = "",
                                     playlistLastModified = "",
                                     epgEtag = "",
@@ -1426,7 +1427,8 @@ class SourceSyncController(
                                 },
                                 providerConnectionLimit = knownLimit.takeIf { srcTypeEnum == SourceType.XTREAM },
                                 lastSyncEpochSec = if (samePlaylist) existing?.lastSyncEpochSec ?: 0L else 0L,
-                                lastSyncReadCount = if (samePlaylist) existing?.lastSyncReadCount ?: -1 else -1,
+                                lastSyncReadCount = if (samePlaylist && sameFilterSettings) existing?.lastSyncReadCount ?: -1 else -1,
+                                lineupDigest = "",
                                 lastSyncChannelCount = if (samePlaylist) existing?.lastSyncChannelCount ?: 0 else 0,
                                 lastSyncEpgCount = if (samePlaylist) existing?.lastSyncEpgCount ?: 0 else 0,
                                 lastSyncError = if (samePlaylist) existing?.lastSyncError.orEmpty() else "",

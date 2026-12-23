@@ -107,8 +107,14 @@ interface PlaylistSourceDao {
     @Query("UPDATE playlist_sources SET providerConnectionLimit = NULL, maxConnections = :effective WHERE id = :id")
     suspend fun clearVerifiedLimit(id: String, effective: Int)
 
-    @Query("UPDATE playlist_sources SET lastSyncReadCount = :readCount, lastSyncChannelCount = :channelCount WHERE id = :id")
-    suspend fun saveProvisionalCounts(id: String, readCount: Int, channelCount: Int)
+    @Query(
+        "UPDATE playlist_sources SET lastSyncReadCount = :readCount, lastSyncChannelCount = :channelCount, " +
+            "lineupDigest = :lineupDigest WHERE id = :id"
+    )
+    suspend fun saveLineup(id: String, readCount: Int, channelCount: Int, lineupDigest: String)
+
+    @Query("UPDATE playlist_sources SET lineupDigest = '' WHERE id = :id")
+    suspend fun clearLineupDigest(id: String)
 
     @Query(
         "UPDATE playlist_sources SET lastSyncEpochSec = :epochSec, lastSyncChannelCount = :channelCount, " +
@@ -225,6 +231,10 @@ interface ChannelDao {
 
     @Query("SELECT channelId, streamRef, tvgId, title, rawGroup FROM channels WHERE sourceId = :sourceId")
     suspend fun storedIdentities(sourceId: String): List<StoredStreamIdentity>
+
+    /** [StoredStreamIdentity.tvgId] holds the lower-case guide ID, which is private to the channel when it has none. */
+    @Query("SELECT channelId, streamRef, tvgIdLower AS tvgId, title, rawGroup FROM channels_staging WHERE sourceId = :stagingSourceId")
+    suspend fun stagedIdentities(stagingSourceId: String): List<StoredStreamIdentity>
 
     @Query("SELECT channelId, streamRef, tvgId, title, rawGroup FROM channels WHERE sourceId = :sourceId AND channelId > :after ORDER BY channelId LIMIT 256")
     suspend fun syncIdentityPage(sourceId: String, after: String): List<StoredStreamIdentity>

@@ -2,11 +2,11 @@
   "formatVersion": 1,
   "database": {
     "version": 19,
-    "identityHash": "23a64b67b77817dd11e7b1ef301d11e3",
+    "identityHash": "9a016f5d4472729a9e8c0bc56b387f4e",
     "entities": [
       {
         "tableName": "playlist_sources",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `sourceType` TEXT NOT NULL, `classificationMode` TEXT NOT NULL, `priority` INTEGER NOT NULL, `maxConnections` INTEGER NOT NULL, `includeUnmatchedGroups` INTEGER NOT NULL, `includeSportsReplayVod` INTEGER NOT NULL, `userAgent` TEXT NOT NULL, `epgOffsetMinutes` INTEGER NOT NULL, `enabled` INTEGER NOT NULL, `lastSyncEpochSec` INTEGER NOT NULL, `lastSyncChannelCount` INTEGER NOT NULL, `lastSyncEpgCount` INTEGER NOT NULL, `lastSyncError` TEXT NOT NULL, `accountExpiryEpochSec` INTEGER, `playlistEtag` TEXT NOT NULL, `playlistLastModified` TEXT NOT NULL, `epgEtag` TEXT NOT NULL, `epgLastModified` TEXT NOT NULL, `serverTimezone` TEXT NOT NULL, `lastSyncReadCount` INTEGER NOT NULL DEFAULT -1, `providerConnectionLimit` INTEGER, `includedGroupsJson` TEXT, `manualExpiryEpochSec` INTEGER, PRIMARY KEY(`id`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `sourceType` TEXT NOT NULL, `classificationMode` TEXT NOT NULL, `priority` INTEGER NOT NULL, `maxConnections` INTEGER NOT NULL, `includeUnmatchedGroups` INTEGER NOT NULL, `includeSportsReplayVod` INTEGER NOT NULL, `userAgent` TEXT NOT NULL, `epgOffsetMinutes` INTEGER NOT NULL, `enabled` INTEGER NOT NULL, `lastSyncEpochSec` INTEGER NOT NULL, `lastSyncChannelCount` INTEGER NOT NULL, `lastSyncEpgCount` INTEGER NOT NULL, `lastSyncError` TEXT NOT NULL, `accountExpiryEpochSec` INTEGER, `playlistEtag` TEXT NOT NULL, `playlistLastModified` TEXT NOT NULL, `epgEtag` TEXT NOT NULL, `epgLastModified` TEXT NOT NULL, `serverTimezone` TEXT NOT NULL, `lastSyncReadCount` INTEGER NOT NULL DEFAULT -1, `providerConnectionLimit` INTEGER, `includedGroupsJson` TEXT, `manualExpiryEpochSec` INTEGER, `lineupDigest` TEXT NOT NULL DEFAULT '', PRIMARY KEY(`id`))",
         "fields": [
           {
             "fieldPath": "id",
@@ -154,6 +154,13 @@
             "fieldPath": "manualExpiryEpochSec",
             "columnName": "manualExpiryEpochSec",
             "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "lineupDigest",
+            "columnName": "lineupDigest",
+            "affinity": "TEXT",
+            "notNull": true,
+            "defaultValue": "''"
           }
         ],
         "primaryKey": {
@@ -2460,7 +2467,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '23a64b67b77817dd11e7b1ef301d11e3')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '9a016f5d4472729a9e8c0bc56b387f4e')"
     ]
   }
 }

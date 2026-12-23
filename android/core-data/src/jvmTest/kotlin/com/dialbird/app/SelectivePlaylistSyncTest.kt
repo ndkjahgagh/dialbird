@@ -12,9 +12,11 @@ import com.dialbird.app.data.db.RecentChannelEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.LocalDocumentOpener
+import com.dialbird.app.data.ingest.M3uStreamParser
 import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.data.ingest.XtreamClient
+import com.dialbird.app.recording.Recording
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
@@ -249,6 +251,8 @@ class SelectivePlaylistSyncTest {
             val id = db.channelDao().getBySource(source.id).single { it.title == "Channel 11" }.channelId
             db.channelPrefDao().upsert(ChannelPrefEntity(channelId = id, customTitle = "Saved"))
             ids = if (churn) (1..5) + (12..17) else (1..5).toList()
+            // Fewer than half is held once and accepted when the next refresh agrees.
+            if (!churn) assertEquals(1, repo.syncAllEnabledSources().failedSources)
             assertEquals(ids.size, repo.syncAllEnabledSources().totalVisibleChannels)
             assertEquals("Saved", db.channelPrefDao().getById(id)?.customTitle)
             ids = (1..11).toList()
@@ -554,5 +558,98 @@ class SelectivePlaylistSyncTest {
         db.playlistSourceDao().upsert(m3u)
         assertEquals(3, repo.syncAllEnabledSources().totalVisibleChannels)
         assertEquals("Saved", db.channelPrefDao().getById(id)?.customTitle)
+    }
+
+    @Test
+    fun anIdenticalProviderReplyDoesNotRepublishTheCatalogue() = withDb { db ->
+        var title = "News"
+        val provider = Provider(mapOf("a" to "News")) { "[${row("a", 1, title)}]" }
+        val secrets = InMemorySecretStore().apply { setSecrets(source.id, credentials) }
+        db.playlistSourceDao().upsert(source)
+        val repo = SyncRepository(db, secrets, httpClient = provider.http)
+        assertNull(repo.syncSingleSource(source.id))
+        val revision = SyncRepository.catalogRevision.value
+        assertNull(repo.syncSingleSource(source.id))
+        assertEquals(revision, SyncRepository.catalogRevision.value)
+        title = "News 24"
+        assertNull(repo.syncSingleSource(source.id))
+        assertEquals(revision + 1, SyncRepository.catalogRevision.value)
+        assertEquals("News 24", db.channelDao().getBySource(source.id).single().title)
+    }
+
+    @Test
+    fun renumberedChannelsKeepSavedDataOnlyWhenTheMatchIsCertain() = withDb { db ->
+        var streams = listOf(row("a", 1, "Alpha"), row("a", 2, "Beta"), row("a", 3, "Gamma"), row("b", 4, "Delta"))
+        val provider = Provider(mapOf("a" to "News", "b" to "Sports")) { streams.joinToString(",", "[", "]") }
+        val secrets = InMemorySecretStore().apply { setSecrets(source.id, credentials) }
+        db.playlistSourceDao().upsert(source)
+        val repo = SyncRepository(db, secrets, httpClient = provider.http)
+        assertNull(repo.syncSingleSource(source.id))
+        val old = db.channelDao().getBySource(source.id).associate { it.title to it.channelId }
+        old.values.forEach { db.favoriteDao().upsert(FavoriteChannelEntity(it)) }
+        db.recordingDao().insert(Recording("booked", old.getValue("Alpha"), source.id, "Alpha", "News", "tv1", "Show", 10, 200))
+
+        // Alpha moves. Beta comes back twice. Gamma and Delta trade numbers, which keeps both IDs in use.
+        streams = listOf(row("a", 11, "Alpha"), row("a", 12, "Beta"), row("a", 13, "Beta"), row("b", 3, "Delta"), row("a", 4, "Gamma"))
+        repo.syncAllEnabledSources()
+        val alpha = db.channelDao().getBySource(source.id).single { it.title == "Alpha" }.channelId
+        val saved = db.favoriteDao().getAllIdsAcrossProfiles().toSet()
+        assertTrue(alpha in saved && old.getValue("Alpha") !in saved)
+        assertEquals(alpha, db.recordingDao().find("booked")?.channelId)
+        assertTrue(db.channelDao().getBySource(source.id).filter { it.title == "Beta" }.none { it.channelId in saved })
+        assertTrue(old.getValue("Gamma") in saved && old.getValue("Delta") in saved)
+    }
+
+    @Test
+    fun aMuchShorterReplyIsHeldUntilALaterRefreshAgrees() = withDb { db ->
+        var count = 20
+        val provider = Provider(mapOf("a" to "News")) { (1..count).joinToString(",", "[", "]") { row("a", it) } }
+        val secrets = InMemorySecretStore().apply {
+            setSecrets(source.id, credentials.copy(xtreamBackupBaseUrl = "https://backup.example.org"))
+        }
+        db.playlistSourceDao().upsert(source)
+        val repo = SyncRepository(db, secrets, httpClient = provider.http)
+        assertNull(repo.syncSingleSource(source.id))
+
+        count = 6
+        // The backup address returns the same short list, which is not a second refresh.
+        assertNotNull(repo.syncSingleSource(source.id))
+        assertEquals(20, db.channelDao().countForSource(source.id))
+        count = 3
+        assertNotNull(repo.syncSingleSource(source.id))
+        assertEquals(20, db.channelDao().countForSource(source.id))
+        assertNull(repo.syncSingleSource(source.id))
+        assertEquals(3, db.channelDao().countForSource(source.id))
+    }
+
+    @Test
+    fun anOversizedPlaylistImportsItsFirstChannelsAndSaysSo() = withDb { db ->
+        val limit = M3uStreamParser.DEFAULT_MAX_ENTRIES
+        var padding = 0
+        fun entry(group: String, name: String) = "#EXTINF:-1 group-title=\"$group\",$name\nhttps://example.org/$name.ts\n"
+        val opener = object : LocalDocumentOpener {
+            override fun openBufferedSource(uriString: String) = Buffer().apply {
+                writeUtf8("#EXTM3U\n")
+                repeat(padding) { writeUtf8(entry("Filler", "f$it")) }
+                writeUtf8(entry("News", "last"))
+            }
+        }
+        val local = SourceSecrets(playlistUrl = "content://local/large.m3u")
+        val m3u = source.copy(sourceType = SourceType.M3U_PLAYLIST.name)
+        db.playlistSourceDao().upsert(m3u)
+        val repo = SyncRepository(db, InMemorySecretStore().apply { setSecrets(source.id, local) }, localDocumentOpener = opener)
+        assertEquals(1, repo.syncAllEnabledSources().totalVisibleChannels)
+        val last = db.channelDao().getBySource(source.id).single().channelId
+        db.favoriteDao().upsert(FavoriteChannelEntity(last))
+
+        padding = limit
+        assertEquals(setOf("Filler", "News"), repo.fetchAvailableGroupsForSource(m3u, local).map { it.groupName }.toSet())
+        assertEquals(limit, repo.syncAllEnabledSources().totalVisibleChannels)
+        assertTrue("too large" in assertNotNull(db.playlistSourceDao().getById(source.id)).lastSyncError)
+        assertTrue(last in db.favoriteDao().getAllIdsAcrossProfiles())
+
+        db.playlistSourceDao().upsert(m3u.copy(includedGroupsJson = SourceGroupFilter.encodeAllowedGroups(listOf("News"))))
+        assertEquals(1, repo.syncAllEnabledSources().totalVisibleChannels)
+        assertEquals("", assertNotNull(db.playlistSourceDao().getById(source.id)).lastSyncError)
     }
 }

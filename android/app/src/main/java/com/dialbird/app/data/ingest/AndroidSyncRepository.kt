@@ -82,6 +82,8 @@ private class AndroidSyncMessageResolver(context: Context) : SyncMessageResolver
             SyncStringKey.ERR_PORTAL_REPLAYS_UNAVAILABLE -> R.string.err_sync_portal_replays_unavailable
             SyncStringKey.ERR_PLAYLIST_URL_BLANK -> R.string.err_sync_playlist_url_blank
             SyncStringKey.ERR_PLAYLIST_CATALOG_LIMIT -> R.string.err_sync_playlist_catalog_limit
+            SyncStringKey.ERR_PLAYLIST_PARTIAL -> R.string.err_sync_playlist_partial
+            SyncStringKey.ERR_PLAYLIST_SHRANK -> R.string.err_sync_playlist_shrank
             SyncStringKey.ERR_SELECT_DOC_AGAIN -> R.string.err_sync_select_doc_again
             SyncStringKey.ERR_NO_LIVE_CHANNELS -> R.string.err_sync_no_live_channels
             SyncStringKey.ERR_EMPTY_XMLTV_RESPONSE -> R.string.err_sync_empty_xmltv_response

@@ -1746,7 +1746,7 @@ internal class BackupRestoreService(
                     epgOffsetMinutes = s.epgOffsetMinutes.coerceIn(-720, 720),
                     enabled = s.enabled,
                     lastSyncEpochSec = if (preserveExistingMeta) existing?.lastSyncEpochSec ?: 0L else 0L,
-                    lastSyncReadCount = if (preserveExistingMeta) existing?.lastSyncReadCount ?: -1 else -1,
+                    lastSyncReadCount = if (preservePlaylistValidators) existing?.lastSyncReadCount ?: -1 else -1,
                     lastSyncChannelCount = if (preserveExistingMeta) existing?.lastSyncChannelCount ?: 0 else 0,
                     lastSyncEpgCount = if (preserveExistingMeta) existing?.lastSyncEpgCount ?: 0 else 0,
                     lastSyncError = if (preserveExistingMeta) existing?.lastSyncError.orEmpty() else "",

@@ -1373,6 +1373,8 @@
     <string name="err_sync_portal_guide_unavailable">دليل البوابة غير متاح. يمكنك إضافة رابط XMLTV.</string>
     <string name="err_sync_playlist_url_blank">رابط قائمة التشغيل فارغ</string>
     <string name="err_sync_playlist_catalog_limit">تتجاوز قائمة التشغيل حد الكتالوج. تم الاحتفاظ بالقنوات الحالية.</string>
+    <string name="err_sync_playlist_partial">قائمة التشغيل كبيرة جدًا، لذلك تم استيراد جزء منها فقط. اختر المجموعات لاستيراد القنوات التي تريدها.</string>
+    <string name="err_sync_playlist_shrank">أرسل المزوّد أقل من نصف القنوات المعتادة. تم الاحتفاظ بالقنوات الحالية. حدّث مرة أخرى لقبول القائمة الأقصر.</string>
     <string name="err_sync_local_doc_unavailable">الوصول إلى المستند المحلي غير متاح</string>
     <string name="err_sync_select_doc_again">حدد مستند قائمة التشغيل مجددًا لمنح إذن القراءة</string>
     <string name="err_sync_playlist_doc_unavailable">مستند قائمة التشغيل غير متاح</string>

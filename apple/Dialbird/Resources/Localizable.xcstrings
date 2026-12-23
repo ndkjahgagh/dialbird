@@ -36967,6 +36967,232 @@
         }
       }
     },
+    "err_sync_playlist_partial": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This playlist is too large, so only part of it was imported. Choose groups to import the channels you want."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La lista es demasiado grande y solo se importó una parte. Elige grupos para importar los canales que quieras."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此播放列表过大，仅导入了一部分。请选择分组以导入所需频道。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "यह प्लेलिस्ट बहुत बड़ी है, इसलिए इसका केवल कुछ हिस्सा आयात हुआ। अपने मनचाहे चैनल आयात करने के लिए समूह चुनें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "قائمة التشغيل كبيرة جدًا، لذلك تم استيراد جزء منها فقط. اختر المجموعات لاستيراد القنوات التي تريدها."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esta playlist é grande demais e só uma parte foi importada. Escolha grupos para importar os canais que você quer."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cette playlist est trop volumineuse et n’a été importée qu’en partie. Choisissez des groupes pour importer les chaînes voulues."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diese Playlist ist zu groß und wurde nur teilweise importiert. Wähle Gruppen aus, um die gewünschten Kanäle zu importieren."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Questa playlist è troppo grande ed è stata importata solo in parte. Scegli i gruppi per importare i canali che vuoi."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deze playlist is te groot en is maar gedeeltelijk geïmporteerd. Kies groepen om de gewenste kanalen te importeren."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ta playlista jest zbyt duża, więc zaimportowano tylko jej część. Wybierz grupy, aby zaimportować żądane kanały."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bu oynatma listesi çok büyük olduğundan yalnızca bir kısmı içe aktarıldı. İstediğiniz kanalları içe aktarmak için grup seçin."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このプレイリストは大きすぎるため、一部のみ取り込みました。必要なチャンネルを取り込むにはグループを選択してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "재생목록이 너무 커서 일부만 가져왔습니다. 원하는 채널을 가져오려면 그룹을 선택하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Цей список відтворення завеликий, тому імпортовано лише його частину. Виберіть групи, щоб імпортувати потрібні канали."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spellistan är för stor, så bara en del importerades. Välj grupper för att importera de kanaler du vill ha."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Αυτή η λίστα είναι πολύ μεγάλη και εισήχθη μόνο ένα μέρος της. Επιλέξτε ομάδες για να εισαγάγετε τα κανάλια που θέλετε."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Этот плейлист слишком большой, поэтому импортирована только его часть. Выберите группы, чтобы импортировать нужные каналы."
+          }
+        }
+      }
+    },
+    "err_sync_playlist_shrank": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The provider sent less than half of the usual channels. Existing channels retained. Refresh again to accept the shorter list."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El proveedor envió menos de la mitad de los canales habituales. Se conservaron los canales existentes. Actualiza de nuevo para aceptar la lista más corta."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提供商发送的频道不到平时的一半，已保留现有频道。再次刷新即可接受较短的列表。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "प्रदाता ने सामान्य से आधे से भी कम चैनल भेजे। मौजूदा चैनल सुरक्षित रखे गए हैं। छोटी सूची स्वीकार करने के लिए फिर से रीफ़्रेश करें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "أرسل المزوّد أقل من نصف القنوات المعتادة. تم الاحتفاظ بالقنوات الحالية. حدّث مرة أخرى لقبول القائمة الأقصر."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O provedor enviou menos da metade dos canais habituais. Os canais existentes foram mantidos. Atualize de novo para aceitar a lista menor."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le fournisseur a envoyé moins de la moitié des chaînes habituelles. Chaînes existantes conservées. Actualisez à nouveau pour accepter la liste réduite."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Anbieter hat weniger als die Hälfte der üblichen Kanäle gesendet. Vorhandene Kanäle beibehalten. Aktualisiere erneut, um die kürzere Liste zu übernehmen."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Il provider ha inviato meno della metà dei canali abituali. Canali esistenti mantenuti. Aggiorna di nuovo per accettare l’elenco ridotto."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De provider stuurde minder dan de helft van de gebruikelijke kanalen. Bestaande kanalen behouden. Vernieuw opnieuw om de kortere lijst te accepteren."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dostawca przesłał mniej niż połowę zwykłej liczby kanałów. Zachowano istniejące kanały. Odśwież ponownie, aby zaakceptować krótszą listę."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sağlayıcı, her zamanki kanalların yarısından azını gönderdi. Mevcut kanallar korundu. Kısa listeyi kabul etmek için yeniden yenileyin."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロバイダーから届いたチャンネルが通常の半分未満でした。既存のチャンネルを保持しました。短いリストを受け入れるには、もう一度更新してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "제공업체가 평소의 절반도 안 되는 채널을 보냈습니다. 기존 채널을 유지했습니다. 짧은 목록을 적용하려면 다시 새로고침하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Постачальник надіслав менше половини звичних каналів. Наявні канали збережено. Оновіть ще раз, щоб прийняти коротший список."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Leverantören skickade färre än hälften av de vanliga kanalerna. Befintliga kanaler behölls. Uppdatera igen för att godta den kortare listan."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ο πάροχος έστειλε λιγότερα από τα μισά συνηθισμένα κανάλια. Τα υπάρχοντα κανάλια διατηρήθηκαν. Ανανεώστε ξανά για να αποδεχτείτε τη μικρότερη λίστα."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Провайдер прислал меньше половины обычных каналов. Существующие каналы сохранены. Обновите ещё раз, чтобы принять сокращённый список."
+          }
+        }
+      }
+    },
     "err_sync_playlist_url_blank": {
       "extractionState": "manual",
       "localizations": {
