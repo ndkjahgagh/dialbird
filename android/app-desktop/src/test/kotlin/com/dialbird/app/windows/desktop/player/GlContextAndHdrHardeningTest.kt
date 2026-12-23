@@ -78,6 +78,9 @@ class GlContextAndHdrHardeningTest {
         private var pendingError: Int = DesktopGlContext.GL_NO_ERROR
         private var nextId = 1
         private var boundPbo = 0
+        var boundFramebuffer = 0
+            private set
+        val readFramebuffers = mutableListOf<Int>()
         private var currentFrameMarker: Byte = 0
         private val pboStorage = HashMap<Int, Memory>()
         var deleteBuffersCalls = 0
@@ -122,6 +125,9 @@ class GlContextAndHdrHardeningTest {
         override fun pixelStorei(pname: Int, param: Int) = Unit
 
         override fun readPixels(x: Int, y: Int, width: Int, height: Int, format: Int, type: Int, pixels: Pointer?) {
+            readFramebuffers += boundFramebuffer
+            // As on a surfaceless context, framebuffer 0 has nothing to read.
+            if (boundFramebuffer == 0) return
             val buf = pboStorage[boundPbo] ?: return
             val bytes = ByteArray(width * height * 4) { currentFrameMarker }
             buf.write(0L, bytes, 0, bytes.size)
@@ -131,7 +137,10 @@ class GlContextAndHdrHardeningTest {
             for (i in 0 until count) outIds.setInt(i * 4L, nextId++)
         }
 
-        override fun bindFramebuffer(target: Int, fboId: Int) = Unit
+        override fun bindFramebuffer(target: Int, fboId: Int) {
+            boundFramebuffer = fboId
+        }
+
         override fun framebufferTexture2D(target: Int, attachment: Int, texTarget: Int, texId: Int, level: Int) = Unit
         override fun checkFramebufferStatus(target: Int): Int = DesktopGlContext.GL_FRAMEBUFFER_COMPLETE
 
@@ -179,6 +188,28 @@ class GlContextAndHdrHardeningTest {
         assertEquals("PBOs must be released on GL_OUT_OF_MEMORY", 1, pboOomGl.deleteBuffersCalls)
         assertEquals("FBO must be released on GL_OUT_OF_MEMORY", 1, pboOomGl.deleteFramebuffersCalls)
         assertEquals("Texture must be released on GL_OUT_OF_MEMORY", 1, pboOomGl.deleteTexturesCalls)
+    }
+
+    @Test
+    fun glPipelineReadsItsOwnFramebufferAfterTheRendererBindsAnother() {
+        val gl = FakeGlBindings()
+        val pipeline = GlFboPboPipeline(gl = gl, makeCurrentFn = { true })
+        val dst = Memory(4L * 4L * 4L)
+        var target = 0
+        gl.setNextRenderedByte(42)
+
+        val copied = pipeline.renderAndCopyBgra(4, 4, dst) { fbo ->
+            target = fbo
+            // libmpv binds framebuffer 0 before returning.
+            gl.bindFramebuffer(DesktopGlContext.GL_FRAMEBUFFER, 0)
+            true
+        }
+
+        assertTrue(copied)
+        assertTrue("render target must be an offscreen framebuffer", target != 0)
+        assertEquals(listOf(target), gl.readFramebuffers)
+        assertEquals(42.toByte(), dst.getByte(0L))
+        assertEquals("the pipeline must not leave its framebuffer bound", 0, gl.boundFramebuffer)
     }
 
     @Test

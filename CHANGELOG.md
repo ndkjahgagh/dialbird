@@ -36,6 +36,7 @@ The local database moves to Room schema `v17`. Existing recordings are kept, but
 - A maximum rating now applies in Multi-View and when playback switches to a backup channel.
 - Team recordings no longer book the same game twice, and recurring recordings work without a search term.
 - Desktop recordings create a missing recordings folder. Windows keeps wake tasks for bookings more than 48 hours away.
+- Video no longer shows black on Linux when frames are drawn through an offscreen graphics context.
 - Watch progress stays with the Plex or Jellyfin account it came from.
 - A recurring rule or channel filter that cannot be used is reported when restoring a backup.
 

@@ -526,6 +526,9 @@ internal class GlFboPboPipeline internal constructor(
         val currentPbo = pboIds[writeIndex]
         val prevPbo = pboIds[1 - writeIndex]
 
+        // libmpv leaves framebuffer 0 bound after rendering. A surfaceless EGL context has no default framebuffer,
+        // so reading without rebinding fails and shows black.
+        gl.bindFramebuffer(DesktopGlContext.GL_FRAMEBUFFER, fboId)
         gl.pixelStorei(DesktopGlContext.GL_PACK_ALIGNMENT, 4)
         gl.bindBuffer(DesktopGlContext.GL_PIXEL_PACK_BUFFER, currentPbo)
         gl.readPixels(0, 0, w, h, DesktopGlContext.GL_BGRA, DesktopGlContext.GL_UNSIGNED_BYTE, null)

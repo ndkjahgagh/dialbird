@@ -86,27 +86,26 @@ internal class SlicedUiStateHolder(initial: MainUiState) {
         }
 
     fun update(transform: (MainUiState) -> MainUiState) {
-        synchronized(updateLock) {
-            val prev = _uiState.value
-            val next = transform(prev)
-            if (prev === next || prev == next) return
-            next.inheritCatalogCaches(prev)
-            _uiState.value = next
-            publishChangedSlices(prev, next)
-        }
+        updateAndGet(transform)
     }
 
     fun updateAndGet(transform: (MainUiState) -> MainUiState): MainUiState =
-        synchronized(updateLock) {
+        synchronized(updateLock) { applyLocked(transform) }
+
+    // [raw] can be written without the lock, so publish with compare-and-set: a plain write would discard
+    // a raw write made while [transform] was running.
+    private fun applyLocked(transform: (MainUiState) -> MainUiState): MainUiState {
+        while (true) {
             val prev = _uiState.value
             val next = transform(prev)
-            if (prev !== next && prev != next) {
-                next.inheritCatalogCaches(prev)
-                _uiState.value = next
+            if (prev === next || prev == next) return prev
+            next.inheritCatalogCaches(prev)
+            if (_uiState.compareAndSet(prev, next)) {
                 publishChangedSlices(prev, next)
+                return next
             }
-            _uiState.value
         }
+    }
 
     private fun publishChangedSlices(prev: MainUiState, next: MainUiState) {
         if (_catalogState != null && catalogChanged(prev, next)) {

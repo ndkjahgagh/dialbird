@@ -17,4 +17,23 @@ class SliceProjection364Test {
         )) }
         assertEquals(holder.uiState.value.toEpgUiState(), holder.epgState.value)
     }
+
+    @Test
+    fun updateKeepsARawWriteMadeWhileItsTransformRuns() {
+        val holder = SlicedUiStateHolder(MainUiState())
+        val vodHub = holder.vodHubState
+        var transforms = 0
+
+        val result = holder.updateAndGet { cur ->
+            if (transforms++ == 0) holder.raw.value = cur.copy(personFilterQuery = "Nolan")
+            cur.copy(selectedOnDemandSourceKey = "jellyfin")
+        }
+
+        assertEquals(2, transforms)
+        assertEquals("Nolan", result.personFilterQuery)
+        assertEquals("jellyfin", result.selectedOnDemandSourceKey)
+        assertEquals(result, holder.value)
+        assertEquals("Nolan", vodHub.value.personFilterQuery)
+        assertEquals("jellyfin", vodHub.value.selectedOnDemandSourceKey)
+    }
 }

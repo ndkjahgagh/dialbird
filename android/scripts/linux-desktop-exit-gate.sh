@@ -43,7 +43,9 @@ failures=0
 probe() {
   echo "Running $*"
   local rc=0
-  timeout 180s java -Xmx900m -Duser.home="$HOME" -Dfile.encoding=UTF-8 \
+  # The app rejects software renderers for speed. Build hosts have no GPU, so allow one here;
+  # otherwise the native rendering test could never run.
+  timeout 180s java -Xmx900m -Duser.home="$HOME" -Dfile.encoding=UTF-8 -Ddialbird.mpv.allowSoftwareGlPbo=true \
     -Ddialbird.mpv.dir="$DIALBIRD_MPV_DIR" -Ddialbird.test.stagedNotices="$DIALBIRD_STAGED_NOTICES" -cp "$dir:$CLASSPATH" NativeExitGate "$@" || rc=$?
   echo "JVM exit $rc"
   if ((rc != 0)); then failures=$((failures+1)); fi
