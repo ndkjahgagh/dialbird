@@ -14,12 +14,12 @@ class DialbirdDatabaseMigration16To17Test {
         "index_channels_secondaryNetworkKey",
         "index_channels_callSign",
         "index_channels_network",
+        "index_channels_visibility_sortOrder",
     )
     private val keptIndexes = setOf(
         "index_channels_sourceId_visibility_bucket",
         "index_channels_canonicalKey",
         "index_channels_tvgIdLower",
-        "index_channels_visibility_sortOrder",
     )
 
     private suspend fun texts(db: DialbirdDatabase, sql: String, column: Int = 0): List<String> {
@@ -79,7 +79,7 @@ class DialbirdDatabaseMigration16To17Test {
 
     @Test
     fun migrationDropsOnlyTheUnusedChannelIndexesAndKeepsTheRows() = withMigratedDatabase { db ->
-        assertEquals(listOf("18"), texts(db, "PRAGMA user_version"))
+        assertEquals(listOf("19"), texts(db, "PRAGMA user_version"))
         assertEquals(keptIndexes, channelIndexes(db))
 
         val channel = assertNotNull(db.channelDao().getById("ch1"))
@@ -114,7 +114,6 @@ class DialbirdDatabaseMigration16To17Test {
             "canonicalKey = 'fox:kdfw'" to "index_channels_canonicalKey",
             "tvgIdLower = 'four.us'" to "index_channels_tvgIdLower",
             "sourceId = 'src1' AND visibility = 'visible'" to "index_channels_sourceId_visibility_bucket",
-            "visibility = 'visible' ORDER BY sortOrder" to "index_channels_visibility_sortOrder",
         )
         for ((where, index) in lookups) {
             // Column 3 of the plan is its description.

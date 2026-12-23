@@ -799,9 +799,6 @@ object StreamUrlResolver : StreamUrlResolverBase() {
 
     fun containsCredentialPlaceholder(raw: String): Boolean = hasUnexpandedCredentialPlaceholder(raw)
 
-    fun hasUnexpandablePlaceholder(raw: String, secrets: SourceSecrets): Boolean =
-        containsCredentialPlaceholder(raw) && hasUnexpandedCredentialPlaceholder(expandTokens(raw, secrets))
-
     private fun hasUnexpandedCredentialPlaceholder(raw: String): Boolean {
         fun containsAny(s: String): Boolean =
             PLACEHOLDER_TOKEN in s || PLACEHOLDER_XTREAM_USER in s ||

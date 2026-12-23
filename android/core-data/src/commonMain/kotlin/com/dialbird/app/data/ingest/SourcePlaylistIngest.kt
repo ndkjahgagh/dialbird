@@ -433,24 +433,10 @@ internal class SourcePlaylistIngest(
         val replaysKeyMatch = sampleReplayRef == null || runCatching {
             cipher.open(sampleReplayRef, allowLegacyV1WithoutAad = true)
         }.isSuccess
-        fun hasUnexpandableField(raw: String): Boolean {
-            if (raw.isEmpty()) return false
-            val plain = runCatching {
-                cipher.open(raw, allowLegacyPlaintext = true, allowLegacyV1WithoutAad = true)
-            }.getOrNull() ?: return false
-            return StreamUrlResolver.hasUnexpandablePlaceholder(plain, storedSecrets)
-        }
-        val canCheckPlaceholders = hasExistingChannels && !keyRotated && keyMatchesRows && replaysKeyMatch &&
+        return hasExistingChannels && !keyRotated && keyMatchesRows && replaysKeyMatch &&
             (source.playlistEtag.isNotBlank() || source.playlistLastModified.isNotBlank()) &&
             !db.channelDao().needsStreamProtection(source.id) &&
             !db.sportsReplayDao().needsStreamProtection(source.id)
-        val hasLegacyPlaceholder = canCheckPlaceholders &&
-            db.channelDao().storedChannelRefs(source.id).any { refs ->
-                hasUnexpandableField(refs.streamRef) ||
-                    hasUnexpandableField(refs.catchupSource) ||
-                    hasUnexpandableField(refs.drmLicenseRef)
-            }
-        return canCheckPlaceholders && !hasLegacyPlaceholder
     }
 
     suspend fun syncM3u(ctx: PlaylistIngestContext): SourcePlaylistOutcome {

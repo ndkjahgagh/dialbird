@@ -728,6 +728,8 @@ internal class BackupRestoreService(
                                 val sameEpgIdentity = existingSec != null &&
                                     existingSec.playlistUrl.trim() == cleanSec.playlistUrl.trim() &&
                                     existingSec.epgUrl.trim() == cleanSec.epgUrl.trim() &&
+                                    existingSec.exportHeaderName == cleanSec.exportHeaderName &&
+                                    existingSec.exportHeaderValue == StreamUrlResolver.sanitizeHeaderValue(cleanSec.exportHeaderValue) &&
                                     existingSec.xtreamBaseUrl.trim().trimEnd('/') == cleanSec.xtreamBaseUrl.trim().trimEnd('/') &&
                                     existingSec.xtreamUsername.trim() == cleanSec.xtreamUsername.trim() &&
                                     existingSec.xtreamPassword == cleanSec.xtreamPassword &&

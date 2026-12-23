@@ -301,7 +301,6 @@ class StalkerPortal(
                         endEpochSec = end,
                         title = title,
                         description = descr,
-                        normBlob = SmartChannelMapper.normalizeSearchBlob("$title $descr"),
                         isSpecificMatchup = IngestRegexes.MATCHUP_HINT_RE.containsMatchIn(title),
                     ),
                 )

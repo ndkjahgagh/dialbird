@@ -1389,9 +1389,8 @@ class SourceSyncController(
                         existing.includeUnmatchedGroups == source.includeUnmatchedGroups &&
                         existing.includeSportsReplayVod == source.includeSportsReplayVod &&
                         SourceGroupFilter.parseAllowedKeys(existing.includedGroupsJson) == SourceGroupFilter.parseAllowedKeys(source.includedGroupsJson)
-                    val keepPlaylistCache = samePlaylist && sameFilterSettings && sameAuthHeaders
-                    val sameEpg = samePlaylist && sameAuthHeaders && previous.epgUrl == cleanIncomingSecrets.epgUrl
-                    val keepEpgCache = sameEpg && sameFilterSettings
+                    // Stored stream addresses can hold placeholders for the credentials in the guide address too.
+                    val keepCaches = samePlaylist && sameFilterSettings && sameAuthHeaders && previous.epgUrl == cleanIncomingSecrets.epgUrl
                     val knownLimit = existing?.providerConnectionLimit?.takeIf { sameXtream }
                     val requested = (cleanIncomingSecrets.configuredMaxConnections ?: source.maxConnections).coerceIn(1, ProviderQuota.DEVICE_LIMIT)
                     val dispatcharrOverride = cleanIncomingSecrets.configuredMaxConnections?.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
@@ -1412,7 +1411,7 @@ class SourceSyncController(
                         xtreamFallbackBaseUrls = reboundEndpoints?.fallbackBaseUrls ?: cleanIncomingSecrets.xtreamFallbackBaseUrls,
                         configuredMaxConnections = if (isDispatcharr) dispatcharrOverride else requested,
                         streamStorageKey = cleanIncomingSecrets.streamStorageKey.ifBlank { previous.streamStorageKey },
-                        epgCacheScope = if (keepEpgCache) cleanIncomingSecrets.epgCacheScope.ifBlank { previous.epgCacheScope } else "",
+                        epgCacheScope = if (keepCaches) cleanIncomingSecrets.epgCacheScope.ifBlank { previous.epgCacheScope } else "",
                         discoveredEpgUrls = if (samePlaylist && cleanIncomingSecrets.discoveredEpgUrls.isEmpty()) previous.discoveredEpgUrls else cleanIncomingSecrets.discoveredEpgUrls,
                     )
                     withContext(kotlinx.coroutines.NonCancellable) {
@@ -1432,10 +1431,10 @@ class SourceSyncController(
                                 lastSyncEpgCount = if (samePlaylist) existing?.lastSyncEpgCount ?: 0 else 0,
                                 lastSyncError = if (samePlaylist) existing?.lastSyncError.orEmpty() else "",
                                 accountExpiryEpochSec = if (sameXtream) existing?.accountExpiryEpochSec else null,
-                                playlistEtag = if (keepPlaylistCache) existing?.playlistEtag.orEmpty() else "",
-                                playlistLastModified = if (keepPlaylistCache) existing?.playlistLastModified.orEmpty() else "",
-                                epgEtag = if (keepEpgCache) existing?.epgEtag.orEmpty() else "",
-                                epgLastModified = if (keepEpgCache) existing?.epgLastModified.orEmpty() else "",
+                                playlistEtag = if (keepCaches) existing?.playlistEtag.orEmpty() else "",
+                                playlistLastModified = if (keepCaches) existing?.playlistLastModified.orEmpty() else "",
+                                epgEtag = if (keepCaches) existing?.epgEtag.orEmpty() else "",
+                                epgLastModified = if (keepCaches) existing?.epgLastModified.orEmpty() else "",
                                 serverTimezone = if (sameXtream) existing?.serverTimezone.orEmpty() else "",
                                 manualExpiryEpochSec = com.dialbird.app.data.config.SourceExpiryPolicy.sanitizeEpochSec(source.manualExpiryEpochSec),
                             ))

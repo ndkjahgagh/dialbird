@@ -7,8 +7,7 @@ import com.dialbird.app.data.db.ChannelGuideAliasRow
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
-import com.dialbird.app.data.db.runInWriteTransaction
-import com.dialbird.app.data.db.runWithScopedEpgFtsRefresh
+import com.dialbird.app.data.db.commitStagedGuide
 import com.dialbird.app.data.db.toStaging
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
@@ -199,13 +198,13 @@ internal object EpgSyncCoordinator {
         return try {
             db.epgProgramDao().deleteStagingBySource(stagingId)
             val totalInserted = portal.guideStreamingAsync(stagingId, epgIds, batchSize = 500) { chunk ->
-                db.epgProgramDao().insertStagingBatch(chunk.map { it.toStaging(stagingSourceId = stagingId) })
+                db.epgProgramDao().stageAgainstLive(source.id, chunk.map { it.toStaging(stagingSourceId = stagingId) })
             }
             if (totalInserted > 0) {
-                db.runWithScopedEpgFtsRefresh(source.id) {
+                val guideChanged = db.commitStagedGuide(stagingId, source.id) {
                     db.epgProgramDao().commitStagingPrograms(stagingId, source.id)
                 }
-                onPublished()
+                if (guideChanged) onPublished()
                 EpgSyncOutcome(
                     keptCount = totalInserted,
                     etag = source.epgEtag,
@@ -258,6 +257,8 @@ internal object EpgSyncCoordinator {
         retryOnTransientAbort: suspend (maxRetries: Int, block: suspend () -> Unit) -> Unit,
         providerError: (Throwable, SourceSecrets) -> String,
         emptyXmltvPreservedMessage: () -> String,
+        readFeedValidators: () -> String,
+        saveFeedValidators: (String) -> Unit,
         onPublished: () -> Unit,
     ): EpgSyncOutcome {
         val existingCount = db.epgProgramDao().countForSource(source.id)
@@ -291,15 +292,20 @@ internal object EpgSyncCoordinator {
 
         return runCatching {
             val singleFeed = epgUrls.size == 1
-            val scope = if (singleFeed) computeEpgScope(
-                url = epgUrls.single(),
+            val requestScope = computeEpgScope(
+                url = epgUrls.joinToString("\n"),
                 day = nowSec / 86_400L,
                 catchupDays = maxCatchupDays,
                 ids = activeTvgIdsLower,
                 displayNameToTvgLower = displayNameToTvgIdLower,
                 fallbackTargets = fallbackTargets,
-            ) else ""
-            val reuseValidators = singleFeed && existingCount > 0 && scope == secrets.epgCacheScope
+            )
+            val scope = if (singleFeed) requestScope else ""
+            // Several feeds: the scope, then a "key, ETag, Last-Modified" line for each feed.
+            val savedFeeds = if (singleFeed) emptyList() else readFeedValidators().split('\n')
+            var reuseValidators = existingCount > 0 && requestScope == (if (singleFeed) secrets.epgCacheScope else savedFeeds[0])
+            val feedValidators = LinkedHashMap<Long, String>()
+            var guideChanged = false
             var latestEtag = source.epgEtag
             var latestLastMod = source.epgLastModified
             var totalKept = 0
@@ -337,7 +343,8 @@ internal object EpgSyncCoordinator {
                         sourceLocalIds = sourceLocalIds,
                         deferCatchupPublication = true,
                     ) { batch ->
-                        db.epgProgramDao().insertStagingBatch(
+                        db.epgProgramDao().stageAgainstLive(
+                            source.id,
                             batch.map { it.toStaging(stagingSourceId = targetStaging, feedKeyOverride = feedKey) },
                         )
                     }
@@ -370,19 +377,22 @@ internal object EpgSyncCoordinator {
                     db.epgProgramDao().deleteStagingBySource(feedStagingId)
                     return 0
                 }
-                if (existingCount > 0) {
-                    return db.epgProgramDao().commitStagingProgramsPreservingUnrefreshed(
-                        stagingSourceId = stagingId,
-                        liveSourceId = source.id,
-                        winStart = winStart,
-                        winEnd = winEnd,
-                        configuredKeys = keys.values.toList(),
-                        partialRefresh = succeededFeedKeys.size < keys.size,
-                        refreshedBodyKeys = refreshedBodyKeys.toList(),
-                    )
+                guideChanged = db.commitStagedGuide(stagingId, source.id, winStart, keys.values - refreshedBodyKeys) {
+                    if (existingCount > 0) {
+                        db.epgProgramDao().commitStagingProgramsPreservingUnrefreshed(
+                            stagingSourceId = stagingId,
+                            liveSourceId = source.id,
+                            winStart = winStart,
+                            winEnd = winEnd,
+                            configuredKeys = keys.values.toList(),
+                            partialRefresh = succeededFeedKeys.size < keys.size,
+                            refreshedBodyKeys = refreshedBodyKeys.toList(),
+                        )
+                    } else {
+                        db.epgProgramDao().commitStagingPrograms(stagingId, source.id)
+                    }
                 }
-                db.epgProgramDao().commitStagingPrograms(stagingId, source.id)
-                return if (singleFeed) stagedCount else db.epgProgramDao().countForSource(source.id)
+                return db.epgProgramDao().countForSource(source.id)
             }
 
             suspend fun fetchAndStageFeedWithFallback(
@@ -420,6 +430,12 @@ internal object EpgSyncCoordinator {
                     }
                 }.distinct()
 
+                val saved = savedFeeds.drop(1).map { it.split('\t') }.firstOrNull { it[0] == feedKey.toString() }
+                val savedEtag = if (singleFeed) source.epgEtag else saved?.getOrNull(1).orEmpty()
+                val savedLastModified = if (singleFeed) source.epgLastModified else saved?.getOrNull(2).orEmpty()
+                val savedLine = "$feedKey\t$savedEtag\t$savedLastModified"
+                // A feed that fails keeps its rows, so what is known about them still holds.
+                if (reuseValidators) feedValidators[feedKey] = savedLine
                 var lastErr: Exception? = null
                 for ((candIdx, candidateUrl) in candidateUrls.withIndex()) {
                     val usedBackup = candIdx > 0 || preferredXtreamDnsIndex > 0
@@ -432,8 +448,7 @@ internal object EpgSyncCoordinator {
                         continue
                     }
                     val headers = StreamUrlResolver.safeCustomHeadersForUrl(candidateUrl, secrets)
-                    val sendEtag = if (candIdx == 0 && reuseValidators && preferredXtreamDnsIndex == 0) source.epgEtag else ""
-                    val sendLastMod = if (candIdx == 0 && reuseValidators && preferredXtreamDnsIndex == 0) source.epgLastModified else ""
+                    val sendValidators = reuseValidators && !usedBackup
                     try {
                         retryOnTransientAbort(if (candIdx == 0) 2 else 1) {
                             db.epgProgramDao().deleteStagingBySource(targetStaging)
@@ -441,8 +456,8 @@ internal object EpgSyncCoordinator {
                                 url = candidateUrl,
                                 userAgent = ua,
                                 headers = headers,
-                                etag = sendEtag,
-                                lastModified = sendLastMod,
+                                etag = if (sendValidators) savedEtag else "",
+                                lastModified = if (sendValidators) savedLastModified else "",
                                 longGuideImport = true,
                                 allowPrivateLan = zonePolicy.allowPrivateLan,
                                 zonePolicy = zonePolicy,
@@ -454,19 +469,19 @@ internal object EpgSyncCoordinator {
                                 is ConditionalBufferedResult.Modified -> {
                                     val stats = ingestModifiedFeed(condRes, targetStaging, promoteToParentStaging, feedKey)
                                     val kept = if (commitSingleFeed) {
-                                        if (stats.programsKept == 0) {
-                                            // M14 / Opt #1: skip FTS4 trigger drop + full rebuild on zero-row import.
-                                            db.runInWriteTransaction { commitStagedEpgLocked(0) }
-                                        } else {
-                                            db.runWithScopedEpgFtsRefresh(source.id) {
-                                                commitStagedEpgLocked(stats.programsKept)
-                                            }
-                                        }
+                                        commitStagedEpgLocked(stats.programsKept)
                                     } else {
                                         stats.programsKept
                                     }
                                     anyFeedSucceeded = true
                                     anyModified = true
+                                    // Lower feeds only hold what this one left free, so they are read again too.
+                                    reuseValidators = false
+                                    if (!usedBackup && feedKey in refreshedBodyKeys) {
+                                        feedValidators[feedKey] = "$feedKey\t${condRes.etag}\t${condRes.lastModified}"
+                                    } else {
+                                        feedValidators.remove(feedKey)
+                                    }
                                     latestEtag = if (singleFeed && !usedBackup) condRes.etag else ""
                                     latestLastMod = if (singleFeed && !usedBackup) condRes.lastModified else ""
                                     if (stats.programsKept == 0 && stats.programsParsedRaw == 0 && stats.programsSkipped == 0) {
@@ -520,14 +535,8 @@ internal object EpgSyncCoordinator {
                             feedErrors.add(providerError(exc, secrets))
                         }
                     }
-                    totalKept = if (totalKept == 0) {
-                        // M14 / Opt #1: skip FTS4 rebuild when no feed contributed any new rows.
-                        db.runInWriteTransaction { commitStagedEpgLocked(0) }
-                    } else {
-                        db.runWithScopedEpgFtsRefresh(source.id) {
-                            commitStagedEpgLocked(totalKept)
-                        }
-                    }
+                    totalKept = commitStagedEpgLocked(totalKept)
+                    if (totalKept > 0) saveFeedValidators((listOf(requestScope) + feedValidators.values).joinToString("\n"))
                 } catch (c: CancellationException) {
                     runCatching {
                         withContext(NonCancellable) {
@@ -547,7 +556,7 @@ internal object EpgSyncCoordinator {
                 }
                 StreamUrlResolver.publishProgrammeIds(source.id, orderedPendingIds)
                 val partialSuccess = emptyXmltvFeedCount > 0 || feedErrors.isNotEmpty()
-                onPublished()
+                if (guideChanged) onPublished()
                 val latestEpgSecrets = secretProvider.getSecrets(source.id)
                 if (!partialSuccess && scope != latestEpgSecrets.epgCacheScope) {
                     secretProvider.setSecrets(source.id, latestEpgSecrets.copy(epgCacheScope = scope))

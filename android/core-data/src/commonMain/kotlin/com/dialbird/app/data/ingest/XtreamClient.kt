@@ -714,7 +714,6 @@ class XtreamClient(
                                     endEpochSec = stopTs,
                                     title = title,
                                     description = desc,
-                                    normBlob = SmartChannelMapper.normalizeSearchBlob("$title $desc"),
                                     isSpecificMatchup = IngestRegexes.MATCHUP_HINT_RE.containsMatchIn(title),
                                 ),
                             )

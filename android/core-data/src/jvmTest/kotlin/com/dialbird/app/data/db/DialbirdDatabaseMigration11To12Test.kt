@@ -80,8 +80,8 @@ class DialbirdDatabaseMigration11To12Test {
             try {
                 assertTrue(DialbirdDatabase.runIntegrityQuickCheck(db).ok)
                 val src = assertNotNull(db.playlistSourceDao().getById("src1"))
-                // Playlist ETag preserved; EPG validators cleared for feedKey backfill.
-                assertEquals("\"pl-etag\"", src.playlistEtag)
+                // EPG validators cleared for feedKey backfill, and the playlist one by the later step to version 19.
+                assertEquals("", src.playlistEtag)
                 assertEquals("", src.epgEtag)
                 assertEquals("", src.epgLastModified)
 

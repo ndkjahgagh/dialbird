@@ -1051,14 +1051,18 @@ class SourceSyncControllerTest {
             db.playlistSourceDao().upsert(source("s1").copy(playlistEtag = "tag", epgEtag = "guide"))
             e.secrets.setSecrets("s1", login)
             suspend fun row() = requireNotNull(db.playlistSourceDao().getById("s1"))
-            suspend fun save(filter: String, type: SourceType = SourceType.M3U_PLAYLIST): Boolean {
+            suspend fun save(filter: String, type: SourceType = SourceType.M3U_PLAYLIST, secrets: SourceSecrets = login): Boolean {
                 val done = kotlinx.coroutines.CompletableDeferred<Boolean>()
-                e.c.saveSourceWithFilterAndSync(source("s1", enabled = false, type = type), login, filter) { done.complete(it) }
+                e.c.saveSourceWithFilterAndSync(source("s1", enabled = false, type = type), secrets, filter) { done.complete(it) }
                 return done.await()
             }
 
             assertTrue(save(""))
             assertEquals("an unchanged filter keeps the cached playlist", "tag", row().playlistEtag)
+            // Stream addresses can hold placeholders that only the guide address expands.
+            assertTrue(save("", secrets = login.copy(epgUrl = "https://list.example.com/guide.xml?password=new")))
+            assertEquals("a new guide address needs a fresh playlist", "", row().playlistEtag)
+            db.playlistSourceDao().upsert(source("s1").copy(playlistEtag = "tag", epgEtag = "guide"))
             assertTrue(save(" News, -Shopping "))
             assertEquals("News, -Shopping", e.c.sourceFilterExpression("s1"))
             assertEquals("Kids", e.c.sourceFilterExpression("other"))

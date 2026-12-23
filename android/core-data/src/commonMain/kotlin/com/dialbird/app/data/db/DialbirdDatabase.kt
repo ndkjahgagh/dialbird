@@ -16,6 +16,7 @@ import com.dialbird.app.recording.RecordingDao
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import okio.IOException
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class DialbirdDatabaseCompanionBase()
@@ -47,7 +48,7 @@ expect open class DialbirdDatabaseCompanionBase()
         PlexOfflineProgressOutboxEntity::class,
         PlexDownloadRuleEntity::class,
     ],
-    version = 18,
+    version = 19,
     exportSchema = true,
 )
 @ConstructedBy(DialbirdDatabaseConstructor::class)
@@ -427,6 +428,20 @@ abstract class DialbirdDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_18_19 = object : Migration(18, 19) {
+            override fun migrate(connection: SQLiteConnection) {
+                // No query uses these indexes, yet every refresh rewrote them.
+                connection.execSQL("DROP INDEX IF EXISTS `index_channels_visibility_sortOrder`")
+                connection.execSQL("DROP INDEX IF EXISTS `index_epg_programs_staging_sourceId_feedKey`")
+                connection.execSQL("ALTER TABLE `epg_programs_staging` ADD COLUMN `liveId` INTEGER NOT NULL DEFAULT 0")
+                // Rows from old releases can hold credential placeholders that no longer expand. Read each playlist
+                // once more, so a saved validator always belongs to rows that this format wrote.
+                connection.execSQL(
+                    "UPDATE `playlist_sources` SET `playlistEtag` = '', `playlistLastModified` = '' WHERE `sourceType` = 'M3U_PLAYLIST'",
+                )
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             RECORDING_MIGRATION,
             SOURCE_CAPABILITIES,
@@ -445,6 +460,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
             MIGRATION_15_16,
             MIGRATION_16_17,
             MIGRATION_17_18,
+            MIGRATION_18_19,
         )
 
         internal val CHANNELS_FTS_TRIGGER_NAMES = listOf(
@@ -830,14 +846,43 @@ suspend fun <R> DialbirdDatabase.runWithDeferredFtsRebuild(
     }
 }
 
+// Above this share, rebuilding the index in one go was faster than updating it row by row.
+private const val FTS_TRIGGER_MAX_PERCENT = 15L
+
+/**
+ * Runs [commit], which moves staged guide rows into [liveSourceId], and reports whether the guide changed.
+ * [untouchedFeedKeys] are configured feeds that this refresh did not read again.
+ */
+suspend fun DialbirdDatabase.commitStagedGuide(
+    stagingSourceId: String,
+    liveSourceId: String,
+    winStart: Long = Long.MAX_VALUE,
+    untouchedFeedKeys: List<Long> = emptyList(),
+    commit: suspend () -> Unit,
+): Boolean {
+    val dao = epgProgramDao()
+    val before = dao.guideStamp(liveSourceId)
+    runWithScopedEpgFtsRefresh(
+        sourceId = liveSourceId,
+        changedRows = {
+            if (dao.countLostReferences(stagingSourceId, liveSourceId) > 0) throw IOException("The guide changed during its refresh")
+            dao.countStagedChanges(stagingSourceId, liveSourceId, winStart, untouchedFeedKeys)
+        },
+        block = commit,
+    )
+    return dao.guideStamp(liveSourceId) != before
+}
+
 /**
  * P46 / P55: Scoped incremental FTS4 refresh for single-source EPG commits.
  * When [sourceId] holds `<= 35%` of `epg_programs` rows before commit (and `<= 40%` after),
  * deletes only that source's FTS docids before [block] and reinserts only that source's rows
  * after [block], avoiding full-table FTS rebuilds and WAL blow-ups on multi-source setups.
+ * When [changedRows] is a small share of the guide, the row triggers index just those rows instead.
  */
 suspend fun <R> DialbirdDatabase.runWithScopedEpgFtsRefresh(
     sourceId: String,
+    changedRows: suspend () -> Int = { Int.MAX_VALUE },
     block: suspend () -> R,
 ): R = useWriterConnection { transactor ->
     transactor.withTransaction(Transactor.SQLiteTransactionType.IMMEDIATE) {
@@ -850,6 +895,7 @@ suspend fun <R> DialbirdDatabase.runWithScopedEpgFtsRefresh(
         val totalBefore = transactor.usePrepared("SELECT COUNT(*) FROM `epg_programs`") { stmt ->
             if (stmt.step()) stmt.getLong(0) else 0L
         }
+        if (changedRows() * 100L <= totalBefore * FTS_TRIGGER_MAX_PERCENT) return@withTransaction block()
         val sourceBefore = transactor.usePrepared("SELECT COUNT(*) FROM `epg_programs` WHERE `sourceId` = ?") { stmt ->
             stmt.bindText(1, sourceId)
             if (stmt.step()) stmt.getLong(0) else 0L

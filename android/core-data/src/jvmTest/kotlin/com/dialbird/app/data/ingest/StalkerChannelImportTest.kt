@@ -120,6 +120,11 @@ class StalkerChannelImportTest {
             guideTitle = "Portal show"
             assertNull(repo.syncSingleSource(portal.id))
             assertEquals(mapOf(alpha.channelId to listOf("Portal show")), titles(db))
+            val stored = db.epgProgramDao().guideStamp(portal.id)
+            val revision = SyncRepository.epgRevision.value
+            repo.syncEpgOnlyEnabledSources(onlySourceIds = setOf(portal.id))
+            assertEquals(stored, db.epgProgramDao().guideStamp(portal.id))
+            assertEquals(revision, SyncRepository.epgRevision.value)
 
             guideTitle = "Portal update"
             assertEquals(1, repo.syncEpgOnlyEnabledSources(onlySourceIds = setOf(portal.id)).syncedSources)

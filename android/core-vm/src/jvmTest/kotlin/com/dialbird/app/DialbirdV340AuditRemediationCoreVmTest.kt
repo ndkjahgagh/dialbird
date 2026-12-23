@@ -1099,6 +1099,7 @@ class DialbirdV340AuditRemediationCoreVmTest {
             sourceType = SourceType.M3U_PLAYLIST.name,
             classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
             includedGroupsJson = """["News","Sports"]""",
+            playlistEtag = "list-tag",
             epgEtag = "\"etag-a\"",
             epgLastModified = "Tue, 02 Jan 2026 00:00:00 GMT",
         )
@@ -1148,6 +1149,14 @@ class DialbirdV340AuditRemediationCoreVmTest {
             assertEquals("scope-keep", targetSecrets.getSecrets("src-1").epgCacheScope)
             val keptDb = withContext(Dispatchers.IO) { db.playlistSourceDao().getById("src-1") }!!
             assertEquals("\"etag-a\"", keptDb.epgEtag)
+            assertEquals("list-tag", keptDb.playlistEtag)
+
+            // The header decides what the provider answers, so a different one needs a fresh playlist.
+            targetSecrets.setSecrets("src-1", targetSecrets.getSecrets("src-1").copy(exportHeaderName = "X-Token", exportHeaderValue = "old"))
+            store.importBackupJson(equivBackupJson, allowPlaintextCredentials = true)
+            assertEquals("", withContext(Dispatchers.IO) { db.playlistSourceDao().getById("src-1") }!!.playlistEtag)
+            targetSecrets.setSecrets("src-1", targetSecrets.getSecrets("src-1").copy(epgCacheScope = "scope-keep"))
+            withContext(Dispatchers.IO) { db.playlistSourceDao().upsert(baseSrc) }
 
             store.importBackupJson(changedBackupJson, allowPlaintextCredentials = true)
             assertEquals("", targetSecrets.getSecrets("src-1").epgCacheScope)

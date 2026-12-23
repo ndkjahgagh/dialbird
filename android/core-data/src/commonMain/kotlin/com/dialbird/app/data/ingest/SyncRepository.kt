@@ -16,7 +16,7 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.db.runWithDeferredFtsRebuild
-import com.dialbird.app.data.db.runWithScopedEpgFtsRefresh
+import com.dialbird.app.data.db.commitStagedGuide
 import com.dialbird.app.data.db.toStaging
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.platformIoDispatcher
@@ -1438,6 +1438,8 @@ class SyncRepository(
         emptyXmltvPreservedMessage = {
             msg(SyncStringKey.ERR_EMPTY_XMLTV_PRESERVED, "Empty XMLTV response preserved existing guide")
         },
+        readFeedValidators = { readExtraEpgScope(source.id) },
+        saveFeedValidators = { saveExtraEpgScope(source.id, it) },
         onPublished = { guidePublications.update { it + 1 } },
     )
 
@@ -1504,7 +1506,8 @@ class SyncRepository(
                         fallbackTargets = fallbackTargets,
                     ) + ":retention=$EXTRA_EPG_RETENTION_HOURS"
                     val feedKey = GuideFeedKeys.forSource(src.id, listOf(url)).getValue(url)
-                    val reuseEtag = existingCount > 0 && readExtraEpgScope(src.id) == scope
+                    val saved = readExtraEpgScope(src.id).split('\n')
+                    val reuseValidators = existingCount > 0 && saved[0] == scope
                     val stagingId = "${src.id}__staging"
                     val outcome = try {
                         retryOnTransientStreamAbort(maxRetries = 2) {
@@ -1512,8 +1515,8 @@ class SyncRepository(
                                 url = url,
                                 userAgent = ua,
                                 headers = emptyMap(),
-                                etag = if (reuseEtag) src.etag.orEmpty() else "",
-                                lastModified = "",
+                                etag = if (reuseValidators) src.etag.orEmpty() else "",
+                                lastModified = if (reuseValidators) saved.getOrNull(1).orEmpty() else "",
                                 longGuideImport = true,
                                 allowPrivateLan = zonePolicy.allowPrivateLan,
                                 zonePolicy = zonePolicy,
@@ -1543,13 +1546,14 @@ class SyncRepository(
                                             fallbackTargets = fallbackTargets,
                                             deferCatchupPublication = true,
                                         ) { batch ->
-                                            db.epgProgramDao().insertStagingBatch(
+                                            db.epgProgramDao().stageAgainstLive(
+                                                src.id,
                                                 batch.map { it.toStaging(stagingSourceId = stagingId, feedKeyOverride = feedKey) },
                                             )
                                         }
                                     }
                                     if (stats.programsKept > 0) {
-                                        val mergedCount = db.runWithScopedEpgFtsRefresh(src.id) {
+                                        val guideChanged = db.commitStagedGuide(stagingId, src.id, winStart) {
                                             db.epgProgramDao().commitStagingProgramsPreservingUnrefreshed(
                                                 stagingSourceId = stagingId,
                                                 liveSourceId = src.id,
@@ -1561,12 +1565,12 @@ class SyncRepository(
                                             )
                                         }
                                         StreamUrlResolver.publishProgrammeIds(src.id, mapOf(feedKey to stats.catchupIdsByProgramKey))
-                                        saveExtraEpgScope(src.id, scope)
-                                        anyPublished = true
+                                        saveExtraEpgScope(src.id, "$scope\n${condRes.lastModified}")
+                                        if (guideChanged) anyPublished = true
                                         ExtraEpgResult(
                                             id = src.id,
                                             etag = condRes.etag.ifBlank { null },
-                                            programCount = mergedCount,
+                                            programCount = db.epgProgramDao().countForSource(src.id),
                                             error = null,
                                         )
                                     } else {
