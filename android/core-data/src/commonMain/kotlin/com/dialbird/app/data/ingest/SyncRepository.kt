@@ -156,7 +156,6 @@ class SyncRepository(
         xtreamClient = xtreamClient,
         hdHomeRunClient = hdHomeRunClient,
         dispatcharrClient = dispatcharrClient,
-        guidePublications = guidePublications,
         msg = { key, fallback -> msg(key, fallback) },
         pluralMsg = { key, count, fallback -> pluralMsg(key, count, fallback) },
         persistStreamStorageKeyPreCommit = ::persistStreamStorageKeyPreCommit,
@@ -801,7 +800,6 @@ class SyncRepository(
                             source = src,
                             portal = portal,
                             epgIds = epgIds,
-                            onPublished = { guidePublications.update { it + 1 } },
                             unavailableMessage = {
                                 msg(
                                     SyncStringKey.ERR_PORTAL_GUIDE_UNAVAILABLE,
@@ -1455,7 +1453,6 @@ class SyncRepository(
         },
         readFeedValidators = { readExtraEpgScope(source.id) },
         saveFeedValidators = { saveExtraEpgScope(source.id, it) },
-        onPublished = { guidePublications.update { it + 1 } },
     )
 
     suspend fun syncExtraEpgSources(
@@ -1567,7 +1564,7 @@ class SyncRepository(
                                         }
                                     }
                                     if (stats.programsKept > 0) {
-                                        val guideChanged = db.commitStagedGuide(stagingId, src.id, unchanged, winStart) {
+                                        anyPublished = db.commitStagedGuide(stagingId, src.id, unchanged, winStart) {
                                             db.epgProgramDao().commitStagingProgramsPreservingUnrefreshed(
                                                 stagingSourceId = stagingId,
                                                 liveSourceId = src.id,
@@ -1578,10 +1575,9 @@ class SyncRepository(
                                                 refreshedBodyKeys = listOf(feedKey),
                                                 unchanged = unchanged,
                                             )
-                                        }
+                                        } || anyPublished
                                         StreamUrlResolver.publishProgrammeIds(src.id, mapOf(feedKey to stats.catchupIdsByProgramKey))
                                         saveExtraEpgScope(src.id, "$scope\n${condRes.lastModified}")
-                                        if (guideChanged) anyPublished = true
                                         ExtraEpgResult(
                                             id = src.id,
                                             etag = condRes.etag.ifBlank { null },
@@ -1624,10 +1620,7 @@ class SyncRepository(
                     results.add(outcome)
                 }
 
-                if (anyPublished) {
-                    guidePublications.update { it + 1 }
-                    DialbirdDatabase.runWalMaintenance(db, truncate = true)
-                }
+                if (anyPublished) DialbirdDatabase.runWalMaintenance(db, truncate = true)
                 results
             }
         }

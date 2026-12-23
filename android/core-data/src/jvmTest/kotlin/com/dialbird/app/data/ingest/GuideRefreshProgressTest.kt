@@ -21,6 +21,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
@@ -45,6 +48,7 @@ class GuideRefreshProgressTest {
     /** Guides that a test serves besides `good.xml`, by path. */
     private val feeds = HashMap<String, Feed>()
     private val answers = ArrayList<String>()
+    private var onFeed: (String) -> Unit = {}
 
     private fun programme(title: String, start: Long, end: Long) =
         "<programme channel=\"news\" start=\"${time(start)}\" stop=\"${time(end)}\"><title>$title</title></programme>"
@@ -61,6 +65,7 @@ class GuideRefreshProgressTest {
             .addInterceptor { chain ->
                 val req = chain.request()
                 feeds[req.url.encodedPath]?.let { feed ->
+                    onFeed(req.url.encodedPath)
                     val unchanged = (feed.etag.isNotEmpty() && req.header("If-None-Match") == feed.etag) ||
                         (feed.lastModified.isNotEmpty() && req.header("If-Modified-Since") == feed.lastModified)
                     answers += "${req.url.encodedPath} ${if (unchanged) 304 else 200}"
@@ -271,6 +276,35 @@ class GuideRefreshProgressTest {
         }
 
     @Test
+    fun aListingThatLosesItsSlotLeavesRoomForALowerFeed() =
+        withRepo("https://guide.example.com/a.xml,https://guide.example.com/b.xml,https://guide.example.com/c.xml") { db, repo ->
+            feeds["/a.xml"] = Feed(guide(programme("A one", now, now + 3_600)))
+            feeds["/b.xml"] = Feed(guide(programme("B long", now, now + 7_200), programme("B late", now + 10_800, now + 14_400)))
+            val c = Feed("").also { feeds["/c.xml"] = it }
+            suspend fun refreshed(vararg own: String): List<String> {
+                c.body = guide(*own)
+                repo.syncEpgOnlyEnabledSources()
+                return db.titles()
+            }
+            val before = programme("C now", now - 3_600, now)
+            val after = programme("C later", now + 7_200, now + 10_800)
+            c.body = guide(before, after)
+            repo.syncAllEnabledSources()
+            assertEquals(listOf("C now", "A one", "C later", "B late"), db.titles())
+
+            // The long listing of the second feed never shows, so only the first feed limits the third one here.
+            val added = programme("C two", now + 3_600, now + 7_200)
+            assertEquals(listOf("C now", "A one", "C two", "C later", "B late"), refreshed(before, added, after))
+            val changed = programme("C new", now + 3_600, now + 7_200)
+            assertEquals(listOf("C now", "A one", "C new", "C later", "B late"), refreshed(before, changed, after))
+            assertEquals(listOf("C now", "A one", "C new", "C later", "B late"), refreshed(before, changed, after))
+
+            // New listings of the second feed do show, so they still displace the third one.
+            feeds.getValue("/b.xml").body = guide(programme("B two", now + 3_600, now + 7_200), programme("B late", now + 10_800, now + 14_400))
+            assertEquals(listOf("C now", "A one", "B two", "C later", "B late"), refreshed(before, programme("C more", now + 3_600, now + 7_200), after))
+        }
+
+    @Test
     fun feedsAreReadAgainAfterASingleGuideReplacedThem() =
         withRepo("https://guide.example.com/a.xml,https://guide.example.com/b.xml") { db, repo ->
             feeds["/a.xml"] = Feed(guide(programme("A one", now, now + 3_600)), etag = "\"a1\"")
@@ -306,5 +340,39 @@ class GuideRefreshProgressTest {
         assertEquals("/extra.xml 200", answers.last())
         assertEquals(revision, SyncRepository.epgRevision.value)
         assertEquals(1, db.epgProgramDao().countForSource("extra"))
+    }
+
+    @Test
+    fun aStoredGuideIsShownWhenTheRestOfTheRefreshIsCancelled() = withRepo("https://guide.example.com/a.xml") { db, repo ->
+        feeds["/a.xml"] = Feed(guide())
+        feeds["/one.xml"] = Feed(guide(programme("One", now, now + 3_600)))
+        feeds["/two.xml"] = Feed(guide(programme("Two", now, now + 3_600)))
+        repo.syncAllEnabledSources()
+        val revision = SyncRepository.epgRevision.value
+        val extras = listOf("one", "two").map { ExtraEpgInput(id = it, name = it, epgUrl = "https://guide.example.com/$it.xml") }
+        coroutineScope {
+            val refresh = launch(start = CoroutineStart.LAZY) { repo.syncExtraEpgSources(extras) }
+            onFeed = { if (it == "/two.xml") refresh.cancel() }
+            refresh.join()
+            assertTrue(refresh.isCancelled)
+        }
+        assertEquals(listOf(1, 0), extras.map { db.epgProgramDao().countForSource(it.id) })
+        assertEquals(revision + 1, SyncRepository.epgRevision.value)
+    }
+
+    @Test
+    fun everyCommitThatChangesTheGuideIsShownAtOnce() = withRepo("https://guide.example.com/a.xml") { db, _ ->
+        val row = EpgProgramEntity(sourceId = source.id, tvgIdLower = "news", title = "New", startEpochSec = now, endEpochSec = now + 3_600)
+        suspend fun commit(): Long {
+            val revision = SyncRepository.epgRevision.value
+            val unchanged = UnchangedRows()
+            db.stageAgainstLive(source.id, "stage", listOf(row), unchanged)
+            db.commitStagedGuide("stage", source.id, mapOf(0L to unchanged)) {
+                db.epgProgramDao().commitStagingPrograms("stage", source.id, mapOf(0L to unchanged))
+            }
+            return SyncRepository.epgRevision.value - revision
+        }
+        assertEquals(1, commit())
+        assertEquals(0, commit())
     }
 }
