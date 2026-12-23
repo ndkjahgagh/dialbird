@@ -241,4 +241,26 @@ class UnchangedCatalogPublicationTest {
             assertEquals(first, refresh(body))
         }
     }
+
+    @Test
+    fun aDuplicateSetAsideEarlierStillCountsForItsGroup() = withFixture {
+        sendsValidators = false
+        db.playlistSourceDao().upsert(
+            source.copy(classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name, includedGroupsJson = "[\"US| NFL TEAMS\",\"US Sports\"]"),
+        )
+        fun station(name: String, group: String, id: Int) =
+            "#EXTINF:-1 tvg-id=\"s$id\" group-title=\"$group\",$name\nhttps://cdn.example.com/s$id.ts\n"
+        playlist = "#EXTM3U\n" + station("US: NFL Network", "US| NFL TEAMS", 1) + station("US: Chicago Bears", "US| NFL TEAMS", 2) +
+            (3..600).joinToString("") { station("US: Sports Arena $it", "US Sports", it) }
+        suspend fun visibilities() = db.channelDao().getBySource(source.id).associate { it.tvgId to it.visibility }
+        repo.syncAllEnabledSources()
+        val first = visibilities()
+        assertEquals(listOf("visible", "hidden_pool"), listOf(first["s1"], first["s2"]))
+
+        val network = db.channelDao().getBySource(source.id).single { it.tvgId == "s1" }.channelId
+        db.channelDao().updateVisibilityPairs(listOf(network to "standby"))
+        playlist += station("US: Sports Arena 601", "US Sports", 601)
+        repo.syncAllEnabledSources()
+        assertEquals(first, visibilities() - "s601")
+    }
 }

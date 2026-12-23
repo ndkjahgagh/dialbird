@@ -193,7 +193,7 @@ data class CatalogPageRow(
 
 private const val CHANNEL_COLUMNS =
     "channelId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, " +
-        "visibility, channelNumber, logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, " +
+        "channelNumber, logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, " +
         "fpsTier, heightPx, hasCatchup, catchupType, catchupDays, catchupSource, streamUserAgent, " +
         "streamReferer, normBlob, paddedBlob, sortOrder, drmScheme, drmLicenseRef, tvgShiftMinutes, " +
         "catchupCorrectionMinutes, streamHeadersRef, isAdult"
@@ -420,13 +420,15 @@ interface ChannelDao {
     suspend fun countStagingForSource(sourceId: String): Int
 
     @Query(
-        "INSERT OR REPLACE INTO channels (sourceId, $CHANNEL_COLUMNS) SELECT :liveSourceId, $CHANNEL_COLUMNS " +
+        "INSERT OR REPLACE INTO channels (sourceId, visibility, $CHANNEL_COLUMNS) SELECT :liveSourceId, visibility, $CHANNEL_COLUMNS " +
             "FROM channels_staging WHERE sourceId = :stagingSourceId"
     )
     suspend fun copyStagingChannelsToLive(stagingSourceId: String, liveSourceId: String)
 
+    /** Deduplication across sources sets visible rows to standby later on. They are staged as they were read. */
     @Query(
-        "INSERT INTO channels_staging (sourceId, $CHANNEL_COLUMNS) SELECT :stagingSourceId, $CHANNEL_COLUMNS " +
+        "INSERT INTO channels_staging (sourceId, visibility, $CHANNEL_COLUMNS) SELECT :stagingSourceId, " +
+            "CASE visibility WHEN 'standby' THEN 'visible' ELSE visibility END, $CHANNEL_COLUMNS " +
             "FROM channels WHERE sourceId = :liveSourceId AND channelId IN (:ids)"
     )
     suspend fun stageStoredChannels(stagingSourceId: String, liveSourceId: String, ids: List<String>)
