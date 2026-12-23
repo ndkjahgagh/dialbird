@@ -8,6 +8,7 @@ import com.dialbird.app.data.config.JellyfinQualityPreset
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.jellyfin.JellyfinAuthResult
 import com.dialbird.app.jellyfin.JellyfinClient
+import com.dialbird.app.jellyfin.JellyfinDiscoveredServer
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.ControllerAccessPolicy
@@ -42,6 +43,18 @@ internal class JellyfinAuthDelegate(
         quickConnectSecret = ""
         jellyfinPasswordAuthJob?.cancel()
         jellyfinPasswordAuthJob = null
+    }
+
+    /**
+     * Servers that answered a LAN broadcast. The replies are unauthenticated, so callers may only offer them
+     * for the user to pick: nothing here contacts them, and sign-in still needs its own confirmation.
+     */
+    suspend fun discoverServers(): List<JellyfinDiscoveredServer> {
+        if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return emptyList()
+        val found = withContext(ctx.ioDispatcher) {
+            runSuspendCatching { ctx.serverDiscovery() }.getOrDefault(emptyList()).distinctBy { it.address }
+        }
+        return if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) emptyList() else found
     }
 
     fun cancelAuthForRestriction() {

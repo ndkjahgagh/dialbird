@@ -74,7 +74,7 @@ class AutoDvrRuleEditAuditTest {
         dao.upsert(rule)
         try {
             db.runInWriteTransaction {
-                dao.deleteAll()
+                dao.deleteById(rule.id)
                 throw IOException("simulated interrupted write")
             }
         } catch (_: IOException) {

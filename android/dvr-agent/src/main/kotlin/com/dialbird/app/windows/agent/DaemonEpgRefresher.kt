@@ -158,7 +158,7 @@ class DaemonEpgRefresher(
         val byId = sources.associateBy { it.id }
         var succeededCount = 0
         var failedCount = 0
-        for (res in repo.syncExtraEpgSources(inputs, retentionHours = 48, globalDefaultUserAgent = userAgent)) {
+        for (res in repo.syncExtraEpgSources(inputs, globalDefaultUserAgent = userAgent)) {
             val prev = byId[res.id] ?: continue
             val succeeded = res.error.isNullOrBlank()
             if (succeeded) succeededCount++ else failedCount++

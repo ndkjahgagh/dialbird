@@ -34,6 +34,7 @@ import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.sports.GameEventItem
+import com.dialbird.app.vm.core.HostConnectivityGate
 import com.dialbird.app.vm.core.JvmSourceSyncPlatform
 import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.app.vm.core.SourceSyncPlatform
@@ -606,6 +607,52 @@ class WaveP32B1CoreVmTest {
             withTimeout(3_000L) { while (engine.opens.size <= opensBefore) delay(15L) }
             assertFalse(store.singlePlayback.waitingForConnectivitySlot0)
             assertEquals("ch-net", engine.opens.last().channelId)
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun offlineProxyFailure_waitsAndReopensWhenTheHostReportsThePathIsBack() = runBlocking {
+        val db = newInMemoryDb()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val gate = HostConnectivityGate()
+            val syncPlatform = object : SourceSyncPlatform by JvmSourceSyncPlatform() {
+                override fun hasInternetCapability(): Boolean = gate.isOnline
+            }
+            val engine = RecordingEngine()
+            val src = source(id = "s1", type = SourceType.M3U_PLAYLIST)
+            val ch = ChannelEntity(
+                channelId = "ch-proxied",
+                sourceId = src.id,
+                streamRef = "https://example.com/live.ts",
+                title = "News 1",
+                rawGroup = "News",
+            )
+            db.playlistSourceDao().upsert(src)
+            db.channelDao().insertBatch(listOf(ch))
+            val store = createStore(db, scope, engine = engine, sourceSyncPlatform = syncPlatform)
+            store.hostLifecycle.isHostForeground = true
+            store.catalogProjection.reloadCatalogFromDb(force = true)
+            withTimeout(5_000L) { while (store.uiState.value.visibleChannels.isEmpty()) delay(15L) }
+            store.openChannelInSinglePlayer(ch)
+            withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
+
+            gate.update(false)
+            store.singlePlayback.handleSlotPlayerError(
+                0,
+                SlotErrorEvent(errorCode = PlaybackErrorCode.UNAVAILABLE, httpStatusCode = gate.providerHttpStatus(502)),
+            )
+            assertTrue(store.singlePlayback.waitingForConnectivitySlot0)
+            assertTrue(store.uiState.value.unhealthyChannelIds.isEmpty())
+
+            val opensBefore = engine.opens.size
+            if (gate.update(true)) store.onConnectivityRestored()
+            withTimeout(3_000L) { while (engine.opens.size <= opensBefore) delay(15L) }
+            assertFalse(store.singlePlayback.waitingForConnectivitySlot0)
+            assertEquals("ch-proxied", engine.opens.last().channelId)
         } finally {
             scope.cancel()
             db.close()

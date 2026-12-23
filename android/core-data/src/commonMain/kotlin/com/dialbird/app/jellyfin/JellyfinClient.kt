@@ -467,6 +467,21 @@ class JellyfinClient(
         return emptyList()
     }
 
+    /** Chapters and seek thumbnails for the item being played. Browse lists do not request either. */
+    suspend fun fetchSeekMetadataAsync(
+        config: JellyfinConfig,
+        itemId: String,
+        mediaSourceId: String,
+        deviceName: String = "Dialbird",
+    ): JellyfinSeekMetadata {
+        if (!config.isConfigured || itemId.isBlank()) return JellyfinSeekMetadata()
+        val base = normalizeServerUrl(config.serverUrl)
+        val uid = urlEncodeFormUtf8(config.userId)
+        val iid = urlEncodeFormUtf8(itemId)
+        val raw = executeJsonAsync("GET", "$base/Users/$uid/Items/$iid", base, config.accessToken, config.deviceId, deviceName)
+        return parseSeekMetadata(raw, itemId, mediaSourceId)
+    }
+
     suspend fun fetchPlaybackPlanAsync(
         config: JellyfinConfig,
         itemId: String,
@@ -784,6 +799,11 @@ class JellyfinClient(
         const val DISCOVERY_MESSAGE = "who is JellyfinServer?"
         const val DEFAULT_DISCOVERY_TIMEOUT_MS = 1_500L
         private const val MAX_CACHED_ITEMS = 200
+        private const val MAX_CHAPTERS = 500
+        private const val MAX_CHAPTER_NAME_LENGTH = 200
+        private const val MAX_DISCOVERED_NAME_LENGTH = 80
+        private const val PREFERRED_TRICKPLAY_WIDTH_PX = 320
+        private const val MAX_TRICKPLAY_SHEET_EDGE_PX = 16_384L
         private const val ITEM_CACHE_TTL_MS = 60_000L
         private const val MAX_CONCURRENT_VIEW_QUERIES = 4
         private const val MAX_SCOPED_HOME_VIEWS = 16
@@ -857,7 +877,12 @@ class JellyfinClient(
             val normalizedUrl = runCatching { normalizeServerUrl(candidateUrl, requireHttps = false) }.getOrNull()
                 ?: return null
             val id = obj.str("Id")
+            // The name comes from an unauthenticated LAN peer: drop control and bidi characters that could
+            // disguise the address shown beside it.
             val name = obj.str("Name")
+                .filterNot { it.isISOControl() || it in '\u200E'..'\u200F' || it in '\u2028'..'\u202E' || it in '\u2066'..'\u2069' }
+                .trim()
+                .take(MAX_DISCOVERED_NAME_LENGTH)
             if (id.isBlank() && name.isBlank()) return null
             return JellyfinDiscoveredServer(
                 address = normalizedUrl,
@@ -1614,6 +1639,63 @@ class JellyfinClient(
             }
             return out.sortedBy { it.startMs }
         }
+
+        fun parseSeekMetadata(rawJson: String, itemId: String, mediaSourceId: String): JellyfinSeekMetadata {
+            val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
+                ?: return JellyfinSeekMetadata()
+            val returnedId = root.str("Id")
+            if (returnedId.isNotEmpty() && !sameJellyfinId(returnedId, itemId)) return JellyfinSeekMetadata()
+            val runtimeTicks = root.long("RunTimeTicks")
+            val chapters = (root["Chapters"] as? JsonArray).orEmpty()
+                .asSequence()
+                .filterIsInstance<JsonObject>()
+                .mapNotNull { obj ->
+                    val ticks = (obj["StartPositionTicks"] as? JsonPrimitive)?.longOrNull ?: return@mapNotNull null
+                    if (ticks < 0L || (runtimeTicks > 0L && ticks >= runtimeTicks)) return@mapNotNull null
+                    JellyfinChapter(
+                        name = obj.str("Name").take(MAX_CHAPTER_NAME_LENGTH),
+                        startMs = ticks / 10_000L,
+                        imageTag = obj.str("ImageTag"),
+                    )
+                }
+                .take(MAX_CHAPTERS)
+                .sortedBy { it.startMs }
+                .distinctBy { it.startMs }
+                .toList()
+            return JellyfinSeekMetadata(
+                chapters = chapters,
+                trickplay = parseTrickplayManifest(root["Trickplay"] as? JsonObject, mediaSourceId.ifBlank { itemId }),
+            )
+        }
+
+        /** Thumbnails of another version of the title would show the wrong frames, so only an exact source matches. */
+        private fun parseTrickplayManifest(root: JsonObject?, mediaSourceId: String): JellyfinTrickplayManifest? {
+            val entry = root?.entries?.firstOrNull { sameJellyfinId(it.key, mediaSourceId) } ?: return null
+            val resolutions = (entry.value as? JsonObject)?.values.orEmpty()
+                .filterIsInstance<JsonObject>()
+                .map { obj ->
+                    JellyfinTrickplayManifest(
+                        mediaSourceId = mediaSourceId,
+                        width = obj.int("Width"),
+                        height = obj.int("Height"),
+                        tileWidth = obj.int("TileWidth"),
+                        tileHeight = obj.int("TileHeight"),
+                        thumbnailCount = obj.int("ThumbnailCount"),
+                        intervalMs = obj.long("Interval"),
+                    )
+                }
+                .filter {
+                    it.width > 0 && it.height > 0 && it.tileWidth > 0 && it.tileHeight > 0 &&
+                        it.thumbnailCount > 0 && it.intervalMs > 0L &&
+                        it.width.toLong() * it.tileWidth <= MAX_TRICKPLAY_SHEET_EDGE_PX &&
+                        it.height.toLong() * it.tileHeight <= MAX_TRICKPLAY_SHEET_EDGE_PX
+                }
+            return resolutions.filter { it.width >= PREFERRED_TRICKPLAY_WIDTH_PX }.minByOrNull { it.width }
+                ?: resolutions.maxByOrNull { it.width }
+        }
+
+        private fun sameJellyfinId(a: String, b: String): Boolean =
+            a.trim().replace("-", "").equals(b.trim().replace("-", ""), ignoreCase = true)
 
         private fun parseItemObject(obj: JsonObject): JellyfinItem? {
             val id = obj.str("Id")

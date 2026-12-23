@@ -77,10 +77,7 @@ data class PlaylistSourceEntity(
     indices = [
         Index(value = ["sourceId", "visibility", "bucket"]),
         Index(value = ["canonicalKey"]),
-        Index(value = ["secondaryNetworkKey"]),
         Index(value = ["tvgIdLower"]),
-        Index(value = ["callSign"]),
-        Index(value = ["network"]),
         Index(value = ["visibility", "sortOrder"]),
     ],
 )
@@ -128,7 +125,7 @@ data class ChannelEntity(
  * Dedicated unindexed staging table for bulk playlist channel ingestion (`F-06`, Room v13).
  *
  * Staging rows never touch `channels` or `channels_fts`, avoiding secondary B-tree churn across
- * 7 indexes, eliminating double FTS4 tokenization, and preventing transient search pollution while
+ * 4 indexes, eliminating double FTS4 tokenization, and preventing transient search pollution while
  * a sync is in flight.
  */
 @Entity(

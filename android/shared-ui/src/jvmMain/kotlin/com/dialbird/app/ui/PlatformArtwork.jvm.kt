@@ -40,8 +40,12 @@ open class JvmPlatformArtworkHost(
 
     private var jellyfinCacheGeneration: Long = 0L
 
-    private companion object {
-        const val JELLYFIN_CACHE_DIR_NAME = "jellyfin_image_cache_v2"
+    companion object {
+        private const val JELLYFIN_CACHE_DIR_NAME = "jellyfin_image_cache_v2"
+        private const val DEFAULT_CACHE_DIR_NAME = "image_cache"
+
+        fun isArtworkCacheDirName(name: String): Boolean =
+            name == DEFAULT_CACHE_DIR_NAME || name.startsWith(JELLYFIN_CACHE_DIR_NAME)
     }
 
     private fun baseCacheRoot(): File {
@@ -112,7 +116,7 @@ open class JvmPlatformArtworkHost(
         defaultLoaderRef?.let { return it }
         synchronized(cacheLock) {
             defaultLoaderRef?.let { return it }
-            val cacheDir = File(baseCacheRoot(), "image_cache")
+            val cacheDir = File(baseCacheRoot(), DEFAULT_CACHE_DIR_NAME)
             val loader = ImageLoader.Builder(PlatformContext.INSTANCE)
                 .components {
                     add(dialbirdOkHttpFetcherFactory { IptvHttpClient.createArtworkHttpClient() })
@@ -219,6 +223,32 @@ open class JvmPlatformArtworkHost(
             val disk = loader.diskCache ?: return@launch
             for (key in cleanKeys) {
                 runCatching { disk.remove(key) }
+            }
+        }
+    }
+
+    /**
+     * Empties artwork caches. A disk cache that a loader has open is cleared through that loader, because deleting its
+     * directory would break the cache journal until restart. Blocking; call off the UI thread.
+     */
+    @OptIn(ExperimentalCoilApi::class)
+    fun clearArtworkCaches() {
+        synchronized(cacheLock) {
+            val openDirs = mutableSetOf<String>()
+            defaultLoaderRef?.let { loader ->
+                runCatching { loader.memoryCache?.clear() }
+                runCatching { loader.diskCache?.clear() }
+                openDirs += DEFAULT_CACHE_DIR_NAME
+            }
+            jellyfinLoaderRef?.let { loader ->
+                runCatching { loader.memoryCache?.clear() }
+                runCatching { loader.diskCache?.clear() }
+                jellyfinCacheDirRef?.let { openDirs += it.name }
+            }
+            baseCacheRoot().listFiles()?.forEach { child ->
+                if (isArtworkCacheDirName(child.name) && child.name !in openDirs) {
+                    runCatching { child.deleteRecursively() }
+                }
             }
         }
     }

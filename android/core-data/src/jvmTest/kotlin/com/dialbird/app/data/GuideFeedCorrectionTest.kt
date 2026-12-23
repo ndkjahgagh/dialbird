@@ -5,6 +5,7 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.runWithDeferredFtsRebuild
+import com.dialbird.app.data.db.storedProgramsInWindow
 import com.dialbird.app.data.ingest.GuideFeedKeys
 import com.dialbird.app.data.ingest.XmltvStreamParser
 import kotlinx.coroutines.CancellationException
@@ -37,7 +38,7 @@ class GuideFeedCorrectionTest {
             fun row(title: String, start: Long, end: Long, key: Long = 1L, source: String = "s") =
                 EpgProgramEntity(sourceId = source, tvgIdLower = "shared", startEpochSec = start,
                     endEpochSec = end, title = title, feedKey = key)
-            suspend fun titles() = dao.getAllProgramsInWindow(0, 5000).map { it.title }
+            suspend fun titles() = db.storedProgramsInWindow(0, 5000).map { it.title }
             dao.insertBatch(listOf(row("Old", 10, 1000), row("Gap", 1000, 1500),
                 row("Other feed", 1500, 1800, 2L), row("Later", 1800, 2300)))
             suspend fun publish() = dao.commitStagingProgramsPreservingUnrefreshed(
@@ -55,11 +56,11 @@ class GuideFeedCorrectionTest {
                     throw CancellationException("cancel before publication")
                 }
             }
-            assertEquals(10L, dao.getAllProgramsInWindow(0, 5000).first().startEpochSec)
+            assertEquals(10L, db.storedProgramsInWindow(0, 5000).first().startEpochSec)
             assertEquals(4, db.runWithDeferredFtsRebuild(deferEpgFts = true) { publish() })
             assertEquals(listOf("Corrected", "Gap", "Other feed", "Later new"), titles())
             assertEquals(310L, dao.searchProgramsForAutoDvrFtsRaw("Corrected", 0, 5000).single().startEpochSec)
-            assertEquals(1, dao.searchProgramsWithCatchup("Corrected", 0).size)
+            assertEquals(1, dao.searchWinningProgramsFtsPage("Corrected", "s", listOf("shared"), 0, 0, 10).size)
             assertEquals(0, dao.searchProgramsForAutoDvrFtsRaw("Old", 0, 5000).size)
         } finally { db.close() }
     }
@@ -77,10 +78,10 @@ class GuideFeedCorrectionTest {
                 "stage", "s", 0, 5000, listOf(1L, 2L), partialRefresh = partial,
             )
             assertEquals(2, publish(true))
-            assertEquals(listOf(0L, 1L), dao.getAllProgramsInWindow(0, 5000).map { it.feedKey })
+            assertEquals(listOf(0L, 1L), db.storedProgramsInWindow(0, 5000).map { it.feedKey })
             dao.insertBatch(listOf(staged))
             assertEquals(1, publish(false))
-            assertEquals("Corrected", dao.getAllProgramsInWindow(0, 5000).single().title)
+            assertEquals("Corrected", db.storedProgramsInWindow(0, 5000).single().title)
         } finally { db.close() }
     }
 

@@ -6,6 +6,7 @@ struct SourceGroupRequest: Identifiable {
     let id = UUID()
     let source: PlaylistSourceEntity
     let draftSecrets: SourceSecrets?
+    var filterExpression = ""
 }
 
 enum SourceGroupPhase {

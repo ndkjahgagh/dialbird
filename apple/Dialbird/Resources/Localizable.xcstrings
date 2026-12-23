@@ -1470,6 +1470,684 @@
         }
       }
     },
+    "settings_err_udpxy": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter an http:// or https:// address on your local network, without a username or password."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Escribe una dirección http:// o https:// de tu red local, sin nombre de usuario ni contraseña."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请输入本地网络中的 http:// 或 https:// 地址，不要包含用户名或密码。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "अपने स्थानीय नेटवर्क का http:// या https:// पता डालें, उपयोगकर्ता नाम या पासवर्ड के बिना।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "أدخل عنوان http:// أو https:// على شبكتك المحلية، من دون اسم مستخدم أو كلمة مرور."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Digite um endereço http:// ou https:// da sua rede local, sem nome de usuário nem senha."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saisissez une adresse http:// ou https:// de votre réseau local, sans nom d'utilisateur ni mot de passe."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gib eine http://- oder https://-Adresse in deinem lokalen Netzwerk ohne Benutzernamen oder Passwort ein."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inserisci un indirizzo http:// o https:// della rete locale, senza nome utente né password."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voer een http://- of https://-adres in je lokale netwerk in, zonder gebruikersnaam of wachtwoord."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wpisz adres http:// lub https:// w sieci lokalnej, bez nazwy użytkownika i hasła."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yerel ağınızda, kullanıcı adı veya parola içermeyen bir http:// ya da https:// adresi girin."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ローカルネットワーク上の http:// または https:// のアドレスを、ユーザー名とパスワードなしで入力してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "사용자 이름이나 비밀번호 없이 로컬 네트워크의 http:// 또는 https:// 주소를 입력하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Введіть адресу http:// або https:// у локальній мережі без імені користувача й пароля."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ange en http://- eller https://-adress i ditt lokala nätverk, utan användarnamn eller lösenord."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Εισαγάγετε μια διεύθυνση http:// ή https:// στο τοπικό σας δίκτυο, χωρίς όνομα χρήστη ή κωδικό πρόσβασης."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Введите адрес http:// или https:// в локальной сети без имени пользователя и пароля."
+          }
+        }
+      }
+    },
+    "settings_udpxy_hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "For udp:// multicast channels, enter the udpxy server on your network, for example http://192.168.1.2:4022. It is used only for playlists on your local network. Clear it to turn the relay off."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Para canales multicast udp://, escribe el servidor udpxy de tu red, por ejemplo http://192.168.1.2:4022. Solo se usa con listas de tu red local. Bórrala para desactivar el relé."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对于 udp:// 组播频道，请输入您网络中的 udpxy 服务器，例如 http://192.168.1.2:4022。仅用于本地网络中的播放列表。清除地址即可关闭中继。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "udp:// मल्टीकास्ट चैनलों के लिए अपने नेटवर्क का udpxy सर्वर डालें, जैसे http://192.168.1.2:4022. इसका उपयोग केवल आपके स्थानीय नेटवर्क की प्लेलिस्ट के लिए होता है। रिले बंद करने के लिए पता हटाएँ।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "لقنوات البث المتعدد udp://، أدخل خادم udpxy على شبكتك، مثل http://192.168.1.2:4022. يُستخدم فقط لقوائم التشغيل على شبكتك المحلية. امسح العنوان لإيقاف المرحّل."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Para canais multicast udp://, digite o servidor udpxy da sua rede, por exemplo http://192.168.1.2:4022. Ele só é usado em playlists da sua rede local. Limpe o endereço para desativar o relay."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pour les chaînes multicast udp://, saisissez le serveur udpxy de votre réseau, par exemple http://192.168.1.2:4022. Il ne sert qu'aux playlists de votre réseau local. Effacez l'adresse pour désactiver le relais."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gib für udp://-Multicast-Kanäle den udpxy-Server in deinem Netzwerk ein, zum Beispiel http://192.168.1.2:4022. Er wird nur für Playlists in deinem lokalen Netzwerk verwendet. Lösche die Adresse, um das Relay auszuschalten."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Per i canali multicast udp://, inserisci il server udpxy della tua rete, ad esempio http://192.168.1.2:4022. Viene usato solo per le playlist della rete locale. Cancella l'indirizzo per disattivare il relay."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voer voor udp://-multicastkanalen de udpxy-server in je netwerk in, bijvoorbeeld http://192.168.1.2:4022. Deze wordt alleen gebruikt voor afspeellijsten in je lokale netwerk. Wis het adres om de relay uit te schakelen."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dla kanałów multicast udp:// wpisz serwer udpxy w swojej sieci, na przykład http://192.168.1.2:4022. Jest używany tylko dla playlist w sieci lokalnej. Wyczyść adres, aby wyłączyć przekaźnik."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "udp:// çok noktaya yayın kanalları için ağınızdaki udpxy sunucusunu girin, örneğin http://192.168.1.2:4022. Yalnızca yerel ağınızdaki oynatma listeleri için kullanılır. Aktarıcıyı kapatmak için adresi temizleyin."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "udp:// マルチキャストチャンネル用に、ネットワーク上のudpxyサーバーを入力します（例：http://192.168.1.2:4022）。ローカルネットワークのプレイリストにのみ使用されます。リレーをオフにするにはアドレスを消去します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "udp:// 멀티캐스트 채널을 위해 네트워크의 udpxy 서버를 입력하세요. 예: http://192.168.1.2:4022. 로컬 네트워크의 재생목록에만 사용됩니다. 릴레이를 끄려면 주소를 지우세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Для каналів multicast udp:// введіть сервер udpxy у вашій мережі, наприклад http://192.168.1.2:4022. Він використовується лише для плейлистів у локальній мережі. Очистьте адресу, щоб вимкнути ретранслятор."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "För udp://-multicastkanaler anger du udpxy-servern i ditt nätverk, till exempel http://192.168.1.2:4022. Den används bara för spellistor i ditt lokala nätverk. Rensa adressen för att stänga av reläet."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Για κανάλια multicast udp://, εισαγάγετε τον διακομιστή udpxy του δικτύου σας, για παράδειγμα http://192.168.1.2:4022. Χρησιμοποιείται μόνο για λίστες αναπαραγωγής στο τοπικό σας δίκτυο. Διαγράψτε τη διεύθυνση για να απενεργοποιήσετε τον αναμεταδότη."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Для каналов multicast udp:// введите сервер udpxy в вашей сети, например http://192.168.1.2:4022. Он используется только для плейлистов в локальной сети. Очистите адрес, чтобы отключить ретранслятор."
+          }
+        }
+      }
+    },
+    "settings_udpxy_label": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "udpxy relay address"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dirección del relé udpxy"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "udpxy 中继地址"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "udpxy रिले पता"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "عنوان مرحّل udpxy"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Endereço do relay udpxy"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adresse du relais udpxy"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "udpxy-Relay-Adresse"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Indirizzo del relay udpxy"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adres van udpxy-relay"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adres przekaźnika udpxy"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "udpxy aktarıcı adresi"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "udpxyリレーのアドレス"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "udpxy 릴레이 주소"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Адреса ретранслятора udpxy"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adress till udpxy-relä"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Διεύθυνση αναμεταδότη udpxy"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Адрес ретранслятора udpxy"
+          }
+        }
+      }
+    },
+    "source_err_filter": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter at least one word in the channel filter, or leave it empty."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Escribe al menos una palabra en el filtro de canales o déjalo vacío."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在频道筛选中至少输入一个词，或将其留空。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "चैनल फ़िल्टर में कम से कम एक शब्द डालें या उसे खाली छोड़ दें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "أدخل كلمة واحدة على الأقل في مرشح القنوات أو اتركه فارغًا."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Digite pelo menos uma palavra no filtro de canais ou deixe-o vazio."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saisissez au moins un mot dans le filtre de chaînes ou laissez-le vide."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gib mindestens ein Wort in den Kanalfilter ein oder lass ihn leer."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inserisci almeno una parola nel filtro canali o lascialo vuoto."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voer minstens één woord in het kanaalfilter in of laat het leeg."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wpisz co najmniej jedno słowo w filtrze kanałów lub pozostaw go pustym."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kanal filtresine en az bir kelime girin veya boş bırakın."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャンネルフィルターに語句を1つ以上入力するか、空のままにしてください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "채널 필터에 단어를 하나 이상 입력하거나 비워 두세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Введіть принаймні одне слово у фільтр каналів або залиште його порожнім."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ange minst ett ord i kanalfiltret eller lämna det tomt."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Εισαγάγετε τουλάχιστον μία λέξη στο φίλτρο καναλιών ή αφήστε το κενό."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Введите хотя бы одно слово в фильтр каналов или оставьте его пустым."
+          }
+        }
+      }
+    },
+    "source_filter_hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Words to keep or hide, separated by commas. Put - before a word to hide it. Start with group: or title: to check only that part. Example: group:sports, -shopping. While any filter is set, saved items for missing channels are not cleaned up."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Palabras que se conservan u ocultan, separadas por comas. Pon - delante de una palabra para ocultarla. Empieza con group: o title: para revisar solo el grupo o el título. Ejemplo: group:sports, -shopping. Mientras haya un filtro, no se limpian los elementos guardados de canales que falten."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入要保留或隐藏的词，用英文逗号分隔。在词前加 - 可将其隐藏。以 group: 或 title: 开头则只检查分组或标题。示例：group:sports, -shopping。设置任何筛选后，不会清理缺失频道的已保存项目。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "रखने या छिपाने वाले शब्द, कॉमा से अलग करके लिखें। किसी शब्द को छिपाने के लिए उससे पहले - लगाएँ। केवल समूह या शीर्षक जाँचने के लिए group: या title: से शुरू करें। उदाहरण: group:sports, -shopping. कोई फ़िल्टर लगा होने पर, गायब चैनलों के सहेजे गए आइटम साफ़ नहीं किए जाते।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "كلمات للإبقاء عليها أو إخفائها، مفصولة بفواصل. ضع - قبل الكلمة لإخفائها. ابدأ بـ group: أو title: لفحص المجموعة أو العنوان فقط. مثال: group:sports, -shopping. ما دام هناك مرشح، لا تُنظَّف العناصر المحفوظة للقنوات المفقودة."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Palavras para manter ou ocultar, separadas por vírgulas. Coloque - antes de uma palavra para ocultá-la. Comece com group: ou title: para verificar só o grupo ou o título. Exemplo: group:sports, -shopping. Enquanto houver um filtro, os itens salvos de canais ausentes não são limpos."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mots à garder ou à masquer, séparés par des virgules. Placez - devant un mot pour le masquer. Commencez par group: ou title: pour ne vérifier que le groupe ou le titre. Exemple : group:sports, -shopping. Tant qu'un filtre est défini, les éléments enregistrés des chaînes absentes ne sont pas nettoyés."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wörter zum Behalten oder Ausblenden, durch Kommas getrennt. Setze - vor ein Wort, um es auszublenden. Beginne mit group: oder title:, um nur die Gruppe oder den Titel zu prüfen. Beispiel: group:sports, -shopping. Solange ein Filter gesetzt ist, werden gespeicherte Einträge fehlender Kanäle nicht bereinigt."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parole da mantenere o nascondere, separate da virgole. Metti - prima di una parola per nasconderla. Inizia con group: o title: per controllare solo il gruppo o il titolo. Esempio: group:sports, -shopping. Finché è impostato un filtro, gli elementi salvati dei canali mancanti non vengono ripuliti."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Woorden om te behouden of te verbergen, gescheiden door komma's. Zet - voor een woord om het te verbergen. Begin met group: of title: om alleen de groep of titel te controleren. Voorbeeld: group:sports, -shopping. Zolang er een filter is ingesteld, worden opgeslagen items van ontbrekende kanalen niet opgeruimd."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Słowa do zachowania lub ukrycia, oddzielone przecinkami. Wstaw - przed słowem, aby je ukryć. Zacznij od group: lub title:, aby sprawdzać tylko grupę lub tytuł. Przykład: group:sports, -shopping. Gdy ustawiony jest filtr, zapisane elementy brakujących kanałów nie są czyszczone."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tutulacak veya gizlenecek kelimeleri virgülle ayırarak yazın. Bir kelimeyi gizlemek için önüne - koyun. Yalnızca grubu veya başlığı denetlemek için group: veya title: ile başlayın. Örnek: group:sports, -shopping. Bir filtre ayarlıyken eksik kanalların kayıtlı öğeleri temizlenmez."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "残す語句または非表示にする語句をカンマ（,）で区切って入力します。非表示にするには語句の前に - を付けます。group: または title: で始めると、グループまたはタイトルだけを確認します。例：group:sports, -shopping。フィルターの設定中は、見つからないチャンネルの保存項目は整理されません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "유지하거나 숨길 단어를 쉼표로 구분해 입력하세요. 숨기려면 단어 앞에 -를 붙이세요. group: 또는 title:로 시작하면 그룹이나 제목만 확인합니다. 예: group:sports, -shopping. 필터가 설정된 동안에는 누락된 채널의 저장 항목이 정리되지 않습니다."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Слова, які треба залишити або приховати, через кому. Поставте - перед словом, щоб приховати його. Почніть із group: або title:, щоб перевіряти лише групу чи назву. Приклад: group:sports, -shopping. Поки встановлено фільтр, збережені елементи відсутніх каналів не очищуються."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ord att behålla eller dölja, avgränsade med kommatecken. Sätt - före ett ord för att dölja det. Börja med group: eller title: för att bara kontrollera gruppen eller titeln. Exempel: group:sports, -shopping. När ett filter är inställt rensas inte sparade objekt för kanaler som saknas."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Λέξεις για διατήρηση ή απόκρυψη, χωρισμένες με κόμμα. Βάλτε - πριν από μια λέξη για να την αποκρύψετε. Ξεκινήστε με group: ή title: για έλεγχο μόνο της ομάδας ή του τίτλου. Παράδειγμα: group:sports, -shopping. Όσο υπάρχει φίλτρο, τα αποθηκευμένα στοιχεία για κανάλια που λείπουν δεν εκκαθαρίζονται."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Слова, которые нужно оставить или скрыть, через запятую. Поставьте - перед словом, чтобы скрыть его. Начните с group: или title:, чтобы проверять только группу или название. Пример: group:sports, -shopping. Пока задан фильтр, сохранённые элементы отсутствующих каналов не очищаются."
+          }
+        }
+      }
+    },
+    "source_filter_label": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Channel filter (optional)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filtro de canales (opcional)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "频道筛选（可选）"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "चैनल फ़िल्टर (वैकल्पिक)"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "مرشح القنوات (اختياري)"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filtro de canais (opcional)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filtre de chaînes (facultatif)"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kanalfilter (optional)"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filtro canali (facoltativo)"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kanaalfilter (optioneel)"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filtr kanałów (opcjonalnie)"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kanal filtresi (isteğe bağlı)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャンネルフィルター（任意）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "채널 필터(선택 사항)"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Фільтр каналів (необов'язково)"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kanalfilter (valfritt)"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Φίλτρο καναλιών (προαιρετικό)"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Фильтр каналов (необязательно)"
+          }
+        }
+      }
+    },
     "vod_download_quota": {
       "extractionState": "manual",
       "localizations": {
@@ -125747,6 +126425,232 @@
         }
       }
     },
+    "plex_version_number": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version %1$lld"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Versión %1$lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "版本 %1$lld"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "संस्करण %1$lld"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "الإصدار %1$lld"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Versão %1$lld"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version %1$lld"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version %1$lld"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Versione %1$lld"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Versie %1$lld"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wersja %1$lld"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sürüm %1$lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バージョン %1$lld"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "버전 %1$lld"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Версія %1$lld"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version %1$lld"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Έκδοση %1$lld"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Версия %1$lld"
+          }
+        }
+      }
+    },
+    "plex_versions_title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Versión"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "版本"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "संस्करण"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "الإصدار"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Versão"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Versione"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Versie"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wersja"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sürüm"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バージョン"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "버전"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Версія"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Έκδοση"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Версия"
+          }
+        }
+      }
+    },
     "plex_watch_history": {
       "extractionState": "manual",
       "localizations": {
@@ -185260,6 +186164,345 @@
         }
       }
     },
+    "settings_jellyfin_find_servers": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Find servers on my network"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Buscar servidores en mi red"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查找我的网络中的服务器"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "मेरे नेटवर्क पर सर्वर खोजें"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "البحث عن خوادم على شبكتي"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Buscar servidores na minha rede"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rechercher des serveurs sur mon réseau"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Server in meinem Netzwerk suchen"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cerca server nella mia rete"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Servers in mijn netwerk zoeken"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Znajdź serwery w mojej sieci"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ağımdaki sunucuları bul"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ネットワーク上のサーバーを検索"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "내 네트워크에서 서버 찾기"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Знайти сервери в моїй мережі"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hitta servrar i mitt nätverk"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Εύρεση διακομιστών στο δίκτυό μου"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Найти серверы в моей сети"
+          }
+        }
+      }
+    },
+    "settings_jellyfin_no_servers_found": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Jellyfin servers answered on your local network. Enter the server URL manually."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ningún servidor Jellyfin respondió en tu red local. Ingresa la URL del servidor manualmente."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "局域网内没有 Jellyfin 服务器响应。请手动输入服务器 URL。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "आपके स्थानीय नेटवर्क पर किसी Jellyfin सर्वर ने जवाब नहीं दिया। सर्वर URL मैन्युअल रूप से दर्ज करें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "لم يستجب أي خادم Jellyfin على شبكتك المحلية. أدخل عنوان URL للخادم يدويًا."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nenhum servidor Jellyfin respondeu na sua rede local. Informe a URL do servidor manualmente."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aucun serveur Jellyfin n'a répondu sur votre réseau local. Saisissez l'URL du serveur manuellement."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kein Jellyfin-Server hat in Ihrem lokalen Netzwerk geantwortet. Geben Sie die Server-URL manuell ein."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nessun server Jellyfin ha risposto nella rete locale. Inserisci manualmente l'URL del server."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geen enkele Jellyfin-server heeft gereageerd in uw lokale netwerk. Voer de server-URL handmatig in."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Żaden serwer Jellyfin nie odpowiedział w sieci lokalnej. Wpisz adres URL serwera ręcznie."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yerel ağınızda hiçbir Jellyfin sunucusu yanıt vermedi. Sunucu URL'sini elle girin."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ローカルネットワーク上のJellyfinサーバーから応答がありませんでした。サーバーURLを手動で入力してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "로컬 네트워크에서 응답한 Jellyfin 서버가 없습니다. 서버 URL을 직접 입력하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Жоден сервер Jellyfin не відповів у локальній мережі. Введіть URL-адресу сервера вручну."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ingen Jellyfin-server svarade i ditt lokala nätverk. Ange serverns URL manuellt."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Κανένας διακομιστής Jellyfin δεν απάντησε στο τοπικό δίκτυο. Εισαγάγετε το URL του διακομιστή χειροκίνητα."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ни один сервер Jellyfin не ответил в локальной сети. Введите URL-адрес сервера вручную."
+          }
+        }
+      }
+    },
+    "settings_jellyfin_pick_server_hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a server to fill in its address. Nothing is sent until you connect."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Elige un servidor para rellenar su dirección. No se envía nada hasta que te conectes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择服务器以填入其地址。在您连接之前不会发送任何内容。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "पता भरने के लिए कोई सर्वर चुनें। कनेक्ट करने तक कुछ भी नहीं भेजा जाता।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "اختر خادمًا لملء عنوانه. لن يُرسل أي شيء حتى تتصل."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Escolha um servidor para preencher o endereço. Nada é enviado até você conectar."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choisissez un serveur pour renseigner son adresse. Rien n'est envoyé avant la connexion."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wählen Sie einen Server, um seine Adresse einzutragen. Vor dem Verbinden wird nichts gesendet."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scegli un server per inserirne l'indirizzo. Non viene inviato nulla finché non ti connetti."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kies een server om het adres in te vullen. Er wordt niets verzonden totdat u verbinding maakt."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wybierz serwer, aby wstawić jego adres. Nic nie zostanie wysłane, dopóki się nie połączysz."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adresini doldurmak için bir sunucu seçin. Bağlanana kadar hiçbir şey gönderilmez."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サーバーを選ぶとアドレスが入力されます。接続するまで何も送信されません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "서버를 선택하면 주소가 입력됩니다. 연결하기 전에는 아무것도 전송되지 않습니다."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Виберіть сервер, щоб підставити його адресу. Нічого не надсилається, доки ви не підключитеся."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Välj en server för att fylla i dess adress. Inget skickas förrän du ansluter."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Επιλέξτε διακομιστή για να συμπληρωθεί η διεύθυνσή του. Δεν αποστέλλεται τίποτα μέχρι να συνδεθείτε."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Выберите сервер, чтобы подставить его адрес. Ничего не отправляется, пока вы не подключитесь."
+          }
+        }
+      }
+    },
     "settings_jellyfin_get_code_btn": {
       "extractionState": "manual",
       "localizations": {
@@ -229668,67 +230911,67 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scanning LAN…"
+            "value": "LAN wird durchsucht…"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scanning LAN…"
+            "value": "Scansione della LAN…"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scanning LAN…"
+            "value": "LAN wordt gescand…"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scanning LAN…"
+            "value": "Skanowanie sieci LAN…"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scanning LAN…"
+            "value": "Yerel ağ taranıyor…"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scanning LAN…"
+            "value": "LANをスキャン中…"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scanning LAN…"
+            "value": "LAN 검색 중…"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scanning LAN…"
+            "value": "Сканування локальної мережі…"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scanning LAN…"
+            "value": "Söker igenom LAN…"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scanning LAN…"
+            "value": "Σάρωση τοπικού δικτύου…"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scanning LAN…"
+            "value": "Сканирование локальной сети…"
           }
         }
       }

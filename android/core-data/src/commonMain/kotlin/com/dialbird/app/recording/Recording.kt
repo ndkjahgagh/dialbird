@@ -170,9 +170,6 @@ interface RecordingDao {
     @Query("UPDATE recordings SET smbRelativePath=:smbRelativePath, smbTargetId=:smbTargetId WHERE id=:id")
     suspend fun updateSmbRelativePath(id: String, smbRelativePath: String?, smbTargetId: String?): Int
 
-    @Query("UPDATE recordings SET smbTargetId=:targetId WHERE smbRelativePath IS NOT NULL AND smbRelativePath != '' AND (smbTargetId IS NULL OR smbTargetId = '')")
-    suspend fun backfillMissingSmbTargetId(targetId: String): Int
-
     @Query("UPDATE recordings SET smbTargetId=:targetId WHERE id=:id AND (smbTargetId IS NULL OR smbTargetId = '')")
     suspend fun bindCorroboratedSmbTargetId(id: String, targetId: String): Int
 
@@ -187,9 +184,6 @@ interface RecordingDao {
     // @Upsert preserves Room v10 schema JSON while avoiding silent row deletion on secondary index collisions.
     @Upsert
     suspend fun upsert(record: Recording)
-
-    @Query("SELECT * FROM recordings WHERE smbRelativePath IS NOT NULL AND smbRelativePath != ''")
-    suspend fun getAllSmbStored(): List<Recording>
 
     @Query("UPDATE recordings SET startMs=:startMs, endMs=:endMs, prePaddingMinutes=:prePad, postPaddingMinutes=:postPad WHERE id=:id AND status='Scheduled'")
     suspend fun updateScheduledWindow(id: String, startMs: Long, endMs: Long, prePad: Int, postPad: Int): Int
@@ -219,10 +213,6 @@ interface RecordingDao {
 
     @Query("DELETE FROM recordings WHERE status='Dismissed' AND endMs < :beforeEndMs")
     suspend fun pruneExpiredDismissed(beforeEndMs: Long): Int
-
-    // H11: Clean up Companion-owned local rows on Apple when the Companion no longer reports them.
-    @Query("DELETE FROM recordings WHERE id=:id AND sourceId != 'nas_shared' AND status != 'Deleting'")
-    suspend fun deleteCompanionSyncedRow(id: String): Int
 
     @Query("DELETE FROM recordings WHERE id=:id AND sourceId = 'nas_shared'")
     suspend fun deleteSharedIndexCacheRow(id: String): Int

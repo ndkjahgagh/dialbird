@@ -39,7 +39,7 @@ import java.security.MessageDigest
  */
 @UnstableApi
 object VodReplayCache {
-    private const val DIR_NAME = "media3_vod_cache"
+    internal const val DIR_NAME = "media3_vod_cache"
     private const val MAX_CACHE_BYTES = 128L * 1024L * 1024L
     private const val FRAGMENT_SIZE_BYTES = 2L * 1024L * 1024L
 

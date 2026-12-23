@@ -46,6 +46,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -72,6 +73,7 @@ import com.dialbird.app.data.ingest.HdHomeRunDiscoverInfo
 import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.ingest.SourceGroupSummary
 import com.dialbird.app.data.ingest.StalkerPortal
+import com.dialbird.app.data.mapping.SourceFilterDsl
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.ui.AdaptiveDialog
@@ -116,6 +118,7 @@ private class SourceImportDraft(
     val source: PlaylistSourceEntity,
     val secrets: SourceSecrets,
     val catchupOffset: Int,
+    val filterExpression: String,
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -124,7 +127,7 @@ fun SourceEditorDialog(
     target: SourceEditorTarget,
     secretStore: SourceSecretProvider,
     onDismiss: () -> Unit,
-    onSave: (PlaylistSourceEntity, SourceSecrets, (Boolean) -> Unit) -> Unit,
+    onSave: (source: PlaylistSourceEntity, secrets: SourceSecrets, filterExpression: String, onSaved: (Boolean) -> Unit) -> Unit,
     onLoadDraftGroups: suspend (PlaylistSourceEntity, SourceSecrets) -> List<SourceGroupSummary>,
     onDiscoverHdHomeRun: (suspend () -> List<DiscoveredHdHomeRunTuner>)? = null,
     onTestDispatcharr: (suspend (url: String, profile: String, user: String, pass: String, apiUser: String, apiPass: String, apiToken: String) -> DispatcharrProbeResult)? = null,
@@ -132,6 +135,7 @@ fun SourceEditorDialog(
     onProbeHdHomeRun: (suspend (String) -> HdHomeRunDiscoverInfo?)? = null,
     activeTimeZone: TimeZone = TimeZone.getDefault(),
     initialCatchupOffsetMinutes: Int = 0,
+    initialFilterExpression: String = "",
     onCatchupOffsetSaved: (String, Int) -> Unit,
 ) {
     val selectedTypeFocus = remember { FocusRequester() }
@@ -199,6 +203,8 @@ fun SourceEditorDialog(
     var userAgent by remember(existingId, presetType) { mutableStateOf(existing?.userAgent.orEmpty()) }
     var epgOffset by remember(existingId, presetType) { mutableStateOf((existing?.epgOffsetMinutes ?: 0).toString()) }
     var catchupOffset by remember(existingId, presetType) { mutableStateOf(initialCatchupOffsetMinutes.toString()) }
+
+    var filterExpression by remember(existingId, presetType) { mutableStateOf(initialFilterExpression) }
 
     var playlistUrl by remember(existingId, presetType) { mutableStateOf(existingSecrets.playlistUrl) }
     var allowPlaylistLan by remember(existingId, playlistUrl.trim()) {
@@ -335,6 +341,7 @@ fun SourceEditorDialog(
             dispatcharrApiToken.isNotBlank() ||
             manualExpiryDate.isNotBlank() ||
             sharedConnectionAccount.isNotBlank() ||
+            filterExpression.isNotBlank() ||
             userAgent.isNotBlank() ||
             epgOffset.trim().let { it.isNotEmpty() && it.toIntOrNull() != 0 } ||
             catchupOffset.trim().let { it.isNotEmpty() && it.toIntOrNull() != 0 }
@@ -347,6 +354,7 @@ fun SourceEditorDialog(
             includeUnmatched != existing.includeUnmatchedGroups ||
             includeSportsVod != existing.includeSportsReplayVod ||
             userAgent != existing.userAgent ||
+            filterExpression.trim() != initialFilterExpression ||
             (epgOffset.trim().ifEmpty { "0" }).toIntOrNull() != existing.epgOffsetMinutes ||
             (catchupOffset.trim().ifEmpty { "0" }).toIntOrNull() != initialCatchupOffsetMinutes ||
             playlistUrl != existingSecrets.playlistUrl ||
@@ -374,9 +382,9 @@ fun SourceEditorDialog(
             sharedConnectionAccount != existingSecrets.sharedConnectionAccount
     }
 
-    fun submit(source: PlaylistSourceEntity, secrets: SourceSecrets, catchupOffsetMinutes: Int) {
+    fun submit(source: PlaylistSourceEntity, secrets: SourceSecrets, catchupOffsetMinutes: Int, filter: String) {
         saving = true
-        onSave(source, secrets) { success ->
+        onSave(source, secrets, filter) { success ->
             saving = false
             if (success) {
                 onCatchupOffsetSaved(source.id, catchupOffsetMinutes)
@@ -1286,6 +1294,24 @@ fun SourceEditorDialog(
                                     ) { priority = p }
                                 }
                             }
+                            SourceTextField(
+                                value = filterExpression,
+                                onValueChange = {
+                                    filterExpression = it.take(SourceFilterDsl.MAX_EXPRESSION_LENGTH)
+                                    validationError = null
+                                },
+                                enabled = fieldsEnabled,
+                                label = { Text(stringResource(Res.string.source_filter_label)) },
+                                supportingText = { Text(stringResource(Res.string.source_filter_hint)) },
+                                // Rules can also be separated by commas, so a TV remote never needs a line break.
+                                singleLine = isTvEditor,
+                                keyboardOptions = KeyboardOptions(
+                                    autoCorrectEnabled = false,
+                                    imeAction = if (isTvEditor) ImeAction.Done else ImeAction.Default,
+                                ),
+                                colors = editorFieldColors(),
+                                modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
+                            )
                         }
                         SourceTextField(
                             value = sharedConnectionAccount,
@@ -1556,6 +1582,12 @@ fun SourceEditorDialog(
                             return
                         }
                     }
+                    val cleanFilter = if (sourceType == SourceType.DISPATCHARR) "" else filterExpression.trim()
+                    if (!SourceFilterDsl.isValid(cleanFilter)) {
+                        showAdvanced = true
+                        validationError = getString(Res.string.source_err_filter)
+                        return
+                    }
                     val trimmedOffset = epgOffset.trim()
                     val parsedOffset = if (trimmedOffset.isEmpty()) 0 else trimmedOffset.toIntOrNull()
                     if (parsedOffset == null || parsedOffset !in -720..720) {
@@ -1682,9 +1714,9 @@ fun SourceEditorDialog(
                     )
                     validationError = null
                     if (chooseGroups) {
-                        pendingImport = SourceImportDraft(entity, secrets, clampedCatchupOffset)
+                        pendingImport = SourceImportDraft(entity, secrets, clampedCatchupOffset, cleanFilter)
                     } else {
-                        submit(entity, secrets, clampedCatchupOffset)
+                        submit(entity, secrets, clampedCatchupOffset, cleanFilter)
                     }
                 }
 
@@ -1746,7 +1778,7 @@ fun SourceEditorDialog(
                 if (pendingImport === draft && !saving) {
                     pendingImport = null
                     val filtered = draft.source.copy(includedGroupsJson = SourceGroupFilter.encodeAllowedGroups(groups))
-                    submit(filtered, draft.secrets, draft.catchupOffset)
+                    submit(filtered, draft.secrets, draft.catchupOffset, draft.filterExpression)
                 }
             },
             onDismiss = { pendingImport = null },

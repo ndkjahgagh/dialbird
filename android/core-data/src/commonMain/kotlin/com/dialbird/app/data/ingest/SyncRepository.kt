@@ -269,7 +269,7 @@ class SyncRepository(
             // Only consider state that existed when this refresh began. Discard candidates
             // as their provider identities are seen, including channels hidden by Smart.
             val pruneCandidates = if (sources.all { it.includedGroupsJson.isNullOrBlank() } &&
-                extraEpgScopePrefs?.getString(PREF_SOURCE_FILTER_DSL_JSON).isNullOrBlank()
+                userPrefs.getString(PREF_SOURCE_FILTER_DSL_JSON).isNullOrBlank()
             ) db.channelDao().savedChannelIds().toHashSet() else null
 
             suspend fun reconcilePass1Locked() {
@@ -429,7 +429,7 @@ class SyncRepository(
             // A scheduled refresh can cover the entire catalog. All three deletes are global,
             // so check actual successful sources, including any disabled or newly added sources.
             if (failCount == 0 && okCount > 0 && !suppressOrphanPrune && !pruneCandidates.isNullOrEmpty() &&
-                extraEpgScopePrefs?.getString(PREF_SOURCE_FILTER_DSL_JSON).isNullOrBlank()
+                userPrefs.getString(PREF_SOURCE_FILTER_DSL_JSON).isNullOrBlank()
             ) {
                 db.runInWriteTransaction {
                     val configured = db.playlistSourceDao().getAll()
@@ -1132,7 +1132,7 @@ class SyncRepository(
                     val url = secrets.playlistUrl.trim()
                     val tokenCtx = StreamUrlResolver.buildRedactionContext(source.id, secrets)
                     val allowLanM3u = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, secrets)
-                    val udpxyBase = extraEpgScopePrefs?.getString(PREF_UDPXY_BASE_URL)?.trim()?.takeIf { it.isNotEmpty() }
+                    val udpxyBase = userPrefs.getString(PREF_UDPXY_BASE_URL)?.trim()?.takeIf { it.isNotEmpty() }
                     val udpxyRewrite: ((String) -> String)? = if (udpxyBase != null && allowLanM3u) {
                         { raw -> com.dialbird.app.data.config.UdpxyRewritePolicy.rewriteIfEligible(raw, udpxyBase, allowPrivateLan = true) ?: raw }
                     } else null
@@ -1265,13 +1265,13 @@ class SyncRepository(
             // The remaining Smart rules still apply to individual channels in that group.
             val mappingSource = if (allowedGroupKeys.isEmpty()) source else source.copy(includeUnmatchedGroups = true)
             val primaryMapper = SmartChannelMapper.streamingMapper(mappingSource, nowSec, marketPrefs)
-            val rawFilterMap = extraEpgScopePrefs?.getString(PREF_SOURCE_FILTER_DSL_JSON)?.takeIf { it.isNotBlank() }?.let { raw ->
+            val rawFilterMap = userPrefs.getString(PREF_SOURCE_FILTER_DSL_JSON)?.takeIf { it.isNotBlank() }?.let { raw ->
                 runCatching { kotlinx.serialization.json.Json.decodeFromString<Map<String, String>>(raw) }.getOrNull()
             }.orEmpty()
             val compiledFilterDsl = rawFilterMap[source.id]?.takeIf { it.isNotBlank() }?.let {
                 com.dialbird.app.data.mapping.SourceFilterDsl.compile(it)
             }
-            val udpxyBaseUrl = extraEpgScopePrefs?.getString(PREF_UDPXY_BASE_URL)?.trim()?.takeIf { it.isNotEmpty() }
+            val udpxyBaseUrl = userPrefs.getString(PREF_UDPXY_BASE_URL)?.trim()?.takeIf { it.isNotEmpty() }
             val profileIds = db.userProfileDao().getAll().mapTo(mutableSetOf()) { it.id }
             profileIds += com.dialbird.app.data.db.UserProfileEntity.DEFAULT_ID
             val preferenceIds = ChannelIdRemapper.preferenceChannelIds(userPrefs, profileIds)
@@ -1443,7 +1443,6 @@ class SyncRepository(
 
     suspend fun syncExtraEpgSources(
         sources: List<ExtraEpgInput>,
-        retentionHours: Int = 48,
         globalDefaultUserAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
     ): List<ExtraEpgResult> = globalSyncMutex.withLock {
         if (sources.isEmpty()) return@withLock emptyList()
@@ -1457,9 +1456,8 @@ class SyncRepository(
                 val ua = StreamUrlResolver.sanitizeHeaderValue(globalDefaultUserAgent)
                     .ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
                 val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
-                val clampedRetentionHours = retentionHours.coerceIn(6, 336)
                 val winStart = nowSec - (maxCatchupDays.coerceAtLeast(1) * 86_400L) - 14L * 3600L
-                val winEnd = nowSec + clampedRetentionHours * 3600L + 14L * 3600L
+                val winEnd = nowSec + EXTRA_EPG_RETENTION_HOURS * 3600L + 14L * 3600L
 
                 val results = ArrayList<ExtraEpgResult>(sources.size)
                 var anyPublished = false
@@ -1504,7 +1502,7 @@ class SyncRepository(
                         ids = activeTvgIdsLower,
                         displayNameToTvgLower = displayNameToTvgIdLower,
                         fallbackTargets = fallbackTargets,
-                    ) + ":retention=$clampedRetentionHours"
+                    ) + ":retention=$EXTRA_EPG_RETENTION_HOURS"
                     val feedKey = GuideFeedKeys.forSource(src.id, listOf(url)).getValue(url)
                     val reuseEtag = existingCount > 0 && readExtraEpgScope(src.id) == scope
                     val stagingId = "${src.id}__staging"
@@ -1722,6 +1720,7 @@ class SyncRepository(
     companion object {
         const val PREF_SOURCE_FILTER_DSL_JSON = "source_filter_dsl_json"
         const val PREF_UDPXY_BASE_URL = "network_udpxy_base_url"
+        private const val EXTRA_EPG_RETENTION_HOURS = 48
         private val WHITESPACE_RE = Regex("""\s+""")
         private val extraEpgScopesFallback = SynchronizedHashMap<String, String>()
         val globalSyncMutex = Mutex()

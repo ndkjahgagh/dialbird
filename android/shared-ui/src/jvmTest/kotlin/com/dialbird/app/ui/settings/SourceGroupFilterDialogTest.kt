@@ -84,7 +84,7 @@ class SourceGroupFilterDialogTest {
                             target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
                             secretStore = store,
                             onDismiss = {},
-                            onSave = { source, _, done -> saved.add(source); done(true) },
+                            onSave = { source, _, _, done -> saved.add(source); done(true) },
                             onCatchupOffsetSaved = { _, _ -> },
                             onLoadDraftGroups = { source, secrets ->
                                 attempts.add(source.id to secrets.playlistUrl)
@@ -231,7 +231,7 @@ class SourceGroupFilterDialogTest {
                             target = SourceEditorTarget(null, SourceType.M3U_PLAYLIST),
                             secretStore = store,
                             onDismiss = { error("Editor dismissed") },
-                            onSave = { _, _, _ -> error("Draft saved") },
+                            onSave = { _, _, _, _ -> error("Draft saved") },
                             onCatchupOffsetSaved = { _, _ -> },
                             onLoadDraftGroups = { _, _ -> listOf(SourceGroupSummary("News", 1)) },
                         )

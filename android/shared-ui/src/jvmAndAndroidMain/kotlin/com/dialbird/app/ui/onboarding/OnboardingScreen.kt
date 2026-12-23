@@ -406,6 +406,7 @@ fun OnboardingScreen(
                 onStartQuickConnect = viewModel::startJellyfinQuickConnect,
                 onCancelQuickConnect = viewModel::cancelJellyfinQuickConnect,
                 onSignInPassword = viewModel::signInJellyfinWithPassword,
+                onDiscoverServers = if (state.isMutationRestricted) null else viewModel::discoverJellyfinServers,
                 onDismiss = {
                     viewModel.cancelJellyfinQuickConnect()
                     showJellyfinModal = false
@@ -420,7 +421,7 @@ fun OnboardingScreen(
                 target = target,
                 secretStore = viewModel.secretStore,
                 onDismiss = { editorTarget = null },
-                onSave = viewModel::saveSourceAndSync,
+                onSave = viewModel::saveSourceWithFilterAndSync,
                 onLoadDraftGroups = viewModel::fetchDraftSourceGroups,
                 onCatchupOffsetSaved = viewModel::setSourceCatchupOffsetMinutes,
                 onDiscoverHdHomeRun = viewModel::discoverHdHomeRunTuners,

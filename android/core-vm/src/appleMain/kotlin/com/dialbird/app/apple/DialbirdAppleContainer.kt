@@ -78,6 +78,7 @@ import com.dialbird.app.vm.PeriodicRefreshOutcome
 import com.dialbird.app.vm.ProviderHealth
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.dvrScheduleFailureForCode
+import com.dialbird.app.vm.core.HostConnectivityGate
 import com.dialbird.app.vm.core.InProcessPeriodicSyncScheduler
 import com.dialbird.app.vm.core.JellyfinPlatform
 import com.dialbird.app.vm.core.JellyfinSecretStore
@@ -1645,6 +1646,7 @@ private class AppleSourceSyncPlatform(
     private val runningRecordingsProvider: () -> Boolean,
     private val periodicScheduler: InProcessPeriodicSyncScheduler,
     private val meteredProvider: () -> Boolean,
+    private val onlineProvider: () -> Boolean,
 ) : SourceSyncPlatform {
     override fun cancelReminderAlarm(reminderId: String) { reminders?.cancel(reminderId) }
     override fun clearVodReplayCache() = Unit
@@ -1663,7 +1665,7 @@ private class AppleSourceSyncPlatform(
             forceUpdate = forceUpdate,
         )
     }
-    override fun hasInternetCapability(): Boolean = true
+    override fun hasInternetCapability(): Boolean = onlineProvider()
     override fun isActiveNetworkMetered(): Boolean = meteredProvider()
     override fun isPlaybackActiveOrRecent(): Boolean = playbackActiveProvider()
     override fun hasRunningRecordings(): Boolean = runningRecordingsProvider()
@@ -1736,6 +1738,9 @@ class DialbirdAppleContainer(
 ) {
     private val scopeJob = SupervisorJob()
     private val disposing = VmAtomicBoolean()
+    private val connectivity = HostConnectivityGate().also {
+        (playbackEngine as? ApplePlaybackEngineBase)?.setConnectivityGate(it)
+    }
     private val databaseClosed = CompletableDeferred<Unit>()
     val scope: CoroutineScope = CoroutineScope(scopeJob + Dispatchers.Main)
     val prefs: PreferencesStore = AppleUserDefaultsPreferencesStore(suiteName = preferencesSuiteName)
@@ -1826,6 +1831,7 @@ class DialbirdAppleContainer(
             },
             periodicScheduler = periodicSyncScheduler,
             meteredProvider = { !resolvedVodDownloadHost.isWifiConnected() },
+            onlineProvider = { connectivity.isOnline },
         ),
         jellyfinPlatform = AppleJellyfinPlatform(
             storePlatform = storePlatform,
@@ -1853,6 +1859,11 @@ class DialbirdAppleContainer(
     val savedGuideSearches: SavedGuideSearches get() = store.savedGuideSearches
     val plexWatchHistoryHubId: String get() = PLEX_WATCH_HISTORY_HUB_ID
     val plexContinueWatchingHubId: String get() = PLEX_CONTINUE_WATCHING_HUB_ID
+
+    /** Reports the device's network path. Playback held during an outage reopens when the path returns. */
+    fun setNetworkOnline(online: Boolean) {
+        if (connectivity.update(online) && !disposing.get()) store.onConnectivityRestored()
+    }
 
     fun checkProvider(sourceId: String) = store.checkProvider(sourceId)
     fun clearProviderHealth() = store.clearProviderHealth()

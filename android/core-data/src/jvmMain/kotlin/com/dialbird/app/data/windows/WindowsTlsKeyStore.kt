@@ -270,9 +270,24 @@ class WindowsTlsKeyStore internal constructor(
         secret
     }
 
-    fun upsertPairedClient(client: PairedCompanionClient) {
+    /**
+     * Adds or replaces [client]. When [requiredPairingSecret] is given, it is compared with the stored secret under the
+     * same file lock as the write, so a pairing that overlaps [rotateCompanionPairingSecret] cannot outlive the rotation.
+     * Returns false, without writing, when that secret is no longer current.
+     */
+    fun upsertPairedClient(client: PairedCompanionClient, requiredPairingSecret: String? = null): Boolean =
         WindowsDpapi.withLockedFile(pairedClientsFile) {
             val current = readClientsVaultLocked()
+            if (requiredPairingSecret != null && (
+                    current.pairingSecret.isBlank() ||
+                        !java.security.MessageDigest.isEqual(
+                            current.pairingSecret.toByteArray(Charsets.UTF_8),
+                            requiredPairingSecret.toByteArray(Charsets.UTF_8),
+                        )
+                    )
+            ) {
+                return@withLockedFile false
+            }
             val normFp = client.certSha256Fingerprint?.trim()?.filter { it.isLetterOrDigit() }?.uppercase(java.util.Locale.ROOT)
                 ?.takeIf { it.isNotEmpty() }
             // M02: Deduplicate on re-pair ONLY when a non-null mTLS client cert fingerprint is present;
@@ -292,8 +307,8 @@ class WindowsTlsKeyStore internal constructor(
                 description = "Dialbird LAN Companion Clients",
             )
             updatePairedClientsCacheLocked(nextClients)
+            true
         }
-    }
 
     /** M02: Self-revokes the paired client matching [bearerToken] (and optional [peerCertFp]). */
     fun removePairedClientByToken(bearerToken: String, peerCertFp: String?): Boolean {
@@ -330,21 +345,6 @@ class WindowsTlsKeyStore internal constructor(
             updatePairedClientsCacheLocked(nextClients)
             true
         }
-    }
-
-    fun removePairedClient(clientId: String): Boolean = WindowsDpapi.withLockedFile(pairedClientsFile) {
-        val current = readClientsVaultLocked()
-        val nextClients = current.clients.filterNot { it.clientId == clientId }
-        if (nextClients.size == current.clients.size) return@withLockedFile false
-        cachedPairedClients = null
-        writeEncryptedJsonLocked(
-            file = pairedClientsFile,
-            plainJson = json.encodeToString(CompanionClientsVault.serializer(), current.copy(clients = nextClients)),
-            entropy = CLIENTS_ENTROPY,
-            description = "Dialbird LAN Companion Clients",
-        )
-        updatePairedClientsCacheLocked(nextClients)
-        true
     }
 
     private fun readFileStamp(file: File): FileStamp? = try {

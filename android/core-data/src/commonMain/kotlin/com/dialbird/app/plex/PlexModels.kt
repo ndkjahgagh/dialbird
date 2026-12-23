@@ -153,7 +153,10 @@ data class PlexMediaVersion(
     val videoProfile: String = "",
     val parts: List<PlexMediaPart> = emptyList(),
     val selected: Boolean = false,
-)
+) {
+    /** The file this version starts with, or its first listed file when none is available. */
+    val startPart: PlexMediaPart? get() = parts.firstOrNull { it.accessible && it.exists } ?: parts.firstOrNull()
+}
 
 @Serializable
 data class PlexMarker(
@@ -215,9 +218,22 @@ data class PlexMediaItem(
 ) {
     val isWatched: Boolean get() = viewCount > 0 && viewOffsetMs <= 0L
     val primaryMedia: PlexMediaVersion? get() = media.firstOrNull { it.selected } ?: media.firstOrNull()
-    val primaryPart: PlexMediaPart?
-        get() = primaryMedia?.parts?.firstOrNull { it.accessible && it.exists }
-            ?: primaryMedia?.parts?.firstOrNull()
+    val primaryPart: PlexMediaPart? get() = primaryMedia?.startPart
+
+    /**
+     * Versions a viewer can choose between, empty when there is no choice. The files of a split title
+     * belong to one version, so they are never offered separately.
+     */
+    val selectableVersions: List<PlexMediaVersion>
+        get() = media.filter { version ->
+            version.startPart?.let { it.id > 0L && it.accessible && it.exists } == true
+        }.takeIf { it.size > 1 }.orEmpty()
+
+    /** This item with the version that contains [partId] as its primary one. An unknown part changes nothing. */
+    fun withSelectedVersion(partId: Long): PlexMediaItem {
+        if (partId <= 0L || media.none { version -> version.parts.any { it.id == partId } }) return this
+        return copy(media = media.map { version -> version.copy(selected = version.parts.any { it.id == partId }) })
+    }
 }
 
 @Serializable

@@ -81,13 +81,13 @@ class PlexOfflineResilienceTest {
         queue("42", 20_000L, watched = false)
         for (body in listOf("<html><body>Maintenance</body></html>", "{}", "[]")) {
             assertEquals(0, flush(client { body }), body)
-            val row = db.plexOfflineProgressOutboxDao().getPendingForServerMachine("srv").single()
+            val row = db.plexOfflineProgressOutboxDao().getPending().filter { it.serverMachineId == "srv" }.single()
             assertEquals("42", row.ratingKey)
             assertEquals(0, row.retryCount)
         }
         // A valid empty container still means the item was deleted.
         assertEquals(1, flush(client { """{"MediaContainer":{"size":0}}""" }))
-        assertTrue(db.plexOfflineProgressOutboxDao().getPendingForServerMachine("srv").isEmpty())
+        assertTrue(db.plexOfflineProgressOutboxDao().getPending().filter { it.serverMachineId == "srv" }.isEmpty())
     }
 
     @Test

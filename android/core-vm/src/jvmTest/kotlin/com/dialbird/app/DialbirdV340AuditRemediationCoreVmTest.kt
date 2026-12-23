@@ -2339,9 +2339,9 @@ class DialbirdV340AuditRemediationCoreVmTest {
                 routeTier = PlexRouteTier.LAN_HTTP,
             )
             assertEquals(1, smartRes.enqueuedCount, "Only TV-PG show's blank-rated episode 102 may download; TV-MA ep 103 & TV-MA show 200 blocked")
-            assertNotNull(db.vodDownloadDao().findByItem("plex_episode", "102", kidsProfile.id))
-            assertNull(db.vodDownloadDao().findByItem("plex_episode", "103", kidsProfile.id))
-            assertNull(db.vodDownloadDao().findByItem("plex_episode", "202", kidsProfile.id))
+            assertNotNull(db.vodDownloadDao().findAllByItem("plex_episode", "102", kidsProfile.id).firstOrNull())
+            assertNull(db.vodDownloadDao().findAllByItem("plex_episode", "103", kidsProfile.id).firstOrNull())
+            assertNull(db.vodDownloadDao().findAllByItem("plex_episode", "202", kidsProfile.id).firstOrNull())
             store.mutableUiState.update { it.copy(kidsSettingsUnlocked = false) }
 
             // 5. IPTV VOD Continue Watching under rating ceiling checks resident VOD item/series rating and fails closed when unrated/absent

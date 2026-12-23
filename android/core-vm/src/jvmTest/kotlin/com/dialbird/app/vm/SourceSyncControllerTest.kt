@@ -139,6 +139,7 @@ class SourceSyncControllerTest {
     private class FakePrefs : SyncPrefs {
         val values = LinkedHashMap<String, Any>()
         val removed = mutableListOf<String>()
+        override fun getString(key: String): String? = values[key] as? String
         override fun remove(key: String) { removed += key; values.remove(key) }
         override fun putString(key: String, value: String) { values[key] = value }
         override fun putBoolean(key: String, value: Boolean) { values[key] = value }
@@ -942,6 +943,7 @@ class SourceSyncControllerTest {
         val host: FakeHost,
         val ui: FakeUi,
         val requests: java.util.concurrent.CopyOnWriteArrayList<String>,
+        val db: DialbirdDatabase,
     ) {
         fun count(path: String) = requests.count { it == path }
 
@@ -1007,7 +1009,7 @@ class SourceSyncControllerTest {
                 ioDispatcher = pool,
                 mainImmediate = pool,
             )
-            block(ExtraGuideEnv(c, host, ui, requests))
+            block(ExtraGuideEnv(c, host, ui, requests, db))
         } finally {
             withContext(NonCancellable) { parent.coroutineContext[Job]?.cancelAndJoin() }
             exec.shutdownNow()
@@ -1030,10 +1032,74 @@ class SourceSyncControllerTest {
     fun changingASourceFilterSyncsThatSourceAndTheInterruptedExtraGuide() = withExtraGuide(blockFirstGuide = true) { e ->
         e.c.syncExtraEpgSourcesNow()
         e.await("the first guide download") { e.count("/guide.xml") == 1 }
-        e.c.updateSourceFilterDsl("s1", "")
+        e.c.saveSourceWithFilterAndSync(source("s1"), SourceSecrets(playlistUrl = "https://list.example.com/list.m3u"), "News") {}
         e.await("the restarted guide download") { e.count("/guide.xml") == 2 }
         e.await("the restarted sync to finish") { !e.c.isSyncRunning }
         assertEquals(1, e.count("/list.m3u"))
+        assertEquals("News", e.c.sourceFilterExpression("s1"))
+    }
+
+    @Test
+    fun savingASourceFilterKeepsOtherFiltersAndDropsStaleValidators() = runTest(dispatcher) {
+        val dir = Files.createTempDirectory("dialbird-source-filter-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
+        try {
+            val e = env(database = db)
+            val key = SyncRepository.PREF_SOURCE_FILTER_DSL_JSON
+            e.prefs.putString(key, """{"other":"Kids"}""")
+            val login = SourceSecrets(playlistUrl = "https://list.example.com/list.m3u")
+            db.playlistSourceDao().upsert(source("s1").copy(playlistEtag = "tag", epgEtag = "guide"))
+            e.secrets.setSecrets("s1", login)
+            suspend fun row() = requireNotNull(db.playlistSourceDao().getById("s1"))
+            suspend fun save(filter: String, type: SourceType = SourceType.M3U_PLAYLIST): Boolean {
+                val done = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                e.c.saveSourceWithFilterAndSync(source("s1", enabled = false, type = type), login, filter) { done.complete(it) }
+                return done.await()
+            }
+
+            assertTrue(save(""))
+            assertEquals("an unchanged filter keeps the cached playlist", "tag", row().playlistEtag)
+            assertTrue(save(" News, -Shopping "))
+            assertEquals("News, -Shopping", e.c.sourceFilterExpression("s1"))
+            assertEquals("Kids", e.c.sourceFilterExpression("other"))
+            assertEquals("", row().playlistEtag)
+            assertEquals("", row().epgEtag)
+
+            assertFalse("text without a rule is refused", save("-"))
+            assertEquals("News, -Shopping", e.c.sourceFilterExpression("s1"))
+            e.c.persistSource(source("s1", enabled = false), login)
+            assertEquals("a save that has no filter field keeps it", "News, -Shopping", e.c.sourceFilterExpression("s1"))
+
+            assertTrue(save("News", SourceType.DISPATCHARR))
+            assertEquals("", e.c.sourceFilterExpression("s1"))
+            assertEquals("Kids", e.c.sourceFilterExpression("other"))
+        } finally {
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun changingTheRelayRereadsUnchangedPlaylists() = withExtraGuide(blockFirstGuide = false) { e ->
+        e.db.playlistSourceDao().upsert(source("s1").copy(playlistEtag = "one", playlistLastModified = "day"))
+        e.db.playlistSourceDao().upsert(source("s2", enabled = false).copy(playlistEtag = "two"))
+        e.db.playlistSourceDao().upsert(source("xt", enabled = false, type = SourceType.XTREAM).copy(playlistEtag = "three"))
+        e.c.resyncPlaylistsForRelayChange()
+        val met = kotlinx.coroutines.withTimeoutOrNull(15_000) {
+            while (e.db.playlistSourceDao().getById("s2")?.playlistEtag != "") kotlinx.coroutines.delay(10)
+            true
+        }
+        assertEquals(true, met)
+        assertEquals("three", e.db.playlistSourceDao().getById("xt")?.playlistEtag)
+        e.await("the relay change to settle") { !e.c.isSyncRunning }
+        assertEquals("", e.db.playlistSourceDao().getById("s1")?.playlistEtag)
+        assertEquals("a playlist outside the local network cannot use the relay", 0, e.count("/list.m3u"))
+
+        e.c.saveSourceWithFilterAndSync(source("s1"), SourceSecrets(playlistUrl = "http://192.168.1.5/list.m3u"), "") {}
+        e.await("the local playlist download") { e.count("/list.m3u") == 1 }
+        e.await("the first sync to finish") { !e.c.isSyncRunning }
+        e.c.resyncPlaylistsForRelayChange()
+        e.await("the local playlist to be read again") { e.count("/list.m3u") == 2 }
     }
 
     @Test

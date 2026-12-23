@@ -818,11 +818,12 @@ fun SettingsScreen(
     }
 
     editorTarget?.let { target ->
+        val savedFilter = remember(target) { target.existing?.id?.let(viewModel::getSourceFilterDsl).orEmpty() }
         SourceEditorDialog(
             target = target,
             secretStore = viewModel.secretStore,
             onDismiss = { editorTarget = null },
-            onSave = viewModel::saveSourceAndSync,
+            onSave = viewModel::saveSourceWithFilterAndSync,
             onLoadDraftGroups = viewModel::fetchDraftSourceGroups,
             onDiscoverHdHomeRun = viewModel::discoverHdHomeRunTuners,
             onTestDispatcharr = viewModel::testDispatcharrConnection,
@@ -830,6 +831,7 @@ fun SettingsScreen(
             onProbeHdHomeRun = viewModel::probeHdHomeRunBase,
             activeTimeZone = activeTimeZone,
             initialCatchupOffsetMinutes = state.sourceCatchupOffsets[target.existing?.id] ?: 0,
+            initialFilterExpression = savedFilter,
             onCatchupOffsetSaved = viewModel::setSourceCatchupOffsetMinutes,
         )
     }
@@ -976,6 +978,7 @@ fun SettingsScreen(
             onStartQuickConnect = viewModel::startJellyfinQuickConnect,
             onCancelQuickConnect = viewModel::cancelJellyfinQuickConnect,
             onSignInPassword = viewModel::signInJellyfinWithPassword,
+            onDiscoverServers = if (state.isMutationRestricted) null else viewModel::discoverJellyfinServers,
             onDismiss = {
                 viewModel.cancelJellyfinQuickConnect()
                 showJellyfinModal = false

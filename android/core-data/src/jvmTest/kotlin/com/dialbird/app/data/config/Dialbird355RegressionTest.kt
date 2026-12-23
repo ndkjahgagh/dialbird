@@ -93,7 +93,7 @@ class Dialbird355RegressionTest {
             CatchupTemplateEngine.clearProgrammeCatchupIds()
             val db2 = DialbirdDatabase.buildJvmDatabase(dbFile)
             try {
-                val loaded = db2.epgProgramDao().getProgramsForSourceChannelInWindow("probe", "station", 0L, 5_000L).single()
+                val loaded = db2.epgProgramDao().getOverlappingForChannel("probe", "station", 0L, 5_000L).single()
                 assertTrue(loaded.id > 0L)
                 assertEquals("archive/item", resolve(loaded))
             } finally {

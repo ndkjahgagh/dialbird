@@ -53,6 +53,7 @@ import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.sports.EspnClient
 import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.sports.SportsConfigLoader
+import com.dialbird.app.ui.JvmPlatformArtworkHost
 import com.dialbird.app.ui.settings.FeedbackEvents
 import com.dialbird.app.ui.settings.redactFeedbackText
 import com.dialbird.app.vm.core.EspnFetcher
@@ -156,6 +157,7 @@ class WindowsStorePlatformHost(
     private val syncMessageResolver: SyncMessageResolver? = null,
     private val extraEpgScopePrefs: PreferencesStore? = null,
     private val credentialStore: DesktopCredentialStore? = null,
+    private val onClearArtworkCache: () -> Unit = {},
 ) : StorePlatformHost by defaults {
 
     init {
@@ -314,9 +316,7 @@ class WindowsStorePlatformHost(
     }
 
     override fun clearArtworkCache() {
-        runCatching {
-            File(paths.cacheDir, "image_cache").takeIf { it.exists() }?.deleteRecursively()
-        }
+        onClearArtworkCache()
     }
 
     override fun measureStorageDirSizes(): StorePlatformHost.StorageDirSizes {
@@ -326,15 +326,20 @@ class WindowsStorePlatformHost(
         }.getOrDefault(0L)
         val walFile = File("${paths.databaseFile.absolutePath}-wal")
         val walBytes = runCatching { if (walFile.isFile) walFile.length() else 0L }.getOrDefault(0L)
-        val usable = runCatching { paths.databaseFile.parentFile?.usableSpace ?: -1L }.getOrDefault(-1L)
+        val artworkBytes = paths.cacheDir.listFiles().orEmpty()
+            .filter { JvmPlatformArtworkHost.isArtworkCacheDirName(it.name) }
+            .sumOf { dirBytes(it) }
         return StorePlatformHost.StorageDirSizes(
             walBytes = walBytes,
-            artworkCacheBytes = dirBytes(File(paths.cacheDir, "image_cache")),
+            artworkCacheBytes = artworkBytes,
+            playbackCacheBytes = PLAYBACK_CACHE_DIRS.sumOf { dirBytes(File(paths.cacheDir, it)) },
             offlineDownloadsBytes = dirBytes(paths.downloadsDir),
             recordingsBytes = dirBytes(paths.recordingsDir),
-            usableDiskBytes = usable,
         )
     }
+
+    override fun usableDiskBytes(): Long =
+        runCatching { paths.databaseFile.parentFile?.usableSpace ?: -1L }.getOrDefault(-1L)
 
     /** D-40: feed sync outcomes into the feedback diagnostics ring buffer (parity with Android). */
     override fun recordSyncFeedbackEvent(completed: Boolean) {
@@ -589,9 +594,11 @@ class WindowsStorePlatformHost(
     }
 
     override fun clearLiveTimeshiftCache() {
-        runCatching { File(paths.cacheDir, "mpv-cache").deleteRecursively() }
-        runCatching { File(paths.cacheDir, "mpv-saved-cache").deleteRecursively() }
+        for (name in PLAYBACK_CACHE_DIRS) runCatching { File(paths.cacheDir, name).deleteRecursively() }
     }
+
+    // The interface default would run on the delegate, which has no cache directory.
+    override fun clearPlaybackCache() = clearLiveTimeshiftCache()
 
     override fun onEnabledAppModulesChanged(modules: EnabledAppModules) {
         lastEnabledModules = modules
@@ -608,6 +615,8 @@ class WindowsStorePlatformHost(
     }
 
     companion object {
+        private val PLAYBACK_CACHE_DIRS = listOf("mpv-cache", "mpv-saved-cache")
+
         /** SavedState keys that 3.4.2 and earlier wrote to prefs.json as `saved_state_<key>` / `saved_state_list_<key>`. */
         internal val LEGACY_SAVED_STATE_KEYS = listOf(
             DialbirdStoreKeys.KEY_NAV_SECTION,

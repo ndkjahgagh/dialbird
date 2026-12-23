@@ -566,8 +566,8 @@ class Wave4BPlexProtocolTest {
             assertEquals(1, scrobbleRequests.count { "key=200" in it })
             // ratingKey=201 had newer server offset (600s > 100s) -> skipped timeline overwrite and marked synced
             assertTrue(timelineRequests.none { "ratingKey=201" in it })
-            assertTrue(dao.getPendingForServerMachine("srv-B").isEmpty())
-            assertEquals(1, dao.getPendingForServerMachine("srv-A").size)
+            assertTrue(dao.getPending().filter { it.serverMachineId == "srv-B" }.isEmpty())
+            assertEquals(1, dao.getPending().filter { it.serverMachineId == "srv-A" }.size)
 
             // upsertIfNewer rejects stale writes and markSyncedIfRevisionMatches protects newer local mutations
             assertFalse(
@@ -588,9 +588,9 @@ class Wave4BPlexProtocolTest {
 
             // markSyncedIfRevisionMatches with outdated expectedUpdatedAtEpochMs leaves newer row pending!
             assertEquals(0, dao.markSyncedIfRevisionMatches("default", "u-admin", "srv-A", "101", 999L, 20_000L))
-            assertNotNull(dao.getPendingForServerMachine("srv-A").singleOrNull())
+            assertNotNull(dao.getPending().filter { it.serverMachineId == "srv-A" }.singleOrNull())
             assertEquals(1, dao.markSyncedIfRevisionMatches("default", "u-admin", "srv-A", "101", 1_000L, 20_000L))
-            assertTrue(dao.getPendingForServerMachine("srv-A").isEmpty())
+            assertTrue(dao.getPending().filter { it.serverMachineId == "srv-A" }.isEmpty())
         } finally {
             db.close()
             dir.deleteRecursively()

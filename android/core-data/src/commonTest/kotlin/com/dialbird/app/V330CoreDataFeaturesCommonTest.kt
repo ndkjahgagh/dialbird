@@ -56,9 +56,6 @@ private class FakeVodDownloadDao : VodDownloadDao {
     override fun observeForProfile(profileId: String): Flow<List<VodDownloadEntity>> =
         rows.map { it.values.filter { e -> e.profileId == profileId }.sortedByDescending { e -> e.updatedAtEpochMs } }
 
-    override fun observeAll(): Flow<List<VodDownloadEntity>> =
-        rows.map { it.values.sortedByDescending { e -> e.updatedAtEpochMs } }
-
     override suspend fun getForProfile(profileId: String): List<VodDownloadEntity> =
         rows.value.values.filter { it.profileId == profileId }.sortedByDescending { it.updatedAtEpochMs }
 
@@ -66,9 +63,6 @@ private class FakeVodDownloadDao : VodDownloadDao {
         rows.value.values.sortedByDescending { it.updatedAtEpochMs }
 
     override suspend fun getById(downloadId: String): VodDownloadEntity? = rows.value[downloadId]
-
-    override suspend fun findByItem(itemKind: String, itemId: String, profileId: String): VodDownloadEntity? =
-        rows.value.values.firstOrNull { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId }
 
     override suspend fun findDownloadIdIgnoringCase(downloadId: String): VodDownloadEntity? =
         getAll().firstOrNull { it.downloadId.equals(downloadId, ignoreCase = true) }
@@ -122,10 +116,6 @@ private class FakeVodMetadataCacheDao : VodMetadataCacheDao {
 
     override suspend fun pruneOlderThan(cutoffSec: Long) {
         map.entries.removeAll { it.value.fetchedAtEpochSec < cutoffSec }
-    }
-
-    override suspend fun deleteAll() {
-        map.clear()
     }
 }
 

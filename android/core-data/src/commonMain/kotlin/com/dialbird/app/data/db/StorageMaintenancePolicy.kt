@@ -12,17 +12,26 @@ object StorageMaintenancePolicy {
         BELOW_SUGGESTION_THRESHOLD,
     }
 
+    enum class QuickCleanResult {
+        CLEARED,
+
+        /** Artwork and startup data were cleared; playback files were in use. */
+        PLAYBACK_FILES_KEPT,
+    }
+
     data class StorageBreakdown(
         val databaseBytes: Long,
         val walBytes: Long,
         val freelistBytes: Long,
         val artworkCacheBytes: Long,
+        val playbackCacheBytes: Long,
         val offlineDownloadsBytes: Long,
         val recordingsBytes: Long,
         val usableDiskBytes: Long,
     ) {
         val totalAppManagedBytes: Long
-            get() = databaseBytes + walBytes + artworkCacheBytes + offlineDownloadsBytes + recordingsBytes
+            get() = databaseBytes + walBytes + artworkCacheBytes + playbackCacheBytes +
+                offlineDownloadsBytes + recordingsBytes
 
         val shouldSuggestVacuum: Boolean
             get() = freelistBytes >= SUGGEST_VACUUM_RECLAIMABLE_BYTES &&

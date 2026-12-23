@@ -56,6 +56,7 @@ import com.dialbird.app.player.PlaybackFailureCategory
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.VerifiedStreamStats
 import com.dialbird.app.player.VerifiedStreamStatsStore
+import com.dialbird.app.player.VodReplayCache
 import com.dialbird.app.player.VodTrackPreferenceEntry
 import com.dialbird.app.player.VodTrackPreferenceStore
 import com.dialbird.app.plex.PlexMediaItem
@@ -266,15 +267,7 @@ class AndroidStorePlatformHost(
     }
 
     override fun clearArtworkCache() {
-        runCatching {
-            val cache = app.cacheDir ?: return@runCatching
-            cache.listFiles()?.forEach { child ->
-                val n = child.name
-                if (n == "image_cache" || n == "jellyfin_image_cache_v2" || n.startsWith("v3_g") || n.startsWith("v4_")) {
-                    child.deleteRecursively()
-                }
-            }
-        }
+        AndroidArtworkLoaders.clearArtworkCaches(app)
     }
 
     override fun measureStorageDirSizes(): StorePlatformHost.StorageDirSizes {
@@ -287,22 +280,21 @@ class AndroidStorePlatformHost(
         val walBytes = runCatching { if (walFile.isFile) walFile.length() else 0L }.getOrDefault(0L)
         val artworkBytes = runCatching {
             val cache = app.cacheDir ?: return@runCatching 0L
-            cache.listFiles()?.filter { f ->
-                val n = f.name
-                n == "image_cache" || n == "jellyfin_image_cache_v2" || n.startsWith("v3_g") || n.startsWith("v4_")
-            }?.sumOf { dirBytes(it) } ?: 0L
+            cache.listFiles()?.filter { AndroidArtworkLoaders.isArtworkCacheDirName(it.name) }?.sumOf { dirBytes(it) } ?: 0L
         }.getOrDefault(0L)
         val downloadsDir = resolveAppDownloadsDir(app)
         val recordingsDir = File(app.noBackupFilesDir, "recordings")
-        val usable = runCatching { dbFile.parentFile?.usableSpace ?: -1L }.getOrDefault(-1L)
         return StorePlatformHost.StorageDirSizes(
             walBytes = walBytes,
             artworkCacheBytes = artworkBytes,
+            playbackCacheBytes = dirBytes(File(app.cacheDir, VodReplayCache.DIR_NAME)),
             offlineDownloadsBytes = dirBytes(downloadsDir),
             recordingsBytes = dirBytes(recordingsDir),
-            usableDiskBytes = usable,
         )
     }
+
+    override fun usableDiskBytes(): Long =
+        runCatching { app.getDatabasePath("dialbird.db").parentFile?.usableSpace ?: -1L }.getOrDefault(-1L)
 
     override fun readVerifiedStreamStats(): Map<String, VerifiedStreamStats> =
         verifiedStreamStatsStore.load()
@@ -374,6 +366,11 @@ class AndroidStorePlatformHost(
 
     override fun clearLiveTimeshiftCache() {
         LiveTimeshiftCache.releaseAndClear(app)
+    }
+
+    override fun clearPlaybackCache() {
+        clearLiveTimeshiftCache()
+        VodReplayCache.clear(app)
     }
 
     override fun shutdownJellyfinImageLoader() {

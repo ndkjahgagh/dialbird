@@ -705,13 +705,25 @@ class VodDownloadController(
         val itemKind = if (isEpisode) "plex_episode" else "plex_movie"
         val resolvedMachineId = serverMachineId.ifBlank { st.plex.serverMachineId }
         val resolvedUserUuid = plexUserUuid.ifBlank { st.plex.activeHomeUserUuid }
-        val baseDownloadId = buildScopedPlexDownloadId(
+        val titleDownloadId = buildScopedPlexDownloadId(
             profileId = profileId,
             serverMachineId = resolvedMachineId,
             plexUserUuid = resolvedUserUuid,
             itemKind = itemKind,
             ratingKey = item.ratingKey,
         )
+        // Another version is a different file, so a finished copy of the first one must not stand in for it.
+        val chosenVersion = item.primaryMedia
+        val baseDownloadId = if (chosenVersion == null || chosenVersion === item.media.first()) {
+            titleDownloadId
+        } else {
+            VodDownloadManager.iptvIdentityKey(
+                profileId,
+                titleDownloadId,
+                "plex_version",
+                (chosenVersion.startPart?.id ?: chosenVersion.id).toString(),
+            )
+        }
         val title = if (item.grandparentTitle.isNotBlank() && item.parentIndex != null && item.index != null) {
             "${item.grandparentTitle} · S${item.parentIndex}E${item.index} · ${item.title}"
         } else {

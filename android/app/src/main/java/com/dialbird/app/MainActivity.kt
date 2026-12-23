@@ -225,7 +225,6 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
         viewModel.configureDeviceFormFactor(
             isTv = isTvDevice,
             pipSupported = supportsHandheldPip,
-            tvPipSupported = false,
         )
         deepLinkRouter.restoreInstanceState(savedInstanceState)
         deepLinkRouter.observeExternalPlayerLaunchEvents()

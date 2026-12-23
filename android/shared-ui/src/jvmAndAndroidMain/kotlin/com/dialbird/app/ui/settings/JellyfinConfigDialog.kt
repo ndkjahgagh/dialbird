@@ -21,6 +21,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -39,6 +40,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.JellyfinUiState
+import com.dialbird.app.jellyfin.JellyfinDiscoveredServer
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.PlatformDialogWindowEffect
 import com.dialbird.app.ui.theme.ClubhouseTextField
@@ -64,6 +66,7 @@ internal fun JellyfinConfigDialog(
     onCancelQuickConnect: () -> Unit,
     onSignInPassword: (String, String, String) -> Unit,
     onDismiss: () -> Unit,
+    onDiscoverServers: (suspend () -> List<JellyfinDiscoveredServer>)? = null,
 ) {
     var serverUrl by remember { mutableStateOf(jellyfinState.serverUrl) }
     var useQuickConnect by remember { mutableStateOf(true) }
@@ -77,6 +80,10 @@ internal fun JellyfinConfigDialog(
     var hadQuickConnectCode by remember { mutableStateOf(jellyfinState.quickConnectCode.isNotBlank()) }
     var wasAuthBusy by remember { mutableStateOf(jellyfinState.authBusy) }
     val busy = jellyfinState.authBusy
+    val scanScope = rememberCoroutineScope()
+    val serverScan = remember { SourceDiscovery() }
+    var discoveredServers by remember { mutableStateOf<List<JellyfinDiscoveredServer>>(emptyList()) }
+    var scanFoundNothing by remember { mutableStateOf(false) }
 
     LaunchedEffect(jellyfinState.sessionRevision) {
         if (jellyfinState.sessionRevision > initialRevision && jellyfinState.isConfigured) {
@@ -111,7 +118,10 @@ internal fun JellyfinConfigDialog(
         ) {
             ClubhouseTextField(
                 value = serverUrl,
-                onValueChange = { serverUrl = it },
+                onValueChange = {
+                    serverUrl = it
+                    serverScan.cancel()
+                },
                 enabled = !busy,
                 singleLine = true,
                 forceLtr = true,
@@ -120,6 +130,62 @@ internal fun JellyfinConfigDialog(
                 placeholder = { Text("http://192.168.1.50:8096") },
                 modifier = Modifier.fillMaxWidth().focusRequester(firstFocus),
             )
+
+            // A code on screen belongs to the address it was requested from, so no new address is offered then.
+            if (onDiscoverServers != null && jellyfinState.quickConnectCode.isBlank()) {
+                DialbirdActionPill(
+                    label = stringResource(
+                        if (serverScan.busy) Res.string.source_hdhr_scanning else Res.string.settings_jellyfin_find_servers,
+                    ),
+                    accentTint = DialbirdGold,
+                    enabled = !busy,
+                    onClick = {
+                        // Stays enabled while scanning so a TV remote does not lose its focused control.
+                        if (!serverScan.busy) {
+                            discoveredServers = emptyList()
+                            scanFoundNothing = false
+                            serverScan.start(scanScope, onDiscoverServers) { found ->
+                                discoveredServers = found
+                                scanFoundNothing = found.isEmpty()
+                            }
+                        }
+                    },
+                )
+                if (discoveredServers.isNotEmpty()) {
+                    Text(
+                        text = stringResource(Res.string.settings_jellyfin_pick_server_hint),
+                        color = DialbirdTextMuted,
+                        fontSize = 13.sp,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                    FlowRow(
+                        modifier = Modifier.selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        discoveredServers.forEach { server ->
+                            DialbirdActionPill(
+                                // The address always shows: anything on the LAN can answer with any name.
+                                label = if (server.name == server.address) server.address else "${server.name} · ${server.address}",
+                                selected = serverUrl.trim().equals(server.address, ignoreCase = true),
+                                selectable = true,
+                                role = Role.RadioButton,
+                                accentTint = DialbirdGold,
+                                enabled = !busy,
+                                onClick = { serverUrl = server.address },
+                            )
+                        }
+                    }
+                }
+                if (scanFoundNothing) {
+                    Text(
+                        text = stringResource(Res.string.settings_jellyfin_no_servers_found),
+                        color = DialbirdTextMuted,
+                        fontSize = 13.sp,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+            }
 
             Row(
                 modifier = Modifier.selectableGroup(),

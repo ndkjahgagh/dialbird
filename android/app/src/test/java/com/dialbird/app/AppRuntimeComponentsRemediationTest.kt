@@ -22,6 +22,7 @@ import com.dialbird.app.vm.core.CastLiveHistoryGate
 import com.dialbird.app.vm.core.SharedPrefsCastPrefs
 import com.dialbird.app.vm.core.isUnmeteredNetworkCapabilities
 import com.dialbird.app.vod.VodDownloadService
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -339,6 +340,19 @@ class AppRuntimeComponentsRemediationTest {
         assertTrue("Unrelated cache directory must remain untouched", unrelatedDir.isDirectory)
         assertFalse("Legacy v1 cache dir should have been rotated out of place", legacyV1Dir.exists())
         assertFalse("Legacy v2 cache dir should have been rotated out of place", legacyV2Dir.exists())
+    }
+
+    @Test
+    fun storageUseCountsEveryArtworkCacheDirectoryAndNothingElse() {
+        val cacheRoot = tempFolder.newFolder("artwork-names")
+        val generation = AndroidArtworkLoaders.nextJellyfinCacheDir(cacheRoot)
+        val stable = AndroidArtworkLoaders.stableJellyfinCacheDir(cacheRoot, "https://jellyfin.example.invalid".toHttpUrl(), "user")
+        for (name in listOf("image_cache", "jellyfin_image_cache_v2", generation.name, stable.name)) {
+            assertTrue(name, AndroidArtworkLoaders.isArtworkCacheDirName(name))
+        }
+        for (name in listOf("media3_vod_cache", "dialbird_timeshift", "startup_catalog.json")) {
+            assertFalse(name, AndroidArtworkLoaders.isArtworkCacheDirName(name))
+        }
     }
 
     @Test

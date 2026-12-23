@@ -691,7 +691,6 @@ class Dialbird240PoliciesTest {
             dvrPrePaddingMin = 2,
             dvrPostPaddingMin = 30,
             liveTimeshiftSec = 120,
-            tvPipEnabled = true,
             bgAudioEnabled = true,
             biometricParentalEnabled = true,
             remoteKeyBindings = customBindings,

@@ -1,6 +1,88 @@
 import SwiftUI
 import DialbirdCore
 
+/// Finding servers sends a raw UDP broadcast, which a device only allows in builds signed with Apple's
+/// restricted multicast entitlement. Other builds hide the action instead of offering a scan that cannot work.
+enum JellyfinLanDiscovery {
+    static let entitlementsInfoKey = "DialbirdEntitlementsFile"
+
+    static var isAvailable: Bool {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        return allowsBroadcast(
+            entitlementsFile: Bundle.main.object(forInfoDictionaryKey: entitlementsInfoKey) as? String
+        )
+        #endif
+    }
+
+    static func allowsBroadcast(entitlementsFile: String?) -> Bool {
+        guard let file = entitlementsFile, file.hasSuffix(".entitlements") else { return false }
+        return !file.contains("NoMulticast")
+    }
+}
+
+/// "Find servers" for the Jellyfin sign-in forms. Replies are unauthenticated, so choosing one only fills in
+/// the address, which is always shown; the user still has to press a sign-in button.
+struct JellyfinServerFinder: View {
+    @Environment(AppModel.self) private var model
+    @Binding var serverUrl: String
+    @State private var servers: [JellyfinDiscoveredServer] = []
+    @State private var isScanning = false
+    @State private var foundNothing = false
+    @State private var scanTask: Task<Void, Never>?
+
+    var body: some View {
+        // A code on screen belongs to the address it was requested from, so no new address is offered then.
+        if JellyfinLanDiscovery.isAvailable, model.uiState.jellyfin.quickConnectCode.isEmpty {
+            // Stays enabled while scanning so the tvOS focus does not jump away.
+            Button(model.loc(isScanning ? "source_hdhr_scanning" : "settings_jellyfin_find_servers")) {
+                scan()
+            }
+            .buttonStyle(.bordered)
+            .disabled(isBlocked)
+            .onDisappear { scanTask?.cancel() }
+
+            if !servers.isEmpty {
+                Text(model.loc("settings_jellyfin_pick_server_hint"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(servers, id: \.address) { server in
+                    Button(server.name == server.address ? server.address : "\(server.name) · \(server.address)") {
+                        serverUrl = server.address
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isBlocked)
+                    .accessibilityAddTraits(serverUrl == server.address ? .isSelected : [])
+                }
+            }
+            if foundNothing {
+                Text(model.loc("settings_jellyfin_no_servers_found"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var isBlocked: Bool {
+        model.uiState.isMutationRestricted || model.uiState.jellyfin.authBusy
+    }
+
+    private func scan() {
+        guard !isScanning, !isBlocked else { return }
+        isScanning = true
+        foundNothing = false
+        servers = []
+        scanTask = Task { @MainActor in
+            let found = (try? await model.store.discoverJellyfinServers()) ?? []
+            isScanning = false
+            guard !Task.isCancelled else { return }
+            servers = found
+            foundNothing = found.isEmpty
+        }
+    }
+}
+
 struct JellyfinAuthSheet: View {
     @State private var confirmDisconnect = false
     @Environment(AppModel.self) private var model
@@ -20,6 +102,7 @@ struct JellyfinAuthSheet: View {
                     }
                 } else {
                     TextField("http://jellyfin.local:8096", text: $serverUrl).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    JellyfinServerFinder(serverUrl: $serverUrl)
                     TextField(model.loc("source_field_username"), text: $username).textInputAutocapitalization(.never).autocorrectionDisabled()
                     SecureField(model.loc("source_field_password"), text: $password)
                     Button(model.loc("settings_jellyfin_get_code_btn")) {

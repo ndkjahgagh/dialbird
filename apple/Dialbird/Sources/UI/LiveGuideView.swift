@@ -175,6 +175,17 @@ struct AppleGuideWindowLoad: Equatable {
     }
 }
 
+/// The video decoder chosen for one channel. Nil follows the global setting.
+enum ChannelDecoderChoice {
+    static func resolve(_ stored: String?) -> VideoDecoderMode? {
+        switch stored?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "HARDWARE": return .hardware
+        case "SOFTWARE": return .software
+        default: return nil
+        }
+    }
+}
+
 struct AppleGuideProgramActionEligibility: Equatable {
     enum PrimaryAction: Equatable {
         case playCatchup
@@ -215,7 +226,7 @@ struct AppleGuideProgramActionEligibility: Equatable {
         let isFuture = start > nowSec
         let isEnded = end <= nowSec
         let canRecord = dvrAvailable && !isMutationRestricted && end > nowSec
-        let canSetReminder = isFuture
+        let canSetReminder = isFuture && !isMutationRestricted
         let isPastCatchupEligible = isEnded && channelHasCatchup && isCatchupAvailableForProgram
         let canPlayCatchup = isPastCatchupEligible && !replaysLocked
         let primaryAction: PrimaryAction
@@ -1870,16 +1881,24 @@ struct LiveGuideView: View {
                                     }
 
                                     if eligibility.canSetReminder {
-                                        Button(model.loc("guide_set_reminder")) {
-                                            model.store.scheduleReminder(
-                                                title: prog.title,
-                                                subtitle: ch.title,
-                                                channelId: ch.channelId,
-                                                gameId: "",
-                                                triggerEpochSec: prog.startEpochSec
-                                            )
+                                        let reminder = ReminderLookup.forProgram(
+                                            channelId: ch.channelId, startEpochSec: prog.startEpochSec, in: st.reminders
+                                        )
+                                        Button(model.loc(reminder == nil ? "guide_set_reminder" : "guide_cancel_reminder")) {
+                                            if let reminder {
+                                                model.store.cancelReminder(reminderId: reminder.reminderId)
+                                            } else {
+                                                model.store.scheduleReminder(
+                                                    title: prog.title,
+                                                    subtitle: ch.title,
+                                                    channelId: ch.channelId,
+                                                    gameId: "",
+                                                    triggerEpochSec: prog.startEpochSec
+                                                )
+                                            }
                                         }
                                         .buttonStyle(.bordered)
+                                        .tint(reminder == nil ? nil : theme.accent)
                                     }
                                 }
                             }
@@ -1949,6 +1968,20 @@ struct LiveGuideView: View {
                     Button(model.loc("common_save")) {
                         model.store.assignChannelCustomGroup(channelId: ch.channelId, customGroup: customGroupInput)
                         showChannelOptions = false
+                    }
+                }
+
+                if !st.isMutationRestricted {
+                    Section(model.loc("guide_ctx_per_channel_decoder")) {
+                        Picker(model.loc("guide_ctx_per_channel_decoder"), selection: Binding<VideoDecoderMode?>(
+                            get: { ChannelDecoderChoice.resolve(st.channelPrefs[ch.channelId]?.preferredVideoDecoder) },
+                            set: { model.container.setChannelDecoderOverride(channelId: ch.channelId, mode: $0) }
+                        )) {
+                            Text(model.loc("common_auto_global")).tag(VideoDecoderMode?.none)
+                            Text(model.loc("player_decoder_hardware")).tag(VideoDecoderMode?.some(.hardware))
+                            Text(model.loc("player_decoder_software")).tag(VideoDecoderMode?.some(.software))
+                        }
+                        .pickerStyle(.segmented)
                     }
                 }
 

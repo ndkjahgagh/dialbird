@@ -47,6 +47,7 @@ import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.app.windows.desktop.player.WindowsSavedRecordingPlayer
 import com.sun.jna.Platform
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -119,6 +120,7 @@ internal class DeferredCompanionPairingState(
     private val isPackaged: Boolean,
     private val secretLoader: () -> String?,
     private val commandLoader: () -> Pair<String, List<String>>?,
+    private val secretRotator: () -> String = { throw UnsupportedOperationException("Pairing reset is unavailable") },
     private val onResolved: () -> Unit = {},
 ) {
     internal data class Snapshot(
@@ -131,6 +133,7 @@ internal class DeferredCompanionPairingState(
 
     private val snapshotRef = AtomicReference(Snapshot())
     private val commandLock = Any()
+    private val secretLock = Any()
     @Volatile private var commandResolved = false
     @Volatile private var cachedCommand: Pair<String, List<String>>? = null
     private val loadInFlight = AtomicBoolean(false)
@@ -169,18 +172,43 @@ internal class DeferredCompanionPairingState(
         return try {
             val agentCmd = resolveDvrAgentCommand()
             val available = isPackaged || agentCmd != null
-            val secret = snapshotRef.get().pairingSecret ?: secretLoader()
-            val next = Snapshot(
-                pairingSecret = secret,
-                dvrAgentAvailable = available,
-                secretResolved = true,
-            )
-            snapshotRef.set(next)
+            val next = synchronized(secretLock) {
+                Snapshot(
+                    pairingSecret = snapshotRef.get().pairingSecret ?: secretLoader(),
+                    dvrAgentAvailable = available,
+                    secretResolved = true,
+                ).also(snapshotRef::set)
+            }
             onResolved()
             next
         } finally {
             loadInFlight.set(false)
         }
+    }
+
+    /**
+     * Replaces the pairing secret and revokes every paired device. Blocking; call off-EDT. The cached secret is dropped
+     * first, so the old one can never be copied afterwards. If rotation fails, whatever the vault still holds is reloaded
+     * (`null` when it cannot be read) and this returns false.
+     */
+    fun resetPairing(): Boolean {
+        val rotated = synchronized(secretLock) {
+            snapshotRef.updateAndGet { it.copy(pairingSecret = null) }
+            val fresh = try {
+                secretRotator().takeIf { it.isNotBlank() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (e is VirtualMachineError) throw e
+                System.err.println("DialbirdDesktop: LAN DVR pairing reset failed (${e.javaClass.simpleName}).")
+                null
+            }
+            val current = fresh ?: secretLoader()
+            snapshotRef.updateAndGet { it.copy(pairingSecret = current) }
+            fresh != null
+        }
+        onResolved()
+        return rotated
     }
 }
 
@@ -220,6 +248,10 @@ internal class DesktopAppServices(
     val companionPairingSecret: String? get() = companionPairingState.companionPairingSecret
     val dvrAgentAvailable: Boolean get() = companionPairingState.dvrAgentAvailable
     fun isPairingSecretCopyReady(): Boolean = companionPairingState.isCopyReady
+
+    /** Rotates the LAN DVR pairing secret and disconnects every paired device. False when the vault could not be updated. */
+    suspend fun resetCompanionPairing(): Boolean = withContext(Dispatchers.IO) { companionPairingState.resetPairing() }
+
     /**
      * Ordered desktop shutdown (VP1-DSK-15):
      * 1. Flush stop reports while store/network are still active.
@@ -388,6 +420,7 @@ internal class DesktopAppServices(
                     }
                 },
                 commandLoader = { DesktopDvrAgentLauncher.resolveNativeAgentCommand(paths, taskScheduler) },
+                secretRotator = { tlsStore.rotateCompanionPairingSecret(clearClients = true) },
                 onResolved = { trayManagerRef.get()?.refreshCopyPairingSecretVisibility() },
             )
             val dvrOptedInAtLaunch = ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(prefs)
@@ -526,6 +559,7 @@ internal class DesktopAppServices(
                 },
                 dbProvider = ::getDb,
                 onShutdownJellyfinImageLoader = { artworkHost.shutdownJellyfinImageLoader() },
+                onClearArtworkCache = { artworkHost.clearArtworkCaches() },
                 syncMessageResolver = ComposeSyncMessageResolver { languageTagState.value },
                 extraEpgScopePrefs = WindowsPreferencesStore(File(paths.rootDir, EXTRA_EPG_SCOPE_PREFS_FILE)),
                 credentialStore = creds,

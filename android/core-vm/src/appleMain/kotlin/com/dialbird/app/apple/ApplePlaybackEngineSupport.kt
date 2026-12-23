@@ -41,8 +41,10 @@ import com.dialbird.app.recording.SmbDeleteResult
 import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.recording.SmbTestResult
 import com.dialbird.app.recording.SmbTextReadResult
+import com.dialbird.app.vm.core.HostConnectivityGate
 import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmAtomicLong
+import com.dialbird.app.vm.core.VmAtomicReference
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -164,6 +166,7 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
     override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
 
     private val prepGenSeq = VmAtomicLong(0L)
+    private val connectivityGate = VmAtomicReference<HostConnectivityGate?>(null)
     private val listenerLock = SynchronizedObject()
     private val listeners = LinkedHashSet<PlaybackEngineListener>()
 
@@ -182,6 +185,8 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
     open override fun releaseAll() {
         super.releaseAll()
     }
+
+    internal fun setConnectivityGate(gate: HostConnectivityGate) = connectivityGate.set(gate)
 
     private fun snapshotListeners(): List<PlaybackEngineListener> = synchronized(listenerLock) {
         listeners.toList()
@@ -505,12 +510,14 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
                 )
             )
         }
+        val gate = connectivityGate.get()
+        val providerStatus = if (gate == null) httpStatusCode else gate.providerHttpStatus(httpStatusCode)
         val event = SlotErrorEvent(
             isDrmUnsupported = isDrmUnsupported,
             errorCode = errorCode,
-            rawErrorCode = httpStatusCode ?: 0,
+            rawErrorCode = providerStatus ?: 0,
             localizedMessage = localizedMessage,
-            httpStatusCode = httpStatusCode,
+            httpStatusCode = providerStatus,
             retryAfterHeader = retryAfterHeader,
             transportErrorMessage = transportErrorMessage,
             isBehindLiveWindow = isBehindLiveWindow,

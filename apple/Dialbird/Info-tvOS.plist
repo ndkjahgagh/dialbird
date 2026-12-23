@@ -77,6 +77,8 @@
         <string>_https._tcp</string>
         <string>_dialbird-dvr._tcp</string>
     </array>
+    <key>DialbirdEntitlementsFile</key>
+    <string>$(DIALBIRD_TVOS_ENTITLEMENTS)</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Dialbird uses your local network to discover HDHomeRun tuners, Dispatcharr servers, Jellyfin libraries, SMB NAS shares, and your Dialbird Windows DVR Companion.</string>
     <key>UIAppFonts</key>

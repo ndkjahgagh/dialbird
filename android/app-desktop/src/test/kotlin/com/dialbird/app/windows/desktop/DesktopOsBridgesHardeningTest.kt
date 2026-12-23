@@ -263,6 +263,35 @@ class DesktopOsBridgesHardeningTest {
     // ==================== VP0-02 & VP2-DSK-09: Tray Secret Parental Gate & Notification Window ====================
 
     @Test
+    fun trayPairingResetFollowsParentalGateAndDvrModule() {
+        var locked = true
+        val resetCalls = AtomicInteger(0)
+        val tray = DesktopTrayManager(isTraySupportedProvider = { false })
+        assertFalse("No reset is offered before the host supplies one", tray.triggerResetPairingForTest())
+
+        tray.install(
+            onOpen = {},
+            onTogglePause = {},
+            onPopOutMultiView = {},
+            onQuit = {},
+            canCopyPairingSecret = { false },
+            onResetPairing = { resetCalls.incrementAndGet() },
+            canResetPairing = { !locked },
+        )
+        assertFalse(tray.triggerResetPairingForTest())
+
+        // Still offered when the current secret cannot be read or copied.
+        locked = false
+        assertFalse(tray.isCopyPairingSecretVisible)
+        assertTrue(tray.triggerResetPairingForTest())
+        assertEquals(1, resetCalls.get())
+
+        tray.setCopyPairingSecretVisible(false)
+        assertFalse(tray.triggerResetPairingForTest())
+        assertEquals(1, resetCalls.get())
+    }
+
+    @Test
     fun trayPairingSecretEnforcesParentalGateAndShortNotificationWindowClearsOnFocus() {
         var locked = true
         val copyCalls = AtomicInteger(0)

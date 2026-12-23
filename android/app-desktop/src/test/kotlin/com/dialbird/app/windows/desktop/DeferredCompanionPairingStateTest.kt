@@ -127,4 +127,49 @@ class DeferredCompanionPairingStateTest {
         assertEquals("Cached null native agent lookup must not repeat", 1, commandCalls.get())
         assertEquals(2, resolvedCalls.get())
     }
+
+    @Test
+    fun resetPublishesOnlyTheNewSecretAndNotifies() {
+        val resolvedCalls = AtomicInteger(0)
+        lateinit var state: DeferredCompanionPairingState
+        var secretDuringRotation: String? = "unset"
+        state = DeferredCompanionPairingState(
+            isPackaged = true,
+            secretLoader = { "old-placeholder" },
+            commandLoader = { null },
+            secretRotator = {
+                secretDuringRotation = state.companionPairingSecret
+                "new-placeholder"
+            },
+            onResolved = { resolvedCalls.incrementAndGet() },
+        )
+        state.ensureLoaded()
+
+        assertTrue(state.resetPairing())
+        assertNull("The old secret must not be copyable while it is being replaced", secretDuringRotation)
+        assertEquals("new-placeholder", state.companionPairingSecret)
+        assertTrue(state.isCopyReady)
+        assertEquals("new-placeholder", state.ensureLoaded().pairingSecret)
+        assertEquals(2, resolvedCalls.get())
+    }
+
+    @Test
+    fun failedResetReportsFailureAndFallsBackToWhatTheVaultHolds() {
+        var vaultSecret: String? = "old-placeholder"
+        val state = DeferredCompanionPairingState(
+            isPackaged = true,
+            secretLoader = { vaultSecret },
+            commandLoader = { null },
+            secretRotator = { throw IllegalStateException("vault unavailable") },
+        )
+        state.ensureLoaded()
+
+        assertFalse(state.resetPairing())
+        assertEquals("old-placeholder", state.companionPairingSecret)
+
+        vaultSecret = null
+        assertFalse(state.resetPairing())
+        assertNull(state.companionPairingSecret)
+        assertFalse(state.isCopyReady)
+    }
 }

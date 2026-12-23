@@ -52,7 +52,7 @@ class PartialGuideSyncTest {
             secrets.setSecrets("fixture", SourceSecrets(playlistUrl = "https://fixture.example/playlist"))
             db.playlistSourceDao().upsert(PlaylistSourceEntity("fixture", "Fixture", "M3U_PLAYLIST", "CURATED_PASSTHROUGH", 0))
             val repo = SyncRepository(db, secrets, IptvHttpClient(http))
-            suspend fun titles() = db.epgProgramDao().getAllProgramsInWindow(now.epochSecond - 600, now.epochSecond + 4000).map { it.title }.sorted()
+            suspend fun titles() = db.epgProgramDao().getProgramsForTvgsInWindow(listOf("a", "b"), now.epochSecond - 600, now.epochSecond + 4000).map { it.title }.sorted()
             assertNull(repo.syncSingleSource("fixture"))
             assertEquals(listOf("a old", "b old"), titles())
             val publishedRevision = SyncRepository.epgRevision.value
@@ -121,7 +121,7 @@ class PartialGuideSyncTest {
             secrets.setSecrets("fixture", SourceSecrets(playlistUrl = "https://fixture.example/playlist"))
             db.playlistSourceDao().upsert(PlaylistSourceEntity("fixture", "Fixture", "M3U_PLAYLIST", "CURATED_PASSTHROUGH", 0))
             val repo = SyncRepository(db, secrets, IptvHttpClient(http))
-            suspend fun titles() = db.epgProgramDao().getAllProgramsInWindow(now.epochSecond - 600, now.epochSecond + 4000).map { it.title }.sorted()
+            suspend fun titles() = db.epgProgramDao().getProgramsForTvgsInWindow(listOf("a", "b"), now.epochSecond - 600, now.epochSecond + 4000).map { it.title }.sorted()
             assertNull(repo.syncSingleSource("fixture"))
             assertEquals(listOf("a old", "b old"), titles())
             truncateB = true

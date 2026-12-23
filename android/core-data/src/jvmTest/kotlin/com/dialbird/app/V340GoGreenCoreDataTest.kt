@@ -25,6 +25,7 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadDao
 import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.data.db.storedProgramsInWindow
 import com.dialbird.app.data.ingest.HttpBufferedResponse
 import com.dialbird.app.data.ingest.HttpRawResponse
 import com.dialbird.app.data.ingest.IptvHttpClient
@@ -1080,7 +1081,7 @@ class V340GoGreenCoreDataTest {
 
             // When all hosts fail, secrets (including fallback URL paths/credentials) remain redacted
             assertEquals(1, db.epgProgramDao().countForSource(src.id))
-            val storedEpg = db.epgProgramDao().getAllProgramsInWindow(nowSec - 3600L, nowSec + 7200L)
+            val storedEpg = db.storedProgramsInWindow(nowSec - 3600L, nowSec + 7200L)
             assertEquals(listOf("SportsCenter"), storedEpg.map { it.title })
 
             failAllHosts = true
@@ -1222,15 +1223,12 @@ private class GoGreenFakeVodDownloadDao : VodDownloadDao {
 
     override fun observeForProfile(profileId: String) =
         flowOf(synchronized(lock) { rows.values.filter { it.profileId == profileId } })
-    override fun observeAll() = flowOf(synchronized(lock) { rows.values.toList() })
     override suspend fun getForProfile(profileId: String): List<VodDownloadEntity> =
         synchronized(lock) { rows.values.filter { it.profileId == profileId } }
     override suspend fun getAll(): List<VodDownloadEntity> =
         synchronized(lock) { rows.values.toList() }
     override suspend fun getById(downloadId: String): VodDownloadEntity? =
         synchronized(lock) { rows[downloadId] }
-    override suspend fun findByItem(itemKind: String, itemId: String, profileId: String): VodDownloadEntity? =
-        synchronized(lock) { rows.values.firstOrNull { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId } }
     override suspend fun findDownloadIdIgnoringCase(downloadId: String): VodDownloadEntity? =
         getAll().firstOrNull { it.downloadId.equals(downloadId, ignoreCase = true) }
 

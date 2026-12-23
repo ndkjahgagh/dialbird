@@ -16,13 +16,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.runtime.rememberCoroutineScope
-import com.dialbird.app.data.db.StorageMaintenancePolicy.VacuumEligibility
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.jetbrains.compose.resources.StringResource
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -42,6 +37,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -390,9 +386,6 @@ internal fun BackgroundSyncSettingsCard(
             checked = state.startupCatalogCacheEnabled,
             onCheckedChange = viewModel::setStartupCatalogCacheEnabled,
         )
-        val maintenanceScope = rememberCoroutineScope()
-        var compacting by remember { mutableStateOf(false) }
-        var result by remember { mutableStateOf<StringResource?>(null) }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -412,36 +405,77 @@ internal fun BackgroundSyncSettingsCard(
                     onClick = { viewModel.clearStartupCatalogCache() },
                 )
             }
-            DialbirdActionPill(
-                label = stringResource(Res.string.settings_vacuum_action),
-                enabled = !state.isMutationRestricted && !state.isSyncing && !compacting,
-                onClick = {
-                    compacting = true
-                    result = null
-                    maintenanceScope.launch {
-                        try {
-                            result = when (withContext(Dispatchers.IO) { viewModel.runSafeVacuum() }) {
-                                VacuumEligibility.ELIGIBLE -> Res.string.settings_vacuum_done
-                                VacuumEligibility.BELOW_SUGGESTION_THRESHOLD -> Res.string.settings_vacuum_small
-                                VacuumEligibility.INSUFFICIENT_FREE_SPACE -> Res.string.settings_vacuum_space
-                                null -> Res.string.settings_vacuum_busy
-                            }
-                        } catch (cancel: CancellationException) {
-                            throw cancel
-                        } catch (_: Exception) {
-                            result = Res.string.settings_vacuum_busy
-                        } finally {
-                            compacting = false
-                        }
-                    }
-                },
-            )
         }
-        result?.let { Text(stringResource(it), color = DialbirdTextMuted, fontSize = 13.sp) }
+        StorageMaintenanceSection(
+            allowed = !state.isMutationRestricted && !state.isProfileSelectionRequired,
+            syncing = state.isSyncing,
+            onMeasure = viewModel::measureStorageBreakdown,
+            onQuickClean = viewModel::quickCleanCaches,
+            onCompact = { withContext(Dispatchers.IO) { viewModel.runSafeVacuum() } },
+        )
         DefaultUserAgentSection(
             defaultUserAgent = state.defaultUserAgent,
             onSaveUserAgent = viewModel::setDefaultUserAgent,
         )
+        UdpxyRelaySection(
+            loadAddress = viewModel::getUdpxyBaseUrl,
+            onSaveAddress = viewModel::setUdpxyBaseUrl,
+            enabled = !state.isMutationRestricted && !state.isProfileSelectionRequired,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun UdpxyRelaySection(
+    loadAddress: () -> String,
+    onSaveAddress: (String) -> Boolean,
+    enabled: Boolean,
+) {
+    var draft by remember { mutableStateOf(loadAddress()) }
+    var rejected by remember { mutableStateOf(false) }
+    fun save(address: String) {
+        rejected = !onSaveAddress(address)
+        if (!rejected) draft = loadAddress()
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        ClubhouseTextField(
+            value = draft,
+            onValueChange = {
+                draft = it
+                rejected = false
+            },
+            enabled = enabled,
+            label = { Text(stringResource(Res.string.settings_udpxy_label)) },
+            placeholder = { Text("http://192.168.1.2:4022", color = DialbirdTextSubtle, fontSize = 12.sp) },
+            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+            isError = rejected,
+            singleLine = true,
+            forceLtr = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (rejected) {
+            Text(
+                stringResource(Res.string.settings_err_udpxy),
+                color = DialbirdRose,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+        Text(stringResource(Res.string.settings_udpxy_hint), color = DialbirdTextMuted, fontSize = 12.sp)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            DialbirdActionPill(
+                stringResource(Res.string.common_save),
+                selected = true,
+                accentTint = DialbirdGold,
+                enabled = enabled,
+            ) { save(draft) }
+            DialbirdActionPill(stringResource(Res.string.common_clear), enabled = enabled) { save("") }
+        }
     }
 }
 

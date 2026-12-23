@@ -660,8 +660,8 @@ class MainViewModel(
         completed = completed,
         legacyKey = legacyKey,
     )
-    fun configureDeviceFormFactor(isTv: Boolean, pipSupported: Boolean, tvPipSupported: Boolean = false) =
-        store.configureDeviceFormFactor(isTv, pipSupported, tvPipSupported)
+    fun configureDeviceFormFactor(isTv: Boolean, pipSupported: Boolean) =
+        store.configureDeviceFormFactor(isTv, pipSupported)
     fun canEnterPictureInPicture(): Boolean = store.canEnterPictureInPicture()
     fun relockForPictureInPicture() = store.relockForPictureInPicture()
     fun setInPictureInPictureMode(inPip: Boolean) = store.setInPictureInPictureMode(inPip)

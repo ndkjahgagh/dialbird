@@ -322,12 +322,11 @@ class PeriodicSyncWorker(
                 val extraSources = enabledExtraEpgs.filter { dueExtraEpgIds == null || it.id in dueExtraEpgIds }
                 if (extraSources.isNotEmpty()) {
                     val extraById = extraSources.associateBy { it.id }
-                    val retentionHours = prefs.getInt("epg_retention_hours", 48).coerceIn(6, 336)
                     val inputs = extraSources.mapNotNull { src ->
                         val url = creds.getExtraEpgUrl(src.id).ifBlank { src.epgUrl }.trim()
                         if (url.isBlank()) null else ExtraEpgInput(src.id, src.name, url, src.etag)
                     }
-                    val results = repo.syncExtraEpgSources(inputs, retentionHours, defaultUa)
+                    val results = repo.syncExtraEpgSources(inputs, globalDefaultUserAgent = defaultUa)
                     val nowSec = System.currentTimeMillis() / 1000L
                     for (r in results) {
                         val prev = extraById[r.id]

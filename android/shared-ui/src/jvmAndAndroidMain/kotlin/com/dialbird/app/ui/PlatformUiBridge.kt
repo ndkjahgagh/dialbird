@@ -290,6 +290,9 @@ val LocalIsVoiceSearchAvailable = staticCompositionLocalOf { false }
 
 val LocalLaunchDvrFolderPicker = staticCompositionLocalOf<((onResult: (String?) -> Unit) -> Unit)?> { null }
 
+/** Opens the confirmed LAN DVR pairing reset. Null where the host does not serve paired companion devices. */
+val LocalRequestCompanionPairingReset = staticCompositionLocalOf<(() -> Unit)?> { null }
+
 val LocalShowCastPicker = staticCompositionLocalOf<(() -> Unit)?> { null }
 
 val LocalCastChannel = staticCompositionLocalOf<((ChannelEntity) -> Unit)?> { null }

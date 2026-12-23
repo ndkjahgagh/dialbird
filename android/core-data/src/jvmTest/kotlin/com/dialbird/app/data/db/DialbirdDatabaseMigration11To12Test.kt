@@ -88,7 +88,7 @@ class DialbirdDatabaseMigration11To12Test {
                 val extra = assertNotNull(db.extraEpgSourceDao().getById("extra1"))
                 assertEquals("", extra.etag)
 
-                val progs = db.epgProgramDao().getAllProgramsInWindow(0, 5000)
+                val progs = db.storedProgramsInWindow(0, 5000)
                 assertEquals(1, progs.size)
                 assertEquals(0L, progs.single().feedKey)
                 assertEquals("SportsCenter Legacy", progs.single().title)
@@ -189,7 +189,7 @@ class DialbirdDatabaseMigration11To12Test {
                 partialRefresh = true,
                 refreshedBodyKeys = listOf(k1),
             )
-            val afterFeed1 = dao.getAllProgramsInWindow(0, 10_000L).map { it.title to it.feedKey }
+            val afterFeed1 = db.storedProgramsInWindow(0, 10_000L).map { it.title to it.feedKey }
             // Yesterday Catchup preserved (before Feed 1's MIN=1000); Feed2 SlotA deleted (superseded by K1);
             // Feed2 SlotB preserved (no overlap); Legacy Shifted deleted (superseded by K1).
             assertEquals(
@@ -221,7 +221,7 @@ class DialbirdDatabaseMigration11To12Test {
                 partialRefresh = true,
                 refreshedBodyKeys = listOf(k2),
             )
-            val afterFeed2 = dao.getAllProgramsInWindow(0, 10_000L).map { it.title to it.feedKey }
+            val afterFeed2 = db.storedProgramsInWindow(0, 10_000L).map { it.title to it.feedKey }
             // Feed2 DuplicateAttempt was pruned against higher-priority live K1; Feed2 SlotB ghost inside horizon removed.
             assertEquals(
                 listOf(
@@ -252,7 +252,7 @@ class DialbirdDatabaseMigration11To12Test {
                 partialRefresh = true,
                 refreshedBodyKeys = listOf(k1),
             )
-            val titlesAfterCancel = dao.getAllProgramsInWindow(0, 10_000L).map { it.title }
+            val titlesAfterCancel = db.storedProgramsInWindow(0, 10_000L).map { it.title }
             assertFalse("Cancelled Middle" in titlesAfterCancel, "Cancelled show ghost remained: $titlesAfterCancel")
             assertTrue("Yesterday Catchup" in titlesAfterCancel, "Past catchup before feed horizon must be preserved")
             assertTrue("Feed1 SlotA v2" in titlesAfterCancel)
@@ -359,10 +359,9 @@ class DialbirdDatabaseMigration11To12Test {
             val ftsPage2 = dao.searchWinningProgramsFtsPage("Championship", "s1", withDuplicates, minEndSec = 0L, afterId = ftsPage1.last().id, pageSize = 2)
             assertEquals(listOf("Championship Match 3", "Championship Match 4"), ftsPage2.map { it.title })
 
-            val likePage1 = dao.searchWinningProgramsLikePage("Championship", "s1", withDuplicates, minEndSec = 0L, afterId = 0L, pageSize = 2)
-            assertEquals(listOf("Championship Match 1", "Championship Match 2"), likePage1.map { it.title })
-            val likePage2 = dao.searchWinningProgramsLikePage("Championship", "s1", withDuplicates, minEndSec = 0L, afterId = likePage1.last().id, pageSize = 2)
-            assertEquals(listOf("Championship Match 3", "Championship Match 4"), likePage2.map { it.title })
+            val likeHits = ArrayList<EpgProgramEntity>()
+            db.searchWinningProgramsLikeStreamed("Championship", "s1", withDuplicates, minEndSec = 0L) { likeHits.add(it) }
+            assertEquals((1..4).map { "Championship Match $it" }, likeHits.sortedBy { it.id }.map { it.title })
         } finally {
             db.close()
         }

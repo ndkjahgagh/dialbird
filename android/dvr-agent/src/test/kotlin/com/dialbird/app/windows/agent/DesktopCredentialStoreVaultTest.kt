@@ -124,7 +124,7 @@ class DesktopCredentialStoreVaultTest {
                 // Delete key & remove client
                 reader.delete("companion")
                 assertNull(reader.load("companion"))
-                assertTrue(reader.removePairedClient("apple-tv-1"))
+                assertTrue(reader.removePairedClientByToken("companion-bearer-secret", "AA:BB:CC:DD"))
                 assertTrue(reader.listPairedClients().isEmpty())
 
                 // Tampering with ciphertext must fail closed

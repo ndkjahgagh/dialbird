@@ -413,6 +413,10 @@ abstract class DialbirdDatabase : RoomDatabase() {
             override fun migrate(connection: SQLiteConnection) {
                 // Guide rating of the recorded window, so the maximum rating also covers saved recordings.
                 connection.execSQL("ALTER TABLE `recordings` ADD COLUMN `contentRating` TEXT NOT NULL DEFAULT ''")
+                // No query looks channels up by these columns, yet every playlist import rewrote the indexes.
+                connection.execSQL("DROP INDEX IF EXISTS `index_channels_secondaryNetworkKey`")
+                connection.execSQL("DROP INDEX IF EXISTS `index_channels_callSign`")
+                connection.execSQL("DROP INDEX IF EXISTS `index_channels_network`")
             }
         }
 

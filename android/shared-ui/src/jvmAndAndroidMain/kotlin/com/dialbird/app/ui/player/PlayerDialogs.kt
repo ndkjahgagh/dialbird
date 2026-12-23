@@ -1505,7 +1505,7 @@ internal fun JellyfinChaptersDialog(
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = ch.name,
+                            text = ch.name.ifBlank { "${stringResource(Res.string.player_chapters_button)} ${ch.index + 1}" },
                             color = PlayerWhite,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,

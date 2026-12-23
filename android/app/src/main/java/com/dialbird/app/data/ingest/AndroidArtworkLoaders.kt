@@ -2,6 +2,7 @@ package com.dialbird.app.data.ingest
 
 import android.content.Context
 import coil3.ImageLoader
+import coil3.SingletonImageLoader
 import coil3.annotation.ExperimentalCoilApi
 import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
@@ -34,6 +35,7 @@ object AndroidArtworkLoaders {
     private const val JELLYFIN_DISK_CACHE_GEN_PREFIX = "jellyfin_image_cache_v3_g"
     private const val JELLYFIN_DISK_CACHE_SCOPED_PREFIX = "jellyfin_image_cache_v4_"
     private const val LEGACY_JELLYFIN_DISK_CACHE_DIR = "jellyfin_image_cache"
+    private const val MAIN_DISK_CACHE_DIR = "image_cache"
     private val jellyfinCacheGenCounter = AtomicLong(0L)
     @Volatile
     private var currentJellyfinUserScope: String = ""
@@ -209,6 +211,36 @@ object AndroidArtworkLoaders {
         }
     }
 
+    internal fun isArtworkCacheDirName(name: String): Boolean =
+        name == MAIN_DISK_CACHE_DIR || name.startsWith(LEGACY_JELLYFIN_DISK_CACHE_DIR)
+
+    /**
+     * Empties artwork caches. A disk cache that a loader has open is cleared through that loader, because deleting its
+     * directory would break the cache journal until restart. Call off Main.
+     */
+    fun clearArtworkCaches(context: Context) {
+        val appCtx = context.applicationContext
+        clearLoaderCaches(SingletonImageLoader.get(appCtx), File(appCtx.cacheDir, MAIN_DISK_CACHE_DIR))
+        val retired = synchronized(jellyfinLoaderLock) {
+            val entry = jellyfinLoaderEntry
+            if (entry != null) clearLoaderCaches(entry.loader, entry.cacheDir)
+            collectRetiredJellyfinCacheDirs(
+                cacheRoot = appCtx.cacheDir,
+                retiredDir = null,
+                activeDirName = entry?.cacheDir?.name,
+            )
+        }
+        for (dir in retired) runCatching { dir.deleteRecursively() }
+    }
+
+    @OptIn(ExperimentalCoilApi::class)
+    internal fun clearLoaderCaches(loader: ImageLoader, cacheDir: File) {
+        runCatching { loader.memoryCache?.clear() }
+        val disk = loader.diskCache
+        // Loaders skip the disk cache when space is low, which leaves older files behind with nothing holding them.
+        if (disk != null) runCatching { disk.clear() } else runCatching { cacheDir.deleteRecursively() }
+    }
+
     fun shutdownJellyfinImageLoader(context: Context? = null) {
         val appCtx = context?.applicationContext
         synchronized(jellyfinLoaderLock) {
@@ -323,7 +355,7 @@ object AndroidArtworkLoaders {
                 )
                 if (diskCapBytes > 0L) {
                     DiskCache.Builder()
-                        .directory(File(appCtx.cacheDir, "image_cache").toOkioPath())
+                        .directory(File(appCtx.cacheDir, MAIN_DISK_CACHE_DIR).toOkioPath())
                         .maxSizeBytes(diskCapBytes)
                         .build()
                 } else {

@@ -131,7 +131,7 @@ class PlexOfflineOwnershipTest {
         outbox.upsert(pending("", "101", 501L))
         assertEquals(0, manager.evaluateAndSync(config, base).prunedCount)
         assertIntact(current)
-        outbox.markSynced("default", "", "B", "101", 502L)
+        outbox.markSyncedIfRevisionMatches("default", "", "B", "101", 501L, 502L)
         assertEquals(1, manager.evaluateAndSync(config, base).prunedCount)
         assertFalse(File(current.localPath).exists())
     }
@@ -143,7 +143,7 @@ class PlexOfflineOwnershipTest {
         val flushed = PlexOfflineOutboxSyncer.flushPending(db, client, cfg, base, "Family TV", { 2_000L })
         assertEquals(1, flushed)
         assertNotNull(outbox.getByKey("default", "owner", "B", "replay")?.syncedAtEpochMs)
-        assertEquals(blocked, outbox.getPendingForServer("B", "absent").size)
+        assertEquals(blocked, outbox.getPendingOwnerBatch("B", "absent", limit = blocked + 1).size)
         val timeline = requests.single { it.url.encodedPath == "/:/timeline" }
         assertEquals("synthetic", timeline.header("X-Plex-Token"))
         assertEquals("Family TV", timeline.header("X-Plex-Device-Name"))

@@ -3,6 +3,7 @@ package com.dialbird.app.vm.plex
 import com.dialbird.app.PlexOwnership
 import com.dialbird.app.PlexTrackMatcher
 import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.data.config.PlexDownloadMode
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.runSuspendCatching
@@ -48,23 +49,18 @@ internal class PlexPlaybackDelegate(
     private val subtitleWriteLock = Mutex()
     private val subtitleClaims = linkedMapOf<String, Long>()
 
-    fun selectPlaybackPart(ratingKey: String, partId: Long) {
-        val cleanKey = ratingKey.trim()
-        if (cleanKey.isEmpty() || partId <= 0L) return
+    fun selectPlaybackPart(item: PlexMediaItem, partId: Long): Boolean {
+        val cleanKey = item.ratingKey.trim()
+        val state = ctx.ui.value
+        if (cleanKey.isEmpty() || !ctx.isPlexModuleEnabled(state) || state.plex.homeSessionLocked ||
+            !ctx.allowsCategory(item.librarySectionTitle, state, item.contentRating) ||
+            item.selectableVersions.none { it.startPart?.id == partId }
+        ) {
+            return false
+        }
         ctx.recordSelectedPart(cleanKey, partId, explicit = true)
         ctx.applySelectionToDetailItem(ratingKey = cleanKey, partId = partId, audioStreamId = null, subtitleStreamId = null)
-    }
-
-    fun clearSelectedPart(ratingKey: String) {
-        val cleanKey = ratingKey.trim()
-        if (cleanKey.isEmpty()) return
-        synchronized(ctx.transcodeSessionLock) {
-            ctx.explicitSelectedPartIds.remove(cleanKey)
-            ctx.selectedPartIdsByRatingKey.remove(cleanKey)
-            if (ctx.activePlaybackRatingKey == cleanKey) {
-                ctx.activePlaybackPartId = null
-            }
-        }
+        return true
     }
 
     fun selectedPartIdFor(ratingKey: String): Long? {
@@ -75,18 +71,6 @@ internal class PlexPlaybackDelegate(
         }
     }
 
-    fun activeSelectedPartId(): Long? = ctx.activePlaybackPartId
-
-    fun selectedAudioStreamIdFor(partId: Long): Long? {
-        if (partId <= 0L) return null
-        return synchronized(ctx.transcodeSessionLock) { ctx.selectedStreamsByPartId[partId]?.first }
-    }
-
-    fun selectedSubtitleStreamIdFor(partId: Long): Long? {
-        if (partId <= 0L) return null
-        return synchronized(ctx.transcodeSessionLock) { ctx.selectedStreamsByPartId[partId]?.second }
-    }
-
     fun rememberLocalTrackChoice(partId: Long, subtitles: Boolean, streamId: Long?) {
         if (partId <= 0L || (streamId != null && (streamId < 0L || (!subtitles && streamId == 0L)))) return
         synchronized(ctx.transcodeSessionLock) {
@@ -95,14 +79,6 @@ internal class PlexPlaybackDelegate(
             val caption = if (subtitles) streamId else previous?.second
             if (audio == null && caption == null) ctx.selectedStreamsByPartId.remove(partId)
             else ctx.putBounded(ctx.selectedStreamsByPartId, partId, audio to caption)
-        }
-    }
-
-    suspend fun stopTranscodeSessionIfActive(sessionIdentifier: String? = null): Boolean {
-        val session = ctx.takeActiveTranscodeSession(sessionIdentifier?.trim()?.takeIf { it.isNotEmpty() }) ?: return false
-        val plexClient = ctx.plexClientInstance ?: return false
-        return withContext(ctx.ioDispatcher) {
-            ctx.stopTranscodeSessionBestEffort(plexClient, session)
         }
     }
 
@@ -263,43 +239,15 @@ internal class PlexPlaybackDelegate(
         }
     }
 
-    suspend fun selectPlaybackPartAndPersist(
-        ratingKey: String,
-        partId: Long,
-        audioStreamId: Long? = null,
-        subtitleStreamId: Long? = null,
-        allParts: Boolean = true,
-    ): Boolean {
-        selectPlaybackPart(ratingKey, partId)
-        if ((audioStreamId == null || audioStreamId <= 0L) && (subtitleStreamId == null || subtitleStreamId < 0L)) {
-            return true
-        }
-        return persistSelectedPartStreams(
-            partId = partId,
-            audioStreamId = audioStreamId,
-            subtitleStreamId = subtitleStreamId,
-            allParts = allParts,
-        )
-    }
-
-    suspend fun persistActivePartStreams(
-        ratingKey: String? = null,
-        partId: Long? = null,
-        audioStreamId: Long? = null,
-        subtitleStreamId: Long? = null,
-        allParts: Boolean = true,
-    ): Boolean {
-        val resolvedPartId = partId?.takeIf { it > 0L }
-            ?: ratingKey?.let { selectedPartIdFor(it) }
-            ?: ctx.activePlaybackPartId?.takeIf { it > 0L }
-            ?: ctx.ui.value.plex.detailItem?.takeIf { ratingKey == null || it.ratingKey == ratingKey }?.primaryPart?.id
-            ?: return false
-        return persistSelectedPartStreams(
-            partId = resolvedPartId,
-            audioStreamId = audioStreamId,
-            subtitleStreamId = subtitleStreamId,
-            allParts = allParts,
-        )
+    /** A finished original names its source file. Transcoded copies and sealed references do not. */
+    private fun isOriginalOfAnotherVersion(row: VodDownloadEntity, item: PlexMediaItem, chosenPartId: Long): Boolean {
+        if (row.downloadMode != PlexDownloadMode.ORIGINAL.name) return false
+        val source = row.streamRef.substringBefore('?')
+        val copied = item.media.firstOrNull { version ->
+            version.parts.any { it.key.isNotBlank() && source.endsWith(it.key.substringBefore('?')) }
+        } ?: return false
+        return copied.parts.none { it.id == chosenPartId } &&
+            item.media.any { version -> version.parts.any { it.id == chosenPartId } }
     }
 
     private fun resolveTargetPart(
@@ -362,6 +310,10 @@ internal class PlexPlaybackDelegate(
             homeUserUuid = cfg.activeHomeUserUuid.trim(),
             serverMachineId = ctx.serverMachineId(cfg),
         )
+        // A chosen version streams while the server is reachable, even when another version is downloaded.
+        val chosenPartId = if (ctx.activeEndpoint == null) null else synchronized(ctx.transcodeSessionLock) {
+            ctx.explicitSelectedPartIds[item.ratingKey]
+        }
         val offlineDl = if (ignoreOffline) null else withContext(ctx.ioDispatcher) {
             val kinds = if (item.type.equals("episode", ignoreCase = true) || item.grandparentRatingKey.isNotBlank()) {
                 listOf("plex_episode", "plex_movie")
@@ -372,6 +324,7 @@ internal class PlexPlaybackDelegate(
                 VodDownloadManager.findScopedPlexDownload(
                     candidates = ctx.db.vodDownloadDao().findAllByItem(k, item.ratingKey, profileId)
                         .filter { it.status == VodDownloadEntity.STATUS_COMPLETED && it.localPath.isNotBlank() }
+                        .filterNot { chosenPartId != null && isOriginalOfAnotherVersion(it, item, chosenPartId) }
                         .mapNotNull(ctx.resolveOfflineDownload),
                     serverMachineId = cfg.serverMachineId,
                     plexUserUuid = cfg.activeHomeUserUuid,

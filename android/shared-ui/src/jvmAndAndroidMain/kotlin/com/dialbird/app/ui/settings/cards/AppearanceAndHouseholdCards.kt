@@ -35,6 +35,7 @@ import com.dialbird.app.data.config.CommercialSkipPolicy
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.i18n.DialbirdLocales
+import com.dialbird.app.ui.LocalRequestCompanionPairingReset
 import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.app.ui.ProfileAvatarBadge
 import com.dialbird.app.ui.TvFocusRestoreScope
@@ -342,6 +343,19 @@ internal fun DvrSettingsCard(
                 DialbirdActionPill(stringResource(Res.string.settings_dvr_reset_internal)) {
                     viewModel.setDvrSafTreeUri(null)
                 }
+            }
+        }
+        LocalRequestCompanionPairingReset.current?.let { requestReset ->
+            OptionChipGroup(
+                title = stringResource(Res.string.settings_companion_reset_title),
+                subtitle = stringResource(Res.string.settings_companion_reset_subtitle),
+                isRadioGroup = false,
+            ) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.settings_companion_reset_action),
+                    enabled = state.enabledModules.effectiveDvr && !state.isMutationRestricted,
+                    onClick = requestReset,
+                )
             }
         }
         val smb = state.smbDvr

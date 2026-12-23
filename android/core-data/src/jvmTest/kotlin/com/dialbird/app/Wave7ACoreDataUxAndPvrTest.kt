@@ -75,17 +75,12 @@ private class TestVodDownloadDao : VodDownloadDao {
     override fun observeForProfile(profileId: String): Flow<List<VodDownloadEntity>> =
         rows.map { it.values.filter { e -> e.profileId == profileId } }
 
-    override fun observeAll(): Flow<List<VodDownloadEntity>> = rows.map { it.values.toList() }
-
     override suspend fun getForProfile(profileId: String): List<VodDownloadEntity> =
         rows.value.values.filter { it.profileId == profileId }
 
     override suspend fun getAll(): List<VodDownloadEntity> = rows.value.values.toList()
 
     override suspend fun getById(downloadId: String): VodDownloadEntity? = rows.value[downloadId]
-
-    override suspend fun findByItem(itemKind: String, itemId: String, profileId: String): VodDownloadEntity? =
-        rows.value.values.firstOrNull { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId }
 
     override suspend fun findDownloadIdIgnoringCase(downloadId: String): VodDownloadEntity? =
         getAll().firstOrNull { it.downloadId.equals(downloadId, ignoreCase = true) }
@@ -137,10 +132,6 @@ private class TestVodMetadataCacheDao : VodMetadataCacheDao {
 
     override suspend fun pruneOlderThan(cutoffSec: Long) {
         map.entries.removeAll { it.value.fetchedAtEpochSec < cutoffSec }
-    }
-
-    override suspend fun deleteAll() {
-        map.clear()
     }
 }
 

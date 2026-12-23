@@ -895,6 +895,7 @@ internal class SinglePlaybackMediaPipelines(
             trackNonLiveProgress = false,
         )
         store.jellyfin.loadMediaSegmentsForPlayback(target.item.id)
+        store.jellyfin.loadSeekMetadataForPlayback(target)
         val jfClient = store.jellyfin.client
         val sessionGen = store.jellyfin.jellyfinSessionGen.get()
         if (jfClient != null && target.plan.playSessionId.isNotBlank()) {

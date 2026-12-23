@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 17,
-    "identityHash": "49ab0e18ab161df8cda4f213eb88a1e4",
+    "identityHash": "5ff82c1eeecce30921a0f3d2eb49918c",
     "entities": [
       {
         "tableName": "playlist_sources",
@@ -399,15 +399,6 @@
             "createSql": "CREATE INDEX IF NOT EXISTS `index_channels_canonicalKey` ON `${TABLE_NAME}` (`canonicalKey`)"
           },
           {
-            "name": "index_channels_secondaryNetworkKey",
-            "unique": false,
-            "columnNames": [
-              "secondaryNetworkKey"
-            ],
-            "orders": [],
-            "createSql": "CREATE INDEX IF NOT EXISTS `index_channels_secondaryNetworkKey` ON `${TABLE_NAME}` (`secondaryNetworkKey`)"
-          },
-          {
             "name": "index_channels_tvgIdLower",
             "unique": false,
             "columnNames": [
@@ -415,24 +406,6 @@
             ],
             "orders": [],
             "createSql": "CREATE INDEX IF NOT EXISTS `index_channels_tvgIdLower` ON `${TABLE_NAME}` (`tvgIdLower`)"
-          },
-          {
-            "name": "index_channels_callSign",
-            "unique": false,
-            "columnNames": [
-              "callSign"
-            ],
-            "orders": [],
-            "createSql": "CREATE INDEX IF NOT EXISTS `index_channels_callSign` ON `${TABLE_NAME}` (`callSign`)"
-          },
-          {
-            "name": "index_channels_network",
-            "unique": false,
-            "columnNames": [
-              "network"
-            ],
-            "orders": [],
-            "createSql": "CREATE INDEX IF NOT EXISTS `index_channels_network` ON `${TABLE_NAME}` (`network`)"
           },
           {
             "name": "index_channels_visibility_sortOrder",
@@ -2493,7 +2466,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '49ab0e18ab161df8cda4f213eb88a1e4')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '5ff82c1eeecce30921a0f3d2eb49918c')"
     ]
   }
 }

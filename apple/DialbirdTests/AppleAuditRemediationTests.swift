@@ -218,6 +218,18 @@ final class AppleAuditRemediationTests: XCTestCase {
         XCTAssertFalse(future.canPlayCatchup)
         XCTAssertEqual(future.primaryAction, .scheduleRecording)
 
+        let futureRestricted = AppleGuideProgramActionEligibility.evaluate(
+            channelHasCatchup: true,
+            isCatchupAvailableForProgram: false,
+            programStartEpochSec: nowSec + 1800,
+            programEndEpochSec: nowSec + 3600,
+            nowSec: nowSec,
+            dvrAvailable: true,
+            isMutationRestricted: true,
+            replaysLocked: false
+        )
+        XCTAssertFalse(futureRestricted.canSetReminder, "Restricted profiles cannot change reminders")
+
         let futureNoDvr = AppleGuideProgramActionEligibility.evaluate(
             channelHasCatchup: false,
             isCatchupAvailableForProgram: false,

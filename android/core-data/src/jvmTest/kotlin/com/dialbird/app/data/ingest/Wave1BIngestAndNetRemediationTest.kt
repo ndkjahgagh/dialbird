@@ -331,7 +331,7 @@ class Wave1BIngestAndNetRemediationTest {
             )
             assertEquals("Local TV", db.channelDao().getById("ch_dfw_fox")?.bucket)
             assertEquals("visible", db.channelDao().getById("ch_dfw_fox")?.visibility)
-            assertEquals(1, db.channelDao().searchVisibleFts("KDFW*").size)
+            assertEquals(1, db.channelDao().searchAllVisibleFtsIds("KDFW*", setOf("ch_dfw_fox")).size)
 
             // Verify cancellation during EPG download/staging leaves zero __staging rows in DB
             val streamStarted = CountDownLatch(1)

@@ -1048,7 +1048,7 @@ class V340CoreVmPlexAndModulesTest {
             assertNotNull(db.vodDownloadDao().getById(dlId))
 
             // Once outbox row is marked synced, auto-prune deletes DB row and local file!
-            db.plexOfflineProgressOutboxDao().markSynced("default", "u-admin", "srv-machine-1", "555", 2_000L)
+            db.plexOfflineProgressOutboxDao().markSyncedIfRevisionMatches("default", "u-admin", "srv-machine-1", "555", 1_000L, 2_000L)
             assertEquals(1, controller.pruneWatchedPlexDownloadsIfSynced(profileId = "default", watchedRatingKeys = setOf("555")))
             assertFalse(File(savedDl.localPath).exists())
             assertNull(db.vodDownloadDao().getById(dlId))

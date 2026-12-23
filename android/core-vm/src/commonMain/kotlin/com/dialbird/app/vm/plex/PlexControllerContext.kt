@@ -100,8 +100,6 @@ internal class PlexControllerContext(
     val selectedPartIdsByRatingKey = LinkedHashMap<String, Long>()
     val explicitSelectedPartIds = LinkedHashMap<String, Long>()
     val selectedStreamsByPartId = LinkedHashMap<Long, Pair<Long?, Long?>>()
-    @Volatile var activePlaybackPartId: Long? = null
-    @Volatile var activePlaybackRatingKey: String? = null
     @Volatile var activeTranscodeSession: ActiveTranscodeSession? = null
 
     private val retiredSessions = LinkedHashSet<String>()
@@ -401,8 +399,6 @@ internal class PlexControllerContext(
             selectedPartIdsByRatingKey.clear()
             explicitSelectedPartIds.clear()
             selectedStreamsByPartId.clear()
-            activePlaybackPartId = null
-            activePlaybackRatingKey = null
         }
     }
 
@@ -414,8 +410,6 @@ internal class PlexControllerContext(
             if (explicit) {
                 putBounded(explicitSelectedPartIds, cleanKey, partId)
             }
-            activePlaybackRatingKey = cleanKey
-            activePlaybackPartId = partId
         }
     }
 

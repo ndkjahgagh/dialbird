@@ -416,7 +416,7 @@ class Wave1BV33FeaturesTest {
             dao.upsertAll(listOf(progress, kidsProgress))
             store.clearWatchProgress(progress.itemKey, UserProfileEntity.DEFAULT_ID)
             withTimeout(5_000) {
-                dao.observeRecent(profileId = UserProfileEntity.DEFAULT_ID).first { rows -> rows.none { it.itemKey == progress.itemKey } }
+                dao.observeAll(profileId = UserProfileEntity.DEFAULT_ID).first { rows -> rows.none { it.itemKey == progress.itemKey } }
             }
             assertEquals(kidsProgress, dao.getByKey(progress.itemKey, kidsProfile.id))
 
@@ -427,7 +427,7 @@ class Wave1BV33FeaturesTest {
             store.saveRecordingWatchProgress(savedRecording, 15_000L, 60_000L, profileId = UserProfileEntity.DEFAULT_ID)
             val recordingKey = PlaybackProgressEntity.buildKey("recording", savedRecording.id)
             withTimeout(5_000) {
-                dao.observeRecent(profileId = UserProfileEntity.DEFAULT_ID).first { rows -> rows.any { it.itemKey == recordingKey } }
+                dao.observeAll(profileId = UserProfileEntity.DEFAULT_ID).first { rows -> rows.any { it.itemKey == recordingKey } }
             }
             assertNull(dao.getByKey(recordingKey, kidsProfile.id))
 

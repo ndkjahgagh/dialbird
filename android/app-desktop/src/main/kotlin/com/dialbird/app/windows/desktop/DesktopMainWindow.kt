@@ -53,6 +53,7 @@ import com.dialbird.app.ui.LocalDesktopPrimaryWindow
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.LocalLaunchDvrFolderPicker
 import com.dialbird.app.ui.LocalPlatformArtworkHost
+import com.dialbird.app.ui.LocalRequestCompanionPairingReset
 import com.dialbird.app.ui.LocalPlatformExtraOssComponents
 import com.dialbird.app.ui.LocalPlatformSavedVideoSurface
 import com.dialbird.app.ui.LocalPlatformVideoSurface
@@ -60,6 +61,7 @@ import com.dialbird.app.ui.LocalSavedRecordingPlayerFactory
 import com.dialbird.app.ui.LocalToggleFullscreen
 import com.dialbird.app.ui.PlatformSavedRecordingPlayer
 import com.dialbird.app.ui.VideoBoundsPx
+import com.dialbird.app.ui.settings.CompanionPairingResetDialog
 import com.dialbird.app.ui.theme.AppThemeMode
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalCanForceOrientation
@@ -138,7 +140,9 @@ internal object DesktopMainWindowPolicies {
     fun shouldSuppressNativeWidForOverlay(
         state: MainUiState,
         volumeOsdPercent: Int?,
+        pairingResetOpen: Boolean = false,
     ): Boolean = volumeOsdPercent != null ||
+        pairingResetOpen ||
         state.showProfilePicker ||
         state.showOnboardingOverlay ||
         state.showCastCredentialWarning ||
@@ -248,6 +252,7 @@ internal fun ApplicationScope.DesktopApplicationHost(
     var volumeOsdSeq by remember { mutableIntStateOf(0) }
     var preferNativeHdrSurface by remember { mutableStateOf(services.initialNativeHdrSurface) }
     var sessionLocked by remember { mutableStateOf(false) }
+    var showPairingReset by remember { mutableStateOf(false) }
 
     val powerInhibitor = remember { DesktopPowerInhibitor() }
     val afrManager = remember { WindowsDisplayAfrManager() }
@@ -807,6 +812,15 @@ internal fun ApplicationScope.DesktopApplicationHost(
                 services.isPairingSecretCopyReady() &&
                     DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(store.uiState.value)
             },
+            onResetPairing = {
+                SwingUtilities.invokeLater {
+                    if (DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(store.uiState.value)) {
+                        showPairingReset = true
+                        raiseMainWindowOnEdt()
+                    }
+                }
+            },
+            canResetPairing = { DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(store.uiState.value) },
         )
         if (!installed && !isVisible) {
             isVisible = true
@@ -1053,6 +1067,7 @@ internal fun ApplicationScope.DesktopApplicationHost(
                     val suppressNativeOverlay = DesktopMainWindowPolicies.shouldSuppressNativeWidForOverlay(
                         state = latestUiState,
                         volumeOsdPercent = latestVolumeOsdPercent,
+                        pairingResetOpen = showPairingReset,
                     )
                     WindowsLiveVideoSurface(
                         engine = rawPlaybackEngine,
@@ -1089,6 +1104,8 @@ internal fun ApplicationScope.DesktopApplicationHost(
             }
         }
 
+        val requestPairingReset: () -> Unit = remember { { showPairingReset = true } }
+
         CompositionLocalProvider(
             LocalDesktopPrimaryWindow provides window,
             LocalDialbirdPlatformUi provides uiBridge,
@@ -1097,6 +1114,7 @@ internal fun ApplicationScope.DesktopApplicationHost(
             LocalPlatformSavedVideoSurface provides savedSurfaceRenderer,
             LocalSavedRecordingPlayerFactory provides services.savedPlayerFactory,
             LocalLaunchDvrFolderPicker provides folderPickerLauncher,
+            LocalRequestCompanionPairingReset provides requestPairingReset,
             LocalToggleFullscreen provides fullscreenState::toggleFullscreen,
             LocalDesktopDirectorySearch provides directorySearch,
             LocalDesktopMuteToggle provides ::toggleActiveSlotMute,
@@ -1165,6 +1183,17 @@ internal fun ApplicationScope.DesktopApplicationHost(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
                                     .padding(top = 24.dp, end = 24.dp),
+                            )
+                        }
+
+                        if (showPairingReset) {
+                            CompanionPairingResetDialog(
+                                allowed = DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(uiState),
+                                onReset = {
+                                    DesktopMainWindowPolicies.shouldAllowTrayPairingSecret(store.uiState.value) &&
+                                        services.resetCompanionPairing()
+                                },
+                                onDismiss = { showPairingReset = false },
                             )
                         }
                     }

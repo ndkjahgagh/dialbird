@@ -30,8 +30,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -111,18 +113,29 @@ internal fun PlexDetailDialog(
     val episodes = remember(visibleChildren) { visibleChildren.filter { it.isPlayableEpisode() } }
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     var refreshed by remember(originalTarget?.ratingKey, plex.sessionRevision) { mutableStateOf<PlexMediaItem?>(null) }
-    val playableTarget = refreshed ?: originalTarget
+    val loadedTarget = refreshed ?: originalTarget
+    // A reload marks the server's default version again, so the viewer's choice is applied on top of it.
+    var chosenPartId by remember(loadedTarget?.ratingKey, plex.sessionRevision) {
+        mutableStateOf(loadedTarget?.let { viewModel.plexController.selectedPartIdFor(it.ratingKey) })
+    }
+    var versionRefused by remember(loadedTarget?.ratingKey, plex.sessionRevision) { mutableStateOf(false) }
+    val playableTarget = remember(loadedTarget, chosenPartId) {
+        chosenPartId?.let { loadedTarget?.withSelectedVersion(it) } ?: loadedTarget
+    }
+    val versions = remember(playableTarget) { playableTarget?.let(::plexVersionChoices).orEmpty() }
+    // Track ids belong to one file and mean nothing in another version.
+    val targetPartId = playableTarget?.primaryPart?.id
     val streams = playableTarget?.primaryPart?.streams.orEmpty()
     val audioStreams = remember(streams) { streams.filter { it.isAudio } }
     val subtitleStreams = remember(streams) { streams.filter { it.isSubtitle } }
 
-    var selectedAudioId by remember(playableTarget?.ratingKey, plex.sessionRevision) {
+    var selectedAudioId by remember(playableTarget?.ratingKey, targetPartId, plex.sessionRevision) {
         mutableStateOf<Long?>(null)
     }
     // Intentional (R-3): automaticSubtitles starts false with selectedSubId = null so saved subtitle preferences
     // stay preserved on default Play; explicitly clicking "Auto" sets automaticSubtitles = true to reset them.
     var automaticSubtitles by remember(playableTarget?.ratingKey, streams) { mutableStateOf(false) }
-    var selectedSubId by remember(playableTarget?.ratingKey, plex.sessionRevision) {
+    var selectedSubId by remember(playableTarget?.ratingKey, targetPartId, plex.sessionRevision) {
         mutableStateOf<Long?>(null)
     }
     var selectedMode by remember(item.ratingKey, plex.preferredPlaybackMode) {
@@ -148,11 +161,12 @@ internal fun PlexDetailDialog(
     val hasPrimaryFocusTarget = playableTarget != null || (isShowOrSeason && visibleChildren.isNotEmpty())
 
     fun play(target: PlexMediaItem, restart: Boolean = false) {
-        val selected = target.ratingKey == playableTarget?.ratingKey
+        val shown = playableTarget?.takeIf { it.ratingKey == target.ratingKey }
+        val selected = shown != null
         val index = episodes.indexOfFirst { it.ratingKey == target.ratingKey }
         val next = if (index >= 0) episodes.getOrNull(index + 1) else null
         onPlay(
-            target, next, if (index >= 0) episodes else emptyList(), restart, selectedMode,
+            shown ?: target, next, if (index >= 0) episodes else emptyList(), restart, selectedMode,
             if (selected) selectedAudioId else null,
             if (selected) selectedSubId else null,
             selected && automaticSubtitles && selectedSubId == null,
@@ -359,6 +373,51 @@ internal fun PlexDetailDialog(
                 }
             }
 
+            if (playableTarget != null && versions.isNotEmpty()) {
+                item(key = "plex_detail_versions") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = stringResource(Res.string.plex_versions_title),
+                            color = DialbirdWhite,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        FlowRow(
+                            modifier = Modifier.selectableGroup(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            val currentPartId = playableTarget.primaryMedia?.startPart?.id
+                            versions.forEach { version ->
+                                val numbered = stringResource(Res.string.plex_version_number, version.number)
+                                DialbirdActionPill(
+                                    label = listOfNotNull(
+                                        version.details.takeIf { it.isNotBlank() },
+                                        numbered.takeIf { version.needsNumber },
+                                    ).joinToString(" · "),
+                                    selectable = true,
+                                    selected = currentPartId == version.partId,
+                                    accentTint = DialbirdGold,
+                                    onClick = {
+                                        val accepted = viewModel.plexController.selectPlaybackPart(playableTarget, version.partId)
+                                        versionRefused = !accepted
+                                        if (accepted) chosenPartId = version.partId
+                                    },
+                                )
+                            }
+                        }
+                        if (versionRefused) {
+                            Text(
+                                text = stringResource(Res.string.parental_access_required),
+                                color = DialbirdTextMuted,
+                                fontSize = 13.sp,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            )
+                        }
+                    }
+                }
+            }
+
             // Audio & Subtitle Track Selectors
             if (audioStreams.isNotEmpty()) {
                 item(key = "plex_detail_audio") {
@@ -393,6 +452,8 @@ internal fun PlexDetailDialog(
             if (playableTarget != null && viewModel.plexController.canFindSubtitles(playableTarget)) {
                 item(key = "plex_find_subs") {
                     PlexFindSubtitles(viewModel, playableTarget, playableTarget.primaryPart?.id, plex.sessionRevision) { media, id ->
+                        // Stay on the version the subtitle was added to.
+                        chosenPartId = targetPartId ?: chosenPartId
                         refreshed = media
                         selectedSubId = id
                     }

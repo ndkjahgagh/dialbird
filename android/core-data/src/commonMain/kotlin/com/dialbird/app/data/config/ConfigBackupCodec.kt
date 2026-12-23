@@ -262,7 +262,6 @@ data class BackupPlaybackSettings(
     val dvrPrePaddingMin: Int = 0,
     val dvrPostPaddingMin: Int = 15,
     val liveTimeshiftSec: Int = 0,
-    val tvPipEnabled: Boolean = false,
     val bgAudioEnabled: Boolean = false,
     val biometricParentalEnabled: Boolean = false,
     val remoteKeyBindings: RemoteKeyBindings = RemoteKeyBindings(),

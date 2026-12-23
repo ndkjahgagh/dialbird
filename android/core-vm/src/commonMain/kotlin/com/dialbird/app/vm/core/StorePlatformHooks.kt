@@ -195,15 +195,21 @@ interface StorePlatformHost {
     fun syncStrictHttpsPref(enabled: Boolean) {}
     fun clearLiveTimeshiftCache() {}
     fun shutdownJellyfinImageLoader() {}
+    /** Blocking. Empties artwork caches through any loader that has them open. */
     fun clearArtworkCache() {}
+    /** Blocking. Removes temporary playback files; call only when no player has media open. */
+    fun clearPlaybackCache() = clearLiveTimeshiftCache()
+    /** Blocking. Walks whole directories; use [usableDiskBytes] when only free space is needed. */
     fun measureStorageDirSizes(): StorageDirSizes = StorageDirSizes()
+    /** Free space on the volume that holds the database, or -1 when unknown. */
+    fun usableDiskBytes(): Long = -1L
 
     data class StorageDirSizes(
         val walBytes: Long = 0L,
         val artworkCacheBytes: Long = 0L,
+        val playbackCacheBytes: Long = 0L,
         val offlineDownloadsBytes: Long = 0L,
         val recordingsBytes: Long = 0L,
-        val usableDiskBytes: Long = -1L,
     )
 
     fun enrollBiometricKey(): Boolean = false

@@ -425,7 +425,8 @@ fun PlayerScreen(
             if (sp.isPlexPlayback) {
                 artworkHost.defaultImageLoader()
             } else if (sp.isJellyfinPlayback) {
-                artworkHost.getOrCreateJellyfinImageLoader(viewModel.jellyfinServerHttpOrigin()) ?: artworkHost.defaultImageLoader()
+                // Only the loader bound to the signed-in server may fetch these authenticated sheets.
+                artworkHost.getOrCreateJellyfinImageLoader(viewModel.jellyfinServerHttpOrigin())
             } else {
                 null
             }

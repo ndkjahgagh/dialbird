@@ -42,6 +42,7 @@ import com.dialbird.app.data.ingest.LanArtworkOriginPolicy
 import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.ingest.SourceGroupSummary
 import com.dialbird.app.data.ingest.SyncRepository
+import com.dialbird.app.data.mapping.SourceFilterDsl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.sports.UserMarketPrefs
@@ -179,21 +180,22 @@ class SourceSyncController(
         interrupted: InterruptedSync?,
         includeSourceId: String? = null,
         excludeSourceId: String? = null,
+        includeSourceIds: Set<String> = setOfNotNull(includeSourceId),
     ) {
         // Only the mutation that cancelled this job may restart it. Another refresh,
         // module shutdown or a profile change invalidates its right to resume.
         if (ui.value.isMutationRestricted || (interrupted != null && syncJob !== interrupted.job)) return
         when (val operation = interrupted?.operation) {
-            null -> if (includeSourceId != null) syncSingleSource(includeSourceId)
+            null -> syncSources(includeSourceIds)
             ActiveSyncScope.All -> syncAllSources()
             ActiveSyncScope.EpgOnly -> {
-                if (includeSourceId != null) {
+                if (includeSourceIds.isNotEmpty()) {
                     syncDueSources(
                         LaunchSyncPlan(
                             action = LaunchSyncAction.FULL_SYNC,
-                            duePlaylistIds = setOf(includeSourceId),
+                            duePlaylistIds = includeSourceIds,
                             dueExtraEpgIds = null,
-                            guideOnlyPlaylistIds = ui.value.sources.filter { it.enabled && it.id != includeSourceId }
+                            guideOnlyPlaylistIds = ui.value.sources.filter { it.enabled && it.id !in includeSourceIds }
                                 .mapTo(mutableSetOf()) { it.id },
                         ),
                     )
@@ -202,11 +204,11 @@ class SourceSyncController(
                 }
             }
             ActiveSyncScope.ExtraEpg -> {
-                if (includeSourceId != null) {
+                if (includeSourceIds.isNotEmpty()) {
                     syncDueSources(
                         LaunchSyncPlan(
                             action = LaunchSyncAction.FULL_SYNC,
-                            duePlaylistIds = setOf(includeSourceId),
+                            duePlaylistIds = includeSourceIds,
                             dueExtraEpgIds = null,
                         ),
                     )
@@ -218,7 +220,7 @@ class SourceSyncController(
                 val plan = operation.plan
                 val full = plan.action == LaunchSyncAction.FULL_SYNC
                 val primary = plan.duePlaylistIds ?: ui.value.sources.filter { it.enabled }.mapTo(mutableSetOf()) { it.id }
-                val fullIds = (if (full) primary else emptySet()) + listOfNotNull(includeSourceId) - listOfNotNull(excludeSourceId)
+                val fullIds = (if (full) primary else emptySet()) + includeSourceIds - listOfNotNull(excludeSourceId)
                 val guideIds = (if (full) plan.guideOnlyPlaylistIds else primary) - fullIds - listOfNotNull(excludeSourceId)
                 if (fullIds.isNotEmpty() || guideIds.isNotEmpty() || plan.dueExtraEpgIds?.isEmpty() != true) {
                     syncDueSources(
@@ -233,22 +235,27 @@ class SourceSyncController(
             is ActiveSyncScope.Sources -> {
                 val merged = buildSet {
                     addAll(operation.ids)
-                    if (includeSourceId != null) add(includeSourceId)
+                    addAll(includeSourceIds)
                     if (excludeSourceId != null) remove(excludeSourceId)
                 }
-                when {
-                    merged.size == 1 -> syncSingleSource(merged.first())
-                    merged.size > 1 -> syncDueSources(
-                        LaunchSyncPlan(
-                            action = LaunchSyncAction.FULL_SYNC,
-                            duePlaylistIds = merged,
-                            dueExtraEpgIds = emptySet(),
-                        ),
-                    )
-                }
+                syncSources(merged)
             }
         }
     }
+
+    private fun syncSources(ids: Set<String>) {
+        when {
+            ids.size == 1 -> syncSingleSource(ids.first())
+            ids.size > 1 -> syncDueSources(
+                LaunchSyncPlan(
+                    action = LaunchSyncAction.FULL_SYNC,
+                    duePlaylistIds = ids,
+                    dueExtraEpgIds = emptySet(),
+                ),
+            )
+        }
+    }
+
     /** Foreground-only watcher that follows Dispatcharr edits (see [startDispatcharrWatcherIfNeeded]). */
     private var dispatcharrWatchJob: Job? = null
     private var dispatcharrCheckFailing = false
@@ -627,49 +634,58 @@ class SourceSyncController(
         syncRepository.fetchAvailableGroupsForSource(src, sec, ui.value.defaultUserAgent)
     }
 
-    fun updateSourceFilterDsl(sourceId: String, expression: String) {
-        if (ui.value.isMutationRestricted) {
-            host.openSettings()
-            return
+    /** The saved include/exclude filter text for [sourceId], or "" when the source is unfiltered. */
+    fun sourceFilterExpression(sourceId: String): String = readSourceFilters()[sourceId].orEmpty()
+
+    private fun readSourceFilters(): Map<String, String> =
+        prefs.getString(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON)?.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching { prefJson.decodeFromString<Map<String, String>>(raw) }.getOrNull()
+        }.orEmpty()
+
+    private fun writeSourceFilter(sourceId: String, expression: String) {
+        val current = readSourceFilters()
+        if (current[sourceId].orEmpty() == expression) return
+        val next = if (expression.isEmpty()) current - sourceId else current + (sourceId to expression)
+        if (next.isEmpty()) {
+            prefs.remove(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON)
+        } else {
+            prefs.putString(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON, prefJson.encodeToString(next))
         }
-        val clean = expression.trim()
+    }
+
+    /**
+     * Stored stream addresses embed the udpxy relay, so an unchanged playlist (HTTP 304) must still be read
+     * again after the relay changes. Only enabled LAN playlists can use the relay, so only those are synced.
+     */
+    fun resyncPlaylistsForRelayChange() {
         scope.launch {
             val interrupted = cancelActiveSyncAndCaptureScope()
-            var blockedByParental = false
-            try {
+            val affected = try {
                 withContext(ioDispatcher) {
                     configMutex.withLock {
-                        if (ui.value.isMutationRestricted) {
-                            blockedByParental = true
-                            return@withLock
-                        }
-                        val current = prefs.getString(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON)?.takeIf { it.isNotBlank() }?.let { raw ->
-                            runCatching { prefJson.decodeFromString<Map<String, String>>(raw) }.getOrNull()
-                        }.orEmpty().toMutableMap()
-                        if (clean.isEmpty()) current.remove(sourceId) else current[sourceId] = clean
-                        if (current.isEmpty()) {
-                            prefs.remove(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON)
-                        } else {
-                            prefs.putString(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON, prefJson.encodeToString(current))
-                        }
                         SyncRepository.globalSyncMutex.withLock {
-                            val existing = db.playlistSourceDao().getById(sourceId) ?: return@withLock
-                            db.playlistSourceDao().upsert(existing.copy(playlistEtag = "", playlistLastModified = ""))
+                            val playlists = db.playlistSourceDao().getAll()
+                                .filter { SourceType.fromString(it.sourceType) == SourceType.M3U_PLAYLIST }
+                            playlists.forEach {
+                                db.playlistSourceDao().upsert(it.copy(playlistEtag = "", playlistLastModified = ""))
+                            }
+                            playlists.filter {
+                                it.enabled && StreamUrlResolver.isSourceConfiguredOnPrivateLan(
+                                    SourceType.M3U_PLAYLIST,
+                                    secretStore.getSecrets(it.id),
+                                )
+                            }.mapTo(mutableSetOf()) { it.id }
                         }
                     }
                 }
             } catch (cancel: kotlinx.coroutines.CancellationException) {
                 throw cancel
-            } catch (failure: Exception) {
+            } catch (_: Exception) {
                 resumeInterruptedSyncScope(interrupted)
                 showToast(str(VmStringKey.ERR_SOURCE_CHANGE_FAILED))
                 return@launch
             }
-            if (blockedByParental) {
-                showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
-                return@launch
-            }
-            resumeInterruptedSyncScope(interrupted, includeSourceId = sourceId)
+            resumeInterruptedSyncScope(interrupted, includeSourceIds = affected)
         }
     }
 
@@ -1016,7 +1032,6 @@ class SourceSyncController(
         if (inputs.isNotEmpty()) {
             results += syncRepository.syncExtraEpgSources(
                 sources = inputs,
-                retentionHours = 48,
                 globalDefaultUserAgent = ui.value.defaultUserAgent,
             )
         }
@@ -1311,6 +1326,7 @@ class SourceSyncController(
         rawSource: PlaylistSourceEntity,
         secrets: SourceSecrets,
         resumeInterruptedIfCallerHandlesSync: Boolean,
+        filterExpression: String? = null,
     ): InterruptedSync? {
         // Dispatcharr is the single source of truth for its lineup: passthrough mapping, no smart filters,
         // no group filter, never merged with other sources (whatever the caller sent).
@@ -1325,6 +1341,9 @@ class SourceSyncController(
         } else {
             rawSource
         }
+        // null keeps the saved filter. Dispatcharr lineups are never filtered.
+        val newFilter = if (SourceType.fromString(source.sourceType) == SourceType.DISPATCHARR) "" else filterExpression?.trim()
+        require(newFilter == null || SourceFilterDsl.isValid(newFilter)) { str(VmStringKey.ERR_SOURCE_SAVE_FAILED) }
         check(!ui.value.isMutationRestricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
         val interrupted = withContext(mainImmediate) { cancelActiveSyncAndCaptureScope() }
         try {
@@ -1365,6 +1384,7 @@ class SourceSyncController(
                     val sameAuthHeaders = previous.exportHeaderName == cleanIncomingSecrets.exportHeaderName &&
                         previous.exportHeaderValue == cleanIncomingSecrets.exportHeaderValue
                     val sameFilterSettings = existing != null &&
+                        (newFilter == null || newFilter == sourceFilterExpression(source.id)) &&
                         ClassificationMode.fromString(existing.classificationMode) == ClassificationMode.fromString(source.classificationMode) &&
                         existing.includeUnmatchedGroups == source.includeUnmatchedGroups &&
                         existing.includeSportsReplayVod == source.includeSportsReplayVod &&
@@ -1426,6 +1446,7 @@ class SourceSyncController(
                             refreshActiveConfiguredSecrets()
                             throw failure
                         }
+                        if (newFilter != null) writeSourceFilter(source.id, newFilter)
                         refreshActiveConfiguredSecrets()
                         // M25: Invalidate cached IPTV VOD catalog & UI state on source edit.
                         host.clearVodSourceCache(source.id)
@@ -1459,10 +1480,24 @@ class SourceSyncController(
         return interrupted
     }
 
-    fun saveSourceAndSync(source: PlaylistSourceEntity, secrets: SourceSecrets, onSaved: (Boolean) -> Unit = {}) {
+    fun saveSourceAndSync(source: PlaylistSourceEntity, secrets: SourceSecrets, onSaved: (Boolean) -> Unit = {}) =
+        saveSourceWithFilterAndSync(source, secrets, filterExpression = null, onSaved = onSaved)
+
+    /** Saves the source and its include/exclude filter together, so the first sync already applies the filter. */
+    fun saveSourceWithFilterAndSync(
+        source: PlaylistSourceEntity,
+        secrets: SourceSecrets,
+        filterExpression: String?,
+        onSaved: (Boolean) -> Unit,
+    ) {
         scope.launch {
             try {
-                val interrupted = persistSourceInternal(source, secrets, resumeInterruptedIfCallerHandlesSync = false)
+                val interrupted = persistSourceInternal(
+                    source,
+                    secrets,
+                    resumeInterruptedIfCallerHandlesSync = false,
+                    filterExpression = filterExpression,
+                )
                 onSaved(true)
                 resumeInterruptedSyncScope(
                     interrupted = interrupted,
@@ -1542,17 +1577,7 @@ class SourceSyncController(
                         prefs.putString(CatchupTemplateEngine.PREF_XTREAM_TIMESHIFT_FORMATS_JSON, encoded)
                     }
                 }
-                val filterMap = prefs.getString(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON)?.takeIf { it.isNotBlank() }?.let { raw ->
-                    runCatching { prefJson.decodeFromString<Map<String, String>>(raw) }.getOrNull()
-                }.orEmpty()
-                if (sourceId in filterMap) {
-                    val remainingFilters = filterMap - sourceId
-                    if (remainingFilters.isEmpty()) {
-                        prefs.remove(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON)
-                    } else {
-                        prefs.putString(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON, prefJson.encodeToString(remainingFilters))
-                    }
-                }
+                writeSourceFilter(sourceId, "")
                 HeadUnsupportedCache.shared.invalidateSource(sourceId)
             }
             platform.clearVodReplayCache()

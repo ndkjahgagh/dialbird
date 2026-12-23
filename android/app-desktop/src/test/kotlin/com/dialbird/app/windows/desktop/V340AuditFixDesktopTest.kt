@@ -151,6 +151,7 @@ class V340AuditFixDesktopTest {
             assertNotEquals("pausePlayback must be localized for $tag", en.pausePlayback, loc.pausePlayback)
             assertNotEquals("resumePlayback must be localized for $tag", en.resumePlayback, loc.resumePlayback)
             assertNotEquals("popOutMultiView must be localized for $tag", en.popOutMultiView, loc.popOutMultiView)
+            assertNotEquals("resetPairing must be localized for $tag", en.resetPairing, loc.resetPairing)
             assertNotEquals("closeToTray must be localized for $tag", en.closeToTray, loc.closeToTray)
             assertNotEquals("minimizeToTray must be localized for $tag", en.minimizeToTray, loc.minimizeToTray)
             assertNotEquals("quitKeepDvrActive must be localized for $tag", en.quitKeepDvrActive, loc.quitKeepDvrActive)

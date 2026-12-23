@@ -73,6 +73,7 @@ import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.data.mapping.TitleOptimizer
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.jellyfin.JellyfinClient
+import com.dialbird.app.jellyfin.JellyfinDiscoveredServer
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
 import com.dialbird.app.player.AbrPolicy
@@ -422,7 +423,6 @@ class DialbirdStore(
                 liveTimeshiftSec = LiveTimeshiftPolicy.clamp(prefs.getInt("live_timeshift_sec", 0)),
                 remoteKeyBindings = readStoredRemoteKeyBindings(),
                 captionStyle = readStoredCaptionStyle(),
-                tvPipEnabled = prefs.getBoolean("tv_pip_enabled", false),
                 bgAudioEnabled = prefs.getBoolean("bg_audio_enabled", false),
                 biometricParentalEnabled = prefs.getBoolean("biometric_parental_enabled", false),
                 parentalIdleRelockMinutes = ParentalIdleRelockPolicy.clamp(
@@ -781,7 +781,7 @@ class DialbirdStore(
     fun handleDeepLinkOfflineVod(downloadId: String) = deepLinks.handleDeepLinkOfflineVod(downloadId)
     fun consumePendingOpenRecordingId() = deepLinks.consumePendingOpenRecordingId()
 
-    fun configureDeviceFormFactor(isTv: Boolean, pipSupported: Boolean, tvPipSupported: Boolean = false) {
+    fun configureDeviceFormFactor(isTv: Boolean, pipSupported: Boolean) {
         val defaultMode = AppThemeMode.fromPref(prefs.getString("theme_mode", null), isTvDefault = isTv)
         val savedNav = storePlatform.savedStateGetString(DialbirdStoreKeys.KEY_NAV_SECTION)
         uiStateHolder.update { cur ->
@@ -799,7 +799,6 @@ class DialbirdStore(
                 isTvDevice = isTv,
                 activeSection = effectiveSection,
                 supportsHandheldPip = pipSupported,
-                supportsTvPip = tvPipSupported,
                 themeMode = defaultMode,
             )
         }
@@ -1122,22 +1121,25 @@ class DialbirdStore(
         channelId: String? = null,
     ): List<com.dialbird.app.data.mapping.FuzzyEpgRemapper.ProposedMapping> =
         epgGuide.previewFuzzyEpgRemap(sourceId, minScore, channelId)
-    fun updateSourceFilterDsl(sourceId: String, expression: String) =
-        sync.updateSourceFilterDsl(sourceId, expression)
+    fun getSourceFilterDsl(sourceId: String): String = sync.sourceFilterExpression(sourceId)
     fun getUdpxyBaseUrl(): String = prefs.getString(SyncRepository.PREF_UDPXY_BASE_URL).orEmpty()
     fun setUdpxyBaseUrl(rawUrl: String): Boolean {
         if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) return false
         val clean = rawUrl.trim().trimEnd('/')
+        if (clean == getUdpxyBaseUrl()) return true
         if (clean.isEmpty()) {
             prefs.edit(commit = false) { remove(SyncRepository.PREF_UDPXY_BASE_URL) }
+            sync.resyncPlaylistsForRelayChange()
             return true
         }
+        if (!StreamUrlResolver.isSafeHttpUrl(clean) || '?' in clean || '#' in clean) return false
         val parsed = clean.toParsedHttpUrlOrNull() ?: return false
         if ((parsed.scheme.lowercase() != "http" && parsed.scheme.lowercase() != "https") ||
             !com.dialbird.app.data.config.UrlSecurityPolicy.isPrivateLanHostString(parsed.host) ||
             '@' in clean.substringAfter("://").substringBefore('/')
         ) return false
         prefs.edit(commit = false) { putString(SyncRepository.PREF_UDPXY_BASE_URL, clean) }
+        sync.resyncPlaylistsForRelayChange()
         return true
     }
     fun isDummyEpgFallbackEnabled(): Boolean =
@@ -1150,32 +1152,54 @@ class DialbirdStore(
         singlePlayback.loadFreshLiveHandoff()
     fun resumeLiveHandoff(): Boolean = singlePlayback.resumeLiveHandoff()
     fun dismissLiveHandoff() = singlePlayback.dismissLiveHandoff()
-    suspend fun measureStorageBreakdown(): com.dialbird.app.data.db.StorageMaintenancePolicy.StorageBreakdown {
-        val (dbBytes, freeBytes) = DialbirdDatabase.measureSqlitePageStats(db)
-        val dirs = storePlatform.measureStorageDirSizes()
-        return com.dialbird.app.data.db.StorageMaintenancePolicy.StorageBreakdown(
-            databaseBytes = dbBytes,
-            walBytes = dirs.walBytes,
-            freelistBytes = freeBytes,
-            artworkCacheBytes = dirs.artworkCacheBytes,
-            offlineDownloadsBytes = dirs.offlineDownloadsBytes,
-            recordingsBytes = dirs.recordingsBytes,
-            usableDiskBytes = dirs.usableDiskBytes,
-        )
+
+    /** Sizes every app-managed directory on [ioDispatcher]. Returns null while settings are locked. */
+    suspend fun measureStorageBreakdown(): com.dialbird.app.data.db.StorageMaintenancePolicy.StorageBreakdown? {
+        if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) return null
+        return withContext(ioDispatcher) {
+            val (dbBytes, freeBytes) = DialbirdDatabase.measureSqlitePageStats(db)
+            val dirs = storePlatform.measureStorageDirSizes()
+            com.dialbird.app.data.db.StorageMaintenancePolicy.StorageBreakdown(
+                databaseBytes = dbBytes,
+                walBytes = dirs.walBytes,
+                freelistBytes = freeBytes,
+                artworkCacheBytes = dirs.artworkCacheBytes,
+                playbackCacheBytes = dirs.playbackCacheBytes,
+                offlineDownloadsBytes = dirs.offlineDownloadsBytes,
+                recordingsBytes = dirs.recordingsBytes,
+                usableDiskBytes = storePlatform.usableDiskBytes(),
+            )
+        }
     }
-    fun quickCleanCaches() {
-        if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) return
-        storePlatform.clearStartupCatalogCache()
-        storePlatform.clearArtworkCache()
-        storePlatform.clearLiveTimeshiftCache()
+
+    /**
+     * Clears only data the app recreates: artwork, the startup snapshot and temporary playback files. Playback files
+     * stay while any player has media open, paused included. Returns null while settings are locked.
+     */
+    suspend fun quickCleanCaches(): com.dialbird.app.data.db.StorageMaintenancePolicy.QuickCleanResult? {
+        if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) return null
+        sync.clearStartupCacheSilently()
+        return withContext(ioDispatcher) {
+            storePlatform.clearArtworkCache()
+            val mediaOpen = hostLifecycle.savedRecordingOpen || playbackEngine.slots.value.values.any {
+                it.status == com.dialbird.app.player.api.SlotPlaybackStatus.BUFFERING ||
+                    it.status == com.dialbird.app.player.api.SlotPlaybackStatus.READY
+            }
+            if (mediaOpen) {
+                com.dialbird.app.data.db.StorageMaintenancePolicy.QuickCleanResult.PLAYBACK_FILES_KEPT
+            } else {
+                storePlatform.clearPlaybackCache()
+                com.dialbird.app.data.db.StorageMaintenancePolicy.QuickCleanResult.CLEARED
+            }
+        }
     }
+
     suspend fun runSafeVacuum(force: Boolean = false): com.dialbird.app.data.db.StorageMaintenancePolicy.VacuumEligibility? {
         if (uiStateHolder.value.isMutationRestricted || uiStateHolder.value.isProfileSelectionRequired) return null
         if (SyncRepository.hasRunningRecordingsHook()) return null
         if (!SyncRepository.globalSyncMutex.tryLock()) return null
         return try {
-            val dirs = storePlatform.measureStorageDirSizes()
-            DialbirdDatabase.runSafeVacuum(db, usableDiskBytes = dirs.usableDiskBytes, force = force)
+            DialbirdDatabase.runSafeVacuum(db, usableDiskBytes = storePlatform.usableDiskBytes(), force = force)
         } finally {
             SyncRepository.globalSyncMutex.unlock()
         }
@@ -1238,6 +1262,12 @@ class DialbirdStore(
     fun syncSingleSource(sourceId: String) = sync.syncSingleSource(sourceId)
     fun saveSourceAndSync(source: PlaylistSourceEntity, secrets: SourceSecrets, onSaved: (Boolean) -> Unit = {}) =
         sync.saveSourceAndSync(source, secrets, onSaved)
+    fun saveSourceWithFilterAndSync(
+        source: PlaylistSourceEntity,
+        secrets: SourceSecrets,
+        filterExpression: String,
+        onSaved: (Boolean) -> Unit,
+    ) = sync.saveSourceWithFilterAndSync(source, secrets, filterExpression, onSaved)
     fun deleteSource(sourceId: String) = sync.deleteSource(sourceId)
     fun toggleSourceEnabled(source: PlaylistSourceEntity, enabled: Boolean) = sync.toggleSourceEnabled(source, enabled)
 
@@ -1793,7 +1823,6 @@ class DialbirdStore(
     fun resetCaptionStyle() = uxPersonalization.resetCaptionStyle()
     fun setShowStatsForNerds(show: Boolean) { uiStateHolder.update { it.copy(showStatsForNerds = show) } }
     fun toggleStatsForNerds() { uiStateHolder.update { it.copy(showStatsForNerds = !it.showStatsForNerds) } }
-    fun setTvPipEnabled(enabled: Boolean) = settings.setTvPipEnabled(enabled)
     fun setBgAudioEnabled(enabled: Boolean) = settings.setBgAudioEnabled(enabled)
     fun setParentalIdleRelockMinutes(minutes: Int) = settings.setParentalIdleRelockMinutes(minutes)
     fun setBiometricParentalEnabled(enabled: Boolean) = settings.setBiometricParentalEnabled(enabled)
@@ -1925,6 +1954,12 @@ class DialbirdStore(
         item, episode, nextEpisode, episodeQueue, startOver, overrideStartPositionMs,
     )
 
+    /** LAN servers to offer in the sign-in form. Picking one only fills in its address. */
+    @Throws(Exception::class)
+    suspend fun discoverJellyfinServers(): List<JellyfinDiscoveredServer> {
+        if (!uiStateHolder.value.enabledModules.jellyfin) return emptyList()
+        return jellyfin.discoverServers()
+    }
     fun startJellyfinQuickConnect(rawServerUrl: String) {
         if (!uiStateHolder.value.enabledModules.jellyfin) return
         jellyfin.startJellyfinQuickConnect(rawServerUrl)

@@ -201,31 +201,19 @@ class PlexController(
 
     // ---- Track / Part / Transcode Session State ----
 
-    fun selectPlaybackPart(ratingKey: String, partId: Long) =
-        playbackDelegate.selectPlaybackPart(ratingKey, partId)
-
-    fun clearSelectedPart(ratingKey: String) =
-        playbackDelegate.clearSelectedPart(ratingKey)
+    /**
+     * Makes the version of [item] that starts with [partId] the one that plays and downloads during this session.
+     * False when the viewer may not open the title or the part does not start a selectable version.
+     */
+    fun selectPlaybackPart(item: PlexMediaItem, partId: Long): Boolean =
+        playbackDelegate.selectPlaybackPart(item, partId)
 
     fun selectedPartIdFor(ratingKey: String): Long? =
         playbackDelegate.selectedPartIdFor(ratingKey)
 
-    fun activeSelectedPartId(): Long? =
-        playbackDelegate.activeSelectedPartId()
-
-    fun selectedAudioStreamIdFor(partId: Long): Long? =
-        playbackDelegate.selectedAudioStreamIdFor(partId)
-
-    fun selectedSubtitleStreamIdFor(partId: Long): Long? =
-        playbackDelegate.selectedSubtitleStreamIdFor(partId)
-
     /** A native track change is local. Null clears one old selection, 0 means captions Off. */
     internal fun rememberLocalTrackChoice(partId: Long, subtitles: Boolean, streamId: Long?) =
         playbackDelegate.rememberLocalTrackChoice(partId, subtitles, streamId)
-
-    /** Stops the currently tracked Direct Stream / Transcode session on PMS if active. */
-    suspend fun stopTranscodeSessionIfActive(sessionIdentifier: String? = null): Boolean =
-        playbackDelegate.stopTranscodeSessionIfActive(sessionIdentifier)
 
     // ---- Config / Artwork / Startup / Home Auth ----
 
@@ -456,42 +444,6 @@ class PlexController(
         subtitleStreamId: Long? = null,
         allParts: Boolean = true,
     ): Boolean = playbackDelegate.persistSelectedPartStreams(partId, audioStreamId, subtitleStreamId, allParts)
-
-    /**
-     * Selects a multi-version [partId] for [ratingKey] and optionally persists audio/subtitle
-     * tracks to PMS via [persistSelectedPartStreams].
-     */
-    suspend fun selectPlaybackPartAndPersist(
-        ratingKey: String,
-        partId: Long,
-        audioStreamId: Long? = null,
-        subtitleStreamId: Long? = null,
-        allParts: Boolean = true,
-    ): Boolean = playbackDelegate.selectPlaybackPartAndPersist(
-        ratingKey = ratingKey,
-        partId = partId,
-        audioStreamId = audioStreamId,
-        subtitleStreamId = subtitleStreamId,
-        allParts = allParts,
-    )
-
-    /**
-     * Persists audio and/or subtitle stream changes during active Plex playback using the
-     * tracked selected [partId] (supporting multi-version parts across Android & Desktop).
-     */
-    suspend fun persistActivePartStreams(
-        ratingKey: String? = null,
-        partId: Long? = null,
-        audioStreamId: Long? = null,
-        subtitleStreamId: Long? = null,
-        allParts: Boolean = true,
-    ): Boolean = playbackDelegate.persistActivePartStreams(
-        ratingKey = ratingKey,
-        partId = partId,
-        audioStreamId = audioStreamId,
-        subtitleStreamId = subtitleStreamId,
-        allParts = allParts,
-    )
 
     fun cancelPendingPlaybackPlan() = playbackDelegate.cancelPendingPlaybackPlan()
 

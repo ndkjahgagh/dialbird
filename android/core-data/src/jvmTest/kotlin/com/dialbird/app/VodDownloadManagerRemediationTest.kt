@@ -1476,9 +1476,6 @@ private class ThreadSafeVodDownloadDao : VodDownloadDao {
     override fun observeForProfile(profileId: String): Flow<List<VodDownloadEntity>> =
         flowOf(synchronized(lock) { map.values.filter { it.profileId == profileId } })
 
-    override fun observeAll(): Flow<List<VodDownloadEntity>> =
-        flowOf(synchronized(lock) { map.values.toList() })
-
     override suspend fun getForProfile(profileId: String): List<VodDownloadEntity> =
         synchronized(lock) { map.values.filter { it.profileId == profileId } }
 
@@ -1487,9 +1484,6 @@ private class ThreadSafeVodDownloadDao : VodDownloadDao {
 
     override suspend fun getById(downloadId: String): VodDownloadEntity? =
         synchronized(lock) { map[downloadId] }
-
-    override suspend fun findByItem(itemKind: String, itemId: String, profileId: String): VodDownloadEntity? =
-        synchronized(lock) { map.values.firstOrNull { it.itemKind == itemKind && it.itemId == itemId && it.profileId == profileId } }
 
     override suspend fun findDownloadIdIgnoringCase(downloadId: String): VodDownloadEntity? =
         getAll().firstOrNull { it.downloadId.equals(downloadId, ignoreCase = true) }
@@ -1541,9 +1535,5 @@ private class InMemoryVodMetadataCacheDao : VodMetadataCacheDao {
 
     override suspend fun pruneOlderThan(cutoffSec: Long) {
         map.entries.removeAll { it.value.fetchedAtEpochSec < cutoffSec }
-    }
-
-    override suspend fun deleteAll() {
-        map.clear()
     }
 }

@@ -1,0 +1,190 @@
+package com.dialbird.app.ui.settings.cards
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.dialbird.app.data.db.StorageMaintenancePolicy.QuickCleanResult
+import com.dialbird.app.data.db.StorageMaintenancePolicy.StorageBreakdown
+import com.dialbird.app.data.db.StorageMaintenancePolicy.VacuumEligibility
+import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.ui.DialbirdConfirmDialog
+import com.dialbird.app.ui.settings.LocalSettingRequesters
+import com.dialbird.app.ui.settings.OptionChipGroup
+import com.dialbird.app.ui.settings.SettingTarget
+import com.dialbird.app.ui.settings.settingTargetAnchor
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.vod.formatDownloadBytes
+import com.dialbird.shared.ui.generated.resources.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import org.jetbrains.compose.resources.StringResource
+import org.jetbrains.compose.resources.stringResource
+
+/**
+ * Storage use, quick clean and database compaction. Sizes are read only on request because measuring walks every
+ * recording and download.
+ */
+@Composable
+internal fun StorageMaintenanceSection(
+    allowed: Boolean,
+    syncing: Boolean,
+    onMeasure: suspend () -> StorageBreakdown?,
+    onQuickClean: suspend () -> QuickCleanResult?,
+    onCompact: suspend () -> VacuumEligibility?,
+) {
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var confirmingClean by remember { mutableStateOf(false) }
+    var breakdown by remember { mutableStateOf<StorageBreakdown?>(null) }
+    var status by remember { mutableStateOf<StringResource?>(null) }
+
+    // Buttons ignore presses while busy instead of disabling, so TV focus stays on the pressed button.
+    fun launchTask(failure: StringResource, task: suspend () -> StringResource?) {
+        if (busy) return
+        busy = true
+        status = null
+        scope.launch {
+            try {
+                status = task()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                status = failure
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    suspend fun refreshShownBreakdown() {
+        if (breakdown != null) breakdown = onMeasure()
+    }
+
+    OptionChipGroup(
+        title = stringResource(Res.string.settings_storage_title),
+        subtitle = stringResource(Res.string.settings_storage_subtitle),
+        isRadioGroup = false,
+        focusRequester = LocalSettingRequesters.current[SettingTarget.Storage],
+        modifier = Modifier.settingTargetAnchor(SettingTarget.Storage),
+    ) {
+        DialbirdActionPill(
+            label = stringResource(Res.string.settings_storage_measure),
+            enabled = allowed,
+            onClick = {
+                launchTask(Res.string.settings_storage_unavailable) {
+                    val measured = onMeasure()
+                    breakdown = measured
+                    if (measured == null) Res.string.settings_storage_unavailable else null
+                }
+            },
+        )
+        DialbirdActionPill(
+            label = stringResource(Res.string.settings_storage_clean),
+            enabled = allowed,
+            onClick = { if (!busy) confirmingClean = true },
+        )
+        DialbirdActionPill(
+            label = stringResource(Res.string.settings_vacuum_action),
+            enabled = allowed && !syncing,
+            onClick = {
+                launchTask(Res.string.settings_vacuum_busy) {
+                    val message = when (onCompact()) {
+                        VacuumEligibility.ELIGIBLE -> Res.string.settings_vacuum_done
+                        VacuumEligibility.BELOW_SUGGESTION_THRESHOLD -> Res.string.settings_vacuum_small
+                        VacuumEligibility.INSUFFICIENT_FREE_SPACE -> Res.string.settings_vacuum_space
+                        null -> Res.string.settings_vacuum_busy
+                    }
+                    refreshShownBreakdown()
+                    message
+                }
+            },
+        )
+    }
+    status?.let {
+        Text(
+            text = stringResource(it),
+            color = DialbirdTextMuted,
+            fontSize = 13.sp,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
+    }
+    if (allowed) breakdown?.let { StorageBreakdownRows(it) }
+
+    if (confirmingClean && allowed) {
+        DialbirdConfirmDialog(
+            title = stringResource(Res.string.settings_storage_clean),
+            body = stringResource(Res.string.settings_storage_clean_body),
+            confirmLabel = stringResource(Res.string.common_clear),
+            destructive = true,
+            onConfirm = {
+                confirmingClean = false
+                launchTask(Res.string.settings_storage_unavailable) {
+                    val message = when (onQuickClean()) {
+                        QuickCleanResult.CLEARED -> Res.string.settings_storage_clean_done
+                        QuickCleanResult.PLAYBACK_FILES_KEPT -> Res.string.settings_storage_clean_kept
+                        null -> Res.string.settings_storage_unavailable
+                    }
+                    refreshShownBreakdown()
+                    message
+                }
+            },
+            onDismiss = { confirmingClean = false },
+        )
+    }
+}
+
+@Composable
+private fun StorageBreakdownRows(breakdown: StorageBreakdown) {
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    fun size(bytes: Long): String = LocaleFormatters.bidiWrap(formatDownloadBytes(bytes), isRtl)
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        StorageRow(Res.string.settings_storage_database, size(breakdown.databaseBytes + breakdown.walBytes))
+        StorageRow(Res.string.settings_storage_artwork, size(breakdown.artworkCacheBytes))
+        StorageRow(Res.string.settings_storage_playback, size(breakdown.playbackCacheBytes))
+        StorageRow(Res.string.settings_storage_downloads, size(breakdown.offlineDownloadsBytes))
+        StorageRow(Res.string.settings_storage_recordings, size(breakdown.recordingsBytes))
+        StorageRow(Res.string.settings_storage_total, size(breakdown.totalAppManagedBytes))
+        if (breakdown.usableDiskBytes >= 0L) {
+            StorageRow(Res.string.settings_storage_free, size(breakdown.usableDiskBytes))
+        }
+        if (breakdown.shouldSuggestVacuum) {
+            Text(
+                text = stringResource(Res.string.settings_storage_compact_hint, size(breakdown.freelistBytes)),
+                color = DialbirdTextMuted,
+                fontSize = 13.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun StorageRow(label: StringResource, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(stringResource(label), color = DialbirdTextMuted, fontSize = 13.sp, modifier = Modifier.weight(1f))
+        Text(value, color = DialbirdWhite, fontSize = 13.sp)
+    }
+}

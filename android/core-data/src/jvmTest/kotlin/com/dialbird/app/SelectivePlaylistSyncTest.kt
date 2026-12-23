@@ -105,7 +105,7 @@ class SelectivePlaylistSyncTest {
             setSecrets(other.id, credentials)
         }
         val prefs = InMemoryPreferencesStore()
-        val repo = SyncRepository(db = db, secretProvider = store, httpClient = provider.http, extraEpgScopePrefs = prefs)
+        val repo = SyncRepository(db = db, secretProvider = store, httpClient = provider.http, userPrefs = prefs)
         val sources = db.playlistSourceDao()
         sources.upsertAll(listOf(source, other))
         val due = setOf(source.id, other.id)
@@ -132,6 +132,37 @@ class SelectivePlaylistSyncTest {
         refresh(due)
         fail = false
         refresh(due, retained = false)
+    }
+
+    @Test
+    fun savedRelayAddressAndChannelFilterApplyToTheImportedPlaylist() = withDb { db ->
+        val opener = object : LocalDocumentOpener {
+            override fun openBufferedSource(uriString: String) = Buffer().writeUtf8("""
+                #EXTM3U
+                #EXTINF:-1 tvg-id="web" group-title="News",Web News
+                https://example.org/news.ts
+                #EXTINF:-1 tvg-id="cast" group-title="News",Multicast News
+                udp://@239.1.2.3:5000
+                #EXTINF:-1 tvg-id="kids" group-title="Kids",Multicast Kids
+                udp://239.1.2.4:5000
+            """.trimIndent())
+        }
+        val store = InMemorySecretStore().apply {
+            setSecrets(source.id, SourceSecrets(playlistUrl = "content://local/lan.m3u", allowPrivateLanForLocalPlaylist = true))
+        }
+        val prefs = InMemoryPreferencesStore()
+        val repo = SyncRepository(db = db, secretProvider = store, localDocumentOpener = opener, userPrefs = prefs)
+        db.playlistSourceDao().upsert(source.copy(sourceType = SourceType.M3U_PLAYLIST.name))
+        suspend fun importedTitles(): Set<String> {
+            assertNull(repo.syncSingleSource(source.id))
+            return db.channelDao().getBySource(source.id).map { it.title }.toSet()
+        }
+
+        assertEquals(setOf("Web News"), importedTitles())
+        prefs.edit { putString(SyncRepository.PREF_UDPXY_BASE_URL, "http://192.168.1.2:4022") }
+        assertEquals(setOf("Web News", "Multicast News", "Multicast Kids"), importedTitles())
+        prefs.edit { putString(SyncRepository.PREF_SOURCE_FILTER_DSL_JSON, """{"iptv":"group:news, -web"}""") }
+        assertEquals(setOf("Multicast News"), importedTitles())
     }
 
     @Test

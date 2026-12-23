@@ -8,6 +8,7 @@ import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.jellyfin.JellyfinClient
+import com.dialbird.app.jellyfin.JellyfinDiscoveredServer
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.vm.JellyfinHost
@@ -46,6 +47,7 @@ internal class JellyfinControllerContext(
     val ioDispatcher: CoroutineDispatcher,
     val mainImmediate: CoroutineDispatcher,
     val prefs: PreferencesStore?,
+    val serverDiscovery: suspend () -> List<JellyfinDiscoveredServer> = { JellyfinClient.discoverServersAsync() },
 ) {
     val clientLock = SynchronizedObject()
     @Volatile var jellyfinHomeStale: Boolean = false

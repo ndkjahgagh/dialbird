@@ -1,16 +1,15 @@
 package com.dialbird.app.jellyfin
 
+import com.dialbird.app.data.ingest.lanIpv4BroadcastTargets
 import com.dialbird.app.data.net.DialbirdIpUtils
 import kotlin.time.TimeSource
 import kotlinx.atomicfu.atomic
-import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.memScoped
-import kotlinx.cinterop.pointed
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.sizeOf
@@ -22,14 +21,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import platform.darwin.freeifaddrs
-import platform.darwin.getifaddrs
-import platform.darwin.ifaddrs
 import platform.posix.AF_INET
 import platform.posix.EINTR
-import platform.posix.IFF_BROADCAST
-import platform.posix.IFF_LOOPBACK
-import platform.posix.IFF_UP
 import platform.posix.POLLIN
 import platform.posix.SOCK_DGRAM
 import platform.posix.SOL_SOCKET
@@ -85,46 +78,6 @@ private fun formatIpv4(bytes: ByteArray): String = buildString(15) {
 }
 
 @OptIn(ExperimentalForeignApi::class)
-private fun enumerateInterfaceBroadcastIpv4Targets(): List<ByteArray> = memScoped {
-    val out = LinkedHashMap<String, ByteArray>()
-    val limited = byteArrayOf(255.toByte(), 255.toByte(), 255.toByte(), 255.toByte())
-    out["255.255.255.255"] = limited
-    val headVar = alloc<CPointerVar<ifaddrs>>()
-    if (getifaddrs(headVar.ptr) != 0) return out.values.toList()
-    val head = headVar.value ?: return out.values.toList()
-    try {
-        var cur = headVar.value
-        while (cur != null) {
-            val iface = cur.pointed
-            val flags = iface.ifa_flags.toInt()
-            val isUp = (flags and IFF_UP) != 0
-            val isLoopback = (flags and IFF_LOOPBACK) != 0
-            val hasBroadcast = (flags and IFF_BROADCAST) != 0
-            val addr = iface.ifa_addr
-            val bcast = iface.ifa_dstaddr
-            if (isUp && !isLoopback && hasBroadcast &&
-                addr != null && addr.pointed.sa_family.toInt() == AF_INET &&
-                bcast != null && bcast.pointed.sa_family.toInt() == AF_INET
-            ) {
-                val bcastIn = bcast.reinterpret<sockaddr_in>()
-                val bcastBytes = ByteArray(4)
-                bcastBytes.usePinned { pinned ->
-                    memcpy(pinned.addressOf(0), bcastIn.pointed.sin_addr.ptr, 4.convert<size_t>())
-                }
-                if (isAllowedLanUdpTargetBytes(bcastBytes)) {
-                    val key = formatIpv4(bcastBytes)
-                    if (!out.containsKey(key)) out[key] = bcastBytes
-                }
-            }
-            cur = iface.ifa_next
-        }
-    } finally {
-        freeifaddrs(head)
-    }
-    out.values.toList()
-}
-
-@OptIn(ExperimentalForeignApi::class)
 internal actual suspend fun discoverJellyfinServersUdpAsync(
     timeoutMs: Long,
     port: Int,
@@ -142,7 +95,7 @@ internal actual suspend fun discoverJellyfinServersUdpAsync(
         }
         dedup.values.toList()
     } else {
-        enumerateInterfaceBroadcastIpv4Targets()
+        lanIpv4BroadcastTargets()
     }
     if (targetIps.isEmpty()) return@withContext emptyList()
 

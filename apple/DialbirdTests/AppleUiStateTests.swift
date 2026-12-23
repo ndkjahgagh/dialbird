@@ -19,6 +19,17 @@ final class AppleUiStateTests: XCTestCase {
         XCTAssertFalse(first.isStillSelected(nil))
     }
 
+    // MARK: - Source channel filter
+
+    @MainActor
+    func testChannelFilterIsTrimmedAndRefusedOnlyWhenItHasNoRule() {
+        XCTAssertEqual(SourcesManagerSheet.cleanedFilter("  group:sports, -shopping \n", type: .m3uPlaylist), "group:sports, -shopping")
+        XCTAssertEqual(SourcesManagerSheet.cleanedFilter("   ", type: .xtream), "")
+        XCTAssertNil(SourcesManagerSheet.cleanedFilter("-", type: .m3uPlaylist))
+        XCTAssertNil(SourcesManagerSheet.cleanedFilter("group:", type: .stalker))
+        XCTAssertEqual(SourcesManagerSheet.cleanedFilter("-", type: .dispatcharr), "", "Dispatcharr lineups are never filtered")
+    }
+
     // MARK: - Background downloads
 
     #if !os(tvOS)
@@ -144,6 +155,42 @@ final class AppleUiStateTests: XCTestCase {
         XCTAssertNil(match(makeDownload(id: "a", status: VodDownloadEntity.companion.STATUS_CANCELLED)))
     }
 
+    // MARK: - Plex versions
+
+    func testPlexVersionsAreOfferedOnlyWhenThereIsAChoice() throws {
+        func title(_ media: String) throws -> PlexMediaItem {
+            let json = """
+            {"MediaContainer":{"Metadata":[{"ratingKey":"42","key":"/library/metadata/42","type":"movie","title":"Movie","Media":[\(media)]}]}}
+            """
+            return try XCTUnwrap(PlexClient.Companion.shared.parseMetadataListResponse(rawJson: json).first)
+        }
+        func options(_ item: PlexMediaItem) -> [PlexVersionOption] {
+            PlexBadgeHelper.versionOptions(for: item) { "Version \($0)" }
+        }
+        let ultraHd = #"{"id":1,"width":3840,"height":2160,"bitrate":60000,"audioCodec":"truehd","Part":[{"id":10,"key":"/library/parts/10/a.mkv"}]}"#
+        let fullHd = #"{"id":2,"width":1920,"height":1080,"bitrate":10000,"audioCodec":"aac","Part":[{"id":20,"key":"/library/parts/20/a.mp4"}]}"#
+        let sameFormat = #"{"id":3,"width":1920,"height":1080,"bitrate":10000,"audioCodec":"aac","Part":[{"id":30,"key":"/library/parts/30/a.mp4"}]}"#
+        let split = #"{"id":4,"height":1080,"Part":[{"id":40,"key":"/library/parts/40/a.mp4"},{"id":41,"key":"/library/parts/41/a.mp4"}]}"#
+
+        let single = try title(fullHd)
+        let splitTitle = try title(split)
+        XCTAssertTrue(options(single).isEmpty)
+        XCTAssertTrue(options(splitTitle).isEmpty)
+
+        let movie = try title(ultraHd + "," + fullHd)
+        XCTAssertEqual(options(movie), [
+            PlexVersionOption(id: 10, label: "4K · TrueHD · 60 Mbps"),
+            PlexVersionOption(id: 20, label: "1080p · AAC · 10 Mbps"),
+        ])
+        XCTAssertEqual(movie.withSelectedVersion(partId: 20).primaryPart?.id, 20)
+
+        let twins = try title(fullHd + "," + sameFormat)
+        XCTAssertEqual(options(twins).map(\.label), [
+            "1080p · AAC · 10 Mbps · Version 1",
+            "1080p · AAC · 10 Mbps · Version 2",
+        ])
+    }
+
     // MARK: - User-Agent recovery
 
     func testUserAgentOverrideIsOfferedOnlyWhenItCanBeApplied() {
@@ -207,6 +254,41 @@ final class AppleUiStateTests: XCTestCase {
         XCTAssertNil(PlayerSideGuide.currentProgram(nil, nowSec: 100))
     }
 
+    // MARK: - Jellyfin server discovery
+
+    func testServerDiscoveryIsOfferedOnlyInBuildsSignedForMulticast() {
+        XCTAssertTrue(JellyfinLanDiscovery.allowsBroadcast(entitlementsFile: "Dialbird/Dialbird.entitlements"))
+        XCTAssertFalse(JellyfinLanDiscovery.allowsBroadcast(entitlementsFile: "Dialbird/Dialbird-NoMulticast.entitlements"))
+        XCTAssertFalse(JellyfinLanDiscovery.allowsBroadcast(entitlementsFile: "Dialbird/DialbirdTV-NoMulticast.entitlements"))
+        XCTAssertFalse(JellyfinLanDiscovery.allowsBroadcast(entitlementsFile: ""))
+        XCTAssertFalse(JellyfinLanDiscovery.allowsBroadcast(entitlementsFile: nil))
+        XCTAssertNotNil(Bundle.main.object(forInfoDictionaryKey: JellyfinLanDiscovery.entitlementsInfoKey))
+    }
+
+    // MARK: - Pending reminders
+
+    func testReminderLookupFindsOnlyTheMatchingProgrammeOrGame() {
+        let show = makeReminder(id: "epg_news_100", channelId: "news", start: 100)
+        let game = makeReminder(id: "game_g1", channelId: "sports", gameId: "g1", start: 200)
+        let pending = [show, game]
+        XCTAssertEqual(ReminderLookup.forProgram(channelId: "news", startEpochSec: 100, in: pending)?.reminderId, "epg_news_100")
+        XCTAssertNil(ReminderLookup.forProgram(channelId: "news", startEpochSec: 200, in: pending))
+        XCTAssertNil(ReminderLookup.forProgram(channelId: "sports", startEpochSec: 100, in: pending))
+        XCTAssertEqual(ReminderLookup.forGame(gameId: "g1", in: pending)?.reminderId, "game_g1")
+        XCTAssertNil(ReminderLookup.forGame(gameId: "g2", in: pending))
+        XCTAssertNil(ReminderLookup.forGame(gameId: "", in: pending))
+    }
+
+    // MARK: - Channel decoder
+
+    func testChannelDecoderChoiceFollowsTheGlobalSettingUnlessTheChannelHasOne() {
+        XCTAssertEqual(ChannelDecoderChoice.resolve("SOFTWARE"), .software)
+        XCTAssertEqual(ChannelDecoderChoice.resolve("hardware"), .hardware)
+        XCTAssertNil(ChannelDecoderChoice.resolve("AUTO"))
+        XCTAssertNil(ChannelDecoderChoice.resolve(""))
+        XCTAssertNil(ChannelDecoderChoice.resolve(nil))
+    }
+
     #if !os(tvOS)
     // MARK: - Reminder notifications
 
@@ -230,6 +312,13 @@ final class AppleUiStateTests: XCTestCase {
     #endif
 
     // MARK: - Fixtures
+
+    private func makeReminder(id: String, channelId: String, gameId: String = "", start: Int64) -> ReminderEntity {
+        ReminderEntity(
+            reminderId: id, title: "Show", subtitle: "", channelId: channelId, gameId: gameId,
+            triggerEpochSec: start, fired: false
+        )
+    }
 
     private func makeProgram(_ title: String, start: Int64, end: Int64) -> EpgProgramEntity {
         EpgProgramEntity(

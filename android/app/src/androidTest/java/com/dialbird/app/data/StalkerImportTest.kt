@@ -61,7 +61,7 @@ class StalkerImportTest {
             val saved = db.sportsReplayDao().observeAll().first().single()
             assertEquals("Vikings vs Bears", saved.title)
             assertEquals("private-replay-command", StreamFieldCipher.open(saved.streamRef, secrets.getSecrets(id)))
-            assertEquals("Final game", db.epgProgramDao().getAllProgramsInWindow(now-1, now+360).single().title)
+            assertEquals("Final game", db.epgProgramDao().getProgramsForTvgsInWindow(listOf(channel.tvgIdLower), now-1, now+360).single().title)
             breakReplays = true
             assertNotNull(sync.syncSingleSource(id))
             assertEquals(channel.channelId, db.channelDao().getAllEnabledChannels().single().channelId)

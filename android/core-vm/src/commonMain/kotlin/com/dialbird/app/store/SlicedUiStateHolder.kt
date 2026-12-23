@@ -162,7 +162,6 @@ internal class SlicedUiStateHolder(initial: MainUiState) {
             a.showCastCredentialWarning != b.showCastCredentialWarning ||
             a.isInPictureInPictureMode != b.isInPictureInPictureMode ||
             a.supportsHandheldPip != b.supportsHandheldPip ||
-            a.supportsTvPip != b.supportsTvPip ||
             a.playerEngineUnavailable != b.playerEngineUnavailable ||
             a.audioGainPercent != b.audioGainPercent ||
             a.playbackEnginePreference != b.playbackEnginePreference ||
@@ -253,7 +252,6 @@ internal class SlicedUiStateHolder(initial: MainUiState) {
             a.titleOptimizerWords !== b.titleOptimizerWords ||
             a.remoteKeyBindings != b.remoteKeyBindings ||
             a.captionStyle != b.captionStyle ||
-            a.tvPipEnabled != b.tvPipEnabled ||
             a.bgAudioEnabled != b.bgAudioEnabled ||
             a.dohEnabled != b.dohEnabled ||
             a.dohProvider != b.dohProvider ||

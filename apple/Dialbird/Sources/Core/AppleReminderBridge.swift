@@ -4,6 +4,19 @@ import DialbirdCore
 import UserNotifications
 #endif
 
+/// Finds the pending reminder behind a programme or game, so its button can offer to cancel it.
+enum ReminderLookup {
+    static func forProgram(channelId: String, startEpochSec: Int64, in reminders: [ReminderEntity]) -> ReminderEntity? {
+        reminders.first { $0.channelId == channelId && $0.triggerEpochSec == startEpochSec }
+    }
+
+    /// Programme reminders have an empty game id, so an empty id never matches.
+    static func forGame(gameId: String, in reminders: [ReminderEntity]) -> ReminderEntity? {
+        guard !gameId.isEmpty else { return nil }
+        return reminders.first { $0.gameId == gameId }
+    }
+}
+
 /// H52: Native Apple reminder delivery bridge implementing `AppleReminderDelegate`.
 /// - On iOS/iPadOS: schedules/cancels/posts local notifications through `UNUserNotificationCenter`.
 /// - On tvOS: local notifications support only badges, so scheduling returns `false` with an in-app notice.

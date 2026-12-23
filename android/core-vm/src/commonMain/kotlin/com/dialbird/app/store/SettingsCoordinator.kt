@@ -497,12 +497,6 @@ internal class SettingsCoordinator(
         store.uiStateHolder.update { it.copy(remoteKeyBindings = bindings) }
     }
 
-    fun setTvPipEnabled(enabled: Boolean) {
-        if (!requireUnlocked()) return
-        store.prefs.edit { putBoolean("tv_pip_enabled", enabled) }
-        store.uiStateHolder.update { it.copy(tvPipEnabled = enabled) }
-    }
-
     fun setBgAudioEnabled(enabled: Boolean) {
         if (!requireUnlocked()) return
         store.prefs.edit { putBoolean("bg_audio_enabled", enabled) }

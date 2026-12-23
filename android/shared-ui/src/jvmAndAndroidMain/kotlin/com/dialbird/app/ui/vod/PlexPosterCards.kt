@@ -69,6 +69,31 @@ fun plexFormatBadges(item: PlexMediaItem): List<String> {
     return badges.toList()
 }
 
+/** One selectable version. [number] is its position, shown when [details] alone cannot tell versions apart. */
+internal data class PlexVersionChoice(
+    val partId: Long,
+    val details: String,
+    val number: Int,
+    val needsNumber: Boolean,
+)
+
+internal fun plexVersionChoices(item: PlexMediaItem): List<PlexVersionChoice> {
+    val described = item.selectableVersions.mapNotNull { version ->
+        val partId = version.startPart?.id ?: return@mapNotNull null
+        // The format badges name no resolution below 720p.
+        val lowResolution = "${version.height}p".takeIf { version.height in 1 until 700 && version.width < 1200 }
+        partId to (listOfNotNull(lowResolution) + plexFormatBadges(item.withSelectedVersion(partId))).joinToString(" · ")
+    }
+    return described.mapIndexed { index, (partId, details) ->
+        PlexVersionChoice(
+            partId = partId,
+            details = details,
+            number = index + 1,
+            needsNumber = details.isBlank() || described.count { it.second == details } > 1,
+        )
+    }
+}
+
 fun plexItemArtworkUrl(
     plex: PlexUiState,
     item: PlexMediaItem,

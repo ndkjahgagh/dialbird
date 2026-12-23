@@ -104,9 +104,6 @@ interface PlaylistSourceDao {
     @Query("UPDATE playlist_sources SET providerConnectionLimit = NULL, maxConnections = :effective WHERE id = :id")
     suspend fun clearVerifiedLimit(id: String, effective: Int)
 
-    @Query("UPDATE playlist_sources SET lastSyncReadCount = :count WHERE id = :id")
-    suspend fun saveReadCount(id: String, count: Int)
-
     @Query("UPDATE playlist_sources SET lastSyncReadCount = :readCount, lastSyncChannelCount = :channelCount WHERE id = :id")
     suspend fun saveProvisionalCounts(id: String, readCount: Int, channelCount: Int)
 
@@ -199,9 +196,6 @@ interface ChannelDao {
     @Query("SELECT COUNT(*) FROM channels WHERE sourceId = :sourceId AND visibility = 'visible'")
     suspend fun countVisibleForSource(sourceId: String): Int
 
-    @Query("DELETE FROM channels WHERE sourceId = :sourceId AND visibility = 'import_fallback'")
-    suspend fun discardFallback(sourceId: String)
-
     @Query("DELETE FROM channels_staging WHERE sourceId = :sourceId AND visibility = 'import_fallback'")
     suspend fun discardStagingFallback(sourceId: String)
 
@@ -225,9 +219,6 @@ interface ChannelDao {
     )
     suspend fun restoreUnmatchedStagingGroups(sourceId: String, groups: List<String>): Int
 
-    @Query("UPDATE channels SET visibility = 'visible', bucket = rawGroup WHERE sourceId = :sourceId")
-    suspend fun keepOriginalGroups(sourceId: String): Int
-
     @Query("UPDATE channels_staging SET visibility = 'visible', bucket = rawGroup WHERE sourceId = :sourceId")
     suspend fun keepStagingOriginalGroups(sourceId: String): Int
 
@@ -248,13 +239,6 @@ interface ChannelDao {
 
     @Query("SELECT COUNT(*) FROM channels WHERE sourceId = :sourceId")
     suspend fun countForSource(sourceId: String): Int
-
-    @Query(
-        "SELECT c.* FROM channels c INNER JOIN playlist_sources s ON c.sourceId = s.id " +
-            "WHERE s.enabled = 1 AND c.visibility = 'visible' " +
-            "ORDER BY COALESCE(c.channelNumber, 999999) ASC, c.sortOrder ASC, c.title ASC"
-    )
-    fun observeVisibleChannels(): Flow<List<ChannelEntity>>
 
     @Query("SELECT c.* FROM channels c INNER JOIN playlist_sources s ON c.sourceId = s.id WHERE s.enabled = 1 ORDER BY s.priority ASC, c.sortOrder ASC")
     suspend fun getAllEnabledChannels(): List<ChannelEntity>
@@ -352,34 +336,6 @@ interface ChannelDao {
     }
 
     @Query(
-        "SELECT c.* FROM channels c " +
-            "INNER JOIN playlist_sources s ON c.sourceId = s.id " +
-            "WHERE s.enabled = 1 AND c.visibility = 'visible' " +
-            "AND c.rowid IN (SELECT docid FROM channels_fts WHERE channels_fts MATCH :ftsQuery) " +
-            "ORDER BY COALESCE(c.channelNumber, 999999) ASC, c.title ASC LIMIT :limit"
-    )
-    suspend fun searchVisibleFtsRaw(ftsQuery: String, limit: Int = 250): List<ChannelEntity>
-
-    suspend fun searchVisibleFts(ftsQuery: String, limit: Int = 250): List<ChannelEntity> {
-        val safe = FtsQuerySanitizer.sanitize(ftsQuery) ?: return emptyList()
-        return searchVisibleFtsRaw(safe, limit)
-    }
-
-    @Query(
-        "SELECT c.channelId FROM channels c " +
-            "INNER JOIN playlist_sources s ON c.sourceId = s.id " +
-            "WHERE s.enabled = 1 AND c.visibility = 'visible' " +
-            "AND c.rowid IN (SELECT docid FROM channels_fts WHERE channels_fts MATCH :ftsQuery) " +
-            "ORDER BY s.priority ASC, COALESCE(c.channelNumber, 999999) ASC, c.title ASC LIMIT :limit"
-    )
-    suspend fun searchVisibleFtsIdsRaw(ftsQuery: String, limit: Int = 100_000): List<String>
-
-    suspend fun searchVisibleFtsIds(ftsQuery: String, limit: Int = 100_000): List<String> {
-        val safe = FtsQuerySanitizer.sanitize(ftsQuery) ?: return emptyList()
-        return searchVisibleFtsIdsRaw(safe, limit)
-    }
-
-    @Query(
         "SELECT c.rowid AS rowId, c.channelId FROM channels_fts " +
             "JOIN channels c ON c.rowid = channels_fts.docid " +
             "JOIN playlist_sources s ON c.sourceId = s.id " +
@@ -434,12 +390,6 @@ interface ChannelDao {
     )
     suspend fun getEnabledGuideAliasRows(): List<ChannelGuideAliasRow>
 
-    @Query(
-        "SELECT DISTINCT c.tvgIdLower FROM channels c INNER JOIN playlist_sources s ON c.sourceId = s.id " +
-            "WHERE s.enabled = 1 AND c.tvgIdLower != ''"
-    )
-    suspend fun getAllActiveTvgIdsLower(): List<String>
-
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBatch(channels: List<ChannelEntity>)
 
@@ -478,25 +428,6 @@ interface ChannelDao {
     )
     suspend fun promoteStagingChannels(stagingSourceId: String, liveSourceId: String)
 
-    @Query("DELETE FROM channels")
-    suspend fun deleteAll()
-
-    @Transaction
-    suspend fun replaceAllChannels(channels: List<ChannelEntity>) {
-        deleteAll()
-        channels.chunked(500).forEach { chunk ->
-            insertBatch(chunk)
-        }
-    }
-
-    @Transaction
-    suspend fun replaceSourceChannels(sourceId: String, channels: List<ChannelEntity>) {
-        deleteBySource(sourceId)
-        channels.chunked(500).forEach { chunk ->
-            insertBatch(chunk)
-        }
-    }
-
     @Transaction
     suspend fun commitStagingChannels(stagingSourceId: String, liveSourceId: String) {
         deleteBySource(liveSourceId)
@@ -509,17 +440,8 @@ interface ChannelDao {
         deleteBySource(stagingSourceId)
     }
 
-    @Query("UPDATE channels SET visibility = :visibility WHERE channelId = :channelId")
-    suspend fun updateVisibilityById(channelId: String, visibility: String)
-
     @Query("UPDATE channels SET visibility = :visibility WHERE channelId IN (:ids)")
     suspend fun updateVisibilityForIdsChunk(visibility: String, ids: List<String>)
-
-    @Transaction
-    suspend fun updateVisibilityChanges(changes: List<ChannelEntity>) {
-        if (changes.isEmpty()) return
-        updateVisibilityPairs(changes.map { it.channelId to it.visibility })
-    }
 
     @Transaction
     suspend fun updateVisibilityPairs(changes: List<Pair<String, String>>) {
@@ -575,46 +497,6 @@ data class StagedFeedBounds(val feedKey: Long, val minStart: Long, val maxEnd: L
 
 @Dao
 interface EpgProgramDao {
-    @Query(
-        "SELECT e.* FROM epg_programs e " +
-            "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
-            "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
-            "WHERE (s.enabled = 1 OR x.enabled = 1) " +
-            "AND e.endEpochSec > :windowStartSec AND e.startEpochSec < :windowEndSec " +
-            "ORDER BY COALESCE(s.priority, 100000) ASC, e.startEpochSec ASC"
-    )
-    suspend fun getAllProgramsInWindow(
-        windowStartSec: Long,
-        windowEndSec: Long,
-    ): List<EpgProgramEntity>
-
-    @Query(
-        "SELECT e.* FROM epg_programs e " +
-            "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
-            "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
-            "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.tvgIdLower = :tvgIdLower " +
-            "AND e.endEpochSec > :windowStartSec AND e.startEpochSec < :windowEndSec " +
-            "ORDER BY COALESCE(s.priority, 100000) ASC, e.startEpochSec ASC"
-    )
-    suspend fun getProgramsForTvgInWindow(
-        tvgIdLower: String,
-        windowStartSec: Long,
-        windowEndSec: Long,
-    ): List<EpgProgramEntity>
-
-    @Query(
-        "SELECT * FROM epg_programs " +
-            "WHERE sourceId = :sourceId AND tvgIdLower = :tvgIdLower " +
-            "AND endEpochSec > :windowStartSec AND startEpochSec < :windowEndSec " +
-            "ORDER BY startEpochSec ASC"
-    )
-    suspend fun getProgramsForSourceChannelInWindow(
-        sourceId: String,
-        tvgIdLower: String,
-        windowStartSec: Long,
-        windowEndSec: Long,
-    ): List<EpgProgramEntity>
-
     @Query(
         "SELECT e.* FROM epg_programs e " +
             "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
@@ -788,65 +670,6 @@ interface EpgProgramDao {
         tvgIdsLower.distinct().chunked(900).flatMap { chunk -> getTvgSourceSupplyChunk(chunk, minEndSec) }
 
     @Query(
-        "SELECT e.* FROM epg_programs e " +
-            "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
-            "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
-            "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.endEpochSec > :nowSec AND LOWER(e.title) LIKE :likePattern ESCAPE '\\' " +
-            "ORDER BY e.startEpochSec ASC LIMIT :limit"
-    )
-    suspend fun searchUpcomingByTitle(
-        likePattern: String,
-        nowSec: Long,
-        limit: Int = 120,
-    ): List<EpgProgramEntity>
-
-    @Query(
-        "SELECT e.* FROM epg_programs e " +
-            "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
-            "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
-            "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.endEpochSec >= :minEndSec " +
-            "AND e.id IN (SELECT docid FROM epg_programs_fts WHERE epg_programs_fts MATCH :ftsQuery) " +
-            "ORDER BY e.startEpochSec ASC LIMIT :limit"
-    )
-    suspend fun searchUpcomingProgramsFtsRaw(
-        ftsQuery: String,
-        minEndSec: Long,
-        limit: Int = 200,
-    ): List<EpgProgramEntity>
-
-    suspend fun searchUpcomingProgramsFts(
-        ftsQuery: String,
-        minEndSec: Long,
-        limit: Int = 200,
-    ): List<EpgProgramEntity> {
-        val safe = FtsQuerySanitizer.sanitize(ftsQuery) ?: return emptyList()
-        return searchUpcomingProgramsFtsRaw(safe, minEndSec, limit)
-    }
-
-    @Query(
-        "SELECT e.* FROM epg_programs e " +
-            "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
-            "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
-            "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.endEpochSec >= :minEndSec " +
-            "AND e.id IN (SELECT docid FROM epg_programs_fts WHERE epg_programs_fts MATCH :ftsQuery) " +
-            "ORDER BY e.startEpochSec DESC LIMIT :limit"
-    )
-    suspend fun searchProgramsWithCatchupFtsRaw(
-        ftsQuery: String,
-        minEndSec: Long,
-        limit: Int = 150,
-    ): List<EpgProgramEntity>
-
-    suspend fun searchProgramsWithCatchupFts(
-        ftsQuery: String,
-        minEndSec: Long,
-        limit: Int = 150,
-    ): List<EpgProgramEntity> {
-        val safe = FtsQuerySanitizer.sanitize(ftsQuery) ?: return emptyList()
-        return searchProgramsWithCatchupFtsRaw(safe, minEndSec, limit)
-    }
-
-    @Query(
         "SELECT e.* FROM epg_programs_fts " +
             "JOIN epg_programs e ON e.id = epg_programs_fts.docid " +
             "WHERE epg_programs_fts MATCH :ftsQuery AND epg_programs_fts.docid > :afterId " +
@@ -929,184 +752,8 @@ interface EpgProgramDao {
             .take(pageSize)
     }
 
-    @Query(
-        "SELECT e.* FROM epg_programs e " +
-            "WHERE e.sourceId = :sourceId AND e.tvgIdLower IN (:tvgIdsLower) " +
-            "AND e.endEpochSec >= :minEndSec AND e.id > :afterId AND (" +
-            "e.title LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\' OR " +
-            "e.subtitle LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\' OR " +
-            "e.description LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\'" +
-            ") ORDER BY e.id LIMIT :pageSize"
-    )
-    suspend fun searchWinningProgramsLikePageRaw(
-        query: String,
-        sourceId: String,
-        tvgIdsLower: List<String>,
-        minEndSec: Long,
-        afterId: Long,
-        pageSize: Int,
-    ): List<EpgProgramEntity>
-
-    suspend fun searchWinningProgramsLikePage(
-        query: String,
-        sourceId: String,
-        tvgIdsLower: List<String>,
-        minEndSec: Long,
-        afterId: Long,
-        pageSize: Int,
-    ): List<EpgProgramEntity> {
-        if (tvgIdsLower.isEmpty() || pageSize <= 0) return emptyList()
-        val distinct = tvgIdsLower.distinct()
-        if (distinct.size <= 900) {
-            return searchWinningProgramsLikePageRaw(query, sourceId, distinct, minEndSec, afterId, pageSize)
-        }
-        return distinct.chunked(900)
-            .flatMap { chunk ->
-                searchWinningProgramsLikePageRaw(query, sourceId, chunk, minEndSec, afterId, pageSize)
-            }
-            .sortedBy { it.id }
-            .take(pageSize)
-    }
-
     @Query("SELECT * FROM playlist_sources")
     suspend fun getPlaylistSourcesForRanking(): List<PlaylistSourceEntity>
-
-    @Query(
-        "SELECT e.* FROM epg_programs e " +
-            "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
-            "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
-            "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.tvgIdLower IN (:tvgIdsLower) " +
-            "AND e.endEpochSec >= :minEndSec " +
-            "AND e.id IN (SELECT docid FROM epg_programs_fts WHERE epg_programs_fts MATCH :ftsQuery) " +
-            "ORDER BY " +
-            "CASE WHEN e.startEpochSec <= :nowEpochSec AND e.endEpochSec > :nowEpochSec THEN 0 " +
-            "WHEN e.startEpochSec > :nowEpochSec THEN 1 ELSE 2 END ASC, " +
-            "CASE WHEN e.startEpochSec > :nowEpochSec THEN e.startEpochSec ELSE 0 END ASC, " +
-            "CASE WHEN e.endEpochSec <= :nowEpochSec THEN e.startEpochSec ELSE 0 END DESC, " +
-            "COALESCE(s.priority, 100000) ASC, e.startEpochSec ASC " +
-            "LIMIT :limit"
-    )
-    suspend fun searchVisibleProgramsRankedFtsRaw(
-        ftsQuery: String,
-        tvgIdsLower: List<String>,
-        nowEpochSec: Long,
-        minEndSec: Long,
-        limit: Int = 200,
-    ): List<EpgProgramEntity>
-
-    suspend fun searchVisibleProgramsRankedFts(
-        ftsQuery: String,
-        tvgIdsLower: List<String>,
-        nowEpochSec: Long,
-        minEndSec: Long,
-        limit: Int = 200,
-    ): List<EpgProgramEntity> {
-        val safeLimit = limit.coerceAtLeast(0)
-        if (tvgIdsLower.isEmpty() || safeLimit == 0) return emptyList()
-        val safe = FtsQuerySanitizer.sanitize(ftsQuery) ?: return emptyList()
-        val distinct = tvgIdsLower.distinct()
-        if (distinct.size <= 900) {
-            return searchVisibleProgramsRankedFtsRaw(safe, distinct, nowEpochSec, minEndSec, safeLimit)
-        }
-        return searchVisibleProgramsRankedFtsMultiChunk(safe, distinct, nowEpochSec, minEndSec, safeLimit)
-    }
-
-    @Transaction
-    suspend fun searchVisibleProgramsRankedFtsMultiChunk(
-        safeFtsQuery: String,
-        distinctTvgIdsLower: List<String>,
-        nowEpochSec: Long,
-        minEndSec: Long,
-        limit: Int,
-    ): List<EpgProgramEntity> {
-        val safeLimit = limit.coerceAtLeast(0)
-        if (safeLimit == 0) return emptyList()
-        val priorityBySourceId = getPlaylistSourcesForRanking().associate { it.id to it.priority }
-        return distinctTvgIdsLower.chunked(900)
-            .flatMap { chunk ->
-                searchVisibleProgramsRankedFtsRaw(safeFtsQuery, chunk, nowEpochSec, minEndSec, safeLimit)
-            }
-            .sortedWith(visibleEpgProgramRankComparator(nowEpochSec, priorityBySourceId))
-            .take(safeLimit)
-    }
-
-    @Query(
-        "SELECT e.* FROM epg_programs e " +
-            "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
-            "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
-            "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.tvgIdLower IN (:tvgIdsLower) " +
-            "AND e.endEpochSec >= :minEndSec AND (" +
-            "e.title LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\' OR " +
-            "e.subtitle LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\' OR " +
-            "e.description LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\'" +
-            ") " +
-            "ORDER BY " +
-            "CASE WHEN e.startEpochSec <= :nowEpochSec AND e.endEpochSec > :nowEpochSec THEN 0 " +
-            "WHEN e.startEpochSec > :nowEpochSec THEN 1 ELSE 2 END ASC, " +
-            "CASE WHEN e.startEpochSec > :nowEpochSec THEN e.startEpochSec ELSE 0 END ASC, " +
-            "CASE WHEN e.endEpochSec <= :nowEpochSec THEN e.startEpochSec ELSE 0 END DESC, " +
-            "COALESCE(s.priority, 100000) ASC, e.startEpochSec ASC " +
-            "LIMIT :limit"
-    )
-    suspend fun searchVisibleProgramsRankedLikeRaw(
-        query: String,
-        tvgIdsLower: List<String>,
-        nowEpochSec: Long,
-        minEndSec: Long,
-        limit: Int = 200,
-    ): List<EpgProgramEntity>
-
-    suspend fun searchVisibleProgramsRankedLike(
-        query: String,
-        tvgIdsLower: List<String>,
-        nowEpochSec: Long,
-        minEndSec: Long,
-        limit: Int = 200,
-    ): List<EpgProgramEntity> {
-        val safeLimit = limit.coerceAtLeast(0)
-        if (tvgIdsLower.isEmpty() || safeLimit == 0) return emptyList()
-        val distinct = tvgIdsLower.distinct()
-        if (distinct.size <= 900) {
-            return searchVisibleProgramsRankedLikeRaw(query, distinct, nowEpochSec, minEndSec, safeLimit)
-        }
-        return searchVisibleProgramsRankedLikeMultiChunk(query, distinct, nowEpochSec, minEndSec, safeLimit)
-    }
-
-    @Transaction
-    suspend fun searchVisibleProgramsRankedLikeMultiChunk(
-        query: String,
-        distinctTvgIdsLower: List<String>,
-        nowEpochSec: Long,
-        minEndSec: Long,
-        limit: Int,
-    ): List<EpgProgramEntity> {
-        val safeLimit = limit.coerceAtLeast(0)
-        if (safeLimit == 0) return emptyList()
-        val priorityBySourceId = getPlaylistSourcesForRanking().associate { it.id to it.priority }
-        return distinctTvgIdsLower.chunked(900)
-            .flatMap { chunk ->
-                searchVisibleProgramsRankedLikeRaw(query, chunk, nowEpochSec, minEndSec, safeLimit)
-            }
-            .sortedWith(visibleEpgProgramRankComparator(nowEpochSec, priorityBySourceId))
-            .take(safeLimit)
-    }
-
-    @Query(
-        "SELECT e.* FROM epg_programs e " +
-            "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
-            "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
-            "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.endEpochSec >= :minEndSec AND (" +
-            "e.title LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\' OR " +
-            "e.subtitle LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\' OR " +
-            "e.description LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\'" +
-            ") " +
-            "ORDER BY e.startEpochSec ASC LIMIT :limit"
-    )
-    suspend fun searchUpcomingPrograms(
-        query: String,
-        minEndSec: Long,
-        limit: Int = 200,
-    ): List<EpgProgramEntity>
 
     @Query(
         "SELECT e.* FROM epg_programs e " +
@@ -1183,30 +830,6 @@ interface EpgProgramDao {
         }
         return searchProgramsForAutoDvrGlob(pattern, windowStartSec, windowEndSec, limit, afterStartSec, afterId)
     }
-
-    @Query(
-        "SELECT e.* FROM epg_programs e " +
-            "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
-            "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
-            "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.endEpochSec >= :minEndSec AND (" +
-            "e.title LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\' OR " +
-            "e.subtitle LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\' OR " +
-            "e.description LIKE '%' || REPLACE(REPLACE(REPLACE(:query, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' ESCAPE '\\'" +
-            ") " +
-            "ORDER BY e.startEpochSec DESC LIMIT :limit"
-    )
-    suspend fun searchProgramsWithCatchup(
-        query: String,
-        minEndSec: Long,
-        limit: Int = 150,
-    ): List<EpgProgramEntity>
-
-    /** Descriptive alias for [searchProgramsWithCatchup] (searches past and upcoming programs, not filtered by `hasCatchup`). */
-    suspend fun searchPastAndUpcomingPrograms(
-        query: String,
-        minEndSec: Long,
-        limit: Int = 150,
-    ): List<EpgProgramEntity> = searchProgramsWithCatchup(query, minEndSec, limit)
 
     @Query(
         "SELECT e.tvgIdLower AS tvgId, COALESCE(MIN(e.title), '') AS sampleTitle FROM epg_programs e " +
@@ -1300,15 +923,6 @@ interface EpgProgramDao {
     suspend fun copyStagingProgramsToLive(stagingSourceId: String, liveSourceId: String)
 
     // The first configured successful feed owns a competing slot. A later feed can fill its gaps.
-    @Query("""
-        DELETE FROM epg_programs WHERE sourceId = :feedStagingId AND EXISTS (
-            SELECT 1 FROM epg_programs AS earlier INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec
-            WHERE earlier.sourceId = :stagingId AND earlier.tvgIdLower = epg_programs.tvgIdLower
-              AND earlier.startEpochSec < epg_programs.endEpochSec AND earlier.endEpochSec > epg_programs.startEpochSec
-        )
-    """)
-    suspend fun removeLowerPriorityListings(feedStagingId: String, stagingId: String)
-
     @Query("""
         DELETE FROM epg_programs_staging WHERE sourceId = :feedStagingId AND EXISTS (
             SELECT 1 FROM epg_programs_staging AS earlier INDEXED BY index_epg_programs_staging_sourceId_tvgIdLower_startEpochSec_endEpochSec
@@ -1634,9 +1248,6 @@ interface EpgProgramDao {
         return countForSource(liveSourceId)
     }
 
-    @Query("DELETE FROM epg_programs WHERE endEpochSec < :cutoffSec")
-    suspend fun pruneExpired(cutoffSec: Long)
-
     @Query(
         "DELETE FROM epg_programs WHERE id IN (" +
             "SELECT id FROM epg_programs WHERE endEpochSec < :cutoffSec LIMIT :batchSize" +
@@ -1712,15 +1323,6 @@ interface FavoriteDao {
     @Query("DELETE FROM favorite_channels WHERE profileId = :profileId AND channelId = :channelId")
     suspend fun deleteById(channelId: String, profileId: String = UserProfileEntity.DEFAULT_ID)
 
-    @Query("DELETE FROM favorite_channels WHERE profileId = :profileId AND channelId IN (:ids)")
-    suspend fun deleteByIdsBatch(ids: List<String>, profileId: String = UserProfileEntity.DEFAULT_ID)
-
-    @Transaction
-    suspend fun deleteByIds(ids: List<String>, profileId: String = UserProfileEntity.DEFAULT_ID) {
-        if (ids.isEmpty()) return
-        ids.distinct().chunked(450).forEach { deleteByIdsBatch(it, profileId) }
-    }
-
     @Query("DELETE FROM favorite_channels WHERE channelId IN (:ids)")
     suspend fun deleteByIdsAllProfilesBatch(ids: List<String>)
 
@@ -1769,15 +1371,6 @@ interface RecentChannelDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(recents: List<RecentChannelEntity>)
 
-    @Query("DELETE FROM recent_channels WHERE profileId = :profileId AND channelId IN (:ids)")
-    suspend fun deleteByIdsBatch(ids: List<String>, profileId: String = UserProfileEntity.DEFAULT_ID)
-
-    @Transaction
-    suspend fun deleteByIds(ids: List<String>, profileId: String = UserProfileEntity.DEFAULT_ID) {
-        if (ids.isEmpty()) return
-        ids.distinct().chunked(450).forEach { deleteByIdsBatch(it, profileId) }
-    }
-
     @Query("DELETE FROM recent_channels WHERE channelId IN (:ids)")
     suspend fun deleteByIdsAllProfilesBatch(ids: List<String>)
 
@@ -1792,9 +1385,6 @@ interface RecentChannelDao {
 
     @Query("DELETE FROM recent_channels WHERE profileId = :profileId")
     suspend fun clearAll(profileId: String = UserProfileEntity.DEFAULT_ID)
-
-    @Query("DELETE FROM recent_channels")
-    suspend fun clearAllProfiles()
 }
 
 @Dao
@@ -1851,9 +1441,6 @@ interface ChannelPrefDao {
 
     @Query("DELETE FROM channel_prefs WHERE channelId IN (:ids) AND channelId NOT IN (SELECT channelId FROM channels)")
     suspend fun deleteOrphans(ids: List<String>)
-
-    @Query("DELETE FROM channel_prefs")
-    suspend fun deleteAll()
 }
 
 @Dao
@@ -1872,9 +1459,6 @@ interface ReminderDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(reminder: ReminderEntity)
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertAll(reminders: List<ReminderEntity>)
 
     @Query("SELECT * FROM reminders")
     suspend fun getAll(): List<ReminderEntity>
@@ -1917,17 +1501,11 @@ interface MyTeamDao {
 
     @Query("DELETE FROM my_teams WHERE teamKey = :teamKey")
     suspend fun deleteByKey(teamKey: String)
-
-    @Query("DELETE FROM my_teams")
-    suspend fun deleteAll()
 }
 
 @Dao
 interface PlaybackProgressDao {
     // Server DVR bookmarks are device-local and only surfaced after checking recording access.
-    @Query("SELECT * FROM playback_progress WHERE profileId = :profileId AND itemType != 'dispatcharr_dvr' ORDER BY updatedAtEpochMs DESC LIMIT :limit")
-    fun observeRecent(limit: Int = 30, profileId: String = UserProfileEntity.DEFAULT_ID): Flow<List<PlaybackProgressEntity>>
-
     // M81: Observe all progress rows for a profile (bounded by 30-day startup prune) for resume lookups beyond the 30-row CW rail.
     @Query("SELECT * FROM playback_progress WHERE profileId = :profileId AND itemType != 'dispatcharr_dvr' ORDER BY updatedAtEpochMs DESC")
     fun observeAll(profileId: String = UserProfileEntity.DEFAULT_ID): Flow<List<PlaybackProgressEntity>>
@@ -2005,9 +1583,6 @@ interface MultiViewPresetDao {
 
     @Query("DELETE FROM multiview_presets WHERE id = :id")
     suspend fun deleteById(id: String)
-
-    @Query("DELETE FROM multiview_presets")
-    suspend fun deleteAll()
 }
 
 @Dao
@@ -2050,9 +1625,6 @@ interface ExtraEpgSourceDao {
 
     @Query("DELETE FROM extra_epg_sources WHERE id = :id")
     suspend fun deleteById(id: String)
-
-    @Query("DELETE FROM extra_epg_sources")
-    suspend fun deleteAll()
 }
 
 @Dao
@@ -2100,16 +1672,10 @@ interface AutoDvrRuleDao {
 
     @Query("DELETE FROM auto_dvr_rules WHERE id = :id")
     suspend fun deleteById(id: String)
-
-    @Query("DELETE FROM auto_dvr_rules")
-    suspend fun deleteAll()
 }
 
 @Dao
 interface UserProfileDao {
-    @Query("SELECT * FROM user_profiles ORDER BY createdAtEpochMs ASC, name ASC")
-    fun observeAll(): Flow<List<UserProfileEntity>>
-
     @Query("SELECT * FROM user_profiles ORDER BY createdAtEpochMs ASC, name ASC")
     suspend fun getAll(): List<UserProfileEntity>
 
@@ -2134,9 +1700,6 @@ interface VodDownloadDao {
     @Query("SELECT * FROM vod_downloads WHERE profileId = :profileId ORDER BY updatedAtEpochMs DESC")
     fun observeForProfile(profileId: String = UserProfileEntity.DEFAULT_ID): Flow<List<VodDownloadEntity>>
 
-    @Query("SELECT * FROM vod_downloads ORDER BY updatedAtEpochMs DESC")
-    fun observeAll(): Flow<List<VodDownloadEntity>>
-
     @Query("SELECT * FROM vod_downloads WHERE profileId = :profileId ORDER BY updatedAtEpochMs DESC")
     suspend fun getForProfile(profileId: String = UserProfileEntity.DEFAULT_ID): List<VodDownloadEntity>
 
@@ -2148,13 +1711,6 @@ interface VodDownloadDao {
 
     @Query("SELECT * FROM vod_downloads WHERE downloadId = :downloadId COLLATE NOCASE LIMIT 1")
     suspend fun findDownloadIdIgnoringCase(downloadId: String): VodDownloadEntity?
-
-    @Query("SELECT * FROM vod_downloads WHERE profileId = :profileId AND itemKind = :itemKind AND itemId = :itemId ORDER BY updatedAtEpochMs DESC LIMIT 1")
-    suspend fun findByItem(
-        itemKind: String,
-        itemId: String,
-        profileId: String = UserProfileEntity.DEFAULT_ID,
-    ): VodDownloadEntity?
 
     @Query("SELECT * FROM vod_downloads WHERE profileId = :profileId AND itemKind = :itemKind AND itemId = :itemId ORDER BY updatedAtEpochMs DESC")
     suspend fun findAllByItem(
@@ -2197,25 +1753,12 @@ interface VodMetadataCacheDao {
 
     @Query("DELETE FROM vod_metadata_cache WHERE fetchedAtEpochSec < :cutoffSec")
     suspend fun pruneOlderThan(cutoffSec: Long)
-
-    @Query("DELETE FROM vod_metadata_cache")
-    suspend fun deleteAll()
 }
 
 @Dao
 interface PlexOfflineProgressOutboxDao {
-    @Query("SELECT * FROM plex_offline_progress_outbox WHERE profileId = :profileId AND syncedAtEpochMs IS NULL AND lastError != 'abandoned' ORDER BY updatedAtEpochMs ASC")
-    fun observePendingForProfile(profileId: String = UserProfileEntity.DEFAULT_ID): Flow<List<PlexOfflineProgressOutboxEntity>>
-
     @Query("SELECT * FROM plex_offline_progress_outbox WHERE syncedAtEpochMs IS NULL AND lastError != 'abandoned' ORDER BY updatedAtEpochMs ASC LIMIT :limit")
     suspend fun getPending(limit: Int = 200): List<PlexOfflineProgressOutboxEntity>
-
-    @Query(
-        "SELECT * FROM plex_offline_progress_outbox " +
-            "WHERE serverMachineId = :serverMachineId AND plexUserUuid = :plexUserUuid AND syncedAtEpochMs IS NULL AND lastError != 'abandoned' " +
-            "ORDER BY updatedAtEpochMs ASC"
-    )
-    suspend fun getPendingForServer(serverMachineId: String, plexUserUuid: String): List<PlexOfflineProgressOutboxEntity>
 
     @Query(
         "SELECT plexUserUuid FROM plex_offline_progress_outbox " +
@@ -2250,16 +1793,6 @@ interface PlexOfflineProgressOutboxDao {
         serverMachineId: String,
         ratingKey: String,
     ): Boolean
-
-    @Query(
-        "SELECT * FROM plex_offline_progress_outbox " +
-            "WHERE serverMachineId = :serverMachineId AND syncedAtEpochMs IS NULL AND lastError != 'abandoned' " +
-            "ORDER BY updatedAtEpochMs ASC, ratingKey ASC LIMIT :limit"
-    )
-    suspend fun getPendingForServerMachine(
-        serverMachineId: String,
-        limit: Int = 200,
-    ): List<PlexOfflineProgressOutboxEntity>
 
     @Query(
         "SELECT * FROM plex_offline_progress_outbox " +
@@ -2323,18 +1856,6 @@ interface PlexOfflineProgressOutboxDao {
 
     @Query(
         "UPDATE plex_offline_progress_outbox SET syncedAtEpochMs = :syncedAtEpochMs, lastError = '' " +
-            "WHERE profileId = :profileId AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey"
-    )
-    suspend fun markSynced(
-        profileId: String,
-        plexUserUuid: String,
-        serverMachineId: String,
-        ratingKey: String,
-        syncedAtEpochMs: Long,
-    )
-
-    @Query(
-        "UPDATE plex_offline_progress_outbox SET syncedAtEpochMs = :syncedAtEpochMs, lastError = '' " +
             "WHERE profileId = :profileId AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
             "AND updatedAtEpochMs <= :expectedUpdatedAtEpochMs"
     )
@@ -2349,18 +1870,6 @@ interface PlexOfflineProgressOutboxDao {
 
     @Query(
         "UPDATE plex_offline_progress_outbox SET retryCount = retryCount + 1, lastError = :lastError " +
-            "WHERE profileId = :profileId AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey"
-    )
-    suspend fun recordAttemptFailure(
-        profileId: String,
-        plexUserUuid: String,
-        serverMachineId: String,
-        ratingKey: String,
-        lastError: String,
-    )
-
-    @Query(
-        "UPDATE plex_offline_progress_outbox SET retryCount = retryCount + 1, lastError = :lastError " +
             "WHERE profileId = :profileId AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
             "AND updatedAtEpochMs <= :expectedUpdatedAtEpochMs"
     )
@@ -2372,17 +1881,6 @@ interface PlexOfflineProgressOutboxDao {
         expectedUpdatedAtEpochMs: Long,
         lastError: String,
     ): Int
-
-    @Query(
-        "SELECT EXISTS(SELECT 1 FROM plex_offline_progress_outbox " +
-            "WHERE profileId = :profileId AND plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey AND syncedAtEpochMs IS NOT NULL)"
-    )
-    suspend fun isSynced(
-        profileId: String,
-        plexUserUuid: String,
-        serverMachineId: String,
-        ratingKey: String,
-    ): Boolean
 
     @Query("DELETE FROM plex_offline_progress_outbox WHERE syncedAtEpochMs IS NOT NULL AND syncedAtEpochMs < :cutoffEpochMs")
     suspend fun pruneSyncedOlderThan(cutoffEpochMs: Long)
@@ -2415,18 +1913,6 @@ interface PlexDownloadRuleDao {
     suspend fun upsert(rule: PlexDownloadRuleEntity)
 
     @Query(
-        "UPDATE plex_download_rules SET enabled = :enabled, updatedAtEpochMs = :updatedAtEpochMs " +
-            "WHERE profileId = :profileId AND serverMachineId = :serverMachineId AND seriesRatingKey = :seriesRatingKey"
-    )
-    suspend fun setEnabled(
-        profileId: String,
-        serverMachineId: String,
-        seriesRatingKey: String,
-        enabled: Boolean,
-        updatedAtEpochMs: Long,
-    )
-
-    @Query(
         "DELETE FROM plex_download_rules WHERE profileId = :profileId AND serverMachineId = :serverMachineId AND seriesRatingKey = :seriesRatingKey"
     )
     suspend fun deleteByKey(
@@ -2440,36 +1926,3 @@ interface PlexDownloadRuleDao {
 }
 
 private const val EXTRA_EPG_FALLBACK_PRIORITY = 100_000
-
-internal fun visibleEpgProgramRankComparator(
-    nowEpochSec: Long,
-    priorityBySourceId: Map<String, Int>,
-): Comparator<EpgProgramEntity> = Comparator { a, b ->
-    fun rankTier(p: EpgProgramEntity): Int = when {
-        p.startEpochSec <= nowEpochSec && p.endEpochSec > nowEpochSec -> 0
-        p.startEpochSec > nowEpochSec -> 1
-        else -> 2
-    }
-    val tierCmp = rankTier(a).compareTo(rankTier(b))
-    if (tierCmp != 0) return@Comparator tierCmp
-
-    val aUpcoming = if (a.startEpochSec > nowEpochSec) a.startEpochSec else 0L
-    val bUpcoming = if (b.startEpochSec > nowEpochSec) b.startEpochSec else 0L
-    val upcomingCmp = aUpcoming.compareTo(bUpcoming)
-    if (upcomingCmp != 0) return@Comparator upcomingCmp
-
-    val aPast = if (a.endEpochSec <= nowEpochSec) a.startEpochSec else 0L
-    val bPast = if (b.endEpochSec <= nowEpochSec) b.startEpochSec else 0L
-    val pastCmp = bPast.compareTo(aPast)
-    if (pastCmp != 0) return@Comparator pastCmp
-
-    val aPriority = priorityBySourceId[a.sourceId] ?: EXTRA_EPG_FALLBACK_PRIORITY
-    val bPriority = priorityBySourceId[b.sourceId] ?: EXTRA_EPG_FALLBACK_PRIORITY
-    val prioCmp = aPriority.compareTo(bPriority)
-    if (prioCmp != 0) return@Comparator prioCmp
-
-    val startCmp = a.startEpochSec.compareTo(b.startEpochSec)
-    if (startCmp != 0) return@Comparator startCmp
-
-    a.id.compareTo(b.id)
-}

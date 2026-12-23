@@ -2,6 +2,12 @@ import SwiftUI
 import CoreImage
 import DialbirdCore
 
+/// One version of a title in the detail sheet, identified by the file it starts with.
+struct PlexVersionOption: Identifiable, Equatable {
+    let id: Int64
+    let label: String
+}
+
 enum PlexBadgeHelper {
     static func routeTierLabelKey(_ tier: PlexRouteTier) -> String {
         switch tier {
@@ -81,6 +87,28 @@ enum PlexBadgeHelper {
             appendUnique(formatted)
         }
         return badges
+    }
+
+    /// Empty unless the title has more than one playable version. `numbered` names a version by its position
+    /// when its format alone does not tell it apart from the others.
+    static func versionOptions(for item: PlexMediaItem, numbered: (Int) -> String) -> [PlexVersionOption] {
+        let described: [(id: Int64, details: String)] = item.selectableVersions.compactMap { version -> (id: Int64, details: String)? in
+            guard let partId = version.startPart?.id else { return nil }
+            var tags = formatBadges(for: item.withSelectedVersion(partId: partId)).filter { $0 != item.editionTitle }
+            // The format badges name no resolution below 720p.
+            if version.height > 0 && version.height < 700 && version.width < 1200 {
+                tags.insert("\(version.height)p", at: 0)
+            }
+            return (id: partId, details: tags.joined(separator: " · "))
+        }
+        return described.enumerated().map { index, entry in
+            let isUnique = described.filter { $0.details == entry.details }.count == 1
+            if entry.details.isEmpty {
+                return PlexVersionOption(id: entry.id, label: numbered(index + 1))
+            }
+            let label = isUnique ? entry.details : "\(entry.details) · \(numbered(index + 1))"
+            return PlexVersionOption(id: entry.id, label: label)
+        }
     }
 
     static func artworkUrl(
@@ -1018,6 +1046,17 @@ struct PlexDetailSheet: View {
     @State private var initializedTargetKey = ""
     @State private var activeSeasonTitle: String?
     @State private var planningDownloadKeys: Set<String> = []
+    /// Chosen versions by title. An episode's choice changes nothing in `uiState`, so this redraws the sheet.
+    @State private var chosenVersions: [String: Int64] = [:]
+
+    /// A reload marks the server's default version again, so the viewer's choice is applied on top of it.
+    private func applyingChosenVersion(_ target: PlexMediaItem?) -> PlexMediaItem? {
+        guard let target else { return nil }
+        guard let partId = chosenVersions[target.ratingKey] ?? model.selectedPlexPartId(ratingKey: target.ratingKey) else {
+            return target
+        }
+        return target.withSelectedVersion(partId: partId)
+    }
 
     var body: some View {
         let st = model.uiState
@@ -1025,9 +1064,11 @@ struct PlexDetailSheet: View {
         let isShowOrSeason = item.type.caseInsensitiveCompare("show") == .orderedSame
             || item.type.caseInsensitiveCompare("season") == .orderedSame
         let children = plex.detailChildren
-        let playableTarget = isShowOrSeason
-            ? children.first(where: { $0.type.caseInsensitiveCompare("episode") == .orderedSame })
-            : item
+        let playableTarget = applyingChosenVersion(
+            isShowOrSeason
+                ? children.first(where: { $0.type.caseInsensitiveCompare("episode") == .orderedSame })
+                : item
+        )
         let streams = playableTarget?.primaryPart?.streams ?? []
         let audioStreams = streams.filter { $0.isAudio }
         let subtitleStreams = streams.filter { $0.isSubtitle }
@@ -1148,6 +1189,8 @@ struct PlexDetailSheet: View {
                                 }
                             }
                         }
+
+                        versionPicker(target)
 
                         if !audioStreams.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
@@ -1327,7 +1370,7 @@ struct PlexDetailSheet: View {
                                         let epSubId: Int64? = matchesSelectedTarget ? selectedSubId : nil
                                         model.dismissPlexDetail()
                                         model.openPlexPlayback(
-                                            item: child,
+                                            item: matchesSelectedTarget ? (playableTarget ?? child) : child,
                                             nextEpisode: nextEp,
                                             episodeQueue: children,
                                             startOver: false,
@@ -1396,6 +1439,34 @@ struct PlexDetailSheet: View {
     }
 
     @ViewBuilder
+    private func versionPicker(_ target: PlexMediaItem) -> some View {
+        let options = PlexBadgeHelper.versionOptions(for: target) { model.loc("plex_version_number", Int64($0)) }
+        if !options.isEmpty {
+            let currentPartId = target.primaryMedia?.startPart?.id
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.loc("plex_versions_title"))
+                    .font(DialbirdTheme.font(13, weight: .semibold))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(options) { option in
+                            Button {
+                                if model.selectPlexVersion(item: target, partId: option.id) {
+                                    chosenVersions[target.ratingKey] = option.id
+                                } else {
+                                    model.store.showToast(msg: model.loc("parental_access_required"), action: nil)
+                                }
+                            } label: {
+                                DialbirdPill(title: option.label, isSelected: currentPartId == option.id)
+                            }
+                            .buttonStyle(.dialbirdPillFocus)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func downloadControl<Label: View>(
         _ target: PlexMediaItem,
         mode: PlexDownloadMode,
@@ -1440,7 +1511,9 @@ struct PlexDetailSheet: View {
     private func streamSelectionKey(_ target: PlexMediaItem?) -> String {
         guard let target else { return "" }
         let ids = (target.primaryPart?.streams ?? []).map { String($0.id) }.joined(separator: ",")
-        return target.ratingKey + ":" + ids
+        // Track ids belong to one file, so another version starts from its own default tracks.
+        let partId = target.primaryPart.map { String($0.id) } ?? ""
+        return target.ratingKey + ":" + partId + ":" + ids
     }
 
     private func syncStreamSelection(target: PlexMediaItem?) {

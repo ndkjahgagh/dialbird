@@ -49,6 +49,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.KeyManager
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
@@ -436,10 +437,13 @@ class LanDvrCompanionServer(
 
     private class TrackedResponse(private val output: OutputStream) : OutputStream() {
         @Volatile var writeStartedNs = 0L
+        /** Refuses further writes. Closing a TLS socket can wait behind a stalled write, so this stops the data itself. */
+        @Volatile var revoked = false
         var started = false
             private set
 
         private inline fun send(block: () -> Unit) {
+            if (revoked) throw java.io.IOException("Companion client is no longer paired")
             started = true
             writeStartedNs = System.nanoTime()
             try { block() } finally { writeStartedNs = 0L }
@@ -495,9 +499,16 @@ class LanDvrCompanionServer(
             val input = BufferedInputStream(socket.inputStream, 16 * 1024)
             val output = TrackedResponse(socket.outputStream)
             response = output
+            val streamAuthorization = AtomicReference<(() -> Boolean)?>(null)
             val writeTimeout = scope.launch {
                 while (isActive && !socket.isClosed) {
                     delay(1_000L)
+                    val stillAuthorized = streamAuthorization.get()
+                    if (stillAuthorized != null && !stillAuthorized()) {
+                        output.revoked = true
+                        closeClient(socket)
+                        break
+                    }
                     val start = output.writeStartedNs
                     if (start != 0L && System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(30)) {
                         closeClient(socket)
@@ -541,6 +552,10 @@ class LanDvrCompanionServer(
                     CompanionHttpCodec.writeErrorJson(json, output, 401, "Unauthorized companion client")
                     return
                 }
+                // A stream can run for hours, so end it once its device is no longer paired.
+                streamAuthorization.set {
+                    runCatching { isAuthorized(req.headers, peerCertFingerprint) }.getOrDefault(false)
+                }
                 try {
                     streamPool.execute {
                         try {
@@ -579,7 +594,8 @@ class LanDvrCompanionServer(
                     authLimiter.handlePair(req, remoteIp, peerCertFingerprint, output)
                 }
                 else -> {
-                    if (!req.authorized) {
+                    // Recheck: pairing may have been reset while the request body was still arriving.
+                    if (!req.authorized || !isAuthorized(req.headers, peerCertFingerprint)) {
                         CompanionHttpCodec.writeErrorJson(json, output, 401, "Unauthorized companion client")
                         return
                     }

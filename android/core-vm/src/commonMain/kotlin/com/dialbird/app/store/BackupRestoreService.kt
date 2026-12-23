@@ -214,7 +214,6 @@ internal class BackupRestoreService(
             dvrPrePaddingMin = st.dvrPrePaddingMin,
             dvrPostPaddingMin = st.dvrPostPaddingMin,
             liveTimeshiftSec = st.liveTimeshiftSec,
-            tvPipEnabled = st.tvPipEnabled,
             bgAudioEnabled = st.bgAudioEnabled,
             biometricParentalEnabled = st.biometricParentalEnabled,
             remoteKeyBindings = st.remoteKeyBindings,
@@ -420,7 +419,6 @@ internal class BackupRestoreService(
         val safePrePad: Int,
         val safePostPad: Int,
         val safeTimeshift: Int,
-        val safeTvPip: Boolean,
         val safeBgAudio: Boolean,
         val safeBio: Boolean,
         val shouldClearBiometricKey: Boolean,
@@ -1051,7 +1049,6 @@ internal class BackupRestoreService(
                         val safePrePad = if (payload.schemaVersion >= 4) DvrPaddingPolicy.clampPre(st.dvrPrePaddingMin) else curState.dvrPrePaddingMin
                         val safePostPad = if (payload.schemaVersion >= 4) DvrPaddingPolicy.clampPost(st.dvrPostPaddingMin) else curState.dvrPostPaddingMin
                         val safeTimeshift = if (payload.schemaVersion >= 4) LiveTimeshiftPolicy.clamp(st.liveTimeshiftSec) else curState.liveTimeshiftSec
-                        val safeTvPip = if (payload.schemaVersion >= 4) st.tvPipEnabled else curState.tvPipEnabled
                         val safeBgAudio = if (payload.schemaVersion >= 4) st.bgAudioEnabled else curState.bgAudioEnabled
                         // P1-11: Never restore biometricParentalEnabled=true from a backup without local hardware enrollment.
                         val safeBio = false
@@ -1193,7 +1190,6 @@ internal class BackupRestoreService(
                             putInt("dvr_pre_padding_min", safePrePad)
                             putInt("dvr_post_padding_min", safePostPad)
                             putInt("live_timeshift_sec", safeTimeshift)
-                            putBoolean("tv_pip_enabled", safeTvPip)
                             putBoolean("bg_audio_enabled", safeBgAudio)
                             putBoolean("biometric_parental_enabled", safeBio)
                             putString("remote_key_bindings_json", encodedKeys)
@@ -1353,7 +1349,6 @@ internal class BackupRestoreService(
                             safePrePad = safePrePad,
                             safePostPad = safePostPad,
                             safeTimeshift = safeTimeshift,
-                            safeTvPip = safeTvPip,
                             safeBgAudio = safeBgAudio,
                             safeBio = safeBio,
                             shouldClearBiometricKey = shouldClearBiometricKey,
@@ -1511,7 +1506,6 @@ internal class BackupRestoreService(
                         dvrPrePaddingMin = rc.safePrePad,
                         dvrPostPaddingMin = rc.safePostPad,
                         liveTimeshiftSec = rc.safeTimeshift,
-                        tvPipEnabled = rc.safeTvPip,
                         bgAudioEnabled = rc.safeBgAudio,
                         biometricParentalEnabled = rc.safeBio,
                         remoteKeyBindings = rc.safeKeys,

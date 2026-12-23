@@ -686,10 +686,11 @@ class V340CoreDataPlexTest {
                 )
                 db.plexOfflineProgressOutboxDao().upsert(outboxItem)
                 assertEquals(1, db.plexOfflineProgressOutboxDao().getPending().size)
-                assertFalse(db.plexOfflineProgressOutboxDao().isSynced("default", "plex-home-1", "mach-1", "555"))
-                db.plexOfflineProgressOutboxDao().markSynced("default", "plex-home-1", "mach-1", "555", 1_700_000_060_000L)
+                assertNull(db.plexOfflineProgressOutboxDao().getByKey("default", "plex-home-1", "mach-1", "555")?.syncedAtEpochMs)
+                db.plexOfflineProgressOutboxDao()
+                    .markSyncedIfRevisionMatches("default", "plex-home-1", "mach-1", "555", 1_700_000_000_000L, 1_700_000_060_000L)
                 assertTrue(db.plexOfflineProgressOutboxDao().getPending().isEmpty())
-                assertTrue(db.plexOfflineProgressOutboxDao().isSynced("default", "plex-home-1", "mach-1", "555"))
+                assertEquals(1_700_000_060_000L, db.plexOfflineProgressOutboxDao().getByKey("default", "plex-home-1", "mach-1", "555")?.syncedAtEpochMs)
 
                 val rule = PlexDownloadRuleEntity(
                     profileId = UserProfileEntity.DEFAULT_ID,

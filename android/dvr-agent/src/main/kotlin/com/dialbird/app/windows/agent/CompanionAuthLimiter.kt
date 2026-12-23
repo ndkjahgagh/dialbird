@@ -121,7 +121,6 @@ internal class CompanionAuthLimiter(
             CompanionHttpCodec.writeErrorJson(json, output, 403, "Invalid pairing secret")
             return
         }
-        clearPairFailures(remoteIp)
 
         val tokenBytes = ByteArray(24).also(SecureRandom()::nextBytes)
         val bearer = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes)
@@ -132,7 +131,13 @@ internal class CompanionAuthLimiter(
             bearerToken = bearer,
             createdAtMs = now,
         )
-        tlsKeyStore.upsertPairedClient(client)
+        // The secret can be rotated from the desktop app between the check above and this write.
+        if (!tlsKeyStore.upsertPairedClient(client, requiredPairingSecret = expected)) {
+            recordPairFailure(remoteIp, now)
+            CompanionHttpCodec.writeErrorJson(json, output, 403, "Invalid pairing secret")
+            return
+        }
+        clearPairFailures(remoteIp)
         val resp = CompanionPairResponse(
             ok = true,
             clientId = client.clientId,

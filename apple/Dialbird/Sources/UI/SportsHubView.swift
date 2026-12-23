@@ -247,17 +247,24 @@ struct SportsHubView: View {
                             .buttonStyle(.bordered)
                         }
 
-                        if isUpcoming, let chId = reminderChannelId, !chId.isEmpty {
-                            Button(model.loc("sports_remind_me")) {
-                                model.store.scheduleReminder(
-                                    title: game.title,
-                                    subtitle: game.leagueLabel,
-                                    channelId: chId,
-                                    gameId: game.gameId,
-                                    triggerEpochSec: game.startTs
-                                )
+                        let reminder = ReminderLookup.forGame(gameId: game.gameId, in: st.reminders)
+                        let remindChannelId = reminderChannelId ?? ""
+                        if isUpcoming, !st.isMutationRestricted, reminder != nil || !remindChannelId.isEmpty {
+                            Button(model.loc(reminder == nil ? "sports_remind_me" : "sports_action_remove_reminder")) {
+                                if let reminder {
+                                    model.store.cancelReminder(reminderId: reminder.reminderId)
+                                } else {
+                                    model.store.scheduleReminder(
+                                        title: game.title,
+                                        subtitle: game.leagueLabel,
+                                        channelId: remindChannelId,
+                                        gameId: game.gameId,
+                                        triggerEpochSec: game.startTs
+                                    )
+                                }
                             }
                             .buttonStyle(.bordered)
+                            .tint(reminder == nil ? nil : theme.accent)
                         }
 
                         if !game.espnEventId.isEmpty && (game.isLive || game.isCompleted) && !st.effectiveParentRules.restricted {

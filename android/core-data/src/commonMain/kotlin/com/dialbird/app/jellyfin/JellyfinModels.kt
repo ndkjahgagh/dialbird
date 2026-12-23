@@ -169,6 +169,29 @@ data class JellyfinMediaSegment(
     val endMs: Long,
 )
 
+data class JellyfinChapter(
+    val name: String,
+    val startMs: Long,
+    val imageTag: String = "",
+)
+
+/** One resolution of the seek thumbnail sheets Jellyfin generated for a media source. */
+data class JellyfinTrickplayManifest(
+    val mediaSourceId: String,
+    val width: Int,
+    val height: Int,
+    val tileWidth: Int,
+    val tileHeight: Int,
+    val thumbnailCount: Int,
+    val intervalMs: Long,
+)
+
+data class JellyfinSeekMetadata(
+    val chapters: List<JellyfinChapter> = emptyList(),
+    val trickplay: JellyfinTrickplayManifest? = null,
+)
+
+/** An unauthenticated LAN reply. Show it to the user; never connect to it or send credentials on its word. */
 @Serializable
 data class JellyfinDiscoveredServer(
     @SerialName("Address") val address: String = "",

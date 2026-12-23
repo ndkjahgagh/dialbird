@@ -639,4 +639,50 @@ class DialbirdMigrationTest {
             }
         }
     }
+
+    @Test
+    fun migrate16To17DropsUnusedChannelIndexesAndKeepsChannels() {
+        val dbName = "dialbird_migration_v16_v17_test.db"
+        helper.createDatabase(dbName, 16).use { db ->
+            db.execSQL(
+                """
+                INSERT INTO channels (
+                    channelId, sourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, visibility,
+                    logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, fpsTier, heightPx, hasCatchup,
+                    catchupType, catchupDays, catchupSource, streamUserAgent, streamReferer, normBlob, paddedBlob, sortOrder
+                ) VALUES (
+                    'ch16', 'src1', 'ref', '', '', '', 'Channel Four', 'Local', 'Local TV', 'visible', '', 'KDFW', 'FOX', 'fox:kdfw', 'fox', 1, 720, 0,
+                    '', 0, '', '', '', '', ' ', 0
+                )
+                """.trimIndent(),
+            )
+        }
+
+        helper.runMigrationsAndValidate(
+            dbName,
+            17,
+            true,
+            DialbirdDatabase.MIGRATION_16_17,
+        ).use { dbV17 ->
+            val indexes = HashSet<String>()
+            dbV17.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'channels' AND sql IS NOT NULL").use { c ->
+                while (c.moveToNext()) indexes.add(c.getString(0))
+            }
+            assertEquals(
+                setOf(
+                    "index_channels_sourceId_visibility_bucket",
+                    "index_channels_canonicalKey",
+                    "index_channels_tvgIdLower",
+                    "index_channels_visibility_sortOrder",
+                ),
+                indexes,
+            )
+            dbV17.query("SELECT callSign, network, secondaryNetworkKey FROM channels WHERE channelId = 'ch16'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("KDFW", c.getString(0))
+                assertEquals("FOX", c.getString(1))
+                assertEquals("fox", c.getString(2))
+            }
+        }
+    }
 }

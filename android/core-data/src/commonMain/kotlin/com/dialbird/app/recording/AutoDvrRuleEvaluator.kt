@@ -161,7 +161,7 @@ object AutoDvrRuleEvaluator {
 
     /**
      * P1-PERF-01: Bounded heap-safe loader shared between MainViewModel and PeriodicSyncWorker.
-     * Avoids `getAllProgramsInWindow` across hundreds of thousands of EPG rows on low-RAM TV sticks.
+     * Avoids reading the whole guide window across hundreds of thousands of EPG rows on low-RAM TV sticks.
      */
     suspend fun loadBoundedProgramsAndWinners(
         db: com.dialbird.app.data.db.DialbirdDatabase,

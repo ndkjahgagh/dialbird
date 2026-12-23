@@ -327,9 +327,10 @@ class CoreDataRemediationJvmTest {
             assertEquals(2, summary.totalVisibleChannels)
 
             // Verify FTS4 index was rebuilt and raw operator syntax does not crash DAOs.
-            assertEquals(1, db.channelDao().searchVisibleFts("espn*").size)
-            assertEquals(0, db.channelDao().searchVisibleFts("AND OR NOT").size)
-            assertEquals(1, db.channelDao().searchVisibleFts("\"espn\" (OR)").size)
+            val visibleIds = db.channelDao().getBySource("src-m3u").map { it.channelId }.toSet()
+            assertEquals(1, db.channelDao().searchAllVisibleFtsIds("espn*", visibleIds).size)
+            assertEquals(0, db.channelDao().searchAllVisibleFtsIds("AND OR NOT", visibleIds).size)
+            assertEquals(1, db.channelDao().searchAllVisibleFtsIds("\"espn\" (OR)", visibleIds).size)
 
             db.epgProgramDao().insertBatch(
                 listOf(
@@ -342,9 +343,11 @@ class CoreDataRemediationJvmTest {
                     ),
                 ),
             )
-            assertEquals(1, db.epgProgramDao().searchUpcomingProgramsFts("monday* AND football*", minEndSec = 500L).size)
-            assertEquals(0, db.epgProgramDao().searchUpcomingProgramsFts("NOT \"(", minEndSec = 500L).size)
-            assertEquals(0, db.epgProgramDao().searchProgramsWithCatchupFts("title:football\"", minEndSec = 500L).size)
+            suspend fun guideHits(query: String) = db.epgProgramDao()
+                .searchWinningProgramsFtsPage(query, "src-m3u", listOf("espn.us"), minEndSec = 500L, afterId = 0L, pageSize = 10).size
+            assertEquals(1, guideHits("monday* AND football*"))
+            assertEquals(0, guideHits("NOT \"("))
+            assertEquals(0, guideHits("title:football\""))
             assertEquals(0, db.epgProgramDao().searchProgramsForAutoDvrFts("NEAR/2 (", windowStartSec = 0L, windowEndSec = 9999L).size)
 
             // Now set a group filter matching 0 channels and verify guardEmptyCatalogOverwrite preserves the 2 channels!

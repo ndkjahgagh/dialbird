@@ -611,8 +611,8 @@ class V340Phase3OfflineDownloadsTest {
             val quotaRes = wifiGuardedMgr.evaluateAndSync(cfg, baseUrl, PlexRouteTier.WAN)
             assertEquals(1, quotaRes.enqueuedCount)
             assertEquals(1, quotaRes.skippedQuota)
-            assertNotNull(db.vodDownloadDao().findByItem("plex_episode", "511", "default"))
-            assertNull(db.vodDownloadDao().findByItem("plex_episode", "512", "default"))
+            assertNotNull(db.vodDownloadDao().findAllByItem("plex_episode", "511", "default").firstOrNull())
+            assertNull(db.vodDownloadDao().findAllByItem("plex_episode", "512", "default").firstOrNull())
 
             // 3. Generous quota: Keep Next 2 Unwatched downloads Ep 3 too, skips watched Ep 1 (510) and Ep 4 (513)
             val fullMgr = PlexSmartDownloadManager(
@@ -624,14 +624,14 @@ class V340Phase3OfflineDownloadsTest {
             )
             val fullRes = fullMgr.evaluateAndSync(cfg, baseUrl, PlexRouteTier.WAN)
             assertEquals(1, fullRes.enqueuedCount)
-            assertNull(db.vodDownloadDao().findByItem("plex_episode", "510", "default"))
-            val ep2 = db.vodDownloadDao().findByItem("plex_episode", "511", "default")
-            val ep3 = db.vodDownloadDao().findByItem("plex_episode", "512", "default")
+            assertNull(db.vodDownloadDao().findAllByItem("plex_episode", "510", "default").firstOrNull())
+            val ep2 = db.vodDownloadDao().findAllByItem("plex_episode", "511", "default").firstOrNull()
+            val ep3 = db.vodDownloadDao().findAllByItem("plex_episode", "512", "default").firstOrNull()
             assertNotNull(ep2)
             assertNotNull(ep3)
             assertEquals(VodDownloadEntity.STATUS_COMPLETED, ep2.status)
             assertEquals(VodDownloadEntity.STATUS_COMPLETED, ep3.status)
-            assertNull(db.vodDownloadDao().findByItem("plex_episode", "513", "default"))
+            assertNull(db.vodDownloadDao().findAllByItem("plex_episode", "513", "default").firstOrNull())
 
             // 4. Outbox-confirmed auto-prune:
             // Ep 2 watched offline with PENDING outbox row -> MUST NOT delete!
@@ -653,7 +653,7 @@ class V340Phase3OfflineDownloadsTest {
             assertNotNull(db.vodDownloadDao().getById(ep2.downloadId))
 
             // Mark outbox row synced -> auto-prune deletes Ep 2 file and DB row cleanly, leaves Ep 3!
-            db.plexOfflineProgressOutboxDao().markSynced("default", "u-admin", "mach-smart", "511", 2_000L)
+            db.plexOfflineProgressOutboxDao().markSyncedIfRevisionMatches("default", "u-admin", "mach-smart", "511", 1_000L, 2_000L)
             assertEquals(1, fullMgr.pruneWatchedAndSynced(profileId = "default", watchedRatingKeys = setOf("511")))
             assertFalse(File(ep2.localPath).exists())
             assertNull(db.vodDownloadDao().getById(ep2.downloadId))
@@ -878,9 +878,9 @@ class V340Phase3OfflineDownloadsTest {
             assertTrue(serverBEpFile.exists())
 
             // Unresolved profile rule ("900") MUST be skipped (never downloaded under u-owner's token!)
-            assertNull(db.vodDownloadDao().findByItem("plex_episode", "910", "prof-missing"))
+            assertNull(db.vodDownloadDao().findAllByItem("plex_episode", "910", "prof-missing").firstOrNull())
             assertTrue(requestedTokens.all { it == "tok-owner" })
-            assertNotNull(db.vodDownloadDao().findByItem("plex_episode", "511", "default"))
+            assertNotNull(db.vodDownloadDao().findAllByItem("plex_episode", "511", "default").firstOrNull())
         } finally {
             db.close()
             dir.deleteRecursively()

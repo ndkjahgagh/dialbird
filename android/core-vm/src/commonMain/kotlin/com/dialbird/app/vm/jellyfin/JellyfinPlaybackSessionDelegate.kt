@@ -1,6 +1,7 @@
 package com.dialbird.app.vm.jellyfin
 
 import com.dialbird.app.ActivePlaybackTarget
+import com.dialbird.app.JellyfinChapterInfo
 import com.dialbird.app.JellyfinSkipSegmentMode
 import com.dialbird.app.JellyfinTrickplayInfo
 import com.dialbird.app.JellyfinTrickplayTileSpec
@@ -38,6 +39,7 @@ internal class JellyfinPlaybackSessionDelegate(
 ) {
     private var jellyfinProgressJob: Job? = null
     private var jellyfinSegmentsJob: Job? = null
+    private var jellyfinSeekMetadataJob: Job? = null
     private val autoSkippedSegmentIds = LinkedHashSet<String>()
     private val segmentSkipLock = SynchronizedObject()
 
@@ -138,9 +140,9 @@ internal class JellyfinPlaybackSessionDelegate(
         val cols = trickplay.tileWidth.coerceAtLeast(1)
         val rows = trickplay.tileHeight.coerceAtLeast(1)
         val perSheet = cols * rows
-        val interval = trickplay.intervalMs.coerceAtLeast(1000L)
+        val interval = trickplay.intervalMs.coerceAtLeast(1L)
         val maxThumbIdx = (trickplay.thumbnailCount - 1).coerceAtLeast(0)
-        val rawThumbIdx = (positionMs.coerceAtLeast(0L) / interval).toInt()
+        val rawThumbIdx = (positionMs.coerceAtLeast(0L) / interval).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         val thumbIdx = if (trickplay.thumbnailCount > 0) rawThumbIdx.coerceIn(0, maxThumbIdx) else rawThumbIdx
         val tileIndex = thumbIdx / perSheet
         val indexInTile = thumbIdx % perSheet
@@ -169,6 +171,11 @@ internal class JellyfinPlaybackSessionDelegate(
         val trickplay = ctx.ui.value.singlePlayer.jellyfinTrickplay ?: return null
         val jfTarget = ctx.playback.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget
         val serverUrl = ctx.ui.value.jellyfin.serverUrl
+        if (jfTarget != null) {
+            // The plan carries the token of the server it came from; never attach it to another item or origin.
+            if (jfTarget.item.id != trickplay.itemId || jfTarget.plan.mediaSourceId != trickplay.mediaSourceId) return null
+            if (!JellyfinClient.isSameOriginUrl(serverUrl, jfTarget.plan.directPlayUrl)) return null
+        }
         val authHeader = jfTarget?.plan?.authHeaderValue.orEmpty()
         val allowLan = jfTarget?.plan?.allowPrivateLan ?: StreamUrlResolver.isPrivateLanHostString(
             serverUrl.toParsedHttpUrlOrNull()?.host.orEmpty(),
@@ -258,9 +265,67 @@ internal class JellyfinPlaybackSessionDelegate(
         }
     }
 
+    /**
+     * Fetches chapters and seek thumbnails beside playback, which is already opening. The result is dropped
+     * unless [target]'s item and media source are still the ones playing in the same Jellyfin session.
+     */
+    fun loadSeekMetadataForPlayback(target: ActivePlaybackTarget.JellyfinItemTarget) {
+        jellyfinSeekMetadataJob?.cancel()
+        jellyfinSeekMetadataJob = null
+        val itemId = target.item.id
+        val mediaSourceId = target.plan.mediaSourceId
+        if (itemId.isBlank() || !ctx.ui.value.jellyfin.isConfigured) return
+        val sessionGen = ctx.jellyfinSessionGen.get()
+        val client = ctx.getOrCreateJellyfinClient()
+        jellyfinSeekMetadataJob = ctx.scope.launch {
+            val metadata = withContext(ctx.ioDispatcher) {
+                val cfg = runCatching { ctx.secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
+                if (!cfg.isConfigured || ctx.jellyfinSessionGen.get() != sessionGen) {
+                    null
+                } else {
+                    runSuspendCatching {
+                        SyncRequests.run {
+                            client.fetchSeekMetadataAsync(cfg, itemId, mediaSourceId, ctx.jellyfinDeviceName())
+                        }
+                    }.getOrNull()
+                }
+            } ?: return@launch
+            val chapters = metadata.chapters.mapIndexed { index, chapter ->
+                JellyfinChapterInfo(index = index, name = chapter.name, startMs = chapter.startMs, imageTag = chapter.imageTag)
+            }
+            val trickplay = metadata.trickplay?.let {
+                JellyfinTrickplayInfo(
+                    itemId = itemId,
+                    mediaSourceId = mediaSourceId,
+                    width = it.width,
+                    height = it.height,
+                    tileWidth = it.tileWidth,
+                    tileHeight = it.tileHeight,
+                    thumbnailCount = it.thumbnailCount,
+                    intervalMs = it.intervalMs,
+                )
+            }
+            withContext(ctx.mainImmediate) {
+                if (ctx.jellyfinSessionGen.get() != sessionGen) return@withContext
+                val playing = ctx.playback.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget ?: return@withContext
+                if (playing.item.id != itemId || playing.plan.mediaSourceId != mediaSourceId) return@withContext
+                ctx.ui.update { cur ->
+                    val player = cur.singlePlayer
+                    if (!player.isSinglePlayerOpen || !player.isJellyfinPlayback || player.activeChannelId != itemId) {
+                        cur
+                    } else {
+                        cur.copy(singlePlayer = player.copy(jellyfinChapters = chapters, jellyfinTrickplay = trickplay))
+                    }
+                }
+            }
+        }
+    }
+
     fun clearMediaSegments() {
         jellyfinSegmentsJob?.cancel()
         jellyfinSegmentsJob = null
+        jellyfinSeekMetadataJob?.cancel()
+        jellyfinSeekMetadataJob = null
         synchronized(segmentSkipLock) {
             autoSkippedSegmentIds.clear()
         }

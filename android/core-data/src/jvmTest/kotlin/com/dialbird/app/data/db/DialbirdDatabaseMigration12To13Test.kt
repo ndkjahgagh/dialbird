@@ -97,7 +97,7 @@ class DialbirdDatabaseMigration12To13Test {
                 db.channelDao().insertStagingBatch(listOf(stagedChannel))
                 assertEquals(1, db.channelDao().countStagingForSource("src1__staging"))
                 assertEquals(0, db.channelDao().countForSource("src1__staging"))
-                assertTrue(db.channelDao().searchVisibleFts("ZebraUniqueStagingChannel", 10).isEmpty())
+                assertTrue(db.channelDao().searchAllVisibleFtsIds("ZebraUniqueStagingChannel", setOf("ch1", "ch2")).isEmpty())
 
                 // Committing promotes from `channels_staging` into live `channels` and populates `channels_fts`.
                 db.runWithDeferredFtsRebuild(deferChannelsFts = true) {
@@ -105,8 +105,8 @@ class DialbirdDatabaseMigration12To13Test {
                 }
                 assertEquals(0, db.channelDao().countStagingForSource("src1__staging"))
                 assertEquals(1, db.channelDao().countForSource("src1"))
-                val ftsChannels = db.channelDao().searchVisibleFts("ZebraUniqueStagingChannel", 10)
-                assertEquals(listOf("ch2"), ftsChannels.map { it.channelId })
+                val ftsChannels = db.channelDao().searchAllVisibleFtsIds("ZebraUniqueStagingChannel", setOf("ch1", "ch2"))
+                assertEquals(setOf("ch2"), ftsChannels)
 
                 // Staging EPG into `epg_programs_staging` must NOT pollute `epg_programs` or `epg_programs_fts`.
                 val stagedEpg1 = EpgProgramEntity(
@@ -167,7 +167,7 @@ class DialbirdDatabaseMigration12To13Test {
                 }
                 assertEquals(2, committedCount)
                 assertEquals(0, db.epgProgramDao().countStagingForSource("src1__staging"))
-                val livePrograms = db.epgProgramDao().getProgramsForSourceChannelInWindow("src1", "nba.us", 0L, 5000L)
+                val livePrograms = db.epgProgramDao().getOverlappingForChannel("src1", "nba.us", 0L, 5000L).sortedBy { it.startEpochSec }
                 assertEquals(listOf("QuantumUniqueStagedMatch", "LowerPriorityGapFiller"), livePrograms.map { it.title })
 
                 val ftsPrograms = db.epgProgramDao().searchWinningProgramsFtsPage(

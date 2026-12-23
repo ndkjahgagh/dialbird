@@ -10,6 +10,7 @@ import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.TvgSourcePair
+import com.dialbird.app.data.db.storedProgramsInWindow
 import com.dialbird.app.sports.GuideSummaryCache
 import java.net.InetAddress
 import java.time.Instant
@@ -83,7 +84,7 @@ class StalkerChannelImportTest {
     private suspend fun titles(db: DialbirdDatabase): Map<String, List<String>> =
         GuideSummaryCache.resolveProgramsByChannel(
             channels = db.channelDao().getBySource(portal.id) + db.channelDao().getBySource(other.id),
-            programs = db.epgProgramDao().getAllProgramsInWindow(now - 1, now + 7_200),
+            programs = db.storedProgramsInWindow(now - 1, now + 7_200),
             channelPrefs = emptyMap(),
             sourcesById = listOf(portal, other).associateBy { it.id },
         ).mapValues { (_, rows) -> rows.map { it.title } }

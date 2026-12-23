@@ -9,6 +9,7 @@ import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.jellyfin.JellyfinClient
+import com.dialbird.app.jellyfin.JellyfinDiscoveredServer
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
 import com.dialbird.app.jellyfin.JellyfinPlayMethod
@@ -78,6 +79,7 @@ class JellyfinController(
     private val ioDispatcher: CoroutineDispatcher = vmIoDispatcher,
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val prefs: PreferencesStore? = null,
+    private val serverDiscovery: suspend () -> List<JellyfinDiscoveredServer> = { JellyfinClient.discoverServersAsync() },
 ) : DomainController(parent) {
 
     private val ctx = JellyfinControllerContext(
@@ -94,6 +96,7 @@ class JellyfinController(
         ioDispatcher = ioDispatcher,
         mainImmediate = mainImmediate,
         prefs = prefs,
+        serverDiscovery = serverDiscovery,
     )
 
     private val libraryDelegate = JellyfinLibraryDelegate(ctx)
@@ -253,6 +256,9 @@ class JellyfinController(
 
     // ---- Auth & Config ----
 
+    /** Unauthenticated LAN replies for the sign-in form to offer; see [JellyfinAuthDelegate.discoverServers]. */
+    suspend fun discoverServers(): List<JellyfinDiscoveredServer> = authDelegate.discoverServers()
+
     fun startJellyfinQuickConnect(rawServerUrl: String) =
         authDelegate.startJellyfinQuickConnect(rawServerUrl)
 
@@ -270,6 +276,9 @@ class JellyfinController(
 
     fun loadMediaSegmentsForPlayback(itemId: String) =
         playbackDelegate.loadMediaSegmentsForPlayback(itemId)
+
+    fun loadSeekMetadataForPlayback(target: ActivePlaybackTarget.JellyfinItemTarget) =
+        playbackDelegate.loadSeekMetadataForPlayback(target)
 
     fun clearMediaSegments() = playbackDelegate.clearMediaSegments()
 

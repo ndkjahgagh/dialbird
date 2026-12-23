@@ -57,6 +57,8 @@ class AndroidSourceSyncPlatform(private val app: Application) : SourceSyncPlatfo
 }
 
 class SharedPrefsSyncPrefs(private val prefs: SharedPreferences) : SyncPrefs {
+    override fun getString(key: String): String? = prefs.getString(key, null)
+
     override fun remove(key: String) {
         prefs.edit { this.remove(key) }
     }

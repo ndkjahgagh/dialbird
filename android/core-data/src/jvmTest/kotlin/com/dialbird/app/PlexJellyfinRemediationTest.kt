@@ -1092,7 +1092,7 @@ class PlexJellyfinRemediationTest {
                 PlexOfflineOutboxSyncer.flushPending(db, client, cfg, baseUrl, "Test", { 10_000L })
             }
 
-            val remaining = dao.getPendingForServerMachine("srv-1")
+            val remaining = dao.getPending().filter { it.serverMachineId == "srv-1" }
             assertEquals(listOf("500-item"), remaining.map { it.ratingKey })
             assertEquals(0, remaining.single().retryCount)
             assertTrue(timelineKeys.isEmpty())
@@ -1106,13 +1106,13 @@ class PlexJellyfinRemediationTest {
             repeat(12) {
                 PlexOfflineOutboxSyncer.flushPending(db, offlinePlexClient, cfg, baseUrl, "Test", { 20_000L })
             }
-            val afterOffline = dao.getPendingForServerMachine("srv-1")
+            val afterOffline = dao.getPending().filter { it.serverMachineId == "srv-1" }
             assertEquals(listOf("500-item"), afterOffline.map { it.ratingKey })
             assertEquals(0, afterOffline.single().retryCount)
 
             // H07: Strictly newer revision via upsertIfNewer resets retryCount to 0.
             dao.recordAttemptFailureIfRevisionMatches("default", "u1", "srv-1", "500-item", 3_000L, "err")
-            assertEquals(1, dao.getPendingForServerMachine("srv-1").single().retryCount)
+            assertEquals(1, dao.getPending().filter { it.serverMachineId == "srv-1" }.single().retryCount)
             dao.upsertIfNewer(
                 PlexOfflineProgressOutboxEntity(
                     profileId = "default", plexUserUuid = "u1", serverMachineId = "srv-1",
@@ -1120,7 +1120,7 @@ class PlexJellyfinRemediationTest {
                     markedWatched = false, updatedAtEpochMs = 5_000L,
                 ),
             )
-            assertEquals(0, dao.getPendingForServerMachine("srv-1").single().retryCount)
+            assertEquals(0, dao.getPending().filter { it.serverMachineId == "srv-1" }.single().retryCount)
         } finally {
             db.close()
             dir.deleteRecursively()
@@ -1205,7 +1205,7 @@ class PlexJellyfinRemediationTest {
             val abandonedRow = assertNotNull(dao.getByKey("default", "u1", "srv-1", "aged-500"))
             assertNull(abandonedRow.syncedAtEpochMs)
             assertEquals("abandoned", abandonedRow.lastError)
-            assertTrue(dao.getPendingForServerMachine("srv-1").isEmpty())
+            assertTrue(dao.getPending().filter { it.serverMachineId == "srv-1" }.isEmpty())
 
             // Re-queuing after abandonment must NOT carry over sticky markedWatched from the abandoned row (Daos.kt:2288)
             assertTrue(

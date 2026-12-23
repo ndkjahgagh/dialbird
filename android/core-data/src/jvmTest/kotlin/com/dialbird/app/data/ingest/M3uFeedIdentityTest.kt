@@ -296,7 +296,7 @@ class M3uFeedIdentityTest {
                 assertEquals(feed("a").streamRef, cipher.open(original.streamRef, allowLegacyPlaintext = false))
                 assertEquals("News.1", original.tvgId)
                 assertEquals("Local", original.rawGroup)
-                val guide = db.epgProgramDao().getProgramsForTvgInWindow(original.tvgIdLower, start, start + 3600)
+                val guide = db.epgProgramDao().getProgramsForTvgsInWindow(listOf(original.tvgIdLower), start, start + 3600)
                 assertEquals("Headlines", guide.single().title)
             }
         } finally {

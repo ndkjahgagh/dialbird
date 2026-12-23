@@ -13,6 +13,7 @@ import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.jellyfin.JellyfinClient
+import com.dialbird.app.jellyfin.JellyfinDiscoveredServer
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinLibraryView
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
@@ -166,6 +167,7 @@ class JellyfinControllerTest {
         initial: MainUiState = MainUiState(),
         secrets: FakeSecrets = FakeSecrets(),
         prefs: PreferencesStore? = null,
+        serverDiscovery: suspend () -> List<JellyfinDiscoveredServer> = { emptyList() },
     ): Env {
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
         val ui = FakeUi(initial); val host = FakeHost(); val playback = FakePlayback(); val platform = FakePlatform()
@@ -186,6 +188,7 @@ class JellyfinControllerTest {
             ioDispatcher = dispatcher,
             mainImmediate = dispatcher,
             prefs = prefs,
+            serverDiscovery = serverDiscovery,
         )
         return Env(c, ui, host, playback, platform, secrets, toasts) { created }
     }
@@ -268,6 +271,42 @@ class JellyfinControllerTest {
         assertNull(e.c.client)
         e.c.getOrCreateJellyfinClient()
         assertEquals(2, e.clientsCreated())
+    }
+
+    private val denServer = JellyfinDiscoveredServer("http://192.168.1.20:8096", "srv", "Den", "192.168.1.20")
+
+    @Test fun discoverServers_listsEachAddressOnceWithoutContactingOrSavingAnything() = runTest(dispatcher) {
+        val e = env(serverDiscovery = { listOf(denServer, denServer.copy(name = "Copycat")) })
+        val before = e.ui.value
+        assertEquals(listOf(denServer), e.c.discoverServers())
+        assertEquals(0, e.clientsCreated())
+        assertEquals(0, e.secrets.writes)
+        assertSame(before, e.ui.value)
+    }
+
+    @Test fun discoverServers_failedScanFindsNothingButCancellationPropagates() = runTest(dispatcher) {
+        assertTrue(env(serverDiscovery = { error("no network") }).c.discoverServers().isEmpty())
+        val cancelled = env(serverDiscovery = { throw kotlinx.coroutines.CancellationException("closed") })
+        try {
+            cancelled.c.discoverServers()
+            fail("expected cancellation")
+        } catch (err: kotlinx.coroutines.CancellationException) {
+            assertEquals("closed", err.message)
+        }
+    }
+
+    @Test fun discoverServers_isRefusedWhileRestrictedAndWhenRestrictedMidScan() = runTest(dispatcher) {
+        var scans = 0
+        val locked = env(MainUiState(parent = lockedReplays), serverDiscovery = { scans++; listOf(denServer) })
+        assertTrue(locked.c.discoverServers().isEmpty())
+        assertEquals(0, scans)
+
+        lateinit var relocked: Env
+        relocked = env(serverDiscovery = {
+            relocked.ui.update { it.copy(parent = lockedReplays) }
+            listOf(denServer)
+        })
+        assertTrue(relocked.c.discoverServers().isEmpty())
     }
 
     @Test fun cancelQuickConnect_resetsStateAndBumpsAttemptGen() = runTest(dispatcher) {

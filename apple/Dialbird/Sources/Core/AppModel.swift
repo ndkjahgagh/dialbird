@@ -322,8 +322,12 @@ final class AppModel {
             else if path.usesInterfaceType(.cellular) { iface = "cell" }
             else { iface = "other" }
             let signature = "\(path.status)|\(iface)|\(path.isExpensive)|\(path.isConstrained)"
+            // A path that still needs connecting, such as an on-demand VPN, can come up when it is used.
+            let online = path.status != .unsatisfied
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // Not debounced: playback must know about an outage before its own error arrives.
+                self.container.setNetworkOnline(online: online)
                 let previous = self.lastNetworkPathSignature
                 self.lastNetworkPathSignature = signature
                 // Skip the initial path callback on startup so cold-start racing is undisturbed.
@@ -753,6 +757,15 @@ final class AppModel {
 
     func searchPlex(_ query: String) {
         store.searchPlex(query: query)
+    }
+
+    /// Remembers the version that starts with `partId` for this session. False when the title may not be opened.
+    func selectPlexVersion(item: PlexMediaItem, partId: Int64) -> Bool {
+        store.plexController.selectPlaybackPart(item: item, partId: partId)
+    }
+
+    func selectedPlexPartId(ratingKey: String) -> Int64? {
+        store.plexController.selectedPartIdFor(ratingKey: ratingKey)?.int64Value
     }
 
     @discardableResult

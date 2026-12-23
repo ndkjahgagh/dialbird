@@ -572,12 +572,15 @@ class DesktopTrayManager(
     @Volatile private var popOutMvItem: MenuItem? = null
     @Volatile private var dvrStatusItem: MenuItem? = null
     @Volatile private var copySecretItemRef: MenuItem? = null
+    @Volatile private var resetPairingItemRef: MenuItem? = null
     @Volatile private var popupRef: PopupMenu? = null
 
     /** LAN DVR pairing is only served while the DVR module is enabled AND parental/Kids restrictions allow it. */
     @Volatile private var copySecretVisible: Boolean = true
     @Volatile private var canCopyPairingSecretProvider: () -> Boolean = { true }
     @Volatile private var copyPairingSecretActionRef: (() -> Unit)? = null
+    @Volatile private var canResetPairingProvider: () -> Boolean = { true }
+    @Volatile private var resetPairingActionRef: (() -> Unit)? = null
     @Volatile private var closeToTrayCheckbox: CheckboxMenuItem? = null
     @Volatile private var minimizeToTrayCheckbox: CheckboxMenuItem? = null
     @Volatile private var nativeHdrCheckbox: CheckboxMenuItem? = null
@@ -650,10 +653,14 @@ class DesktopTrayManager(
         initialLanguageTag: String = Locale.getDefault().toLanguageTag(),
         copyPairingSecretVisible: Boolean = true,
         canCopyPairingSecret: () -> Boolean = { true },
+        onResetPairing: (() -> Unit)? = null,
+        canResetPairing: () -> Boolean = { true },
     ): Boolean {
         copySecretVisible = copyPairingSecretVisible
         canCopyPairingSecretProvider = canCopyPairingSecret
         copyPairingSecretActionRef = onCopyPairingSecret
+        canResetPairingProvider = canResetPairing
+        resetPairingActionRef = onResetPairing
         if (!isTraySupportedProvider()) {
             trayInstalled.set(false)
             return false
@@ -686,6 +693,15 @@ class DesktopTrayManager(
                     }
                 }
             }
+            val resetPairingItem = onResetPairing?.let { resetAction ->
+                MenuItem(strings.resetPairing).apply {
+                    addActionListener {
+                        if (canExecuteResetPairing()) {
+                            resetAction()
+                        }
+                    }
+                }
+            }
             val closeTrayItem = CheckboxMenuItem(strings.closeToTray, isCloseToTrayEnabled()).apply {
                 addItemListener { setCloseToTrayEnabled(state) }
             }
@@ -713,6 +729,9 @@ class DesktopTrayManager(
             if (copySecretItem != null && canExecuteCopyPairingSecret()) {
                 popup.add(copySecretItem)
             }
+            if (resetPairingItem != null && canExecuteResetPairing()) {
+                popup.add(resetPairingItem)
+            }
             popup.add(closeTrayItem)
             popup.add(minimizeTrayItem)
             if (nativeHdrItem != null) {
@@ -735,6 +754,7 @@ class DesktopTrayManager(
             popOutMvItem = popMvItem
             dvrStatusItem = dvrStatus
             copySecretItemRef = copySecretItem
+            resetPairingItemRef = resetPairingItem
             popupRef = popup
             closeToTrayCheckbox = closeTrayItem
             minimizeToTrayCheckbox = minimizeTrayItem
@@ -804,6 +824,7 @@ class DesktopTrayManager(
         val dvrLabel = resolveDvrStatusLabel(strings, hasDvrSummary, lastActiveDvr, lastScheduledDvr)
         dvrStatusItem?.label = dvrLabel
         copySecretItemRef?.label = strings.copyPairingSecret
+        resetPairingItemRef?.label = strings.resetPairing
         closeToTrayCheckbox?.label = strings.closeToTray
         minimizeToTrayCheckbox?.label = strings.minimizeToTray
         nativeHdrCheckbox?.label = strings.nativeHdrSurface
@@ -844,6 +865,18 @@ class DesktopTrayManager(
         return true
     }
 
+    /** Resetting stays offered when the secret cannot be read, but follows the same DVR and parental/Kids gate. */
+    internal fun canExecuteResetPairing(): Boolean =
+        copySecretVisible && resetPairingActionRef != null &&
+            runCatching { canResetPairingProvider() }.getOrDefault(false)
+
+    internal fun triggerResetPairingForTest(): Boolean {
+        if (!canExecuteResetPairing()) return false
+        val action = resetPairingActionRef ?: return false
+        action()
+        return true
+    }
+
     /** Whether "Copy LAN DVR Pairing Secret" is offered; follows DVR module AND parental/Kids lock state. */
     val isCopyPairingSecretVisible: Boolean
         get() = canExecuteCopyPairingSecret()
@@ -861,11 +894,18 @@ class DesktopTrayManager(
 
     private fun syncCopySecretItemOnEdt() {
         val popup = popupRef ?: return
-        val item = copySecretItemRef ?: return
-        val present = (0 until popup.itemCount).any { popup.getItem(it) === item }
-        val shouldShow = canExecuteCopyPairingSecret()
+        copySecretItemRef?.let { syncPairingItemOnEdt(popup, it, canExecuteCopyPairingSecret(), listOf(dvrStatusItem)) }
+        resetPairingItemRef?.let {
+            syncPairingItemOnEdt(popup, it, canExecuteResetPairing(), listOf(copySecretItemRef, dvrStatusItem))
+        }
+    }
+
+    /** Shows or hides [item], inserting it below the first of [anchors] that is currently in [popup]. */
+    private fun syncPairingItemOnEdt(popup: PopupMenu, item: MenuItem, shouldShow: Boolean, anchors: List<MenuItem?>) {
+        fun indexOf(target: MenuItem?): Int? = (0 until popup.itemCount).firstOrNull { popup.getItem(it) === target }
+        val present = indexOf(item) != null
         if (shouldShow && !present) {
-            val anchor = (0 until popup.itemCount).firstOrNull { popup.getItem(it) === dvrStatusItem }
+            val anchor = anchors.firstNotNullOfOrNull { indexOf(it) }
             if (anchor != null) popup.insert(item, anchor + 1) else popup.add(item)
         } else if (!shouldShow && present) {
             popup.remove(item)
@@ -896,11 +936,13 @@ class DesktopTrayManager(
         pendingNotificationAction = null
         pendingNotificationAtMs = 0L
         copyPairingSecretActionRef = null
+        resetPairingActionRef = null
         openItemRef = null
         playPauseItem = null
         popOutMvItem = null
         dvrStatusItem = null
         copySecretItemRef = null
+        resetPairingItemRef = null
         popupRef = null
         closeToTrayCheckbox = null
         minimizeToTrayCheckbox = null
@@ -1000,6 +1042,7 @@ internal data class DesktopTrayAndDialogStrings(
     val dvrScheduledFmt: (Int) -> String,
     val trayDvrTooltipFmt: (String) -> String,
     val copyPairingSecret: String,
+    val resetPairing: String,
     val closeToTray: String,
     val minimizeToTray: String,
     val nativeHdrSurface: String,
@@ -1022,6 +1065,7 @@ internal data class DesktopTrayAndDialogStrings(
                     dvrScheduledFmt = { s -> "DVR: $s programada(s)" },
                     trayDvrTooltipFmt = { lbl -> "Dialbird — $lbl" },
                     copyPairingSecret = "Copiar clave de vinculación DVR LAN",
+                    resetPairing = "Restablecer vinculación DVR LAN…",
                     closeToTray = "Cerrar a la bandeja",
                     minimizeToTray = "Minimizar a la bandeja",
                     nativeHdrSurface = "Superficie HDR nativa (Windows GPU-Next)",
@@ -1040,6 +1084,7 @@ internal data class DesktopTrayAndDialogStrings(
                     dvrScheduledFmt = { s -> "DVR : $s programmé(s)" },
                     trayDvrTooltipFmt = { lbl -> "Dialbird — $lbl" },
                     copyPairingSecret = "Copier la clé d'appairage DVR LAN",
+                    resetPairing = "Réinitialiser l'appairage DVR LAN…",
                     closeToTray = "Fermer dans la barre d'état",
                     minimizeToTray = "Réduire dans la barre d'état",
                     nativeHdrSurface = "Surface HDR native (Windows GPU-Next)",
@@ -1058,6 +1103,7 @@ internal data class DesktopTrayAndDialogStrings(
                     dvrScheduledFmt = { s -> "DVR: $s agendada(s)" },
                     trayDvrTooltipFmt = { lbl -> "Dialbird — $lbl" },
                     copyPairingSecret = "Copiar chave de pareamento DVR LAN",
+                    resetPairing = "Redefinir pareamento DVR LAN…",
                     closeToTray = "Fechar para a bandeja",
                     minimizeToTray = "Minimizar para a bandeja",
                     nativeHdrSurface = "Superfície HDR nativa (Windows GPU-Next)",
@@ -1076,6 +1122,7 @@ internal data class DesktopTrayAndDialogStrings(
                     dvrScheduledFmt = { s -> "DVR：已计划 $s 个" },
                     trayDvrTooltipFmt = { lbl -> "Dialbird — $lbl" },
                     copyPairingSecret = "复制局域网 DVR 配对密钥",
+                    resetPairing = "重置局域网 DVR 配对…",
                     closeToTray = "关闭到托盘",
                     minimizeToTray = "最小化到托盘",
                     nativeHdrSurface = "原生 HDR 渲染表面 (Windows GPU-Next)",
@@ -1094,6 +1141,7 @@ internal data class DesktopTrayAndDialogStrings(
                     dvrScheduledFmt = { s -> "DVR: $s शेड्यूल" },
                     trayDvrTooltipFmt = { lbl -> "Dialbird — $lbl" },
                     copyPairingSecret = "LAN DVR पेयरिंग सीक्रेट कॉपी करें",
+                    resetPairing = "LAN DVR पेयरिंग रीसेट करें…",
                     closeToTray = "ट्रे में बंद करें",
                     minimizeToTray = "ट्रे में छोटा करें",
                     nativeHdrSurface = "नेटिव HDR सरफ़ेस (Windows GPU-Next)",
@@ -1112,6 +1160,7 @@ internal data class DesktopTrayAndDialogStrings(
                     dvrScheduledFmt = { s -> "التسجيل: $s مجدول" },
                     trayDvrTooltipFmt = { lbl -> "Dialbird — $lbl" },
                     copyPairingSecret = "نسخ رمز إقران مسجل الشبكة المحلية",
+                    resetPairing = "إعادة تعيين إقران مسجل الشبكة المحلية…",
                     closeToTray = "الإغلاق إلى شريط النظام",
                     minimizeToTray = "التصغير إلى شريط النظام",
                     nativeHdrSurface = "سطح HDR الأصلي (Windows GPU-Next)",
@@ -1130,6 +1179,7 @@ internal data class DesktopTrayAndDialogStrings(
                     dvrScheduledFmt = { s -> "DVR: $s scheduled" },
                     trayDvrTooltipFmt = { lbl -> "Dialbird — $lbl" },
                     copyPairingSecret = "Copy LAN DVR Pairing Secret",
+                    resetPairing = "Reset LAN DVR Pairing…",
                     closeToTray = "Close to Tray",
                     minimizeToTray = "Minimize to Tray",
                     nativeHdrSurface = "Native HDR Surface (Windows GPU-Next)",

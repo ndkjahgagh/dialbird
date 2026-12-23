@@ -158,6 +158,7 @@ class V343DesktopIdleRelockAndRpmTest {
         // VP1-DSK-16: heavyweight wid detaches when modal dialogs or volume OSD are visible.
         assertFalse(DesktopMainWindowPolicies.shouldSuppressNativeWidForOverlay(playingState, volumeOsdPercent = null))
         assertTrue(DesktopMainWindowPolicies.shouldSuppressNativeWidForOverlay(playingState, volumeOsdPercent = 65))
+        assertTrue(DesktopMainWindowPolicies.shouldSuppressNativeWidForOverlay(playingState, volumeOsdPercent = null, pairingResetOpen = true))
         assertTrue(DesktopMainWindowPolicies.shouldSuppressNativeWidForOverlay(playingState.copy(showProfilePicker = true), volumeOsdPercent = null))
         assertTrue(DesktopMainWindowPolicies.shouldSuppressNativeWidForOverlay(playingState.copy(activeSection = NavSection.SETTINGS), volumeOsdPercent = null))
     }

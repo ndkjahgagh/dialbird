@@ -2,14 +2,12 @@ package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.platformElapsedRealtimeMs
-import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.memScoped
-import kotlinx.cinterop.pointed
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.sizeOf
@@ -19,9 +17,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import platform.darwin.freeifaddrs
-import platform.darwin.getifaddrs
-import platform.darwin.ifaddrs
 import platform.posix.AF_INET
 import platform.posix.EINTR
 import platform.posix.POLLIN
@@ -46,54 +41,6 @@ import platform.posix.socklen_tVar
 actual open class HdHomeRunClientBase actual constructor()
 
 private const val MAX_HDHR_DISCOVERED_RESPONDERS = 64
-private const val DARWIN_IFF_UP = 0x1u
-private const val DARWIN_IFF_BROADCAST = 0x2u
-private const val DARWIN_IFF_LOOPBACK = 0x8u
-
-@OptIn(ExperimentalForeignApi::class)
-private fun collectLanIpv4BroadcastTargets(): List<ByteArray> = memScoped {
-    val out = ArrayList<ByteArray>(4)
-    val seen = HashSet<String>()
-    fun addTarget(bytes: ByteArray) {
-        if (bytes.size != 4) return
-        val key = "${bytes[0].toInt() and 0xFF}.${bytes[1].toInt() and 0xFF}.${bytes[2].toInt() and 0xFF}.${bytes[3].toInt() and 0xFF}"
-        if (seen.add(key)) out.add(bytes)
-    }
-    val headPtr = alloc<CPointerVar<ifaddrs>>()
-    if (getifaddrs(headPtr.ptr) == 0 && headPtr.value != null) {
-        try {
-            var cur = headPtr.value
-            while (cur != null) {
-                val ifa = cur.pointed
-                val flags = ifa.ifa_flags
-                val isUpBroadcast = (flags and DARWIN_IFF_UP) != 0u &&
-                    (flags and DARWIN_IFF_BROADCAST) != 0u &&
-                    (flags and DARWIN_IFF_LOOPBACK) == 0u
-                val addr = ifa.ifa_addr
-                val bcast = ifa.ifa_dstaddr
-                if (isUpBroadcast && addr != null && bcast != null &&
-                    addr.pointed.sa_family.toInt() == AF_INET &&
-                    bcast.pointed.sa_family.toInt() == AF_INET
-                ) {
-                    val ifaceIp = ByteArray(4)
-                    val ifaceSin = addr.reinterpret<sockaddr_in>().pointed
-                    ifaceIp.usePinned { p -> memcpy(p.addressOf(0), ifaceSin.sin_addr.ptr, 4.convert<size_t>()) }
-                    if (DialbirdIpUtils.isAllowedLanAddressBytes(ifaceIp)) {
-                        val bcastIp = ByteArray(4)
-                        val bcastSin = bcast.reinterpret<sockaddr_in>().pointed
-                        bcastIp.usePinned { p -> memcpy(p.addressOf(0), bcastSin.sin_addr.ptr, 4.convert<size_t>()) }
-                        addTarget(bcastIp)
-                    }
-                }
-                cur = ifa.ifa_next
-            }
-        } finally {
-            freeifaddrs(headPtr.value)
-        }
-    }
-    addTarget(byteArrayOf(255.toByte(), 255.toByte(), 255.toByte(), 255.toByte()))
-    out
-}
 
 @OptIn(ExperimentalForeignApi::class)
 internal actual suspend fun platformDiscoverHdHomeRunIps(
@@ -115,7 +62,7 @@ internal actual suspend fun platformDiscoverHdHomeRunIps(
                 // Apple arm64 / x86_64 targets are little-endian; swap to network byte order (big-endian).
                 sin_port = (((port and 0xFF) shl 8) or ((port ushr 8) and 0xFF)).toUShort()
             }
-            val targets = collectLanIpv4BroadcastTargets()
+            val targets = lanIpv4BroadcastTargets()
             fun sendQueries() {
                 for (bcastBytes in targets) {
                     bcastBytes.usePinned { pinned ->

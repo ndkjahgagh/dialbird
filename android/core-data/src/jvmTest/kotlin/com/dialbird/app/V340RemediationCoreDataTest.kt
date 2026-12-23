@@ -1756,7 +1756,6 @@ class V340RemediationCoreDataTest {
             override suspend fun getByKey(cacheKey: String) = memCache[cacheKey]
             override suspend fun upsert(entity: VodMetadataCacheEntity) { memCache[entity.cacheKey] = entity }
             override suspend fun pruneOlderThan(cutoffSec: Long) { memCache.entries.removeAll { it.value.fetchedAtEpochSec < cutoffSec } }
-            override suspend fun deleteAll() { memCache.clear() }
         }
         val enricher = VodMetadataEnricher(
             cacheDao = cacheDao,
@@ -1860,8 +1859,8 @@ class V340RemediationCoreDataTest {
                 recent.upsertAll(ids.map { RecentChannelEntity(channelId = it, lastWatchedEpochSec = 1L, profileId = pid) })
             }
             assertEquals(2100, recent.getByChannelIdsAllProfiles(ids + ids).size)
-            fav.deleteByIds(ids, "a")
-            recent.deleteByIds(ids, "a")
+            fav.deleteAll("a")
+            recent.clearAll("a")
             assertTrue(fav.getAll("a").isEmpty())
             assertTrue(recent.getRecents(1100, "a").isEmpty())
             assertEquals(1050, fav.getAll("b").size)
@@ -2084,9 +2083,6 @@ private class V340FakeVodDownloadDao : VodDownloadDao {
     override fun observeForProfile(profileId: String) =
         kotlinx.coroutines.flow.flowOf(synchronized(lock) { map.values.filter { it.profileId == profileId } })
 
-    override fun observeAll() =
-        kotlinx.coroutines.flow.flowOf(synchronized(lock) { map.values.toList() })
-
     override suspend fun getForProfile(profileId: String): List<VodDownloadEntity> =
         synchronized(lock) { map.values.filter { it.profileId == profileId } }
 
@@ -2095,9 +2091,6 @@ private class V340FakeVodDownloadDao : VodDownloadDao {
 
     override suspend fun getById(downloadId: String): VodDownloadEntity? =
         synchronized(lock) { map[downloadId] }
-
-    override suspend fun findByItem(itemKind: String, itemId: String, profileId: String): VodDownloadEntity? =
-        synchronized(lock) { map.values.firstOrNull { it.profileId == profileId && it.itemKind == itemKind && it.itemId == itemId } }
 
     override suspend fun findDownloadIdIgnoringCase(downloadId: String): VodDownloadEntity? =
         getAll().firstOrNull { it.downloadId.equals(downloadId, ignoreCase = true) }

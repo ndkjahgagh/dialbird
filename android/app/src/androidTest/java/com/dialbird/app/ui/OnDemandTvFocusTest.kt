@@ -1015,7 +1015,7 @@ class OnDemandTvFocusTest {
                 db.playlistSourceDao().upsert(source)
                 db.channelDao().insertBatch(listOf(catchupCh, liveOnlyCh))
                 db.epgProgramDao().insertBatch(listOf(pastProgram))
-                db.epgProgramDao().getProgramsForTvgInWindow(catchupCh.tvgIdLower, pastStart, pastEnd).single()
+                db.epgProgramDao().getProgramsForTvgsInWindow(listOf(catchupCh.tvgIdLower), pastStart, pastEnd).single()
             }
             val vm = mountTvRoot(initialSection = NavSection.TV_GUIDE)
             compose.waitUntil(timeoutMillis = 5_000L) { vm.uiState.value.hasLoadedCatalog }

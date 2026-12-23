@@ -239,9 +239,9 @@ class Wave4BPlexControllerTest {
 
             // 1. Android: select non-primary multi-version Part 202 + audio 22 + sub 23
             platformLabel = "Android"
+            assertTrue(controller.selectPlaybackPart(multiItem, 202L))
             assertTrue(
-                controller.selectPlaybackPartAndPersist(
-                    ratingKey = "888",
+                controller.persistSelectedPartStreams(
                     partId = 202L,
                     audioStreamId = 22L,
                     subtitleStreamId = 23L,
@@ -261,12 +261,13 @@ class Wave4BPlexControllerTest {
             assertEquals(22L, plan1.selectedAudioStreamId)
             assertEquals(23L, plan1.selectedSubtitleStreamId)
             assertEquals(202L, plannedItem.primaryPart?.id)
-            assertEquals(202L, controller.activeSelectedPartId())
+            assertEquals(202L, plan1.activePartId)
 
-            // 2. Desktop ("Windows"): persistActivePartStreams updates subtitles on tracked multi-version part 202
+            // 2. Desktop ("Windows"): subtitles are updated on the tracked multi-version part 202
             platformLabel = "Windows"
             recorded.clear()
-            assertTrue(controller.persistActivePartStreams(ratingKey = "888", subtitleStreamId = 0L))
+            val trackedPart = checkNotNull(controller.selectedPartIdFor("888"))
+            assertTrue(controller.persistSelectedPartStreams(partId = trackedPart, subtitleStreamId = 0L))
             val desktopPut = recorded.last { it.first == "PUT" }
             assertTrue("/library/parts/202?" in desktopPut.second)
             assertTrue("subtitleStreamID=0" in desktopPut.second)
@@ -291,9 +292,19 @@ class Wave4BPlexControllerTest {
             assertTrue(offPlan.clientSubtitlesDisabled)
             assertEquals(21L, offPlan.selectedAudioStreamId)
             controller.rememberLocalTrackChoice(202L, subtitles = false, streamId = null)
-            assertEquals(null, controller.selectedAudioStreamIdFor(202L))
-            assertEquals(0L, controller.selectedSubtitleStreamIdFor(202L))
-            assertEquals(null, controller.selectedSubtitleStreamIdFor(101L))
+            val (_, clearedPlan) = controller.planPlayback(multiItem, part = null)
+            assertEquals(null, clearedPlan.selectedAudioStreamId)
+            assertEquals(0L, clearedPlan.selectedSubtitleStreamId)
+
+            // The other version keeps its own tracks, and a part that starts no version is refused.
+            assertTrue(controller.selectPlaybackPart(multiItem, 101L))
+            val (firstItem, firstPlan) = controller.planPlayback(multiItem, part = multiItem.primaryPart)
+            assertEquals(101L, firstPlan.activePartId)
+            assertEquals(101L, firstItem.primaryPart?.id)
+            assertEquals(null, firstPlan.selectedSubtitleStreamId)
+            assertFalse(controller.selectPlaybackPart(multiItem, 999L))
+            assertFalse(controller.selectPlaybackPart(multiItem.copy(media = multiItem.media.take(1)), 101L))
+            assertEquals(101L, controller.selectedPartIdFor("888"))
             assertFalse(recorded.any { it.first == "PUT" })
         } finally {
             withContext(NonCancellable) {
@@ -371,8 +382,8 @@ class Wave4BPlexControllerTest {
             assertEquals(1, flushed)
             assertTrue(recorded.any { "/:/timeline" in it.second && "ratingKey=333" in it.second && "time=20000" in it.second })
             assertTrue(recorded.none { "ratingKey=999" in it.second })
-            assertEquals(1, dao.getPendingForServerMachine("srv-A").size)
-            assertTrue(dao.getPendingForServerMachine("srv-B").isEmpty())
+            assertEquals(1, dao.getPending().filter { it.serverMachineId == "srv-A" }.size)
+            assertTrue(dao.getPending().filter { it.serverMachineId == "srv-B" }.isEmpty())
 
             // Mismatched config.serverMachineId vs active endpoint machineIdentifier blocks flush safely
             secrets.setPlexConfig(secrets.getPlexConfig().copy(serverMachineId = "srv-A"))
@@ -391,7 +402,7 @@ class Wave4BPlexControllerTest {
             recorded.clear()
             assertEquals(0, controller.flushOfflineProgressOutbox())
             assertTrue(recorded.none { "/:/timeline" in it.second })
-            assertFalse(dao.getPendingForServerMachine("srv-A").isEmpty())
+            assertFalse(dao.getPending().filter { it.serverMachineId == "srv-A" }.isEmpty())
         } finally {
             withContext(NonCancellable) {
                 controller.shutdownForModuleDisabled()

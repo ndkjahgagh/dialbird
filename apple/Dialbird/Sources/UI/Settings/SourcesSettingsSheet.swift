@@ -69,6 +69,10 @@ struct SourcesManagerSheet: View {
     @State private var exportHeaderNameField = ""
     @State private var exportHeaderValueField = ""
     @State private var sharedConnectionAccountField = ""
+    @State private var filterField = ""
+    @State private var udpxyField = ""
+    @State private var udpxyLoaded = false
+    @State private var udpxyRejected = false
     @State private var manualExpiryDateField = ""
     @State private var includeUnmatchedGroups = false
     @State private var includeSportsReplayVod = true
@@ -237,6 +241,11 @@ struct SourcesManagerSheet: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                        TextField(model.loc("source_filter_label"), text: $filterField)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Text(model.loc("source_filter_hint"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         Toggle(model.loc("source_sports_replays_title"), isOn: $includeSportsReplayVod)
                         Text(model.loc(type == .m3uPlaylist ? "source_sports_replays_m3u_sub" : "source_sports_replays_provider_sub"))
                             .font(.caption)
@@ -311,8 +320,16 @@ struct SourcesManagerSheet: View {
                     }
                 }
                 .disabled(restricted)
+
+                udpxySection
+                    .disabled(restricted)
             }
             .navigationTitle(sourcesTitle)
+            .onAppear {
+                guard !udpxyLoaded else { return }
+                udpxyLoaded = true
+                udpxyField = model.store.getUdpxyBaseUrl()
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(model.loc("common_done")) { dismiss() }
@@ -324,7 +341,7 @@ struct SourcesManagerSheet: View {
                 guard groupRequest?.id == request.id, !model.uiState.isMutationRestricted else { return }
                 let source = model.store.sourceWithIncludedGroups(source: request.source, groups: groups)
                 if let secrets = request.draftSecrets {
-                    persistSource(source, secrets: secrets)
+                    persistSource(source, secrets: secrets, filter: request.filterExpression)
                 } else {
                     // Keep an open editor from restoring its old filter on the next save.
                     if editingId == source.id { editingSource = source }
@@ -350,6 +367,35 @@ struct SourcesManagerSheet: View {
             groupRequest = nil
             pendingDelete = nil
             resetEditor()
+        }
+    }
+
+    private var udpxySection: some View {
+        Section(model.loc("settings_udpxy_label")) {
+            TextField("http://192.168.1.2:4022", text: Binding(
+                get: { udpxyField },
+                set: {
+                    udpxyField = $0
+                    udpxyRejected = false
+                }
+            ))
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .accessibilityLabel(model.loc("settings_udpxy_label"))
+            Text(model.loc("settings_udpxy_hint"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if udpxyRejected {
+                Text(model.loc("settings_err_udpxy"))
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            HStack {
+                Button(model.loc("common_save")) { saveUdpxyAddress(udpxyField) }
+                    .buttonStyle(.borderedProminent)
+                Button(model.loc("common_clear")) { saveUdpxyAddress("") }
+                    .buttonStyle(.bordered)
+            }
         }
     }
 
@@ -443,6 +489,7 @@ struct SourcesManagerSheet: View {
         exportHeaderValueField = sec.exportHeaderValue
         sharedConnectionAccountField = sec.sharedConnectionAccount
         manualExpiryDateField = formatExpiryIsoDate(src.manualExpiryEpochSec?.int64Value)
+        filterField = model.store.getSourceFilterDsl(sourceId: src.id)
         includeUnmatchedGroups = src.includeUnmatchedGroups
         includeSportsReplayVod = src.includeSportsReplayVod
         switch type {
@@ -500,6 +547,7 @@ struct SourcesManagerSheet: View {
         exportHeaderNameField = ""
         exportHeaderValueField = ""
         sharedConnectionAccountField = ""
+        filterField = ""
         manualExpiryDateField = ""
         includeUnmatchedGroups = false
         includeSportsReplayVod = true
@@ -508,6 +556,18 @@ struct SourcesManagerSheet: View {
     static func parseClampedEpgOffsetMinutes(_ raw: String) -> Int32 {
         let parsed = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         return Int32(max(-720, min(720, parsed)))
+    }
+
+    /// The filter text to save for a source of this type, or nil when it contains no usable rule.
+    static func cleanedFilter(_ raw: String, type: SourceType) -> String? {
+        if type == .dispatcharr { return "" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return SourceFilterDsl.shared.isValid(expression: trimmed) ? trimmed : nil
+    }
+
+    private func saveUdpxyAddress(_ address: String) {
+        udpxyRejected = !model.store.setUdpxyBaseUrl(rawUrl: address)
+        if !udpxyRejected { udpxyField = model.store.getUdpxyBaseUrl() }
     }
 
     private func saveSource(chooseGroups: Bool = false) {
@@ -595,6 +655,10 @@ struct SourcesManagerSheet: View {
                 return
             }
         }
+        guard let cleanFilter = Self.cleanedFilter(filterField, type: type) else {
+            saveError = model.loc("source_err_filter")
+            return
+        }
         if !trimmedOffset.isEmpty {
             guard let parsedOffset = Int(trimmedOffset), (-720...720).contains(parsedOffset) else {
                 saveError = model.loc("source_err_epg_offset")
@@ -673,16 +737,16 @@ struct SourcesManagerSheet: View {
         )
         saveError = nil
         if chooseGroups && prev == nil && !isDispatcharr {
-            groupRequest = SourceGroupRequest(source: src, draftSecrets: secrets)
+            groupRequest = SourceGroupRequest(source: src, draftSecrets: secrets, filterExpression: cleanFilter)
         } else {
-            persistSource(src, secrets: secrets)
+            persistSource(src, secrets: secrets, filter: cleanFilter)
         }
     }
 
-    private func persistSource(_ src: PlaylistSourceEntity, secrets: SourceSecrets) {
+    private func persistSource(_ src: PlaylistSourceEntity, secrets: SourceSecrets, filter: String) {
         guard !isSaving, !model.uiState.isMutationRestricted else { return }
         isSaving = true
-        model.store.saveSourceAndSync(source: src, secrets: secrets) { saved in
+        model.store.saveSourceWithFilterAndSync(source: src, secrets: secrets, filterExpression: filter) { saved in
             let ok = dialbirdUnwrapBool(saved)
             Task { @MainActor in
                 isSaving = false

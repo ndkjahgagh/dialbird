@@ -470,6 +470,7 @@ struct OnboardingView: View {
                 TextField("http://jellyfin.local:8096", text: $jfUrl).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .dialbirdTextFieldStyle()
                     .autocorrectionDisabled()
+                JellyfinServerFinder(serverUrl: $jfUrl)
                 TextField(model.loc("source_field_username"), text: $jfUser).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .dialbirdTextFieldStyle()
                     .autocorrectionDisabled()

@@ -200,7 +200,7 @@ class WindowsTlsKeyStoreFailClosedTest {
             assertEquals(readsAfterExternal, s.pairedClientsVaultReadCount.get())
 
             // Local remove updates cache immediately.
-            assertTrue(s.removePairedClient(c1.clientId))
+            assertTrue(s.removePairedClientByToken(c1.bearerToken, c1.certSha256Fingerprint))
             val readsAfterRemove = s.pairedClientsVaultReadCount.get()
             assertEquals(listOf(c2), s.listPairedClients())
             assertEquals(readsAfterRemove, s.pairedClientsVaultReadCount.get())

@@ -135,6 +135,43 @@ class PlexOfflineCopyTest {
     }
 
     @Test
+    fun aChosenVersionIsNotReplacedByADownloadOfAnotherVersion() = plexTest { env ->
+        val title = movie.copy(
+            media = movie.media + PlexMediaVersion(
+                id = 2L, container = "mp4",
+                parts = listOf(PlexMediaPart(id = 2L, key = "/library/parts/2/file.mp4", container = "mp4")),
+            ),
+        )
+        suspend fun plan() = env.store.plexController.planPlayback(
+            title, part = title.primaryPart, modeOverride = PlexPlaybackMode.FORCE_DIRECT_PLAY, registerActiveSession = false,
+        ).second
+        val first = env.dir.resolve("first.mp4").apply { writeText("first") }
+        env.db.vodDownloadDao().upsert(finished("first", first.absolutePath).copy(downloadMode = PlexDownloadMode.ORIGINAL.name))
+        assertTrue(plan().isOffline)
+
+        assertTrue(env.store.plexController.selectPlaybackPart(title, 2L))
+        val streamed = plan()
+        assertFalse(streamed.isOffline)
+        assertTrue(streamed.primaryUrl.startsWith("$base/library/parts/2/file.mp4"), streamed.primaryUrl)
+
+        // Downloading follows the choice and keeps both files.
+        env.store.enqueuePlexDownload(title, PlexDownloadMode.ORIGINAL)
+        suspend fun second() = env.db.vodDownloadDao().getAll().firstOrNull { it.downloadId != "first" }
+        assertTrue(
+            awaitCondition(10_000L) {
+                second()?.status in setOf(VodDownloadEntity.STATUS_COMPLETED, VodDownloadEntity.STATUS_FAILED)
+            },
+        )
+        val row = assertNotNull(second())
+        assertEquals(VodDownloadEntity.STATUS_COMPLETED, row.status, row.errorDetail)
+        assertTrue(row.streamRef.startsWith("$base/library/parts/2/file.mp4"), row.streamRef)
+        assertEquals(File(row.localPath).absoluteFile, File(plan().primaryUrl).absoluteFile)
+
+        assertTrue(env.store.plexController.selectPlaybackPart(title, 1L))
+        assertEquals(first.absoluteFile, File(plan().primaryUrl).absoluteFile)
+    }
+
+    @Test
     fun aCopyIsFoundAgainAfterTheDownloadsDirectoryMoved() = plexTest { env ->
         val media = env.dir.resolve("moved.mp4").apply { writeText("media") }
         val subtitle = env.dir.resolve("moved.srt").apply { writeText("subtitle") }

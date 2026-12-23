@@ -29,7 +29,6 @@ import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
-import com.dialbird.app.data.db.ExtraEpgSourceEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
 import com.dialbird.app.data.db.SourceType
@@ -187,7 +186,7 @@ class V340CodexAuditCoreDataTest {
             })
 
             val result = repo.syncEpgOnlyEnabledSources()
-            val actual = db.epgProgramDao().getProgramsForSourceChannelInWindow(src.id, "shared", start - 1, stop + 7_200)
+            val actual = db.epgProgramDao().getOverlappingForChannel(src.id, "shared", start - 1, stop + 7_200)
             assertTrue(result.errorMessages.isNotEmpty())
             // P1-39: Higher-priority refreshed feed supersedes overlapping legacy/lower-priority slot (eliminating
             // duplicate coincident guide entries) while preserving non-overlapping rows from the failed feed.
@@ -589,7 +588,7 @@ class V340CodexAuditCoreDataTest {
             interruptBackup = true
             val summary = repo.syncEpgOnlyEnabledSources()
             assertEquals(1, summary.failedSources)
-            val cached = db.epgProgramDao().getProgramsForSourceChannelInWindow(src.id, "xt1", start - 1, start + 7_200)
+            val cached = db.epgProgramDao().getOverlappingForChannel(src.id, "xt1", start - 1, start + 7_200)
             assertEquals("Recovered Guide Show", cached.single().title)
         } finally {
             db.close()
@@ -649,9 +648,9 @@ class V340CodexAuditCoreDataTest {
         }
     }
 
-    // D19 & D20: Visible FTS channel IDs & ranked visible EPG search
+    // D19 & D20: Visible FTS channel IDs & EPG search limited to the visible channels
     @Test
-    fun d19AndD20DaoSearchIdsAndRankedVisiblePrograms() = runTest {
+    fun d19AndD20DaoSearchIdsAndProgramsSkipHiddenChannels() = runTest {
         val dir = Files.createTempDirectory("dialbird-d19").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(dir, "test.db"))
         try {
@@ -686,8 +685,8 @@ class V340CodexAuditCoreDataTest {
                     ),
                 ),
             )
-            val matchedIds = db.channelDao().searchVisibleFtsIds("espn*", limit = 100_000)
-            assertEquals(listOf("ch_espn"), matchedIds)
+            val matchedIds = db.channelDao().searchAllVisibleFtsIds("espn*", setOf("ch_espn", "ch_hidden"))
+            assertEquals(setOf("ch_espn"), matchedIds)
 
             val now = 1_700_000_000L
             db.epgProgramDao().insertBatch(
@@ -698,17 +697,16 @@ class V340CodexAuditCoreDataTest {
                     EpgProgramEntity(sourceId = "s1", tvgIdLower = "espn.hidden", startEpochSec = now - 600, endEpochSec = now + 1800, title = "ESPN Hidden Live"),
                 ),
             )
-            val ranked = db.epgProgramDao().searchVisibleProgramsRankedFts(
+            suspend fun search(minEndSec: Long) = db.epgProgramDao().searchWinningProgramsFtsPage(
                 ftsQuery = "espn*",
+                sourceId = "s1",
                 tvgIdsLower = listOf("espn.us"),
-                nowEpochSec = now,
-                minEndSec = now - 86_400L,
-                limit = 10,
-            )
-            assertEquals(
-                listOf("ESPN Live Center", "ESPN Upcoming Show", "ESPN Replay Earlier"),
-                ranked.map { it.title },
-            )
+                minEndSec = minEndSec,
+                afterId = 0L,
+                pageSize = 10,
+            ).map { it.title }
+            assertEquals(listOf("ESPN Replay Earlier", "ESPN Upcoming Show", "ESPN Live Center"), search(now - 86_400L))
+            assertEquals(listOf("ESPN Upcoming Show", "ESPN Live Center"), search(now))
         } finally {
             db.close()
             dir.deleteRecursively()
@@ -1252,145 +1250,6 @@ class V340CodexAuditCoreDataTest {
     }
 
     @Test
-    fun d20MultiChunkRankedProgramSearchMergesTiersPrioritiesAndHonorsLimit() = runTest {
-        val dir = Files.createTempDirectory("dialbird-d20-multichunk").toFile()
-        val db = DialbirdDatabase.buildJvmDatabase(File(dir, "test.db"))
-        try {
-            val now = 1_750_000_000L
-            db.playlistSourceDao().upsertAll(
-                listOf(
-                    PlaylistSourceEntity(
-                        id = "src-low",
-                        name = "Low Priority",
-                        sourceType = SourceType.M3U_PLAYLIST.name,
-                        classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
-                        priority = 30,
-                        enabled = true,
-                    ),
-                    PlaylistSourceEntity(
-                        id = "src-high",
-                        name = "High Priority",
-                        sourceType = SourceType.M3U_PLAYLIST.name,
-                        classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
-                        priority = 5,
-                        enabled = true,
-                    ),
-                ),
-            )
-            db.extraEpgSourceDao().upsert(
-                ExtraEpgSourceEntity(
-                    id = "extra-epg",
-                    name = "Extra Guide",
-                    epgUrl = "",
-                    enabled = true,
-                ),
-            )
-            val allTvgs = (0 until 950).map { idx -> "tvg-%04d".format(idx) }
-            // Put matching programmes in BOTH chunk 0 (0..899) and chunk 1 (900..949)
-            db.epgProgramDao().insertBatch(
-                listOf(
-                    // Tier 0 (live): chunk 0 priority 30 vs chunk 1 priority 5 vs chunk 1 extra_epg (COALESCE 1000)
-                    EpgProgramEntity(
-                        sourceId = "src-low",
-                        tvgIdLower = "tvg-0010",
-                        startEpochSec = now - 600L,
-                        endEpochSec = now + 1800L,
-                        title = "Championship Live LowPrio",
-                    ),
-                    EpgProgramEntity(
-                        sourceId = "src-high",
-                        tvgIdLower = "tvg-0920",
-                        startEpochSec = now - 300L,
-                        endEpochSec = now + 1800L,
-                        title = "Championship Live HighPrio",
-                    ),
-                    EpgProgramEntity(
-                        sourceId = "extra-epg",
-                        tvgIdLower = "tvg-0921",
-                        startEpochSec = now - 900L,
-                        endEpochSec = now + 1800L,
-                        title = "Championship Live ExtraEpg",
-                    ),
-                    // Tier 1 (upcoming, ascending startEpochSec): chunk 1 earlier than chunk 0
-                    EpgProgramEntity(
-                        sourceId = "src-low",
-                        tvgIdLower = "tvg-0020",
-                        startEpochSec = now + 3600L,
-                        endEpochSec = now + 7200L,
-                        title = "Championship Upcoming Later",
-                    ),
-                    EpgProgramEntity(
-                        sourceId = "src-low",
-                        tvgIdLower = "tvg-0922",
-                        startEpochSec = now + 900L,
-                        endEpochSec = now + 4500L,
-                        title = "Championship Upcoming Sooner",
-                    ),
-                    // Tier 2 (past catch-up, descending startEpochSec): chunk 1 more recent than chunk 0
-                    EpgProgramEntity(
-                        sourceId = "src-high",
-                        tvgIdLower = "tvg-0030",
-                        startEpochSec = now - 7200L,
-                        endEpochSec = now - 3600L,
-                        title = "Championship Catchup Older",
-                    ),
-                    EpgProgramEntity(
-                        sourceId = "src-low",
-                        tvgIdLower = "tvg-0923",
-                        startEpochSec = now - 3600L,
-                        endEpochSec = now - 600L,
-                        title = "Championship Catchup Newer",
-                    ),
-                ),
-            )
-
-            val expectedAll7 = listOf(
-                "Championship Live HighPrio",
-                "Championship Live LowPrio",
-                "Championship Live ExtraEpg",
-                "Championship Upcoming Sooner",
-                "Championship Upcoming Later",
-                "Championship Catchup Newer",
-                "Championship Catchup Older",
-            )
-
-            val ftsTop5 = db.epgProgramDao().searchVisibleProgramsRankedFts(
-                ftsQuery = "championship",
-                tvgIdsLower = allTvgs,
-                nowEpochSec = now,
-                minEndSec = now - 10_800L,
-                limit = 5,
-            )
-            assertEquals(expectedAll7.take(5), ftsTop5.map { it.title })
-
-            val likeTop5 = db.epgProgramDao().searchVisibleProgramsRankedLike(
-                query = "Championship",
-                tvgIdsLower = allTvgs,
-                nowEpochSec = now,
-                minEndSec = now - 10_800L,
-                limit = 5,
-            )
-            assertEquals(expectedAll7.take(5), likeTop5.map { it.title })
-
-            val ftsAll7 = db.epgProgramDao().searchVisibleProgramsRankedFts(
-                ftsQuery = "championship",
-                tvgIdsLower = allTvgs,
-                nowEpochSec = now,
-                minEndSec = now - 10_800L,
-                limit = 7,
-            )
-            assertEquals(expectedAll7, ftsAll7.map { it.title })
-            assertEquals(
-                emptyList(),
-                db.epgProgramDao().searchVisibleProgramsRankedLike("Championship", allTvgs, now, now - 10_800L, limit = 0),
-            )
-        } finally {
-            db.close()
-            dir.deleteRecursively()
-        }
-    }
-
-    @Test
     fun d27XtreamEpgFallbackRotatesModularlyPastFailedPrimaryDns() = runTest {
         val dir = Files.createTempDirectory("dialbird-d27-xtream-epg-rot").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(dir, "test.db"))
@@ -1463,7 +1322,7 @@ class V340CodexAuditCoreDataTest {
             // Pass 2 XMLTV must try xt1 first, then rotate forward to untried xt2 BEFORE retrying failed xt0!
             assertEquals(listOf("xt1.example.com", "xt2.example.com"), xmltvAttemptHosts.distinct())
             assertFalse("xt0.example.com" in xmltvAttemptHosts)
-            val progs = db.epgProgramDao().getProgramsForSourceChannelInWindow(src.id, "epg1", nowSec - 60L, nowSec + 7200L)
+            val progs = db.epgProgramDao().getOverlappingForChannel(src.id, "epg1", nowSec - 60L, nowSec + 7200L)
             assertEquals(listOf("Rotated Mirror Show"), progs.map { it.title })
         } finally {
             db.close()

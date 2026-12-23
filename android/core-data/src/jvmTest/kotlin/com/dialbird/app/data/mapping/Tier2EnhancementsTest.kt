@@ -41,13 +41,17 @@ class Tier2EnhancementsTest {
     }
 
     @Test
-    fun sourceFilterDslAndRenumberingWorkAsExpected() {
+    fun sourceFilterDslWorksAsExpected() {
         val filter = SourceFilterDsl.compile("group:sports; -adult; !title:promo")
         assertTrue(filter.matches("US Sports", "NBA Game"))
         assertFalse(filter.matches("Adult Sports", "Late Night"))
         assertFalse(filter.matches("US Sports", "Promo Reel"))
         assertFalse(filter.matches("Movies", "Drama"))
-        assertEquals(mapOf("a" to 101, "b" to 102), SourceFilterDsl.assignNumbers(listOf("a", "b"), 101))
+        assertTrue(SourceFilterDsl.isValid(""))
+        assertTrue(SourceFilterDsl.isValid("news\n-shopping"))
+        assertFalse(SourceFilterDsl.isValid("-"))
+        assertFalse(SourceFilterDsl.isValid("group: , !"))
+        assertFalse(SourceFilterDsl.isValid("a".repeat(SourceFilterDsl.MAX_EXPRESSION_LENGTH + 1)))
     }
 
     @Test

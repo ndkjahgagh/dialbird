@@ -70,6 +70,7 @@ internal enum class SettingTarget(
     BgSync(SettingsCardId.BG_SYNC, Res.string.settings_bg_sync_enable_title, "background refresh sync"),
     Launch(SettingsCardId.BG_SYNC, Res.string.settings_sync_on_launch_title, "refresh"),
     StartupCache(SettingsCardId.BG_SYNC, Res.string.settings_startup_cache_title, "cache snapshot startup"),
+    Storage(SettingsCardId.BG_SYNC, Res.string.settings_storage_title, "storage disk space cache clear compact database"),
     Language(SettingsCardId.APPEARANCE, Res.string.common_language, "locale"),
     Theme(SettingsCardId.APPEARANCE, Res.string.settings_theme_mode, "appearance light dark"),
     SmbDvr(SettingsCardId.DVR, Res.string.settings_dvr_smb_dialog_title, "smb nas storage recording"),
