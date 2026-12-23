@@ -1042,6 +1042,20 @@ class JellyfinControllerTest {
         }
     }
 
+    @Test fun stopThatFailsDuringShutdownIsQueued() = runTest(dispatcher) {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val e = mockEnv(initial = configuredUi(), ioDispatcher = Dispatchers.IO, dbProvider = { db }) { _, _ ->
+                throw java.io.IOException("unreachable")
+            }
+            e.c.getOrCreateJellyfinClient()
+            e.c.flushActiveSessionStops(isCasting = false, activeTarget = target(), slot0PositionMs = 42_000L)
+            assertEquals(listOf("m1" to 42_000L), db.plexOfflineProgressOutboxDao().getPending().map { it.ratingKey to it.positionMs })
+        } finally {
+            db.close()
+        }
+    }
+
     // ---- home feed and search run side by side ----
 
     private fun json(req: okhttp3.Request, body: String, code: Int = 200): Response =

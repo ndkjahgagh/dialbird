@@ -15,7 +15,6 @@ import com.dialbird.app.data.config.BackgroundSyncPolicy
 import com.dialbird.app.data.config.BackgroundSyncScope
 import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.EnabledAppModules
-import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.ModulePreferenceKeys
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ParentalGate

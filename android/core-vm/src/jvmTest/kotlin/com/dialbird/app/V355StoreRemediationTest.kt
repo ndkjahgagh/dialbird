@@ -45,17 +45,20 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexMediaVersion
+import com.dialbird.app.plex.PlexOfflineOutboxSyncer
 import com.dialbird.app.plex.PlexPartSpan
 import com.dialbird.app.plex.PlexPlaybackPlan
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.vm.core.CastBridge
 import com.dialbird.app.vm.core.LanOnboardingCallbacks
 import com.dialbird.app.vm.core.LanPlatform
+import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -776,6 +779,34 @@ class V355StoreRemediationTest {
             assertFalse(store.uiState.value.singlePlayer.isSinglePlayerOpen)
             assertTrue(castDisconnects.get() >= 1)
         }
+    }
+
+    @Test
+    fun finishedJellyfinDownloadIsQueuedForTheAccountThatDownloadedIt() = runIsolatedStoreTest { store, db, _, _, _, _ ->
+        store.singlePlayback.activeOfflineDownload = VodDownloadEntity(
+            downloadId = "dl-jf",
+            profileId = UserProfileEntity.DEFAULT_ID,
+            sourceId = "jellyfin",
+            itemKind = "jellyfin_movie",
+            itemId = "jf-1",
+            title = "Offline Film",
+            streamRef = "",
+            localPath = "/tmp/jf-1.mp4",
+            status = VodDownloadEntity.STATUS_COMPLETED,
+            markersJson = OfflineDownloadMetadataCodec.encode(serverIdentity = "http://media.example.com:8096", userIdentity = "u1"),
+        )
+        store.singlePlayback.progress.persistCurrentNonLiveProgress(markCompleted = true)
+        val row = withTimeout(5_000) {
+            var found = db.plexOfflineProgressOutboxDao().getPending().firstOrNull()
+            while (found == null) {
+                delay(15)
+                found = db.plexOfflineProgressOutboxDao().getPending().firstOrNull()
+            }
+            found
+        }
+        assertEquals(PlexOfflineOutboxSyncer.jellyfinServerId("http://media.example.com:8096/"), row.serverMachineId)
+        assertEquals(listOf("u1", "jf-1"), listOf(row.plexUserUuid, row.ratingKey))
+        assertTrue(row.markedWatched)
     }
 
     @Test
