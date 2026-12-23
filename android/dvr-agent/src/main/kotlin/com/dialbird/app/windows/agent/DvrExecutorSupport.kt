@@ -15,7 +15,6 @@ import java.util.concurrent.TimeUnit
  * credential paths from DVR agent diagnostics and logs.
  */
 internal object DvrSecretRedactor {
-    private val BASIC_AUTH_URL_RE = Regex("""(https?://)([^/@\s]+)@""", RegexOption.IGNORE_CASE)
     private val SENSITIVE_QUERY_PARAM_RE = Regex(
         """([?&](?:username|user|u|password|pass|pwd|token|tok|access_token|auth_token|auth|apikey|api_key|key|secret|mac|session|session_id|sessionid|sid|jwt|signature|sig|x-plex-token|x-emby-token|x-auth-token)=)([^&#\s"']+)""",
         RegexOption.IGNORE_CASE,
@@ -24,19 +23,12 @@ internal object DvrSecretRedactor {
         """(https?://[^\s"'?#]+?/)([A-Fa-f0-9]{16,}|(?=[^\s/]*[A-Za-z])(?=[^\s/]*\d)[A-Za-z0-9_\-]{16,})(?=/|\?|$)""",
         RegexOption.IGNORE_CASE,
     )
-    private val XTREAM_CREDENTIAL_PATH = Regex("""(?i)/(?:live|movie|series|timeshift)/[^/\s]+/[^/\s]+/""")
 
     fun redactUrlAndSecrets(text: String, secrets: SourceSecrets? = null): String {
         if (text.isEmpty()) return ""
-        var out = if (secrets != null) {
-            StreamUrlResolver.redactSecretsForLog(text, secrets)
-        } else {
-            text
-        }
-        out = BASIC_AUTH_URL_RE.replace(out) { mr -> "${mr.groupValues[1]}***@" }
+        var out = StreamUrlResolver.redactSecretsForLog(text, secrets ?: SourceSecrets())
         out = SENSITIVE_QUERY_PARAM_RE.replace(out) { mr -> "${mr.groupValues[1]}***" }
-        out = OPAQUE_PATH_TOKEN_RE.replace(out) { mr -> "${mr.groupValues[1]}***" }
-        return XTREAM_CREDENTIAL_PATH.replace(out, "/[redacted]/")
+        return OPAQUE_PATH_TOKEN_RE.replace(out) { mr -> "${mr.groupValues[1]}***" }
     }
 }
 

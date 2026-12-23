@@ -1,8 +1,6 @@
 package com.dialbird.app.vm.core
 
 import com.dialbird.app.DialbirdBuildConstants
-import com.dialbird.app.data.config.StreamUrlResolver
-import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.StartupCacheStats
 import com.dialbird.app.data.config.StartupCatalogSnapshot
@@ -217,23 +215,7 @@ interface StorePlatformHost {
 
     fun recordSyncFeedbackEvent(completed: Boolean) {}
 
-    fun redactDiagnosticText(raw: String): String {
-        var out = StreamUrlResolver.redactSecretsForLog(
-            PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(raw),
-            SourceSecrets(),
-        )
-        for (rawSecret in StreamUrlResolver.activeConfiguredSecrets()) {
-            val secret = rawSecret.trim()
-            if (secret.length < 3) continue
-            out = if (secret.length < 5) {
-                Regex("(?<![A-Za-z0-9])${Regex.escape(secret)}(?![A-Za-z0-9])", RegexOption.IGNORE_CASE)
-                    .replace(out, "[redacted]")
-            } else {
-                out.replace(secret, "[redacted]", ignoreCase = true)
-            }
-        }
-        return out
-    }
+    fun redactDiagnosticText(raw: String): String = DomainController.redactControllerError(raw)
 
     fun formatRedactedPlaybackDiagnostics(
         appVersion: String,

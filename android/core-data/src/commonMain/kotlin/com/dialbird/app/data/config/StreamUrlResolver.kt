@@ -1563,6 +1563,14 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 }
             }
             cType == "xc" || (openedStreamRef.startsWith("xtream:live:") && secrets.xtreamBaseUrl.isNotBlank()) -> {
+                fun timeshiftUrl(base: String, user: String, pass: String, streamId: String, query: String = "") =
+                    CatchupTemplateEngine.xtreamTimeshiftUrl(
+                        base, user, pass, streamId, startSec, durationMin, tz,
+                        format = xtreamTimeshiftFormatOverride
+                            ?.takeIf { it in CatchupTemplateEngine.XTREAM_TIMESHIFT_FORMAT_CANDIDATES }
+                            ?: CatchupTemplateEngine.getXtreamTimeshiftFormat(source?.id.orEmpty()),
+                        query = query,
+                    )
                 if (openedStreamRef.startsWith("xtream:live:") && secrets.xtreamBaseUrl.isNotBlank()) {
                     val primaryBase = normalizeXtreamBaseUrl(secrets.xtreamBaseUrl)
                     val base = resolveEffectiveXtreamBaseAtDnsIndex(secrets, backupDnsIndex = backupDnsIndex)
@@ -1573,31 +1581,18 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                     ) {
                         ""
                     } else {
-                        val streamIdPart = openedStreamRef.removePrefix("xtream:live:").substringBefore('.')
-                        val u = UrlSecurityPolicy.urlEncodePreservingAt(secrets.xtreamUsername)
-                        val p = UrlSecurityPolicy.urlEncodePreservingAt(secrets.xtreamPassword)
-                        val tsPattern = xtreamTimeshiftFormatOverride
-                            ?.takeIf { it in CatchupTemplateEngine.XTREAM_TIMESHIFT_FORMAT_CANDIDATES }
-                            ?: source?.id?.let(CatchupTemplateEngine::getXtreamTimeshiftFormat)
-                            ?: CatchupTemplateEngine.DEFAULT_XTREAM_TIMESHIFT_FORMAT
-                        val formattedStart = CatchupTemplateEngine.formatCatchupTimestamp(startSec, tsPattern, tz)
-                        "$base/timeshift/$u/$p/$durationMin/$formattedStart/$streamIdPart.ts"
+                        timeshiftUrl(
+                            base,
+                            UrlSecurityPolicy.urlEncodePreservingAt(secrets.xtreamUsername),
+                            UrlSecurityPolicy.urlEncodePreservingAt(secrets.xtreamPassword),
+                            openedStreamRef.removePrefix("xtream:live:").substringBefore('.'),
+                        )
                     }
                 } else {
-                    val mXc = parseXtreamPath(baseLiveUrl)
-                    if (mXc != null) {
-                        val base = mXc.base
-                        val u = mXc.user
-                        val p = mXc.pass
-                        val tail = mXc.tail
-                        val idPart = tail.substringBefore('?').substringBefore('.')
-                        val query = tail.substringAfter('?', "").let { if (it.isNotEmpty()) "?$it" else "" }
-                        val tsPattern = xtreamTimeshiftFormatOverride
-                            ?.takeIf { it in CatchupTemplateEngine.XTREAM_TIMESHIFT_FORMAT_CANDIDATES }
-                            ?: source?.id?.let(CatchupTemplateEngine::getXtreamTimeshiftFormat)
-                            ?: CatchupTemplateEngine.DEFAULT_XTREAM_TIMESHIFT_FORMAT
-                        val formattedStart = CatchupTemplateEngine.formatCatchupTimestamp(startSec, tsPattern, tz)
-                        "$base/timeshift/$u/$p/$durationMin/$formattedStart/$idPart.ts$query"
+                    val xc = parseXtreamPath(baseLiveUrl)
+                    if (xc != null) {
+                        val path = xc.tail.substringBefore('?')
+                        timeshiftUrl(xc.base, xc.user, xc.pass, path.substringBefore('.'), xc.tail.substringAfter('?', ""))
                     } else {
                         CatchupTemplateEngine.appendUrlSuffix(baseLiveUrl, "utc=$startSec&lutc=$nowEpochSec")
                     }

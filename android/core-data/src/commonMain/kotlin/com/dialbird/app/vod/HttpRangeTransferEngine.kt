@@ -297,6 +297,7 @@ internal class HttpRangeTransferEngine(
                     var rangeChunks = 0
                     var consecutiveNoProgressRetries = 0
                     var totalMidBodyResumes = 0
+                    var bytesAtResumeReset = existingPartBytes
                     var terminalResult: VodDownloadEntity? = null
                     while (terminalResult == null) {
                         if (wifiOnly && !isWifiConnected()) {
@@ -651,6 +652,11 @@ internal class HttpRangeTransferEngine(
                                             if (canAutoResume) {
                                                 if (currentDownloaded > bytesBeforeChunk) {
                                                     consecutiveNoProgressRetries = 0
+                                                    if (currentDownloaded - bytesAtResumeReset >= RESUME_RESET_BYTES) {
+                                                        // Not zero: a failed reopen may only be retried after a resume.
+                                                        totalMidBodyResumes = 1
+                                                        bytesAtResumeReset = currentDownloaded
+                                                    }
                                                 } else {
                                                     consecutiveNoProgressRetries++
                                                 }
@@ -1435,6 +1441,7 @@ internal class HttpRangeTransferEngine(
         private const val MAX_206_CHUNK_CONTINUATIONS = 4096
         private const val MAX_MID_BODY_NO_PROGRESS_RETRIES = 5
         private const val MAX_MID_BODY_RESUMES = 64
+        private const val RESUME_RESET_BYTES = 8L * 1024L * 1024L
         private const val PROGRESS_REPORT_FAST_STEP_BYTES = 32L * 1024L * 1024L
         private const val PROGRESS_REPORT_INTERVAL_MS = 1_000L
         private const val PROGRESS_REPORT_MIN_INTERVAL_MS = 250L

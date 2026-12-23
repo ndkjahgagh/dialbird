@@ -20,6 +20,18 @@ object CredentialRedactor {
     internal val BASIC_AUTH_IN_TEXT_RE = Regex("""(https?://)([^/?#\s]+@)""", RegexOption.IGNORE_CASE)
     private val URL_IN_TEXT_RE = Regex("""(https?://)(?:[^/?#\s]+@)?([^/?#\s)]+)([/?#][^\s)]*)?""", RegexOption.IGNORE_CASE)
 
+    private val XTREAM_PATH_CREDENTIALS_RE = Regex("""/(live|movie|series|timeshift)/[^/\s]+/[^/\s]+/""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Xtream short live form `scheme://host[:port]/<user>/<pass>/<streamId>[.ext]` (exactly three path segments). The
+     * stream id ends at any character that cannot continue a path segment, so ffmpeg/mpv `<url>: <error>`, a URL
+     * ending a sentence (`.../123.`) and Kodi pipe headers (`.../123.ts|User-Agent=...`) are covered as well.
+     */
+    private val XTREAM_ROOT_PATH_CREDENTIALS_RE = Regex(
+        """(https?://[^/\s?#"'<>]+)/(?!(?:live|movie|series|timeshift)/)[^/\s?#"'<>|]+/[^/\s?#"'<>|]+/(\d+(?:\.[A-Za-z0-9]{1,5})?)(?![\w/\-]|\.\w)""",
+        RegexOption.IGNORE_CASE,
+    )
+
     /**
      * Generates all 4 URL/log encoding variants for [secret] (`raw`, `formEncoded`, `%20`-encoded,
      * and `@`-preserving encoded) matching [UrlSecurityPolicy.containsKnownSecret].
@@ -36,7 +48,7 @@ object CredentialRedactor {
 
     /**
      * Redacts all supplied [secrets] (across all 4 encoding variants), Basic Auth userinfo,
-     * query credential parameters, and sensitive header values from [text].
+     * query credential parameters, sensitive header values, and Xtream path credentials from [text].
      */
     fun redactSecretsForLog(text: String, secrets: Collection<String>): String {
         if (text.isEmpty()) return text
@@ -58,7 +70,8 @@ object CredentialRedactor {
         out = BASIC_AUTH_IN_TEXT_RE.replace(out) { mr -> "${mr.groupValues[1]}***@" }
         out = QUERY_SECRET_RE.replace(out) { mr -> "${mr.groupValues[1]}***" }
         out = HEADER_SECRET_RE.replace(out) { mr -> "${mr.groupValues[1]}***" }
-        return out
+        out = XTREAM_PATH_CREDENTIALS_RE.replace(out) { mr -> "/${mr.groupValues[1]}/***/***/" }
+        return XTREAM_ROOT_PATH_CREDENTIALS_RE.replace(out) { mr -> "${mr.groupValues[1]}/***/***/${mr.groupValues[2]}" }
     }
 
     /**

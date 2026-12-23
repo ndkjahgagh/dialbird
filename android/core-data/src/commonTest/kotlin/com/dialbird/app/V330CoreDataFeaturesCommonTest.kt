@@ -539,4 +539,16 @@ class V330CoreDataFeaturesCommonTest {
         assertFalse(merged.channelPrefs.single { it.channelId == "ch-1" }.hidden) // local 300 > remote 250
         assertTrue(merged.groupPrefs.single { it.groupKey == "Sports" }.hidden) // remote 600 > local 300
     }
+
+    @Test
+    fun unregisteredXtreamPathCredentialsAreRedacted() {
+        assertEquals(
+            "http://tv.example.com/***/***/42.ts: refused, https://tv.example.com:8080/movie/***/***/7.mkv and https://a.example.com/one/two/three",
+            StreamUrlResolver.redactSecretsForLog(
+                "http://tv.example.com/someone/hunter2/42.ts: refused, " +
+                    "https://tv.example.com:8080/movie/someone/hunter2/7.mkv and https://a.example.com/one/two/three",
+                SourceSecrets(),
+            ),
+        )
+    }
 }

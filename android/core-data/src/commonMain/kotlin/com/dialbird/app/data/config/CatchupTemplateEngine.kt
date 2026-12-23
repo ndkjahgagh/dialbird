@@ -35,16 +35,45 @@ object CatchupTemplateEngine {
 
     const val PREF_XTREAM_TIMESHIFT_FORMATS_JSON = "xtream_timeshift_formats_json"
     const val DEFAULT_XTREAM_TIMESHIFT_FORMAT = "yyyy-MM-dd:HH-mm"
+    private const val PHP_TIMESHIFT_PREFIX = "php|"
     val XTREAM_TIMESHIFT_FORMAT_CANDIDATES: List<String> = listOf(
         DEFAULT_XTREAM_TIMESHIFT_FORMAT,
         "yyyy-MM-dd-HH-mm",
         "yyyy-MM-dd_HH-mm",
         "yyyy-MM-dd'T'HH:mm",
+        PHP_TIMESHIFT_PREFIX + DEFAULT_XTREAM_TIMESHIFT_FORMAT,
     )
 
     private val timeshiftPrefJson = Json { ignoreUnknownKeys = true }
     private val timeshiftFormatLock = SynchronizedObject()
     private val xtreamTimeshiftFormats = BoundedLruCache<String, String>(16, 128)
+
+    fun isXtreamTimeshiftUrl(url: String): Boolean =
+        url.contains("/timeshift/", ignoreCase = true) || url.contains("/timeshift.php", ignoreCase = true)
+
+    /** [user] and [pass] are already percent-encoded for a path. [query] holds any extra parameters. */
+    internal fun xtreamTimeshiftUrl(
+        base: String,
+        user: String,
+        pass: String,
+        streamId: String,
+        startSec: Long,
+        durationMin: Long,
+        tz: TimeZone,
+        format: String,
+        query: String = "",
+    ): String {
+        val start = formatCatchupTimestamp(startSec, format.removePrefix(PHP_TIMESHIFT_PREFIX), tz)
+        if (!format.startsWith(PHP_TIMESHIFT_PREFIX)) {
+            return appendUrlSuffix("$base/timeshift/$user/$pass/$durationMin/$start/$streamId.ts", query)
+        }
+        fun param(value: String) = value.replace("&", "%26").replace("+", "%2B")
+        return appendUrlSuffix(
+            "$base/streaming/timeshift.php?username=${param(user)}&password=${param(pass)}" +
+                "&stream=$streamId&start=$start&duration=$durationMin",
+            query,
+        )
+    }
 
     fun getXtreamTimeshiftFormat(sourceId: String): String {
         val cleanId = sourceId.trim()
