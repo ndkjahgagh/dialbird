@@ -77,6 +77,47 @@ class IngestBoundaryRegressionTest {
         assertFailsWith<java.io.IOException> { XmlCharsetSniffer.resolveCharsetName("shift_jis") }
     }
 
+    private fun titlesOf(entries: String, end: String = "</tv>"): List<String> {
+        val titles = mutableListOf<String>()
+        XmltvStreamParser.parseAndStreamBatches(
+            Buffer().writeUtf8("<tv>$entries$end"), "s", setOf("a"), 0, Long.MAX_VALUE,
+        ) { batch -> batch.mapTo(titles) { it.title } }
+        return titles
+    }
+
+    private fun entry(hour: Int, content: String, end: String = "</programme>") =
+        "<programme channel=\"a\" start=\"202602021${hour}0000 +0000\" stop=\"202602021${hour}3000 +0000\">$content$end"
+
+    @Test fun aDamagedGuideEntryCostsOnlyItself() {
+        val good = entry(5, "<title>Good</title>")
+        for (damaged in listOf(
+            entry(1, "<title>Open"),
+            entry(1, "<title>Stray</title></desc>"),
+            entry(1, "<title>Never closed</title>", end = ""),
+            entry(1, "<title>I <3 this</title>"),
+            "<channel id=\"a\"><display-name>A",
+        )) {
+            assertEquals(listOf("Good"), titlesOf(damaged + good), damaged)
+            assertEquals(listOf("Good"), titlesOf(good + damaged + entry(6, "")), damaged)
+        }
+        assertEquals(listOf("Good"), titlesOf(entry(1, "<title>Open").repeat(100) + good))
+        assertFailsWith<java.io.IOException> { titlesOf(entry(1, "<title>Open").repeat(101) + good) }
+        assertFailsWith<java.io.IOException> { titlesOf(good + entry(1, "<title>Cut off", end = ""), end = "") }
+        assertFailsWith<java.io.IOException> { titlesOf(good + entry(1, "<title>Cut off", end = "")) }
+    }
+
+    @Test fun skippedTextEndsExactlyAtTheNextTag() {
+        // Unwanted text and CDATA of every length around the 8192-character read buffer.
+        val wanted = entry(5, "<title>Good</title>")
+        for (length in 8_000..8_200) {
+            val filler = "x".repeat(length)
+            assertEquals(listOf("Good"), titlesOf("$filler &amp; ]$wanted"))
+            assertEquals(listOf("Good"), titlesOf("<note><![CDATA[$filler]] ]>]]]></note>$wanted"))
+        }
+        assertEquals(listOf("A & B"), titlesOf(entry(1, "<title>A &amp; B</title><credits>x &bogus</credits>")))
+        assertFailsWith<java.io.IOException> { titlesOf("<![CDATA[open]]", end = "") }
+    }
+
     @Test fun okHttpCallDeadlineIsNotRetriedAsSocketAbort() {
         val error = java.io.InterruptedIOException("timeout").apply { initCause(java.net.SocketException("closed")) }
         assertEquals(SyncStringKey.ERR_PROVIDER_TIMEOUT, platformClassifySyncNetworkError(error))

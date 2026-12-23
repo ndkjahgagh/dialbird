@@ -223,6 +223,18 @@ class StreamingParsersTest {
         assertEquals(1_709_164_800L, XmltvStreamParser.parseXmltvTimestampOrNull("20240229000000z"))
         assertNull(XmltvStreamParser.parseXmltvTimestampOrNull("20250229000000 +0000"))
         assertNull(XmltvStreamParser.parseXmltvTimestampOrNull("20250615180000 +2500"))
+        val utc = 1_750_010_400L // 2025-06-15 18:00:00 UTC
+        for ((zone, hoursEast) in listOf(
+            "" to 0.0, " +0000" to 0.0, "+0530" to 5.5, " -03:30" to -3.5, " est" to -5.0, " AEST" to 10.0, " ACST" to 9.5,
+            " NZDT" to 13.0, " EEST" to 3.0, " JST" to 9.0, " Europe/Paris" to 2.0, " America/New_York" to -4.0, " Nowhere/Known" to 0.0,
+        )) {
+            assertEquals(zone, utc - (hoursEast * 3600).toLong(), XmltvStreamParser.parseXmltvTimestampOrNull("20250615180000$zone"))
+        }
+        assertEquals("winter time", 1_736_964_000L - 3600, XmltvStreamParser.parseXmltvTimestampOrNull("20250115180000 Europe/Paris"))
+        assertEquals(utc, XmltvStreamParser.parseXmltvTimestampOrNull("202506151800"))
+        for (bad in listOf("2025061518000", "202506151800000", "20250615180000 +05", "20250615180000 +05x0", "20250615180000 ?", "20250615240000")) {
+            assertNull(bad, XmltvStreamParser.parseXmltvTimestampOrNull(bad))
+        }
 
         val trickyXml = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE tv SYSTEM "xmltv.dtd">

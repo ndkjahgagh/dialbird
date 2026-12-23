@@ -566,8 +566,20 @@ object SmartChannelMapper {
         )
     }
 
+    /** Trims [text] and collapses its spaces, or returns null when it holds more than printable ASCII. */
+    private fun cleanAsciiOrNull(text: String): String? {
+        var clean = !text.startsWith(' ') && !text.endsWith(' ')
+        for (i in text.indices) {
+            val ch = text[i]
+            if (ch < ' ' || ch > '~') return null
+            if (ch == ' ' && i > 0 && text[i - 1] == ' ') clean = false
+        }
+        return if (clean) text else MULTI_SPACE_RE.replace(text, " ").trim()
+    }
+
     fun sanitizeMetadataField(text: String?): String {
         if (text.isNullOrEmpty()) return ""
+        cleanAsciiOrNull(text)?.let { return it.replace('"', '\'') }
         val sb = StringBuilder(text.length)
         for (ch in text) {
             val cat = ch.category
@@ -583,26 +595,7 @@ object SmartChannelMapper {
 
     fun normalizeProviderText(text: String?): String {
         if (text.isNullOrEmpty()) return ""
-        var needsSlowPath = false
-        var hasDoubleSpace = false
-        var prevSpace = false
-        for (i in 0 until text.length) {
-            val ch = text[i]
-            if (ch < ' ' || ch > '~') {
-                needsSlowPath = true
-                break
-            }
-            val isSpace = ch == ' '
-            if (isSpace && prevSpace) hasDoubleSpace = true
-            prevSpace = isSpace
-        }
-        if (!needsSlowPath) {
-            return if (!hasDoubleSpace && text[0] != ' ' && text[text.length - 1] != ' ') {
-                text
-            } else {
-                MULTI_SPACE_RE.replace(text, " ").trim()
-            }
-        }
+        cleanAsciiOrNull(text)?.let { return it }
         val sb = StringBuilder(text.length)
         for (ch in text) {
             sb.append(SUPERSCRIPT_MAP[ch] ?: ch)

@@ -177,6 +177,22 @@ internal class StreamingXmlCharReader(
         pushback[pushLen++] = ch
     }
 
+    /** Moves to the next [stop] and leaves it unread. False at the end of the document. */
+    fun skipUntil(stop: Char): Boolean {
+        while (pushLen > 0) {
+            if (pushback[pushLen - 1] == stop.code) return true
+            pushLen--
+        }
+        atStart = false
+        while (bufPos < bufLen || refill()) {
+            while (bufPos < bufLen) {
+                if (charBuf[bufPos] == stop) return true
+                bufPos++
+            }
+        }
+        return false
+    }
+
     fun pushBackChars(chars: IntArray, count: Int) {
         for (i in count - 1 downTo 0) {
             pushBack(chars[i])
@@ -417,6 +433,9 @@ internal interface XmltvPullCallbacks {
     fun onCharacters(text: String)
 
     fun onEndElement(tagLower: String)
+
+    /** The open programme or channel is malformed and will not get its end element. */
+    fun onDiscardEntry() = Unit
 }
 
 internal class PureXmltvPullParser(
@@ -429,9 +448,11 @@ internal class PureXmltvPullParser(
     private val entityLookahead = IntArray(32)
     private val elementStack = ArrayList<String>(16)
     private var sawRootTv = false
+    private var damagedEntries = 0
 
     companion object {
         private const val MAX_ELEMENT_DEPTH = 256
+        private const val MAX_DAMAGED_ENTRIES = 100
         internal const val MAX_NAME_CHARS = 256
         internal const val MAX_ATTR_VALUE_CHARS = 8_192
         private const val ATTR_SB_SHRINK_THRESHOLD = 1_024
@@ -465,14 +486,8 @@ internal class PureXmltvPullParser(
 
     private fun parseText(callbacks: XmltvPullCallbacks) {
         if (!callbacks.wantsText()) {
-            while (true) {
-                val c = reader.nextChar()
-                if (c < 0) return
-                if (c == '<'.code) {
-                    reader.pushBack(c)
-                    return
-                }
-            }
+            reader.skipUntil('<')
+            return
         }
         textSb.setLength(0)
         var anyNonWhitespace = false
@@ -544,16 +559,29 @@ internal class PureXmltvPullParser(
         if (!closed) {
             throw okio.IOException("Truncated XMLTV: unterminated end tag </$nameSb>")
         }
-        val tag = nameSb.toString()
-        if (tag.isEmpty()) {
+        if (nameSb.isEmpty()) {
             throw okio.IOException("Malformed XMLTV: empty end tag </>")
         }
-        if (elementStack.isEmpty() || elementStack.last() != tag) {
-            val expected = elementStack.lastOrNull() ?: "<none>"
-            throw okio.IOException("Malformed XMLTV: unexpected </$tag> (expected </$expected>)")
+        val open = elementStack.lastOrNull()
+            ?: throw okio.IOException("Malformed XMLTV: unexpected </$nameSb> outside <tv>")
+        if (open.contentEquals(nameSb)) {
+            elementStack.removeAt(elementStack.size - 1)
+            callbacks.onEndElement(open)
+        } else {
+            // A stray end tag closes nothing. One that matches further out also closes what was left open inside it.
+            val match = elementStack.lastIndexOf(nameSb.toString())
+            if (match == 0) throw okio.IOException("Truncated XMLTV: </tv> inside <$open>")
+            discardDamaged(callbacks, if (match < 0) elementStack.size else match)
         }
-        elementStack.removeAt(elementStack.size - 1)
-        callbacks.onEndElement(tag)
+    }
+
+    /** Drops the entry being read and closes the elements from [depth] on, so one damaged entry costs only itself. */
+    private fun discardDamaged(callbacks: XmltvPullCallbacks, depth: Int) {
+        if (++damagedEntries > MAX_DAMAGED_ENTRIES) {
+            throw okio.IOException("Malformed XMLTV: more than $MAX_DAMAGED_ENTRIES damaged entries")
+        }
+        while (elementStack.size > depth) elementStack.removeAt(elementStack.size - 1)
+        callbacks.onDiscardEntry()
     }
 
     private fun parseStartTag(callbacks: XmltvPullCallbacks) {
@@ -694,6 +722,10 @@ internal class PureXmltvPullParser(
             }
             sawRootTv = true
         }
+        if (tagLower == "programme" || tagLower == "channel") {
+            val unclosed = elementStack.indexOfFirst { it == "programme" || it == "channel" }
+            if (unclosed >= 0) discardDamaged(callbacks, unclosed)
+        }
         if (elementStack.size >= MAX_ELEMENT_DEPTH) {
             throw okio.IOException("Malformed XMLTV: element nesting exceeds $MAX_ELEMENT_DEPTH")
         }
@@ -789,22 +821,14 @@ internal class PureXmltvPullParser(
 
     private fun readCdata(callbacks: XmltvPullCallbacks) {
         if (!callbacks.wantsText()) {
-            while (true) {
-                val c = reader.nextChar()
-                if (c < 0) throw okio.IOException("Truncated XMLTV: unterminated <![CDATA[")
-                if (c == ']'.code) {
-                    val n1 = reader.nextChar()
-                    if (n1 < 0) throw okio.IOException("Truncated XMLTV: unterminated <![CDATA[")
-                    if (n1 == ']'.code) {
-                        var n2 = reader.nextChar()
-                        while (n2 == ']'.code) n2 = reader.nextChar()
-                        if (n2 < 0) throw okio.IOException("Truncated XMLTV: unterminated <![CDATA[")
-                        if (n2 == '>'.code) return
-                        continue
-                    }
-                    reader.pushBack(n1)
-                }
+            while (reader.skipUntil(']')) {
+                reader.nextChar()
+                var c = reader.nextChar()
+                if (c != ']'.code) continue
+                while (c == ']'.code) c = reader.nextChar()
+                if (c == '>'.code) return
             }
+            throw okio.IOException("Truncated XMLTV: unterminated <![CDATA[")
         }
         textSb.setLength(0)
         while (true) {
