@@ -51,6 +51,7 @@ import com.sun.jna.Platform
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -62,6 +63,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.awt.GraphicsEnvironment
 import java.awt.SystemTray
 import java.io.File
@@ -273,7 +275,7 @@ internal class DesktopAppServices(
      * 1. Flush stop reports while store/network are still active.
      * 2. Cancel [appScope] BEFORE calling [DialbirdStore.onCleared] on the Swing EDT so no EDT
      *    collector races `StreamCapacity` or store teardown.
-     * 3. Cancel [guiSyncLease] + [guiSyncLeaseScope], close engines/bridges/DB/single-instance lock.
+     * 3. Cancel [guiSyncLease] + [guiSyncLeaseScope], close engines/bridges, wait for running work, then close DB/single-instance lock.
      */
     fun performShutdown(
         powerInhibitor: DesktopPowerInhibitor,
@@ -308,7 +310,9 @@ internal class DesktopAppServices(
             runCatching { artworkHost.shutdown() }
             runCatching { guiSyncLease.close() }
             runCatching { guiSyncLeaseScope.cancel() }
-            runCatching { closeDatabase() }
+            // Closing the database under a running statement would crash the process. Without the close, SQLite recovers its log at the next start.
+            val idle = runBlocking { withTimeoutOrNull(3_000L) { appScope.coroutineContext[Job]?.join() } }
+            if (idle != null) runCatching { closeDatabase() }
             runCatching { singleInstanceLock?.close() }
             SwingUtilities.invokeLater { onCompleteOnEdt() }
         }, "dialbird-desktop-shutdown").apply {

@@ -1005,6 +1005,14 @@ class JellyfinControllerTest {
         assertEquals(listOf("DELETE converted"), requests.toList())
     }
 
+    /** Closing the native database under a running statement would crash the test process. */
+    private suspend fun TestScope.closeAfterWork(db: DialbirdDatabase) {
+        val children = backgroundScope.coroutineContext[kotlinx.coroutines.Job]!!.children.toList()
+        children.forEach { it.cancel() }
+        children.forEach { it.join() }
+        db.close()
+    }
+
     @Test fun stopThatCannotBeDeliveredIsQueuedAndSentLater() = runTest(dispatcher) {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
         try {
@@ -1038,7 +1046,7 @@ class JellyfinControllerTest {
             awaitCondition { stops.isNotEmpty() }
             assertTrue(stops.single().contains("610000000"))
         } finally {
-            db.close()
+            closeAfterWork(db)
         }
     }
 
@@ -1052,7 +1060,7 @@ class JellyfinControllerTest {
             e.c.flushActiveSessionStops(isCasting = false, activeTarget = target(), slot0PositionMs = 42_000L)
             assertEquals(listOf("m1" to 42_000L), db.plexOfflineProgressOutboxDao().getPending().map { it.ratingKey to it.positionMs })
         } finally {
-            db.close()
+            closeAfterWork(db)
         }
     }
 
@@ -1090,7 +1098,7 @@ class JellyfinControllerTest {
             awaitPending(own)
             assertTrue(dao.getPending().single().markedWatched)
         } finally {
-            db.close()
+            closeAfterWork(db)
         }
     }
 
@@ -1120,7 +1128,7 @@ class JellyfinControllerTest {
             assertEquals(listOf("m1" to 61_000L), dao.getPending().map { it.ratingKey to it.positionMs })
         } finally {
             release.countDown()
-            db.close()
+            closeAfterWork(db)
         }
     }
 
@@ -1133,7 +1141,7 @@ class JellyfinControllerTest {
             e.c.flushActiveSessionStops(isCasting = false, activeTarget = target(), slot0PositionMs = 5_400_000L)
             assertTrue(db.plexOfflineProgressOutboxDao().getPending().isEmpty())
         } finally {
-            db.close()
+            closeAfterWork(db)
         }
     }
 

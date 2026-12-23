@@ -195,6 +195,16 @@ class DesktopUnplayableFileTest {
     }
 
     @Test
+    fun filmWhoseAddressIsRefusedEndsInAnError() {
+        LibMpvNative.apiForTest = mpv
+        runStore { store ->
+            withContext(Dispatchers.Main) { store.openIptvVodPlayback(film("ftp://192.168.0.50/film.mkv")) }
+            store.awaitError()
+            assertEquals(0, mpv.loads.size)
+        }
+    }
+
+    @Test
     fun plexAndJellyfinConvertOnceBeforeTheErrorIsShown() {
         LibMpvNative.apiForTest = mpv
         val opens = listOf<(DialbirdStore) -> Unit>(

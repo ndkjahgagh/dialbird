@@ -1677,6 +1677,8 @@ class LibMpvPlaybackEngine(
                         slotId = slotId,
                         channelId = channelId,
                         prepGen = externalPrepGen,
+                        // Recovery and its error message only run while playback is wanted.
+                        playWhenReady = desiredPlayWhenReady,
                         isLive = currentConfig.isLive,
                         isMultiView = currentConfig.isMultiView,
                         format = currentConfig.forcedFormat,

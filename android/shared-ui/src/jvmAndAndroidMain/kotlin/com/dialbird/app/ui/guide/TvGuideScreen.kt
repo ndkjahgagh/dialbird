@@ -1144,7 +1144,8 @@ fun TvGuideScreen(
                     isTvDevice = state.isTvDevice,
                     controller = listPreviewController,
                 )
-                ChannelListPreviewSection(
+                // Until the first list is ready, a running preview would look like a channel that is not listed.
+                if (projectionState.key != null) ChannelListPreviewSection(
                     state = state,
                     viewModel = viewModel,
                     previewableChannels = displayedChannels,
