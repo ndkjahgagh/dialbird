@@ -31,7 +31,7 @@ import java.nio.file.StandardOpenOption
  *
  * Only an EPG refresh of sources that were already synced once is done (the first, full catalog sync stays with
  * the GUI), and only when:
- * - DVR and background sync (`bg_sync_enabled`, Settings) are on and at least one Auto-DVR rule is enabled;
+ * - DVR and background sync (`bg_sync_enabled`, Settings) are on and [loadDaemonRecordingRules] finds at least one rule;
  * - the desktop GUI is not running (it refreshes in-process on the same interval; two processes must not stage
  *   the same guide concurrently) and the cross-process [EpgRefreshLease] is free. The lease is held for the whole
  *   refresh, so a GUI started mid-refresh waits for it instead of syncing concurrently (no check-then-act race);
@@ -79,7 +79,7 @@ class DaemonEpgRefresher(
     suspend fun refreshIfDue(): Outcome {
         if (!ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) return Outcome.DISABLED
         if (!prefs.getBoolean(PREF_BG_SYNC_ENABLED, true)) return Outcome.DISABLED
-        if (db.autoDvrRuleDao().getEnabled().isEmpty()) return Outcome.DISABLED
+        if (loadDaemonRecordingRules(prefs, db).rules.isEmpty()) return Outcome.DISABLED
         if (isDesktopUiRunning()) return Outcome.GUI_RUNNING
         if (db.recordingDao().pending().any { it.status == Recording.ACTIVE }) return Outcome.BUSY
 

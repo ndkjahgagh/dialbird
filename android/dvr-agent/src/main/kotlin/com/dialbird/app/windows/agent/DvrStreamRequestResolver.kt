@@ -9,6 +9,7 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.ingest.DispatcharrFailoverPolicy
+import com.dialbird.app.data.mapping.ChannelFeedKeys
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.recording.CaptureError
@@ -51,7 +52,8 @@ internal class DvrStreamRequestResolver(
         val title = rec.channelTitle.trim()
         val direct = dao.getById(rec.channelId)
         if (direct != null && direct.sourceId == rec.sourceId &&
-            (if (feed.isNotEmpty()) direct.canonicalKey == feed else title.isNotEmpty() && direct.title.trim().equals(title, true))
+            (if (feed.isNotEmpty()) ChannelFeedKeys.isBookedChannel(direct, rec.channelId, rec.sourceId, feed)
+            else title.isNotEmpty() && direct.title.trim().equals(title, true))
         ) return direct
 
         // An ID can be recycled between booking and air time. Never rescue a different feed by title.

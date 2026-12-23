@@ -284,6 +284,7 @@ class WindowsDvrExecutor(
                 val fallbackReason = AtomicReference<String?>(null)
                 var smbConfig = SmbDvrConfig()
                 var priorSmbConfig = SmbDvrConfig()
+                var recordingFolderFallback: String? = null
                 var captureNote = ""
                 var captureError: Throwable? = null
                 var virtualMachineError: VirtualMachineError? = null
@@ -328,7 +329,9 @@ class WindowsDvrExecutor(
                         WindowsRecordingStorage.candidateRecordingDirs(activeRec, paths, prefs).firstOrNull()
                             ?: WindowsRecordingStorage.resolveRecordingDir(activeRec, paths, prefs)
                     } else {
-                        WindowsRecordingStorage.resolveRecordingDir(activeRec, paths, prefs)
+                        WindowsRecordingStorage.resolveRecordingDir(activeRec, paths, prefs) {
+                            recordingFolderFallback = "Recording folder unavailable; saved to the default folder"
+                        }
                     }.apply { mkdirs() }
                     // Resumed captures never overwrite the parts written before the interruption.
                     val recDir = if (resumed) WindowsRecordingStorage.newCaptureDirectory(baseRecDir) else baseRecDir
@@ -573,7 +576,9 @@ class WindowsDvrExecutor(
                         stoppedByUser = stoppedByUser,
                         wasCancelled = wasCancelled,
                         captureNote = captureNote,
-                        storageFallback = fallbackReason.get(),
+                        // The local folder only matters when the media did not end up on the NAS.
+                        storageFallback = fallbackReason.get()
+                            ?: recordingFolderFallback.takeIf { effectiveSmbRelativePath == null },
                         resumed = resumed,
                         daemonShutdownMidWindow = daemonShutdownMidWindow,
                         startedLate = startedLate,
@@ -917,12 +922,18 @@ class WindowsDvrExecutor(
             val captureFailure = captureError as? CaptureError
             val captureDiagnostic = captureFailure?.message?.takeIf { it.isNotBlank() }
             return when {
+                // Nothing captured yet and the window is still open: re-queue the row, since recovery never retries
+                // FAILED rows. A capture that had already failed on its own keeps that verdict.
+                !hasMedia && daemonShutdownMidWindow && !stoppedByUser && captureError == null -> {
+                    val code = if (resumed) RecordingDetailCodes.INTERRUPTED_RESUMED else RecordingDetailCodes.SCHEDULED
+                    Triple(Recording.SCHEDULED, code, "")
+                }
                 !hasMedia -> {
                     val code = captureFailure?.detailCode ?: when {
                         // M161: stoppedByUser takes precedence over daemonShutdownMidWindow so a user Stop
                         // (SIGTERM on Linux/macOS) is never mislabeled as an interruption.
-                        stoppedByUser || wasCancelled -> RecordingDetailCodes.STOPPED_BY_USER
-                        daemonShutdownMidWindow -> RecordingDetailCodes.INTERRUPTED
+                        stoppedByUser -> RecordingDetailCodes.STOPPED_BY_USER
+                        wasCancelled || daemonShutdownMidWindow -> RecordingDetailCodes.INTERRUPTED
                         else -> RecordingDetailCodes.STREAM_ERROR
                     }
                     Triple(Recording.FAILED, code, captureDiagnostic.orEmpty())
@@ -1030,6 +1041,7 @@ class WindowsDvrExecutor(
 
         internal val loopbackHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
+                .proxy(java.net.Proxy.NO_PROXY)
                 .connectionPool(IptvHttpClient.sharedBaseClient.connectionPool)
                 .dispatcher(IptvHttpClient.sharedBaseClient.dispatcher)
                 .connectTimeout(10, TimeUnit.SECONDS)

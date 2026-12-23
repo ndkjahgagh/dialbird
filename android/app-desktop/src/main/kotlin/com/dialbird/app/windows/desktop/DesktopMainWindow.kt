@@ -182,6 +182,12 @@ internal object DesktopMainWindowPolicies {
     }
 }
 
+/** URI of the folder chosen in [pick]; null when cancelled or when the native dialog fails, so callers always get a result. */
+internal suspend fun pickedFolderUriOrNull(pick: () -> java.io.File?): String? =
+    runSuspendCatching { pick() }
+        .onFailure { System.err.println("DVR folder picker failed: ${it.javaClass.simpleName}") }
+        .getOrNull()?.toURI()?.toString()
+
 @Composable
 internal fun ApplicationScope.DesktopApplicationHost(
     services: DesktopAppServices,
@@ -1067,8 +1073,7 @@ internal fun ApplicationScope.DesktopApplicationHost(
         val folderPickerLauncher: ((String?) -> Unit) -> Unit = remember {
             { callback ->
                 ioScope.launch(Dispatchers.IO) {
-                    val picked = uiBridge.pickDvrFolder(window)
-                    val uriString = picked?.toURI()?.toString()
+                    val uriString = pickedFolderUriOrNull { uiBridge.pickDvrFolder(window) }
                     withContext(Dispatchers.Main) {
                         if (uriString != null) {
                             store.setDvrSafTreeUri(uriString)

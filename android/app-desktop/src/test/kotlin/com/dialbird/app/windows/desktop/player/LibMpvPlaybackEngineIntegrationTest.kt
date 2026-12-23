@@ -8,6 +8,7 @@ import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.sun.jna.Platform
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -19,6 +20,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.nio.file.Files
 
 class LibMpvPlaybackEngineIntegrationTest {
@@ -61,6 +64,49 @@ class LibMpvPlaybackEngineIntegrationTest {
         val demo = File(requireNotNull(System.getProperty("dialbird.testMedia.demo")))
         check(demo.isFile && demo.length() > 10_000L) { "Missing bundled playback fixture: $demo" }
         return List(4) { demo }
+    }
+
+    @Test
+    fun pauseOrPlayIssuedWhileAnOpenIsResolvingDecidesHowTheStreamStarts() = runBlocking {
+        assumeTrue("libmpv Windows test requires Windows + libmpv-2.dll", Platform.isWindows() && LibMpvNative.isAvailable())
+
+        val tempDir = Files.createTempDirectory("dialbird-mpv-intent-").toFile()
+        // Connections sit in the backlog unanswered, so each stream stays in its opening state.
+        val server = ServerSocket(0, 8, InetAddress.getLoopbackAddress())
+        val engine = LibMpvPlaybackEngine(
+            paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories(),
+            audioEndpointMonitor = null,
+        )
+        try {
+            val slot = engine.acquireSlot(0)
+            // The first open creates the native handle; the later ones reuse it in both directions.
+            for ((index, wantsPlayback) in listOf(false, true, false).withIndex()) {
+                val stream = ResolvedPlaybackRequest(
+                    url = "http://127.0.0.1:${server.localPort}/live/$index.ts",
+                    userAgent = "DialbirdTest/1.0",
+                    allowPrivateLan = true,
+                )
+                slot.open(
+                    request = stream.copy(
+                        resolvePortalLinkSuspend = {
+                            slot.setPlayWhenReady(wantsPlayback)
+                            // Let the queued native command drain before the open takes the command lock.
+                            delay(300L)
+                            stream
+                        },
+                    ),
+                    config = SlotPlaybackConfig(channelId = "intent-$index", isLive = true, playWhenReady = !wantsPlayback),
+                )
+                delay(500L)
+                val state = engine.slots.value[0]
+                assertEquals("intent-$index", state?.channelId)
+                assertEquals("Open $index lost the latest command", wantsPlayback, state?.playWhenReady)
+            }
+        } finally {
+            engine.shutdown()
+            server.close()
+            tempDir.deleteRecursively()
+        }
     }
 
     @Test

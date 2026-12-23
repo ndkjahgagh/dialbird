@@ -452,6 +452,7 @@ class V354DvrAgentHardeningAndOptTest {
 
             assertFalse("loopbackHttpClient must disable automatic redirects", WindowsDvrExecutor.loopbackHttpClient.followRedirects)
             assertFalse("loopbackHttpClient must disable automatic SSL redirects", WindowsDvrExecutor.loopbackHttpClient.followSslRedirects)
+            assertEquals("loopbackHttpClient must bypass the system proxy", java.net.Proxy.NO_PROXY, WindowsDvrExecutor.loopbackHttpClient.proxy)
         } finally {
             StreamUrlResolver.setStrictHttpsCredentialsEnabled(prevStrict)
             tempDir.deleteRecursively()
@@ -710,6 +711,13 @@ class V354DvrAgentHardeningAndOptTest {
             assertEquals(null, resolver.resolveMatchedChannel(recycled, db) { false })
             assertEquals("canon-same", resolver.resolveMatchedChannel(recycled, db) { true }?.canonicalKey)
             assertEquals(null, resolver.resolveMatchedChannel(recycled.copy(feedKey = "gone", channelTitle = "News 24"), db) { true })
+            db.channelDao().insertBatch(listOf(
+                ChannelEntity("ch-tagged", "src-1", "uk", title = "UK: BBC One", canonicalKey = "lin:BBC ONE@UK"),
+                ChannelEntity("ch-untagged", "src-1", "us", title = "BBC One", canonicalKey = "lin:BBC ONE"),
+            ))
+            val storedBeforeSuffix = ambRec.copy(channelId = "ch-tagged", feedKey = "lin:BBC ONE")
+            assertEquals("ch-tagged", resolver.resolveMatchedChannel(storedBeforeSuffix, db) { true }?.channelId)
+            assertEquals(null, resolver.resolveMatchedChannel(storedBeforeSuffix.copy(feedKey = "lin:ITV"), db) { true })
             val sameCanonRec = ambRec.copy(id = "r-same", channelTitle = "News 24")
             assertEquals("ch-dup-1", resolver.resolveMatchedChannel(sameCanonRec, db) { true }?.channelId)
         } finally {

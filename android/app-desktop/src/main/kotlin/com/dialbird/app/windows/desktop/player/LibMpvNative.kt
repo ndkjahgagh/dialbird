@@ -497,7 +497,13 @@ internal object LibMpvNative {
         runCatching { cLibrary?.setlocale(category, "C") }
     }
 
-    val api: LibMpvApi by lazy { loadApi() }
+    /** Test-only stand-in for the native library, used to drive slot behaviour without real media. */
+    @Volatile
+    internal var apiForTest: LibMpvApi? = null
+
+    private val nativeApi: LibMpvApi by lazy { loadApi() }
+
+    val api: LibMpvApi get() = apiForTest ?: nativeApi
 
     fun isAvailable(): Boolean = runCatching { api }.isSuccess
 

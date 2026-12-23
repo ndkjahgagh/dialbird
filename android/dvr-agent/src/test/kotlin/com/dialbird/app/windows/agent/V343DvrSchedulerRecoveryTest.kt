@@ -2,6 +2,7 @@ package com.dialbird.app.windows.agent
 
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.SmbDvrConfig
+import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ExtraEpgSourceEntity
 import com.dialbird.app.recording.SmbRecordingStorage
@@ -13,6 +14,7 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.desktop.DesktopCredentialStore
+import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.recording.AutoDvrRuleTypes
@@ -28,6 +30,12 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.coroutineScope
+import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -689,6 +697,59 @@ class V343DvrSchedulerRecoveryTest {
         db.playlistSourceDao().upsert(source().copy(lastSyncEpochSec = nowSec - 3_600L))
         assertEquals(DaemonEpgRefresher.Outcome.NOT_DUE, refresher.refreshIfDue())
         assertEquals(1, plans.size)
+    }
+
+    @Test
+    fun daemonReportsARefreshWhenOnlyASecondaryGuideFeedIsDown() = withPaths("dialbird-partial-guide-") { paths, db ->
+        val nowMs = System.currentTimeMillis()
+        val nowSec = nowMs / 1000L
+        val format = java.time.format.DateTimeFormatter.ofPattern("uuuuMMddHHmmss Z").withZone(java.time.ZoneOffset.UTC)
+        fun time(sec: Long) = format.format(java.time.Instant.ofEpochSecond(sec))
+        val client = OkHttpClient.Builder()
+            .dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> =
+                    listOf(InetAddress.getByAddress(hostname, byteArrayOf(93.toByte(), 184.toByte(), 216.toByte(), 34)))
+            })
+            .addInterceptor { chain ->
+                val good = chain.request().url.encodedPath == "/good.xml"
+                val body = "<tv><programme channel=\"news\" start=\"${time(nowSec)}\" stop=\"${time(nowSec + 3_600L)}\">" +
+                    "<title>Evening News</title></programme></tv>"
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(if (good) 200 else 503).message("fixture")
+                    .body((if (good) body else "").toResponseBody("application/xml".toMediaType())).build()
+            }
+            .build()
+        db.playlistSourceDao().upsert(source().copy(lastSyncEpochSec = nowSec - 13 * 3_600L))
+        db.channelDao().insertBatch(
+            listOf(
+                ChannelEntity(
+                    channelId = "ch-1", sourceId = "src-1", streamRef = "https://cdn.example.com/news.ts",
+                    tvgId = "news", tvgIdLower = "news", title = "News", visibility = "visible",
+                ),
+            ),
+        )
+        db.autoDvrRuleDao().upsert(
+            AutoDvrRuleEntity(id = "rule-1", label = "News", ruleType = AutoDvrRuleTypes.CHANNEL_SHOW, matchQuery = "News", channelId = "ch-1"),
+        )
+        val refresher = DaemonEpgRefresher(
+            paths = paths,
+            prefs = WindowsPreferencesStore(paths),
+            db = db,
+            secretProvider = InMemorySecretStore().apply {
+                setSecrets(
+                    "src-1",
+                    SourceSecrets(
+                        playlistUrl = "https://provider.example.com/list.m3u",
+                        discoveredEpgUrls = listOf("https://guide.example.com/down.xml", "https://guide.example.com/good.xml"),
+                    ),
+                )
+            },
+            isDesktopUiRunning = { false },
+            httpClient = IptvHttpClient(client),
+        )
+        assertEquals(DaemonEpgRefresher.Outcome.REFRESHED, refresher.refreshIfDue())
+        assertEquals(1, db.epgProgramDao().countForSource("src-1"))
+        assertEquals(DaemonEpgRefresher.Outcome.NOT_DUE, refresher.refreshIfDue())
     }
 
     @Test

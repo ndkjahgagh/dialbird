@@ -526,6 +526,7 @@ class LibMpvPlaybackEngine(
         private val openGeneration = AtomicLong(0L)
         @Volatile private var externalPrepGen: Long = 0L
         @Volatile private var loadedOpenGen: Long = 0L
+        @Volatile private var pendingOpenGen: Long = 0L
         @Volatile private var mpvPtr: Pointer? = null
         @Volatile private var instanceStopFlag: AtomicBoolean? = null
         @Volatile private var activeProxySessionUrl: String? = null
@@ -548,6 +549,9 @@ class LibMpvPlaybackEngine(
         @Volatile private var decoderOverride: VideoDecoderMode? = null
         @Volatile private var renderPaused: Boolean = backgroundAudioOnly
         @Volatile private var isPausedState: Boolean = false
+        // Written under openGenerationLock. A pause or play issued while an open is still resolving has no
+        // loaded file to act on, so the open reads this instead of the config it was started with.
+        @Volatile private var desiredPlayWhenReady: Boolean = true
         @Volatile private var wasPausedForCache: Boolean = false
         @Volatile private var streamInterlaced: Boolean = false
         @Volatile var pictureSettings: DesktopPictureSettings = videoEnhancementConfig.pictureSettings
@@ -708,7 +712,6 @@ class LibMpvPlaybackEngine(
                 var savedReq: ResolvedPlaybackRequest? = null
                 var savedCfg = SlotPlaybackConfig()
                 var resumeMs = 0L
-                var wasPaused = false
                 var expectedGen = 0L
                 var shouldReopen = false
                 var reopenState: InternalReopenState? = null
@@ -730,15 +733,8 @@ class LibMpvPlaybackEngine(
                             }
                             if (shouldReopen) {
                                 resumeMs = cachedPositionMs
-                                wasPaused = isPausedState
-                                val livePtr = mpvPtr
                                 // M177: Preserve speed and chosen audio/sub/video tracks across surface-mode reopen.
-                                reopenState = InternalReopenState(
-                                    speed = currentSpeed,
-                                    aid = livePtr?.let { LibMpvNative.getStringProp(it, "aid") }?.takeIf { it.isNotBlank() },
-                                    sid = livePtr?.let { LibMpvNative.getStringProp(it, "sid") }?.takeIf { it.isNotBlank() },
-                                    vid = livePtr?.let { LibMpvNative.getStringProp(it, "vid") }?.takeIf { it.isNotBlank() },
-                                )
+                                reopenState = mpvPtr?.let(::snapshotReopenState)
                             }
                             if (shouldReopen) teardownMpvInstanceLocked(shutdownRenderExecutorAfter = false)
                         }
@@ -747,7 +743,6 @@ class LibMpvPlaybackEngine(
                 val reqToReopen = savedReq
                 if (shouldReopen && reqToReopen != null && !released.get()) {
                     val resumeCfg = savedCfg.copy(
-                        playWhenReady = !wasPaused,
                         startPositionMs = if (!savedCfg.isLive && resumeMs > 0L) resumeMs else savedCfg.startPositionMs,
                     )
                     openInternal(reqToReopen, resumeCfg, expectedOpenGen = expectedGen, internalReopenState = reopenState)
@@ -943,6 +938,12 @@ class LibMpvPlaybackEngine(
             gen > 0 && gen == loadedOpenGen && gen == openGeneration.get() &&
                 !released.get() && !engineReleased.get() && slotPlayers[slotId] === this
 
+        /** True from the moment an open claims its generation until its own loadfile is issued. */
+        private fun isOpenPending(): Boolean {
+            val gen = openGeneration.get()
+            return gen == pendingOpenGen && gen != loadedOpenGen
+        }
+
         private fun refreshSelectedVideo(mpv: Pointer, gen: Long) {
             if (!ownsOutput(gen)) return
             val active = withLiveMpvResult(mpv) {
@@ -1019,7 +1020,7 @@ class LibMpvPlaybackEngine(
                 if (tile) return@launch
                 if (observingOutput(gen, epoch)) {
                     openInternal(
-                        request, currentConfig.copy(playWhenReady = true), expectedOpenGen = gen,
+                        request, currentConfig, expectedOpenGen = gen,
                         internalReopenState = snapshotReopenState(mpv),
                     )
                 }
@@ -1030,7 +1031,10 @@ class LibMpvPlaybackEngine(
                 speed = currentSpeed,
                 aid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "aid") }?.takeIf { it.isNotBlank() },
                 sid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "sid") }?.takeIf { it.isNotBlank() },
-                vid = withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "vid") }?.takeIf { it.isNotBlank() },
+                vid = withLiveMpvResult(mpv) {
+                    // Background audio turns the live track off, so keep the one that must come back.
+                    if (vidSuppressedForBgAudio) savedVidBeforeBgAudio ?: "auto" else LibMpvNative.getStringProp(it, "vid")
+                }?.takeIf { it.isNotBlank() },
             )
 
         private fun startEventLoop(mpv: Pointer, stopFlag: AtomicBoolean) {
@@ -1069,21 +1073,32 @@ class LibMpvPlaybackEngine(
                             positionGen = loadedOpenGen
                         }
                         LibMpvNative.MPV_EVENT_FILE_LOADED -> {
+                            val gen = openGeneration.get()
+                            // The outgoing file can finish loading while a newer open is still resolving.
+                            if (!ownsOutput(gen) || positionGen != gen) continue
                             lastObservedHttpError.set(null)
                             refreshTracksFromMpv(mpv)
-                            val gen = openGeneration.get()
                             applyQueuedExternalSubtitles(mpv, gen)
-                            updateSlotState(slotId) { st ->
-                                st.copy(
-                                    status = SlotPlaybackStatus.READY,
-                                    isConnecting = false,
-                                    isBuffering = false,
-                                    isPlaying = st.playWhenReady,
-                                    hasMediaItem = true,
-                                    cues = emptyList(),
-                                )
+                            val ready = synchronized(openGenerationLock) {
+                                if (!ownsOutput(gen)) {
+                                    false
+                                } else {
+                                    updateSlotState(slotId) { st ->
+                                        st.copy(
+                                            status = SlotPlaybackStatus.READY,
+                                            isConnecting = false,
+                                            isBuffering = false,
+                                            isPlaying = st.playWhenReady,
+                                            hasMediaItem = true,
+                                            cues = emptyList(),
+                                        )
+                                    }
+                                    true
+                                }
                             }
+                            if (!ready) continue
                             dispatchListeners {
+                                if (!ownsOutput(gen)) return@dispatchListeners
                                 it.onPlaybackStatusChanged(slotId, SlotPlaybackStatus.READY)
                                 it.onPlaybackActivityChanged()
                             }
@@ -1174,7 +1189,7 @@ class LibMpvPlaybackEngine(
                         resolvePortalLink = null,
                         resolvePortalLinkSuspend = null,
                     )
-                    val fallbackCfg = currentConfig.copy(startPositionMs = resumeMs)
+                    val fallbackCfg = currentConfig.copy(startPositionMs = resumeMs, playWhenReady = desiredPlayWhenReady)
                     engineScope.launch {
                         if (!released.get() && openGeneration.get() == gen) {
                             openInternal(fallbackReq, fallbackCfg, expectedOpenGen = gen, internalReopenState = fallbackReopenState)
@@ -1557,6 +1572,8 @@ class LibMpvPlaybackEngine(
         }
 
         private fun refreshTracksFromMpv(mpv: Pointer) {
+            // Until loadfile, mpv still lists the outgoing file's tracks.
+            if (isOpenPending()) return
             val arr = withLiveMpvResult(mpv) { handle ->
                 MpvTrackList.read { name -> LibMpvNative.getStringProp(handle, name) }
             } ?: return
@@ -1663,6 +1680,7 @@ class LibMpvPlaybackEngine(
             synchronized(openGenerationLock) {
                 if (released.get() || openGeneration.get() != gen) return
                 loadedOpenGen = 0L
+                pendingOpenGen = 0L
                 positionGen = 0L
                 currentRequest = null
                 pendingSmbFallbackUrl = null
@@ -1770,8 +1788,10 @@ class LibMpvPlaybackEngine(
                 if (expectedOpenGen == null) {
                     val next = openGeneration.incrementAndGet()
                     externalPrepGen = next
+                    pendingOpenGen = next
                     latestAspectMode = config.aspectMode
                     currentConfig = config
+                    desiredPlayWhenReady = config.playWhenReady
                     updateSlotState(slotId) {
                         it.copy(channelId = config.channelId, isLive = config.isLive,
                             isMultiView = config.isMultiView, playWhenReady = config.playWhenReady)
@@ -1781,6 +1801,8 @@ class LibMpvPlaybackEngine(
                     if (!openGeneration.compareAndSet(expectedOpenGen, expectedOpenGen + 1L)) {
                         return
                     }
+                    // A reopen keeps desiredPlayWhenReady: the user may have paused or resumed since the snapshot.
+                    pendingOpenGen = expectedOpenGen + 1L
                     expectedOpenGen + 1L
                 }
             }
@@ -2116,7 +2138,8 @@ class LibMpvPlaybackEngine(
                         lastWasapiStepAtMs.set(MpvAudioMatrix.WASAPI_STEP_TIME_UNSET)
                         wasPausedForCache = false
                         streamInterlaced = false
-                        isPausedState = !config.playWhenReady
+                        val playWhenReady = desiredPlayWhenReady
+                        isPausedState = !playWhenReady
                         renderPipeline.resetRenderFlags()
                         renderPipeline.setImmediateReadbackMode(isPausedState)
                         audioGainPercent = clampedGain
@@ -2130,7 +2153,7 @@ class LibMpvPlaybackEngine(
                                 isMultiView = config.isMultiView,
                                 format = if (config.forcedFormat != StreamFormat.AUTO) config.forcedFormat else guessFormat(resolvedReq.url),
                                 status = SlotPlaybackStatus.BUFFERING,
-                                playWhenReady = config.playWhenReady,
+                                playWhenReady = playWhenReady,
                                 isPlaying = false,
                                 isBuffering = true,
                                 isConnecting = true,
@@ -2186,7 +2209,14 @@ class LibMpvPlaybackEngine(
                         applyAudioDelayLocked(mpv, config.engineConfig.audioSyncOffsetMs.toLong())
                         LibMpvNative.setDoubleProp(mpv, "sub-delay", globalCaptionOffsetMs / 1000.0)
                         LibMpvNative.setDoubleProp(mpv, "speed", currentSpeed.toDouble())
-                        LibMpvNative.setFlagProp(mpv, "pause", !config.playWhenReady)
+                        val startPaused = !desiredPlayWhenReady
+                        LibMpvNative.setFlagProp(mpv, "pause", startPaused)
+                        if (isPausedState != startPaused) {
+                            // mpv sends no change event when a reused handle already holds this value.
+                            isPausedState = startPaused
+                            renderPipeline.setImmediateReadbackMode(startPaused)
+                            updateSlotState(slotId) { it.copy(playWhenReady = !startPaused) }
+                        }
                         syncEffectiveAudioMuteLocked(mpv)
 
                         val startPos = config.startPositionMs
@@ -2524,14 +2554,35 @@ class LibMpvPlaybackEngine(
         }
 
         override fun play() {
-            val gen = openGeneration.get()
+            val gen = recordPlayIntent(playWhenReady = true)
             withLiveMpv(expectedGen = gen) { mpv -> LibMpvNative.setFlagProp(mpv, "pause", false) }
         }
 
         override fun pause() {
             interruptVideoObservation()
-            val gen = openGeneration.get()
+            val gen = recordPlayIntent(playWhenReady = false)
             withLiveMpv(expectedGen = gen) { mpv -> LibMpvNative.setFlagProp(mpv, "pause", true) }
+        }
+
+        private fun recordPlayIntent(playWhenReady: Boolean): Long {
+            var pendingChanged = false
+            val gen = synchronized(openGenerationLock) {
+                desiredPlayWhenReady = playWhenReady
+                // The pending open may have no mpv handle yet to report this change back.
+                if (isOpenPending() && _slots.value[slotId]?.playWhenReady != playWhenReady) {
+                    updateSlotState(slotId) { it.copy(playWhenReady = playWhenReady) }
+                    pendingChanged = true
+                }
+                openGeneration.get()
+            }
+            if (pendingChanged) {
+                dispatchListeners {
+                    if (openGeneration.get() != gen || desiredPlayWhenReady != playWhenReady) return@dispatchListeners
+                    it.onPlayWhenReadyChanged(slotId, playWhenReady)
+                    it.onPlaybackActivityChanged()
+                }
+            }
+            return gen
         }
 
         override fun setPlayWhenReady(playWhenReady: Boolean) {
@@ -2553,6 +2604,10 @@ class LibMpvPlaybackEngine(
         fun stepFrame(forward: Boolean = true) {
             val gen = openGeneration.get()
             val cmd = if (forward) "frame-step" else "frame-back-step"
+            // mpv pauses itself after a frame step.
+            synchronized(openGenerationLock) {
+                if (!isOpenPending()) desiredPlayWhenReady = false
+            }
             withLiveMpv(expectedGen = gen) { mpv ->
                 LibMpvNative.command(mpv, cmd)
                 renderPipeline.triggerPausedFrameDrain()
@@ -2565,6 +2620,7 @@ class LibMpvPlaybackEngine(
                 stopGen = openGeneration.incrementAndGet()
                 externalPrepGen = stopGen
                 loadedOpenGen = 0L
+                desiredPlayWhenReady = false
                 currentRequest = null
                 pendingSmbFallbackUrl = null
                 pendingSmbFallbackResumePosMs = null

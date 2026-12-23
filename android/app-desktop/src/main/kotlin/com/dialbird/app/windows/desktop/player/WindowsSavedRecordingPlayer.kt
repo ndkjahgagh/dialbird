@@ -969,6 +969,8 @@ class WindowsSavedRecordingPlayer(
                     return@launch
                 }
                 slot.setPlaybackSpeed(currentSpeed)
+                // A press between reading wantPlay and slot.open() reached the slot too early to count.
+                if (wantPlay != effectivePlayWhenReady) slot.setPlayWhenReady(wantPlay)
             } finally {
                 if (released.get()) {
                     closeSmbProxy()

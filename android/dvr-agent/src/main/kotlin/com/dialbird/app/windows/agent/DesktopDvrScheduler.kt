@@ -32,8 +32,6 @@ internal fun schedulerRootDigest(paths: WindowsPlatformPaths): String {
     return digest.take(4).joinToString("") { "%02x".format(it) }
 }
 
-internal const val PACKAGED_TASK_HORIZON_MS: Long = 48L * 60L * 60L * 1_000L
-
 data class SchedulerReconcileResult(
     val removedTaskIds: List<String> = emptyList(),
     val updatedTaskIds: List<String> = emptyList(),
@@ -121,9 +119,6 @@ interface DesktopDvrScheduler {
     /** P58: Directory where per-recording schedule hashes are persisted to skip unchanged OS task updates. */
     fun scheduleHashCacheDir(): File? = null
 
-    /** M182: True when running as a packaged MSIX install whose out-of-package tasks should be horizon-bounded. */
-    fun isPackagedInstall(): Boolean = false
-
     /** Changes when an unchanged schedule needs a different agent command line. */
     fun scheduleCommandVersion(): String = ""
 
@@ -188,20 +183,15 @@ interface DesktopDvrScheduler {
         val removed = ArrayList<String>()
         val updated = ArrayList<String>()
         val failed = ArrayList<String>()
-        // M182: Bound packaged MSIX WakeToRun tasks to a 48h horizon so uninstall leaves minimal future wakes.
-        val nowMs = System.currentTimeMillis()
-        val effectiveSchedules = if (isPackagedInstall()) {
-            desiredSchedules.filterValues { startMs -> startMs <= nowMs + PACKAGED_TASK_HORIZON_MS }
-        } else {
-            desiredSchedules
-        }
+        // Every desired start keeps its OS task, however far ahead: nothing re-registers a task while the PC sleeps.
+        // Tasks left behind by an uninstall expire on their own (see WindowsTaskScheduler's EndBoundary).
         val hashFile = scheduleHashCacheDir()?.let { File(it, "schedule-hashes.properties") }
         val prevHashes = loadScheduleHashes(hashFile)
         val nextHashes = HashMap<String, String>(prevHashes.size)
         var hashesDirty = false
 
         for (existingId in existingIds) {
-            if (existingId !in effectiveSchedules) {
+            if (existingId !in desiredSchedules) {
                 if (existingId in activeRecordingIds || isRecordingActiveOrLocked(existingId)) {
                     continue
                 }
@@ -216,8 +206,8 @@ interface DesktopDvrScheduler {
 
         val toCreate = ArrayList<ScheduledTaskRequest>()
         val commandVersion by lazy { scheduleCommandVersion() }
-        val reusableIds by lazy { reusableRecordingIds(existingIds.intersect(effectiveSchedules.keys)) }
-        for ((recId, startMs) in effectiveSchedules) {
+        val reusableIds by lazy { reusableRecordingIds(existingIds.intersect(desiredSchedules.keys)) }
+        for ((recId, startMs) in desiredSchedules) {
             if (!WindowsTaskScheduler.isValidRecordingId(recId)) {
                 failed.add(recId)
                 continue

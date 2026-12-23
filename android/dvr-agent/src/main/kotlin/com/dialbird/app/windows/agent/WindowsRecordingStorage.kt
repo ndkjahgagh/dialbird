@@ -494,11 +494,30 @@ object WindowsRecordingStorage {
         return dir.isDirectory && dir.canWrite()
     }
 
-    fun resolveConfiguredRootDir(paths: WindowsPlatformPaths, prefs: PreferencesStore): File {
-        val configured = parseLocalDirectoryPath(prefs.getString(Recording.PREF_DVR_SAF_TREE_URI))
+    /** The configured recording folder (or the default one), whether or not its volume is currently available. */
+    fun resolveConfiguredRootDir(paths: WindowsPlatformPaths, prefs: PreferencesStore): File =
+        configuredSafTreeDir(prefs) ?: paths.recordingsDir
+
+    /** Folder the recording-folder picker opens in: the configured one, else its nearest existing ancestor. */
+    fun resolvePickerInitialDir(paths: WindowsPlatformPaths, prefs: PreferencesStore): File =
+        generateSequence(configuredSafTreeDir(prefs)) { it.parentFile }.firstOrNull { it.isDirectory }
+            ?: paths.recordingsDir.also { runCatching { paths.ensureDirectories() } }
+
+    /**
+     * Root a new capture writes to. A deleted folder is recreated while its parent still exists; when the volume is
+     * gone the capture goes to the default folder instead of being lost, and [onDefaultFolderFallback] is called.
+     */
+    private fun resolveCaptureRootDir(
+        paths: WindowsPlatformPaths,
+        prefs: PreferencesStore,
+        onDefaultFolderFallback: () -> Unit,
+    ): File {
+        val configured = configuredSafTreeDir(prefs)
         if (configured != null) {
-            if (!isValidWritableDirectory(configured)) throw java.io.IOException("Configured recording volume is offline")
-            return configured
+            // Single-level mkdir only: mkdirs would build a missing mount point on the wrong volume.
+            if (!configured.exists() && configured.parentFile?.isDirectory == true) configured.mkdir()
+            if (isValidWritableDirectory(configured)) return configured
+            onDefaultFolderFallback()
         }
         paths.ensureDirectories()
         return paths.recordingsDir
@@ -708,11 +727,11 @@ object WindowsRecordingStorage {
         recording: Recording,
         paths: WindowsPlatformPaths,
         prefs: PreferencesStore,
+        onDefaultFolderFallback: () -> Unit = {},
     ): File {
-        val root = resolveConfiguredRootDir(paths, prefs)
         val safeId = sanitizeRecordingId(recording.id)
         require(isValidSafeId(safeId)) { "Invalid recording id: ${recording.id}" }
-        return File(root, safeId)
+        return File(resolveCaptureRootDir(paths, prefs, onDefaultFolderFallback), safeId)
     }
 
     /**

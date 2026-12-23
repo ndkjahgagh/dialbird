@@ -664,7 +664,7 @@ internal class DesktopAppServices(
                 localeHost = localeHost,
                 playbackEngine = rawPlaybackEngine,
                 stopLeasedSlot = { playbackEngine.acquireSlot(0).stop() },
-                initialDirProvider = { WindowsRecordingStorage.resolveConfiguredRootDir(paths, prefs) },
+                initialDirProvider = { WindowsRecordingStorage.resolvePickerInitialDir(paths, prefs) },
                 demoRoot = paths.downloadsDir,
                 prefs = prefs,
             )

@@ -51,6 +51,12 @@ class MacOsLaunchdScheduler(
 
     override fun scheduleHashCacheDir(): File = paths.dvrLogsDir
 
+    // Plists embed the agent's absolute path, so a moved .app must re-register them.
+    override fun scheduleCommandVersion(): String {
+        val resolved = resolveAgentCommand()
+        return (listOf(resolved.command) + resolved.baseArguments).joinToString("\u0000", prefix = "|")
+    }
+
     override fun recordingTaskName(recordingId: String, prefix: String): String {
         require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
         require(VALID_PREFIX_RE.matches(prefix)) { "Invalid task prefix: $prefix" }

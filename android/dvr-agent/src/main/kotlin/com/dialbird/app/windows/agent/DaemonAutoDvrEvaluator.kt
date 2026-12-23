@@ -3,11 +3,15 @@ package com.dialbird.app.windows.agent
 import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.PreferencesStore
+import com.dialbird.app.data.config.UxPreferencesStore
+import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.recording.AutoDvrEvaluationResult
 import com.dialbird.app.recording.AutoDvrRuleEvaluator
+import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.ScheduledWindowTrim
 import com.dialbird.app.vm.ExternalProfilePolicy
@@ -15,6 +19,34 @@ import com.dialbird.app.vm.ProfileController
 import kotlinx.serialization.json.Json
 import java.util.Locale
 import kotlin.math.abs
+
+/** What the daemon records without the GUI: enabled Auto-DVR rules plus the owner's auto-recorded followed programmes. */
+internal class DaemonRecordingRules(val owner: UserProfileEntity?, val rules: List<AutoDvrRuleEntity>)
+
+internal suspend fun loadDaemonRecordingRules(prefs: PreferencesStore, db: DialbirdDatabase): DaemonRecordingRules {
+    val activeProfileId = prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID)
+    val profiles = db.userProfileDao().getAll()
+    val owner = AutoDvrRuleEvaluator.resolveAutoDvrOwnerProfile(
+        profiles, profiles.firstOrNull { it.id == activeProfileId },
+    )
+    val followAutoRecordRules = owner?.let {
+        UxPreferencesStore.readFollowedProgrammes(prefs = prefs, profileId = it.id, includeDeleted = false)
+    }.orEmpty()
+        .filter { it.autoRecord && it.titleQuery.isNotBlank() }
+        .map { r ->
+            AutoDvrRuleEntity(
+                id = "follow_${r.id}",
+                label = r.titleQuery.trim().take(80),
+                ruleType = AutoDvrRuleTypes.KEYWORD,
+                matchQuery = r.titleQuery.trim().take(120),
+                channelId = r.channelId?.trim()?.takeIf { it.isNotEmpty() },
+                enabled = true,
+                prePaddingMinutes = prefs.getInt("dvr_pre_padding_min", 0),
+                postPaddingMinutes = prefs.getInt("dvr_post_padding_min", 15),
+            )
+        }
+    return DaemonRecordingRules(owner, db.autoDvrRuleDao().getEnabled() + followAutoRecordRules)
+}
 
 /**
  * D-22: headless Auto-DVR pass for the agent daemon (Android `PeriodicSyncWorker` parity). Without it, rules only
@@ -40,27 +72,9 @@ class DaemonAutoDvrEvaluator(
     /** Runs one evaluation; null when DVR is disabled or there is nothing to evaluate. */
     suspend fun evaluateOnce(): AutoDvrEvaluationResult? {
         if (!ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) return null
-        val activeProfileId = prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID)
-        val profiles = db.userProfileDao().getAll()
-        val owner = AutoDvrRuleEvaluator.resolveAutoDvrOwnerProfile(
-            profiles, profiles.firstOrNull { it.id == activeProfileId },
-        ) ?: return null
-        val followAutoRecordRules = com.dialbird.app.data.config.UxPreferencesStore
-            .readFollowedProgrammes(prefs = prefs, profileId = owner.id, includeDeleted = false)
-            .filter { it.autoRecord && it.titleQuery.isNotBlank() }
-            .map { r ->
-                com.dialbird.app.data.db.AutoDvrRuleEntity(
-                    id = "follow_${r.id}",
-                    label = r.titleQuery.trim().take(80),
-                    ruleType = com.dialbird.app.recording.AutoDvrRuleTypes.KEYWORD,
-                    matchQuery = r.titleQuery.trim().take(120),
-                    channelId = r.channelId?.trim()?.takeIf { it.isNotEmpty() },
-                    enabled = true,
-                    prePaddingMinutes = prefs.getInt("dvr_pre_padding_min", 0),
-                    postPaddingMinutes = prefs.getInt("dvr_post_padding_min", 15),
-                )
-            }
-        val rules = db.autoDvrRuleDao().getEnabled() + followAutoRecordRules
+        val recordingRules = loadDaemonRecordingRules(prefs, db)
+        val owner = recordingRules.owner ?: return null
+        val rules = recordingRules.rules
         if (rules.isEmpty()) return null
         val channels = db.channelDao().getAllEnabledChannels()
         if (channels.isEmpty()) return null

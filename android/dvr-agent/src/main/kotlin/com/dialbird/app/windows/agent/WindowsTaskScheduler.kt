@@ -36,11 +36,13 @@ class WindowsTaskScheduler(
 
     override fun scheduleHashCacheDir(): File = paths.dvrLogsDir
 
-    override fun isPackagedInstall(): Boolean = paths.isPackaged
-
-    // Re-register cached MSIX tasks that previously passed LocalState as an override.
-    override fun scheduleCommandVersion(): String =
-        if (paths.asDesktopPaths().usesPackagedMediaDefaults) "|msix-default-media" else ""
+    // Tasks embed the agent's absolute path, so a relocated portable install must re-register them.
+    override fun scheduleCommandVersion(): String {
+        val resolved = resolveAgentCommand()
+        // Re-register cached MSIX tasks that previously passed LocalState as an override.
+        val mediaMarker = if (paths.asDesktopPaths().usesPackagedMediaDefaults) "|msix-default-media" else ""
+        return (listOf(resolved.command) + resolved.baseArguments).joinToString("\u0000", prefix = "$mediaMarker|")
+    }
 
     override fun recordingTaskName(recordingId: String, prefix: String): String {
         require(isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
