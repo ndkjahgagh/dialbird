@@ -341,8 +341,8 @@ internal class AfrDisplayController(
                         targetModeId = targetModeId,
                         markPending = expectingModeSwitch,
                     )
-                    if (expectingModeSwitch && afrMode != AfrMode.SEAMLESS_ONLY && videoActive && afrSwitchDelayMs > 0) {
-                        onApplyResyncPause(afrSwitchDelayMs)
+                    if (expectingModeSwitch && videoActive) {
+                        resyncPauseMs(afrMode, afrSwitchDelayMs)?.let(onApplyResyncPause)
                     }
                 }
             }
@@ -431,6 +431,15 @@ internal class AfrDisplayController(
         internal const val MAX_AFR_RELATIVE_DIFF = 0.0011f // 0.11% tolerance (e.g. 23.976 vs 24.000)
         internal const val AFR_SWITCH_SETTLE_TIMEOUT_MS = 3_000L
         internal const val MAX_AFR_ATTEMPTS_PER_TARGET = 2
+        private const val DEFAULT_RESYNC_PAUSE_MS = 2_000
+
+        /** Longest time playback is held for a mode switch; reaching the mode ends the hold early. */
+        internal fun resyncPauseMs(afrMode: AfrMode, chosenMs: Int): Int? = when {
+            afrMode == AfrMode.SEAMLESS_ONLY -> null
+            chosenMs > 0 -> chosenMs
+            else -> DEFAULT_RESYNC_PAUSE_MS
+        }
+
         private val HZ_SUFFIX_REGEX = Regex("(?i)hz$")
         private val defaultElapsedClockMs: () -> Long = {
             runCatching { SystemClock.elapsedRealtime() }.getOrElse { System.nanoTime() / 1_000_000L }

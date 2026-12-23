@@ -376,6 +376,9 @@ class AppRuntimeComponentsRemediationTest {
     fun afrDisplayControllerFixesLoopWhitelistFailClosedCadenceTieBreakAndCaseInsensitiveHz() {
         // APP-P1-1 (1): AfrSwitchAttemptGuard prevents infinite DisplayListener loop & caps retries
         var clock = 1_000L
+        assertEquals(2_000, AfrDisplayController.resyncPauseMs(AfrMode.ALWAYS_MATCH, 0))
+        assertEquals(3_000, AfrDisplayController.resyncPauseMs(AfrMode.ALWAYS_MATCH, 3_000))
+        assertEquals(null, AfrDisplayController.resyncPauseMs(AfrMode.SEAMLESS_ONLY, 3_000))
         val guard = AfrDisplayController.AfrSwitchAttemptGuard(
             maxAttemptsPerTarget = 2,
             settleTimeoutMs = 3_000L,

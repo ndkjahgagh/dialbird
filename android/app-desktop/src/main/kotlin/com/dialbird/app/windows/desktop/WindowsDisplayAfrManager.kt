@@ -109,7 +109,6 @@ class WindowsDisplayAfrManager(
             val allowed = !request.isMultiView &&
                 !request.isCasting &&
                 request.videoActive &&
-                request.videoFpsFloat > 1f &&
                 isAfrEnabledForRequest(
                     afrMode = request.afrMode,
                     afrScope = request.afrScope,
@@ -129,7 +128,8 @@ class WindowsDisplayAfrManager(
                     return false
                 }
             }
-            if (request.holdTransition) {
+            // The rate is unknown while a channel opens. Keeping the current mode avoids switching twice.
+            if (request.holdTransition || request.videoFpsFloat <= 1f) {
                 return false
             }
             if (deviceName == null && request.window != null) {

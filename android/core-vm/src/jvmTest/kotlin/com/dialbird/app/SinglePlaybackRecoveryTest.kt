@@ -124,6 +124,29 @@ class SinglePlaybackRecoveryTest {
         assertEquals(0, playback.backgroundLiveAudioReloadCount)
     }
 
+    @Test
+    fun displayModeHoldResumesTheSameLiveStream() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val news = channel("one", 101)
+        seed(store, db, secrets, listOf(news))
+        engine.ownsCapacityLeaseFlag = true
+        tune(store, engine, news)
+        engine.emitFirstFrame()
+        val opens = engine.openCalls.size
+        suspend fun awaitPlaying() = awaitCondition { engine.slots.value.getValue(0).playWhenReady }
+
+        store.applyAfrResyncPause(3_000)
+        assertFalse(engine.slots.value.getValue(0).playWhenReady)
+        store.completeAfrResyncPauseNow()
+        assertTrue(awaitPlaying())
+
+        store.applyAfrResyncPause(100)
+        assertFalse(engine.slots.value.getValue(0).playWhenReady)
+        assertTrue(awaitPlaying())
+        delay(100L)
+        assertEquals(opens, engine.openCalls.size)
+        assertFalse(store.uiState.value.singlePlayer.isPaused)
+    }
+
     private suspend fun openJellyfin(
         store: DialbirdStore,
         engine: StoreTestPlaybackEngine,

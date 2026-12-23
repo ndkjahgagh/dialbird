@@ -8,6 +8,7 @@ import com.dialbird.app.supportsLiveChannelPreview
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.player.BackgroundAudioPolicy
 import com.dialbird.app.player.PlaybackConstants
+import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.PeriodicRefreshOutcome
 import com.dialbird.app.vm.core.VmStringKey
@@ -108,6 +109,18 @@ internal class HostLifecycleCoordinator(
         pausedByAfrResync = false
         val liveState = store.slotState0Internal() ?: return
         if (store.playbackEngine.hasSlot(0) && store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen && liveState.channelId.isNotEmpty()) {
+            resumeAfterAfrResync(liveState)
+        }
+    }
+
+    /** The hold is short, so live keeps its buffer. A jump to the live edge could reopen the stream. */
+    private fun resumeAfterAfrResync(slot: PlayerSlotState) {
+        val handle = store.slot0HandleInternal()
+        val buffered = !slot.isConnecting &&
+            (slot.status == SlotPlaybackStatus.READY || slot.status == SlotPlaybackStatus.BUFFERING)
+        if (slot.isLive && buffered && isHostForeground && handle.ownsCapacityLease()) {
+            handle.play()
+        } else {
             store.resumeSinglePlayerIfPaused()
         }
     }
@@ -135,7 +148,7 @@ internal class HostLifecycleCoordinator(
                 liveState.channelId == expectedCh &&
                 store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen
             ) {
-                store.resumeSinglePlayerIfPaused()
+                resumeAfterAfrResync(liveState)
             }
         }
     }

@@ -407,6 +407,23 @@ class Wave6BDesktopOsIntegrationTest {
         assertEquals(mode24, manager.currentAppliedMode())
         assertEquals(mode60, manager.currentBaselineMode())
 
+        // A channel change reports no rate until the new picture is decoded
+        for (fps in listOf(0f, 23.976f)) {
+            assertFalse(
+                manager.updateForPlayback(
+                    WindowsDisplayAfrManager.AfrUpdateRequest(
+                        afrMode = AfrMode.ALWAYS_MATCH,
+                        afrScope = AfrScope.VOD_ONLY,
+                        videoActive = true,
+                        isLiveStream = false,
+                        videoFpsFloat = fps,
+                    ),
+                ),
+            )
+        }
+        assertEquals(0, restored)
+        assertEquals(1, applied.size)
+
         // Stopping playback restores baseline cleanly
         assertFalse(
             manager.updateForPlayback(
