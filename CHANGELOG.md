@@ -6,6 +6,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+The local database moves to Room schema `v17`. Existing recordings are kept, but 3.6.4 and earlier cannot open an upgraded database.
+
+### Added
+
+- Filter a playlist's channels by include and exclude terms in the source editor. The filter is part of backups and TV cloning.
+- Set a udpxy relay address for LAN multicast playlists.
+- Find Jellyfin servers on the local network, open a title's chapters and see preview images while seeking.
+- Choose between versions of a Plex title. Downloads stay with the version you picked.
+- Reset LAN DVR pairing on desktop to disconnect every paired device.
+- See what uses storage and clear temporary files.
+- On Apple devices, playback resumes after a lost connection, reminders can be viewed and cancelled, and each channel can use its own decoder.
+
+### Changed
+
+- App recordings keep the guide's rating, so the maximum rating also applies to live TV, catch-up and recordings when the guide supplies one.
+- Desktop packages contain only the native libraries for their own operating system and processor.
+- Unchanged playlists and guides no longer rebuild the catalog.
+
+### Removed
+
+- The TV picture-in-picture setting, which had no effect. Phones and tablets keep picture-in-picture.
+
+### Fixed
+
+- Renaming or regrouping an M3U channel keeps its favorites, custom name and bookings.
+- A maximum rating now applies in Multi-View and when playback switches to a backup channel.
+- Team recordings no longer book the same game twice, and recurring recordings work without a search term.
+- Desktop recordings create a missing recordings folder. Windows keeps wake tasks for bookings more than 48 hours away.
+- Watch progress stays with the Plex or Jellyfin account it came from.
+- A recurring rule or channel filter that cannot be used is reported when restoring a backup.
+
 ## [3.6.4] - 2026-12-21 (`versionCode 364`)
 
 ### Fixed
