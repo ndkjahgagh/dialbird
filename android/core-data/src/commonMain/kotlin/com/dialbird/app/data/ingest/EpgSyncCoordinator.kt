@@ -433,9 +433,8 @@ internal object EpgSyncCoordinator {
                 val saved = savedFeeds.drop(1).map { it.split('\t') }.firstOrNull { it[0] == feedKey.toString() }
                 val savedEtag = if (singleFeed) source.epgEtag else saved?.getOrNull(1).orEmpty()
                 val savedLastModified = if (singleFeed) source.epgLastModified else saved?.getOrNull(2).orEmpty()
-                val savedLine = "$feedKey\t$savedEtag\t$savedLastModified"
                 // A feed that fails keeps its rows, so what is known about them still holds.
-                if (reuseValidators) feedValidators[feedKey] = savedLine
+                if (reuseValidators) feedValidators[feedKey] = "$feedKey\t$savedEtag\t$savedLastModified"
                 var lastErr: Exception? = null
                 for ((candIdx, candidateUrl) in candidateUrls.withIndex()) {
                     val usedBackup = candIdx > 0 || preferredXtreamDnsIndex > 0

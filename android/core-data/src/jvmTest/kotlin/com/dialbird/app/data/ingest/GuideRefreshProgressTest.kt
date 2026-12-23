@@ -8,13 +8,16 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.commitStagedGuide
 import com.dialbird.app.data.db.storedProgramsInWindow
+import com.dialbird.app.data.db.toStaging
 import java.net.InetAddress
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
@@ -186,6 +189,21 @@ class GuideRefreshProgressTest {
         repo.syncEpgOnlyEnabledSources()
         assertEquals(8, db.searchTitles("fresh").size)
         assertEquals(emptyList(), db.searchTitles("show"))
+    }
+
+    @Test
+    fun aCommitIsRefusedWhenListingsItReliesOnAreGone() = withRepo("https://guide.example.com/a.xml") { db, _ ->
+        val dao = db.epgProgramDao()
+        fun row(title: String, start: Long) = EpgProgramEntity(
+            sourceId = source.id, tvgIdLower = "news", title = title, startEpochSec = start, endEpochSec = start + 3_600, feedKey = 5L,
+        )
+        dao.insertBatch(listOf(row("Kept", now), row("Later", now + 3_600)))
+        dao.stageAgainstLive(source.id, listOf(row("Kept", now), row("New", now + 3_600)).map { it.toStaging("stage") })
+        dao.pruneExpiredChunk(now + 3_601)
+        assertFailsWith<java.io.IOException> {
+            db.commitStagedGuide("stage", source.id) { dao.commitStagingPrograms("stage", source.id) }
+        }
+        assertEquals(listOf("Later"), db.titles())
     }
 
     @Test
