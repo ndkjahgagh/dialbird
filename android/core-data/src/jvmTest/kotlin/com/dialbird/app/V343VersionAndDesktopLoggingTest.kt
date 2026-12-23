@@ -2,8 +2,6 @@ package com.dialbird.app
 
 import com.dialbird.app.data.config.UserAgentPresets
 import com.dialbird.app.data.desktop.DesktopDiagnosticsLogging
-import com.dialbird.app.data.desktop.DesktopOs
-import com.dialbird.app.data.desktop.DesktopPlatformPaths
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.plex.PlexClient
 import java.io.File
@@ -57,14 +55,6 @@ class V343VersionAndDesktopLoggingTest {
         assertEquals(DialbirdBuildConstants.VERSION_NAME, PlexClient.PLEX_VERSION)
         assertEquals(DialbirdBuildConstants.VERSION_NAME, JellyfinClient.CLIENT_VERSION)
         assertEquals("Dialbird/${DialbirdBuildConstants.VERSION_NAME}", UserAgentPresets.DIALBIRD)
-    }
-
-    @Test
-    fun desktopPathsExposeLogsDirectoryUnderDataRoot() {
-        val root = Files.createTempDirectory("dialbird-paths-test").toFile().also { tempDirs += it }
-        val paths = DesktopPlatformPaths.detect(root)
-        assertEquals(File(paths.rootDir, "Logs"), paths.logsDir)
-        assertTrue(DesktopOs.entries.isNotEmpty())
     }
 
     @Test

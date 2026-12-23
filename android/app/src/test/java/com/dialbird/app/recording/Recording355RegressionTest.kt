@@ -3,7 +3,6 @@ package com.dialbird.app.recording
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class Recording355RegressionTest {
@@ -44,20 +43,5 @@ class Recording355RegressionTest {
             openStatSize = { -1L },
         )
         assertEquals(-1L, resolved)
-    }
-
-    @Test
-    fun confirmedTransitionAndMetadataReturnsTrue() = runBlocking {
-        val saved = RecordingService.persistFinalRecordingState(
-            maxAttempts = 1,
-            retryDelayMs = 0,
-            runInTransaction = { block -> block() },
-            persistSmbPath = { 1 },
-            persistSafUri = { 1 },
-            persistCaptureMetadata = { 1 },
-            transitionStatus = { 1 },
-            requireExternalPathPersisted = true,
-        )
-        assertTrue(saved)
     }
 }

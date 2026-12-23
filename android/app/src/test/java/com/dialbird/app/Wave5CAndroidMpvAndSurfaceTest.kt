@@ -1,7 +1,6 @@
 package com.dialbird.app
 
 import android.content.ComponentCallbacks2
-import android.media.AudioDeviceInfo
 import com.dialbird.app.data.config.DoviProfile7Mode
 import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
@@ -60,10 +59,6 @@ class Wave5CAndroidMpvAndSurfaceTest {
                 bluetoothAudioActive = true,
             ),
         )
-        assertTrue(MpvOptionsBuilder.isBluetoothOutputDeviceType(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP))
-        assertTrue(MpvOptionsBuilder.isBluetoothOutputDeviceType(AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
-        assertTrue(MpvOptionsBuilder.isBluetoothOutputDeviceType(AudioDeviceInfo.TYPE_HEARING_AID))
-        assertFalse(MpvOptionsBuilder.isBluetoothOutputDeviceType(AudioDeviceInfo.TYPE_HDMI))
 
         val cfg = SlotPlaybackConfig(
             channelId = "ch-bt",

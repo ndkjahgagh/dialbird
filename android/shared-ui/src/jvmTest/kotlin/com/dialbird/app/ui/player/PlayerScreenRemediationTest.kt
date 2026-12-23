@@ -165,10 +165,6 @@ class PlayerScreenRemediationTest {
         val pauseCount = AtomicInteger(0)
         val playCount = AtomicInteger(0)
 
-        fun setSlot(slot: PlayerSlotState) {
-            _slots.update { it + (slot.slotId to slot) }
-        }
-
         override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
             override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
                 openCount.incrementAndGet()

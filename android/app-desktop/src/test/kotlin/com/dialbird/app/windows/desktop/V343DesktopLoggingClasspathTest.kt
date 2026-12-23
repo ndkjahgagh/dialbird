@@ -1,7 +1,5 @@
 package com.dialbird.app.windows.desktop
 
-import com.dialbird.app.DialbirdBuildConstants
-import com.dialbird.app.data.config.UserAgentPresets
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -9,7 +7,7 @@ import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 
-/** D-59 / D-33 regression guards for the desktop runtime classpath and version wiring. */
+/** Regression guards for the desktop runtime classpath and logs folder. */
 class V343DesktopLoggingClasspathTest {
     @Test
     fun desktopRuntimeBindsSlf4jToJavaUtilLoggingNotNop() {
@@ -30,10 +28,5 @@ class V343DesktopLoggingClasspathTest {
         } finally {
             root.deleteRecursively()
         }
-    }
-
-    @Test
-    fun desktopDefaultUserAgentTracksBuildVersion() {
-        assertEquals("Dialbird/${DialbirdBuildConstants.VERSION_NAME}", UserAgentPresets.DIALBIRD)
     }
 }

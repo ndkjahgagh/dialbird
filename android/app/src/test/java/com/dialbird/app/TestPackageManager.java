@@ -34,17 +34,9 @@ import java.util.Set;
  * without Robolectric.
  */
 public final class TestPackageManager extends PackageManager {
-    private Set<String> features;
-
-    public TestPackageManager() {
-        this.features = new HashSet<>();
-    }
+    private final Set<String> features;
 
     public TestPackageManager(Set<String> features) {
-        this.features = new HashSet<>(features);
-    }
-
-    public void setFeatures(Set<String> features) {
         this.features = new HashSet<>(features);
     }
 

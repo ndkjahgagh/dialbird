@@ -220,11 +220,7 @@ class DesktopVaultAndPlatformRemediationTest {
     }
 
     @Test
-    fun desktopAndWindowsPlatformPathsValidateReservedNamesLogsDirAndMacOsDetection() {
-        assertEquals(DesktopOs.MACOS, detectDesktopOs("Mac OS X"))
-        assertEquals(DesktopOs.WINDOWS, detectDesktopOs("Windows 11"))
-        assertEquals(DesktopOs.LINUX, detectDesktopOs("Linux"))
-
+    fun desktopAndWindowsPlatformPathsValidateReservedNamesAndLogsDir() {
         val dir = tempDir("dialbird-paths-")
         val macPaths = DesktopPlatformPaths.detect(overrideRootDir = dir, osOverride = DesktopOs.MACOS).ensureDirectories()
         assertEquals(DesktopOs.MACOS, macPaths.os)

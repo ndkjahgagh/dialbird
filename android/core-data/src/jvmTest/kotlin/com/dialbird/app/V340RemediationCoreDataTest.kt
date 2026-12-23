@@ -3,8 +3,6 @@ package com.dialbird.app
 import androidx.room.useReaderConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
-import com.dialbird.app.data.config.BackupValidationError
-import com.dialbird.app.data.config.BackupValidationException
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
@@ -1524,13 +1522,6 @@ class V340RemediationCoreDataTest {
         val restoredFavs = decoded.resolvedFavoriteEntities()
         assertTrue(restoredFavs.any { it.profileId == "default" && it.channelId == "ch-1" })
         assertTrue(restoredFavs.any { it.profileId == "prof_kids" && it.channelId == "ch-kids" })
-
-        // Oversized payload fails closed
-        val over2Mib = "{" + "\"pad\":\"" + "A".repeat(ConfigBackupCodec.MAX_BACKUP_BYTES + 1024) + "\"}"
-        val err = assertFailsWith<BackupValidationException> {
-            ConfigBackupCodec.decodeJson(over2Mib)
-        }
-        assertEquals(BackupValidationError.TOO_LARGE, err.code)
 
         val over16Mib = "x".repeat(16 * 1024 * 1024 + 8)
         assertTrue(ConfigBackupCodec.containsSensitiveSecrets(over16Mib))

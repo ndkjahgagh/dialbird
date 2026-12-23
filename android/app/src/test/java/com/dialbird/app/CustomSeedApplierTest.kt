@@ -1,7 +1,6 @@
 package com.dialbird.app
 
 import android.content.ContextWrapper
-import android.content.SharedPreferences
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.CustomSeedImporter
 import com.dialbird.app.data.config.CustomSeedRecoveryStore
@@ -12,6 +11,7 @@ import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.testing.DialbirdGlobalStateRule
+import com.dialbird.app.testing.InMemorySharedPreferences
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -39,42 +39,6 @@ class CustomSeedApplierTest {
         override fun readSeedRecovery(): String? = recovery
         override fun writeSeedRecovery(value: String?) {
             recovery = value
-        }
-    }
-
-    private class SimplePrefs : SharedPreferences {
-        private val data = LinkedHashMap<String, Any?>()
-        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
-        override fun getString(key: String?, defValue: String?): String? = data[key] as? String ?: defValue
-        @Suppress("UNCHECKED_CAST")
-        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
-            (data[key] as? Set<String>)?.toMutableSet() ?: defValues
-        override fun getInt(key: String?, defValue: Int): Int = data[key] as? Int ?: defValue
-        override fun getLong(key: String?, defValue: Long): Long = data[key] as? Long ?: defValue
-        override fun getFloat(key: String?, defValue: Float): Float = data[key] as? Float ?: defValue
-        override fun getBoolean(key: String?, defValue: Boolean): Boolean = data[key] as? Boolean ?: defValue
-        override fun contains(key: String?): Boolean = key != null && data.containsKey(key)
-        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
-        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
-        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
-            private val updates = LinkedHashMap<String, Any?>()
-            private var cleared = false
-            override fun putString(key: String?, value: String?) = apply { if (key != null) updates[key] = value }
-            override fun putStringSet(key: String?, values: MutableSet<String>?) = apply { if (key != null) updates[key] = values?.toSet() }
-            override fun putInt(key: String?, value: Int) = apply { if (key != null) updates[key] = value }
-            override fun putLong(key: String?, value: Long) = apply { if (key != null) updates[key] = value }
-            override fun putFloat(key: String?, value: Float) = apply { if (key != null) updates[key] = value }
-            override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) updates[key] = value }
-            override fun remove(key: String?) = apply { if (key != null) updates[key] = null }
-            override fun clear() = apply { cleared = true }
-            override fun commit(): Boolean {
-                apply()
-                return true
-            }
-            override fun apply() {
-                if (cleared) data.clear()
-                updates.forEach { (k, v) -> if (v == null) data.remove(k) else data[k] = v }
-            }
         }
     }
 
@@ -214,7 +178,7 @@ class CustomSeedApplierTest {
     @Test
     fun applyIfNeededSuspendHandlesMissingOversizeInvalidUtf8AndSha256Idempotency() = runBlocking {
         val ctx = ContextWrapper(null)
-        val prefs = SimplePrefs()
+        val prefs = InMemorySharedPreferences()
         val secrets = CombinedSeedSecretStore()
         val dbOpens = AtomicInteger(0)
 

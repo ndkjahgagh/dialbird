@@ -252,9 +252,6 @@ internal object MpvOptionsBuilder {
             .replace("\u0000", "")
             .trim()
 
-    internal fun isBluetoothOutputDeviceType(type: Int): Boolean =
-        DialbirdAudioCapabilities.isBluetoothAudioDeviceType(type)
-
     internal fun isBluetoothAudioOutputActive(context: Context): Boolean =
         DialbirdAudioCapabilities.isBluetoothAudioOutputActive(context)
 
