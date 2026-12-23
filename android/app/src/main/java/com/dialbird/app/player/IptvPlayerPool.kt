@@ -430,6 +430,7 @@ class IptvPlayerPool(
         internal val tileLivenessTracker = TileLivenessTracker()
         internal val fpsCollapseDetector = SustainedFpsCollapseDetector()
         internal var lastAudioSinkRef: AudioSink? = null
+        internal val zapDecoders = ZapDecoderRetention { player.setForegroundMode(it) }
         internal var activeSpatializerSkipDownmix: Boolean = false
     }
 
@@ -546,7 +547,11 @@ class IptvPlayerPool(
         }
     }
 
-    fun stopStream(slot: ManagedSlot, clearItems: Boolean = true) {
+    fun stopStream(slot: ManagedSlot, clearItems: Boolean = true) =
+        stopStream(slot, clearItems, keepDecoders = false)
+
+    private fun stopStream(slot: ManagedSlot, clearItems: Boolean, keepDecoders: Boolean) {
+        val renderedFrame = slot.firstFrameRendered
         slot.prepGen++
         cancelBlackScreenWatchdog(slot)
         cancelFrameWatchdog(slot)
@@ -604,6 +609,8 @@ class IptvPlayerPool(
             }
         }
         slot.player.playWhenReady = false
+        // The stream itself closes either way. Only the fate of idle decoders differs.
+        if (keepDecoders) slot.zapDecoders.begin(renderedFrame) else slot.zapDecoders.end()
         slot.player.stop()
         if (clearItems) slot.player.clearMediaItems()
         if (!slot.isMultiViewMode) {
@@ -790,6 +797,8 @@ class IptvPlayerPool(
         unregisterActivePool(this)
     }
 
+    private var underMemoryPressure = false
+
     private val clearTrimMemoryRunnable = Runnable {
         clearMemoryPressureInternal()
     }
@@ -810,6 +819,7 @@ class IptvPlayerPool(
 
     private fun clearMemoryPressureInternal() {
         if (poolReleased) return
+        underMemoryPressure = false
         mainHandler.removeCallbacks(clearTrimMemoryRunnable)
         for (slot in slots.values) {
             if (!slot.released) {
@@ -832,8 +842,10 @@ class IptvPlayerPool(
         if (poolReleased) return
         val dispatch = Runnable {
             if (poolReleased) return@Runnable
+            underMemoryPressure = level > 0
             for (slot in slots.values) {
                 if (!slot.released) {
+                    if (underMemoryPressure) slot.zapDecoders.end()
                     slot.loadControl.shedBuffersForMemoryPressure(level)
                 }
             }
@@ -1598,6 +1610,7 @@ class IptvPlayerPool(
             // has no per-tile pause UI and unplugging headphones would otherwise freeze every tile.
             .setHandleAudioBecomingNoisy(!isMultiView)
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
+            .experimentalSetForegroundModeTimeoutMs(ZapDecoderRetention.RELEASE_TIMEOUT_MS)
             .build()
 
         if (assHandler != null) {
@@ -1759,6 +1772,34 @@ class IptvPlayerPool(
             .build()
     }
 
+    private fun canKeepDecoders(
+        slot: ManagedSlot,
+        channelId: String,
+        request: ResolvedPlaybackRequest,
+        isLive: Boolean,
+    ): Boolean {
+        fun ResolvedPlaybackRequest.isProtected() = drmConfig != null && drmConfig?.scheme != DrmScheme.NONE
+        val state = slot.player.playbackState
+        return slot.zapDecoders.canRetain(
+            ZapDecoderConditions(
+                isNewChannel = channelId != slot.currentChannelId,
+                wasLive = slot.isLiveStream,
+                isLive = isLive,
+                isMultiView = slot.isMultiViewMode,
+                tunneling = slot.tunnelingActive,
+                backgroundAudioOnly = isBackgroundAudioOnly,
+                hdr = detectHdrFormat(slot.player.videoFormat) != "SDR",
+                drm = request.isProtected() || slot.lastPlaybackRequest?.isProtected() == true,
+                playbackFailed = slot.player.playerError != null,
+                decoderTrouble = slot.videoOutputGuard.attemptedRestart || slot.codecRetryAttempted ||
+                    slot.currentResolutionTier != null,
+                memoryPressure = underMemoryPressure,
+                playing = state == Player.STATE_BUFFERING || state == Player.STATE_READY,
+                renderedFrame = slot.firstFrameRendered,
+            ),
+        )
+    }
+
     fun playStream(
         slot: ManagedSlot,
         channelId: String,
@@ -1774,7 +1815,7 @@ class IptvPlayerPool(
         fallbackHttpUrl: String? = null,
         subtitlesDisabled: Boolean = false,
     ) {
-        stopStream(slot)
+        stopStream(slot, clearItems = true, keepDecoders = canKeepDecoders(slot, channelId, request, isLive))
         if (!preserveTrackOverrides && !slot.isMultiViewMode) {
             resetTrackOverrides(slot.slotIndex)
         }
@@ -1889,43 +1930,47 @@ class IptvPlayerPool(
                 }
             }
             if (!acquired) {
-                val msg = AppLocaleContext.wrap(context).getString(R.string.err_provider_conn_limit)
-                notifySlotError(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
-                onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
+                slot.zapDecoders.abandonTune(owner = slot) {
+                    val msg = AppLocaleContext.wrap(context).getString(R.string.err_provider_conn_limit)
+                    notifySlotError(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
+                    onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
+                }
                 return
             }
         }
         slot.player.playWhenReady = playWhenReady
         slot.portalJob = poolScope.launch {
             if (quota != null && !ViewerTransport.awaitHandoffForQuota(quota.account, quota.limit)) {
-                StreamCapacity.device.release(slot)
-                slot.player.playWhenReady = false
-                slot.portalJob = null
-                val msg = AppLocaleContext.wrap(context).getString(R.string.err_prev_stream_closing)
-                notifySlotError(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
-                onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
+                slot.zapDecoders.abandonTune(owner = slot) {
+                    slot.player.playWhenReady = false
+                    slot.portalJob = null
+                    val msg = AppLocaleContext.wrap(context).getString(R.string.err_prev_stream_closing)
+                    notifySlotError(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
+                    onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
+                }
                 return@launch
             }
             val resolvedResult = materializePortalRequest(request)
             if (!isActive || slots[slot.slotIndex] !== slot || slot.prepGen != generation) return@launch
             val resolved = resolvedResult.getOrElse { err ->
-                StreamCapacity.device.release(slot)
-                slot.player.playWhenReady = false
-                slot.portalJob = null
-                slot.activeSmbProxyUrl?.let { proxyUrl ->
-                    slot.activeSmbProxyUrl = null
-                    revokeSmbLoopbackUrl(proxyUrl)
-                }
-                val transportErr = com.dialbird.app.data.ingest.CredentialTransportException.find(err)
-                val localized = AppLocaleContext.wrap(context)
-                if (transportErr != null) {
-                    val msg = localized.getString(R.string.err_provider_requires_https)
-                    notifySlotError(slot.slotIndex, PlaybackErrorCode.TRANSPORT_BLOCKED, msg)
-                    onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.TRANSPORT_BLOCKED, msg)
-                } else {
-                    val msg = localized.getString(R.string.err_portal_open_channel)
-                    notifySlotError(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
-                    onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
+                slot.zapDecoders.abandonTune(owner = slot) {
+                    slot.player.playWhenReady = false
+                    slot.portalJob = null
+                    slot.activeSmbProxyUrl?.let { proxyUrl ->
+                        slot.activeSmbProxyUrl = null
+                        revokeSmbLoopbackUrl(proxyUrl)
+                    }
+                    val transportErr = com.dialbird.app.data.ingest.CredentialTransportException.find(err)
+                    val localized = AppLocaleContext.wrap(context)
+                    if (transportErr != null) {
+                        val msg = localized.getString(R.string.err_provider_requires_https)
+                        notifySlotError(slot.slotIndex, PlaybackErrorCode.TRANSPORT_BLOCKED, msg)
+                        onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.TRANSPORT_BLOCKED, msg)
+                    } else {
+                        val msg = localized.getString(R.string.err_portal_open_channel)
+                        notifySlotError(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
+                        onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
+                    }
                 }
                 return@launch
             }

@@ -2,12 +2,14 @@ package com.dialbird.app.player
 
 import android.os.PowerManager
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
@@ -445,6 +447,18 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
             notifySlotUpdated(slotIndex)
         }
 
+        override fun onVideoInputFormatChanged(
+            eventTime: AnalyticsListener.EventTime,
+            format: Format,
+            decoderReuseEvaluation: DecoderReuseEvaluation?,
+        ) {
+            // A decoder kept from the previous channel is never initialized again, so its name comes from here.
+            val reused = decoderReuseEvaluation?.takeIf { it.result != DecoderReuseEvaluation.REUSE_RESULT_NO } ?: return
+            if (managed.activeVideoDecoderName.isNotEmpty() || !matchesGeneration(eventTime)) return
+            managed.activeVideoDecoderName = reused.decoderName
+            notifySlotUpdated(slotIndex)
+        }
+
         override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
             if (!matchesGeneration(eventTime)) return
             cancelBlackScreenWatchdog(managed)
@@ -463,6 +477,12 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
             if (slots[slotIndex] === managed && managed.prepGen == generation && managed.currentStreamUrl.isNotBlank()) {
                 onFirstVideoFrame?.invoke(slotIndex, managed.currentStreamUrl)
             }
+            // The new channel owns its decoders now. Posted because it briefly waits for the playback thread.
+            if (managed.zapDecoders.active) {
+                mainHandler.post {
+                    if (slots[slotIndex] === managed && managed.prepGen == generation) managed.zapDecoders.end()
+                }
+            }
         }
 
         override fun onPlaybackStateChanged(eventTime: AnalyticsListener.EventTime, state: Int) {
@@ -476,6 +496,7 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                 val hasVideo = tracks.containsType(C.TRACK_TYPE_VIDEO)
                 val videoSelected = tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
                 if (tracks.isTypeSelected(C.TRACK_TYPE_AUDIO) && (!hasVideo || (slotIndex == 0 && isBackgroundAudioOnly))) {
+                    managed.zapDecoders.end()
                     allowAudio()
                 } else if (hasVideo && !videoSelected && !managed.firstFrameRendered) {
                     val guardedGrid = managed.isMultiViewMode && tracks.groups.any { group ->
@@ -618,6 +639,7 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
             }
             onPlaybackStateChanged?.invoke(slotIndex, playbackState)
             if (playbackState == Player.STATE_ENDED) {
+                managed.zapDecoders.end()
                 cancelBlackScreenWatchdog(managed)
                 // RC-05: If non-live VOD ends at position ~0 without rendering a single frame
                 // (e.g. end-indexed MP4 on a server ignoring Range requests), surface an actionable error.
@@ -654,6 +676,10 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
             if (slots[slotIndex] !== managed) return
             val currentTag = player.currentMediaItem?.localConfiguration?.tag
             if (currentTag != null && currentTag != managed.prepGen) return
+            // No item is loaded: a stop between two channels timed out while releasing a slow decoder.
+            if (currentTag == null && managed.zapDecoders.releasing) return
+            // A source error alone would leave kept decoders allocated.
+            managed.zapDecoders.end()
             cancelBlackScreenWatchdog(managed)
             if (managed.currentFormat == StreamFormat.HLS) {
                 managed.hlsDiscontinuityStallSeen = true

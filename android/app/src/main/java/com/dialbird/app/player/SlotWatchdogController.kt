@@ -678,6 +678,7 @@ internal object SlotWatchdogController {
                     slot.renderedChannel.value = null
                     slot.audioConfirmed = false
                     player.volume = 0f
+                    slot.zapDecoders.end()
                     player.stop()
                     if (slot.isLiveStream && slot.liveTimeshiftSec == 0) player.seekToDefaultPosition()
                     player.prepare()

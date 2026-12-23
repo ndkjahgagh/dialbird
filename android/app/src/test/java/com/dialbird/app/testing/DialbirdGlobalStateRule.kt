@@ -66,6 +66,13 @@ class DialbirdGlobalStateRule : ExternalResource() {
             return if (File(cwd, "src/main").isDirectory) cwd else File(cwd, "app")
         }
 
+        /** Android strings generated from shared-ui by the `generateSharedStrings` build task. */
+        fun resolveSharedStringsDir(): File {
+            val explicit = System.getProperty("dialbird.sharedStringsDir")?.trim()
+            return if (!explicit.isNullOrEmpty()) File(explicit)
+            else File(resolveAppDir(), "build/generated/res/generateSharedStrings")
+        }
+
         fun resolveAndroidDir(): File {
             val prop = System.getProperty("dialbird.androidDir")?.trim()
             if (!prop.isNullOrEmpty()) {

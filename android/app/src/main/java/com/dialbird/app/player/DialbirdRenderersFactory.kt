@@ -243,6 +243,8 @@ internal object DialbirdRenderersFactory {
                     private var previousOutputFormat: Format? = null
                     private var configuredFocus = false
                     private var originalOperatingRate = 0f
+                    private var configuredLowLatency = false
+                    private var configuredUhdRate = false
                     private val decoderOwner = Any()
                     private val manageDecoders = isMultiView && isConstrainedSoc
 
@@ -410,6 +412,18 @@ internal object DialbirdRenderersFactory {
                                 DecoderReuseEvaluation.DISCARD_REASON_APP_OVERRIDE,
                             )
                         }
+                        if (!isMultiView && ZapDecoderRetention.needsFreshConfiguration(
+                                configuredLowLatency = configuredLowLatency,
+                                wantsLowLatency = enableLowLatencyProvider(),
+                                configuredUhdRate = configuredUhdRate,
+                                wantsUhdRate = wantsUhdRate(codecInfo, newFormat),
+                            )
+                        ) {
+                            return DecoderReuseEvaluation(
+                                codecInfo.name, oldFormat, newFormat, DecoderReuseEvaluation.REUSE_RESULT_NO,
+                                DecoderReuseEvaluation.DISCARD_REASON_APP_OVERRIDE,
+                            )
+                        }
                         val overrideEval = HdrBitstreamRewriters.evaluateCodecReuseOverride(
                             codecName = codecInfo.name,
                             oldFormat = oldFormat,
@@ -421,6 +435,14 @@ internal object DialbirdRenderersFactory {
                         return super.canReuseCodec(codecInfo, oldFormat, newFormat, allowMediaFormatReplacement)
                     }
 
+                    private fun wantsUhdRate(
+                        codecInfo: androidx.media3.exoplayer.mediacodec.MediaCodecInfo,
+                        format: Format,
+                    ) = needsUhdOperatingRate(
+                        singleLiveTsProvider(), codecInfo.name, format.sampleMimeType,
+                        format.width, format.height, format.frameRate, hasOperatingRate = false,
+                    )
+
                     override fun getMediaCodecConfiguration(
                         codecInfo: androidx.media3.exoplayer.mediacodec.MediaCodecInfo,
                         format: Format,
@@ -428,6 +450,9 @@ internal object DialbirdRenderersFactory {
                         codecOperatingRate: Float,
                     ): MediaCodecAdapter.Configuration {
                         val cfg = super.getMediaCodecConfiguration(codecInfo, format, crypto, codecOperatingRate)
+                        val lowLatency = enableLowLatencyProvider()
+                        configuredLowLatency = lowLatency
+                        configuredUhdRate = wantsUhdRate(codecInfo, format)
                         if (!isMultiView && crypto == null && needsUhdOperatingRate(
                                 singleLiveTsProvider(), codecInfo.name, format.sampleMimeType,
                                 format.width, format.height, format.frameRate,
@@ -441,7 +466,7 @@ internal object DialbirdRenderersFactory {
                             cfg.mediaFormat.setFloat(MediaFormat.KEY_OPERATING_RATE, 60f)
                         }
                         if (Build.VERSION.SDK_INT >= 30 &&
-                            enableLowLatencyProvider() &&
+                            lowLatency &&
                             codecInfo.capabilities?.isFeatureSupported(
                                 MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency,
                             ) == true
