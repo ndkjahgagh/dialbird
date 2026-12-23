@@ -4,6 +4,7 @@ import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.MpvTrackList
 import com.dialbird.app.player.TrackType
@@ -173,7 +174,7 @@ internal object MpvTrackController {
                 if (subtitleOrigin == baseOrigin) {
                     return baseOrigin
                 }
-                val (rewrittenBase, verifyHost) = MpvSlotSecurity.rewritePlexDirectForMpv(rawBase)
+                val (rewrittenBase, verifyHost) = LanHostAddressPolicy.rewritePlexDirectForMpv(rawBase)
                 val rewrittenOrigin = OriginBoundPlaybackProxy.OriginKey.fromUrl(rewrittenBase)
                 if (rewrittenOrigin != null && (
                         subtitleOrigin == rewrittenOrigin ||
@@ -182,7 +183,7 @@ internal object MpvTrackController {
                 ) {
                     return subtitleOrigin
                 }
-                val (rewrittenSub, subVerifyHost) = subtitleOrigin.toOriginUrl().let(MpvSlotSecurity::rewritePlexDirectForMpv)
+                val (rewrittenSub, subVerifyHost) = subtitleOrigin.toOriginUrl().let(LanHostAddressPolicy::rewritePlexDirectForMpv)
                 val rewrittenSubOrigin = OriginBoundPlaybackProxy.OriginKey.fromUrl(rewrittenSub)
                 if (rewrittenSubOrigin != null &&
                     OriginBoundPlaybackProxy.isEquivalentVerifiedPlexOrigin(baseOrigin, rewrittenSubOrigin, subVerifyHost)
@@ -232,7 +233,7 @@ internal object MpvTrackController {
                 val isHttpSub = rawSubUrl.startsWith("http://", ignoreCase = true) ||
                     rawSubUrl.startsWith("https://", ignoreCase = true)
                 if (isHttpSub) {
-                    val (rewrittenSub, verifyHost) = MpvSlotSecurity.rewritePlexDirectForMpv(rawSubUrl)
+                    val (rewrittenSub, verifyHost) = LanHostAddressPolicy.rewritePlexDirectForMpv(rawSubUrl)
                     if (!OriginBoundPlaybackProxy.isAllowedTargetUrl(
                             rawUrl = rewrittenSub,
                             allowPrivateLan = allowPrivateLan,

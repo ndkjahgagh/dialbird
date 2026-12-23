@@ -711,9 +711,7 @@
     <string name="settings_appearance_subtitle">Escolha o idioma e o tema. Agende os modos claro e escuro ou siga a configuração do sistema.</string>
     <string name="settings_language_subtitle">Escolha o idioma do aplicativo ou use o idioma do dispositivo.</string>
     <string name="settings_theme_mode">Modo de tema</string>
-    <string name="settings_light_mode_start">Início do modo claro (%1$s)</string>
     <string name="settings_light_mode_subtitle">Alternar para Claro OLED em ambientes iluminados durante o dia</string>
-    <string name="settings_oled_dark_start">Início do escuro OLED (%1$s)</string>
     <string name="settings_oled_dark_subtitle">Alternar para Escuro OLED preto puro à noite e em ambientes escuros</string>
     <string name="settings_step_minus_30m">-30m</string>
     <string name="settings_step_plus_30m">+30m</string>
@@ -810,7 +808,6 @@
     <string name="settings_show_offline_title">Exibir feeds offline / instáveis</string>
     <string name="settings_show_offline_subtitle">Mantém feeds com falha recente visíveis nos placares esportivos e na troca de canais do guia</string>
     <string name="settings_mv_cap_title">Limite de decodificadores de hardware na Multitela (Recomendado: %1$dx)</string>
-    <string name="settings_mv_cap_subtitle">Limite atual: mín.(Conexões=%1$d, Limite=%2$d) = %3$d quadros (%4$s)</string>
     <string name="settings_mv_unlocked">Desbloqueado</string>
     <string name="settings_mv_requires_two">Requer 2+ conexões</string>
     <string name="settings_mv_decoders_pill">%1$dx decodificadores</string>

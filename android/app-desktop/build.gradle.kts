@@ -1901,9 +1901,11 @@ afterEvaluate {
     }
 }
 
-if (desktopHostOs.isLinux) {
-    // Every Linux package format copies this runtime image.
-    tasks.withType<org.jetbrains.compose.desktop.application.tasks.AbstractJLinkTask>().configureEach {
+tasks.withType<org.jetbrains.compose.desktop.application.tasks.AbstractJLinkTask>().configureEach {
+    // The languages the app offers. Under any other system language, dates and language names appear in English.
+    freeArgs.add("--include-locales=en,es,fr,pt,hi,ar,zh")
+    if (desktopHostOs.isLinux) {
+        // Every Linux package format copies this runtime image.
         val symbolsDir = layout.buildDirectory.dir("native-symbols/$name").get().asFile
         outputs.dir(symbolsDir)
         doLast {

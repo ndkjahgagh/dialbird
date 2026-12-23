@@ -26,6 +26,7 @@ import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TextCue
+import com.dialbird.app.player.VideoFrameStallDetector
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
@@ -403,6 +404,15 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         snapshotListeners().forEach { it.onStreamEnded(slotId) }
     }
 
+    /** Tiles recover in the stall callback. The single player reopens the same address first, as for a lost live window. */
+    fun reportVideoStall(slotId: Int) {
+        val slot = slotState(slotId) ?: return
+        snapshotListeners().forEach { it.onVideoStall(slotId, slot.channelId) }
+        if (!slot.isMultiView) {
+            emitSlotError(slotId, PlaybackErrorCode.UNAVAILABLE, null, null, null, isBehindLiveWindow = true)
+        }
+    }
+
     fun emitSlotError(
         slotId: Int,
         errorCode: PlaybackErrorCode,
@@ -729,6 +739,8 @@ object AppleModelBuilders {
 
     fun makeQrMatrix(width: Int, height: Int, bits: BooleanArray): QrMatrix =
         QrMatrix(width = width, height = height, bits = bits)
+
+    fun makeVideoStallDetector() = VideoFrameStallDetector(requireProgressBeforeArming = true)
 
     fun makePlaybackRequest(
         url: String,

@@ -704,9 +704,7 @@
     <string name="settings_appearance_subtitle">Choose a display language and theme. Schedule light and dark hours or follow the system.</string>
     <string name="settings_language_subtitle">Choose the app language or use the device language.</string>
     <string name="settings_theme_mode">Theme Mode</string>
-    <string name="settings_light_mode_start">Light Mode Start (%1$s)</string>
     <string name="settings_light_mode_subtitle">Switch to OLED Light during bright daytime viewing</string>
-    <string name="settings_oled_dark_start">OLED Dark Start (%1$s)</string>
     <string name="settings_oled_dark_subtitle">Switch to True-Black OLED Dark for evening and dark-room viewing</string>
     <string name="settings_step_minus_30m">-30m</string>
     <string name="settings_step_plus_30m">+30m</string>
@@ -803,7 +801,6 @@
     <string name="settings_show_offline_title">Show Offline / Unhealthy Feeds</string>
     <string name="settings_show_offline_subtitle">Keep recently failed feeds visible in Sports scorecards and TV guide zapping</string>
     <string name="settings_mv_cap_title">Multi-View Hardware Decoder Cap (Recommended: %1$dx)</string>
-    <string name="settings_mv_cap_subtitle">Current budget: min(Connections=%1$d, Cap=%2$d) = %3$d tiles (%4$s)</string>
     <string name="settings_mv_unlocked">Unlocked</string>
     <string name="settings_mv_requires_two">Requires 2+ connections</string>
     <string name="settings_mv_decoders_pill">%1$dx Decoders</string>

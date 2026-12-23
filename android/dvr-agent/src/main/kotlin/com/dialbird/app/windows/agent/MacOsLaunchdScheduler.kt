@@ -39,11 +39,6 @@ class MacOsLaunchdScheduler(
     },
 ) : DesktopDvrScheduler {
 
-    data class ResolvedAgentCommand(
-        val command: String,
-        val baseArguments: List<String>,
-    )
-
     internal var xpcServiceNameProvider: () -> String? = { System.getenv("XPC_SERVICE_NAME") }
 
     val launchAgentsDir: File
@@ -92,69 +87,8 @@ class MacOsLaunchdScheduler(
         return resolved.toFile()
     }
 
-    fun resolveAgentCommand(allowJvmFallback: Boolean = true): ResolvedAgentCommand {
-        val explicitProp = System.getProperty(WindowsTaskScheduler.PROP_AGENT_EXE_OVERRIDE)
-            ?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
-        val overrideFile = agentExeOverride ?: explicitProp
-        if (overrideFile != null && overrideFile.isFile) {
-            return ResolvedAgentCommand(
-                command = overrideFile.absolutePath,
-                baseArguments = listOf("--data-dir", paths.rootDir.absolutePath),
-            )
-        }
-
-        val selfDir = selfCommandProvider()?.parentFile
-        val siblingAgent = selfDir?.resolve(AGENT_BIN_NAME)
-        if (siblingAgent != null && siblingAgent.isFile) {
-            return ResolvedAgentCommand(
-                command = siblingAgent.absolutePath,
-                baseArguments = listOf("--data-dir", paths.rootDir.absolutePath),
-            )
-        }
-
-        val desktopLauncher = selfDir?.let { dir ->
-            DESKTOP_LAUNCHER_NAMES.firstNotNullOfOrNull { name ->
-                dir.resolve(name).takeIf { it.isFile }
-            }
-        }
-        if (desktopLauncher != null) {
-            return ResolvedAgentCommand(
-                command = desktopLauncher.absolutePath,
-                baseArguments = listOf("--dvr-agent", "--data-dir", paths.rootDir.absolutePath),
-            )
-        }
-
-        if (!allowJvmFallback) {
-            throw IllegalStateException("Could not locate $AGENT_BIN_NAME")
-        }
-
-        val javaHome = System.getProperty("java.home")
-        val javaBin = File(javaHome, "bin/java").absolutePath
-        val argsFile = DesktopSchedulerProcessRunner.writeJvmAgentArgsFile(paths)
-        return ResolvedAgentCommand(
-            command = javaBin,
-            baseArguments = listOf(
-                "@${argsFile.absolutePath}",
-                "--data-dir",
-                paths.rootDir.absolutePath,
-            ),
-        )
-    }
-
-    internal fun buildRecordingArguments(
-        resolved: ResolvedAgentCommand,
-        recordingId: String,
-        allowLoopback: Boolean,
-    ): List<String> {
-        require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
-        return buildList {
-            add(resolved.command)
-            addAll(resolved.baseArguments)
-            add("--record")
-            add(recordingId)
-            if (allowLoopback) add("--allow-loopback")
-        }
-    }
+    fun resolveAgentCommand(allowJvmFallback: Boolean = true): UnixAgentCommand =
+        UnixAgentCommand.resolve(paths, agentExeOverride, selfCommandProvider()?.parentFile, allowJvmFallback)
 
     internal fun buildRecordingPlist(
         label: String,
@@ -254,7 +188,7 @@ $argsXml
             "Recording label cannot collide with recovery label: $taskName"
         }
         val resolved = resolveAgentCommand()
-        val args = buildRecordingArguments(resolved, recordingId, allowLoopback)
+        val args = resolved.recordingArguments(recordingId, allowLoopback)
         val plistXml = buildRecordingPlist(
             label = taskName,
             programArguments = args,
@@ -485,8 +419,6 @@ $argsXml
     )
 
     companion object {
-        const val AGENT_BIN_NAME = "dialbird-dvr-agent"
-        val DESKTOP_LAUNCHER_NAMES = listOf("DialbirdDesktop", "dialbird-desktop")
         const val LABEL_PREFIX = "com.dialbird.dvr"
         const val RECOVERY_LABEL = "com.dialbird.dvr.recovery"
         private const val DEFAULT_GUI_UID = "501"

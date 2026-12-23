@@ -51,8 +51,8 @@ import com.dialbird.app.plex.PlexMediaStream
 import com.dialbird.app.plex.PlexMediaVersion
 import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.ui.guide.TvGuideScreen
-import com.dialbird.app.ui.onboarding.OnboardingStepKind
-import com.dialbird.app.ui.onboarding.resolveOnboardingSteps
+import com.dialbird.app.OnboardingStepKind
+import com.dialbird.app.resolveOnboardingSteps
 import com.dialbird.app.ui.settings.SettingsScreen
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme

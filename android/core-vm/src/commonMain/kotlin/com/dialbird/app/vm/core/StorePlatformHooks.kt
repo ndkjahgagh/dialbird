@@ -15,9 +15,6 @@ import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
-import com.dialbird.app.player.PlaybackErrorCode
-import com.dialbird.app.player.PlaybackFailureCategory
-import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.VerifiedStreamStats
 import com.dialbird.app.player.VodTrackPreferenceEntry
 import com.dialbird.app.recording.Recording
@@ -234,29 +231,6 @@ interface StorePlatformHost {
         }
         return out
     }
-
-    fun formatRedactedPlaybackDiagnostics(
-        appVersion: String,
-        category: PlaybackFailureCategory,
-        errorCode: PlaybackErrorCode,
-        httpStatusCode: Int?,
-        errorSummary: String?,
-        diag: StreamDiagnosticsSnapshot?,
-        fallbackDecoderMode: String,
-        audioOutputMode: String,
-        loudnessMode: String,
-    ): String = PlaybackDiagnosticsClipboardFormatter.formatRedactedSummary(
-        appVersion = appVersion,
-        category = category,
-        errorCode = errorCode,
-        httpStatusCode = httpStatusCode,
-        errorSummary = errorSummary,
-        diag = diag,
-        fallbackDecoderMode = fallbackDecoderMode,
-        audioOutputMode = audioOutputMode,
-        loudnessMode = loudnessMode,
-        redactor = ::redactDiagnosticText,
-    )
 
     fun createSyncRepository(
         db: DialbirdDatabase,

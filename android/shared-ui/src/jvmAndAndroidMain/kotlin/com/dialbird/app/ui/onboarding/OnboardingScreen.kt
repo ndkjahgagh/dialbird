@@ -40,8 +40,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
+import com.dialbird.app.OnboardingStepKind
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.resolveOnboardingSteps
 import com.dialbird.app.ui.PlatformBackHandler
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
@@ -64,36 +66,6 @@ import com.dialbird.app.ui.theme.resolveDisplayTimeZone
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
-
-enum class OnboardingStepKind {
-    WELCOME,
-    MODULES,
-    MARKETS,
-    LEAGUES,
-    TEAMS,
-    PLEX_SIGN_IN,
-    JELLYFIN_SIGN_IN,
-    PLAYLIST,
-}
-
-fun resolveOnboardingSteps(modules: EnabledAppModules): List<OnboardingStepKind> = buildList {
-    add(OnboardingStepKind.WELCOME)
-    add(OnboardingStepKind.MODULES)
-    if (modules.effectiveSports) {
-        add(OnboardingStepKind.MARKETS)
-        add(OnboardingStepKind.LEAGUES)
-        add(OnboardingStepKind.TEAMS)
-    }
-    if (modules.plex) {
-        add(OnboardingStepKind.PLEX_SIGN_IN)
-    }
-    if (modules.jellyfin) {
-        add(OnboardingStepKind.JELLYFIN_SIGN_IN)
-    }
-    if (modules.iptvLive || modules.iptvVod) {
-        add(OnboardingStepKind.PLAYLIST)
-    }
-}
 
 @Composable
 fun OnboardingScreen(

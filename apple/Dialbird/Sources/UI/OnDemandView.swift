@@ -394,6 +394,7 @@ struct OnDemandView: View {
                                             .font(.system(size: 12))
                                             .foregroundStyle(theme.textSubtle)
                                     }
+                                    .accessibilityLabel(model.loc("vod_watchlist_remove"))
                                     .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                                 }
                                 Button {

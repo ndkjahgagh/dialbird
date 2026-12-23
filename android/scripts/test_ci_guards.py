@@ -82,6 +82,22 @@ class CiGuardsTest(unittest.TestCase):
             self.assertIsNotNone(err)
             self.assertIn("Stale LibVLC string", err)
 
+    def test_unused_shared_strings_ignore_tests_and_accept_enum_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            android = pathlib.Path(tmp)
+            _write_xml(
+                android / "shared-ui/src/commonMain/composeResources/values/strings.xml",
+                "".join(f'    <string name="{key}">x</string>\n' for key in ("used", "err_enum", "only_test", "used_v2")),
+            )
+            for source_set, text in (
+                ("commonMain", "Res.string.used\nVmStringKey.ERR_ENUM"),
+                ("jvmTest", "Res.string.only_test"),
+            ):
+                source = android / "core-vm/src" / source_set / "A.kt"
+                source.parent.mkdir(parents=True)
+                source.write_text(text, encoding="utf-8")
+            self.assertEqual(["only_test", "used_v2"], ci_guards.find_unused_shared_strings(android))
+
     def test_credentials_scans_repo_wide_and_supports_include_untracked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = pathlib.Path(tmp)

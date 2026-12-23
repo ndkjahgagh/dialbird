@@ -11,6 +11,7 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.ingest.FileLocalDocumentOpener
 import com.dialbird.app.i18n.ComposeResourceStrings
 import com.dialbird.app.i18n.DialbirdLocales
+import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.PlaybackRecoveryPolicy
 import com.dialbird.app.recording.StreamCapacity
@@ -427,7 +428,7 @@ class WindowsPlatformUiBridge(
                 httpStatusCode = sp.lastFailureHttpCode,
                 isDecoderFailure = sp.isDecoderFailure,
             )
-            val summary = store.storePlatform.formatRedactedPlaybackDiagnostics(
+            val summary = PlaybackDiagnosticsClipboardFormatter.formatRedactedSummary(
                 appVersion = versionName,
                 category = category,
                 errorCode = sp.errorCode,
@@ -437,6 +438,7 @@ class WindowsPlatformUiBridge(
                 fallbackDecoderMode = (sp.videoDecoderOverride ?: st.videoDecoderMode).name,
                 audioOutputMode = st.audioOutputMode.name,
                 loudnessMode = st.broadcastLoudnessMode.name,
+                redactor = store.storePlatform::redactDiagnosticText,
             )
             withContext(Dispatchers.Main) { copyToClipboard("Dialbird Diagnostics", summary, sensitive = false) }
         }

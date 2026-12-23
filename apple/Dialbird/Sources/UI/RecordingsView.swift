@@ -130,6 +130,7 @@ struct RecordingsView: View {
                             } label: {
                                 Image(systemName: "trash").foregroundStyle(theme.error)
                             }
+                            .accessibilityLabel(model.loc("common_delete"))
                             .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                             .disabled(st.isMutationRestricted)
                         }
@@ -510,6 +511,7 @@ struct RecordingsView: View {
                     } label: {
                         Image(systemName: "trash").foregroundStyle(theme.error)
                     }
+                    .accessibilityLabel(model.loc("common_delete"))
                     .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                     .disabled(st.isMutationRestricted)
                 }
@@ -585,6 +587,7 @@ struct RecordingsView: View {
                 } label: {
                     Image(systemName: "trash").foregroundStyle(theme.error)
                 }
+                .accessibilityLabel(model.loc("common_delete"))
                 .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                 .disabled(st.isMutationRestricted)
             }

@@ -711,9 +711,7 @@
     <string name="settings_appearance_subtitle">Choisissez la langue et le thème. Planifiez les horaires des modes clair et sombre, ou suivez le système.</string>
     <string name="settings_language_subtitle">Choisissez la langue de l’application ou utilisez celle de l’appareil.</string>
     <string name="settings_theme_mode">Mode de thème</string>
-    <string name="settings_light_mode_start">Début du mode clair (%1$s)</string>
     <string name="settings_light_mode_subtitle">Passe en Clair OLED pour un visionnage en journée</string>
-    <string name="settings_oled_dark_start">Début du mode sombre OLED (%1$s)</string>
     <string name="settings_oled_dark_subtitle">Passe en Sombre OLED noir pur pour le soir et les pièces sombres</string>
     <string name="settings_step_minus_30m">-30m</string>
     <string name="settings_step_plus_30m">+30m</string>
@@ -810,7 +808,6 @@
     <string name="settings_show_offline_title">Afficher les flux hors ligne / défaillants</string>
     <string name="settings_show_offline_subtitle">Garde les flux récemment en échec visibles dans les tableaux sportifs et le zapping du guide TV</string>
     <string name="settings_mv_cap_title">Limite de décodeurs matériels multi-vues (Recommandé : %1$dx)</string>
-    <string name="settings_mv_cap_subtitle">Budget actuel : min(Connexions=%1$d, Limite=%2$d) = %3$d vignettes (%4$s)</string>
     <string name="settings_mv_unlocked">Débloqué</string>
     <string name="settings_mv_requires_two">Nécessite 2+ connexions</string>
     <string name="settings_mv_decoders_pill">%1$dx décodeurs</string>

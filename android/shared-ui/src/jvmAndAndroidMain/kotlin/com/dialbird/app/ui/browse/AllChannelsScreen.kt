@@ -57,7 +57,7 @@ import com.dialbird.app.ui.LocalLaunchVoiceSearch
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.guide.ChannelGuideRow
 import com.dialbird.app.ui.guide.GuideAutoPreviewPolicy
-import com.dialbird.app.ui.guide.ProgramDetailDialog
+import com.dialbird.app.ui.guide.ProgramDetailHost
 import com.dialbird.app.ui.guide.RestoreChannelFocusEffect
 import com.dialbird.app.ui.guide.restoreChannelOrFallbackFocus
 import com.dialbird.app.ui.isDirectoryFindShortcut
@@ -673,85 +673,18 @@ fun AllChannelsScreen(
     }
 
     selectedEpgHit?.let { (ch, prog) ->
-        val canMutate = !state.isMutationRestricted
-        val isFollowed = prog.title.isNotBlank() && state.followedProgrammes.any { rule ->
-            !rule.deleted &&
-                rule.titleQuery.equals(prog.title.trim(), ignoreCase = true) &&
-                (rule.channelId.isNullOrBlank() || rule.channelId == ch.channelId)
-        }
-        ProgramDetailDialog(
+        ProgramDetailHost(
             channel = ch,
             program = prog,
+            state = state,
+            viewModel = viewModel,
             nowSec = nowSecState.value,
             activeTimeZone = activeTimeZone,
-            use24Hour = state.use24HourTime,
-            reminders = state.reminders,
-            recordings = if (state.enabledModules.effectiveDvr) state.recordings else emptyList(),
-            dispatcharrRecordings = if (state.enabledModules.effectiveDvr) state.dispatcharrRecordings else emptyList(),
-            onManageLocal = { item ->
-                if (item.status == com.dialbird.app.recording.Recording.ACTIVE) viewModel.stopRecording(item)
-                else viewModel.removeRecording(item)
-            },
-            onManageServer = if (state.dispatcharrDvrPrivilegesBySource[ch.sourceId] == com.dialbird.app.data.ingest.DispatcharrDvrPrivilege.MANAGE) {
-                { item ->
-                    if (item.status == com.dialbird.app.data.ingest.DispatcharrRecordingStatus.RECORDING) viewModel.stopDispatcharrRecording(item)
-                    else viewModel.deleteDispatcharrRecording(item)
-                }
-            } else null,
-            onViewRecording = {
-                selectedEpgHit = null
-                if (state.enabledModules.effectiveDvr) viewModel.selectSection(NavSection.RECORDINGS)
-            },
             allowCatchup = allowCatchup,
-            isFollowedProgramme = isFollowed,
-            canRecord = state.enabledModules.effectiveDvr && canMutate,
-            canFollowProgramme = canMutate,
-            canManageReminders = canMutate,
-            onRecord = {
-                if (!state.isMutationRestricted && state.enabledModules.effectiveDvr) {
-                    selectedEpgHit = null
-                    recordingEpgHit = ch to prog
-                }
-            },
-            onWatchLive = {
-                selectedEpgHit = null
-                viewModel.openChannelInSinglePlayer(ch)
-            },
-            onPlayCatchup = {
-                if (allowCatchup) {
-                    selectedEpgHit = null
-                    viewModel.openCatchupProgram(ch, prog)
-                }
-            },
-            onToggleFollowProgramme = {
-                if (!state.isMutationRestricted) {
-                    viewModel.toggleFollowProgramme(
-                        title = prog.title,
-                        channelId = ch.channelId,
-                        channelName = ch.title,
-                    )
-                }
-            },
-            onToggleReminder = { existing ->
-                if (!state.isMutationRestricted) {
-                    if (existing != null) {
-                        viewModel.cancelReminder(existing.reminderId)
-                    } else {
-                        requestNotifyPermission()
-                        viewModel.scheduleReminder(
-                            title = prog.title,
-                            subtitle = ch.title,
-                            channelId = ch.channelId,
-                            gameId = "",
-                            triggerEpochSec = prog.startEpochSec,
-                        )
-                    }
-                }
-            },
-            onOpenChannelOptions = {
-                selectedEpgHit = null
-                contextChannel = ch
-            },
+            requestNotifyPermission = requestNotifyPermission,
+            onRecord = { recordingEpgHit = ch to prog },
+            onWatchLive = { viewModel.openChannelInSinglePlayer(ch) },
+            onOpenChannelOptions = { contextChannel = ch },
             onDismiss = { selectedEpgHit = null },
         )
     }

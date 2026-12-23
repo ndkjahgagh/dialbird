@@ -804,7 +804,7 @@ class V340RemediationDvrAgentTest {
             assertTrue(macPlistText.contains("<string>--record</string>"))
 
             // 3. Standalone dialbird-dvr-agent takes precedence when present alongside DialbirdDesktop.
-            val standaloneMacAgent = File(macBinDir, MacOsLaunchdScheduler.AGENT_BIN_NAME).apply { writeText("stub") }
+            val standaloneMacAgent = File(macBinDir, UnixAgentCommand.AGENT_BIN_NAME).apply { writeText("stub") }
             val standaloneResolved = macScheduler.resolveAgentCommand(allowJvmFallback = false)
             assertEquals(standaloneMacAgent.absolutePath, standaloneResolved.command)
             assertEquals(listOf("--data-dir", paths.rootDir.absolutePath), standaloneResolved.baseArguments)

@@ -688,9 +688,7 @@
     <string name="settings_appearance_subtitle">प्रदर्शन की भाषा और थीम चुनें। हल्की और गहरी थीम का समय तय करें या सिस्टम का सेटिंग अपनाएँ।</string>
     <string name="settings_language_subtitle">ऐप की भाषा चुनें या डिवाइस की भाषा इस्तेमाल करें।</string>
     <string name="settings_theme_mode">थीम मोड</string>
-    <string name="settings_light_mode_start">लाइट मोड प्रारंभ (%1$s)</string>
     <string name="settings_light_mode_subtitle">दिन में तेज़ रोशनी में देखने के लिए OLED लाइट पर स्विच करें</string>
-    <string name="settings_oled_dark_start">OLED डार्क प्रारंभ (%1$s)</string>
     <string name="settings_oled_dark_subtitle">शाम और कम रोशनी में देखने के लिए ट्रू-ब्लैक OLED डार्क पर स्विच करें</string>
     <string name="settings_step_minus_30m">-30 मि.</string>
     <string name="settings_step_plus_30m">+30 मि.</string>
@@ -787,7 +785,6 @@
     <string name="settings_show_offline_title">ऑफ़लाइन / अस्वस्थ फ़ीड दिखाएँ</string>
     <string name="settings_show_offline_subtitle">हाल ही में विफल हुए फ़ीड को खेल स्कोरकार्ड और टीवी गाइड ज़ैपिंग में दृश्यमान रखें</string>
     <string name="settings_mv_cap_title">मल्टी-व्यू हार्डवेयर डिकोडर सीमा (अनुशंसित: %1$dx)</string>
-    <string name="settings_mv_cap_subtitle">वर्तमान बजट: min(कनेक्शन=%1$d, सीमा=%2$d) = %3$d टाइलें (%4$s)</string>
     <string name="settings_mv_unlocked">अनलॉक</string>
     <string name="settings_mv_requires_two">2+ कनेक्शन आवश्यक</string>
     <string name="settings_mv_decoders_pill">%1$dx डिकोडर</string>

@@ -565,6 +565,10 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             rebufferCount = 0
         }
     }
+    private var quotaAccount: String?
+    private var quotaClosedAt: DispatchTime?
+    private var stallTimer: DispatchSourceTimer?
+    private var stallKey: String?
     var activeProxyRouteId: String?
     var activeSubtitleProxyRouteIds: [String] = []
     var attachedSidecarsByEffectiveUrl: [String: ExternalSubtitleConfig] = [:]
@@ -751,6 +755,12 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         currentHeaders = headers
         currentAllowPrivateLan = resolved.allowPrivateLan
         currentAudioDelayMs = Int64(config.engineConfig.audioSyncOffsetMs)
+        currentSpeed = 1.0
+        let settleUntil = Self.closeSettleDeadline(
+            quota: resolved.quota, previousAccount: quotaAccount, closedAt: quotaClosedAt
+        )
+        quotaAccount = resolved.quota?.account
+        quotaClosedAt = nil
         activeSmbFallbackUrl = ApplePlexSmbPlaybackPlanner.isSmbUrl(resolved.url) ? fallbackCandidate : nil
         smbFallbackAttempted = false
         // H31: Respect the engine's focused audio slot at Multi-View open instead of muting all tiles.
@@ -772,6 +782,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         }
         engine?.notifyPoolChanged()
         engine?.notifyPlaybackActivityChanged()
+        startStallSampling()
 
         if ApplePlexSmbPlaybackPlanner.isSmbUrl(resolved.url) {
             let smbUri = resolved.url
@@ -817,19 +828,127 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             return
         }
 
+        if settleUntil != nil { detachCurrentStream() }
         startPreparedStream(
             urlString: resolved.url,
             headers: headers,
             config: config,
-            expectedGeneration: gen
+            expectedGeneration: gen,
+            notBefore: settleUntil ?? .now()
         )
+    }
+
+    /// An account that allows one connection can refuse the next stream until the provider sees the last one close.
+    static func closeSettleDeadline(
+        quota: ProviderQuota?, previousAccount: String?, closedAt: DispatchTime?
+    ) -> DispatchTime? {
+        guard let quota, quota.limit == 1, quota.account == previousAccount else { return nil }
+        return (closedAt ?? .now()) + .milliseconds(250)
+    }
+
+    /// Closes the connection but keeps the players for the next open.
+    private func detachCurrentStream() {
+        teardownBackends(syncMain: false, preserveMpvForReuse: true, preserveAvPlayerForReuse: true)
+        stateLock.lock()
+        let player = avPlayer
+        let lifecycle = mpvLifecycle
+        stateLock.unlock()
+        #if canImport(Libmpv) || canImport(MPVKit)
+        lifecycle?.withActiveHandle { mpv in
+            _ = mpvCommand(mpv, args: ["stop"])
+        }
+        #endif
+        Self.runOnMainAsync {
+            player?.pause()
+            player?.replaceCurrentItem(with: nil)
+        }
+    }
+
+    private func startStallSampling() {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard stallTimer == nil else { return }
+        let detector = AppleModelBuilders.shared.makeVideoStallDetector()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(200))
+        timer.setEventHandler { [weak self] in self?.sampleVideoOutput(detector) }
+        timer.resume()
+        stallTimer = timer
+    }
+
+    /// The detector is only used on the main queue. mpv is read on its session queue because it can block.
+    private func sampleVideoOutput(_ detector: VideoFrameStallDetector) {
+        guard canObserveVideo() else {
+            detector.suspendObservation()
+            return
+        }
+        stateLock.lock()
+        let generation = openGeneration
+        let config = currentConfig
+        stateLock.unlock()
+        // One report per channel, or per open for a tile, whose retries are limited elsewhere.
+        let key = config.map { $0.isMultiView ? "\($0.channelId)#\(generation)" : $0.channelId }
+        if key != stallKey {
+            detector.reset()
+            stallKey = key
+        }
+        mpvSessionQueue.async { [weak self] in
+            let token = self?.videoProgressToken(generation: generation)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrentGeneration(generation) else { return }
+                let nowMs = Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+                if detector.sample(nowMs: nowMs, frameCounter: token, eligible: self.canObserveVideo()) {
+                    self.engine?.reportVideoStall(slotId: self.slotId)
+                }
+            }
+        }
+    }
+
+    func canObserveVideo() -> Bool {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard let engine, let state = engine.slotState(slotId: slotId),
+              state.status == .ready, state.isPlaying, state.playWhenReady, !state.isBuffering, !state.isConnecting,
+              state.firstFrameRendered, state.videoWidth > 0, state.videoFpsFloat == 0 || state.videoFpsFloat >= 1,
+              !engine.backgroundAudioOnly, !isPictureInPictureActive(),
+              currentAvPlayerRef()?.isExternalPlaybackActive != true,
+              currentBoundRenderView()?.window != nil else { return false }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return bufferPhase == .playing
+    }
+
+    /// AVPlayer exposes no frame counter, so only a clock that stops with media still buffered counts there.
+    private func videoProgressToken(generation: UInt64) -> KotlinLong? {
+        stateLock.lock()
+        let activeBackend = backend
+        let item = avPlayer?.currentItem
+        let lifecycle = mpvLifecycle
+        stateLock.unlock()
+        switch activeBackend {
+        case .avPlayer:
+            guard let item, Self.avBufferAheadMs(position: item.currentTime(), loadedRanges: item.loadedTimeRanges) > 2_000
+            else { return nil }
+            return currentPositionMs()
+        case .mpv:
+            #if canImport(Libmpv) || canImport(MPVKit)
+            guard let lifecycle, lifecycle.acceptedGenerationMatches(generation) else { return nil }
+            return lifecycle.withActiveHandle { mpv -> KotlinLong? in
+                MpvRenderSample.companion.freshToken(raw: mpvGetString(mpv, "vo-passes"))
+            } ?? nil
+            #else
+            return nil
+            #endif
+        case .none:
+            return nil
+        }
     }
 
     private func startPreparedStream(
         urlString: String,
         headers: [String: String],
         config: SlotPlaybackConfig,
-        expectedGeneration: UInt64
+        expectedGeneration: UInt64,
+        notBefore: DispatchTime = .now()
     ) {
         guard isCurrentGeneration(expectedGeneration) else { return }
         guard !urlString.isEmpty,
@@ -858,7 +977,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         }
 
         let preferMpv = shouldUseMpvBackend(url: url, config: config)
-        DispatchQueue.main.async { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: notBefore) { [weak self] in
             guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
             let renderView = self.currentBoundRenderView() ?? self.engine?.slotRenderViewOnMain(forSlotId: self.slotId)
             if preferMpv {
@@ -1266,6 +1385,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     func teardown(syncMain: Bool = false) {
         stateLock.lock()
         openGeneration &+= 1
+        if quotaClosedAt == nil { quotaClosedAt = .now() }
+        stallTimer?.cancel()
+        stallTimer = nil
         let loopbackToRevoke = activeSmbLoopbackUrl
         activeSmbLoopbackUrl = nil
         activeSmbFallbackUrl = nil

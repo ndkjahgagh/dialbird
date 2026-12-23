@@ -416,6 +416,9 @@ Write-Host "Building trimmed JVM runtime with jlink..."
     --strip-debug `
     --no-header-files `
     --no-man-pages `
+    --strip-native-commands `
+    "--include-locales=en,es,fr,pt,hi,ar,zh" `
+    "--exclude-files=**/jvm.lib" `
     --compress=0 `
     --output $customRuntime
 if ($LASTEXITCODE -ne 0) {

@@ -30,6 +30,41 @@ internal fun schedulerRootDigest(paths: WindowsPlatformPaths): String {
     return digest.take(4).joinToString("") { "%02x".format(it) }
 }
 
+/** Agent command line on Linux and macOS, where every install layout puts the agent beside the desktop launcher. */
+data class UnixAgentCommand(val command: String, val baseArguments: List<String>) {
+    internal fun recordingArguments(recordingId: String, allowLoopback: Boolean): List<String> {
+        require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
+        return listOf(command) + baseArguments + listOf("--record", recordingId) +
+            listOfNotNull("--allow-loopback".takeIf { allowLoopback })
+    }
+
+    companion object {
+        const val AGENT_BIN_NAME = "dialbird-dvr-agent"
+        val DESKTOP_LAUNCHER_NAMES = listOf("DialbirdDesktop", "dialbird-desktop")
+
+        internal fun resolve(
+            paths: WindowsPlatformPaths,
+            agentExeOverride: File?,
+            selfDir: File?,
+            allowJvmFallback: Boolean,
+        ): UnixAgentCommand {
+            val dataDirArgs = listOf("--data-dir", paths.rootDir.absolutePath)
+            val override = agentExeOverride ?: System.getProperty(WindowsTaskScheduler.PROP_AGENT_EXE_OVERRIDE)
+                ?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
+            (override?.takeIf { it.isFile } ?: selfDir?.resolve(AGENT_BIN_NAME)?.takeIf { it.isFile })
+                ?.let { return UnixAgentCommand(it.absolutePath, dataDirArgs) }
+            DESKTOP_LAUNCHER_NAMES.firstNotNullOfOrNull { name -> selfDir?.resolve(name)?.takeIf { it.isFile } }
+                ?.let { return UnixAgentCommand(it.absolutePath, listOf("--dvr-agent") + dataDirArgs) }
+            check(allowJvmFallback) { "Could not locate $AGENT_BIN_NAME" }
+            val argsFile = DesktopSchedulerProcessRunner.writeJvmAgentArgsFile(paths)
+            return UnixAgentCommand(
+                command = File(System.getProperty("java.home"), "bin/java").absolutePath,
+                baseArguments = listOf("@${argsFile.absolutePath}") + dataDirArgs,
+            )
+        }
+    }
+}
+
 data class SchedulerReconcileResult(
     val removedTaskIds: List<String> = emptyList(),
     val updatedTaskIds: List<String> = emptyList(),

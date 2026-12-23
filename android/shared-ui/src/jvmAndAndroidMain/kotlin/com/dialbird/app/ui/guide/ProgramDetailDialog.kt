@@ -25,9 +25,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dialbird.app.DialbirdStore
+import com.dialbird.app.MainUiState
+import com.dialbird.app.NavSection
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.ReminderEntity
+import com.dialbird.app.data.ingest.DispatcharrDvrPrivilege
+import com.dialbird.app.data.ingest.DispatcharrRecordingStatus
 import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.recording.Recording
@@ -44,6 +49,125 @@ import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 import java.util.TimeZone
+
+/** Opens [ProgramDetailDialog] with the store actions every guide surface shares. Leaving actions call [onDismiss] first. */
+@Composable
+internal fun ProgramDetailHost(
+    channel: ChannelEntity,
+    program: EpgProgramEntity,
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    nowSec: Long,
+    activeTimeZone: TimeZone,
+    allowCatchup: Boolean,
+    requestNotifyPermission: () -> Unit,
+    onRecord: () -> Unit,
+    onWatchLive: () -> Unit,
+    onOpenChannelOptions: () -> Unit,
+    onDismiss: () -> Unit,
+    showAsInspector: Boolean = false,
+    isSyntheticCatchupEligible: Boolean = false,
+    canSaveCatchup: Boolean = false,
+) {
+    val canMutate = !state.isMutationRestricted
+    val dvrEnabled = state.enabledModules.effectiveDvr
+    ProgramDetailDialog(
+        channel = channel,
+        program = program,
+        nowSec = nowSec,
+        activeTimeZone = activeTimeZone,
+        use24Hour = state.use24HourTime,
+        reminders = state.reminders,
+        recordings = if (dvrEnabled) state.recordings else emptyList(),
+        dispatcharrRecordings = if (dvrEnabled) state.dispatcharrRecordings else emptyList(),
+        onManageLocal = { item ->
+            if (item.status == Recording.ACTIVE) viewModel.stopRecording(item) else viewModel.removeRecording(item)
+        },
+        onManageServer = if (state.dispatcharrDvrPrivilegesBySource[channel.sourceId] == DispatcharrDvrPrivilege.MANAGE) {
+            { item ->
+                if (item.status == DispatcharrRecordingStatus.RECORDING) viewModel.stopDispatcharrRecording(item)
+                else viewModel.deleteDispatcharrRecording(item)
+            }
+        } else null,
+        onViewRecording = {
+            onDismiss()
+            if (dvrEnabled) viewModel.selectSection(NavSection.RECORDINGS)
+        },
+        showAsInspector = showAsInspector,
+        allowCatchup = allowCatchup,
+        isSyntheticCatchupEligible = isSyntheticCatchupEligible,
+        isFollowedProgramme = program.title.isNotBlank() && state.followedProgrammes.any { rule ->
+            !rule.deleted &&
+                rule.titleQuery.equals(program.title.trim(), ignoreCase = true) &&
+                (rule.channelId.isNullOrBlank() || rule.channelId == channel.channelId)
+        },
+        canRecord = dvrEnabled && canMutate,
+        canFollowProgramme = canMutate,
+        canManageReminders = canMutate,
+        onRecord = {
+            if (dvrEnabled && canMutate) {
+                onDismiss()
+                onRecord()
+            }
+        },
+        onWatchLive = {
+            onDismiss()
+            onWatchLive()
+        },
+        onPlayCatchup = {
+            if (allowCatchup) {
+                onDismiss()
+                viewModel.openCatchupProgram(channel, program)
+            }
+        },
+        onStartOver = {
+            if (allowCatchup) {
+                onDismiss()
+                viewModel.openCatchupProgram(channel, program, startOver = true)
+            }
+        },
+        onSaveCatchup = if (canSaveCatchup) {
+            {
+                onDismiss()
+                viewModel.saveCatchup(channel, program)
+            }
+        } else null,
+        onPlaySyntheticCatchup = {
+            onDismiss()
+            viewModel.playSyntheticCatchup(channel, program)
+        },
+        onToggleFollowProgramme = {
+            if (canMutate) {
+                viewModel.toggleFollowProgramme(
+                    title = program.title,
+                    channelId = channel.channelId,
+                    channelName = channel.title,
+                )
+            }
+        },
+        onToggleReminder = { existing ->
+            if (canMutate) {
+                if (existing != null) {
+                    viewModel.cancelReminder(existing.reminderId)
+                } else {
+                    requestNotifyPermission()
+                    viewModel.scheduleReminder(
+                        title = program.title,
+                        subtitle = channel.title,
+                        channelId = channel.channelId,
+                        gameId = "",
+                        triggerEpochSec = program.startEpochSec,
+                    )
+                }
+            }
+        },
+        onOpenChannelOptions = {
+            onDismiss()
+            onOpenChannelOptions()
+        },
+        onDismiss = onDismiss,
+    )
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

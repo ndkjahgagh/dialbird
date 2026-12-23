@@ -1,24 +1,6 @@
 -keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod
 -renamesourcefileattribute SourceFile
 
-# Room Database, Entities, DAOs, and KSP generated *_Impl classes
--keep class * extends androidx.room.RoomDatabase { *; }
--keep class com.dialbird.app.**.*_Impl { *; }
--keep @androidx.room.Entity class * { *; }
--keep @androidx.room.Dao interface * { *; }
-
-# Kotlinx Serialization
--dontnote kotlinx.serialization.AnnotationsKt
--keepclassmembers class kotlinx.serialization.json.** { *** Companion; }
--keepclasseswithmembers class kotlinx.serialization.json.** { kotlinx.serialization.KSerializer serializer(...); }
--keep,includedescriptorclasses class com.dialbird.app.**$$serializer { *; }
--keep class * implements kotlinx.serialization.internal.GeneratedSerializer { *; }
--keepclassmembers @kotlinx.serialization.Serializable class com.dialbird.app.** { *** Companion; }
--if @kotlinx.serialization.Serializable class com.dialbird.app.**
--keepclassmembers class <1>$Companion {
-    kotlinx.serialization.KSerializer serializer(...);
-}
-
 # WorkManager Workers (instantiated via reflection)
 -keep class * extends androidx.work.ListenableWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
@@ -51,8 +33,6 @@
 -keep class com.suyashbelekar.exoplayerhdrutils.** { *; }
 -dontwarn com.suyashbelekar.exoplayerhdrutils.**
 
-# libass-android (ass-media + ass-kt) JNI & native subtitle renderer
--keep class io.github.peerless2012.ass.** { *; }
 -dontwarn io.github.peerless2012.ass.**
 
 # OkHttp / Tink / Security Crypto

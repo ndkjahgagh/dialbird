@@ -27,11 +27,6 @@ class LinuxSystemdScheduler(
     },
 ) : DesktopDvrScheduler {
 
-    data class ResolvedAgentCommand(
-        val command: String,
-        val baseArguments: List<String>,
-    )
-
     val unitDir: File
         get() = unitDirOverride ?: resolveDefaultUnitDir()
 
@@ -94,69 +89,8 @@ class LinuxSystemdScheduler(
         return File(unitDir, "$taskName.timer")
     }
 
-    fun resolveAgentCommand(allowJvmFallback: Boolean = true): ResolvedAgentCommand {
-        val explicitProp = System.getProperty(WindowsTaskScheduler.PROP_AGENT_EXE_OVERRIDE)
-            ?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
-        val overrideFile = agentExeOverride ?: explicitProp
-        if (overrideFile != null && overrideFile.isFile) {
-            return ResolvedAgentCommand(
-                command = overrideFile.absolutePath,
-                baseArguments = listOf("--data-dir", paths.rootDir.absolutePath),
-            )
-        }
-
-        val selfDir = selfCommandProvider()?.parentFile
-        val siblingAgent = selfDir?.resolve(AGENT_BIN_NAME)
-        if (siblingAgent != null && siblingAgent.isFile) {
-            return ResolvedAgentCommand(
-                command = siblingAgent.absolutePath,
-                baseArguments = listOf("--data-dir", paths.rootDir.absolutePath),
-            )
-        }
-
-        val desktopLauncher = selfDir?.let { dir ->
-            DESKTOP_LAUNCHER_NAMES.firstNotNullOfOrNull { name ->
-                dir.resolve(name).takeIf { it.isFile }
-            }
-        }
-        if (desktopLauncher != null) {
-            return ResolvedAgentCommand(
-                command = desktopLauncher.absolutePath,
-                baseArguments = listOf("--dvr-agent", "--data-dir", paths.rootDir.absolutePath),
-            )
-        }
-
-        if (!allowJvmFallback) {
-            throw IllegalStateException("Could not locate $AGENT_BIN_NAME")
-        }
-
-        val javaHome = System.getProperty("java.home")
-        val javaBin = File(javaHome, "bin/java").absolutePath
-        val argsFile = DesktopSchedulerProcessRunner.writeJvmAgentArgsFile(paths)
-        return ResolvedAgentCommand(
-            command = javaBin,
-            baseArguments = listOf(
-                "@${argsFile.absolutePath}",
-                "--data-dir",
-                paths.rootDir.absolutePath,
-            ),
-        )
-    }
-
-    internal fun buildRecordingArguments(
-        resolved: ResolvedAgentCommand,
-        recordingId: String,
-        allowLoopback: Boolean,
-    ): List<String> {
-        require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
-        return buildList {
-            add(resolved.command)
-            addAll(resolved.baseArguments)
-            add("--record")
-            add(recordingId)
-            if (allowLoopback) add("--allow-loopback")
-        }
-    }
+    fun resolveAgentCommand(allowJvmFallback: Boolean = true): UnixAgentCommand =
+        UnixAgentCommand.resolve(paths, agentExeOverride, selfCommandProvider()?.parentFile, allowJvmFallback)
 
     internal fun buildServiceUnit(
         description: String,
@@ -222,7 +156,7 @@ class LinuxSystemdScheduler(
             "Recording unit name cannot collide with recovery unit: $taskName"
         }
         val resolved = resolveAgentCommand()
-        val execArgs = buildRecordingArguments(resolved, recordingId, allowLoopback)
+        val execArgs = resolved.recordingArguments(recordingId, allowLoopback)
         val serviceContent = buildServiceUnit(
             description = "Dialbird Scheduled DVR Task ($recordingId)",
             execArgs = execArgs,
@@ -324,7 +258,7 @@ class LinuxSystemdScheduler(
             }
             val res = runCatching {
                 validateUnitName(req.taskName)
-                val execArgs = buildRecordingArguments(resolved, req.recordingId, allowLoopback)
+                val execArgs = resolved.recordingArguments(req.recordingId, allowLoopback)
                 val serviceContent = buildServiceUnit(
                     description = "Dialbird Scheduled DVR Task (${req.recordingId})",
                     execArgs = execArgs,
@@ -501,8 +435,6 @@ class LinuxSystemdScheduler(
     )
 
     companion object {
-        const val AGENT_BIN_NAME = "dialbird-dvr-agent"
-        val DESKTOP_LAUNCHER_NAMES = listOf("DialbirdDesktop", "dialbird-desktop")
         const val RECOVERY_UNIT_NAME = "dialbird-dvr-recovery"
         const val DEFAULT_PROCESS_TIMEOUT_SECONDS = 20L
         const val DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024

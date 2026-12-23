@@ -292,7 +292,7 @@ internal object MpvSlotSecurity {
                 if (!DialbirdIpUtils.isMulticastScopeAllowed(classifyMulticastScope(literal.address), allowPrivateLan)) {
                     return null
                 }
-                val ipLiteral = formatIpBytesLiteral(literal.address) ?: return null
+                val ipLiteral = LanHostAddressPolicy.formatIpBytesLiteral(literal.address) ?: return null
                 return NativeNetworkResolution(
                     pinnedUrl = "$scheme://$userInfoPrefix$ipLiteral$portSuffix$tail",
                     scheme = scheme,
@@ -331,7 +331,7 @@ internal object MpvSlotSecurity {
         }
 
         val chosen = resolvedAddresses.firstOrNull { it is Inet4Address } ?: resolvedAddresses.first()
-        val chosenIpLiteral = formatIpBytesLiteral(chosen.address) ?: return null
+        val chosenIpLiteral = LanHostAddressPolicy.formatIpBytesLiteral(chosen.address) ?: return null
         val pinnedUrl = if (scheme in NATIVE_NON_TLS_PINNABLE_SCHEMES) {
             "$scheme://$userInfoPrefix$chosenIpLiteral$portSuffix$tail"
         } else {
@@ -724,57 +724,6 @@ internal object MpvSlotSecurity {
             opts["demuxer-readahead-secs"] = liveSeconds
         }
         return opts
-    }
-
-    fun rewritePlexDirectForMpv(url: String): Pair<String, String?> {
-        val trimmed = url.trim()
-        val schemeSep = trimmed.indexOf("://")
-        if (schemeSep <= 0) return url to null
-        val scheme = trimmed.substring(0, schemeSep)
-        if (!scheme.equals("https", ignoreCase = true) && !scheme.equals("http", ignoreCase = true)) {
-            return url to null
-        }
-        val afterScheme = trimmed.substring(schemeSep + 3)
-        val pathIdx = afterScheme.indexOfAny(charArrayOf('/', '?', '#'))
-        val authority = if (pathIdx >= 0) afterScheme.substring(0, pathIdx) else afterScheme
-        val tail = if (pathIdx >= 0) afterScheme.substring(pathIdx) else ""
-        if (authority.isEmpty() || '@' in authority) return url to null
-
-        val host: String
-        val portSuffix: String
-        if (authority.startsWith("[")) {
-            val close = authority.indexOf(']')
-            if (close <= 1) return url to null
-            host = authority.substring(1, close)
-            portSuffix = authority.substring(close + 1)
-        } else {
-            val colon = authority.lastIndexOf(':')
-            if (colon > 0 && authority.indexOf(':') == colon) {
-                host = authority.substring(0, colon)
-                portSuffix = authority.substring(colon)
-            } else {
-                host = authority
-                portSuffix = ""
-            }
-        }
-
-        val ipBytes = LanHostAddressPolicy.parsePlexDirectIpBytes(host) ?: return url to null
-        val ipLiteral = formatIpBytesLiteral(ipBytes) ?: return url to null
-        val rewritten = "$scheme://$ipLiteral$portSuffix$tail"
-        val verifyHost = if (scheme.equals("https", ignoreCase = true)) host else null
-        return rewritten to verifyHost
-    }
-
-    internal fun formatIpBytesLiteral(bytes: ByteArray): String? = when (bytes.size) {
-        4 -> "${bytes[0].toInt() and 0xFF}.${bytes[1].toInt() and 0xFF}.${bytes[2].toInt() and 0xFF}.${bytes[3].toInt() and 0xFF}"
-        16 -> {
-            val groups = (0 until 16 step 2).joinToString(":") { idx ->
-                val v = ((bytes[idx].toInt() and 0xFF) shl 8) or (bytes[idx + 1].toInt() and 0xFF)
-                v.toString(16)
-            }
-            "[$groups]"
-        }
-        else -> null
     }
 
     fun isPlexSmbUri(uriString: String?): Boolean =

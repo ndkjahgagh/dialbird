@@ -116,7 +116,7 @@ object DesktopDvrAgentLauncher {
         // Linux packages without a sibling agent launch the desktop binary in agent mode.
         // Require both PID ownership and the actual CLI mode so a GUI or recording worker
         // cannot suppress daemon startup.
-        if (LinuxSystemdScheduler.DESKTOP_LAUNCHER_NAMES.any { it.equals(image, ignoreCase = true) }) {
+        if (UnixAgentCommand.DESKTOP_LAUNCHER_NAMES.any { it.equals(image, ignoreCase = true) }) {
             if (startMatches != true) return false
             val args = info.arguments().orElse(null) ?: return false
             if (args.firstOrNull() != "--dvr-agent") return false

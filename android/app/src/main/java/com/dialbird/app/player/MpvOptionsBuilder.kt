@@ -145,7 +145,7 @@ internal object MpvOptionsBuilder {
             url.toHttpUrlOrNull()?.let { MpvStreamSecurity.isSameOrigin(mainOrigin, it) } == true
         val privateHeaders = StreamUrlResolver.hasPrivateHeaders(mainRequest.headers) ||
             MpvStreamSecurity.hasSensitiveAuthHeaders(mainRequest.headers)
-        val mainVerifyHost = rewritePlexDirectForMpv(mainRequest.url).second
+        val mainVerifyHost = LanHostAddressPolicy.rewritePlexDirectForMpv(mainRequest.url).second
         val hasGlobalRequestHeaders = mainRequest.headers.any { (k, _) ->
             !k.equals("User-Agent", ignoreCase = true) &&
                 !k.equals(IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true)
@@ -595,60 +595,6 @@ internal object MpvOptionsBuilder {
         return objectFormat to imax
     }
 
-    /**
-     * DNS-rebinding-safe `*.plex.direct` URL rewriter for libmpv/FFmpeg.
-     */
-    fun rewritePlexDirectForMpv(url: String): Pair<String, String?> {
-        val trimmed = url.trim()
-        val schemeSep = trimmed.indexOf("://")
-        if (schemeSep <= 0) return url to null
-        val scheme = trimmed.substring(0, schemeSep)
-        if (!scheme.equals("https", ignoreCase = true) && !scheme.equals("http", ignoreCase = true)) {
-            return url to null
-        }
-        val afterScheme = trimmed.substring(schemeSep + 3)
-        val pathIdx = afterScheme.indexOfAny(charArrayOf('/', '?', '#'))
-        val authority = if (pathIdx >= 0) afterScheme.substring(0, pathIdx) else afterScheme
-        val tail = if (pathIdx >= 0) afterScheme.substring(pathIdx) else ""
-        if (authority.isEmpty() || '@' in authority) return url to null
-
-        val host: String
-        val portSuffix: String
-        if (authority.startsWith("[")) {
-            val close = authority.indexOf(']')
-            if (close <= 1) return url to null
-            host = authority.substring(1, close)
-            portSuffix = authority.substring(close + 1)
-        } else {
-            val colon = authority.lastIndexOf(':')
-            if (colon > 0 && authority.indexOf(':') == colon) {
-                host = authority.substring(0, colon)
-                portSuffix = authority.substring(colon)
-            } else {
-                host = authority
-                portSuffix = ""
-            }
-        }
-
-        val ipBytes = LanHostAddressPolicy.parsePlexDirectIpBytes(host) ?: return url to null
-        val ipLiteral = formatIpBytesLiteral(ipBytes) ?: return url to null
-        val rewritten = "$scheme://$ipLiteral$portSuffix$tail"
-        val verifyHost = if (scheme.equals("https", ignoreCase = true)) host else null
-        return rewritten to verifyHost
-    }
-
-    private fun formatIpBytesLiteral(bytes: ByteArray): String? = when (bytes.size) {
-        4 -> "${bytes[0].toInt() and 0xFF}.${bytes[1].toInt() and 0xFF}.${bytes[2].toInt() and 0xFF}.${bytes[3].toInt() and 0xFF}"
-        16 -> {
-            val groups = (0 until 16 step 2).joinToString(":") { idx ->
-                val v = ((bytes[idx].toInt() and 0xFF) shl 8) or (bytes[idx + 1].toInt() and 0xFF)
-                v.toString(16)
-            }
-            "[$groups]"
-        }
-        else -> null
-    }
-
     internal fun demuxerMaxBytesForProfile(
         profile: LiveBufferProfile,
         isLive: Boolean,
@@ -906,7 +852,7 @@ internal object MpvOptionsBuilder {
             opts["audio-delay"] = String.format(Locale.US, "%.3f", clampedMs / 1000.0)
         }
 
-        val (mpvUrl, verifyHost) = rewritePlexDirectForMpv(request.url)
+        val (mpvUrl, verifyHost) = LanHostAddressPolicy.rewritePlexDirectForMpv(request.url)
         // Playlist session cookies never go into `http-header-fields`: FFmpeg's HLS/DASH demuxers copy that
         // option into every nested open (variant playlists, segments, EXT-X-KEY) whatever its host. The
         // domain-matched `cookies` AVOption keeps them on the stream host instead (see buildScopedFfmpegCookies).

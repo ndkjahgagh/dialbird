@@ -50,10 +50,6 @@ import com.dialbird.app.player.DeviceMediaCapabilities
 import com.dialbird.app.player.LiveTimeshiftCache
 import com.dialbird.app.player.MediaPlaybackService
 import com.dialbird.app.player.MediaTrackOption
-import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
-import com.dialbird.app.player.PlaybackErrorCode
-import com.dialbird.app.player.PlaybackFailureCategory
-import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.VerifiedStreamStats
 import com.dialbird.app.player.VerifiedStreamStatsStore
 import com.dialbird.app.player.VodReplayCache
@@ -390,29 +386,6 @@ class AndroidStorePlatformHost(
     }
 
     override fun redactDiagnosticText(raw: String): String = redactFeedbackText(raw)
-
-    override fun formatRedactedPlaybackDiagnostics(
-        appVersion: String,
-        category: PlaybackFailureCategory,
-        errorCode: PlaybackErrorCode,
-        httpStatusCode: Int?,
-        errorSummary: String?,
-        diag: StreamDiagnosticsSnapshot?,
-        fallbackDecoderMode: String,
-        audioOutputMode: String,
-        loudnessMode: String,
-    ): String = PlaybackDiagnosticsClipboardFormatter.formatRedactedSummary(
-        appVersion = appVersion,
-        category = category,
-        errorCode = errorCode,
-        httpStatusCode = httpStatusCode,
-        errorSummary = errorSummary,
-        diag = diag,
-        fallbackDecoderMode = fallbackDecoderMode,
-        audioOutputMode = audioOutputMode,
-        loudnessMode = loudnessMode,
-        redactor = ::redactFeedbackText,
-    )
 
     override fun createSyncRepository(
         db: DialbirdDatabase,

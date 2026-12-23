@@ -780,9 +780,7 @@
     <string name="settings_appearance_subtitle">اختر لغة العرض والمظهر. جدوِل وقت الوضع الفاتح والداكن أو اتبع إعداد النظام.</string>
     <string name="settings_language_subtitle">اختر لغة التطبيق أو استخدم لغة الجهاز.</string>
     <string name="settings_theme_mode">وضع المظهر</string>
-    <string name="settings_light_mode_start">بداية الوضع الفاتح (%1$s)</string>
     <string name="settings_light_mode_subtitle">التبديل إلى فاتح OLED أثناء المشاهدة النهارية الساطعة</string>
-    <string name="settings_oled_dark_start">بداية داكن OLED (%1$s)</string>
     <string name="settings_oled_dark_subtitle">التبديل إلى داكن OLED بالأسود الحقيقي للمشاهدة المسائية وفي الغرف المظلمة</string>
     <string name="settings_step_minus_30m">⁦-30⁩ د</string>
     <string name="settings_step_plus_30m">⁦+30⁩ د</string>
@@ -879,7 +877,6 @@
     <string name="settings_show_offline_title">إظهار البثوث غير المتصلة أو غير المستقرة</string>
     <string name="settings_show_offline_subtitle">إبقاء البثوث التي فشلت مؤخرًا ظاهرة في بطاقات نتائج الرياضة والتنقل في دليل التلفزيون</string>
     <string name="settings_mv_cap_title">حد وحدات فك التشفير للعرض المتعدد (الموصى به: %1$dx)</string>
-    <string name="settings_mv_cap_subtitle">السعة الحالية: الأدنى(الاتصالات=%1$d، الحد=%2$d) = %3$d مربعات (%4$s)</string>
     <string name="settings_mv_unlocked">مفتوح</string>
     <string name="settings_mv_requires_two">يتطلب اتصالين فأكثر (2+)</string>
     <string name="settings_mv_decoders_pill">%1$dx وحدات فك تشفير</string>

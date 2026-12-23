@@ -105,6 +105,10 @@ struct GuideTimelineGeometry: Equatable {
         (nowSec / slotSeconds + Int64(offsetSteps)) * slotSeconds
     }
 
+    func offsetSteps(to epochSec: Int64, nowSec: Int64) -> Int {
+        Int(max(-336, min(336, epochSec / slotSeconds - nowSec / slotSeconds)))
+    }
+
     func offsetX(for epochSec: Int64, windowStart: Int64) -> CGFloat {
         CGFloat(epochSec - windowStart) / CGFloat(slotSeconds) * slotWidth
     }
@@ -125,6 +129,7 @@ struct GuideTimelineGeometry: Equatable {
 }
 
 struct AppleGuideProgramFocusKey: Hashable {
+    static let emptyRow = Int64.min
     let channelId: String
     let programStartEpochSec: Int64
 }
@@ -137,8 +142,7 @@ struct AppleGuideReplayReturn: Equatable {
     let target: AppleGuideProgramFocusKey
 
     func offsetSteps(nowSec: Int64, geometry: GuideTimelineGeometry) -> Int {
-        let shift = target.programStartEpochSec / geometry.slotSeconds - nowSec / geometry.slotSeconds
-        return Int(max(-336, min(336, shift)))
+        geometry.offsetSteps(to: target.programStartEpochSec, nowSec: nowSec)
     }
 
     enum Destination: Equatable {
@@ -376,7 +380,7 @@ struct LiveGuideView: View {
     @State private var groupingSearchQuery = ""
     @State private var pendingGroupingChoice: AppleChannelGroupingChoice?
     @State private var pendingGroupingReset = false
-    @State private var gridWindowOffsetSteps = 0
+    @State private var focusAnchorSec: Int64?
     @State private var cachedChannels: [ChannelEntity] = []
     @State private var cachedChannelIndex: [String: Int] = [:]
     @State private var channelListRevision: UInt64 = 0
@@ -545,6 +549,24 @@ struct LiveGuideView: View {
                 cancelReplayReturn()
             }
             focusRestoreTask?.cancel()
+            // The empty-row button only carries the anchor to the next row.
+            guard pKey.programStartEpochSec != AppleGuideProgramFocusKey.emptyRow else { return }
+            if model.uiState.isTvDevice {
+                let geometry = GuideTimelineGeometry()
+                let nowSec = Int64(Date().timeIntervalSince1970)
+                let move = Self.anchoredFocus(
+                    // Focus set by a restore is a new starting point, not a move from another row.
+                    pKey, previous: pKey == lastFocusRestoreKey ? nil : previous, anchorSec: focusAnchorSec,
+                    programs: windowPrograms[pKey.channelId] ?? programs(model.uiState, pKey.channelId),
+                    windowStart: geometry.windowStart(nowSec: nowSec, offsetSteps: gridOffset(nowSec: nowSec, geometry: geometry)),
+                    geometry: geometry
+                )
+                focusAnchorSec = move.anchorSec
+                if let redirect = move.redirect {
+                    focusedProgramKey = redirect
+                    return
+                }
+            }
             lastFocusRestoreKey = pKey
             lastChannelFocusRestoreId = pKey.channelId
             if pKey.channelId != manuallyStoppedPreviewId {
@@ -650,10 +672,10 @@ struct LiveGuideView: View {
             showSavedSearchesSheet = false
             showProviderHealthSheet = false
             showChannelOptions = false
-            gridWindowOffsetSteps = 0
         }
         .onDisappear {
             focusRestoreTask?.cancel()
+            if !model.uiState.singlePlayer.isSinglePlayerOpen { model.guideWindowStartSec = nil }
             model.store.stopGuidePreview()
         }
         .onChange(of: st.directorySearchQuery) { _, storedQuery in
@@ -948,6 +970,15 @@ struct LiveGuideView: View {
         )
     }
 
+    private func gridOffset(nowSec: Int64, geometry: GuideTimelineGeometry) -> Int {
+        model.guideWindowStartSec.map { geometry.offsetSteps(to: $0, nowSec: nowSec) } ?? 0
+    }
+
+    private func setGridOffset(_ offset: Int, nowSec: Int64, geometry: GuideTimelineGeometry) {
+        let steps = max(-336, min(336, offset))
+        model.guideWindowStartSec = steps == 0 ? nil : geometry.windowStart(nowSec: nowSec, offsetSteps: steps)
+    }
+
     private func cancelReplayReturn() {
         readyReplayWindow = nil
         if replayReturn(model.uiState) != nil { model.store.consumePendingDirectoryFocusRestore() }
@@ -1006,7 +1037,7 @@ struct LiveGuideView: View {
             return nil
         }()
         let replay = restoreIndex == nil ? nil : request
-        let offset = replay?.offsetSteps(nowSec: nowSec, geometry: geometry) ?? gridWindowOffsetSteps
+        let offset = replay?.offsetSteps(nowSec: nowSec, geometry: geometry) ?? gridOffset(nowSec: nowSec, geometry: geometry)
         let windowStart = geometry.windowStart(nowSec: nowSec, offsetSteps: offset)
         let windowEnd = windowStart + geometry.windowDurationSeconds
         let load = AppleGuideWindowLoad(
@@ -1028,7 +1059,7 @@ struct LiveGuideView: View {
                 HStack(spacing: 8) {
                     Button {
                         cancelReplayReturn()
-                        gridWindowOffsetSteps = max(-336, offset - 4)
+                        setGridOffset(offset - 4, nowSec: nowSec, geometry: geometry)
                     } label: {
                         DialbirdPill(title: model.loc("guide_time_jump_minus_2h"), icon: "chevron.left")
                     }
@@ -1036,7 +1067,7 @@ struct LiveGuideView: View {
 
                     Button {
                         cancelReplayReturn()
-                        gridWindowOffsetSteps = 0
+                        model.guideWindowStartSec = nil
                     } label: {
                         DialbirdPill(title: model.loc("common_now"), isSelected: offset == 0, icon: "clock")
                     }
@@ -1044,7 +1075,7 @@ struct LiveGuideView: View {
 
                     Button {
                         cancelReplayReturn()
-                        gridWindowOffsetSteps = min(336, offset + 4)
+                        setGridOffset(offset + 4, nowSec: nowSec, geometry: geometry)
                     } label: {
                         DialbirdPill(title: model.loc("guide_time_jump_plus_2h"), icon: "chevron.right")
                     }
@@ -1244,6 +1275,9 @@ struct LiveGuideView: View {
                                                 .background(RoundedRectangle(cornerRadius: 8).fill(theme.card.opacity(0.6)))
                                         }
                                         .buttonStyle(.dialbirdFocus(cornerRadius: 8, focusedScale: 1.01))
+                                        .focused($focusedProgramKey, equals: AppleGuideProgramFocusKey(
+                                            channelId: ch.channelId, programStartEpochSec: AppleGuideProgramFocusKey.emptyRow
+                                        ))
                                     } else {
                                         let segments = Self.buildTimelineSegments(
                                             programs: progs,
@@ -1380,7 +1414,7 @@ struct LiveGuideView: View {
                     if let replay, let restoreIndex {
                         guard !Task.isCancelled, replay == replayReturn(model.uiState) else { return }
                         gridAnchorIndex = restoreIndex
-                        gridWindowOffsetSteps = offset
+                        setGridOffset(offset, nowSec: nowSec, geometry: geometry)
                         proxy.scrollTo(replay.target.channelId, anchor: .leading)
                     }
                     await loadGuideWindow(load, channels: channels, windowStart: windowStart, windowEnd: windowEnd)
@@ -2165,7 +2199,8 @@ struct LiveGuideView: View {
                   let cid = lastChannelFocusRestoreId ?? inspectedChannel?.channelId,
                   let channel = cachedChannel(cid) else { return }
             let geometry = GuideTimelineGeometry()
-            let start = geometry.windowStart(nowSec: Int64(Date().timeIntervalSince1970), offsetSteps: gridWindowOffsetSteps)
+            let nowSec = Int64(Date().timeIntervalSince1970)
+            let start = geometry.windowStart(nowSec: nowSec, offsetSteps: gridOffset(nowSec: nowSec, geometry: geometry))
             if isInspectorSplit && curSt.tvGuideGridMode && curSt.activeSection == .tvGuide,
                loadedGridWindowKey == "\(start)|\(start + geometry.windowDurationSeconds)|\(curSt.epgRevision)",
                let key = lastFocusRestoreKey, key.channelId == cid,
@@ -2195,21 +2230,59 @@ struct LiveGuideView: View {
             .min { $0.startEpochSec < $1.startEpochSec }
     }
 
-    // An airing hidden by an overlapping programme has no focusable button.
+    // The airings with a focusable button and the seconds each covers. One hidden by an overlapping programme has none.
+    private static func visibleAirings(
+        programs: [EpgProgramEntity],
+        windowStart: Int64,
+        geometry: GuideTimelineGeometry
+    ) -> [(program: EpgProgramEntity, seconds: Range<Int64>)] {
+        let windowEnd = windowStart + geometry.windowDurationSeconds
+        var airings: [(program: EpgProgramEntity, seconds: Range<Int64>)] = []
+        for case let .program(_, program, _) in buildTimelineSegments(
+            programs: programs, windowStart: windowStart, windowEnd: windowEnd, geometry: geometry
+        ) {
+            let start = max(airings.last?.seconds.upperBound ?? windowStart, program.startEpochSec)
+            airings.append((program, start..<min(windowEnd, program.endEpochSec)))
+        }
+        return airings
+    }
+
     static func visibleProgram(
         startSec: Int64,
         programs: [EpgProgramEntity],
         windowStart: Int64,
         geometry: GuideTimelineGeometry
     ) -> EpgProgramEntity? {
-        let segments = buildTimelineSegments(
-            programs: programs, windowStart: windowStart,
-            windowEnd: windowStart + geometry.windowDurationSeconds, geometry: geometry
-        )
-        for case let .program(_, program, _) in segments where program.startEpochSec == startSec {
-            return program
+        visibleAirings(programs: programs, windowStart: windowStart, geometry: geometry)
+            .first { $0.program.startEpochSec == startSec }?.program
+    }
+
+    /// Keeps vertical moves in one time column. A sideways move picks a new anchor; a move to another row
+    /// is redirected to the airing at the anchor, or stays where it landed when that time is a gap.
+    static func anchoredFocus(
+        _ key: AppleGuideProgramFocusKey,
+        previous: AppleGuideProgramFocusKey?,
+        anchorSec: Int64?,
+        programs: [EpgProgramEntity],
+        windowStart: Int64,
+        geometry: GuideTimelineGeometry
+    ) -> (anchorSec: Int64?, redirect: AppleGuideProgramFocusKey?) {
+        let airings = visibleAirings(programs: programs, windowStart: windowStart, geometry: geometry)
+        guard let focused = airings.first(where: { $0.program.startEpochSec == key.programStartEpochSec })?.seconds else {
+            return (anchorSec, nil)
         }
-        return nil
+        if let anchorSec {
+            // The Now window moves on while the guide is open.
+            let anchor = max(anchorSec, windowStart)
+            if focused.contains(anchor) { return (anchor, nil) }
+            if let previous, previous.channelId != key.channelId {
+                let target = airings.first { $0.seconds.contains(anchor) }.map {
+                    AppleGuideProgramFocusKey(channelId: key.channelId, programStartEpochSec: $0.program.startEpochSec)
+                }
+                return (anchor, target == key ? nil : target)
+            }
+        }
+        return (focused.lowerBound + (focused.upperBound - focused.lowerBound) / 2, nil)
     }
 
     static func buildTimelineSegments(
