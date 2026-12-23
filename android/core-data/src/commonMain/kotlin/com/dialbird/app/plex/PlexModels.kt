@@ -2,6 +2,7 @@ package com.dialbird.app.plex
 
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
+import com.dialbird.app.player.DeviceCapabilitySnapshot
 import kotlinx.serialization.Serializable
 import okio.IOException
 
@@ -267,6 +268,31 @@ data class PlexTimelineResponse(
         get() = (terminationCode != null && terminationCode != 0) || terminationText.isNotBlank()
 }
 
+/** Everything a transcode URL carries except the credential, which must never reach a printed request. */
+data class PlexTranscodeRequest(
+    val baseUrl: String,
+    val clientIdentifier: String,
+    val sessionIdentifier: String,
+    val ratingKey: String,
+    val directPlay: Boolean = false,
+    val directStream: Boolean = true,
+    val maxVideoBitrateKbps: Int = 0,
+    val videoResolution: String = "",
+    val controlledTranscode: Boolean = false,
+    val audioStreamId: Long? = null,
+    val mediaIndex: Int = 0,
+    val partIndex: Int = 0,
+    val location: String = "wan",
+    val platform: String = PlexClient.PLEX_PLATFORM,
+    val platformVersion: String = "",
+    val device: String = "",
+    val deviceName: String = "",
+    val playbackId: String? = null,
+    val deviceCapabilities: DeviceCapabilitySnapshot? = null,
+    val ffmpegAudioAvailable: Boolean = true,
+    val forcedBurnStreamId: Long? = null,
+)
+
 @Serializable
 data class PlexTranscodeDecision(
     val generalDecisionCode: Int = 0,
@@ -278,6 +304,8 @@ data class PlexTranscodeDecision(
     val container: String = "",
     val videoCodec: String = "",
     val audioCodec: String = "",
+    /** The audio stream the server confirmed, or null when its answer names none. */
+    val audioStreamId: Long? = null,
     val bitrateKbps: Int = 0,
     val directPlayUrl: String? = null,
     val mdeDecisionCode: Int = 0,

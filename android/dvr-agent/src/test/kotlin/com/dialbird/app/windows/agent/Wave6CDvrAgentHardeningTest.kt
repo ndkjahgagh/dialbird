@@ -76,6 +76,12 @@ class Wave6CDvrAgentHardeningTest {
             assertFalse("Redacted text leaked '$leaked': $redacted", redacted.contains(leaked))
         }
         assertTrue("Expected masked URL in output: $redacted", redacted.contains("https://***@tv.example.com:8443/live/***/stream.ts"))
+        assertEquals(
+            "Failed http://tv.example.com/***/***/42.ts and http://***@tv.example.com/live/***/***/7.ts",
+            WindowsDvrExecutor.redactUrlAndSecrets(
+                "Failed http://tv.example.com/someone/hunter2/42.ts and http://a:b@tv.example.com/live/someone/hunter2/7.ts",
+            ),
+        )
     }
 
 

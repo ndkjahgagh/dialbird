@@ -199,8 +199,6 @@ object DesktopDiagnosticsLogging {
      */
     internal fun redactLogText(text: String): String = runCatching {
         var redacted = StreamUrlResolver.redactSecretsForLog(text, SourceSecrets())
-        redacted = XTREAM_PATH_CREDENTIALS_RE.replace(redacted) { m -> "/${m.groupValues[1]}/***/***/" }
-        redacted = XTREAM_ROOT_PATH_CREDENTIALS_RE.replace(redacted) { m -> "${m.groupValues[1]}/***/***/${m.groupValues[2]}" }
         redacted = QUERY_CREDENTIAL_RE.replace(redacted) { m -> "${m.groupValues[1]}***" }
         redacted = PASSWORD_ASSIGNMENT_RE.replace(redacted) { m ->
             val raw = m.groupValues[2]
@@ -217,18 +215,6 @@ object DesktopDiagnosticsLogging {
         redacted = CREDENTIAL_HEADER_ASSIGNMENT_RE.replace(redacted) { m -> "${m.groupValues[1]}***" }
         PIPE_COOKIE_RE.replace(redacted) { m -> "${m.groupValues[1]}***" }
     }.getOrElse { "[log text withheld: redaction failed]" }
-
-    private val XTREAM_PATH_CREDENTIALS_RE = Regex("""/(live|movie|series|timeshift)/[^/\s]+/[^/\s]+/""", RegexOption.IGNORE_CASE)
-
-    /**
-     * Xtream short live form `scheme://host[:port]/<user>/<pass>/<streamId>[.ext]` (exactly three path segments). The
-     * stream id ends at any character that cannot continue a path segment, so ffmpeg/mpv `<url>: <error>`, a URL
-     * ending a sentence (`.../123.`) and Kodi pipe headers (`.../123.ts|User-Agent=...`) are covered as well.
-     */
-    private val XTREAM_ROOT_PATH_CREDENTIALS_RE = Regex(
-        """(https?://[^/\s?#"'<>]+)/(?!(?:live|movie|series|timeshift)/)[^/\s?#"'<>|]+/[^/\s?#"'<>|]+/(\d+(?:\.[A-Za-z0-9]{1,5})?)(?![\w/\-]|\.\w)""",
-        RegexOption.IGNORE_CASE,
-    )
 
     /** Credential query parameters including short names and provider token/PIN params. */
     private val QUERY_CREDENTIAL_RE = Regex(

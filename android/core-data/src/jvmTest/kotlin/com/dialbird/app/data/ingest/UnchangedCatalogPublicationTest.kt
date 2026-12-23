@@ -3,6 +3,7 @@ package com.dialbird.app.data.ingest
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.StreamFieldCipher
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
@@ -40,6 +41,7 @@ class UnchangedCatalogPublicationTest {
 
     private inner class Fixture(val db: DialbirdDatabase) {
         var unchanged = false
+        var sendsValidators = true
         var notModifiedResponses = 0
         var playlist = "#EXTM3U\n" + entry("News", 1)
         val secrets = FailingSecrets(
@@ -63,7 +65,7 @@ class UnchangedCatalogPublicationTest {
                         if (notModified) notModifiedResponses++
                         Response.Builder().request(req).protocol(Protocol.HTTP_1_1).message("fixture")
                             .code(if (notModified) 304 else if (isPlaylist) 200 else 503)
-                            .header("ETag", "\"v1\"")
+                            .apply { if (sendsValidators) header("ETag", "\"v1\"") }
                             .body((if (isPlaylist && !notModified) playlist else "").toResponseBody("text/plain".toMediaType()))
                             .build()
                     }
@@ -144,5 +146,46 @@ class UnchangedCatalogPublicationTest {
         repo.syncAllEnabledSources()
         assertTrue(notModifiedResponses > 0)
         assertEquals(before + 1, revision())
+    }
+
+    @Test
+    fun anIdenticalPlaylistWithoutValidatorsKeepsTheStoredRows() = withFixture {
+        sendsValidators = false
+        playlist += entry("Sports", 2) + "#EXTINF:5400 group-title=\"NBA Replays\",Lakers vs Celtics\nhttps://cdn.example.com/movie/9.mp4\n"
+        db.playlistSourceDao().upsert(source.copy(includeSportsReplayVod = true))
+        repo.syncAllEnabledSources()
+        val rows = db.channelDao().getBySource(source.id)
+        assertEquals(1, db.sportsReplayDao().countReplaysForSource(source.id))
+        db.sportsReplayDao().deleteBySource(source.id)
+        val before = revision()
+
+        assertEquals(1, repo.syncAllEnabledSources().syncedSources)
+        assertNull(repo.syncSingleSource(source.id))
+        // Sealed addresses differ after every commit, so equal rows were not written again.
+        assertEquals(rows, db.channelDao().getBySource(source.id))
+        assertEquals(before, revision())
+        assertEquals(1, db.sportsReplayDao().countReplaysForSource(source.id))
+        assertEquals(0, db.channelDao().countStagingForSource("${source.id}__staging"))
+        assertEquals(2, assertNotNull(db.playlistSourceDao().getById(source.id)).lastSyncChannelCount)
+    }
+
+    @Test
+    fun everyKindOfLineupChangeIsStillCommitted() = withFixture {
+        sendsValidators = false
+        repo.syncAllEnabledSources()
+        suspend fun commits(change: suspend () -> Unit) {
+            val before = revision()
+            change()
+            assertEquals(1, repo.syncAllEnabledSources().syncedSources)
+            assertEquals(before + 1, revision())
+        }
+        commits { playlist = playlist.replace(",News", ",News HD") }
+        assertEquals("News HD", db.channelDao().getBySource(source.id).single().title)
+        commits { playlist = playlist.replace("group-title=\"Local\"", "group-title=\"Regional\"") }
+        commits { playlist = playlist.replace("/1.ts", "/1.m3u8") }
+        commits { playlist = playlist.replace("group-title", "user-agent=\"Player\" group-title") }
+        commits { secrets.setSecrets(source.id, secrets.getSecrets(source.id).copy(streamStorageKey = StreamFieldCipher.newKey())) }
+        commits { db.channelDao().deleteBySource(source.id) }
+        assertEquals(1, db.channelDao().countForSource(source.id))
     }
 }

@@ -16,7 +16,7 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.db.runWithDeferredFtsRebuild
-import com.dialbird.app.data.db.runWithScopedEpgFtsRefresh
+import com.dialbird.app.data.db.commitStagedGuide
 import com.dialbird.app.data.db.toStaging
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.platformIoDispatcher
@@ -65,6 +65,8 @@ enum class SyncStringKey {
     ERR_PORTAL_REPLAYS_UNAVAILABLE,
     ERR_PLAYLIST_URL_BLANK,
     ERR_PLAYLIST_CATALOG_LIMIT,
+    ERR_PLAYLIST_PARTIAL,
+    ERR_PLAYLIST_SHRANK,
     ERR_SELECT_DOC_AGAIN,
     PLURAL_INSECURE_LIVE_ENTRIES,
     ERR_NO_LIVE_CHANNELS,
@@ -777,7 +779,7 @@ class SyncRepository(
                     SourceType.fromString(src.sourceType) == SourceType.STALKER && secrets.epgUrl.isBlank()
                 ) {
                     try {
-                        val portal = StalkerPortal(secrets, ua, httpClient).connectAsync()
+                        val portal = StalkerPortal.acquireSharedSessionAsync(src.id, secrets, ua, httpClient)
                         val epgIds = HashMap<String, String>()
                         val seenGuideIds = HashSet<String>()
                         val published = aliasesBySource[src.id].orEmpty().mapTo(HashSet()) { it.tvgIdLower }
@@ -1108,7 +1110,7 @@ class SyncRepository(
                     if (lastGroupErr != null) throw lastGroupErr
                 }
                 SourceType.STALKER -> {
-                    val portal = StalkerPortal(secrets, ua, httpClient).connectAsync()
+                    val portal = StalkerPortal.acquireSharedSessionAsync(source.id, secrets, ua, httpClient)
                     portal.channelsAsync { cand, _ -> tally(cand.rawGroup) }
                 }
                 SourceType.HDHOMERUN -> {
@@ -1205,6 +1207,7 @@ class SyncRepository(
                     val rebound = SmartChannelMapper.reclassifyExistingChannels(src, existing, marketPrefs)
                     if (rebound.isNotEmpty()) {
                         db.channelDao().updateReclassifiedChannels(rebound)
+                        db.playlistSourceDao().clearLineupDigest(src.id)
                     }
                 }
                 deduplicateLocked()
@@ -1244,6 +1247,7 @@ class SyncRepository(
         ).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
         val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
         val stagingId = "${source.id}__staging"
+        var heldReadCount = 0
 
         return runCatching {
             val sType = SourceType.fromString(source.sourceType)
@@ -1280,6 +1284,13 @@ class SyncRepository(
             pruneCandidates?.removeAll(protectedIds)
             val ingestCtx = PlaylistIngestContext(
                 preferenceIds = preferenceIds,
+                savedIds = if (sType == SourceType.XTREAM || sType == SourceType.STALKER) {
+                    ChannelIdRemapper.collectUserReferencedIds(db) + preferenceIds
+                } else {
+                    emptySet()
+                },
+                confirmedReadCount = effectiveGuideHealthStore.snapshot()[source.id]?.heldReadCount ?: 0,
+                onHeld = { heldReadCount = it },
                 protectedIds = protectedIds,
                 source = source,
                 secrets = secrets,
@@ -1384,6 +1395,8 @@ class SyncRepository(
             }
             if (exc is CancellationException) throw exc
             SyncRequests.checkActive()
+            // Saved only now, so that a backup address tried in the same refresh cannot confirm the short list.
+            if (heldReadCount > 0) effectiveGuideHealthStore.recordHeldReadCount(source.id, heldReadCount)
             val safeErr = providerError(exc, secrets)
             PlaylistSyncInternalResult(updatedSource = source, playlistError = safeErr)
         }
@@ -1438,6 +1451,8 @@ class SyncRepository(
         emptyXmltvPreservedMessage = {
             msg(SyncStringKey.ERR_EMPTY_XMLTV_PRESERVED, "Empty XMLTV response preserved existing guide")
         },
+        readFeedValidators = { readExtraEpgScope(source.id) },
+        saveFeedValidators = { saveExtraEpgScope(source.id, it) },
         onPublished = { guidePublications.update { it + 1 } },
     )
 
@@ -1504,7 +1519,8 @@ class SyncRepository(
                         fallbackTargets = fallbackTargets,
                     ) + ":retention=$EXTRA_EPG_RETENTION_HOURS"
                     val feedKey = GuideFeedKeys.forSource(src.id, listOf(url)).getValue(url)
-                    val reuseEtag = existingCount > 0 && readExtraEpgScope(src.id) == scope
+                    val saved = readExtraEpgScope(src.id).split('\n')
+                    val reuseValidators = existingCount > 0 && saved[0] == scope
                     val stagingId = "${src.id}__staging"
                     val outcome = try {
                         retryOnTransientStreamAbort(maxRetries = 2) {
@@ -1512,8 +1528,8 @@ class SyncRepository(
                                 url = url,
                                 userAgent = ua,
                                 headers = emptyMap(),
-                                etag = if (reuseEtag) src.etag.orEmpty() else "",
-                                lastModified = "",
+                                etag = if (reuseValidators) src.etag.orEmpty() else "",
+                                lastModified = if (reuseValidators) saved.getOrNull(1).orEmpty() else "",
                                 longGuideImport = true,
                                 allowPrivateLan = zonePolicy.allowPrivateLan,
                                 zonePolicy = zonePolicy,
@@ -1543,13 +1559,14 @@ class SyncRepository(
                                             fallbackTargets = fallbackTargets,
                                             deferCatchupPublication = true,
                                         ) { batch ->
-                                            db.epgProgramDao().insertStagingBatch(
+                                            db.epgProgramDao().stageAgainstLive(
+                                                src.id,
                                                 batch.map { it.toStaging(stagingSourceId = stagingId, feedKeyOverride = feedKey) },
                                             )
                                         }
                                     }
                                     if (stats.programsKept > 0) {
-                                        val mergedCount = db.runWithScopedEpgFtsRefresh(src.id) {
+                                        val guideChanged = db.commitStagedGuide(stagingId, src.id, winStart) {
                                             db.epgProgramDao().commitStagingProgramsPreservingUnrefreshed(
                                                 stagingSourceId = stagingId,
                                                 liveSourceId = src.id,
@@ -1561,12 +1578,12 @@ class SyncRepository(
                                             )
                                         }
                                         StreamUrlResolver.publishProgrammeIds(src.id, mapOf(feedKey to stats.catchupIdsByProgramKey))
-                                        saveExtraEpgScope(src.id, scope)
-                                        anyPublished = true
+                                        saveExtraEpgScope(src.id, "$scope\n${condRes.lastModified}")
+                                        if (guideChanged) anyPublished = true
                                         ExtraEpgResult(
                                             id = src.id,
                                             etag = condRes.etag.ifBlank { null },
-                                            programCount = mergedCount,
+                                            programCount = db.epgProgramDao().countForSource(src.id),
                                             error = null,
                                         )
                                     } else {

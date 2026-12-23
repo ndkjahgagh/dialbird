@@ -577,12 +577,8 @@ internal class JellyfinAuthDelegate(
                 if (prevCfg.isConfigured) {
                     val logoutClient = clientToClear ?: ctx.clientFactory()
                     if (activeJfTarget != null && activeJfTarget.plan.playSessionId.isNotBlank() &&
-                        activeJfTarget.plan.playSessionId !in ctx.stoppedJellyfinSessions
+                        ctx.markSessionStopped(activeJfTarget.plan.playSessionId)
                     ) {
-                        if (ctx.stoppedJellyfinSessions.size >= 32) {
-                            ctx.stoppedJellyfinSessions.iterator().let { it.next(); it.remove() }
-                        }
-                        ctx.stoppedJellyfinSessions.add(activeJfTarget.plan.playSessionId)
                         runSuspendCatching {
                             logoutClient.reportPlaybackStoppedAsync(
                                 config = prevCfg,

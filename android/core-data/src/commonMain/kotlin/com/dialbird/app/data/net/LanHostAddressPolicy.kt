@@ -300,29 +300,4 @@ object LanHostAddressPolicy {
         return !DialbirdIpUtils.isBlockedSpecialAddressBytes(bytes) &&
             DialbirdIpUtils.isPrivateLanAddressBytes(bytes)
     }
-
-    /**
-     * Returns `true` when [rawUrl] targets one of the explicitly configured Plex server origins
-     * (LAN RFC1918, Tailscale CGNAT / `.ts.net`, `*.plex.direct`, or configured WAN origin) and
-     * passes [isSafeHostString] + blocked-special-IP checks (never opening global SSRF).
-     */
-    fun isAllowedPlexOriginUrl(
-        rawUrl: String,
-        configuredBaseUrls: Collection<String>,
-    ): Boolean {
-        val parsed = rawUrl.trim().toParsedHttpUrlOrNull() ?: return false
-        if (!isSafeHostString(parsed.host)) return false
-        parsePlexDirectIpBytes(parsed.host)?.let { bytes ->
-            if (DialbirdIpUtils.isBlockedSpecialAddressBytes(bytes)) return false
-        }
-        val candHost = parsed.host.trim().trimEnd('.').lowercase()
-        val candPort = parsed.port
-        return configuredBaseUrls.any { rawBase ->
-            val base = rawBase.trim().toParsedHttpUrlOrNull() ?: return@any false
-            val baseHost = base.host.trim().trimEnd('.').lowercase()
-            base.scheme.equals(parsed.scheme, ignoreCase = true) &&
-                baseHost == candHost &&
-                base.port == candPort
-        }
-    }
 }

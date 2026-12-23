@@ -1292,6 +1292,8 @@
     <string name="err_sync_portal_guide_unavailable">Portal guide unavailable. You can add an XMLTV URL.</string>
     <string name="err_sync_playlist_url_blank">Playlist URL is blank</string>
     <string name="err_sync_playlist_catalog_limit">Playlist exceeds the catalog limit. Existing channels retained.</string>
+    <string name="err_sync_playlist_partial">This playlist is too large, so only part of it was imported. Choose groups to import the channels you want.</string>
+    <string name="err_sync_playlist_shrank">The provider sent less than half of the usual channels. Existing channels retained. Refresh again to accept the shorter list.</string>
     <string name="err_sync_local_doc_unavailable">Local document access unavailable</string>
     <string name="err_sync_select_doc_again">Select the playlist document again to grant read access</string>
     <string name="err_sync_playlist_doc_unavailable">Playlist document unavailable</string>

@@ -295,6 +295,7 @@ class Wave1BIngestAndNetRemediationTest {
                 sourceType = SourceType.M3U_PLAYLIST.name,
                 classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
                 enabled = true,
+                lineupDigest = "stored",
             )
             db.playlistSourceDao().upsert(src)
             db.channelDao().insertBatch(
@@ -330,6 +331,7 @@ class Wave1BIngestAndNetRemediationTest {
                 ),
             )
             assertEquals("Local TV", db.channelDao().getById("ch_dfw_fox")?.bucket)
+            assertEquals("", db.playlistSourceDao().getById(src.id)?.lineupDigest)
             assertEquals("visible", db.channelDao().getById("ch_dfw_fox")?.visibility)
             assertEquals(1, db.channelDao().searchAllVisibleFtsIds("KDFW*", setOf("ch_dfw_fox")).size)
 

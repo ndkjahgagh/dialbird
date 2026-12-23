@@ -120,6 +120,11 @@ internal class PlexTimelineAndOutboxDelegate(
         }
     }
 
+    private fun <T> LinkedHashSet<T>.addBounded(value: T, max: Int) {
+        if (value !in this && size >= max) remove(first())
+        add(value)
+    }
+
     /** Blank when the session's own user has no usable token; the report must then be queued, never sent as someone else. */
     private fun reportToken(cfg: PlexConfig, owner: PlexSessionOwner?): String {
         if (owner == null) return cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
@@ -164,10 +169,7 @@ internal class PlexTimelineAndOutboxDelegate(
                 if (sessionIdentifier.isNotBlank()) {
                     if (sessionIdentifier in stoppedSessions) return@withLock
                     if (normalizedState == "stopped") {
-                        if (stoppedSessions.size >= PlexControllerContext.MAX_STOPPED_SESSIONS) {
-                            stoppedSessions.iterator().let { it.next(); it.remove() }
-                        }
-                        stoppedSessions.add(sessionIdentifier)
+                        stoppedSessions.addBounded(sessionIdentifier, PlexControllerContext.MAX_STOPPED_SESSIONS)
                     }
                 }
                 val transcodeToStopOnStopped = if (normalizedState == "stopped") {
@@ -175,75 +177,47 @@ internal class PlexTimelineAndOutboxDelegate(
                 } else {
                     null
                 }
-                if (forceOffline || ep == null) {
-                    if (transcodeToStopOnStopped != null) {
-                    ctx.stopTranscodeSessionBestEffort(plexClient, transcodeToStopOnStopped)
+                suspend fun stopTranscode() {
+                    if (transcodeToStopOnStopped != null) ctx.stopTranscodeSessionBestEffort(plexClient, transcodeToStopOnStopped)
                 }
-                queueOfflineProgressLocked(
-                        cfg = cfg,
-                        ratingKey = item.ratingKey,
-                        positionMs = safePos,
-                        durationMs = safeDur,
-                        markedWatched = reachedThreshold,
-                        owner = owner,
-                    )
+                suspend fun queue(markedWatched: Boolean = reachedThreshold) =
+                    queueOfflineProgressLocked(cfg, item.ratingKey, safePos, safeDur, markedWatched, owner)
+                val token = if (forceOffline || ep == null) "" else reportToken(cfg, owner)
+                if (ep == null || token.isBlank()) {
+                    stopTranscode()
+                    queue()
                     return@withLock
                 }
-                val token = reportToken(cfg, owner)
-                if (token.isBlank()) {
-                    if (transcodeToStopOnStopped != null) {
-                    ctx.stopTranscodeSessionBestEffort(plexClient, transcodeToStopOnStopped)
-                }
-                queueOfflineProgressLocked(
-                        cfg = cfg,
-                        ratingKey = item.ratingKey,
-                        positionMs = safePos,
-                        durationMs = safeDur,
-                        markedWatched = reachedThreshold,
-                        owner = owner,
-                    )
-                    return@withLock
-                }
+                // Sent once: a failed report is queued, and other reports wait behind this lock.
                 val timelineResult = runSuspendCatching {
-                    router.executeWithRouteRetry(ep) { activeEp ->
-                        plexClient.reportTimeline(
-                            baseUrl = activeEp.baseUrl,
-                            token = token,
-                            clientIdentifier = cfg.clientIdentifier,
-                            sessionIdentifier = sessionIdentifier,
-                            ratingKey = item.ratingKey,
-                            state = normalizedState,
-                            timeMs = safePos,
-                            durationMs = safeDur,
-                            platform = ctx.plexPlatformName(),
-                            platformVersion = ctx.plexPlatformVersion(),
-                            device = ctx.plexDevice(),
-                            deviceName = ctx.plexDeviceName(),
-                            playbackId = ctx.lookupPlaybackId(sessionIdentifier),
-                        )
-                    }.second
-                }
-                if (timelineResult.isFailure) {
-                    if (transcodeToStopOnStopped != null) {
-                        ctx.stopTranscodeSessionBestEffort(plexClient, transcodeToStopOnStopped)
-                    }
-                    queueOfflineProgressLocked(
-                        cfg = cfg,
+                    plexClient.reportTimeline(
+                        baseUrl = ep.baseUrl,
+                        token = token,
+                        clientIdentifier = cfg.clientIdentifier,
+                        sessionIdentifier = sessionIdentifier,
                         ratingKey = item.ratingKey,
-                        positionMs = safePos,
+                        state = normalizedState,
+                        timeMs = safePos,
                         durationMs = safeDur,
-                        markedWatched = reachedThreshold,
-                        owner = owner,
+                        platform = ctx.plexPlatformName(),
+                        platformVersion = ctx.plexPlatformVersion(),
+                        device = ctx.plexDevice(),
+                        deviceName = ctx.plexDeviceName(),
+                        playbackId = ctx.lookupPlaybackId(sessionIdentifier),
                     )
+                }
+                timelineResult.exceptionOrNull()?.let { err ->
+                    if (PlexEndpointRouter.isTransportFailure(err)) {
+                        ctx.scope.launch { if (router.recoverRoute(ep, err) != null) scheduleDebouncedOutboxFlush() }
+                    }
+                    stopTranscode()
+                    queue()
                     return@withLock
                 }
                 val timelineResp = timelineResult.getOrThrow()
                 if (timelineResp.isTerminated) {
-                    if (sessionIdentifier.isNotBlank() && sessionIdentifier !in stoppedSessions) {
-                        if (stoppedSessions.size >= PlexControllerContext.MAX_STOPPED_SESSIONS) {
-                            stoppedSessions.iterator().let { it.next(); it.remove() }
-                        }
-                        stoppedSessions.add(sessionIdentifier)
+                    if (sessionIdentifier.isNotBlank()) {
+                        stoppedSessions.addBounded(sessionIdentifier, PlexControllerContext.MAX_STOPPED_SESSIONS)
                     }
                     val termTranscode = transcodeToStopOnStopped
                         ?: ctx.takeActiveTranscodeSession(sessionIdentifier.takeIf { it.isNotBlank() })
@@ -258,9 +232,7 @@ internal class PlexTimelineAndOutboxDelegate(
                     }
                     return@withLock
                 }
-                if (transcodeToStopOnStopped != null) {
-                    ctx.stopTranscodeSessionBestEffort(plexClient, transcodeToStopOnStopped)
-                }
+                stopTranscode()
                 var triggerEpisodeSmartSync = false
                 if (reachedThreshold && scrobbleKey !in scrobbledSessions) {
                     val scrobbleOk = runSuspendCatching {
@@ -272,23 +244,13 @@ internal class PlexTimelineAndOutboxDelegate(
                         )
                     }.isSuccess
                     if (scrobbleOk) {
-                        if (scrobbledSessions.size >= MAX_SCROBBLED_KEYS) {
-                            scrobbledSessions.iterator().let { it.next(); it.remove() }
-                        }
-                        scrobbledSessions.add(scrobbleKey)
+                        scrobbledSessions.addBounded(scrobbleKey, MAX_SCROBBLED_KEYS)
                         ctx.homeRevision.incrementAndGet()
                         if (item.type.equals("episode", ignoreCase = true) || item.grandparentRatingKey.isNotBlank()) {
                             triggerEpisodeSmartSync = true
                         }
                     } else {
-                        queueOfflineProgressLocked(
-                            cfg = cfg,
-                            ratingKey = item.ratingKey,
-                            positionMs = safePos,
-                            durationMs = safeDur,
-                            markedWatched = true,
-                            owner = owner,
-                        )
+                        queue(markedWatched = true)
                     }
                 }
                 if (normalizedState == "stopped") {
@@ -502,29 +464,20 @@ internal class PlexTimelineAndOutboxDelegate(
         ctx.plexReportMutex.withLock {
             if (plan.sessionIdentifier.isNotBlank()) {
                 if (plan.sessionIdentifier in stoppedSessions) return@withLock
-                if (stoppedSessions.size >= PlexControllerContext.MAX_STOPPED_SESSIONS) {
-                    stoppedSessions.iterator().let { it.next(); it.remove() }
-                }
-                stoppedSessions.add(plan.sessionIdentifier)
+                stoppedSessions.addBounded(plan.sessionIdentifier, PlexControllerContext.MAX_STOPPED_SESSIONS)
             }
             val stored = runSuspendCatching { ctx.secretStore.getPlexConfig() }.getOrNull()
             val stillCurrent = stored != null && isSamePlexIdentity(stored, cfg)
             // A row without a Home user is later sent with whichever account is configured by then.
             val canQueue = cfg.isConfigured &&
                 (stillCurrent || stored?.isConfigured != true || !plan.owner?.homeUserUuid.isNullOrBlank())
+            suspend fun queue(markedWatched: Boolean = reachedThreshold) {
+                if (canQueue) queueOfflineProgressLocked(cfg, item.ratingKey, safePos, dur, markedWatched, plan.owner)
+            }
             val baseUrl = resolvedBaseUrl
             val token = if (capturedBase != null) plan.token else reportToken(cfg, plan.owner)
             if (baseUrl == null || token.isBlank()) {
-                if (canQueue) {
-                    queueOfflineProgressLocked(
-                        cfg = cfg,
-                        ratingKey = item.ratingKey,
-                        positionMs = safePos,
-                        durationMs = dur,
-                        markedWatched = reachedThreshold,
-                        owner = plan.owner,
-                    )
-                }
+                queue()
                 return@withLock
             }
             val transcodeSession = if (plan.isDirectStream || plan.isTranscode) {
@@ -560,16 +513,7 @@ internal class PlexTimelineAndOutboxDelegate(
                 if (transcodeSession != null) {
                     ctx.stopTranscodeSessionBestEffort(plexClient, transcodeSession)
                 }
-                if (canQueue) {
-                    queueOfflineProgressLocked(
-                        cfg = cfg,
-                        ratingKey = item.ratingKey,
-                        positionMs = safePos,
-                        durationMs = dur,
-                        markedWatched = reachedThreshold,
-                        owner = plan.owner,
-                    )
-                }
+                queue()
                 return@withLock
             }
             if (transcodeSession != null) {
@@ -585,22 +529,12 @@ internal class PlexTimelineAndOutboxDelegate(
                     )
                 }
                 if (scrobbleResult.isSuccess) {
-                    if (scrobbledSessions.size >= MAX_SCROBBLED_KEYS) {
-                        scrobbledSessions.iterator().let { it.next(); it.remove() }
-                    }
-                    scrobbledSessions.add(scrobbleKey)
+                    scrobbledSessions.addBounded(scrobbleKey, MAX_SCROBBLED_KEYS)
                     if (item.type.equals("episode", ignoreCase = true) || item.grandparentRatingKey.isNotBlank()) {
                         if (stillCurrent && cfg.hasConfiguredBaseUrl(baseUrl)) ctx.onSmartDownloadSyncRequested?.invoke(cfg, baseUrl, plan.routeTier)
                     }
-                } else if (canQueue) {
-                    queueOfflineProgressLocked(
-                        cfg = cfg,
-                        ratingKey = item.ratingKey,
-                        positionMs = safePos,
-                        durationMs = dur,
-                        markedWatched = true,
-                        owner = plan.owner,
-                    )
+                } else {
+                    queue(markedWatched = true)
                 }
             }
         }

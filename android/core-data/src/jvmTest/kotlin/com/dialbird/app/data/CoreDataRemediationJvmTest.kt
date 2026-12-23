@@ -416,13 +416,16 @@ class CoreDataRemediationJvmTest {
             db.favoriteDao().upsert(FavoriteChannelEntity(profileId = "default", channelId = ch20.channelId, addedEpochSec = 100L))
             db.channelPrefDao().upsert(ChannelPrefEntity(channelId = ch20.channelId, customTitle = "My Ch 20"))
 
-            // Sync 2 & Sync 3: Two consecutive 1-channel stub syncs must NOT prune favorites or channel prefs.
+            // Sync 2 holds the short list back. Sync 3 agrees with it, so it is accepted without pruning saved data.
             currentBody = stubPlaylist
-            repo.syncAllEnabledSources()
+            assertEquals(1, repo.syncAllEnabledSources().failedSources)
+            assertEquals(20, db.channelDao().countForSource("src-h06"))
             assertTrue(db.favoriteDao().getAllIdsAcrossProfiles().contains(ch20.channelId))
             assertEquals("My Ch 20", db.channelPrefDao().getById(ch20.channelId)?.customTitle)
 
-            repo.syncAllEnabledSources()
+            assertEquals(1, repo.syncAllEnabledSources().syncedSources)
+            assertEquals(1, db.channelDao().countForSource("src-h06"))
+            assertEquals(0, healthStore.snapshot()["src-h06"]?.heldReadCount)
             assertTrue(db.favoriteDao().getAllIdsAcrossProfiles().contains(ch20.channelId))
             assertEquals("My Ch 20", db.channelPrefDao().getById(ch20.channelId)?.customTitle)
             assertEquals(20, healthStore.getLastHealthyChannelCount("src-h06"))
@@ -770,6 +773,56 @@ class CoreDataRemediationJvmTest {
             assertEquals(com.dialbird.app.data.db.VodDownloadEntity.STATUS_COMPLETED, result.status)
             assertEquals(listOf(null, "bytes=10-"), seenRanges.toList())
             assertEquals(fullPayload.decodeToString(), File(result.localPath).readText())
+        } finally {
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aDownloadThatKeepsAdvancingOutlivesTheResumeLimit() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-resumes-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
+        try {
+            // Every reply drops the connection after delivering the next piece.
+            suspend fun download(id: String, pieces: List<Int>): String {
+                val total = pieces.sum()
+                val left = ArrayDeque(pieces)
+                val mgr = com.dialbird.app.vod.VodDownloadManager(
+                    dao = db.vodDownloadDao(),
+                    downloadsDir = tempDir.resolve("downloads").absolutePath.toPath(),
+                    httpClient = IptvHttpClient(),
+                    delayFn = {},
+                    streamOpener = { url, _, headers, _ ->
+                        val start = headers.entries.firstOrNull { it.key.equals("Range", ignoreCase = true) }
+                            ?.value?.removePrefix("bytes=")?.substringBefore('-')?.toInt() ?: 0
+                        val piece = Buffer().write(ByteArray(left.removeFirst()))
+                        val dropping = object : okio.Source by piece {
+                            override fun read(sink: Buffer, byteCount: Long): Long {
+                                if (piece.exhausted() && left.isNotEmpty()) throw okio.IOException("Connection reset by peer")
+                                return piece.read(sink, byteCount)
+                            }
+                        }
+                        com.dialbird.app.data.ingest.HttpBufferedResponse(
+                            source = dropping.buffer(),
+                            code = if (start == 0) 200 else 206,
+                            finalUrl = url,
+                            contentLength = (total - start).toLong(),
+                            contentRangeHeader = if (start == 0) null else "bytes $start-${total - 1}/$total",
+                            etagHeader = "\"v1\"",
+                        )
+                    },
+                )
+                val url = "https://example.com/$id.mp4"
+                mgr.enqueue(downloadId = id, sourceId = "iptv", itemKind = "iptv_movie", itemId = id, title = id, streamRef = url)
+                return mgr.download(id, com.dialbird.app.data.config.ResolvedPlaybackRequest(url = url, userAgent = "test")).status
+            }
+            val small = List(50) { 1_000 }
+            assertEquals(
+                com.dialbird.app.data.db.VodDownloadEntity.STATUS_COMPLETED,
+                download("advancing", small + (8 * 1024 * 1024) + small),
+            )
+            assertEquals(com.dialbird.app.data.db.VodDownloadEntity.STATUS_FAILED, download("crawling", small + small))
         } finally {
             db.close()
             tempDir.deleteRecursively()

@@ -1301,6 +1301,8 @@
     <string name="err_sync_portal_guide_unavailable">Guía del portal no disponible. Puedes agregar una URL XMLTV.</string>
     <string name="err_sync_playlist_url_blank">La URL de la lista está vacía</string>
     <string name="err_sync_playlist_catalog_limit">La lista supera el límite del catálogo. Se conservaron los canales existentes.</string>
+    <string name="err_sync_playlist_partial">La lista es demasiado grande y solo se importó una parte. Elige grupos para importar los canales que quieras.</string>
+    <string name="err_sync_playlist_shrank">El proveedor envió menos de la mitad de los canales habituales. Se conservaron los canales existentes. Actualiza de nuevo para aceptar la lista más corta.</string>
     <string name="err_sync_local_doc_unavailable">Acceso al documento local no disponible</string>
     <string name="err_sync_select_doc_again">Vuelve a seleccionar el documento de lista para conceder acceso de lectura</string>
     <string name="err_sync_playlist_doc_unavailable">Documento de lista no disponible</string>

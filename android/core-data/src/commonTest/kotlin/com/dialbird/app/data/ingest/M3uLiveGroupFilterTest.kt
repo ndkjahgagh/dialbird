@@ -115,11 +115,13 @@ class M3uLiveGroupFilterTest {
                 acceptLiveGroup = { it == "News" },
             ) { filtered.add(it) }
             assertEquals(listOf("A", "B"), all.map { it.title })
-            assertEquals(baseline, stats)
-            assertTrue(stats.truncated)
-            assertEquals(2, stats.parsedCount)
-            assertEquals(all.last(), filtered.single())
-            assertEquals(1, filtered.single().sortOrder)
+            assertTrue(baseline.truncated)
+            assertEquals(2, baseline.parsedCount)
+            // The limit counts only the chosen groups, so choosing them makes room for the rest of the playlist.
+            assertFalse(stats.truncated)
+            assertEquals(3, stats.parsedCount)
+            assertEquals(all.last(), filtered.first())
+            assertEquals(listOf("B" to 1, "C" to 2), filtered.map { it.title to it.sortOrder })
         }
     }
 }

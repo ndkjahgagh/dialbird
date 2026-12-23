@@ -1,8 +1,11 @@
 package com.dialbird.app.data.config
 
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.GuideHealthPolicy
 import com.dialbird.app.data.ingest.GuideHealthStatus
 import com.dialbird.app.data.ingest.GuideHealthStore
@@ -71,7 +74,14 @@ class Batch1BTransportAndEpgTest {
             val next3 = CatchupTemplateEngine.nextCandidateXtreamTimeshiftFormat(next2, tried)
             assertEquals("yyyy-MM-dd'T'HH:mm", next3)
             tried.add(next3!!)
-            assertNull(CatchupTemplateEngine.nextCandidateXtreamTimeshiftFormat(next3, tried))
+            val next4 = CatchupTemplateEngine.nextCandidateXtreamTimeshiftFormat(next3, tried)
+            assertEquals("php|yyyy-MM-dd:HH-mm", next4)
+            tried.add(next4!!)
+            assertNull(CatchupTemplateEngine.nextCandidateXtreamTimeshiftFormat(next4, tried))
+
+            CatchupTemplateEngine.setXtreamTimeshiftFormat("src_ts", next4, prefs)
+            CatchupTemplateEngine.hydrateXtreamTimeshiftFormats(prefs)
+            assertEquals(next4, CatchupTemplateEngine.getXtreamTimeshiftFormat("src_ts"))
 
             CatchupTemplateEngine.removeXtreamTimeshiftFormat("src_ts", prefs)
             assertEquals(
@@ -80,6 +90,43 @@ class Batch1BTransportAndEpgTest {
             )
         } finally {
             CatchupTemplateEngine.removeXtreamTimeshiftFormat("src_ts", prefs)
+        }
+    }
+
+    @Test
+    fun learnedQueryFormBuildsCatchupForBothXtreamReferenceKinds() {
+        val prefs = InMemoryPreferencesStore()
+        val strict = StreamUrlResolver.isStrictHttpsCredentialsEnabled()
+        fun resolve(streamRef: String, secrets: SourceSecrets, sourceType: SourceType) = StreamUrlResolver.resolveManualArchivePlayback(
+            channel = ChannelEntity(
+                channelId = "c", sourceId = "src_php", streamRef = streamRef, title = "One",
+                hasCatchup = true, catchupType = "xc", catchupDays = 3,
+            ),
+            source = PlaylistSourceEntity(
+                id = "src_php", name = "P", sourceType = sourceType.name, classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+            ),
+            secrets = secrets,
+            startEpochSec = 1_700_240_800L, durationMinutes = 90, nowEpochSec = 1_700_250_000L,
+        )?.url
+        fun xtream(base: String) = SourceSecrets(xtreamBaseUrl = base, xtreamUsername = "demo", xtreamPassword = "a+b&c")
+        try {
+            CatchupTemplateEngine.setXtreamTimeshiftFormat("src_php", "php|yyyy-MM-dd:HH-mm", prefs)
+            val query = "stream=42&start=2023-11-17:17-06&duration=90"
+            assertEquals(
+                "https://tv.example.com/streaming/timeshift.php?username=demo&password=a%2Bb%26c&$query",
+                resolve("xtream:live:42.ts", xtream("https://tv.example.com"), SourceType.XTREAM),
+            )
+            assertEquals(
+                "https://tv.example.com/streaming/timeshift.php?username=demo&password=pass&$query&extra=1",
+                resolve("https://tv.example.com/live/demo/pass/42.ts?extra=1", SourceSecrets(), SourceType.M3U_PLAYLIST),
+            )
+            assertTrue(CatchupTemplateEngine.isXtreamTimeshiftUrl("https://tv.example.com/streaming/timeshift.php?$query"))
+            StreamUrlResolver.setStrictHttpsCredentialsEnabled(true)
+            val plain = resolve("xtream:live:42.ts", xtream("http://tv.example.com"), SourceType.XTREAM)!!
+            assertFalse(StreamUrlResolver.isCredentialSafeTransport(plain, credentialed = false))
+        } finally {
+            StreamUrlResolver.setStrictHttpsCredentialsEnabled(strict)
+            CatchupTemplateEngine.removeXtreamTimeshiftFormat("src_php", prefs)
         }
     }
 

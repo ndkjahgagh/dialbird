@@ -110,15 +110,15 @@ class DispatcharrBackupAndLanSetupTest {
         val store = InMemorySecretStore()
         val src = dispatcharrSource()
         store.setSecrets(src.id, dispatcharrSecrets())
-        val envelope = ConfigBackupCodec.exportEncryptedJson(
+        val envelope = ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(
             sources = listOf(src),
             secretProvider = store,
             favoriteIds = emptyList(),
             groupPrefs = emptyList(),
             myTeams = emptyList(),
             settings = BackupPlaybackSettings(),
-            passphrase = "example-passphrase",
-        )
+            includeCredentials = true,
+        ), "example-passphrase")
         assertFalse(envelope.contains("examplepass-9001"))
         assertFalse(envelope.contains("192.168.1.50"))
         val decoded = ConfigBackupCodec.decodeJson(envelope, passphrase = "example-passphrase", allowPlaintextCredentials = false)

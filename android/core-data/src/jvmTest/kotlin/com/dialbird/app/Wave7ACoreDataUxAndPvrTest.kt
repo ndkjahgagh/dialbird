@@ -660,7 +660,7 @@ class Wave7ACoreDataUxAndPvrTest {
                     if (stmt.step()) stmt.getInt(0) else 0
                 }
             }
-            assertEquals(18, dbVersion) // Room v18 adds the progress rating; v17 adds the recording guide rating; v16 adds XMLTV rating/rerun/premiere/date, multi-slot backups, artwork paths, auto-DVR fields, drops redundant sourceId index.
+            assertEquals(19, dbVersion) // Room v19 drops unused guide and channel indexes; v18 adds the progress rating; v17 adds the recording guide rating; v16 adds XMLTV rating/rerun/premiere/date, multi-slot backups, artwork paths, auto-DVR fields, drops redundant sourceId index.
             val storage = LinkedHashMap<String, String>()
             val transport = WebDavSyncTransport(
                 rawExecutor = { spec ->
@@ -849,12 +849,12 @@ class Wave7ACoreDataUxAndPvrTest {
         nowMs += 31_000L
         client.fetchMyTeamsAndLeague(emptyList(), sb, listOf(sb), forceRefresh = true)
         assertTrue(calls.size > callsAfterFirst403)
-        val blockedUntil2 = client.backoffUntilMs("scoreboard:nba")!!
-        assertTrue(blockedUntil2 - nowMs >= 60_000L)
+        nowMs += 59_999L
+        assertTrue(client.isEndpointBackedOff("scoreboard:nba"))
 
         // Recovery after backoff expires clears backoff state
         failCode = null
-        nowMs = blockedUntil2 + 1_000L
+        nowMs += 2_000L
         val recovered = client.fetchMyTeamsAndLeague(emptyList(), sb, listOf(sb), forceRefresh = true)
         assertFalse(recovered.scoresStale)
         assertFalse(client.isEndpointBackedOff("scoreboard:nba"))

@@ -36,6 +36,9 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
@@ -611,6 +614,40 @@ class IngestParsersAndNetRemediationTest {
         val d2Other = ChannelEntity(channelId = "c", sourceId = "dsp2", streamRef = "u3", title = "NBC")
         assertTrue(DispatcharrFailoverPolicy.isRedundantHop(d1, d1Same, types))
         assertFalse(DispatcharrFailoverPolicy.isRedundantHop(d1, d2Other, types))
+    }
+
+    @Test
+    fun parallelDispatcharrCallsShareOneSignInPerAccount(): Unit = runBlocking {
+        val cfg = DispatcharrConfig(baseUrl = "https://dispatcharr.example")
+        val logins = AtomicInteger(0)
+        val refusals = java.util.concurrent.CountDownLatch(2)
+        val valid = java.util.concurrent.atomic.AtomicReference("")
+        val client = DispatcharrDvrClient(mockedPublicIptvClient { req ->
+            when {
+                req.url.encodedPath.endsWith("/api/accounts/token/") -> {
+                    valid.set("jwt${logins.incrementAndGet()}")
+                    jsonResponse(req, """{"access":"${valid.get()}"}""")
+                }
+                req.header("Authorization") == "Bearer ${valid.get()}" -> jsonResponse(req, """{"results":[]}""")
+                else -> {
+                    refusals.countDown()
+                    refusals.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                    jsonResponse(req, "{}", code = 401)
+                }
+            }
+        })
+        val secrets = SourceSecrets(dispatcharrApiToken = "stale", dispatcharrApiUsername = "u", dispatcharrApiPassword = "p")
+        val issued = java.util.concurrent.CopyOnWriteArrayList<String>()
+        List(2) { async(Dispatchers.IO) { client.listRecordings(cfg, secrets) { issued += it } } }.awaitAll()
+        assertEquals(1, logins.get())
+        assertEquals(listOf("jwt1", "jwt1"), issued)
+
+        // The shared token can expire too, and another password never borrows it.
+        valid.set("expired")
+        client.listRecordings(cfg, secrets)
+        assertEquals(2, logins.get())
+        client.listRecordings(cfg, secrets.copy(dispatcharrApiToken = "", dispatcharrApiPassword = "changed"))
+        assertEquals(3, logins.get())
     }
 
     @Test

@@ -6,7 +6,6 @@ import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.StreamUrlResolver
-import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.ingest.HttpRequestSpec
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.net.DialbirdIpUtils
@@ -632,131 +631,6 @@ class PlexClient(
         invalidateDetailItem(cleanBase, token, ratingKey.trim())
     }
 
-    suspend fun requestTranscodeDecision(
-        baseUrl: String,
-        token: String,
-        clientIdentifier: String,
-        sessionIdentifier: String,
-        ratingKey: String,
-        directPlay: Boolean = false,
-        directStream: Boolean = true,
-        maxVideoBitrateKbps: Int = 0,
-        videoResolution: String = "",
-        controlledTranscode: Boolean = false,
-        audioStreamId: Long? = null,
-        mediaIndex: Int = 0,
-        partIndex: Int = 0,
-        location: String = "wan",
-        product: String = PLEX_PRODUCT,
-        platform: String = PLEX_PLATFORM,
-        platformVersion: String = "",
-        device: String = "",
-        deviceName: String = "",
-        playbackId: String? = null,
-        deviceCapabilities: DeviceCapabilitySnapshot? = null,
-        ffmpegAudioAvailable: Boolean = true,
-    ): PlexTranscodeDecision {
-        val cleanBase = normalizeServerBaseUrl(baseUrl)
-        val url = buildTranscodeDecisionUrl(
-            baseUrl = cleanBase,
-            token = "",
-            clientIdentifier = clientIdentifier,
-            sessionIdentifier = sessionIdentifier,
-            ratingKey = ratingKey,
-            directPlay = directPlay,
-            directStream = directStream,
-            maxVideoBitrateKbps = maxVideoBitrateKbps,
-            videoResolution = videoResolution,
-            controlledTranscode = controlledTranscode,
-            audioStreamId = audioStreamId,
-            mediaIndex = mediaIndex,
-            partIndex = partIndex,
-            location = location,
-            product = product,
-            platform = platform,
-            platformVersion = platformVersion,
-            device = device,
-            deviceName = deviceName,
-            playbackId = playbackId,
-            deviceCapabilities = deviceCapabilities,
-            ffmpegAudioAvailable = ffmpegAudioAvailable,
-        )
-        val raw = executeServerJson(
-            method = "GET",
-            url = url,
-            serverBase = cleanBase,
-            token = token,
-            clientIdentifier = clientIdentifier,
-            extraHeaders = mapOf(
-                "X-Plex-Session-Identifier" to StreamUrlResolver.sanitizeHeaderValue(sessionIdentifier),
-            ),
-            product = product,
-            platform = platform,
-            platformVersion = platformVersion,
-            device = device,
-            deviceName = deviceName,
-            playbackId = playbackId,
-        )
-        return parseTranscodeDecisionResponse(raw)
-    }
-
-    /**
-     * Best-effort pre-flight wrapper around [requestTranscodeDecision] that falls back to `null`
-     * on HTTP/network errors while preserving coroutine cancellation.
-     */
-    suspend fun evaluateDecision(
-        baseUrl: String,
-        token: String,
-        clientIdentifier: String,
-        sessionIdentifier: String,
-        ratingKey: String,
-        directPlay: Boolean = false,
-        directStream: Boolean = true,
-        maxVideoBitrateKbps: Int = 0,
-        videoResolution: String = "",
-        controlledTranscode: Boolean = false,
-        audioStreamId: Long? = null,
-        mediaIndex: Int = 0,
-        partIndex: Int = 0,
-        location: String = "wan",
-        product: String = PLEX_PRODUCT,
-        platform: String = PLEX_PLATFORM,
-        platformVersion: String = "",
-        device: String = "",
-        deviceName: String = "",
-        playbackId: String? = null,
-        deviceCapabilities: DeviceCapabilitySnapshot? = null,
-        ffmpegAudioAvailable: Boolean = true,
-    ): PlexTranscodeDecision? = runSuspendCatching {
-        requestTranscodeDecision(
-            baseUrl = baseUrl,
-            token = token,
-            clientIdentifier = clientIdentifier,
-            sessionIdentifier = sessionIdentifier,
-            ratingKey = ratingKey,
-            directPlay = directPlay,
-            directStream = directStream,
-            maxVideoBitrateKbps = maxVideoBitrateKbps,
-            videoResolution = videoResolution,
-            controlledTranscode = controlledTranscode,
-            audioStreamId = audioStreamId,
-            mediaIndex = mediaIndex,
-            partIndex = partIndex,
-            location = location,
-            product = product,
-            platform = platform,
-            platformVersion = platformVersion,
-            device = device,
-            deviceName = deviceName,
-            playbackId = playbackId,
-            deviceCapabilities = deviceCapabilities,
-            ffmpegAudioAvailable = ffmpegAudioAvailable,
-        )
-    }.getOrElse { err ->
-        if (err is CancellationException) throw err
-        null
-    }
-
     private fun invalidateDetailItem(cleanBase: String, token: String, ratingKey: String) {
         if (ratingKey.isEmpty()) return
         val cacheKey = "${cleanBase}|${tokenFingerprint(token)}|$ratingKey"
@@ -1204,142 +1078,24 @@ class PlexClient(
             return "$cleanBase/photo/:/transcode?width=$w&height=$h&minSize=1&upscale=1&url=$encPath$tokPart"
         }
 
-        fun buildTranscodeDecisionUrl(
-            baseUrl: String,
-            token: String,
-            clientIdentifier: String,
-            sessionIdentifier: String,
-            ratingKey: String,
-            directPlay: Boolean = false,
-            directStream: Boolean = true,
-            maxVideoBitrateKbps: Int = 0,
-            videoResolution: String = "",
-            controlledTranscode: Boolean = false,
-            audioStreamId: Long? = null,
-            mediaIndex: Int = 0,
-            partIndex: Int = 0,
-            location: String = "wan",
-            product: String = PLEX_PRODUCT,
-            platform: String = PLEX_PLATFORM,
-            platformVersion: String = "",
-            device: String = "",
-            deviceName: String = "",
-            playbackId: String? = null,
-            deviceCapabilities: DeviceCapabilitySnapshot? = null,
-            ffmpegAudioAvailable: Boolean = true,
-            forcedBurnStreamId: Long? = null,
-        ): String = buildTranscodeEndpointUrl(
-            endpointPath = "/video/:/transcode/universal/decision",
-            forcedBurnStreamId = forcedBurnStreamId,
-            baseUrl = baseUrl,
-            token = token,
-            clientIdentifier = clientIdentifier,
-            sessionIdentifier = sessionIdentifier,
-            ratingKey = ratingKey,
-            directPlay = directPlay,
-            directStream = directStream,
-            maxVideoBitrateKbps = maxVideoBitrateKbps,
-            videoResolution = videoResolution,
-            controlledTranscode = controlledTranscode,
-            audioStreamId = audioStreamId,
-            mediaIndex = mediaIndex,
-            partIndex = partIndex,
-            location = location,
-            product = product,
-            platform = platform,
-            platformVersion = platformVersion,
-            device = device,
-            deviceName = deviceName,
-            playbackId = playbackId,
-            deviceCapabilities = deviceCapabilities,
-            ffmpegAudioAvailable = ffmpegAudioAvailable,
-        )
+        fun buildTranscodeDecisionUrl(request: PlexTranscodeRequest, token: String): String =
+            buildTranscodeEndpointUrl("/video/:/transcode/universal/decision", request, token)
 
-        fun buildTranscodeStartUrl(
-            baseUrl: String,
-            token: String,
-            clientIdentifier: String,
-            sessionIdentifier: String,
-            ratingKey: String,
-            directPlay: Boolean = false,
-            directStream: Boolean = true,
-            maxVideoBitrateKbps: Int = 0,
-            videoResolution: String = "",
-            controlledTranscode: Boolean = false,
-            audioStreamId: Long? = null,
-            mediaIndex: Int = 0,
-            partIndex: Int = 0,
-            location: String = "wan",
-            product: String = PLEX_PRODUCT,
-            platform: String = PLEX_PLATFORM,
-            platformVersion: String = "",
-            device: String = "",
-            deviceName: String = "",
-            playbackId: String? = null,
-            deviceCapabilities: DeviceCapabilitySnapshot? = null,
-            ffmpegAudioAvailable: Boolean = true,
-            forcedBurnStreamId: Long? = null,
-        ): String = buildTranscodeEndpointUrl(
-            endpointPath = "/video/:/transcode/universal/start.m3u8",
-            forcedBurnStreamId = forcedBurnStreamId,
-            baseUrl = baseUrl,
-            token = token,
-            clientIdentifier = clientIdentifier,
-            sessionIdentifier = sessionIdentifier,
-            ratingKey = ratingKey,
-            directPlay = directPlay,
-            directStream = directStream,
-            maxVideoBitrateKbps = maxVideoBitrateKbps,
-            videoResolution = videoResolution,
-            controlledTranscode = controlledTranscode,
-            audioStreamId = audioStreamId,
-            mediaIndex = mediaIndex,
-            partIndex = partIndex,
-            location = location,
-            product = product,
-            platform = platform,
-            platformVersion = platformVersion,
-            device = device,
-            deviceName = deviceName,
-            playbackId = playbackId,
-            deviceCapabilities = deviceCapabilities,
-            ffmpegAudioAvailable = ffmpegAudioAvailable,
-        )
+        fun buildTranscodeStartUrl(request: PlexTranscodeRequest, token: String): String =
+            buildTranscodeEndpointUrl("/video/:/transcode/universal/start.m3u8", request, token)
 
         private fun buildTranscodeEndpointUrl(
             endpointPath: String,
-            baseUrl: String,
+            request: PlexTranscodeRequest,
             token: String,
-            clientIdentifier: String,
-            sessionIdentifier: String,
-            ratingKey: String,
-            directPlay: Boolean,
-            directStream: Boolean,
-            maxVideoBitrateKbps: Int,
-            videoResolution: String,
-            controlledTranscode: Boolean,
-            audioStreamId: Long?,
-            mediaIndex: Int,
-            partIndex: Int,
-            location: String,
-            product: String,
-            platform: String,
-            platformVersion: String,
-            device: String,
-            deviceName: String,
-            playbackId: String?,
-            deviceCapabilities: DeviceCapabilitySnapshot? = null,
-            ffmpegAudioAvailable: Boolean = true,
-            forcedBurnStreamId: Long? = null,
-        ): String {
+        ): String = with(request) {
             val cleanBase = baseUrl.trim().trimEnd('/')
             val metaPath = "/library/metadata/${ratingKey.trim()}"
             val normalizedLocation = if (location.trim().equals("lan", ignoreCase = true)) "lan" else "wan"
-            val cleanProduct = StreamUrlResolver.sanitizeHeaderValue(product).ifBlank { PLEX_PRODUCT }
             val cleanPlatform = StreamUrlResolver.sanitizeHeaderValue(platform).ifBlank { PLEX_PLATFORM }
             val cleanPlatformVersion = StreamUrlResolver.sanitizeHeaderValue(platformVersion)
             val cleanDevice = StreamUrlResolver.sanitizeHeaderValue(device).ifBlank { cleanPlatform }
-            val cleanDeviceName = StreamUrlResolver.sanitizeHeaderValue(deviceName).ifBlank { cleanProduct }
+            val cleanDeviceName = StreamUrlResolver.sanitizeHeaderValue(deviceName).ifBlank { PLEX_PRODUCT }
             val cleanPlaybackId = StreamUrlResolver.sanitizeHeaderValue(playbackId.orEmpty())
             val protocol = if (!endpointPath.endsWith("/start.m3u8") && directPlay && !directStream && !controlledTranscode) {
                 "http"
@@ -1370,7 +1126,7 @@ class PlexClient(
                 add("session" to sessionIdentifier)
                 add("X-Plex-Session-Identifier" to sessionIdentifier)
                 add("X-Plex-Client-Profile-Name" to PLEX_CLIENT_PROFILE_NAME)
-                add("X-Plex-Product" to cleanProduct)
+                add("X-Plex-Product" to PLEX_PRODUCT)
                 add("X-Plex-Version" to PLEX_VERSION)
                 add("X-Plex-Platform" to cleanPlatform)
                 if (cleanPlatformVersion.isNotEmpty()) {
@@ -1421,7 +1177,7 @@ class PlexClient(
                 }
             }
             val qs = params.joinToString("&") { (k, v) -> "${urlEncodeFormUtf8(k)}=${urlEncodeFormUtf8(v)}" }
-            return "$cleanBase$endpointPath?$qs"
+            "$cleanBase$endpointPath?$qs"
         }
 
         fun classifyConnectionTier(
@@ -1789,6 +1545,9 @@ class PlexClient(
                 container = media?.str("container").orEmpty().ifBlank { part?.str("container").orEmpty() },
                 videoCodec = videoStream?.str("codec").orEmpty().ifBlank { media?.str("videoCodec").orEmpty() },
                 audioCodec = audioStream?.str("codec").orEmpty().ifBlank { media?.str("audioCodec").orEmpty() },
+                audioStreamId = audioStream
+                    ?.takeIf { it.str("decision").isNotBlank() || it.bool("selected") == true }
+                    ?.long("id")?.takeIf { it > 0L },
                 bitrateKbps = media?.int("bitrate") ?: 0,
                 directPlayUrl = directPlayUrl,
                 mdeDecisionCode = mdeCode,

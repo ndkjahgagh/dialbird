@@ -632,6 +632,7 @@ class JellyfinClient(
         }
     }
 
+    /** A failed result means the server may not know where playback stopped. */
     suspend fun reportPlaybackStoppedAsync(
         config: JellyfinConfig,
         plan: JellyfinPlaybackPlan,
@@ -641,10 +642,10 @@ class JellyfinClient(
         playMethod: JellyfinPlayMethod? = null,
         audioStreamIndex: Int? = plan.selectedAudioStreamIndex,
         subtitleStreamIndex: Int? = plan.selectedSubtitleStreamIndex,
-    ) {
+    ): Result<Unit> {
         synchronized(cacheLock) { itemCache.remove(itemCacheKey(config, plan.itemId)) }
-        if (!config.isConfigured) return
-        val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull() ?: return
+        val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull()
+        if (!config.isConfigured || base == null) return Result.failure(IOException("Jellyfin is not configured"))
         val resolvedMethod = resolveEffectivePlayMethod(plan, isTranscoding, playMethod)
         val body = buildPlaybackReportJson(
             plan = plan,
@@ -655,14 +656,23 @@ class JellyfinClient(
             audioStreamIndex = audioStreamIndex,
             subtitleStreamIndex = subtitleStreamIndex,
         )
-        runSuspendCatching {
+        val result = runSuspendCatching {
             executeJsonAsync("POST", "$base/Sessions/Playing/Stopped", base, config.accessToken, config.deviceId, deviceName, bodyJson = body)
+            Unit
         }
         if ((isTranscoding || resolvedMethod == JellyfinPlayMethod.TRANSCODE || resolvedMethod == JellyfinPlayMethod.DIRECT_STREAM) &&
             plan.playSessionId.isNotBlank()
         ) {
             stopActiveTranscodeAsync(config, plan.playSessionId, deviceName)
         }
+        return result
+    }
+
+    suspend fun markPlayedAsync(config: JellyfinConfig, itemId: String, deviceName: String = "Dialbird") {
+        val base = normalizeServerUrl(config.serverUrl)
+        val url = "$base/Users/${urlEncodeFormUtf8(config.userId)}/PlayedItems/${urlEncodeFormUtf8(itemId)}"
+        executeJsonAsync("POST", url, base, config.accessToken, config.deviceId, deviceName)
+        synchronized(cacheLock) { itemCache.remove(itemCacheKey(config, itemId)) }
     }
 
     suspend fun stopActiveTranscodeAsync(
@@ -1208,6 +1218,34 @@ class JellyfinClient(
             val transcodeAudioCodecs = MediaCodecProfilePolicy
                 .jellyfinTranscodeAudioCodecs(deviceCapabilities, ffmpegAudioAvailable)
                 .joinToString(",")
+            fun codecProfile(codec: String, videoRangeTypes: String?): JsonObject? {
+                val conditions = buildJsonArray {
+                    fun condition(kind: String, property: String, value: String) = add(
+                        buildJsonObject {
+                            put("Condition", kind)
+                            put("Property", property)
+                            put("Value", value)
+                            put("IsRequired", false)
+                        },
+                    )
+                    videoRangeTypes?.let { condition("EqualsAny", "VideoRangeType", it) }
+                    deviceCapabilities?.videoLimits?.get(codec)?.let { limits ->
+                        for ((property, max) in listOf(
+                            "Width" to limits.maxWidth,
+                            "Height" to limits.maxHeight,
+                            "VideoBitDepth" to limits.maxBitDepth,
+                        )) {
+                            if (max != Int.MAX_VALUE) condition("LessThanEqual", property, max.toString())
+                        }
+                    }
+                }
+                if (conditions.isEmpty()) return null
+                return buildJsonObject {
+                    put("Type", "Video")
+                    put("Codec", codec)
+                    put("Conditions", conditions)
+                }
+            }
             val root = buildJsonObject {
                 put("UserId", userId)
                 put("MaxStreamingBitrate", maxStreamingBitrateBps.coerceAtLeast(1_000_000))
@@ -1254,46 +1292,9 @@ class JellyfinClient(
                                         add("vvc")
                                     }
                                 }
-                                for (hdrCodec in hdrVideoCodecs) {
-                                    add(
-                                        buildJsonObject {
-                                            put("Type", "Video")
-                                            put("Codec", hdrCodec)
-                                            put(
-                                                "Conditions",
-                                                buildJsonArray {
-                                                    add(
-                                                        buildJsonObject {
-                                                            put("Condition", "EqualsAny")
-                                                            put("Property", "VideoRangeType")
-                                                            put("Value", hdrVideoRangeTypes)
-                                                            put("IsRequired", false)
-                                                        },
-                                                    )
-                                                },
-                                            )
-                                        },
-                                    )
-                                }
-                                add(
-                                    buildJsonObject {
-                                        put("Type", "Video")
-                                        put("Codec", "vp9")
-                                        put(
-                                            "Conditions",
-                                            buildJsonArray {
-                                                add(
-                                                    buildJsonObject {
-                                                        put("Condition", "EqualsAny")
-                                                        put("Property", "VideoRangeType")
-                                                        put("Value", "SDR|HDR10|HDR10Plus|HLG")
-                                                        put("IsRequired", false)
-                                                    },
-                                                )
-                                            },
-                                        )
-                                    },
-                                )
+                                for (hdrCodec in hdrVideoCodecs) codecProfile(hdrCodec, hdrVideoRangeTypes)?.let(::add)
+                                codecProfile("vp9", "SDR|HDR10|HDR10Plus|HLG")?.let(::add)
+                                codecProfile("h264", null)?.let(::add)
                             },
                         )
                         put(

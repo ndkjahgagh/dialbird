@@ -1278,6 +1278,8 @@
     <string name="err_sync_portal_guide_unavailable">पोर्टल गाइड उपलब्ध नहीं है। आप एक XMLTV URL जोड़ सकते हैं।</string>
     <string name="err_sync_playlist_url_blank">प्लेलिस्ट URL खाली है</string>
     <string name="err_sync_playlist_catalog_limit">प्लेलिस्ट कैटलॉग सीमा से अधिक है। मौजूदा चैनल सुरक्षित रखे गए हैं।</string>
+    <string name="err_sync_playlist_partial">यह प्लेलिस्ट बहुत बड़ी है, इसलिए इसका केवल कुछ हिस्सा आयात हुआ। अपने मनचाहे चैनल आयात करने के लिए समूह चुनें।</string>
+    <string name="err_sync_playlist_shrank">प्रदाता ने सामान्य से आधे से भी कम चैनल भेजे। मौजूदा चैनल सुरक्षित रखे गए हैं। छोटी सूची स्वीकार करने के लिए फिर से रीफ़्रेश करें।</string>
     <string name="err_sync_local_doc_unavailable">स्थानीय दस्तावेज़ एक्सेस उपलब्ध नहीं है</string>
     <string name="err_sync_select_doc_again">पढ़ने की अनुमति देने के लिए प्लेलिस्ट दस्तावेज़ फिर से चुनें</string>
     <string name="err_sync_playlist_doc_unavailable">प्लेलिस्ट दस्तावेज़ उपलब्ध नहीं है</string>

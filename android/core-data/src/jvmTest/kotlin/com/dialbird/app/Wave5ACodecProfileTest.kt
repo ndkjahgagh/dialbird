@@ -3,6 +3,7 @@ package com.dialbird.app
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.plex.PlexClient
+import com.dialbird.app.plex.PlexTranscodeRequest
 import java.net.URLDecoder
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -21,13 +22,15 @@ class Wave5ACodecProfileTest {
     fun plexProfileExtraGatesPremiumCodecsByDeviceCapabilities() {
         val defaultUrl = URLDecoder.decode(
             PlexClient.buildTranscodeDecisionUrl(
-                baseUrl = "http://192.168.0.50:32400",
+                PlexTranscodeRequest(
+                    baseUrl = "http://192.168.0.50:32400",
+                    clientIdentifier = "cid",
+                    sessionIdentifier = "sess",
+                    ratingKey = "42",
+                    directPlay = true,
+                    directStream = false,
+                ),
                 token = "tok",
-                clientIdentifier = "cid",
-                sessionIdentifier = "sess",
-                ratingKey = "42",
-                directPlay = true,
-                directStream = false,
             ),
             "UTF-8",
         )

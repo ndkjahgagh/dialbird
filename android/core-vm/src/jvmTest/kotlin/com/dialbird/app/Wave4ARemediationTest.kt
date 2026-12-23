@@ -17,17 +17,20 @@ import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -41,8 +44,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.nio.file.Files
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class Wave4ARemediationTest {
@@ -158,9 +164,11 @@ class Wave4ARemediationTest {
         }
     }
 
-    @Test
-    fun h42_plexTransportFailureInvalidatesDeadLanRouteAndRetriesBackupOnce() = runBlocking {
-        val tmpDir = Files.createTempDirectory("dialbird-wave4a-h42-").toFile()
+    private class PlexRoutes(val store: DialbirdStore, val db: DialbirdDatabase, val lanCalls: List<String>, val wanCalls: List<String>)
+
+    /** A Plex server with a LAN and a WAN address. [lan] may fail or delay a LAN request before it is answered. */
+    private fun withPlexRoutes(lan: (path: String) -> Unit, wan: () -> Unit = {}, block: suspend PlexRoutes.() -> Unit) = runBlocking {
+        val tmpDir = Files.createTempDirectory("dialbird-wave4a-plex-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(File(tmpDir, "test.db"))
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val prefs = InMemoryPreferencesStore().apply {
@@ -183,34 +191,30 @@ class Wave4ARemediationTest {
                 ),
             )
         }
-        val lanAlive = AtomicBoolean(true)
-        val lanSectionCalls = AtomicInteger(0)
-        val wanSectionCalls = AtomicInteger(0)
+        val lanCalls = CopyOnWriteArrayList<String>()
+        val wanCalls = CopyOnWriteArrayList<String>()
         val client = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 val req = chain.request()
-                val url = req.url.toString()
-                when {
-                    url.startsWith("http://192.168.1.50:32400/identity") -> {
-                        if (!lanAlive.get()) throw IOException("LAN unreachable")
-                        jsonResponse(req, 200, """{"MediaContainer":{"machineIdentifier":"m1","friendlyName":"PlexHome"}}""")
-                    }
-                    url.startsWith("http://192.168.1.50:32400/library/sections") -> {
-                        lanSectionCalls.incrementAndGet()
-                        if (!lanAlive.get()) throw IOException("LAN dropped")
-                        jsonResponse(req, 200, """{"MediaContainer":{"Directory":[{"key":"1","title":"Movies","type":"movie"}]}}""")
-                    }
-                    url.startsWith("https://wan.example.com:32400/identity") ->
-                        jsonResponse(req, 200, """{"MediaContainer":{"machineIdentifier":"m1","friendlyName":"PlexHome"}}""")
-                    url.startsWith("https://wan.example.com:32400/library/sections") -> {
-                        wanSectionCalls.incrementAndGet()
-                        jsonResponse(req, 200, """{"MediaContainer":{"Directory":[{"key":"1","title":"Movies","type":"movie"}]}}""")
-                    }
-                    url.contains("/hubs") ->
-                        jsonResponse(req, 200, """{"MediaContainer":{"Hub":[]}}""")
-                    else ->
-                        jsonResponse(req, 200, """{"MediaContainer":{"Metadata":[]}}""")
+                val path = req.url.encodedPath
+                if (req.url.host == "192.168.1.50") {
+                    lanCalls += path
+                    lan(path)
+                } else {
+                    wanCalls += path
+                    wan()
                 }
+                val body = when (path) {
+                    "/identity" -> """{"MediaContainer":{"machineIdentifier":"m1","friendlyName":"PlexHome"}}"""
+                    "/library/sections" -> """{"MediaContainer":{"Directory":[{"key":"1","title":"Movies","type":"movie"}]}}"""
+                    "/hubs" -> """{"MediaContainer":{"Hub":[]}}"""
+                    "/library/metadata/show" ->
+                        """{"MediaContainer":{"Metadata":[{"ratingKey":"show","type":"show","title":"Show","contentRating":"TV-PG"}]}}"""
+                    "/library/metadata/show/children" ->
+                        """{"MediaContainer":{"Metadata":[{"ratingKey":"s1","type":"season","title":"Season 1"}]}}"""
+                    else -> """{"MediaContainer":{"Metadata":[]}}"""
+                }
+                jsonResponse(req, 200, body)
             }
             .build()
 
@@ -234,28 +238,111 @@ class Wave4ARemediationTest {
                     plex = cur.plex.copy(isConfigured = true, homeSessionLocked = false),
                 )
             }
-            // 1. Initial race picks LAN.
-            val initialWinner = store.plexController.raceEndpoints(forceRefresh = true)
-            assertEquals("http://192.168.1.50:32400", initialWinner?.baseUrl)
-
-            // 2. Simulate roaming off LAN -> LAN dies, WAN stays reachable.
-            lanAlive.set(false)
-            store.plexController.loadHomeHubs(forceRefresh = true)
-            withTimeout(5_000) {
-                store.uiState.first {
-                    it.plex.activeBaseUrl == "https://wan.example.com:32400" &&
-                        it.plex.sections.any { sec -> sec.key == "1" } &&
-                        !it.plex.isLoadingHome
-                }
-            }
-            assertEquals("Failed LAN request should attempt once before failing over", 1, lanSectionCalls.get())
-            assertTrue("WAN backup should be used after bounded re-race", wanSectionCalls.get() >= 1)
-            assertFalse(store.uiState.value.plex.isLoadingHome)
+            // The first race picks LAN.
+            assertEquals(LAN, store.plexController.raceEndpoints(forceRefresh = true)?.baseUrl)
+            PlexRoutes(store, db, lanCalls, wanCalls).block()
         } finally {
             store.onCleared()
             scope.cancel()
             runCatching { db.close() }
             tmpDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun h42_plexTransportFailureInvalidatesDeadLanRouteAndRetriesBackupOnce() {
+        for (failure in listOf(IOException("LAN dropped"), SocketTimeoutException("timeout"))) {
+            var lanAlive = true
+            withPlexRoutes(lan = { if (!lanAlive) throw failure }) {
+                // Roaming off LAN: LAN dies, WAN stays reachable.
+                lanAlive = false
+                store.plexController.loadHomeHubs(forceRefresh = true)
+                withTimeout(5_000) {
+                    store.uiState.first {
+                        it.plex.activeBaseUrl == "https://wan.example.com:32400" &&
+                            it.plex.sections.any { sec -> sec.key == "1" } &&
+                            !it.plex.isLoadingHome
+                    }
+                }
+                assertEquals("Failed LAN request should attempt once before failing over", 1, lanCalls.count { it == "/library/sections" })
+                assertTrue("WAN backup should be used after bounded re-race", "/library/sections" in wanCalls)
+                assertFalse(store.uiState.value.plex.isLoadingHome)
+            }
+        }
+    }
+
+    @Test
+    fun slowPlexServerThatStillAnswersKeepsItsLanRoute() =
+        withPlexRoutes(lan = { if (it == "/library/sections") throw SocketTimeoutException("timeout") }) {
+            store.plexController.loadHomeHubs(forceRefresh = true)
+            withTimeout(5_000) { store.uiState.first { !it.plex.isLoadingHome && it.plex.errorMessage != null } }
+            assertEquals(1, lanCalls.count { it == "/library/sections" })
+            assertFalse("/library/sections" in wanCalls)
+            assertEquals(LAN, store.uiState.value.plex.activeBaseUrl)
+        }
+
+    @Test
+    fun timedOutPlexProgressIsSentOnceAndQueued() =
+        withPlexRoutes(lan = { if (it == "/:/timeline") throw SocketTimeoutException("timeout") }) {
+            val movie = PlexMediaItem(ratingKey = "42", key = "/library/metadata/42", type = "movie", title = "Movie", durationMs = 100_000L)
+            store.plexController.reportTimelineTransition(movie, "session", "paused", 30_000L, 100_000L, owner = null)
+            val queued = withTimeout(5_000) {
+                while (db.plexOfflineProgressOutboxDao().getPending().isEmpty() || lanCalls.last() != "/identity") delay(10)
+                db.plexOfflineProgressOutboxDao().getPending()
+            }
+            assertEquals(listOf("42" to 30_000L), queued.map { it.ratingKey to it.positionMs })
+            assertEquals(1, (lanCalls + wanCalls).count { it == "/:/timeline" })
+            assertEquals(LAN, store.uiState.value.plex.activeBaseUrl)
+        }
+
+    @Test
+    fun plexShowAndItsSeasonsLoadTogether() {
+        val seasonsRequested = CountDownLatch(1)
+        var together = false
+        withPlexRoutes(
+            lan = {
+                if (it == "/library/metadata/show/children") seasonsRequested.countDown()
+                if (it == "/library/metadata/show") together = seasonsRequested.await(3, TimeUnit.SECONDS)
+            },
+        ) {
+            store.plexController.openItemDetail(PlexMediaItem(ratingKey = "show", key = "/library/metadata/show", type = "show", title = "Show"))
+            val detail = withTimeout(8_000) { store.uiState.first { it.plex.detailChildren.isNotEmpty() } }.plex
+            assertTrue("The seasons must not wait for the show's own details", together)
+            assertEquals("The seasons inherit the rating that arrived with the show", "TV-PG", detail.detailChildren.single().contentRating)
+            assertFalse(detail.isLoadingDetail)
+        }
+    }
+
+    @Test
+    fun plexSearchThatOutlivesItsModuleReportsNoError() {
+        var alive = true
+        var searching = false
+        val probing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        withPlexRoutes(
+            lan = {
+                if (!alive && searching) {
+                    probing.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                if (!alive) throw IOException("LAN unreachable")
+            },
+            wan = { if (!alive) throw IOException("WAN unreachable") },
+        ) {
+            alive = false
+            assertEquals(null, store.plexController.raceEndpoints(forceRefresh = true))
+            searching = true
+            store.plexController.search("movie")
+            assertTrue(withContext(Dispatchers.IO) { probing.await(5, TimeUnit.SECONDS) })
+            store.uiStateHolder.update { it.copy(enabledModules = it.enabledModules.copy(plex = false)) }
+            release.countDown()
+            withTimeout(5_000) { store.uiState.first { !it.plex.isLoadingItems } }
+            assertEquals(null, store.uiState.value.plex.errorMessage)
+        }
+    }
+
+
+    private companion object {
+        const val LAN = "http://192.168.1.50:32400"
     }
 }

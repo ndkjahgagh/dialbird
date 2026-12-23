@@ -1,14 +1,19 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.config.CatchupTemplateEngine
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.UrlSecurityPolicy
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.mapping.CountryChannelFilter
 import com.dialbird.app.data.mapping.NormalizedEpgIdentity
 import com.dialbird.app.data.mapping.SmartChannelMapper
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toInstant
+import kotlinx.datetime.toLocalDateTime
 import okio.BufferedSource
 import okio.buffer
 import okio.use
+import kotlin.time.Instant
 
 data class XmltvParseStats(
     val programsKept: Int,
@@ -39,7 +44,15 @@ object XmltvStreamParser {
     internal const val MAX_DECOMPRESSED_BYTES = 2L * 1024L * 1024L * 1024L
     internal const val MAX_KEPT_PROGRAMMES_PER_FEED = 3_000_000
     private const val MAX_CATEGORY_CHARS = 128
-    private val DATE_RE = Regex("""^(\d{12,14})(?:\s*([+-]\d{2}:?\d{2}|Z|UTC|GMT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|CET|CEST|BST))?$""", RegexOption.IGNORE_CASE)
+    // Minutes east of UTC.
+    private val ZONE_ABBREVIATIONS = mapOf(
+        "Z" to 0, "UTC" to 0, "GMT" to 0, "WET" to 0, "WEST" to 60, "BST" to 60, "CET" to 60, "CEST" to 120,
+        "EET" to 120, "EEST" to 180, "MSK" to 180, "HKT" to 480, "SGT" to 480, "AWST" to 480, "JST" to 540, "KST" to 540,
+        "ACST" to 570, "AEST" to 600, "AEDT" to 660, "NZST" to 720, "NZDT" to 780,
+        "EDT" to -240, "EST" to -300, "CDT" to -300, "CST" to -360, "MDT" to -360, "MST" to -420, "PDT" to -420, "PST" to -480,
+    )
+    private val ZONE_NAME_RE = Regex("[A-Za-z][A-Za-z0-9_/+-]*")
+    private var lastNamedZone: Pair<String, TimeZone> = "" to TimeZone.UTC
     private val ONSCREEN_SE_RE = Regex("""\bS\s*(\d{1,3})\s*E\s*(\d{1,4})\b""", RegexOption.IGNORE_CASE)
     private val ONSCREEN_X_RE = Regex("""\b(\d{1,3})\s*[xX]\s*(\d{1,4})\b""")
     private val PROGRAMME_TEXT_TAGS = setOf("title", "sub-title", "desc", "category", "episode-num", "value")
@@ -370,7 +383,7 @@ object XmltvStreamParser {
                     val stopRaw = if (rawStop != null && rawStop > startRaw) rawStop else startRaw + 3600L
                     val startEff = startRaw + offsetSec
                     val stopEff = stopRaw + offsetSec
-                    if (stopEff < windowStartEpochSec || startEff > windowEndEpochSec) {
+                    if (stopEff <= windowStartEpochSec || startEff >= windowEndEpochSec) {
                         inWantedProgram = false
                         skipped++
                         return
@@ -471,6 +484,14 @@ object XmltvStreamParser {
                 }
             }
 
+            override fun onDiscardEntry() {
+                if (inWantedProgram) skipped++
+                inWantedProgram = false
+                inChannelTag = false
+                readingDisplayName = false
+                activeField = null
+            }
+
             override fun onEndElement(tagLower: String) {
                 if (inChannelTag) {
                     if (tagLower == "display-name" && readingDisplayName) {
@@ -509,7 +530,6 @@ object XmltvStreamParser {
                             }
                             val desc = SmartChannelMapper.sanitizeMetadataField(curDesc.toString()).take(1200)
                             val cat = curCategory.toString().trimEnd()
-                            val normBlob = SmartChannelMapper.normalizeSearchBlob("$title $sub $desc")
                             val isMatchup = IngestRegexes.MATCHUP_HINT_RE.containsMatchIn("$title $sub")
                             val template = EpgProgramEntity(
                                 sourceId = sourceId,
@@ -523,7 +543,6 @@ object XmltvStreamParser {
                                 isLive = curIsLive,
                                 isNew = curIsNew,
                                 iconUrl = curIconUrl,
-                                normBlob = normBlob,
                                 isSpecificMatchup = isMatchup,
                                 catchupId = UrlSecurityPolicy.sanitizeHeaderValue(curCatchupId).take(256),
                                 contentRating = curContentRating,
@@ -677,6 +696,8 @@ object XmltvStreamParser {
 
                 override fun onCharacters(text: String) = innerCallbacks.onCharacters(text)
 
+                override fun onDiscardEntry() = innerCallbacks.onDiscardEntry()
+
                 override fun onEndElement(tagLower: String) {
                     innerCallbacks.onEndElement(tagLower)
                     while (pendingBatches.isNotEmpty()) {
@@ -714,16 +735,16 @@ object XmltvStreamParser {
     }
 
     fun parseXmltvTimestampOrNull(raw: String?): Long? {
-        if (raw.isNullOrBlank()) return null
-        val m = DATE_RE.matchEntire(raw.trim()) ?: return null
-        val digits = m.groupValues[1]
-        if (digits.length != 12 && digits.length != 14) return null
-        val year = parseIntFast(digits, 0, 4)
-        val month = parseIntFast(digits, 4, 6)
-        val day = parseIntFast(digits, 6, 8)
-        val hour = parseIntFast(digits, 8, 10)
-        val minute = parseIntFast(digits, 10, 12)
-        val second = if (digits.length == 14) parseIntFast(digits, 12, 14) else 0
+        val text = raw?.trim().orEmpty()
+        var length = 0
+        while (length < text.length && text[length] in '0'..'9') length++
+        if (length != 12 && length != 14) return null
+        val year = parseIntFast(text, 0, 4)
+        val month = parseIntFast(text, 4, 6)
+        val day = parseIntFast(text, 6, 8)
+        val hour = parseIntFast(text, 8, 10)
+        val minute = parseIntFast(text, 10, 12)
+        val second = if (length == 14) parseIntFast(text, 12, 14) else 0
         if (year < 1970 || month !in 1..12 || hour !in 0..23 || minute !in 0..59 || second !in 0..59) {
             return null
         }
@@ -733,25 +754,22 @@ object XmltvStreamParser {
         val epochDays = civilDaysFromUnixEpoch(year, month, day)
         val baseUtcSec = (epochDays * 86_400L) + (hour * 3_600L) + (minute * 60L) + second
 
-        val tzRaw = m.groupValues[2].trim()
-        when (tzRaw.uppercase()) {
-            "", "Z", "UTC", "GMT" -> return baseUtcSec
-            "EST", "CDT" -> return baseUtcSec + 5 * 3600
-            "CST", "MDT" -> return baseUtcSec + 6 * 3600
-            "MST", "PDT" -> return baseUtcSec + 7 * 3600
-            "PST" -> return baseUtcSec + 8 * 3600
-            "EDT" -> return baseUtcSec + 4 * 3600
-            "BST", "CET" -> return baseUtcSec - 3600
-            "CEST" -> return baseUtcSec - 7200
+        val zone = text.substring(length).trimStart()
+        if (zone.isEmpty()) return baseUtcSec
+        if (zone[0] == '+' || zone[0] == '-') {
+            val offset = if (zone.length == 6 && zone[3] == ':') zone.removeRange(3, 4) else zone
+            if (offset.length != 5) return null
+            val hh = parseIntFast(offset, 1, 3)
+            val mm = parseIntFast(offset, 3, 5)
+            if (hh !in 0..14 || mm !in 0..59 || (hh == 14 && mm > 0)) return null
+            val offsetSec = (hh * 60L + mm) * 60L
+            return if (zone[0] == '-') baseUtcSec + offsetSec else baseUtcSec - offsetSec
         }
-        val cleanTz = tzRaw.replace(":", "")
-        if (cleanTz.length != 5) return null
-        val sign = if (cleanTz[0] == '-') -1 else 1
-        val hh = parseIntFast(cleanTz, 1, 3)
-        val mm = parseIntFast(cleanTz, 3, 5)
-        if (hh !in 0..14 || mm !in 0..59 || (hh == 14 && mm > 0)) return null
-        val offsetSec = sign * ((hh * 60L) + mm) * 60L
-        return baseUtcSec - offsetSec
+        ZONE_ABBREVIATIONS[zone.uppercase()]?.let { return baseUtcSec - it * 60L }
+        if (!ZONE_NAME_RE.matches(zone)) return null
+        val named = lastNamedZone.takeIf { it.first == zone }
+            ?: (zone to CatchupTemplateEngine.resolveCatchupServerTimeZone(zone)).also { lastNamedZone = it }
+        return Instant.fromEpochSeconds(baseUtcSec).toLocalDateTime(TimeZone.UTC).toInstant(named.second).epochSeconds
     }
 
     fun parseXmltvTimestamp(raw: String?): Long = parseXmltvTimestampOrNull(raw) ?: Long.MIN_VALUE
@@ -1204,5 +1222,5 @@ class PendingProgrammeBuffer(
 
     private fun weight(p: EpgProgramEntity): Int =
         p.title.length + p.subtitle.length + p.description.length + p.category.length +
-            p.iconUrl.length + p.normBlob.length + p.contentRating.length
+            p.iconUrl.length + p.contentRating.length
 }

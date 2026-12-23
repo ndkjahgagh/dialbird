@@ -67,6 +67,8 @@ class M3uChannelStorage(
     private val requestMoves = mutableMapOf<String, UrlMove>()
     private val locationMoves = mutableMapOf<String, UrlMove>()
     internal val hasInstalledRows = previous.isNotEmpty()
+    internal var movedStagedIds = false
+        private set
 
     private fun stableId(channel: ChannelEntity, key: List<String>): String =
         if (channel.streamRef.toParsedHttpUrlOrNull() == null) channel.channelId
@@ -211,22 +213,25 @@ class M3uChannelStorage(
             val saved = ChannelIdRemapper.collectUserReferencedIds(db) + db.channelDao().savedChannelIds()
             unresolved = conflictedIds.keys.intersect(saved + preferenceIds)
             for ((old, replacement) in conflictedIds) {
-                if (replacement != null) db.channelDao().retainStagedM3uId(stagingId, old, replacement)
+                if (replacement != null) moveStagedId(db, stagingId, old, replacement)
             }
         }
         for ((old, next) in pendingMoves) {
             if (old in claimed || old in conflictedIds || next.isEmpty() || next !in claimed) continue
-            if (db.channelDao().retainStagedM3uId(stagingId, next, old) == 1) claimed.add(old)
+            if (moveStagedId(db, stagingId, next, old)) claimed.add(old)
         }
         // An unchanged address proves a rename only when no incoming row still carries the
         // installed station's own title, group and guide ID. Otherwise that station moved,
         // and whatever is at its old address is a different one.
         for ((old, move) in uniqueUrlMoves()) {
             val next = move.stagedId ?: continue
-            if (db.channelDao().retainStagedM3uId(stagingId, next, old) == 1) claimed.add(old)
+            if (moveStagedId(db, stagingId, next, old)) claimed.add(old)
         }
         return unresolved
     }
+
+    private suspend fun moveStagedId(db: DialbirdDatabase, stagingId: String, from: String, to: String): Boolean =
+        (db.channelDao().retainStagedM3uId(stagingId, from, to) == 1).also { if (it) movedStagedIds = true }
 
     /** A standalone import can recover an unreadable legacy ID from unique stored metadata. */
     fun prepare(channel: ChannelEntity): ChannelEntity = prepare(channel, staged = false)

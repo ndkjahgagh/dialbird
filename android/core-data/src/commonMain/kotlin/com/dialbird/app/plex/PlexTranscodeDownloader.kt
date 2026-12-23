@@ -609,22 +609,18 @@ class PlexTranscodeDownloader(
                 device = device,
                 deviceName = deviceName,
             )
-            val location = PlexClient.transcodeLocationForTier(routeTier)
-            val decisionUrl = PlexClient.buildTranscodeDecisionUrl(
+            val request = PlexTranscodeRequest(
                 baseUrl = cleanBase,
-                token = "",
                 clientIdentifier = clientId,
                 sessionIdentifier = effectiveSessionIdentifier,
                 ratingKey = item.ratingKey,
-                directPlay = false,
-                directStream = true,
                 maxVideoBitrateKbps = mode.bitrateKbps,
                 videoResolution = mode.maxResolution,
                 controlledTranscode = true,
                 audioStreamId = selectedAudioStreamId,
                 mediaIndex = mediaIdx,
                 partIndex = partIdx,
-                location = location,
+                location = PlexClient.transcodeLocationForTier(routeTier),
                 platform = platform,
                 platformVersion = platformVersion,
                 device = device,
@@ -632,28 +628,8 @@ class PlexTranscodeDownloader(
                 deviceCapabilities = deviceCapabilities,
                 ffmpegAudioAvailable = ffmpegAudioAvailable,
             )
-            val startUrl = PlexClient.buildTranscodeStartUrl(
-                baseUrl = cleanBase,
-                token = "",
-                clientIdentifier = clientId,
-                sessionIdentifier = effectiveSessionIdentifier,
-                ratingKey = item.ratingKey,
-                directPlay = false,
-                directStream = true,
-                maxVideoBitrateKbps = mode.bitrateKbps,
-                videoResolution = mode.maxResolution,
-                controlledTranscode = true,
-                audioStreamId = selectedAudioStreamId,
-                mediaIndex = mediaIdx,
-                partIndex = partIdx,
-                location = location,
-                platform = platform,
-                platformVersion = platformVersion,
-                device = device,
-                deviceName = deviceName,
-                deviceCapabilities = deviceCapabilities,
-                ffmpegAudioAvailable = ffmpegAudioAvailable,
-            )
+            val decisionUrl = PlexClient.buildTranscodeDecisionUrl(request, token = "")
+            val startUrl = PlexClient.buildTranscodeStartUrl(request, token = "")
 
             // Pre-flight /decision registration required by PMS 1.29+/1.40+ before start.m3u8.
             startRequestDispatched = true

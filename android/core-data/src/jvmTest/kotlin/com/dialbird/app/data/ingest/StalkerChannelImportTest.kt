@@ -3,10 +3,12 @@ package com.dialbird.app.data.ingest
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.FavoriteChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.TvgSourcePair
@@ -47,6 +49,8 @@ class StalkerChannelImportTest {
     private var channels = """[{"id":"5","name":"Alpha","cmd":"live:5","tv_genre_id":"1"}]"""
     private var guideTitle: String? = null
     private var xmltv = ""
+    private var handshakes = 0
+    private var token = ""
 
     private val client = IptvHttpClient(
         OkHttpClient.Builder()
@@ -57,8 +61,16 @@ class StalkerChannelImportTest {
             .addInterceptor { chain ->
                 val req = chain.request()
                 val body = if (req.url.encodedPath == "/guide.xml") xmltv else {
-                    val js = when (val action = req.url.queryParameter("action")) {
-                        "handshake" -> """{"token":"fixture"}"""
+                    val action = req.url.queryParameter("action")
+                    if (action != "handshake" && req.header("Authorization") != "Bearer $token") {
+                        return@addInterceptor Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200)
+                            .message("OK").body("Authorization failed.".toResponseBody("text/plain".toMediaType())).build()
+                    }
+                    val js = when (action) {
+                        "handshake" -> {
+                            token = "fixture${++handshakes}"
+                            """{"token":"$token"}"""
+                        }
                         "get_profile" -> """{"id":"1","blocked":"0"}"""
                         "get_genres" -> genres
                         "get_all_channels" -> """{"data":$channels}"""
@@ -120,6 +132,11 @@ class StalkerChannelImportTest {
             guideTitle = "Portal show"
             assertNull(repo.syncSingleSource(portal.id))
             assertEquals(mapOf(alpha.channelId to listOf("Portal show")), titles(db))
+            val stored = db.epgProgramDao().guideStamp(portal.id)
+            val revision = SyncRepository.epgRevision.value
+            repo.syncEpgOnlyEnabledSources(onlySourceIds = setOf(portal.id))
+            assertEquals(stored, db.epgProgramDao().guideStamp(portal.id))
+            assertEquals(revision, SyncRepository.epgRevision.value)
 
             guideTitle = "Portal update"
             assertEquals(1, repo.syncEpgOnlyEnabledSources(onlySourceIds = setOf(portal.id)).syncedSources)
@@ -153,6 +170,26 @@ class StalkerChannelImportTest {
     }
 
     @Test
+    fun refreshesShareThePlaybackSessionAndSignInAgainOnlyWhenItExpires() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            db.playlistSourceDao().upsert(portal)
+            val store = InMemorySecretStore().apply { setSecrets(portal.id, secrets) }
+            val repo = SyncRepository(db = db, secretProvider = store, httpClient = client)
+            StalkerPortal.acquireSharedSessionAsync(portal.id, secrets, StreamUrlResolver.DEFAULT_USER_AGENT, client)
+            assertNull(repo.syncSingleSource(portal.id))
+            assertEquals(1, repo.syncEpgOnlyEnabledSources().syncedSources)
+            assertEquals(1, handshakes)
+
+            token = "replaced elsewhere"
+            assertNull(repo.syncSingleSource(portal.id))
+            assertEquals(2, handshakes)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun censoredChannelsAndGenresAreBlockedByParentalRules() = runBlocking {
         genres = """[{"id":"1","title":"General"},{"id":"2","title":"Late","censored":1}]"""
         channels = """[
@@ -180,5 +217,24 @@ class StalkerChannelImportTest {
         val items = StalkerPortal(secrets, "agent", client).connectAsync()
             .vodItemsPageAsync(portal.id, categoryId = "9", categoryName = "Films").items
         assertEquals(mapOf("Late film" to true, "Family film" to false), items.associate { it.title to it.isAdult })
+    }
+
+    @Test
+    fun aRenumberedPortalChannelKeepsItsFavorite() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            db.playlistSourceDao().upsert(portal)
+            val store = InMemorySecretStore().apply { setSecrets(portal.id, secrets) }
+            val repo = SyncRepository(db = db, secretProvider = store, httpClient = client)
+            assertNull(repo.syncSingleSource(portal.id))
+            db.favoriteDao().upsert(FavoriteChannelEntity(db.channelDao().getBySource(portal.id).single().channelId))
+
+            channels = """[{"id":"6","name":"Beta","cmd":"live:6","tv_genre_id":"1"},{"id":"7","name":"Alpha","cmd":"live:7","tv_genre_id":"1"}]"""
+            assertNull(repo.syncSingleSource(portal.id))
+            val alpha = db.channelDao().getBySource(portal.id).single { it.title == "Alpha" }
+            assertEquals(listOf(alpha.channelId), db.favoriteDao().getAllIdsAcrossProfiles())
+        } finally {
+            db.close()
+        }
     }
 }

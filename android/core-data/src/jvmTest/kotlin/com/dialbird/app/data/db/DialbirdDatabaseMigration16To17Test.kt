@@ -14,12 +14,12 @@ class DialbirdDatabaseMigration16To17Test {
         "index_channels_secondaryNetworkKey",
         "index_channels_callSign",
         "index_channels_network",
+        "index_channels_visibility_sortOrder",
     )
     private val keptIndexes = setOf(
         "index_channels_sourceId_visibility_bucket",
         "index_channels_canonicalKey",
         "index_channels_tvgIdLower",
-        "index_channels_visibility_sortOrder",
     )
 
     private suspend fun texts(db: DialbirdDatabase, sql: String, column: Int = 0): List<String> {
@@ -79,7 +79,7 @@ class DialbirdDatabaseMigration16To17Test {
 
     @Test
     fun migrationDropsOnlyTheUnusedChannelIndexesAndKeepsTheRows() = withMigratedDatabase { db ->
-        assertEquals(listOf("18"), texts(db, "PRAGMA user_version"))
+        assertEquals(listOf("19"), texts(db, "PRAGMA user_version"))
         assertEquals(keptIndexes, channelIndexes(db))
 
         val channel = assertNotNull(db.channelDao().getById("ch1"))
@@ -114,7 +114,6 @@ class DialbirdDatabaseMigration16To17Test {
             "canonicalKey = 'fox:kdfw'" to "index_channels_canonicalKey",
             "tvgIdLower = 'four.us'" to "index_channels_tvgIdLower",
             "sourceId = 'src1' AND visibility = 'visible'" to "index_channels_sourceId_visibility_bucket",
-            "visibility = 'visible' ORDER BY sortOrder" to "index_channels_visibility_sortOrder",
         )
         for ((where, index) in lookups) {
             // Column 3 of the plan is its description.
@@ -126,15 +125,14 @@ class DialbirdDatabaseMigration16To17Test {
     @Test
     fun queriesThatNameAnIndexStillRunAfterMigration() = withMigratedDatabase { db ->
         val dao = db.epgProgramDao()
-        fun staged(title: String, start: Long, end: Long, feedKey: Long, source: String = "stage") =
-            EpgProgramEntity(sourceId = source, tvgIdLower = "four.us", startEpochSec = start, endEpochSec = end, title = title, feedKey = feedKey)
+        fun staged(title: String, start: Long, end: Long, feedKey: Long) =
+            EpgProgramEntity(sourceId = "src1", tvgIdLower = "four.us", startEpochSec = start, endEpochSec = end, title = title, feedKey = feedKey)
         suspend fun publish(refreshed: List<Long>) = dao.commitStagingProgramsPreservingUnrefreshed(
             stagingSourceId = "stage", liveSourceId = "src1", winStart = 0L, winEnd = 10_000L,
             configuredKeys = listOf(101L, 202L), partialRefresh = true, refreshedBodyKeys = refreshed,
         )
         suspend fun titles() = db.storedProgramsInWindow(0L, 10_000L).map { it.title }
 
-        // The dedicated staging table, first with known feeds and then without them.
         dao.insertStagingBatch(listOf(staged("First feed", 1_000L, 2_000L, 101L).toStaging("stage", 101L)))
         dao.insertStagingBatch(
             listOf(
@@ -147,14 +145,10 @@ class DialbirdDatabaseMigration16To17Test {
         assertEquals(2, publish(listOf(101L, 202L)))
         assertEquals(listOf("First feed", "Gap"), titles())
         dao.insertStagingBatch(listOf(staged("First feed again", 1_000L, 2_000L, 101L).toStaging("stage", 101L)))
-        assertEquals(2, publish(emptyList()))
+        assertEquals(2, publish(listOf(101L)))
         assertEquals(listOf("First feed again", "Gap"), titles())
-
-        // Rows staged directly in the guide table.
-        dao.insertBatch(listOf(staged("Second feed", 2_000L, 3_000L, 202L)))
+        dao.insertStagingBatch(listOf(staged("Second feed again", 2_000L, 3_000L, 202L).toStaging("stage", 202L)))
         assertEquals(2, publish(listOf(202L)))
-        dao.insertBatch(listOf(staged("Second feed again", 2_000L, 3_000L, 202L)))
-        assertEquals(2, publish(emptyList()))
         assertEquals(listOf("First feed again", "Second feed again"), titles())
 
         val hits = ArrayList<String>()

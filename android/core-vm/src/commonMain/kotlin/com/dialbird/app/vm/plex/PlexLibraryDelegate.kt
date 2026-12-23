@@ -7,6 +7,8 @@ import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.ingest.SyncRequests
+import com.dialbird.app.PlexUiState
+import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID
 import com.dialbird.app.plex.PlexCollectionRoute
 import com.dialbird.app.plex.PlexHub
@@ -78,23 +80,74 @@ internal class PlexLibraryDelegate(
         cancelBrowseAndDetailJobs(clearLoadingFlags = clearLoadingFlags)
     }
 
-    private fun clearLoadingItemsIfCurrent(loadSeq: Long) {
-        if (ctx.browseLoadSeq.get() == loadSeq) {
-            ctx.ui.update { cur ->
-                if (!cur.plex.isLoadingItems) cur
-                else cur.copy(plex = cur.plex.copy(isLoadingItems = false))
+    private class LoadRequest(val client: PlexClient, val baseUrl: String, val token: String, val clientId: String)
+
+    /**
+     * Runs one list or detail request on the reachable route and publishes it only while it is still the newest
+     * request of the same session. Lists report failures; the detail view just stops loading.
+     */
+    private fun <T> launchLoad(
+        detail: Boolean,
+        ready: suspend () -> Boolean = { true },
+        request: suspend LoadRequest.() -> T,
+        publish: PlexUiState.(result: T, state: MainUiState) -> PlexUiState,
+    ) {
+        val seq = if (detail) ctx.detailLoadSeq else ctx.browseLoadSeq
+        val mySeq = seq.incrementAndGet()
+        (if (detail) detailJob else browseJob)?.cancel()
+        val sessionGen = ctx.plexSessionGen.get()
+        fun isCurrent() = seq.get() == mySeq && ctx.plexSessionGen.get() == sessionGen && ctx.isPlexModuleEnabled()
+        fun PlexUiState.loading(active: Boolean) =
+            if (detail) copy(isLoadingDetail = active) else copy(isLoadingItems = active)
+        fun clearLoading() {
+            if (seq.get() == mySeq) ctx.ui.update { cur -> cur.copy(plex = cur.plex.loading(false)) }
+        }
+        fun fail(message: String) {
+            if (!detail) ctx.ui.update { cur -> cur.copy(plex = cur.plex.loading(false).copy(errorMessage = message)) }
+        }
+        ctx.ui.update { cur ->
+            cur.copy(plex = cur.plex.loading(true).copy(errorMessage = if (detail) cur.plex.errorMessage else null))
+        }
+        val job = ctx.scope.launch {
+            try {
+                if (!ready() || !isCurrent()) return@launch
+                val plexClient = ctx.getOrCreateClient()
+                val pair = router.requireReachableEndpoint()
+                if (!isCurrent()) return@launch
+                val (cfg, ep) = pair ?: return@launch fail(ctx.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE))
+                val token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
+                if (token.isBlank()) return@launch ctx.lockHomeForMissingToken(sessionGen, cfg)
+                val res = withContext(ctx.ioDispatcher) {
+                    runSuspendCatching {
+                        router.executeWithRouteRetry(ep) { activeEp ->
+                            SyncRequests.run { LoadRequest(plexClient, activeEp.baseUrl, token, cfg.clientIdentifier).request() }
+                        }.second
+                    }
+                }
+                val postSt = ctx.ui.value
+                if (!isCurrent()) return@launch
+                res.onSuccess { result ->
+                    ctx.ui.update { cur ->
+                        if (cur.plex.homeSessionLocked || ctx.plexSessionGen.get() != sessionGen) return@update cur
+                        cur.copy(plex = cur.plex.publish(result, postSt).loading(false))
+                    }
+                }.onFailure { fail(ctx.scrubErrorMessage(it.message, VmStringKey.VOD_ERR_LOAD_FAILED)) }
+            } finally {
+                clearLoading()
             }
         }
+        job.invokeOnCompletion { clearLoading() }
+        if (detail) detailJob = job else browseJob = job
     }
 
-    private fun clearLoadingDetailIfCurrent(loadSeq: Long) {
-        if (ctx.detailLoadSeq.get() == loadSeq) {
-            ctx.ui.update { cur ->
-                if (!cur.plex.isLoadingDetail) cur
-                else cur.copy(plex = cur.plex.copy(isLoadingDetail = false))
-            }
-        }
-    }
+    private fun PlexMediaItem.inheriting(rating: String?, section: String) = copy(
+        contentRating = ParentalGate.effectiveItemRating(contentRating, rating),
+        librarySectionTitle = librarySectionTitle.ifBlank { section },
+    )
+
+    private fun visibleChildren(children: List<PlexMediaItem>, parent: PlexMediaItem?, state: MainUiState) = children
+        .map { it.inheriting(parent?.contentRating, parent?.librarySectionTitle.orEmpty()) }
+        .filter { ctx.allowsCategory(it.librarySectionTitle, state, it.contentRating) }
 
     private fun visibleHomeRows(
         state: MainUiState,
@@ -421,101 +474,42 @@ internal class PlexLibraryDelegate(
         val st = ctx.ui.value
         val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
         if (!ctx.isPlexModuleEnabled(st) || !st.plex.isConfigured || st.plex.homeSessionLocked || (effRules.restricted && effRules.lockReplays)) return
-        val myBrowseSeq = ctx.browseLoadSeq.incrementAndGet()
-        browseJob?.cancel()
-        val sessionGen = ctx.plexSessionGen.get()
-        val plexClient = ctx.getOrCreateClient()
-        ctx.ui.update { cur ->
-            cur.copy(plex = cur.plex.copy(isLoadingItems = true, errorMessage = null))
-        }
-        val job = ctx.scope.launch {
-            try {
-                val pair = router.requireReachableEndpoint()
-                if (pair == null) {
-                    if (ctx.browseLoadSeq.get() == myBrowseSeq && ctx.plexSessionGen.get() == sessionGen && ctx.isPlexModuleEnabled()) {
-                        ctx.ui.update { cur ->
-                            cur.copy(
-                                plex = cur.plex.copy(
-                                    isLoadingItems = false,
-                                    errorMessage = ctx.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE),
-                                ),
-                            )
-                        }
+        val clampedLimit = limit.coerceIn(1, 200)
+        val safeOffset = offset.coerceAtLeast(0)
+        launchLoad(
+            detail = false,
+            request = {
+                client.fetchSectionItems(
+                    baseUrl = baseUrl,
+                    token = token,
+                    clientIdentifier = clientId,
+                    sectionKey = sectionKey,
+                    start = safeOffset,
+                    size = clampedLimit,
+                )
+            },
+            publish = { items, state ->
+                val section = state.plex.sections.firstOrNull { it.key == PlexCollectionRoute.section(sectionKey) }
+                val allowed = items.mapNotNull { item ->
+                    val title = item.librarySectionTitle.ifBlank { section?.title.orEmpty() }
+                    if (!ctx.allowsCategory(title, state, item.contentRating)) return@mapNotNull null
+                    if (PlexCollectionRoute.isIndex(sectionKey) && !item.type.equals("collection", true)) return@mapNotNull null
+                    if (PlexCollectionRoute.isMembers(sectionKey) &&
+                        item.type.lowercase() !in setOf("movie", "show", "season", "episode")
+                    ) {
+                        return@mapNotNull null
                     }
-                    return@launch
+                    if (section == null || (item.librarySectionTitle.isNotBlank() && item.librarySectionId.isNotBlank())) item
+                    else item.copy(librarySectionTitle = title, librarySectionId = item.librarySectionId.ifBlank { section.key })
                 }
-                val (cfg, ep) = pair
-                val token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
-                if (token.isBlank()) {
-                    if (ctx.browseLoadSeq.get() == myBrowseSeq && ctx.plexSessionGen.get() == sessionGen && ctx.isPlexModuleEnabled()) {
-                        ctx.lockHomeForMissingToken(sessionGen, cfg)
-                    }
-                    return@launch
-                }
-                val clampedLimit = limit.coerceIn(1, 200)
-                val safeOffset = offset.coerceAtLeast(0)
-                val res = withContext(ctx.ioDispatcher) {
-                    runSuspendCatching {
-                        router.executeWithRouteRetry(ep) { activeEp ->
-                            SyncRequests.run {
-                                plexClient.fetchSectionItems(
-                                    baseUrl = activeEp.baseUrl,
-                                    token = token,
-                                    clientIdentifier = cfg.clientIdentifier,
-                                    sectionKey = sectionKey,
-                                    start = safeOffset,
-                                    size = clampedLimit,
-                                )
-                            }
-                        }.second
-                    }
-                }
-                val postSt = ctx.ui.value
-                if (ctx.browseLoadSeq.get() != myBrowseSeq || ctx.plexSessionGen.get() != sessionGen || !ctx.isPlexModuleEnabled(postSt)) return@launch
-                res.onSuccess { items ->
-                    val section = postSt.plex.sections.firstOrNull { it.key == PlexCollectionRoute.section(sectionKey) }
-                    val allowed = items.mapNotNull { item ->
-                        val title = item.librarySectionTitle.ifBlank { section?.title.orEmpty() }
-                        if (!ctx.allowsCategory(title, postSt, item.contentRating)) return@mapNotNull null
-                        if (PlexCollectionRoute.isIndex(sectionKey) && !item.type.equals("collection", true)) return@mapNotNull null
-                        if (PlexCollectionRoute.isMembers(sectionKey) &&
-                            item.type.lowercase() !in setOf("movie", "show", "season", "episode")
-                        ) {
-                            return@mapNotNull null
-                        }
-                        if (section == null || (item.librarySectionTitle.isNotBlank() && item.librarySectionId.isNotBlank())) item
-                        else item.copy(librarySectionTitle = title, librarySectionId = item.librarySectionId.ifBlank { section.key })
-                    }
-                    ctx.ui.update { cur ->
-                        if (cur.plex.homeSessionLocked || ctx.plexSessionGen.get() != sessionGen) return@update cur
-                        val merged = if (append) (cur.plex.sectionItems + allowed).distinctBy { it.ratingKey } else allowed
-                        cur.copy(
-                            plex = cur.plex.copy(
-                                sectionItems = merged,
-                                sectionHasMore = items.size >= clampedLimit,
-                                sectionNextOffset = safeOffset + items.size,
-                                isLoadingItems = false,
-                                errorMessage = null,
-                            ),
-                        )
-                    }
-                }.onFailure { err ->
-                    if (err is CancellationException) throw err
-                    ctx.ui.update { cur ->
-                        cur.copy(
-                            plex = cur.plex.copy(
-                                isLoadingItems = false,
-                                errorMessage = ctx.scrubErrorMessage(err.message, VmStringKey.VOD_ERR_LOAD_FAILED),
-                            ),
-                        )
-                    }
-                }
-            } finally {
-                clearLoadingItemsIfCurrent(myBrowseSeq)
-            }
-        }
-        job.invokeOnCompletion { clearLoadingItemsIfCurrent(myBrowseSeq) }
-        browseJob = job
+                copy(
+                    sectionItems = if (append) (sectionItems + allowed).distinctBy { it.ratingKey } else allowed,
+                    sectionHasMore = items.size >= clampedLimit,
+                    sectionNextOffset = safeOffset + items.size,
+                    errorMessage = null,
+                )
+            },
+        )
     }
 
     fun loadChildren(ratingKey: String) {
@@ -524,70 +518,11 @@ internal class PlexLibraryDelegate(
         val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
         if (cleanKey.isEmpty() || !ctx.isPlexModuleEnabled(st) || !st.plex.isConfigured || st.plex.homeSessionLocked) return
         if (effRules.restricted && effRules.lockReplays) return
-        val myDetailSeq = ctx.detailLoadSeq.incrementAndGet()
-        detailJob?.cancel()
-        val sessionGen = ctx.plexSessionGen.get()
-        val plexClient = ctx.getOrCreateClient()
-        ctx.ui.update { cur -> cur.copy(plex = cur.plex.copy(isLoadingDetail = true)) }
-        val job = ctx.scope.launch {
-            try {
-                val pair = router.requireReachableEndpoint() ?: return@launch
-                val (cfg, ep) = pair
-                val token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
-                if (token.isBlank()) {
-                    if (ctx.detailLoadSeq.get() == myDetailSeq) {
-                        ctx.lockHomeForMissingToken(sessionGen, cfg)
-                    }
-                    return@launch
-                }
-                val res = withContext(ctx.ioDispatcher) {
-                    runSuspendCatching {
-                        router.executeWithRouteRetry(ep) { activeEp ->
-                            SyncRequests.run {
-                                plexClient.fetchChildren(
-                                    baseUrl = activeEp.baseUrl,
-                                    token = token,
-                                    clientIdentifier = cfg.clientIdentifier,
-                                    ratingKey = cleanKey,
-                                )
-                            }
-                        }.second
-                    }
-                }
-                val postSt = ctx.ui.value
-                if (ctx.detailLoadSeq.get() != myDetailSeq || ctx.plexSessionGen.get() != sessionGen || !ctx.isPlexModuleEnabled(postSt)) return@launch
-                res.onSuccess { children ->
-                    ctx.ui.update { cur ->
-                        if (cur.plex.homeSessionLocked || ctx.plexSessionGen.get() != sessionGen) return@update cur
-                        val parentSection = cur.plex.detailItem?.librarySectionTitle.orEmpty()
-                        val parentRating = cur.plex.detailItem?.contentRating.orEmpty()
-                        cur.copy(
-                            plex = cur.plex.copy(
-                                detailChildren = children.mapNotNull { child ->
-                                    val effSection = child.librarySectionTitle.ifBlank { parentSection }
-                                    val effRating = ParentalGate.effectiveItemRating(child.contentRating, parentRating)
-                                    if (!ctx.allowsCategory(effSection, postSt, effRating)) {
-                                        null
-                                    } else if (child.contentRating == effRating && child.librarySectionTitle == effSection) {
-                                        child
-                                    } else {
-                                        child.copy(librarySectionTitle = effSection, contentRating = effRating)
-                                    }
-                                },
-                                isLoadingDetail = false,
-                            ),
-                        )
-                    }
-                }.onFailure { err ->
-                    if (err is CancellationException) throw err
-                    ctx.ui.update { cur -> cur.copy(plex = cur.plex.copy(isLoadingDetail = false)) }
-                }
-            } finally {
-                clearLoadingDetailIfCurrent(myDetailSeq)
-            }
-        }
-        job.invokeOnCompletion { clearLoadingDetailIfCurrent(myDetailSeq) }
-        detailJob = job
+        launchLoad(
+            detail = true,
+            request = { client.fetchChildren(baseUrl, token, clientId, cleanKey) },
+            publish = { children, state -> copy(detailChildren = visibleChildren(children, detailItem, state)) },
+        )
     }
 
     private fun findResidentAncestor(item: PlexMediaItem, state: MainUiState): PlexMediaItem? {
@@ -628,16 +563,7 @@ internal class PlexLibraryDelegate(
             selectSection(route)
             return
         }
-        val normalizedItem = if ((item.contentRating.isBlank() && inheritedRating.isNotBlank()) ||
-            (item.librarySectionTitle.isBlank() && inheritedSection.isNotBlank())
-        ) {
-            item.copy(
-                contentRating = if (item.contentRating.isBlank()) inheritedRating else item.contentRating,
-                librarySectionTitle = inheritedSection,
-            )
-        } else {
-            item
-        }
+        val normalizedItem = item.inheriting(inheritedRating, inheritedSection)
         ctx.ui.update { cur ->
             cur.copy(
                 plex = cur.plex.copy(
@@ -647,122 +573,34 @@ internal class PlexLibraryDelegate(
                 ),
             )
         }
-        val myDetailSeq = ctx.detailLoadSeq.incrementAndGet()
-        detailJob?.cancel()
-        val sessionGen = ctx.plexSessionGen.get()
-        val plexClient = ctx.getOrCreateClient()
-        val job = ctx.scope.launch {
-            try {
-                val pair = router.requireReachableEndpoint() ?: return@launch
-                val (cfg, ep) = pair
-                val token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
-                if (token.isBlank()) {
-                    if (ctx.detailLoadSeq.get() == myDetailSeq) {
-                        ctx.lockHomeForMissingToken(sessionGen, cfg)
+        fun hasChildren(candidate: PlexMediaItem) = candidate.type.lowercase() in setOf("show", "season")
+        launchLoad(
+            detail = true,
+            request = {
+                coroutineScope {
+                    suspend fun children() = client.fetchChildren(baseUrl, token, clientId, normalizedItem.ratingKey)
+                    val early = if (hasChildren(normalizedItem)) async { children() } else null
+                    var fullItem = client.fetchMetadataDetail(baseUrl, token, clientId, normalizedItem.ratingKey, forceRefresh = true)
+                        ?.inheriting(normalizedItem.contentRating, normalizedItem.librarySectionTitle)
+                        ?: normalizedItem
+                    val ancestorKey = fullItem.grandparentRatingKey.ifBlank { fullItem.parentRatingKey }
+                    if (fullItem.contentRating.isBlank() && ancestorKey.isNotBlank() && ancestorKey != fullItem.ratingKey) {
+                        runSuspendCatching {
+                            client.fetchMetadataDetail(baseUrl, token, clientId, ancestorKey, forceRefresh = false)
+                        }.getOrNull()?.let { fullItem = fullItem.inheriting(it.contentRating, it.librarySectionTitle) }
                     }
-                    return@launch
+                    fullItem to if (hasChildren(fullItem)) early?.await() ?: children() else emptyList()
                 }
-                val res = withContext(ctx.ioDispatcher) {
-                    runSuspendCatching {
-                        router.executeWithRouteRetry(ep) { activeEp ->
-                            SyncRequests.run {
-                                var fullItem = plexClient.fetchMetadataDetail(
-                                    baseUrl = activeEp.baseUrl,
-                                    token = token,
-                                    clientIdentifier = cfg.clientIdentifier,
-                                    ratingKey = normalizedItem.ratingKey,
-                                    forceRefresh = true,
-                                )?.let { fetched ->
-                                    val effRating = ParentalGate.effectiveItemRating(fetched.contentRating, normalizedItem.contentRating)
-                                    val effSection = fetched.librarySectionTitle.ifBlank { normalizedItem.librarySectionTitle }
-                                    if (fetched.contentRating == effRating && fetched.librarySectionTitle == effSection) {
-                                        fetched
-                                    } else {
-                                        fetched.copy(contentRating = effRating, librarySectionTitle = effSection)
-                                    }
-                                } ?: normalizedItem
-                                if (fullItem.contentRating.isBlank()) {
-                                    val ancestorKey = fullItem.grandparentRatingKey.ifBlank { fullItem.parentRatingKey }
-                                    if (ancestorKey.isNotBlank() && ancestorKey != fullItem.ratingKey) {
-                                        val ancestor = runSuspendCatching {
-                                            plexClient.fetchMetadataDetail(
-                                                baseUrl = activeEp.baseUrl,
-                                                token = token,
-                                                clientIdentifier = cfg.clientIdentifier,
-                                                ratingKey = ancestorKey,
-                                                forceRefresh = false,
-                                            )
-                                        }.getOrNull()
-                                        if (ancestor != null && (ancestor.contentRating.isNotBlank() || ancestor.librarySectionTitle.isNotBlank())) {
-                                            fullItem = fullItem.copy(
-                                                contentRating = ParentalGate.effectiveItemRating(fullItem.contentRating, ancestor.contentRating),
-                                                librarySectionTitle = fullItem.librarySectionTitle.ifBlank { ancestor.librarySectionTitle },
-                                            )
-                                        }
-                                    }
-                                }
-                                val children = if (fullItem.type.equals("show", ignoreCase = true) ||
-                                    fullItem.type.equals("season", ignoreCase = true)
-                                ) {
-                                    plexClient.fetchChildren(
-                                        baseUrl = activeEp.baseUrl,
-                                        token = token,
-                                        clientIdentifier = cfg.clientIdentifier,
-                                        ratingKey = fullItem.ratingKey,
-                                    )
-                                } else {
-                                    emptyList()
-                                }
-                                fullItem to children
-                            }
-                        }.second
-                    }
+            },
+            publish = { (fullItem, children), state ->
+                when {
+                    detailItem?.ratingKey != normalizedItem.ratingKey -> this
+                    !ctx.allowsCategory(fullItem.librarySectionTitle, state, fullItem.contentRating) ->
+                        copy(detailItem = null, detailChildren = emptyList())
+                    else -> copy(detailItem = fullItem, detailChildren = visibleChildren(children, fullItem, state))
                 }
-                val postSt = ctx.ui.value
-                if (ctx.detailLoadSeq.get() != myDetailSeq || ctx.plexSessionGen.get() != sessionGen || !ctx.isPlexModuleEnabled(postSt)) return@launch
-                res.onSuccess { (fullItem, children) ->
-                    val itemAllowed = ctx.allowsCategory(fullItem.librarySectionTitle, postSt, fullItem.contentRating)
-                    ctx.ui.update { cur ->
-                        if (cur.plex.homeSessionLocked || ctx.plexSessionGen.get() != sessionGen || cur.plex.detailItem?.ratingKey != normalizedItem.ratingKey) {
-                            cur
-                        } else if (!itemAllowed) {
-                            cur.copy(
-                                plex = cur.plex.copy(
-                                    detailItem = null,
-                                    detailChildren = emptyList(),
-                                    isLoadingDetail = false,
-                                ),
-                            )
-                        } else {
-                            cur.copy(
-                                plex = cur.plex.copy(
-                                    detailItem = fullItem,
-                                    detailChildren = children.mapNotNull { child ->
-                                        val effSection = child.librarySectionTitle.ifBlank { fullItem.librarySectionTitle }
-                                        val effRating = ParentalGate.effectiveItemRating(child.contentRating, fullItem.contentRating)
-                                        if (!ctx.allowsCategory(effSection, postSt, effRating)) {
-                                            null
-                                        } else if (child.contentRating == effRating && child.librarySectionTitle == effSection) {
-                                            child
-                                        } else {
-                                            child.copy(librarySectionTitle = effSection, contentRating = effRating)
-                                        }
-                                    },
-                                    isLoadingDetail = false,
-                                ),
-                            )
-                        }
-                    }
-                }.onFailure { err ->
-                    if (err is CancellationException) throw err
-                    ctx.ui.update { cur -> cur.copy(plex = cur.plex.copy(isLoadingDetail = false)) }
-                }
-            } finally {
-                clearLoadingDetailIfCurrent(myDetailSeq)
-            }
-        }
-        job.invokeOnCompletion { clearLoadingDetailIfCurrent(myDetailSeq) }
-        detailJob = job
+            },
+        )
     }
 
     suspend fun openDeepLinkItem(
@@ -895,94 +733,22 @@ internal class PlexLibraryDelegate(
             ctx.ui.update { cur -> cur.copy(plex = cur.plex.copy(searchResults = emptyList(), isLoadingItems = false)) }
             return
         }
-        val myBrowseSeq = ctx.browseLoadSeq.incrementAndGet()
-        browseJob?.cancel()
-        val sessionGen = ctx.plexSessionGen.get()
-        ctx.ui.update { cur -> cur.copy(plex = cur.plex.copy(isLoadingItems = true, errorMessage = null)) }
-        val job = ctx.scope.launch {
-            try {
-                // P2-08: 250ms debounce for non-blank search queries.
-                val debounceMs = searchDebounceMs
-                if (debounceMs > 0L) {
-                    delay(debounceMs)
-                }
-                val preSt = ctx.ui.value
-                val preRules = ParentalGate.effectiveRules(preSt.parent, preSt.activeProfile)
-                if (ctx.browseLoadSeq.get() != myBrowseSeq ||
-                    ctx.plexSessionGen.get() != sessionGen ||
-                    !ctx.isPlexModuleEnabled(preSt) ||
-                    preSt.plex.homeSessionLocked ||
-                    (preRules.restricted && preRules.lockReplays)
-                ) {
-                    return@launch
-                }
-                val plexClient = ctx.getOrCreateClient()
-                val pair = router.requireReachableEndpoint()
-                if (pair == null) {
-                    if (ctx.browseLoadSeq.get() == myBrowseSeq) {
-                        ctx.ui.update { cur ->
-                            cur.copy(
-                                plex = cur.plex.copy(
-                                    isLoadingItems = false,
-                                    errorMessage = ctx.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE),
-                                ),
-                            )
-                        }
-                    }
-                    return@launch
-                }
-                val (cfg, ep) = pair
-                val token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
-                if (token.isBlank()) {
-                    if (ctx.browseLoadSeq.get() == myBrowseSeq) {
-                        ctx.lockHomeForMissingToken(sessionGen, cfg)
-                    }
-                    return@launch
-                }
-                val res = withContext(ctx.ioDispatcher) {
-                    runSuspendCatching {
-                        router.executeWithRouteRetry(ep) { activeEp ->
-                            SyncRequests.run {
-                                plexClient.search(
-                                    baseUrl = activeEp.baseUrl,
-                                    token = token,
-                                    clientIdentifier = cfg.clientIdentifier,
-                                    query = clean,
-                                )
-                            }
-                        }.second
-                    }
-                }
-                val postSt = ctx.ui.value
-                if (ctx.browseLoadSeq.get() != myBrowseSeq || ctx.plexSessionGen.get() != sessionGen || !ctx.isPlexModuleEnabled(postSt)) return@launch
-                res.onSuccess { results ->
-                    ctx.ui.update { cur ->
-                        if (cur.plex.homeSessionLocked || ctx.plexSessionGen.get() != sessionGen) return@update cur
-                        cur.copy(
-                            plex = cur.plex.copy(
-                                searchResults = results.filter { ctx.allowsCategory(it.librarySectionTitle, postSt, it.contentRating) },
-                                isLoadingItems = false,
-                                errorMessage = null,
-                            ),
-                        )
-                    }
-                }.onFailure { err ->
-                    if (err is CancellationException) throw err
-                    ctx.ui.update { cur ->
-                        cur.copy(
-                            plex = cur.plex.copy(
-                                isLoadingItems = false,
-                                errorMessage = ctx.scrubErrorMessage(err.message, VmStringKey.VOD_ERR_LOAD_FAILED),
-                            ),
-                        )
-                    }
-                }
-            } finally {
-                clearLoadingItemsIfCurrent(myBrowseSeq)
-            }
-        }
-        job.invokeOnCompletion { clearLoadingItemsIfCurrent(myBrowseSeq) }
-        browseJob = job
+        launchLoad(
+            detail = false,
+            ready = {
+                delay(searchDebounceMs)
+                val current = ctx.ui.value
+                val rules = ParentalGate.effectiveRules(current.parent, current.activeProfile)
+                !current.plex.homeSessionLocked && !(rules.restricted && rules.lockReplays)
+            },
+            request = { client.search(baseUrl, token, clientId, clean) },
+            publish = { results, state ->
+                copy(
+                    searchResults = results.filter { ctx.allowsCategory(it.librarySectionTitle, state, it.contentRating) },
+                    errorMessage = null,
+                )
+            },
+        )
     }
 
     companion object {

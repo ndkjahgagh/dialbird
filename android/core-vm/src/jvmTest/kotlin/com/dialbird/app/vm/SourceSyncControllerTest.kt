@@ -1040,6 +1040,15 @@ class SourceSyncControllerTest {
     }
 
     @Test
+    fun choosingGroupsImportsAMuchShorterLineupAtOnce() = withExtraGuide(blockFirstGuide = false) { e ->
+        e.db.playlistSourceDao().upsert(source("s1").copy(lastSyncReadCount = 50))
+        e.c.updateSourceIncludedGroups("s1", listOf("News"))
+        e.await("the playlist download") { e.count("/list.m3u") > 0 }
+        e.await("the sync to finish") { !e.c.isSyncRunning }
+        assertEquals(1, e.db.playlistSourceDao().getById("s1")?.lastSyncReadCount)
+    }
+
+    @Test
     fun savingASourceFilterKeepsOtherFiltersAndDropsStaleValidators() = runTest(dispatcher) {
         val dir = Files.createTempDirectory("dialbird-source-filter-").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
@@ -1048,22 +1057,28 @@ class SourceSyncControllerTest {
             val key = SyncRepository.PREF_SOURCE_FILTER_DSL_JSON
             e.prefs.putString(key, """{"other":"Kids"}""")
             val login = SourceSecrets(playlistUrl = "https://list.example.com/list.m3u")
-            db.playlistSourceDao().upsert(source("s1").copy(playlistEtag = "tag", epgEtag = "guide"))
+            db.playlistSourceDao().upsert(source("s1").copy(playlistEtag = "tag", epgEtag = "guide", lastSyncReadCount = 50))
             e.secrets.setSecrets("s1", login)
             suspend fun row() = requireNotNull(db.playlistSourceDao().getById("s1"))
-            suspend fun save(filter: String, type: SourceType = SourceType.M3U_PLAYLIST): Boolean {
+            suspend fun save(filter: String, type: SourceType = SourceType.M3U_PLAYLIST, secrets: SourceSecrets = login): Boolean {
                 val done = kotlinx.coroutines.CompletableDeferred<Boolean>()
-                e.c.saveSourceWithFilterAndSync(source("s1", enabled = false, type = type), login, filter) { done.complete(it) }
+                e.c.saveSourceWithFilterAndSync(source("s1", enabled = false, type = type), secrets, filter) { done.complete(it) }
                 return done.await()
             }
 
             assertTrue(save(""))
             assertEquals("an unchanged filter keeps the cached playlist", "tag", row().playlistEtag)
+            assertEquals(50, row().lastSyncReadCount)
+            // Stream addresses can hold placeholders that only the guide address expands.
+            assertTrue(save("", secrets = login.copy(epgUrl = "https://list.example.com/guide.xml?password=new")))
+            assertEquals("a new guide address needs a fresh playlist", "", row().playlistEtag)
+            db.playlistSourceDao().upsert(source("s1").copy(playlistEtag = "tag", epgEtag = "guide"))
             assertTrue(save(" News, -Shopping "))
             assertEquals("News, -Shopping", e.c.sourceFilterExpression("s1"))
             assertEquals("Kids", e.c.sourceFilterExpression("other"))
             assertEquals("", row().playlistEtag)
             assertEquals("", row().epgEtag)
+            assertEquals("a new filter may import far fewer channels", -1, row().lastSyncReadCount)
 
             assertFalse("text without a rule is refused", save("-"))
             assertEquals("News, -Shopping", e.c.sourceFilterExpression("s1"))

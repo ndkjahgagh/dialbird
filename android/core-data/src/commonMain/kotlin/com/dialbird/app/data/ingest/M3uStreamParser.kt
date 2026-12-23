@@ -65,9 +65,9 @@ object M3uStreamParser {
     const val DEFAULT_MAX_ENTRIES = 150_000
     const val MAX_REPLAYS = 15_000
     const val DEFAULT_MAX_M3U_VOD_ITEMS = 10_000
-    private const val MAX_DECOMPRESSED_BYTES = 128L * 1024L * 1024L
+    private const val MAX_DECOMPRESSED_BYTES = 512L * 1024L * 1024L
     private const val MAX_LINE_CHARS = 65_536
-    // Live entries are bounded by maxEntries (150k) and total bytes by MAX_DECOMPRESSED_BYTES (128 MiB);
+    // Live entries are bounded by maxEntries (150k) and total bytes by MAX_DECOMPRESSED_BYTES (512 MiB);
     // allow large mixed m3u_plus playlists with hundreds of thousands of VOD/series lines to complete (D-M3).
     private const val MAX_LINES = 5_000_000
     private val HEADER_EPG_URL_ATTRS = listOf("x-tvg-url", "url-tvg", "tvg-url")
@@ -479,14 +479,11 @@ object M3uStreamParser {
         }
         val entries = CommunityPlaylistAdapter.parseAuto(rawText, allowPrivateLan = allowPrivateLan)
         var parsed = 0
+        var accepted = 0
         var insecure = 0
         var truncated = false
         for ((idx, entry) in entries.withIndex()) {
             if ((idx and 0xFF) == 0) SyncRequests.checkActiveSuspend()
-            if (parsed >= maxEntries) {
-                truncated = true
-                break
-            }
             val rawUri = entry.uris.firstOrNull() ?: continue
             val pipe = StreamUrlResolver.splitUrlAndPipeHeaders(rawUri)
             val cleanUrl = rewriteStreamUrl?.invoke(pipe.cleanUrl) ?: pipe.cleanUrl
@@ -503,9 +500,14 @@ object M3uStreamParser {
                 insecure++
                 if (StreamUrlResolver.isStrictHttpsCredentialsEnabled()) continue
             }
-            parsed++
             val safeGroup = SmartChannelMapper.sanitizeMetadataField(entry.group)
-            if (acceptLiveGroup != null && !acceptLiveGroup(safeGroup)) continue
+            val wanted = acceptLiveGroup == null || acceptLiveGroup(safeGroup)
+            if (wanted && accepted++ >= maxEntries) {
+                truncated = true
+                break
+            }
+            parsed++
+            if (!wanted) continue
             val tokenized = StreamUrlResolver.tokenizeUrlForStorage(cleanUrl, redactionCtx)
             val safeTitle = SmartChannelMapper.sanitizeMetadataField(entry.name)
             onCandidate(
@@ -596,6 +598,7 @@ object M3uStreamParser {
         private var validHeader = false
         private var insecureLiveEntries = 0
         private var orderIdx = 0
+        private var acceptedCount = 0
         private var lineCount = 0
         private var firstLine = true
         private var done = false
@@ -766,7 +769,8 @@ object M3uStreamParser {
                     continue
                 }
 
-                if (orderIdx >= maxEntries) {
+                val wanted = acceptLiveGroup == null || acceptLiveGroup(rawGrp)
+                if (wanted && acceptedCount++ >= maxEntries) {
                     truncated = true
                     done = true
                     return null
@@ -784,7 +788,7 @@ object M3uStreamParser {
                     insecureLiveEntries++
                 }
                 val sortOrder = orderIdx++
-                if (acceptLiveGroup != null && !acceptLiveGroup(rawGrp)) continue
+                if (!wanted) continue
 
                 val tvgId = attrs["tvg-id"].orEmpty().trim()
                 val logoUrl = logoSanitizer(rawLogo)

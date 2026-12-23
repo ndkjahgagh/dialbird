@@ -712,4 +712,32 @@ class DialbirdMigrationTest {
             }
         }
     }
+
+    @Test
+    fun migrate18To19DropsUnusedIndexesAndKeepsTheGuide() {
+        val dbName = "dialbird_migration_v18_v19_test.db"
+        helper.createDatabase(dbName, 18).use { db ->
+            db.execSQL(
+                "INSERT INTO epg_programs (sourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
+                    "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey) VALUES " +
+                    "('src1', 'four.us', 1000, 2000, 'Evening News', '', '', 'News', 0, 0, '', 'evening news', 0, 202)",
+            )
+        }
+
+        helper.runMigrationsAndValidate(
+            dbName,
+            19,
+            true,
+            DialbirdDatabase.MIGRATION_18_19,
+        ).use { dbV19 ->
+            dbV19.query(
+                "SELECT (SELECT title FROM epg_programs), COUNT(*) FROM sqlite_master " +
+                    "WHERE name IN ('index_channels_visibility_sortOrder', 'index_epg_programs_staging_sourceId_feedKey')",
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("Evening News", c.getString(0))
+                assertEquals(0, c.getInt(1))
+            }
+        }
+    }
 }

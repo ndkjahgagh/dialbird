@@ -7,6 +7,7 @@ import com.dialbird.app.JellyfinUiState
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.PreferencesStore
+import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinDiscoveredServer
@@ -79,6 +80,7 @@ class JellyfinController(
     private val ioDispatcher: CoroutineDispatcher = vmIoDispatcher,
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val prefs: PreferencesStore? = null,
+    private val dbProvider: (() -> DialbirdDatabase)? = null,
     private val serverDiscovery: suspend () -> List<JellyfinDiscoveredServer> = { JellyfinClient.discoverServersAsync() },
 ) : DomainController(parent) {
 
@@ -96,6 +98,7 @@ class JellyfinController(
         ioDispatcher = ioDispatcher,
         mainImmediate = mainImmediate,
         prefs = prefs,
+        dbProvider = dbProvider,
         serverDiscovery = serverDiscovery,
     )
 
@@ -143,12 +146,6 @@ class JellyfinController(
     val jellyfinSessionGen: VmAtomicLong get() = ctx.jellyfinSessionGen
     val jellyfinCredentialGen: VmAtomicLong get() = ctx.jellyfinCredentialGen
     val jellyfinAuthAttemptGen: VmAtomicLong get() = ctx.jellyfinAuthAttemptGen
-    val jellyfinReportMutex: Mutex get() = ctx.jellyfinReportMutex
-
-    /** Called under jellyfinReportMutex when a stopped plan is replayed. */
-    internal fun reopenPlaybackSession(id: String) {
-        ctx.stoppedJellyfinSessions.remove(id)
-    }
 
     var jellyfinBackgroundResumePosMs: Long
         get() = ctx.jellyfinBackgroundResumePosMs
@@ -342,6 +339,23 @@ class JellyfinController(
 
     fun onPlaybackPauseChanged(isPaused: Boolean, positionMs: Long? = null) =
         playbackDelegate.onPlaybackPauseChanged(isPaused, positionMs)
+
+    fun reportPlaybackStart(target: ActivePlaybackTarget.JellyfinItemTarget, positionMs: Long) =
+        playbackDelegate.reportPlaybackStart(target, positionMs)
+
+    fun discardPlaybackPlan(plan: JellyfinPlaybackPlan) = playbackDelegate.discardPlaybackPlan(plan)
+
+    suspend fun queueOfflineProgress(
+        profileId: String,
+        serverUrl: String,
+        userId: String,
+        itemId: String,
+        positionMs: Long,
+        durationMs: Long,
+        markedWatched: Boolean,
+    ) = playbackDelegate.queueOfflineProgress(profileId, serverUrl, userId, itemId, positionMs, durationMs, markedWatched)
+
+    fun flushOfflineProgress() = playbackDelegate.flushOfflineProgress()
 
     fun startJellyfinProgressHeartbeat(target: ActivePlaybackTarget.JellyfinItemTarget) =
         playbackDelegate.startJellyfinProgressHeartbeat(target)

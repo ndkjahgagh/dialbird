@@ -1,5 +1,6 @@
 package com.dialbird.app.data.ingest
 
+import androidx.room.useReaderConnection
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ClassificationMode
@@ -7,12 +8,16 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.commitStagedGuide
+import com.dialbird.app.data.db.storedProgramsInWindow
+import com.dialbird.app.data.db.toStaging
 import java.net.InetAddress
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
@@ -34,7 +39,18 @@ class GuideRefreshProgressTest {
     private fun time(epochSec: Long): String =
         DateTimeFormatter.ofPattern("uuuuMMddHHmmss Z").withZone(ZoneOffset.UTC).format(Instant.ofEpochSecond(epochSec))
 
-    /** `good.xml` answers with one programme and every other guide URL is down. */
+    private class Feed(var body: String, var etag: String = "", var lastModified: String = "")
+
+    /** Guides that a test serves besides `good.xml`, by path. */
+    private val feeds = HashMap<String, Feed>()
+    private val answers = ArrayList<String>()
+
+    private fun programme(title: String, start: Long, end: Long) =
+        "<programme channel=\"news\" start=\"${time(start)}\" stop=\"${time(end)}\"><title>$title</title></programme>"
+
+    private fun guide(vararg programmes: String) = "<tv>${programmes.joinToString("")}</tv>"
+
+    /** `good.xml` answers with one programme and every guide URL that is not in [feeds] is down. */
     private fun client(guides: String): IptvHttpClient = IptvHttpClient(
         OkHttpClient.Builder()
             .dns(object : Dns {
@@ -43,6 +59,15 @@ class GuideRefreshProgressTest {
             })
             .addInterceptor { chain ->
                 val req = chain.request()
+                feeds[req.url.encodedPath]?.let { feed ->
+                    val unchanged = (feed.etag.isNotEmpty() && req.header("If-None-Match") == feed.etag) ||
+                        (feed.lastModified.isNotEmpty() && req.header("If-Modified-Since") == feed.lastModified)
+                    answers += "${req.url.encodedPath} ${if (unchanged) 304 else 200}"
+                    return@addInterceptor Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                        .code(if (unchanged) 304 else 200).message("fixture")
+                        .header("ETag", feed.etag).header("Last-Modified", feed.lastModified)
+                        .body((if (unchanged) "" else feed.body).toResponseBody("text/plain".toMediaType())).build()
+                }
                 val body = when (req.url.encodedPath) {
                     "/list.m3u" -> "#EXTM3U x-tvg-url=\"$guides\"\n" +
                         "#EXTINF:-1 tvg-id=\"news\" group-title=\"Local\",News\nhttps://cdn.example.com/news.ts\n"
@@ -111,4 +136,127 @@ class GuideRefreshProgressTest {
             assertTrue(repo.syncAllEnabledSources().errorMessages.isNotEmpty())
             assertAdvanced()
         }
+
+    private suspend fun DialbirdDatabase.rows() =
+        storedProgramsInWindow(now - 86_400, now + 2 * 86_400).sortedBy { it.startEpochSec }
+
+    private suspend fun DialbirdDatabase.titles() = rows().map { it.title }
+
+    private suspend fun DialbirdDatabase.searchTitles(query: String): List<String> {
+        val hits = ArrayList<String>()
+        useReaderConnection { connection ->
+            connection.usePrepared(
+                "SELECT p.title FROM epg_programs_fts f JOIN epg_programs p ON p.id = f.docid WHERE epg_programs_fts MATCH '$query'",
+            ) { while (it.step()) hits += it.getText(0) }
+            // Fails when the index disagrees with the guide rows.
+            connection.usePrepared("INSERT INTO epg_programs_fts(epg_programs_fts) VALUES('integrity-check')") { it.step() }
+        }
+        return hits
+    }
+
+    @Test
+    fun aRefreshWritesOnlyTheListingsThatChanged() = withRepo("https://guide.example.com/a.xml") { db, repo ->
+        val listings = Array(8) { programme("Show $it", now + it * 3_600, now + (it + 1) * 3_600) }
+        val feed = Feed(guide(*listings)).also { feeds["/a.xml"] = it }
+        repo.syncAllEnabledSources()
+        val first = db.rows()
+        assertEquals(8, first.size)
+        val revision = SyncRepository.epgRevision.value
+
+        assertEquals(1, repo.syncEpgOnlyEnabledSources().syncedSources)
+        assertEquals(first, db.rows())
+        assertEquals(first.map { it.id }, db.rows().map { it.id })
+        assertEquals(revision, SyncRepository.epgRevision.value)
+        assertTrue(assertNotNull(db.playlistSourceDao().getById(source.id)).lastSyncEpochSec >= now)
+
+        listings[3] = programme("Replacement", now + 3 * 3_600, now + 4 * 3_600)
+        feed.body = guide(*listings)
+        repo.syncEpgOnlyEnabledSources()
+        assertEquals(first.map { it.id } - first[3].id, db.rows().map { it.id } - db.rows()[3].id)
+        assertEquals("Replacement", db.titles()[3])
+        assertEquals(listOf("Replacement"), db.searchTitles("replacement"))
+        assertEquals(revision + 1, SyncRepository.epgRevision.value)
+
+        feed.body = guide(*listings.filterIndexed { index, _ -> index != 5 }.toTypedArray())
+        repo.syncEpgOnlyEnabledSources()
+        assertEquals(7, db.rows().size)
+        assertTrue("Show 5" !in db.titles())
+        assertEquals(6, db.searchTitles("show").size)
+        assertEquals(0, db.epgProgramDao().countStagingForSource("${source.id}__staging"))
+
+        // A change to most of the guide takes the bulk path, which must leave the same index.
+        feed.body = guide(*Array(8) { programme("Fresh $it", now + it * 3_600, now + (it + 1) * 3_600) })
+        repo.syncEpgOnlyEnabledSources()
+        assertEquals(8, db.searchTitles("fresh").size)
+        assertEquals(emptyList(), db.searchTitles("show"))
+    }
+
+    @Test
+    fun aCommitIsRefusedWhenListingsItReliesOnAreGone() = withRepo("https://guide.example.com/a.xml") { db, _ ->
+        val dao = db.epgProgramDao()
+        fun row(title: String, start: Long) = EpgProgramEntity(
+            sourceId = source.id, tvgIdLower = "news", title = title, startEpochSec = start, endEpochSec = start + 3_600, feedKey = 5L,
+        )
+        dao.insertBatch(listOf(row("Kept", now), row("Later", now + 3_600)))
+        dao.stageAgainstLive(source.id, listOf(row("Kept", now), row("New", now + 3_600)).map { it.toStaging("stage") })
+        dao.pruneExpiredChunk(now + 3_601)
+        assertFailsWith<java.io.IOException> {
+            db.commitStagedGuide("stage", source.id) { dao.commitStagingPrograms("stage", source.id) }
+        }
+        assertEquals(listOf("Later"), db.titles())
+    }
+
+    @Test
+    fun severalFeedsAreAskedOnlyForWhatChanged() =
+        withRepo("https://guide.example.com/a.xml,https://guide.example.com/b.xml") { db, repo ->
+            val a = Feed(guide(programme("A one", now, now + 3_600)), etag = "\"a1\"").also { feeds["/a.xml"] = it }
+            val b = Feed(
+                guide(programme("B one", now, now + 3_600), programme("B two", now + 3_600, now + 7_200)),
+                lastModified = "Tue, 01 Dec 2026 10:00:00 GMT",
+            ).also { feeds["/b.xml"] = it }
+            suspend fun refresh(): List<String> {
+                answers.clear()
+                repo.syncEpgOnlyEnabledSources()
+                return answers.toList()
+            }
+            repo.syncAllEnabledSources()
+            assertEquals(listOf("A one", "B two"), db.titles())
+            assertEquals(listOf("/a.xml 304", "/b.xml 304"), refresh())
+            assertEquals(listOf("A one", "B two"), db.titles())
+
+            // The higher feed lets go of a slot, so the unchanged lower feed has to be read again to fill it.
+            a.body = guide(programme("A late", now + 7_200, now + 10_800), programme("A now", now - 3_600, now))
+            a.etag = "\"a2\""
+            assertEquals(listOf("/a.xml 200", "/b.xml 200"), refresh())
+            assertEquals(listOf("A now", "B one", "B two", "A late"), db.titles())
+            assertEquals(listOf("/a.xml 304", "/b.xml 304"), refresh())
+
+            // While the lower feed fails, a change above it still means the lower one is read again later.
+            a.body = guide(programme("A one", now, now + 3_600), programme("A late", now + 7_200, now + 10_800))
+            a.etag = "\"a3\""
+            feeds.remove("/b.xml")
+            refresh()
+            feeds["/b.xml"] = b
+            assertEquals(listOf("/a.xml 304", "/b.xml 200"), refresh())
+            assertEquals(listOf("A now", "A one", "B two", "A late"), db.titles())
+        }
+
+    @Test
+    fun anExtraGuideIsReusedByItsLastModifiedDate() = withRepo("https://guide.example.com/a.xml") { db, repo ->
+        feeds["/a.xml"] = Feed(guide())
+        feeds["/extra.xml"] = Feed(guide(programme("Extra", now, now + 3_600)), lastModified = "Tue, 01 Dec 2026 10:00:00 GMT")
+        repo.syncAllEnabledSources()
+        val extra = listOf(ExtraEpgInput(id = "extra", name = "Extra", epgUrl = "https://guide.example.com/extra.xml"))
+        assertEquals(1, repo.syncExtraEpgSources(extra).single().programCount)
+        val revision = SyncRepository.epgRevision.value
+        answers.clear()
+        assertEquals(1, repo.syncExtraEpgSources(extra).single().programCount)
+        assertEquals(listOf("/extra.xml 304"), answers)
+        // The same document sent again in full changes nothing either.
+        feeds.getValue("/extra.xml").lastModified = "Wed, 02 Dec 2026 10:00:00 GMT"
+        assertEquals(1, repo.syncExtraEpgSources(extra).single().programCount)
+        assertEquals("/extra.xml 200", answers.last())
+        assertEquals(revision, SyncRepository.epgRevision.value)
+        assertEquals(1, db.epgProgramDao().countForSource("extra"))
+    }
 }

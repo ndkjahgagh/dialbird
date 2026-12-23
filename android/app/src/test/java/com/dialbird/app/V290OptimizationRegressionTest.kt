@@ -523,16 +523,16 @@ class V290OptimizationRegressionTest {
         val decodedPlain = ConfigBackupCodec.decodeJson(plain, allowPlaintextCredentials = false)
         assertEquals(-30, decodedPlain.sources.single().catchupOffsetMinutes)
 
-        val encrypted = ConfigBackupCodec.exportEncryptedJson(
+        val encrypted = ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(
             sources = listOf(src),
             secretProvider = secretStore,
             favoriteIds = emptyList(),
             groupPrefs = emptyList(),
             myTeams = emptyList(),
             settings = BackupPlaybackSettings(),
-            passphrase = "backup-password-999",
+            includeCredentials = true,
             sourceCatchupOffsets = mapOf("xt1" to 45),
-        )
+        ), "backup-password-999")
         val decodedEnc = ConfigBackupCodec.decodeJson(encrypted, passphrase = "backup-password-999", allowPlaintextCredentials = false)
         assertEquals(45, decodedEnc.sources.single().catchupOffsetMinutes)
 

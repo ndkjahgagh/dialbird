@@ -90,12 +90,10 @@ internal class DispatcharrDvrDelegate(
             } catch (_: Exception) {
                 null
             } ?: return@withLock false
-            if (!sameDispatcharrIdentity(expectedSecrets, existing) ||
-                expectedSecrets.dispatcharrApiToken != existing.dispatcharrApiToken
-            ) {
-                return@withLock false
-            }
+            if (!sameDispatcharrIdentity(expectedSecrets, existing)) return@withLock false
+            // A parallel call may have stored the shared token already.
             if (existing.dispatcharrApiToken == newToken) return@withLock true
+            if (expectedSecrets.dispatcharrApiToken != existing.dispatcharrApiToken) return@withLock false
             try {
                 provider.setSecrets(sourceId, existing.copy(dispatcharrApiToken = newToken))
                 ctx.host.refreshActiveConfiguredSecrets()

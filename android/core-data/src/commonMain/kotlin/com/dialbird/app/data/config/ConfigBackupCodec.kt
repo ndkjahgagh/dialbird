@@ -817,78 +817,14 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         }
     }
 
-    fun exportEncryptedJson(
-        sources: List<PlaylistSourceEntity>,
-        secretProvider: SourceSecretProvider,
-        favoriteIds: List<String>,
-        groupPrefs: List<GroupPrefEntity>,
-        channelPrefs: List<ChannelPrefEntity> = emptyList(),
-        myTeams: List<MyTeamEntity>,
-        settings: BackupPlaybackSettings,
-        passphrase: String,
-        multiViewPresets: List<MultiViewPresetEntity> = emptyList(),
-        extraEpgSources: List<ExtraEpgSourceEntity> = emptyList(),
-        autoDvrRules: List<AutoDvrRuleEntity> = emptyList(),
-        smbDvrConfig: SmbDvrConfig? = null,
-        jellyfinConfig: JellyfinConfig? = null,
-        sourceCatchupOffsets: Map<String, Int> = emptyMap(),
-        sourceFilters: Map<String, String> = emptyMap(),
-        profileFavorites: List<FavoriteChannelEntity> = emptyList(),
-        profiles: List<UserProfileEntity> = emptyList(),
-        plexConfig: PlexConfig? = null,
-        tmdbConfig: TmdbConfig? = null,
-        userSyncConfig: UserSyncConfig? = null,
-        uxSettings: SyncedUxSettings? = null,
-        vodWatchlist: List<VodWatchlistItem> = emptyList(),
-        followedProgrammes: List<FollowedProgrammeRule> = emptyList(),
-        parentalContentLimits: BackupParentalContentLimits? = null,
-        channelGroupings: Map<String, Map<String, String>> = emptyMap(),
-        guideSearches: Map<String, List<BackupSavedGuideSearch>> = emptyMap(),
-        scoreAlertsEnabled: Boolean? = null,
-        scoreAlertsSpoilerSafe: Boolean? = null,
-        favoriteFolders: Map<String, List<FavoriteChannelFolder>> = emptyMap(),
-        vodCollections: Map<String, List<VodCollection>> = emptyMap(),
-        networkRelay: BackupNetworkRelaySettings? = null,
-    ): String {
-        val plain = exportJson(
-            sources = sources,
-            secretProvider = secretProvider,
-            favoriteIds = favoriteIds,
-            groupPrefs = groupPrefs,
-            channelPrefs = channelPrefs,
-            myTeams = myTeams,
-            settings = settings,
-            includeCredentials = true,
-            multiViewPresets = multiViewPresets,
-            extraEpgSources = extraEpgSources,
-            autoDvrRules = autoDvrRules,
-            smbDvrConfig = smbDvrConfig,
-            jellyfinConfig = jellyfinConfig,
-            sourceCatchupOffsets = sourceCatchupOffsets,
-            sourceFilters = sourceFilters,
-            profileFavorites = profileFavorites,
-            profiles = profiles,
-            plexConfig = plexConfig,
-            tmdbConfig = tmdbConfig,
-            userSyncConfig = userSyncConfig,
-            uxSettings = uxSettings,
-            vodWatchlist = vodWatchlist,
-            followedProgrammes = followedProgrammes,
-            parentalContentLimits = parentalContentLimits,
-            channelGroupings = channelGroupings,
-            guideSearches = guideSearches,
-            scoreAlertsEnabled = scoreAlertsEnabled,
-            scoreAlertsSpoilerSafe = scoreAlertsSpoilerSafe,
-            favoriteFolders = favoriteFolders.filterValues { it.isNotEmpty() },
-            vodCollections = vodCollections.filterValues { it.isNotEmpty() },
-            networkRelay = networkRelay,
-        )
+    fun encryptExport(plaintextJson: String, passphrase: String): String {
+        val bytes = plaintextJson.encodeToByteArray()
         // Allow for Base64 expansion, the authentication tag and the JSON envelope.
         // Keep small exports readable by older v7 clients.
-        return if (plain.encodeToByteArray().size > (MAX_BACKUP_BYTES - 1024) / 4 * 3) {
-            encryptCompressedBackupJson(plain, passphrase)
+        return if (bytes.size > (MAX_BACKUP_BYTES - 1024) / 4 * 3) {
+            encryptCompressedBackupJson(plaintextJson, passphrase)
         } else {
-            encryptBackupJson(plain, passphrase)
+            encryptBackupBytes(bytes, passphrase, ENCRYPTED_ENVELOPE_VERSION)
         }
     }
 

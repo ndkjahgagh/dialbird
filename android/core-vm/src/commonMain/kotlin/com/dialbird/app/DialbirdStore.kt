@@ -1876,6 +1876,7 @@ class DialbirdStore(
 
     /** H42: Desktop window focus hook to re-race stale Plex routes after roaming/sleep without full foreground reset. */
     fun onHostWindowRefocused() {
+        jellyfin.flushOfflineProgress()
         plexController.onForeground()
     }
     fun setHostWindowHidden(hidden: Boolean, playbackVisibleElsewhere: Boolean = false) =
@@ -2060,6 +2061,7 @@ class DialbirdStore(
     }
     fun onNetworkConnectivityChanged() {
         IptvHttpClient.clearDnsCaches()
+        jellyfin.flushOfflineProgress()
         if (!uiStateHolder.value.enabledModules.plex) return
         plexController.onNetworkConnectivityChanged()
     }

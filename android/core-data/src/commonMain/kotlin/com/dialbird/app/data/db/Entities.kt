@@ -70,6 +70,8 @@ data class PlaylistSourceEntity(
     val providerConnectionLimit: Int? = null,
     val includedGroupsJson: String? = null,
     val manualExpiryEpochSec: Long? = null,
+    /** Digest and size of the line-up behind the stored channel rows, blank when they may differ from it. */
+    @ColumnInfo(defaultValue = "''") val lineupDigest: String = "",
 )
 
 @Entity(
@@ -78,7 +80,6 @@ data class PlaylistSourceEntity(
         Index(value = ["sourceId", "visibility", "bucket"]),
         Index(value = ["canonicalKey"]),
         Index(value = ["tvgIdLower"]),
-        Index(value = ["visibility", "sortOrder"]),
     ],
 )
 data class ChannelEntity(
@@ -319,21 +320,6 @@ data class EpgProgramEntity(
     fun withContentRating(rating: String): EpgProgramEntity =
         if (rating == contentRating) this
         else copy(contentRating = rating).also { it.displayOffsetSeconds = this.displayOffsetSeconds }
-
-    /**
-     * Copies this entity while preserving the transient [displayOffsetSeconds] invariant (P1-47)
-     * so callers mutating `sourceId`/`feedKey` never silently lose the offset used by
-     * [providerStartEpochSec] and [providerEndEpochSec].
-     */
-    fun copyPreservingDisplayOffset(
-        sourceId: String = this.sourceId,
-        tvgIdLower: String = this.tvgIdLower,
-        feedKey: Long = this.feedKey,
-    ): EpgProgramEntity = copy(
-        sourceId = sourceId,
-        tvgIdLower = tvgIdLower,
-        feedKey = feedKey,
-    ).also { it.displayOffsetSeconds = this.displayOffsetSeconds }
 }
 
 @Fts4(
@@ -358,7 +344,6 @@ data class EpgProgramFtsEntity(
     tableName = "epg_programs_staging",
     indices = [
         Index(value = ["sourceId", "tvgIdLower", "startEpochSec", "endEpochSec"]),
-        Index(value = ["sourceId", "feedKey"]),
     ],
 )
 data class EpgProgramStagingEntity(
@@ -382,6 +367,8 @@ data class EpgProgramStagingEntity(
     @ColumnInfo(defaultValue = "0") val isPreviouslyShown: Boolean = false,
     @ColumnInfo(defaultValue = "0") val isPremiere: Boolean = false,
     @ColumnInfo(defaultValue = "") val originalAirDate: String = "",
+    /** The live row this one repeats, whose text is then left out here. Zero for a new or changed row. */
+    @ColumnInfo(defaultValue = "0") val liveId: Long = 0L,
 )
 
 fun EpgProgramEntity.toStaging(

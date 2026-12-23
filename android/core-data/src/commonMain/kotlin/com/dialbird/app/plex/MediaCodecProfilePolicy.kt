@@ -78,6 +78,14 @@ internal object MediaCodecProfilePolicy {
         return out.toList()
     }
 
+    /** A server that names no codec is trusted. DTS and HEVC go by more than one name. */
+    fun plexCodecAllowed(granted: String, allowed: List<String>): Boolean = when (val codec = granted.trim().lowercase()) {
+        "" -> true
+        "dts", "dca-ma" -> "dca" in allowed
+        "h265" -> "hevc" in allowed
+        else -> codec in allowed
+    }
+
     fun plexDirectStreamVideoCodecs(deviceCapabilities: DeviceCapabilitySnapshot?): List<String> {
         if (deviceCapabilities == null) return listOf("hevc", "h264", "vp9", "av1")
         return listOf("hevc", "h264", "vp9", "av1")

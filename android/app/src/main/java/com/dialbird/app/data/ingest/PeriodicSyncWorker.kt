@@ -15,7 +15,6 @@ import com.dialbird.app.data.config.BackgroundSyncPolicy
 import com.dialbird.app.data.config.BackgroundSyncScope
 import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.EnabledAppModules
-import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.ModulePreferenceKeys
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ParentalGate
@@ -182,18 +181,15 @@ class PeriodicSyncWorker(
         val model = Build.MODEL.orEmpty().trim()
         val deviceName = if (model.isNotEmpty()) "Dialbird ($model)" else "Dialbird"
 
-        val pending = runSuspendCatching { db.plexOfflineProgressOutboxDao().getPending(limit = 1) }.getOrDefault(emptyList())
-        if (pending.isNotEmpty()) {
-            PlexOfflineOutboxSyncer.flushPending(
-                db = db,
-                plexClient = plexClient,
-                config = cfg,
-                baseUrl = winner.baseUrl,
-                deviceName = deviceName,
-                nowEpochMs = { System.currentTimeMillis() },
-                shouldContinue = { !isStopped },
-            )
-        }
+        PlexOfflineOutboxSyncer.flushPending(
+            db = db,
+            plexClient = plexClient,
+            config = cfg,
+            baseUrl = winner.baseUrl,
+            deviceName = deviceName,
+            nowEpochMs = { System.currentTimeMillis() },
+            shouldContinue = { !isStopped },
+        )
         if (isStopped) return false
 
         val downloadsDir = resolveAppDownloadsDir(applicationContext).absolutePath.toPath()

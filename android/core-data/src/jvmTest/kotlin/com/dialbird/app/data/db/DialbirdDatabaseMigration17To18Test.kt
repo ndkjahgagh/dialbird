@@ -22,6 +22,12 @@ class DialbirdDatabaseMigration17To18Test {
                         "('catchup:ch1:1000', 'catchup', 'ch1:1000', 'Late Film', 'ch1', 700000, 3600000, 6, 0, 700000, 'kids'), " +
                         "('recording:r1', 'recording', 'r1', 'Saved show', 'ch1', 800000, 3600000, 7, 2, 1000, 'default')",
                 )
+                connection.execSQL(
+                    "INSERT INTO playlist_sources (id, name, sourceType, classificationMode, priority, maxConnections, " +
+                        "includeUnmatchedGroups, includeSportsReplayVod, userAgent, epgOffsetMinutes, enabled, lastSyncEpochSec, " +
+                        "lastSyncChannelCount, lastSyncEpgCount, lastSyncError, playlistEtag, playlistLastModified, epgEtag, " +
+                        "epgLastModified, serverTimezone) VALUES ('src1', 'Main', 'M3U_PLAYLIST', 'CURATED_PASSTHROUGH', 1, 2, 0, 0, '', 0, 1, 1000, 1, 1, '', 'list', 'today', 'guide', 'yesterday', 'UTC')",
+                )
             }
             // Room compares every table with the entities here, so a mismatch fails the open.
             val db = DialbirdDatabase.buildJvmDatabase(dbFile)
@@ -41,7 +47,7 @@ class DialbirdDatabaseMigration17To18Test {
         db.useReaderConnection { connection ->
             connection.usePrepared("PRAGMA user_version") { if (it.step()) version = it.getInt(0) }
         }
-        assertEquals(18, version)
+        assertEquals(19, version)
         val dao = db.playbackProgressDao()
         assertEquals(3, dao.getAllAcrossProfiles().size)
         val recording = assertNotNull(dao.getByKey("recording:r1"))
@@ -63,5 +69,17 @@ class DialbirdDatabaseMigration17To18Test {
             assertEquals(updated, row.updatedAtEpochMs)
         }
         assertEquals(emptyList(), dao.observeUnratedCatchup().first())
+    }
+
+    @Test
+    fun nextStepAsksEveryPlaylistForItsBodyOnceAndKeepsGuideValidators() = withMigratedDatabase { db ->
+        val row = assertNotNull(db.playlistSourceDao().getById("src1"))
+        assertEquals("" to "", row.playlistEtag to row.playlistLastModified)
+        assertEquals("guide" to "yesterday", row.epgEtag to row.epgLastModified)
+        db.useReaderConnection { connection ->
+            connection.usePrepared(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('index_channels_visibility_sortOrder', 'index_epg_programs_staging_sourceId_feedKey')",
+            ) { it.step(); assertEquals(0, it.getInt(0)) }
+        }
     }
 }

@@ -1256,11 +1256,11 @@ internal class SinglePlaybackRecoveryDelegate(
             return
         }
 
-        // v3.6.0: Discover alternate Xtream /timeshift/ datetime formats on HTTP 400/404 before failing.
+        // v3.6.0: Discover alternate Xtream catch-up forms on HTTP 400/404 before failing.
         if (curTarget is ActivePlaybackTarget.CatchupProgram &&
             !state.firstFrameRendered &&
             (httpCode == 400 || httpCode == 404) &&
-            "/timeshift/" in streamUrl.lowercase()
+            CatchupTemplateEngine.isXtreamTimeshiftUrl(streamUrl)
         ) {
             val srcId = curTarget.channel.sourceId
             val currentFmt = playback.slot0ActiveCatchupFormat ?: CatchupTemplateEngine.getXtreamTimeshiftFormat(srcId)
@@ -1340,6 +1340,9 @@ internal class SinglePlaybackRecoveryDelegate(
                     }
                 }.getOrNull()
                 val liveState = store.slotState0Internal()
+                if (transcodePlan != null && (store.activeTarget !== curTarget || liveState?.prepGen != expectedGen)) {
+                    store.jellyfin.discardPlaybackPlan(transcodePlan)
+                }
                 if (transcodePlan?.transcodeHlsUrl != null &&
                     liveState != null &&
                     liveState.prepGen == expectedGen &&

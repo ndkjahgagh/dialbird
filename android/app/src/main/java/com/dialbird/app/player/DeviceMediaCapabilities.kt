@@ -40,11 +40,7 @@ object DeviceMediaCapabilities {
         val supportsVc1Hardware: Boolean = false,
         val hasMediaTekVc1Quirk: Boolean = false,
         val supportsH264Hi10pHardware: Boolean = false,
-        val supports10BitHdrHevc: Boolean = false,
-        val supports10BitHdrAv1: Boolean = false,
-        val supports10BitHdrVp9: Boolean = false,
-        val supports4k60Video: Boolean = false,
-        val maxAchievable4kFps: Double = 0.0,
+        val videoLimits: Map<String, VideoLimits> = emptyMap(),
         val supportsXheAacCodec: Boolean = false,
         val supportsIamfCodec: Boolean = false,
     )
@@ -157,6 +153,53 @@ object DeviceMediaCapabilities {
         hasNonAliasHwDvDecoder: Boolean,
     ): Boolean = displayReportsDv && hasNonAliasHwDvDecoder
 
+    private val TEN_BIT_PROFILES: Map<String, Pair<String, Set<Int>>> = mapOf(
+        MimeTypes.VIDEO_H264 to ("h264" to setOf(MediaCodecInfo.CodecProfileLevel.AVCProfileHigh10)),
+        MimeTypes.VIDEO_H265 to (
+            "hevc" to setOf(
+                MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+                MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10,
+                MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus,
+            )
+            ),
+        MimeTypes.VIDEO_VP9 to (
+            "vp9" to setOf(
+                MediaCodecInfo.CodecProfileLevel.VP9Profile2,
+                MediaCodecInfo.CodecProfileLevel.VP9Profile2HDR,
+                MediaCodecInfo.CodecProfileLevel.VP9Profile2HDR10Plus,
+                MediaCodecInfo.CodecProfileLevel.VP9Profile3,
+                MediaCodecInfo.CodecProfileLevel.VP9Profile3HDR,
+                MediaCodecInfo.CodecProfileLevel.VP9Profile3HDR10Plus,
+            )
+            ),
+        MimeTypes.VIDEO_AV1 to (
+            "av1" to setOf(
+                MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10,
+                MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10,
+                MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10Plus,
+            )
+            ),
+    )
+
+    private val UNKNOWN_LIMITS = VideoLimits(Int.MAX_VALUE, Int.MAX_VALUE, Int.MAX_VALUE)
+
+    private fun decoderLimits(info: MediaCodecInfo, type: String, tenBitProfiles: Set<Int>): VideoLimits = runCatching {
+        val caps = info.getCapabilitiesForType(type)
+        videoLimits(
+            maxWidth = caps.videoCapabilities?.supportedWidths?.upper,
+            maxHeight = caps.videoCapabilities?.supportedHeights?.upper,
+            profiles = caps.profileLevels.map { it.profile },
+            tenBitProfiles = tenBitProfiles,
+        )
+    }.getOrDefault(UNKNOWN_LIMITS)
+
+    /** A decoder that does not say what it supports is not limited. */
+    internal fun videoLimits(maxWidth: Int?, maxHeight: Int?, profiles: List<Int>, tenBitProfiles: Set<Int>) = VideoLimits(
+        maxWidth = maxWidth ?: Int.MAX_VALUE,
+        maxHeight = maxHeight ?: Int.MAX_VALUE,
+        maxBitDepth = if (profiles.isEmpty()) Int.MAX_VALUE else if (profiles.any { it in tenBitProfiles }) 10 else 8,
+    )
+
     internal fun probeStaticCodecReport(appCtx: Context): StaticCodecProbeReport {
         cachedStaticReport?.let { return it }
         synchronized(this) {
@@ -171,11 +214,7 @@ object DeviceMediaCapabilities {
             var supportsVc1Hw = false
             var hasMtkVc1Quirk = false
             var supportsHi10pHw = false
-            var supports10BitHevc = false
-            var supports10BitAv1 = false
-            var supports10BitVp9 = false
-            var supports4k60 = false
-            var max4kFps = 0.0
+            val videoLimits = HashMap<String, VideoLimits>()
             var supportsXheAac = false
             var supportsIamfCodec = false
 
@@ -184,106 +223,24 @@ object DeviceMediaCapabilities {
                 val isHw = isHardwareCodec(info)
                 for (rawType in info.supportedTypes) {
                     val type = rawType.lowercase(Locale.US)
+                    val limitedCodec = TEN_BIT_PROFILES[type]
+                    if (limitedCodec != null) {
+                        val (codec, tenBitProfiles) = limitedCodec
+                        val limits = decoderLimits(info, rawType, tenBitProfiles)
+                        // Software decoders count too, so only what no decoder can play is limited.
+                        videoLimits[codec] = videoLimits[codec]?.orBetter(limits) ?: limits
+                        if (isHw && codec == "h264" && limits.maxBitDepth == 10) supportsHi10pHw = true
+                    }
                     when {
-                        type == MimeTypes.VIDEO_H264 -> {
-                            videoCodecs.add("h264")
-                            if (isHw) {
-                                runCatching {
-                                    val caps = info.getCapabilitiesForType(rawType)
-                                    if (caps.profileLevels.any {
-                                            it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh10
-                                        }
-                                    ) {
-                                        supportsHi10pHw = true
-                                    }
-                                    val vc = caps.videoCapabilities
-                                    if (vc != null) {
-                                        if (vc.areSizeAndRateSupported(3840, 2160, 60.0)) {
-                                            supports4k60 = true
-                                        }
-                                        val rate = vc.getAchievableFrameRatesFor(3840, 2160)?.upper ?: 0.0
-                                        if (rate > max4kFps) max4kFps = rate
-                                    }
-                                }
-                            }
-                        }
+                        type == MimeTypes.VIDEO_H265 -> if (isHw || allowSwAdvancedCodecs) videoCodecs.add("hevc")
 
-                        type == MimeTypes.VIDEO_H265 -> {
-                            if (isHw || allowSwAdvancedCodecs) videoCodecs.add("hevc")
-                            if (isHw) {
-                                runCatching {
-                                    val caps = info.getCapabilitiesForType(rawType)
-                                    for (pl in caps.profileLevels) {
-                                        if (pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
-                                            pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
-                                            pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus
-                                        ) {
-                                            supports10BitHevc = true
-                                            break
-                                        }
-                                    }
-                                    val vc = caps.videoCapabilities
-                                    if (vc != null) {
-                                        if (vc.areSizeAndRateSupported(3840, 2160, 60.0)) {
-                                            supports4k60 = true
-                                        }
-                                        val rate = vc.getAchievableFrameRatesFor(3840, 2160)?.upper ?: 0.0
-                                        if (rate > max4kFps) max4kFps = rate
-                                    }
-                                }
-                            }
-                        }
-
-                        type == MimeTypes.VIDEO_VP9 -> {
-                            if (isHw || tier != DeviceMemoryTier.LOW) videoCodecs.add("vp9")
-                            if (isHw) {
-                                runCatching {
-                                    val caps = info.getCapabilitiesForType(rawType)
-                                    for (pl in caps.profileLevels) {
-                                        if (pl.profile == MediaCodecInfo.CodecProfileLevel.VP9Profile2 ||
-                                            pl.profile == MediaCodecInfo.CodecProfileLevel.VP9Profile2HDR ||
-                                            pl.profile == MediaCodecInfo.CodecProfileLevel.VP9Profile2HDR10Plus ||
-                                            pl.profile == MediaCodecInfo.CodecProfileLevel.VP9Profile3 ||
-                                            pl.profile == MediaCodecInfo.CodecProfileLevel.VP9Profile3HDR ||
-                                            pl.profile == MediaCodecInfo.CodecProfileLevel.VP9Profile3HDR10Plus
-                                        ) {
-                                            supports10BitVp9 = true
-                                            break
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        type == MimeTypes.VIDEO_VP9 -> if (isHw || tier != DeviceMemoryTier.LOW) videoCodecs.add("vp9")
 
                         type == MimeTypes.VIDEO_VP8 -> {
                             if (isHw || tier != DeviceMemoryTier.LOW) videoCodecs.add("vp8")
                         }
 
-                        type == MimeTypes.VIDEO_AV1 -> {
-                            if (isHw) {
-                                videoCodecs.add("av1")
-                                runCatching {
-                                    val caps = info.getCapabilitiesForType(rawType)
-                                    for (pl in caps.profileLevels) {
-                                        if (pl.profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10 ||
-                                            pl.profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10 ||
-                                            pl.profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10Plus
-                                        ) {
-                                            supports10BitAv1 = true
-                                            break
-                                        }
-                                    }
-                                    val vc = caps.videoCapabilities
-                                    if (vc != null) {
-                                        if (vc.areSizeAndRateSupported(3840, 2160, 60.0)) {
-                                            supports4k60 = true
-                                        }
-                                        val rate = vc.getAchievableFrameRatesFor(3840, 2160)?.upper ?: 0.0
-                                        if (rate > max4kFps) max4kFps = rate
-                                    }
-                                }
-                            }
-                        }
+                        type == MimeTypes.VIDEO_AV1 -> if (isHw) videoCodecs.add("av1")
 
                         type == MimeTypes.VIDEO_MPEG2 -> {
                             if (isHw) videoCodecs.add("mpeg2video")
@@ -354,11 +311,7 @@ object DeviceMediaCapabilities {
                 supportsVc1Hardware = supportsVc1Hw,
                 hasMediaTekVc1Quirk = hasMtkVc1Quirk,
                 supportsH264Hi10pHardware = supportsHi10pHw,
-                supports10BitHdrHevc = supports10BitHevc,
-                supports10BitHdrAv1 = supports10BitAv1,
-                supports10BitHdrVp9 = supports10BitVp9,
-                supports4k60Video = supports4k60,
-                maxAchievable4kFps = max4kFps,
+                videoLimits = videoLimits,
                 supportsXheAacCodec = supportsXheAac,
                 supportsIamfCodec = supportsIamfCodec,
             )
@@ -468,6 +421,7 @@ object DeviceMediaCapabilities {
             supportsVc1Hardware = report.supportsVc1Hardware,
             supportsDvProfile10 = report.supportsDvProfile10,
             bluetoothAudioActive = btActive,
+            videoLimits = report.videoLimits,
         )
     }
 

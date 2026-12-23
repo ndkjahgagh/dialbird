@@ -136,15 +136,15 @@ class V343BackupLocalPlaylistTest {
             enabled = true,
         )
         val secrets = InMemorySecretStore().apply { setSecrets(source.id, SourceSecrets(playlistUrl = playlistUrl)) }
-        return ConfigBackupCodec.exportEncryptedJson(
+        return ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(
             sources = listOf(source),
             secretProvider = secrets,
             favoriteIds = emptyList(),
             groupPrefs = emptyList(),
             myTeams = emptyList(),
             settings = BackupPlaybackSettings(),
-            passphrase = passphrase,
-        )
+            includeCredentials = true,
+        ), passphrase)
     }
 
     private fun withStore(

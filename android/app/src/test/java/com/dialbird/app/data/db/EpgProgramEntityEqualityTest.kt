@@ -61,8 +61,8 @@ class EpgProgramEntityEqualityTest {
 
         val variants = listOf(
             "id" to rawBase.copy(id = 11L).withDisplayOffsetSeconds(120L),
-            "sourceId" to base.copyPreservingDisplayOffset(sourceId = "s2"),
-            "tvgIdLower" to base.copyPreservingDisplayOffset(tvgIdLower = "abc.us"),
+            "sourceId" to rawBase.copy(sourceId = "s2").withDisplayOffsetSeconds(120L),
+            "tvgIdLower" to rawBase.copy(tvgIdLower = "abc.us").withDisplayOffsetSeconds(120L),
             "startEpochSec" to rawBase.copy(startEpochSec = rawBase.startEpochSec + 1L).withDisplayOffsetSeconds(120L),
             "endEpochSec" to rawBase.copy(endEpochSec = rawBase.endEpochSec + 1L).withDisplayOffsetSeconds(120L),
             "title" to rawBase.copy(title = "Other").withDisplayOffsetSeconds(120L),
@@ -74,7 +74,7 @@ class EpgProgramEntityEqualityTest {
             "iconUrl" to rawBase.copy(iconUrl = "https://cdn.example.com/2.png").withDisplayOffsetSeconds(120L),
             "normBlob" to rawBase.copy(normBlob = "other").withDisplayOffsetSeconds(120L),
             "isSpecificMatchup" to rawBase.copy(isSpecificMatchup = true).withDisplayOffsetSeconds(120L),
-            "feedKey" to base.copyPreservingDisplayOffset(feedKey = 99L),
+            "feedKey" to rawBase.copy(feedKey = 99L).withDisplayOffsetSeconds(120L),
             "catchupId" to rawBase.copy(catchupId = "cu-2").withDisplayOffsetSeconds(120L),
             "contentRating" to rawBase.copy(contentRating = "TV-MA").withDisplayOffsetSeconds(120L),
             "isPreviouslyShown" to rawBase.copy(isPreviouslyShown = true).withDisplayOffsetSeconds(120L),
@@ -86,10 +86,7 @@ class EpgProgramEntityEqualityTest {
             assertNotEquals("Expected equals() to detect mutation of $fieldName", base, mutated)
         }
 
-        // copyPreservingDisplayOffset retains hidden displayOffsetSeconds, while standard .copy() resets it to 0.
-        val preserved = base.copyPreservingDisplayOffset(sourceId = "s1")
-        assertEquals(base, preserved)
-        assertEquals(base.providerStartEpochSec(), preserved.providerStartEpochSec())
+        // Standard .copy() resets the hidden displayOffsetSeconds to 0.
         val plainCopy = base.copy(sourceId = "s1")
         assertNotEquals("Standard data-class copy resets displayOffsetSeconds so equals() must detect drift", base, plainCopy)
 

@@ -70,8 +70,8 @@ class ProviderIntegrityTest {
     @Test fun nearLimitEncryptedExportSurvivesBase64Expansion() {
         val password = "fixture-passphrase"
         val ids = List(9000) { "ch_$it" + "x".repeat(178) }
-        val text = ConfigBackupCodec.exportEncryptedJson(emptyList(), InMemorySecretStore(), ids, emptyList(),
-            myTeams = emptyList(), settings = BackupPlaybackSettings(), passphrase = password)
+        val text = ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(emptyList(), InMemorySecretStore(), ids, emptyList(),
+            myTeams = emptyList(), settings = BackupPlaybackSettings(), includeCredentials = true), password)
         assertTrue(text.contains("\"envelopeVersion\":8"))
         assertEquals(ids, ConfigBackupCodec.decodeJson(text, password).favoriteChannelIds)
     }

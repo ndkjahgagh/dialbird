@@ -5,6 +5,7 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.PreferencesStore
+import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.jellyfin.JellyfinClient
@@ -47,6 +48,7 @@ internal class JellyfinControllerContext(
     val ioDispatcher: CoroutineDispatcher,
     val mainImmediate: CoroutineDispatcher,
     val prefs: PreferencesStore?,
+    val dbProvider: (() -> DialbirdDatabase)? = null,
     val serverDiscovery: suspend () -> List<JellyfinDiscoveredServer> = { JellyfinClient.discoverServersAsync() },
 ) {
     val clientLock = SynchronizedObject()
@@ -62,6 +64,13 @@ internal class JellyfinControllerContext(
     val jellyfinReportMutex = Mutex()
     val stoppedJellyfinSessions = LinkedHashSet<String>()
     private val retiredSessions = LinkedHashSet<String>()
+
+    /** Call under [jellyfinReportMutex]. False when the session was already stopped. */
+    fun markSessionStopped(playSessionId: String): Boolean {
+        if (!stoppedJellyfinSessions.add(playSessionId)) return false
+        if (stoppedJellyfinSessions.size > 32) stoppedJellyfinSessions.remove(stoppedJellyfinSessions.first())
+        return true
+    }
 
     /** A session opened by a user who is being replaced. Its late reports must not be sent as the next user. */
     fun setSessionRetired(playSessionId: String, retired: Boolean) {

@@ -335,6 +335,15 @@ data class TextCue(
     val size: Float? = null,
 )
 
+data class VideoLimits(val maxWidth: Int, val maxHeight: Int, val maxBitDepth: Int) {
+    /** What at least one of two decoders can handle. */
+    fun orBetter(other: VideoLimits) = VideoLimits(
+        maxOf(maxWidth, other.maxWidth),
+        maxOf(maxHeight, other.maxHeight),
+        maxOf(maxBitDepth, other.maxBitDepth),
+    )
+}
+
 data class DeviceCapabilitySnapshot(
     val videoCodecs: Set<String>,
     val supportsDolbyVisionDisplay: Boolean,
@@ -345,6 +354,8 @@ data class DeviceCapabilitySnapshot(
     val supportsVc1Hardware: Boolean = false,
     val supportsDvProfile10: Boolean = false,
     val bluetoothAudioActive: Boolean = false,
+    /** Limits by codec name. A codec that is missing has no known limit. */
+    val videoLimits: Map<String, VideoLimits> = emptyMap(),
 ) {
     fun directPlayVideoCodecs(): List<String> {
         val ordered = listOf("h264", "hevc", "vp9", "vp8", "av1", "mpeg2video", "vvc", "vc1")
