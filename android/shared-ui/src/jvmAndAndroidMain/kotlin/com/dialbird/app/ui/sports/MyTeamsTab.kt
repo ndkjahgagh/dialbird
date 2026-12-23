@@ -349,7 +349,7 @@ internal fun MyTeamsTab(
                                     val g = sanitizedGame
                                     val allOffline = g.feeds.isNotEmpty() && g.feeds.all { it.channelId in state.unhealthyChannelIds }
                                     val actionKind = GameScorecardPolicy.resolvePrimaryActionKind(g, g.feeds.getOrNull(bestIdx), allOffline)
-                                    // UI-P1-18: Unify card click behavior with Event Guide (open BroadcastPickerDialog when feeds.size > 1).
+                                    // Matches the Event Guide: several feeds open the broadcast picker.
                                     when {
                                         actionKind == PrimaryActionKind.WATCH_REPLAY && !replaysLocked -> viewModel.openGameReplayIfAvailable(g, teamKey)
                                         g.feeds.size > 1 -> broadcastPickerGame = g
