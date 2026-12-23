@@ -46,11 +46,11 @@ class BackupExportLimitsTest {
         val plain = assertFailsWith<BackupValidationException> { export(oversized) }
         assertEquals(BackupValidationError.TOO_LARGE, plain.code)
         val encrypted = assertFailsWith<BackupValidationException> {
-            ConfigBackupCodec.exportEncryptedJson(
+            ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(
                 sources = oversized, secretProvider = InMemorySecretStore(), favoriteIds = emptyList(),
                 groupPrefs = emptyList(), myTeams = emptyList(), settings = BackupPlaybackSettings(),
-                passphrase = "synthetic-only",
-            )
+                includeCredentials = true,
+            ), "synthetic-only")
         }
         assertEquals(BackupValidationError.TOO_LARGE, encrypted.code)
     }

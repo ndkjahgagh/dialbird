@@ -447,7 +447,7 @@ class Astra62AuditRegressionTest {
         assertFalse("\n  " in sanitized)
 
         // Encrypted export preserves Extra EPG URL + strictHttpsCredentials
-        val enc = ConfigBackupCodec.exportEncryptedJson(
+        val enc = ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(
             sources = emptyList(),
             secretProvider = store,
             favoriteIds = emptyList(),
@@ -455,9 +455,9 @@ class Astra62AuditRegressionTest {
             channelPrefs = listOf(defaultPref, customPref),
             myTeams = emptyList(),
             settings = BackupPlaybackSettings(strictHttpsCredentials = true),
-            passphrase = "café测试1234!",
+            includeCredentials = true,
             extraEpgSources = listOf(extra),
-        )
+        ), "café测试1234!")
         val decoded = ConfigBackupCodec.decodeJson(enc, passphrase = "café测试1234!", allowPlaintextCredentials = false)
         assertEquals("https://guide.example.com/xmltv?token=superSecretToken123", decoded.extraEpgSources.single().epgUrl)
         assertEquals(true, decoded.settings.strictHttpsCredentials)

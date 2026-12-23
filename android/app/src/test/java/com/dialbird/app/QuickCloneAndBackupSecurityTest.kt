@@ -73,31 +73,31 @@ class QuickCloneAndBackupSecurityTest {
 
         // Passphrase < 8 chars rejected
         try {
-            ConfigBackupCodec.exportEncryptedJson(
+            ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(
                 sources = listOf(source),
                 secretProvider = secrets,
                 favoriteIds = listOf("ch_1"),
                 groupPrefs = emptyList(),
                 myTeams = emptyList(),
                 settings = BackupPlaybackSettings(),
-                passphrase = "short",
+                includeCredentials = true,
                 smbDvrConfig = smb,
-            )
+            ), "short")
             fail("Expected short passphrase to be rejected")
         } catch (_: IllegalArgumentException) {
             // expected
         }
 
-        val encrypted = ConfigBackupCodec.exportEncryptedJson(
+        val encrypted = ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(
             sources = listOf(source),
             secretProvider = secrets,
             favoriteIds = listOf("ch_1"),
             groupPrefs = emptyList(),
             myTeams = emptyList(),
             settings = BackupPlaybackSettings(),
-            passphrase = "correct-horse-battery",
+            includeCredentials = true,
             smbDvrConfig = smb,
-        )
+        ), "correct-horse-battery")
         assertTrue(ConfigBackupCodec.isEncryptedEnvelope(encrypted))
         assertFalse(ConfigBackupCodec.containsSensitiveSecrets(encrypted))
         assertFalse(encrypted.contains("superSecretXtreamPassword!"))

@@ -310,80 +310,46 @@ internal class BackupRestoreService(
         val extensions = BackupExtensions.read(store.secretStore.readBackupExtensions())
         val scoreAlertsEnabledForBackup = st.scoreAlertsEnabled
         val scoreAlertsSpoilerSafeForBackup = st.scoreAlertsSpoilerSafe
-        return if (includeCredentials && !passphrase.isNullOrBlank()) {
-            ConfigBackupCodec.exportEncryptedJson(
-                sources = store.db.playlistSourceDao().getAll(),
-                secretProvider = store.secretStore,
-                favoriteIds = store.db.favoriteDao().getAllIds(),
-                groupPrefs = store.db.groupPrefDao().getAll(),
-                channelPrefs = store.db.channelPrefDao().getAll(),
-                myTeams = store.db.myTeamDao().getAll(),
-                settings = settingsPayload,
-                passphrase = passphrase,
-                multiViewPresets = store.db.multiViewPresetDao().getAll(),
-                extraEpgSources = store.db.extraEpgSourceDao().getAll(),
-                autoDvrRules = store.db.autoDvrRuleDao().getAll(),
-                smbDvrConfig = store.smbSecretStoreInternal.getSmbDvrConfig(),
-                jellyfinConfig = store.jellyfinSecretStore.getJellyfinConfig(),
-                sourceCatchupOffsets = st.sourceCatchupOffsets,
-                sourceFilters = store.sync.readSourceFilters(),
-                profileFavorites = allProfileFavorites,
-                profiles = allProfiles,
-                plexConfig = plexConfigForBackup,
-                tmdbConfig = tmdbConfigForBackup,
-                userSyncConfig = userSyncConfigForBackup,
-                uxSettings = uxSettingsForBackup,
-                vodWatchlist = vodWatchlistForBackup,
-                followedProgrammes = followedForBackup,
-                parentalContentLimits = parentalLimitsForBackup,
-                channelGroupings = channelGroupingsForBackup,
-                guideSearches = guideSearchesForBackup,
-                scoreAlertsEnabled = scoreAlertsEnabledForBackup,
-                scoreAlertsSpoilerSafe = scoreAlertsSpoilerSafeForBackup,
-                favoriteFolders = extensions.favoriteFolders,
-                vodCollections = extensions.vodCollections,
-                networkRelay = extensions.networkRelay,
-            )
-        } else {
-            if (includeCredentials) {
-                check(allowPlaintextForPinnedLanClone) {
-                    store.str(VmStringKey.SETTINGS_BACKUP_PASSPHRASE_REQUIRED, ConfigBackupCodec.MIN_PASSPHRASE_LENGTH)
-                }
+        val encryptWith = passphrase?.takeIf { includeCredentials && it.isNotBlank() }
+        if (includeCredentials && encryptWith == null) {
+            check(allowPlaintextForPinnedLanClone) {
+                store.str(VmStringKey.SETTINGS_BACKUP_PASSPHRASE_REQUIRED, ConfigBackupCodec.MIN_PASSPHRASE_LENGTH)
             }
-            ConfigBackupCodec.exportJson(
-                sources = store.db.playlistSourceDao().getAll(),
-                secretProvider = store.secretStore,
-                favoriteIds = store.db.favoriteDao().getAllIds(),
-                groupPrefs = store.db.groupPrefDao().getAll(),
-                channelPrefs = store.db.channelPrefDao().getAll(),
-                myTeams = store.db.myTeamDao().getAll(),
-                settings = settingsPayload,
-                includeCredentials = includeCredentials,
-                multiViewPresets = store.db.multiViewPresetDao().getAll(),
-                extraEpgSources = store.db.extraEpgSourceDao().getAll(),
-                autoDvrRules = store.db.autoDvrRuleDao().getAll(),
-                smbDvrConfig = store.smbSecretStoreInternal.getSmbDvrConfig(),
-                jellyfinConfig = store.jellyfinSecretStore.getJellyfinConfig(),
-                sourceCatchupOffsets = st.sourceCatchupOffsets,
-                sourceFilters = store.sync.readSourceFilters(),
-                profileFavorites = allProfileFavorites,
-                profiles = allProfiles,
-                plexConfig = plexConfigForBackup,
-                tmdbConfig = tmdbConfigForBackup,
-                userSyncConfig = userSyncConfigForBackup,
-                uxSettings = uxSettingsForBackup,
-                vodWatchlist = vodWatchlistForBackup,
-                followedProgrammes = followedForBackup,
-                parentalContentLimits = parentalLimitsForBackup,
-                channelGroupings = channelGroupingsForBackup,
-                guideSearches = guideSearchesForBackup,
-                scoreAlertsEnabled = scoreAlertsEnabledForBackup,
-                scoreAlertsSpoilerSafe = scoreAlertsSpoilerSafeForBackup,
-                favoriteFolders = extensions.favoriteFolders,
-                vodCollections = extensions.vodCollections,
-                networkRelay = extensions.networkRelay,
-            )
         }
+        val plain = ConfigBackupCodec.exportJson(
+            sources = store.db.playlistSourceDao().getAll(),
+            secretProvider = store.secretStore,
+            favoriteIds = store.db.favoriteDao().getAllIds(),
+            groupPrefs = store.db.groupPrefDao().getAll(),
+            channelPrefs = store.db.channelPrefDao().getAll(),
+            myTeams = store.db.myTeamDao().getAll(),
+            settings = settingsPayload,
+            includeCredentials = includeCredentials,
+            multiViewPresets = store.db.multiViewPresetDao().getAll(),
+            extraEpgSources = store.db.extraEpgSourceDao().getAll(),
+            autoDvrRules = store.db.autoDvrRuleDao().getAll(),
+            smbDvrConfig = store.smbSecretStoreInternal.getSmbDvrConfig(),
+            jellyfinConfig = store.jellyfinSecretStore.getJellyfinConfig(),
+            sourceCatchupOffsets = st.sourceCatchupOffsets,
+            sourceFilters = store.sync.readSourceFilters(),
+            profileFavorites = allProfileFavorites,
+            profiles = allProfiles,
+            plexConfig = plexConfigForBackup,
+            tmdbConfig = tmdbConfigForBackup,
+            userSyncConfig = userSyncConfigForBackup,
+            uxSettings = uxSettingsForBackup,
+            vodWatchlist = vodWatchlistForBackup,
+            followedProgrammes = followedForBackup,
+            parentalContentLimits = parentalLimitsForBackup,
+            channelGroupings = channelGroupingsForBackup,
+            guideSearches = guideSearchesForBackup,
+            scoreAlertsEnabled = scoreAlertsEnabledForBackup,
+            scoreAlertsSpoilerSafe = scoreAlertsSpoilerSafeForBackup,
+            favoriteFolders = extensions.favoriteFolders,
+            vodCollections = extensions.vodCollections,
+            networkRelay = extensions.networkRelay,
+        )
+        return if (encryptWith == null) plain else ConfigBackupCodec.encryptExport(plain, encryptWith)
     }
 
     private fun failBackupValidation(msg: String, cause: Throwable? = null): Nothing {

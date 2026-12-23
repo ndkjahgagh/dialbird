@@ -18,15 +18,15 @@ import kotlin.test.assertFalse
 class BackupCatalogMergeTest {
     @Test
     fun externalMetadataSurvivesTheStoreAndRedactsBothRelayUrls() = runIsolatedStoreTest { store, _, _, _, _, _ ->
-        val incoming = ConfigBackupCodec.exportEncryptedJson(
+        val incoming = ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(
             sources = emptyList(), secretProvider = InMemorySecretStore(), favoriteIds = emptyList(), groupPrefs = emptyList(),
-            myTeams = emptyList(), settings = BackupPlaybackSettings(use24HourTime = true), passphrase = "test-only",
+            myTeams = emptyList(), settings = BackupPlaybackSettings(use24HourTime = true), includeCredentials = true,
             favoriteFolders = mapOf("default" to listOf(com.dialbird.app.data.config.FavoriteChannelFolder("f", "Local", listOf("a")))),
             vodCollections = mapOf("default" to listOf(com.dialbird.app.data.config.VodCollection("c", "Weekend", listOf("plex:1")))),
             networkRelay = com.dialbird.app.data.config.BackupNetworkRelaySettings(
                 "https://test:private1@proxy.invalid", "http://relay.invalid:4022?token=private2",
             ),
-        )
+        ), "test-only")
         store.importBackupJson(incoming, passphrase = "test-only")
         val secured = ConfigBackupCodec.decodeJson(store.exportBackupJson(true, "test-only"), "test-only")
         assertEquals(ConfigBackupCodec.decodeJson(incoming, "test-only").networkRelay, secured.networkRelay)
@@ -115,10 +115,10 @@ class BackupCatalogMergeTest {
         val peer = InMemorySecretStore()
         val providers = indices.map { source(it).copy(name = "Updated $it") }
         providers.forEach { peer.setSecrets(it.id, SourceSecrets(playlistUrl = "https://example.com/${it.id}.m3u")) }
-        return ConfigBackupCodec.exportEncryptedJson(
+        return ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(
             sources = providers, secretProvider = peer, favoriteIds = emptyList(), groupPrefs = emptyList(),
-            myTeams = emptyList(), settings = BackupPlaybackSettings(use24HourTime = true), passphrase = "test-only",
-        )
+            myTeams = emptyList(), settings = BackupPlaybackSettings(use24HourTime = true), includeCredentials = true,
+        ), "test-only")
     }
 
     @Test

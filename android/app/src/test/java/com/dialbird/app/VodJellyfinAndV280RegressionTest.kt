@@ -268,16 +268,16 @@ class VodJellyfinAndV280RegressionTest {
         assertEquals(4_000_000, sanitizedDecoded.settings.jellyfinMaxStreamingBitrateBps)
 
         // 2. Encrypted export preserves full Jellyfin session
-        val encryptedJson = ConfigBackupCodec.exportEncryptedJson(
+        val encryptedJson = ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(
             sources = emptyList(),
             secretProvider = secrets,
             favoriteIds = emptyList(),
             groupPrefs = emptyList(),
             myTeams = emptyList(),
             settings = settings,
-            passphrase = "strong-passphrase-123",
+            includeCredentials = true,
             jellyfinConfig = jfCfg,
-        )
+        ), "strong-passphrase-123")
         val encDecoded = ConfigBackupCodec.decodeJson(encryptedJson, passphrase = "strong-passphrase-123", allowPlaintextCredentials = false)
         assertTrue(encDecoded.settings.jellyfinEnabled)
         assertEquals("https://jf.example.com", encDecoded.settings.jellyfinServerUrl)

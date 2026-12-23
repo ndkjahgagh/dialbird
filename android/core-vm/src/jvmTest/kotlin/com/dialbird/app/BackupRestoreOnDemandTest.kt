@@ -57,11 +57,11 @@ class BackupRestoreOnDemandTest {
 
             val peer = InMemorySecretStore().apply { setSecrets("s1", account("new.example.com")) }
             store.importBackupJson(
-                ConfigBackupCodec.exportEncryptedJson(
+                ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(
                     sources = listOf(source), secretProvider = peer, favoriteIds = emptyList(), groupPrefs = emptyList(),
                     myTeams = emptyList(), settings = BackupPlaybackSettings(enabledModules = modules, iptvVodEnabled = true),
-                    passphrase = "test-only",
-                ),
+                    includeCredentials = true,
+                ), "test-only"),
                 passphrase = "test-only",
             )
             assertEquals("https://new.example.com", secrets.getSecrets("s1").xtreamBaseUrl)

@@ -261,14 +261,14 @@ class Wave3BRemediationTest {
             store.mutableUiState.update { it.copy(singlePlayer = it.singlePlayer.copy(isSinglePlayerOpen = true)) }
             store.jellyfin.recordSessionStartPosition("sess-h09-restore", 120_000L)
 
-            val backupJson = ConfigBackupCodec.exportEncryptedJson(
+            val backupJson = ConfigBackupCodec.encryptExport(ConfigBackupCodec.exportJson(
                 sources = emptyList(),
                 secretProvider = InMemorySecretStore(),
                 favoriteIds = emptyList(),
                 groupPrefs = emptyList(),
                 myTeams = emptyList(),
                 settings = BackupPlaybackSettings(),
-                passphrase = "test-only",
+                includeCredentials = true,
                 jellyfinConfig = JellyfinConfig(
                     enabled = true,
                     serverUrl = "http://192.168.1.21:8096",
@@ -278,7 +278,7 @@ class Wave3BRemediationTest {
                     accessToken = "tok-new",
                     deviceId = "dev-2",
                 ),
-            )
+            ), "test-only")
             store.importBackupJson(backupJson, passphrase = "test-only")
             withTimeout(5_000L) {
                 while (stopBodies.isEmpty()) delay(15L)
