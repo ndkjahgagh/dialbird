@@ -105,6 +105,37 @@ class CrossOsDvrSchedulerTest {
     }
 
     @Test
+    fun linuxTimerThatCannotStartIsDisabledBeforeItsFilesAreRemoved() {
+        val tempDir = Files.createTempDirectory("dialbird-linux-rollback-").toFile()
+        try {
+            val unitDir = File(tempDir, "units")
+            val agent = File(tempDir, "dialbird-dvr-agent").apply { writeText("stub") }
+            var timerPresentAtDisable: Boolean? = null
+            val scheduler = LinuxSystemdScheduler(
+                paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories(),
+                unitDirOverride = unitDir,
+                agentExeOverride = agent,
+                commandRunner = { cmd ->
+                    when {
+                        "enable" in cmd -> Result.failure(IllegalStateException("enabled but not started"))
+                        "disable" in cmd -> {
+                            timerPresentAtDisable = File(unitDir, cmd.last()).isFile
+                            Result.success("")
+                        }
+                        else -> Result.success("")
+                    }
+                },
+            )
+            val res = scheduler.scheduleRecordingTask("rec_linux-43", System.currentTimeMillis() + 300_000L)
+            assertTrue(res.isFailure)
+            assertEquals(true, timerPresentAtDisable)
+            assertEquals(emptyList<String>(), unitDir.list().orEmpty().toList())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun linuxSystemdSchedulerRejectsInjectionInIdsUnitsAndControlChars() {
         val tempDir = Files.createTempDirectory("dialbird-linux-sec-").toFile()
         try {

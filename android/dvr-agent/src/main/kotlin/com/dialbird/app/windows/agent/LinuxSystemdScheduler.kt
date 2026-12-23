@@ -245,6 +245,10 @@ class LinuxSystemdScheduler(
             runSystemctl("systemctl", "--user", "enable", "--now", "--no-block", "$taskName.timer").getOrThrow()
             taskName
         }.onFailure {
+            // `enable --now` can link the timer and then fail to start it; the link must not outlive its file.
+            if (prevTimerBytes == null) {
+                runCatching { runSystemctl("systemctl", "--user", "disable", "$taskName.timer") }
+            }
             if (prevServiceBytes != null) {
                 runCatching { DesktopSchedulerProcessRunner.writeBytesAtomic(dir, serviceFile, serviceFile.name, prevServiceBytes) }
             } else {
