@@ -8,6 +8,8 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.ts.TsExtractor
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.recording.SavedRecordingDataSourceFactory
@@ -108,7 +110,10 @@ internal fun IptvPlayerPool.ext_createSavedRecordingPlayer(
         .setConstantBitrateSeekingAlwaysEnabled(true)
         .setSubtitleParserFactory(pgsMergeFactory)
         .setTsExtractorFlags(DEFAULT_TS_PAYLOAD_FLAGS)
-    val baseMediaSourceFactory: MediaSource.Factory = DefaultMediaSourceFactory(routingFactory, extractors)
+    val wholeFrameExtractors = ExtractorsFactory {
+        extractors.createExtractors().map { if (it is TsExtractor) WholeFrameTsExtractor(it) else it }.toTypedArray()
+    }
+    val baseMediaSourceFactory: MediaSource.Factory = DefaultMediaSourceFactory(routingFactory, wholeFrameExtractors)
         .setSubtitleParserFactory(pgsMergeFactory)
     val doviStrategy = doviTransformStrategyFor(config.doviProfile7Mode)
     val mediaSourceFactory: MediaSource.Factory = if (doviStrategy != null) {

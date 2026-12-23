@@ -35,6 +35,7 @@ The local database moves to Room schema `v19`. Existing data is kept, but 3.6.6 
 
 ### Fixed
 
+- Android could freeze the picture after a fraction of a second while the sound continued, in full-screen live TV, HLS streams and recordings on some decoders. Each video frame now reaches the decoder in one piece.
 - A film or episode cut off by a lost connection keeps its position instead of being marked as watched, also while casting.
 - Retry limits are reset only after 8 seconds of steady playback, so a failing stream no longer reopens endlessly.
 - A picture that freezes while sound continues is noticed again after an earlier recovery on desktop, and is detected on Apple devices.

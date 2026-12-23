@@ -1,12 +1,19 @@
 package com.dialbird.app.player
 
+import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.DataReader
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.ParsableByteArray
+import androidx.media3.common.util.TimestampAdjuster
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.container.NalUnitUtil
+import androidx.media3.exoplayer.analytics.PlayerId
+import androidx.media3.exoplayer.hls.HlsExtractorFactory
+import androidx.media3.exoplayer.hls.HlsMediaChunkExtractor
+import androidx.media3.extractor.ExtractorInput
 import androidx.media3.extractor.ExtractorOutput
 import androidx.media3.extractor.ForwardingExtractor
 import androidx.media3.extractor.ForwardingExtractorOutput
@@ -15,29 +22,65 @@ import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.ts.TsExtractor
 
 @OptIn(UnstableApi::class)
-internal class MultiViewTsExtractor(ts: TsExtractor) : ForwardingExtractor(ts) {
+private class WholeFrameOutput(private val output: ExtractorOutput) : ForwardingExtractorOutput(output) {
     private val video = mutableMapOf<Int, AvcAccessUnitOutput>()
 
-    override fun init(output: ExtractorOutput) {
-        video.clear()
-        super.init(object : ForwardingExtractorOutput(output) {
-            override fun track(id: Int, type: Int): TrackOutput {
-                if (type != C.TRACK_TYPE_VIDEO) return super.track(id, type)
-                return video.getOrPut(id) { AvcAccessUnitOutput(output.track(id, type)) }
-            }
-        })
+    override fun track(id: Int, type: Int): TrackOutput {
+        if (type != C.TRACK_TYPE_VIDEO) return super.track(id, type)
+        return video.getOrPut(id) { AvcAccessUnitOutput(output.track(id, type)) }
     }
 
+    fun reset() = video.values.forEach { it.reset() }
+}
+
+@OptIn(UnstableApi::class)
+internal class WholeFrameTsExtractor(ts: TsExtractor) : ForwardingExtractor(ts) {
+    private var frames: WholeFrameOutput? = null
+
+    override fun init(output: ExtractorOutput) = super.init(WholeFrameOutput(output).also { frames = it })
+
     override fun seek(position: Long, timeUs: Long) {
-        video.values.forEach { it.reset() }
+        frames?.reset()
         super.seek(position, timeUs)
     }
 }
 
+@OptIn(UnstableApi::class)
+internal class WholeFrameHlsExtractorFactory(private val base: HlsExtractorFactory) : HlsExtractorFactory by base {
+    override fun createExtractor(
+        uri: Uri,
+        format: Format,
+        muxedCaptionFormats: List<Format>?,
+        timestampAdjuster: TimestampAdjuster,
+        responseHeaders: Map<String, List<String>>,
+        sniffingExtractorInput: ExtractorInput,
+        playerId: PlayerId,
+    ): HlsMediaChunkExtractor = WholeFrameChunkExtractor(
+        base.createExtractor(
+            uri, format, muxedCaptionFormats, timestampAdjuster, responseHeaders, sniffingExtractorInput, playerId,
+        ),
+    )
+}
+
+@OptIn(UnstableApi::class)
+private class WholeFrameChunkExtractor(private val base: HlsMediaChunkExtractor) : HlsMediaChunkExtractor by base {
+    private var frames: WholeFrameOutput? = null
+
+    override fun init(extractorOutput: ExtractorOutput) =
+        base.init(WholeFrameOutput(extractorOutput).also { frames = it })
+
+    override fun onTruncatedSegmentParsed() {
+        frames?.reset()
+        base.onTruncatedSegmentParsed()
+    }
+
+    override fun recreate(): HlsMediaChunkExtractor = WholeFrameChunkExtractor(base.recreate())
+}
+
 /**
  * Media3's AVC reader with access-unit detection can mark both leading non-picture
- * NAL units and the first slice as sample boundaries. Extra decoder inputs can saturate
- * a grid. Keep detection for feeds without AUDs. Join only proven header ranges to
+ * NAL units and the first slice as sample boundaries. The extra decoder inputs can saturate
+ * a grid and stop some decoders. Keep detection for feeds without AUDs. Join only proven header ranges to
  * the adjacent picture, without copying payloads or inferring boundaries from PTS.
  */
 @OptIn(UnstableApi::class)
@@ -65,6 +108,12 @@ internal class AvcAccessUnitOutput(output: TrackOutput) : ForwardingTrackOutput(
         inspect = format.sampleMimeType == MimeTypes.VIDEO_H264 && format.drmInitData == null
         if (!inspect) reset()
         super.format(format)
+    }
+
+    // MP4 samples arrive this way and are already whole.
+    override fun sampleData(input: DataReader, length: Int, allowEndOfInput: Boolean): Int {
+        inspect = false
+        return super.sampleData(input, length, allowEndOfInput)
     }
 
     // H264Reader writes elementary stream bytes through this overload.

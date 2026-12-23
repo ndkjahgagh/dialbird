@@ -700,7 +700,7 @@ internal object DialbirdMediaSourceFactory {
                         hasSeenDiscontinuityStall = slot.hlsDiscontinuityStallSeen,
                     )
                     val hlsFactory = HlsMediaSource.Factory(dsFactory)
-                        .setExtractorFactory(DefaultHlsExtractorFactory(tsPayloadFlags, true))
+                        .setExtractorFactory(WholeFrameHlsExtractorFactory(DefaultHlsExtractorFactory(tsPayloadFlags, true)))
                         .setAllowChunklessPreparation(allowChunkless)
                         .setLoadErrorHandlingPolicy(failFastHlsPolicy)
                         .setDrmSessionManagerProvider { drmSessionManager }
@@ -722,7 +722,7 @@ internal object DialbirdMediaSourceFactory {
                         hasSeenDiscontinuityStall = slot.hlsDiscontinuityStallSeen,
                     )
                     val hlsFactory = HlsMediaSource.Factory(dsFactory)
-                        .setExtractorFactory(DefaultHlsExtractorFactory(tsPayloadFlags, true))
+                        .setExtractorFactory(WholeFrameHlsExtractorFactory(DefaultHlsExtractorFactory(tsPayloadFlags, true)))
                         .setAllowChunklessPreparation(allowChunkless)
                         .setLoadErrorHandlingPolicy(failFastHlsPolicy)
                         .apply { if (urlDrmProvider != null) setDrmSessionManagerProvider(urlDrmProvider) }
@@ -763,7 +763,6 @@ internal object DialbirdMediaSourceFactory {
                     wrapHdrCompatIfNeeded(progressiveFactory, allowOnLive = true).createMediaSource(mediaItem)
                 }
                 StreamFormat.PROGRESSIVE_TS, StreamFormat.AUTO -> {
-                    val multiViewLive = slot.isMultiViewMode && isLive
                     val tsFactory = ExtractorsFactory {
                         val ts = TsExtractor(
                             TsExtractor.MODE_MULTI_PMT,
@@ -774,7 +773,7 @@ internal object DialbirdMediaSourceFactory {
                             TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES,
                         )
                         arrayOf(
-                            if (multiViewLive) MultiViewTsExtractor(ts) else ts,
+                            WholeFrameTsExtractor(ts),
                             // Extensionless Icecast and panel URLs may carry plain audio instead of TS.
                             Mp3Extractor(),
                             AdtsExtractor(),
