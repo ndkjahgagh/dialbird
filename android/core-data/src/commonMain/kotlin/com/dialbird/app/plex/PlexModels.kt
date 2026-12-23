@@ -304,6 +304,8 @@ data class PlexTranscodeDecision(
     val container: String = "",
     val videoCodec: String = "",
     val audioCodec: String = "",
+    /** The audio stream the server confirmed, or null when its answer names none. */
+    val audioStreamId: Long? = null,
     val bitrateKbps: Int = 0,
     val directPlayUrl: String? = null,
     val mdeDecisionCode: Int = 0,

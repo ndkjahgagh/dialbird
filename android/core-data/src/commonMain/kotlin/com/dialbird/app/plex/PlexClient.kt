@@ -1545,6 +1545,9 @@ class PlexClient(
                 container = media?.str("container").orEmpty().ifBlank { part?.str("container").orEmpty() },
                 videoCodec = videoStream?.str("codec").orEmpty().ifBlank { media?.str("videoCodec").orEmpty() },
                 audioCodec = audioStream?.str("codec").orEmpty().ifBlank { media?.str("audioCodec").orEmpty() },
+                audioStreamId = audioStream
+                    ?.takeIf { it.str("decision").isNotBlank() || it.bool("selected") == true }
+                    ?.long("id")?.takeIf { it > 0L },
                 bitrateKbps = media?.int("bitrate") ?: 0,
                 directPlayUrl = directPlayUrl,
                 mdeDecisionCode = mdeCode,

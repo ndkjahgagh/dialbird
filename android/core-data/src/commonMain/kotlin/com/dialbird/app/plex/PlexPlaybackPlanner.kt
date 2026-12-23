@@ -238,6 +238,20 @@ class PlexPlaybackPlanner(
             )
         }
         if (decision.generalDecisionCode >= 2000) throw IOException("Plex declined this playback request")
+        val mismatch = when {
+            !MediaCodecProfilePolicy.plexCodecAllowed(
+                decision.videoCodec,
+                MediaCodecProfilePolicy.plexDirectStreamVideoCodecs(ctx.request.deviceCapabilities),
+            ) -> "video codec ${decision.videoCodec}"
+            !MediaCodecProfilePolicy.plexCodecAllowed(
+                decision.audioCodec,
+                MediaCodecProfilePolicy.plexDirectStreamAudioCodecs(ctx.request.deviceCapabilities, ctx.request.ffmpegAudioAvailable),
+            ) -> "audio codec ${decision.audioCodec}"
+            ctx.request.audioStreamId != null && decision.audioStreamId != null &&
+                decision.audioStreamId != ctx.request.audioStreamId -> "another audio track"
+            else -> null
+        }
+        if (mismatch != null) throw PlexForceDirectStreamRejectedException(decision.videoDecision, mismatch)
         return ctx.plan.copy(
             primaryUrl = PlexClient.buildTranscodeStartUrl(ctx.request, ctx.queryToken),
             isDirectStream = true,
@@ -278,6 +292,7 @@ class PlexPlaybackPlanner(
             isTranscode = true,
             subtitlesBurnedIn = burned,
             externalSubtitles = if (burned) emptyList() else ctx.plan.externalSubtitles,
+            selectedAudioStreamId = decision.audioStreamId ?: ctx.plan.selectedAudioStreamId,
             bitrateKbps = decision.bitrateKbps.takeIf { it in 1..targetBitrateKbps } ?: targetBitrateKbps,
             container = decision.container.ifBlank { "mpegts" },
             headers = headers,

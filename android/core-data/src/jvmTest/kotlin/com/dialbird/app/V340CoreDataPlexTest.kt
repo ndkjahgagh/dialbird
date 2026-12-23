@@ -25,6 +25,7 @@ import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.LanArtworkOriginPolicy
 import com.dialbird.app.player.PlayerEngineConfig
+import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexEndpointProbeResult
 import com.dialbird.app.plex.PlexEndpointRacer
@@ -33,6 +34,7 @@ import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexMediaStream
 import com.dialbird.app.plex.PlexMediaVersion
+import com.dialbird.app.plex.PlexPlaybackPlan
 import com.dialbird.app.plex.PlexPlaybackPlanner
 import com.dialbird.app.plex.PlexTimelineResponse
 import com.dialbird.app.plex.PlexTranscodeDecision
@@ -510,6 +512,31 @@ class V340CoreDataPlexTest {
             planner.planPlayback(cfg, item, route = wanRoute, modeOverride = PlexPlaybackMode.FORCE_DIRECT_STREAM)
         }
         assertTrue(lastDecisionUrl.isNotEmpty())
+
+        // 3c. A copy the device cannot decode, or of another audio track, is refused; unnamed fields and aliases pass.
+        val granted = PlexTranscodeDecision(videoDecision = "copy", audioDecision = "copy")
+        val limited = DeviceCapabilitySnapshot(videoCodecs = setOf("h264", "hevc"), supportsDolbyVisionDisplay = false, passthroughAudioCodecs = emptySet())
+        suspend fun planGranted(decision: PlexTranscodeDecision, mode: PlexPlaybackMode): PlexPlaybackPlan {
+            nextDecision = decision
+            return planner.planPlayback(
+                cfg, item, route = smbRoute, modeOverride = mode, canDirectPlay = false,
+                selectedAudioStreamId = 2L, deviceCapabilities = limited,
+            )
+        }
+        for (wrong in listOf(granted.copy(audioStreamId = 9L), granted.copy(videoCodec = "av1"), granted.copy(audioCodec = "mp3"))) {
+            assertFailsWith<PlexForceDirectStreamRejectedException> { planGranted(wrong, PlexPlaybackMode.FORCE_DIRECT_STREAM) }
+            assertTrue(planGranted(wrong, PlexPlaybackMode.AUTO).isTranscode)
+        }
+        for (fine in listOf(granted, granted.copy(audioStreamId = 2L, videoCodec = "h265", audioCodec = "dts"))) {
+            assertTrue(planGranted(fine, PlexPlaybackMode.AUTO).isDirectStream)
+        }
+        assertEquals(9L, planGranted(granted.copy(audioStreamId = 9L), PlexPlaybackMode.CONTROLLED_TRANSCODE).selectedAudioStreamId)
+        val response = PlexClient.parseTranscodeDecisionResponse(
+            """{"MediaContainer":{"Metadata":[{"Media":[{"Part":[{"Stream":[
+                {"id":"2","streamType":2,"codec":"truehd"},{"id":"9","streamType":2,"codec":"aac","selected":true,"decision":"copy"}
+            ]}]}]}]}}""",
+        )
+        assertEquals(9L, response.audioStreamId)
 
         // 4. AUTO over WAN when media bitrate (68 Mbps) > remoteMaxBitrateKbps (20 Mbps) -> CONTROLLED_TRANSCODE
         lastDecisionUrl = ""
