@@ -2,9 +2,6 @@
 
 **Dialbird** (`com.dialbird.app`, `versionCode = 366`, `versionName = "3.6.6"`, Windows MSIX `3.6.6.0`, Apple `3.6.6` / `366`, Room schema `v18`) is built, tested, and published via **GitHub Actions & GitHub Releases** (`https://github.com/ndkjahgagh/dialbird/releases`), with local signed builds on Windows for Google Play (`.aab`/`.apk`) and Windows Desktop (`DialbirdDesktop-*.zip` / `DialbirdDesktop.msix`).
 
-- **Android Dual Engine (Zero GPL):** `Media3 ExoPlayer` (`1.11.1`) primary engine + Apache-2.0 Media3 FFmpeg audio decoder JNI (`libffmpegJNI.so`, dynamically linked against LGPL-3.0 FFmpeg `9.0.1`) + LGPL-2.1+ `libmpv` (`0.41.0`) compatibility engine + `#KODIPROP` Widevine/ClearKey DRM + `LoudnessEnhancer` `100%–200%` audio gain.
-- **Cross-Platform Parity (Unified 7 Languages: `en`, `es`, `fr`, `pt-BR`, `zh-CN`, `hi`, `ar`):** Includes EPG-less manual catch-up + diagnostics, Household Profiles & Kids Mode, Plex & Jellyfin libraries with `MediaSegments` Intro/Outro skip, Offline VOD Downloads, opt-in user-key TMDB metadata, and 100% user-owned encrypted sync over **SMB NAS or WebDAV**.
-
 ---
 
 ## 1. Local Windows Toolchain Prerequisites
@@ -62,30 +59,27 @@ powershell -ExecutionPolicy Bypass -File .\android\build-local.ps1 -Clean   # cl
 powershell -ExecutionPolicy Bypass -File .\android\build-local.ps1 -SkipTests
 ```
 
-What [`android/build-local.ps1`](../android/build-local.ps1) does:
-1. **[1/4] Toolchain check.** Resolves JDK 17, Android SDK 37.2, the build-tools and the Gradle wrapper.
-2. **[2/4] Gradle.** Runs from the comma-free `subst` drive (`--no-daemon --max-workers=2`):
-   - all 8 module unit test suites (`:core-model:jvmTest`, `:core-player-api:jvmTest`, `:core-data:jvmTest`, `:core-vm:jvmTest`, `:shared-ui:jvmTest`, `:dvr-agent:test`, `:app-desktop:test`, `:app:testReleaseUnitTest`) — skipped with `-SkipTests`;
-   - all 4 module lint suites (`:core-data:lint`, `:core-vm:lint`, `:shared-ui:lint`, `:app:lintRelease`), with strict errors on `MissingTranslation`, `ExtraTranslation`, `StringFormatMatches`, `StringFormatCount` and `RtlHardcoded`;
-   - `assembleRelease`, which builds an R8-minified universal APK for `arm64-v8a` + `armeabi-v7a`;
-   - `bundleRelease`, which builds the signed App Bundle with `SYMBOL_TABLE` native debug symbols and `enableSplit = false` for all 7 unified locales (`en`, `es`, `fr`, `pt-BR`, `zh-CN`, `hi`, `ar`).
-3. **[3/4] Binary and signing gates:**
-   - `apksigner verify --print-certs`, with a check of the signer SHA-256;
-   - `zipalign -c -P 16 4` (16 KiB alignment);
-   - `aapt2 dump configurations`, verifying `localeFilters` stripped all dropped locales and retained only the unified 7 locales;
-   - `apkanalyzer manifest print`, which checks:
-     - the package is `com.dialbird.app` and `targetSdkVersion` is at least `36`, and it reports the `versionCode` and `versionName` (`366` / `3.6.6`);
-     - the required permissions (`SCHEDULE_EXACT_ALARM`, `FOREGROUND_SERVICE_SPECIAL_USE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `FOREGROUND_SERVICE_DATA_SYNC` (offline downloads via `VodDownloadService`), `RECEIVE_BOOT_COMPLETED`) are present;
-     - forbidden permissions such as `USE_EXACT_ALARM`, `SYSTEM_ALERT_WINDOW` and `AD_ID` are absent;
-     - no `<uses-feature>` is marked as required (one would block TV installs);
-   - `jarsigner` and `keytool` verification that the AAB signer matches the APK signer, plus AAB verification of `BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map` and `SYMBOL_TABLE` native `.sym` debug symbols for `arm64-v8a` and `armeabi-v7a`;
-   - ELF `PT_LOAD` alignment of at least 16 KiB with congruent file offsets and virtual addresses on ARM64 and ARMv7, uncompressed (`STORED`) `.so`, absence of unused `x86`/`x86_64` ABIs in release, required LGPL-2.1/LGPL-3.0/`LGPL-3.0-GPL-reference.txt` license assets (zero `GPL-3.0.txt`), and 8-marker zero-GPL/nonfree binary checks for both ABIs. The AAB and per-ABI APK native files must match the universal APK byte for byte. Rebuild the five project ARMv7 libraries on Linux with `android/scripts/rebuild-armv7-runtime.sh`, the pinned source commits, Cargo lockfile and NDK 30.0.16248370. Each JNI input retains its linker symbol table. The gate checks each stripped runtime and its AAB symbol table against the corresponding NDK output and verifies their GNU build IDs.
-   - Run the ARMv7 rebuild on a filesystem that supports atomic directory exchange. Under WSL, use a checkout or output directory on its native Linux filesystem. The rebuild checks its destination before compiling.
-4. **[3b/4] Per-ABI APKs.** Builds `assembleRelease -PdialbirdAbiSplits=true` and verifies each per-ABI APK's signer and alignment.
-5. **[4/4] Publish to `dist/`:**
-   - `dist/dialbird-release.aab` and `dist/Dialbird-3.6.6.aab`
-   - `dist/dialbird-release.apk` and `dist/Dialbird-3.6.6.apk` (universal)
-   - `dist/dialbird-release-arm64-v8a.apk` and `dist/dialbird-release-armeabi-v7a.apk`
+[`android/build-local.ps1`](../android/build-local.ps1) runs every module's unit tests and lint, builds the minified universal APK, the App Bundle and the per-ABI APKs, checks them, and publishes only when every check passes. The checks cover signatures, 16 KiB alignment, languages, permissions, ABIs, native symbols and LGPL compliance; the script is the reference for the exact list.
+
+It writes these files to `dist/`:
+
+| File | Use |
+| :--- | :--- |
+| `dialbird-release.aab`, `Dialbird-3.6.6.aab` | Google Play upload |
+| `dialbird-release.apk`, `Dialbird-3.6.6.apk` | Universal APK (`arm64-v8a` and `armeabi-v7a`) |
+| `dialbird-release-arm64-v8a.apk`, `dialbird-release-armeabi-v7a.apk` | Smaller APKs for one ABI |
+
+**ARMv7 libraries.** Rebuild the five project ARMv7 libraries on Linux with `android/scripts/rebuild-armv7-runtime.sh`, the pinned source commits, Cargo lockfile and NDK 30.0.16248370. Each JNI input keeps its linker symbol table, because the release checks compare it with the shipped library. Use a filesystem that supports atomic directory exchange; under WSL, that means a checkout or output directory on its native Linux filesystem.
+
+**FFmpeg audio decoder.** [`android/scripts/build-media3-ffmpeg-lgpl.ps1`](../android/scripts/build-media3-ffmpeg-lgpl.ps1) builds the LGPL FFmpeg JNI library from pinned sources.
+
+**Fire OS 7 preview.** From `android/`, with the release keystore configured, run `./gradlew -PdialbirdApi28Preview=true -PdialbirdAbiSplits=true :app:assembleRelease` and use the `armeabi-v7a` APK for the third-generation Fire TV Cube. Regular builds need Android 10 (API 29).
+
+### Desktop packages
+
+- **Windows:** [`windows/scripts/build-msix.ps1`](../windows/scripts/build-msix.ps1) writes the portable ZIP and the MSIX to `windows/dist/`. It can sign with a `.pfx` file, a certificate from the Windows store or a USB token (`-CertThumbprint`), or Azure Artifact Signing.
+- **Linux:** the release packages are written to `dist/linux/` as `.deb`, `.rpm` and a portable `.tar.gz`.
+- **macOS:** build with JDK 17 and an LGPL-only `libmpv` and FFmpeg, then run `./gradlew :app-desktop:packageDmg`. Homebrew's `mpv` links GPL libraries and is refused.
 
 ### Inspecting the signed media payloads
 
@@ -95,7 +89,7 @@ Both [`android/build-local.ps1`](../android/build-local.ps1) and [`windows/scrip
 python android/scripts/verify-release-media.py dist/dialbird-release.apk dist/dialbird-release-arm64-v8a.apk dist/dialbird-release-armeabi-v7a.apk dist/dialbird-release.aab windows/dist/DialbirdDesktop.msix
 ```
 
-The verifier opens nested runtime JARs, inspects native libraries for prohibited encoder and build markers, verifies standard builds contain no `dialbird_custom_seed.json`, and decodes localized Compose values before checking for obsolete engine branding. It reports individual H.264 decoder metadata strings and container format tags. A new codec string or a known string in an unexpected library fails the check. License notices and CI checks retain the component names they document. The bundled OpenJDK runtime carries its own GPLv2 Classpath Exception notice.
+A new codec string, or a known string in an unexpected library, fails the check. The bundled OpenJDK runtime carries its own GPLv2 Classpath Exception notice.
 
 ### Windows LGPL companion source archive & MSIX release gate
 
@@ -125,7 +119,7 @@ python windows/scripts/verify_windows_lgpl_release.py --verify-materials windows
 
 [`.github/workflows/android.yml`](../.github/workflows/android.yml) runs on every push, pull request, and manual dispatch.
 - The `build` job uses Ubuntu, Temurin JDK 17, SDK 37.2 and `gradle/actions/setup-gradle` (pinned by commit SHA, which also validates `gradle-wrapper.jar`).
-- It runs the fail-closed credential leak guard and LGPL compliance & 7-locale parity guard (`GPL-3.0.txt` absence, LGPL-2.1/LGPL-3.0/`LGPL-3.0-GPL-reference.txt` license assets, AAR/JNI `.so` 8-marker zero-GPL/nonfree scan, zero `jniLibs/x86`), followed by all 8 module unit test suites (`:core-model:jvmTest`, `:core-player-api:jvmTest`, `:core-data:jvmTest`, `:core-vm:jvmTest`, `:shared-ui:jvmTest`, `:dvr-agent:test`, `:app-desktop:test`, `:app:testReleaseUnitTest`), 4 module lints (`:core-data:lint`, `:core-vm:lint`, `:shared-ui:lint`, `:app:lintRelease`), `:app:assembleDebug`, `:app:compileDebugAndroidTestKotlin`, and `:app:minifyReleaseWithR8`.
+- It runs [`ci_guards.py`](../android/scripts/ci_guards.py) (credential leaks, LGPL compliance, translation parity), every module's unit tests and lint, a debug build and an R8 release build.
 - The `windows-desktop-test` job runs `:core-data:jvmTest`, `:core-vm:jvmTest`, `:dvr-agent:test`, and `:app-desktop:test` on `windows-latest`.
 - No signing secrets are required.
 - Test and lint reports are uploaded as an artifact when a job fails.
