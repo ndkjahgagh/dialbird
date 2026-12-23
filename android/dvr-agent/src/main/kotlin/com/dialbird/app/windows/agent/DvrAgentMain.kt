@@ -36,7 +36,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.system.exitProcess
 
 @Serializable
@@ -359,6 +358,9 @@ object DvrAgentRunner {
         val compactFingerprint: String
             get() = fingerprint
         fun start(): Int
+
+        /** False once the server must be restarted to serve the stored TLS identity. */
+        fun isIdentityCurrent(): Boolean = true
     }
 
     internal interface DaemonMdnsHandle : Closeable {
@@ -379,6 +381,7 @@ object DvrAgentRunner {
         mdnsFactory: (boundPort: Int, fingerprint: String) -> DaemonMdnsHandle,
         recoverAction: suspend () -> Unit,
         retryBackoffMs: LongArray = longArrayOf(5_000L, 10_000L, 20_000L, 60_000L),
+        identityCheckMs: Long = 5_000L,
     ): StartedDaemonHandles {
         fun tryBindOnce(): Pair<Int, DaemonCompanionHandle>? {
             val candidate = runCatching { companionFactory() }.getOrNull() ?: return null
@@ -397,25 +400,38 @@ object DvrAgentRunner {
             return port to candidate
         }
 
-        val initial = tryBindOnce()
-        if (initial != null) {
-            val (boundPort, companion) = initial
-            val mdns = mdnsFactory(boundPort, companion.compactFingerprint)
-            runCatching { mdns.start() }.onFailure { err ->
-                System.err.println("mDNS companion advertiser failed to start on port $boundPort: ${err.message}")
-            }
-            val recoverJob = scope.launch {
-                runSuspendCatching { recoverAction() }.onFailure { err ->
-                    System.err.println("Supervised DVR recovery failed: ${err.message}")
+        val publishLock = Any()
+        var closed = false
+        var activeCompanion: DaemonCompanionHandle? = null
+        var activeMdns: DaemonMdnsHandle? = null
+
+        fun publish(boundPort: Int, companion: DaemonCompanionHandle) {
+            synchronized(publishLock) {
+                if (closed) {
+                    runCatching { companion.close() }
+                } else {
+                    activeCompanion = companion
+                    val mdns = mdnsFactory(boundPort, companion.compactFingerprint)
+                    activeMdns = mdns
+                    runCatching { mdns.start() }.onFailure { err ->
+                        System.err.println("mDNS companion advertiser failed to start on port $boundPort: ${err.message}")
+                    }
                 }
             }
-            return StartedDaemonHandles(
-                boundPort = boundPort,
-                companion = companion,
-                mdns = mdns,
-                recoverJob = recoverJob,
-            )
         }
+
+        fun unpublishMdns() {
+            val mdns = synchronized(publishLock) { activeMdns.also { activeMdns = null } }
+            runCatching { mdns?.close() }
+        }
+
+        fun unpublishCompanion() {
+            val companion = synchronized(publishLock) { activeCompanion.also { activeCompanion = null } }
+            runCatching { companion?.close() }
+        }
+
+        val initial = tryBindOnce()
+        if (initial != null) publish(initial.first, initial.second)
 
         // H07: Always launch local recording recovery independently when Companion bind fails
         // so a busy Companion port never disables local DVR recovery, EPG refresh, or Auto-DVR evaluation.
@@ -425,46 +441,53 @@ object DvrAgentRunner {
             }
         }
 
-        val activeCompanion = AtomicReference<DaemonCompanionHandle?>(null)
-        val activeMdns = AtomicReference<DaemonMdnsHandle?>(null)
-        val retryJob = scope.launch {
-            var attempt = 0
+        val superviseJob = scope.launch {
+            var bound = initial != null
             while (isActive) {
-                val waitMs = retryBackoffMs[minOf(attempt, retryBackoffMs.lastIndex)]
-                attempt++
-                delay(waitMs)
-                val bound = tryBindOnce() ?: continue
-                val (boundPort, companion) = bound
-                activeCompanion.set(companion)
-                val mdns = mdnsFactory(boundPort, companion.compactFingerprint)
-                activeMdns.set(mdns)
-                runCatching { mdns.start() }.onFailure { err ->
-                    System.err.println("mDNS companion advertiser failed to start on port $boundPort: ${err.message}")
+                var attempt = 0
+                while (!bound) {
+                    delay(retryBackoffMs[minOf(attempt, retryBackoffMs.lastIndex)])
+                    attempt++
+                    val (boundPort, companion) = tryBindOnce() ?: continue
+                    publish(boundPort, companion)
+                    bound = true
                 }
-                break
+                while (synchronized(publishLock) { activeCompanion }?.isIdentityCurrent() != false) {
+                    delay(identityCheckMs)
+                }
+                System.err.println("LAN DVR pairing was reset with a new TLS identity; restarting the companion server")
+                unpublishMdns()
+                unpublishCompanion()
+                val restarted = tryBindOnce()
+                if (restarted != null) publish(restarted.first, restarted.second)
+                bound = restarted != null
             }
         }
-        val deferredCompanion = object : DaemonCompanionHandle {
-            override val fingerprint: String get() = activeCompanion.get()?.fingerprint.orEmpty()
-            override val compactFingerprint: String get() = activeCompanion.get()?.compactFingerprint.orEmpty()
+        val companionHandle = object : DaemonCompanionHandle {
+            override val fingerprint: String get() = synchronized(publishLock) { activeCompanion }?.fingerprint.orEmpty()
+            override val compactFingerprint: String
+                get() = synchronized(publishLock) { activeCompanion }?.compactFingerprint.orEmpty()
             override fun start(): Int = -1
             override fun close() {
-                retryJob.cancel()
-                runCatching { activeCompanion.getAndSet(null)?.close() }
+                superviseJob.cancel()
+                synchronized(publishLock) { closed = true }
+                unpublishCompanion()
             }
         }
-        val deferredMdns = object : DaemonMdnsHandle {
+        val mdnsHandle = object : DaemonMdnsHandle {
             override fun start() = Unit
             override fun close() {
-                runCatching { activeMdns.getAndSet(null)?.close() }
+                superviseJob.cancel()
+                synchronized(publishLock) { closed = true }
+                unpublishMdns()
             }
         }
         return StartedDaemonHandles(
-            boundPort = -1,
-            companion = deferredCompanion,
-            mdns = deferredMdns,
+            boundPort = initial?.first ?: -1,
+            companion = companionHandle,
+            mdns = mdnsHandle,
             recoverJob = recoverJob,
-            companionRetryJob = retryJob,
+            companionRetryJob = superviseJob,
         )
     }
 
@@ -564,6 +587,7 @@ object DvrAgentRunner {
                         override val fingerprint: String get() = server.fingerprint
                         override val compactFingerprint: String get() = server.compactFingerprint
                         override fun start(): Int = server.start()
+                        override fun isIdentityCurrent(): Boolean = server.isIdentityCurrent()
                         override fun close() = server.close()
                     }
                 },

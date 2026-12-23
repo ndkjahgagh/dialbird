@@ -7,7 +7,9 @@ import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.WindowPosition
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.data.config.ModuleGatingPolicy
+import com.dialbird.app.data.config.PairingTls
 import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.forgetCachedCompanionServerIdentity
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.CrossProcessRecordingInvalidator
 import com.dialbird.app.data.db.DialbirdDatabase
@@ -210,6 +212,20 @@ internal class DeferredCompanionPairingState(
         onResolved()
         return rotated
     }
+}
+
+/**
+ * Revokes every paired device and returns the new pairing secret. Also replaces a TLS key vault that can no longer be
+ * decrypted, without which the companion server cannot start. The server picks up the new certificate by itself.
+ */
+internal fun resetCompanionPairing(store: WindowsTlsKeyStore): String {
+    val secret = store.rotateCompanionPairingSecret(clearClients = true)
+    if (store.replaceUnreadableTlsKeyVault()) {
+        store.registerGlobally()
+        forgetCachedCompanionServerIdentity()
+        PairingTls.loadOrCreateCompanionServerIdentity()
+    }
+    return secret
 }
 
 /**
@@ -420,7 +436,7 @@ internal class DesktopAppServices(
                     }
                 },
                 commandLoader = { DesktopDvrAgentLauncher.resolveNativeAgentCommand(paths, taskScheduler) },
-                secretRotator = { tlsStore.rotateCompanionPairingSecret(clearClients = true) },
+                secretRotator = { resetCompanionPairing(tlsStore) },
                 onResolved = { trayManagerRef.get()?.refreshCopyPairingSecretVisibility() },
             )
             val dvrOptedInAtLaunch = ModuleGatingPolicy.isDvrExplicitlyEnabledInPrefs(prefs)

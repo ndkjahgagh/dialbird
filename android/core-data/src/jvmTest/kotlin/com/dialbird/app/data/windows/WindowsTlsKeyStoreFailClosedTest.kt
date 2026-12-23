@@ -6,6 +6,7 @@ import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.desktop.DesktopOs
 import java.io.File
 import java.nio.file.Files
+import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -153,6 +154,213 @@ class WindowsTlsKeyStoreFailClosedTest {
                 assertFailsWith<IllegalStateException> { s.rotateCompanionPairingSecret(clearClients = true) }
                 assertContentEquals(before, s.pairedClientsFile.readBytes())
                 assertTrue(setAsideFiles(dir).isEmpty())
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    private val material = StoredTlsKeyMaterial(byteArrayOf(1, 2, 3), listOf(byteArrayOf(4, 5)))
+
+    private fun tlsVault(dir: File, key: ByteArray = PlatformCrypto.randomBytes(32)): ByteArray {
+        val writer = store(dir, FixedKeyProvider(key))
+        writer.save("companion", material)
+        return writer.tlsKeysFile.readBytes()
+    }
+
+    @Test
+    fun aTlsKeyVaultThatCannotBeDecryptedIsSetAsideAndTakesANewIdentity() {
+        for (provider in listOf(FixedKeyProvider(PlatformCrypto.randomBytes(32)), MissingKeyProvider(available = true))) {
+            val dir = Files.createTempDirectory("tls-keys-badkey").toFile()
+            try {
+                val before = tlsVault(dir)
+                val s = store(dir, provider)
+                assertFailsWith<IllegalStateException> { s.loadOrCreate("companion") { material } }
+                assertTrue(s.replaceUnreadableTlsKeyVault())
+                assertContentEquals(before, setAsideFiles(dir).single().readBytes())
+                val fresh = StoredTlsKeyMaterial(byteArrayOf(9), listOf(byteArrayOf(8)))
+                assertEquals(fresh, s.loadOrCreate("companion") { fresh })
+                assertFalse(s.replaceUnreadableTlsKeyVault(), "a readable vault must be kept")
+                assertEquals(fresh, store(dir, provider).load("companion"))
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun aTlsKeyVaultStaysWhileItsKeyMayOnlyBeOutOfReach() {
+        val oldFallbackKeyWhileKeyStoreIsDown = object : DesktopCredentialStore.AesVaultKeyProvider {
+            private val key = PlatformCrypto.randomBytes(32)
+            override fun getOrCreateKey(): ByteArray = key.copyOf()
+            override fun isKeyStoreAvailable(): Boolean = false
+        }
+        val unwritable = object : DesktopCredentialStore.AesVaultKeyProvider {
+            override fun readExistingKey(): ByteArray? = null
+            override fun createKeyOnFirstUse(): ByteArray = throw IllegalStateException("cannot store key")
+            override fun getOrCreateKey(): ByteArray = createKeyOnFirstUse()
+        }
+        val providers =
+            listOf(SecretServiceDownProvider, MissingKeyProvider(available = false), oldFallbackKeyWhileKeyStoreIsDown, unwritable)
+        for (provider in providers) {
+            val dir = Files.createTempDirectory("tls-keys-nokey").toFile()
+            try {
+                val before = tlsVault(dir)
+                val s = store(dir, provider)
+                assertFailsWith<IllegalStateException> { s.replaceUnreadableTlsKeyVault() }
+                assertContentEquals(before, s.tlsKeysFile.readBytes())
+                assertTrue(setAsideFiles(dir).isEmpty())
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun aKeyStoreThatRecoversDuringTheResetKeepsTheTlsKeyVault() {
+        val dir = Files.createTempDirectory("tls-keys-flaky").toFile()
+        try {
+            val key = PlatformCrypto.randomBytes(32)
+            tlsVault(dir, key)
+            var reads = 0
+            val s = store(
+                dir,
+                object : DesktopCredentialStore.AesVaultKeyProvider {
+                    override fun readExistingKey(): ByteArray =
+                        if (++reads == 1) throw IllegalStateException("lookup timed out") else key.copyOf()
+                    override fun getOrCreateKey(): ByteArray = readExistingKey()
+                },
+            )
+            assertFailsWith<IllegalStateException> { s.replaceUnreadableTlsKeyVault() }
+            assertTrue(setAsideFiles(dir).isEmpty())
+            assertEquals(material, s.load("companion"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /** A `secret-tool` stand-in: missing while [installed] is false, otherwise holding [storedKey]. */
+    private class SecretToolRunner(
+        var installed: Boolean,
+        private val storedKey: ByteArray? = null,
+    ) : DesktopCredentialStore.VaultCommandRunner {
+        override fun run(cmd: List<String>, stdinText: String?): DesktopCredentialStore.VaultCommandResult = when {
+            !installed -> DesktopCredentialStore.VaultCommandResult(
+                exitCode = null,
+                stdout = "",
+                stderr = "",
+                spawnError = java.io.IOException("secret-tool: not found"),
+            )
+            storedKey != null -> DesktopCredentialStore.VaultCommandResult(
+                exitCode = 0,
+                stdout = Base64.getEncoder().encodeToString(storedKey),
+                stderr = "",
+            )
+            else -> DesktopCredentialStore.VaultCommandResult(exitCode = 1, stdout = "", stderr = "")
+        }
+    }
+
+    private fun fallbackKeyFile(dir: File) = File(dir, ".vault.key")
+
+    private fun linuxProvider(dir: File, runner: DesktopCredentialStore.VaultCommandRunner) =
+        DesktopCredentialStore.LinuxSecretToolKeyProvider(fallbackKeyFile(dir), runner, "dialbird:test")
+
+    private fun createFallbackKey(dir: File) {
+        DesktopCredentialStore.Local0600KeyFileProvider(fallbackKeyFile(dir)).createKeyOnFirstUse().fill(0)
+    }
+
+    private fun damagedVaults(): Map<String, String> {
+        fun envelope(iv: ByteArray, cipher: ByteArray): String {
+            val enc = Base64.getEncoder()
+            return """{"version":2,"algorithm":"AES-256-GCM","ivBase64":"${enc.encodeToString(iv)}",""" +
+                """"ciphertextBase64":"${enc.encodeToString(cipher)}"}"""
+        }
+        val good = envelope(ByteArray(12), ByteArray(64))
+        return mapOf(
+            "empty" to "",
+            "blank" to " \n",
+            "truncated" to good.take(good.length / 2),
+            "not an envelope" to "junk",
+            "ciphertext is not Base64" to """{"version":2,"algorithm":"AES-256-GCM","ivBase64":"","ciphertextBase64":"***"}""",
+            "IV is not Base64" to good.replace("\"ivBase64\":\"", "\"ivBase64\":\"***"),
+            "short IV" to envelope(ByteArray(4), ByteArray(64)),
+            "no room for the tag" to envelope(ByteArray(12), ByteArray(15)),
+        )
+    }
+
+    @Test
+    fun confirmedResetRepairsADamagedClientsVaultWithoutASecretService() {
+        for ((name, damaged) in damagedVaults()) {
+            val dir = Files.createTempDirectory("tls-reset-damaged").toFile()
+            try {
+                createFallbackKey(dir)
+                val keyBefore = fallbackKeyFile(dir).readBytes()
+                val s = store(dir, linuxProvider(dir, SecretToolRunner(installed = false)))
+                s.pairedClientsFile.writeText(damaged)
+                assertFailsWith<IllegalStateException>(name) { s.rotateCompanionPairingSecret(clearClients = false) }
+                assertEquals(damaged, s.pairedClientsFile.readText(), name)
+
+                val secret = s.rotateCompanionPairingSecret(clearClients = true)
+                val reopened = store(dir, linuxProvider(dir, SecretToolRunner(installed = false)))
+                assertEquals(secret, reopened.companionPairingSecretOrNull(), name)
+                assertEquals(emptyList(), reopened.listPairedClients(), name)
+                assertEquals(damaged, setAsideFiles(dir).single().readText(), name)
+                assertContentEquals(keyBefore, fallbackKeyFile(dir).readBytes(), name)
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun aDamagedTlsKeyVaultIsReplacedWithoutASecretService() {
+        for ((name, damaged) in damagedVaults()) {
+            val dir = Files.createTempDirectory("tls-keys-damaged").toFile()
+            try {
+                createFallbackKey(dir)
+                val keyBefore = fallbackKeyFile(dir).readBytes()
+                val s = store(dir, linuxProvider(dir, SecretToolRunner(installed = false)))
+                s.tlsKeysFile.writeText(damaged)
+                assertFailsWith<IllegalStateException>(name) { s.loadOrCreate("companion") { material } }
+                assertEquals(damaged, s.tlsKeysFile.readText(), name)
+
+                assertTrue(s.replaceUnreadableTlsKeyVault(), name)
+                assertEquals(material, s.loadOrCreate("companion") { material }, name)
+                val reopened = store(dir, linuxProvider(dir, SecretToolRunner(installed = false)))
+                assertEquals(material, reopened.load("companion"), name)
+                assertEquals(damaged, setAsideFiles(dir).single().readText(), name)
+                assertContentEquals(keyBefore, fallbackKeyFile(dir).readBytes(), name)
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun aGoodVaultIsNeverReplacedWhileTheSecretServiceIsTemporarilyDown() {
+        // Without a fallback key the key is missing; with an old one, authentication fails.
+        for (oldFallbackKey in listOf(false, true)) {
+            val dir = Files.createTempDirectory("tls-outage").toFile()
+            try {
+                val runner = SecretToolRunner(installed = true, storedKey = PlatformCrypto.randomBytes(32))
+                val writer = store(dir, linuxProvider(dir, runner))
+                val secret = writer.getOrCreateCompanionPairingSecret()
+                writer.save("companion", material)
+                val clientsBefore = writer.pairedClientsFile.readBytes()
+                val keysBefore = writer.tlsKeysFile.readBytes()
+                if (oldFallbackKey) createFallbackKey(dir)
+
+                runner.installed = false
+                val s = store(dir, linuxProvider(dir, runner))
+                assertFailsWith<IllegalStateException> { s.rotateCompanionPairingSecret(clearClients = true) }
+                assertFailsWith<IllegalStateException> { s.replaceUnreadableTlsKeyVault() }
+                assertContentEquals(clientsBefore, s.pairedClientsFile.readBytes())
+                assertContentEquals(keysBefore, s.tlsKeysFile.readBytes())
+                assertTrue(setAsideFiles(dir).isEmpty())
+
+                runner.installed = true
+                assertEquals(secret, s.companionPairingSecretOrNull())
+                assertEquals(material, s.load("companion"))
             } finally {
                 dir.deleteRecursively()
             }

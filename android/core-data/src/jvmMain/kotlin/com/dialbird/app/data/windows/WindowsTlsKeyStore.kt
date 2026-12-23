@@ -3,6 +3,7 @@ package com.dialbird.app.data.windows
 import com.dialbird.app.data.config.PlatformTlsKeyStore
 import com.dialbird.app.data.config.PlatformTlsKeyStoreRegistry
 import com.dialbird.app.data.config.StoredTlsKeyMaterial
+import com.dialbird.app.data.desktop.DamagedVaultException
 import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.desktop.DesktopEncryptedVaultCodec
 import com.dialbird.app.data.desktop.DesktopOs
@@ -262,13 +263,12 @@ class WindowsTlsKeyStore internal constructor(
      * temporarily out of reach.
      */
     fun rotateCompanionPairingSecret(clearClients: Boolean = false): String = WindowsDpapi.withLockedFile(pairedClientsFile) {
-        var setAside: File? = null
+        var unreadable = false
         val current = try {
             readClientsVaultLocked()
         } catch (e: RuntimeException) {
-            val unreadable = e !is CancellationException && (e is IllegalStateException || e is SerializationException)
-            if (!clearClients || !unreadable || !canReplaceUnreadableVault(pairedClientsFile)) throw e
-            setAside = moveUnreadableVaultAside(pairedClientsFile)
+            if (!clearClients || !isVaultLost(pairedClientsFile, CLIENTS_ENTROPY, e) { readClientsVaultLocked() }) throw e
+            unreadable = true
             CompanionClientsVault()
         }
         val bytes = ByteArray(24).also(SecureRandom()::nextBytes)
@@ -276,36 +276,87 @@ class WindowsTlsKeyStore internal constructor(
         val nextClients = if (clearClients) emptyList() else current.clients
         val next = current.copy(clients = nextClients, pairingSecret = secret)
         cachedPairedClients = null
-        try {
+        val write = {
             writeEncryptedJsonLocked(
                 file = pairedClientsFile,
                 plainJson = json.encodeToString(CompanionClientsVault.serializer(), next),
                 entropy = CLIENTS_ENTROPY,
                 description = "Dialbird LAN Companion Clients",
             )
-        } catch (t: Throwable) {
-            setAside?.let { original ->
-                runCatching { Files.move(original.toPath(), pairedClientsFile.toPath()) }.onFailure { t.addSuppressed(it) }
-            }
-            throw t
         }
+        if (unreadable) replaceLostVault(pairedClientsFile, write) else write()
         updatePairedClientsCacheLocked(nextClients)
         secret
     }
 
-    /** A missing key is only treated as lost, and replaced, when the OS key store answered. */
-    private fun canReplaceUnreadableVault(file: File): Boolean {
-        if (usesDpapi) return true
+    /**
+     * Replaces a TLS key vault that can no longer be decrypted with an empty one, so that the next [loadOrCreate] makes
+     * a new identity. The old file is kept beside it. Returns false when the vault is missing or readable. Throws, with
+     * the vault left in place, when the new one cannot be written or the key may only be temporarily out of reach.
+     */
+    fun replaceUnreadableTlsKeyVault(): Boolean = WindowsDpapi.withLockedFile(tlsKeysFile) {
+        try {
+            readKeyVaultLocked()
+            return@withLockedFile false
+        } catch (e: RuntimeException) {
+            if (!isVaultLost(tlsKeysFile, KEYS_ENTROPY, e) { readKeyVaultLocked() }) throw e
+        }
+        replaceLostVault(tlsKeysFile) {
+            writeEncryptedJsonLocked(
+                file = tlsKeysFile,
+                plainJson = json.encodeToString(TlsKeyVault.serializer(), TlsKeyVault()),
+                entropy = KEYS_ENTROPY,
+                description = "Dialbird Windows TLS Keys",
+            )
+        }
+        true
+    }
+
+    /**
+     * True when a retry cannot help: [file] is damaged in a way no key can undo, or reading it failed with [failure]
+     * although the OS key store works.
+     */
+    private fun isVaultLost(file: File, entropy: ByteArray, failure: RuntimeException, readAgain: () -> Unit): Boolean {
+        fun isUnreadable(e: RuntimeException) =
+            e !is CancellationException && (e is IllegalStateException || e is SerializationException)
+        // Not a question of keys, and on Linux without a Secret Service the key store never becomes available.
+        if (failure is DamagedVaultException) return true
+        if (!isUnreadable(failure) || !isKeyStoreWorking(file, entropy)) return false
+        // The key store may have come back only after the first read.
+        return try {
+            readAgain()
+            false
+        } catch (e: RuntimeException) {
+            isUnreadable(e)
+        }
+    }
+
+    private fun isKeyStoreWorking(file: File, entropy: ByteArray): Boolean {
+        if (usesDpapi) {
+            val probe = ByteArray(16).also(SecureRandom()::nextBytes)
+            return try {
+                WindowsDpapi.unprotect(WindowsDpapi.protect(probe, entropy, "Dialbird key store check"), entropy).contentEquals(probe)
+            } catch (_: IllegalStateException) {
+                false
+            }
+        }
         val provider = keyProviderFor(file)
-        val existing = provider.readExistingKey() ?: return provider.isKeyStoreAvailable()
-        existing.fill(0)
+        // While the key store is down the provider may hand out an old fallback key, so a key alone proves nothing.
+        if (!provider.isKeyStoreAvailable()) return false
+        provider.readExistingKey()?.fill(0)
         return true
     }
 
-    private fun moveUnreadableVaultAside(file: File): File {
-        val target = File(file.parentFile ?: File("."), ".${file.name}.unreadable.${System.currentTimeMillis()}")
-        Files.move(file.toPath(), target.toPath())
-        return target
+    /** Moves [file] aside and runs [write] to create its replacement. Puts the original back if that fails. */
+    private fun replaceLostVault(file: File, write: () -> Unit) {
+        val setAside = File(file.parentFile ?: File("."), ".${file.name}.unreadable.${System.currentTimeMillis()}")
+        Files.move(file.toPath(), setAside.toPath())
+        try {
+            write()
+        } catch (t: Throwable) {
+            runCatching { Files.move(setAside.toPath(), file.toPath()) }.onFailure { t.addSuppressed(it) }
+            throw t
+        }
     }
 
     /**

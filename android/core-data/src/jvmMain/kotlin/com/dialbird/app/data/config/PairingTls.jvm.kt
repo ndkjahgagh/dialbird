@@ -16,6 +16,11 @@ private object JvmTlsIdentityCache {
     val entries = ConcurrentHashMap<String, PlatformTlsIdentity>()
 }
 
+/** Makes the next [PairingTls.loadOrCreateCompanionServerIdentity] read the key store again, which another process may have changed. */
+fun forgetCachedCompanionServerIdentity() {
+    synchronized(JvmTlsIdentityCache.lock) { JvmTlsIdentityCache.entries.remove(PairingTls.COMPANION_ALIAS) }
+}
+
 private fun decodeStoredMaterial(material: StoredTlsKeyMaterial): PlatformTlsIdentity? = runCatching {
     val keyFactory = KeyFactory.getInstance("EC")
     val privateKey = keyFactory.generatePrivate(PKCS8EncodedKeySpec(material.pkcs8PrivateKey))

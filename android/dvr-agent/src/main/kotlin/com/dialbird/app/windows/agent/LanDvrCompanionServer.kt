@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.config.PairingTls
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.forgetCachedCompanionServerIdentity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.desktop.DesktopCredentialStore
@@ -40,6 +41,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.Principal
 import java.security.PrivateKey
+import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.RejectedExecutionException
@@ -275,6 +277,12 @@ class LanDvrCompanionServer(
     var compactFingerprint: String = ""
         private set
 
+    @Volatile
+    private var servedPublicKey: ByteArray? = null
+    private var checkedTlsKeysStamp: Pair<Long, Long>? = null
+    private var unreadableTlsKeysStamp: Pair<Long, Long>? = null
+    private var unreadableTlsKeysRetryNs = 0L
+
     internal val authLimiter = CompanionAuthLimiter(
         tlsKeyStore = tlsKeyStore,
         json = json,
@@ -338,7 +346,11 @@ class LanDvrCompanionServer(
         }
 
         val identityBindAddr = if (bindAddress.isAnyLocalAddress) null else bindAddress
+        // The desktop app can have replaced the stored identity since this process last loaded it.
+        forgetCachedCompanionServerIdentity()
+        checkedTlsKeysStamp = tlsKeysStamp()
         val (privateKey, chain) = PairingTls.loadOrCreateCompanionServerIdentity(bindAddress = identityBindAddr)
+        servedPublicKey = chain.first().publicKey.encoded
         fingerprint = PairingTls.certificateFingerprint(chain.first())
         compactFingerprint = PairingTls.certificateFingerprintCompact(chain.first())
 
@@ -425,6 +437,39 @@ class LanDvrCompanionServer(
             }
         }
         return port
+    }
+
+    private fun tlsKeysStamp(): Pair<Long, Long> =
+        desktopPaths.tlsKeysFile.let { it.lastModified() to it.length() }
+
+    /**
+     * False once the key store holds another identity than the one served, because pairing was reset. New devices would
+     * then pin a certificate that the next start no longer has, so the server must be restarted. Reads the store only
+     * when its file has changed, or once a minute while it is unreadable. An unreadable or missing identity counts as
+     * current. Call from one thread at a time.
+     */
+    internal fun isIdentityCurrent(): Boolean {
+        val served = servedPublicKey ?: return true
+        val stamp = tlsKeysStamp()
+        if (stamp == checkedTlsKeysStamp) return true
+        if (stamp == unreadableTlsKeysStamp && System.nanoTime() - unreadableTlsKeysRetryNs < 0L) return true
+        // The first read can fail on a vault key cached before the reset. That failure drops the cached key.
+        val stored = runCatching { storedPublicKey() }.recoverCatching { storedPublicKey() }.getOrElse { e ->
+            if (e is VirtualMachineError) throw e
+            unreadableTlsKeysStamp = stamp
+            unreadableTlsKeysRetryNs = System.nanoTime() + TLS_KEYS_RETRY_NS
+            return true
+        }
+        if (stored != null && !stored.contentEquals(served)) return false
+        checkedTlsKeysStamp = stamp
+        return true
+    }
+
+    private fun storedPublicKey(): ByteArray? {
+        val material = tlsKeyStore.load(PairingTls.COMPANION_ALIAS) ?: return null
+        material.pkcs8PrivateKey.fill(0)
+        val certificate = material.certDerChain.firstOrNull() ?: return null
+        return CertificateFactory.getInstance("X.509").generateCertificate(certificate.inputStream()).publicKey.encoded
     }
 
     private val activeSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
@@ -768,6 +813,7 @@ class LanDvrCompanionServer(
         private val POLICY_CACHE_TTL_NS = TimeUnit.MINUTES.toNanos(5L)
         private val POLICY_IDLE_CLEAR_NS = TimeUnit.SECONDS.toNanos(60L)
         private val ACCEPT_ERR_LOG_INTERVAL_NS = TimeUnit.SECONDS.toNanos(30L)
+        private val TLS_KEYS_RETRY_NS = TimeUnit.SECONDS.toNanos(60L)
         const val MAX_HEADER_BYTES = CompanionHttpCodec.MAX_HEADER_BYTES
         const val MAX_BODY_BYTES = CompanionHttpCodec.MAX_BODY_BYTES
         const val MAX_PAIR_BODY_BYTES = CompanionHttpCodec.MAX_PAIR_BODY_BYTES

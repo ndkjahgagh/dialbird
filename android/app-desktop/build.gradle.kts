@@ -1506,18 +1506,29 @@ fun verifyTrimmedDesktopJar(jar: File) {
     }
 }
 
-/** Every UTF-8 constant of a class file: class names, descriptors and string literals. */
-fun classFileStrings(name: String, bytes: ByteArray): List<String> {
+/**
+ * The constants of a class file that can name another class. [strings] is every UTF-8 constant: class names,
+ * descriptors and string literals. [classes] is only what the JVM itself links, without array brackets.
+ */
+class ClassFileConstants(val strings: List<String>, val classes: Set<String>)
+
+fun classFileConstants(name: String, bytes: ByteArray): ClassFileConstants {
     val input = DataInputStream(ByteArrayInputStream(bytes))
     require(input.readInt() == 0xCAFEBABE.toInt()) { "Not a class file: $name" }
     input.readInt()
     val count = input.readUnsignedShort()
     val strings = ArrayList<String>()
+    val stringsByIndex = HashMap<Int, String>()
+    val classIndexes = ArrayList<Int>()
     var index = 1
     while (index < count) {
         when (val tag = input.readUnsignedByte()) {
-            1 -> strings.add(input.readUTF())
-            7, 8, 16, 19, 20 -> input.readFully(ByteArray(2))
+            1 -> input.readUTF().let {
+                strings.add(it)
+                stringsByIndex[index] = it
+            }
+            7 -> classIndexes.add(input.readUnsignedShort())
+            8, 16, 19, 20 -> input.readFully(ByteArray(2))
             15 -> input.readFully(ByteArray(3))
             3, 4, 9, 10, 11, 12, 17, 18 -> input.readFully(ByteArray(4))
             5, 6 -> {
@@ -1528,13 +1539,17 @@ fun classFileStrings(name: String, bytes: ByteArray): List<String> {
         }
         index++
     }
-    return strings
+    val classes = classIndexes.mapTo(HashSet()) { classIndex ->
+        val className = stringsByIndex.getValue(classIndex)
+        if (className.startsWith("[")) className.trimStart('[').removePrefix("L").removeSuffix(";") else className
+    }
+    return ClassFileConstants(strings, classes)
 }
 
-fun forEachClassFile(jar: File, action: (name: String, strings: List<String>) -> Unit) {
+fun forEachClassFile(jar: File, action: (name: String, constants: ClassFileConstants) -> Unit) {
     ZipFile(jar).use { zip ->
         zip.entries().asSequence().filter { it.name.endsWith(".class") }.forEach { entry ->
-            action(entry.name, classFileStrings("${jar.name}!${entry.name}", zip.getInputStream(entry).use { it.readBytes() }))
+            action(entry.name, classFileConstants("${jar.name}!${entry.name}", zip.getInputStream(entry).use { it.readBytes() }))
         }
     }
 }
@@ -1553,16 +1568,17 @@ fun verifyDesktopClassReferences(packagedJars: List<File>, originalBouncyCastle:
 
     val entriesByClass = HashMap<String, MutableList<String>>()
     val referencesByClass = HashMap<String, MutableSet<String>>()
-    forEachClassFile(originalBouncyCastle) { name, strings ->
+    forEachClassFile(originalBouncyCastle) { name, constants ->
         val className = name.replaceFirst(multiReleasePrefix, "").removeSuffix(".class")
         entriesByClass.getOrPut(className) { ArrayList() }.add(name)
-        referencesByClass.getOrPut(className) { HashSet() }.addAll(bouncyCastleNames(strings))
+        referencesByClass.getOrPut(className) { HashSet() }.addAll(bouncyCastleNames(constants.strings))
     }
 
     val queue = ArrayDeque<String>()
     val packagedBouncyCastle = packagedJars.single { it.name == originalBouncyCastle.name }
     for (jar in packagedJars) {
-        forEachClassFile(jar) { name, strings ->
+        forEachClassFile(jar) { name, constants ->
+            val strings = constants.strings
             strings.firstOrNull { unlinkedJdkName.containsMatchIn(it) }?.let {
                 throw GradleException("REFUSING TO PACKAGE: ${jar.name}!$name uses a JDK module missing from the runtime image: $it")
             }
@@ -1586,17 +1602,144 @@ fun verifyDesktopClassReferences(packagedJars: List<File>, originalBouncyCastle:
     logger.lifecycle("Desktop class references verified; SMB reaches ${reached.size} Bouncy Castle classes")
 }
 
+// Packaged with every class: JNA is LGPL, and native code or the JetBrains Runtime looks up classes in the others by name.
+val desktopJarsWithAllClasses =
+    listOf("jna", "jna-platform", "skiko-awt", "skiko-awt-runtime-all", "sqlite-jvm", "sqlite-bundled-jvm", "jbr-api")
+
+fun keepsAllDesktopClasses(fileName: String): Boolean = desktopJarsWithAllClasses.any { module ->
+    fileName.startsWith("$module-") && fileName[module.length + 1].isDigit()
+}
+
+// Bouncy Castle keeps its licence text in a class that nothing refers to.
+val keptDesktopClasses = setOf("org/bouncycastle/LICENSE")
+
+fun desktopClassName(entryName: String): String = entryName.replaceFirst(multiReleasePrefix, "").removeSuffix(".class")
+
+fun isRemovableDesktopClass(entryName: String): Boolean =
+    entryName.endsWith(".class") && !entryName.endsWith("module-info.class") && !entryName.endsWith("package-info.class")
+
+fun desktopClassNames(jars: List<File>): Set<String> = jars.flatMapTo(HashSet()) { jar ->
+    ZipFile(jar).use { zip ->
+        zip.entries().asSequence().map { it.name }.filter { isRemovableDesktopClass(it) }.map { desktopClassName(it) }.toList()
+    }
+}
+
+val desktopServiceFile = Regex("(META-INF/versions/\\d+/)?META-INF/services/[^/]+")
+
+/** The classes that the `META-INF/services` files of [jars] name for ServiceLoader. */
+fun desktopServiceProviders(jars: List<File>): Set<String> = jars.flatMapTo(HashSet()) { jar ->
+    ZipFile(jar).use { zip ->
+        zip.entries().asSequence()
+            .filter { !it.isDirectory && desktopServiceFile.matches(it.name) }
+            .flatMap { entry -> zip.getInputStream(entry).bufferedReader().use { it.readLines() } }
+            .map { it.substringBefore('#').trim().replace('.', '/') }
+            .filter { it.isNotEmpty() }
+            .toList()
+    }
+}
+
+/**
+ * The classes of [jars] that no kept class can lead to. Kept are the jars for which [isRemovable] is false, service
+ * providers and [keptDesktopClasses]. A name counts as a reference wherever it appears in a constant: linked classes,
+ * signatures, annotations, Kotlin metadata, and string literals for reflection.
+ */
+fun unreachableDesktopClasses(jars: List<File>, isRemovable: (File) -> Boolean): Set<String> {
+    val dottedOrSlashedName = Regex("[\\w/.$-]+")
+    val descriptorName = Regex("L([^;<:()\\[]+)")
+    val all = desktopClassNames(jars)
+    val references = HashMap<String, MutableSet<String>>()
+    val queue = ArrayDeque<String>()
+    for (jar in jars) {
+        val removable = isRemovable(jar)
+        forEachClassFile(jar) { entryName, constants ->
+            val className = desktopClassName(entryName)
+            val found = references.getOrPut(className) { HashSet() }
+            constants.classes.filterTo(found) { it in all }
+            for (text in constants.strings) {
+                if ('/' !in text && '.' !in text) continue
+                dottedOrSlashedName.findAll(text).map { it.value.replace('.', '/') }.filterTo(found) { it in all }
+                descriptorName.findAll(text).map { it.groupValues[1].replace('.', '/') }.filterTo(found) { it in all }
+            }
+            if (!removable || !isRemovableDesktopClass(entryName)) queue.add(className)
+        }
+    }
+    queue.addAll(desktopServiceProviders(jars))
+    queue.addAll(keptDesktopClasses)
+    val reached = HashSet<String>()
+    while (queue.isNotEmpty()) {
+        val className = queue.removeFirst()
+        if (reached.add(className)) queue.addAll(references[className].orEmpty())
+    }
+    return all - reached
+}
+
+/** Fails if a class in [packagedJars] links to, or a service file names, a class that only [originalJars] still has. */
+fun verifyNoMissingDesktopClasses(packagedJars: List<File>, originalJars: List<File>) {
+    val removed = desktopClassNames(originalJars) - desktopClassNames(packagedJars)
+    val missing = desktopServiceProviders(packagedJars).filterTo(sortedSetOf<String>()) { it in removed }
+    keptDesktopClasses.filterTo(missing) { it in removed }
+    for (jar in packagedJars) {
+        forEachClassFile(jar) { name, constants ->
+            constants.classes.filter { it in removed }.mapTo(missing) { "$it (used by ${jar.name}!$name)" }
+        }
+    }
+    if (missing.isNotEmpty()) {
+        throw GradleException("REFUSING TO PACKAGE: ${missing.size} needed classes were removed: ${missing.take(10).joinToString()}")
+    }
+}
+
+/** Writes each removable jar of [jars] to [outputDir] without its unreachable classes. Class files are never rewritten. */
+fun removeUnreachableDesktopClasses(
+    jars: List<File>,
+    isRemovable: (File) -> Boolean,
+    outputDir: File,
+    workDir: File,
+    removedClassesReport: File,
+) {
+    val unreachable = unreachableDesktopClasses(jars, isRemovable)
+    var bytesBefore = 0L
+    var bytesAfter = 0L
+    for (jar in jars.filter(isRemovable)) {
+        val names = ZipFile(jar).use { zip -> zip.entries().asSequence().map { it.name }.toList() }
+        val dropped = names.filterTo(HashSet()) { isRemovableDesktopClass(it) && desktopClassName(it) in unreachable }
+        val repacked = File(workDir, jar.name)
+        if (dropped.isEmpty()) {
+            jar.copyTo(repacked, overwrite = true)
+        } else {
+            require(names.none { jarSignatureEntry.matches(it) }) { "${jar.name} is signed; removing classes would break it" }
+            repackDesktopJar(jar, repacked, { it in dropped }, emptyMap())
+        }
+        bytesBefore += jar.length()
+        bytesAfter += repacked.length()
+        Files.move(repacked.toPath(), File(outputDir, jar.name).toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+    removedClassesReport.parentFile.mkdirs()
+    removedClassesReport.writeText(unreachable.sorted().joinToString("\n", postfix = "\n"))
+    logger.lifecycle("Removed ${unreachable.size} unreachable classes: $bytesBefore -> $bytesAfter bytes; see $removedClassesReport")
+}
+
 val desktopRuntimeJars: FileCollection = files(configurations.runtimeClasspath)
+val externalDesktopJars: FileCollection = configurations.runtimeClasspath.get().incoming.artifactView {
+    componentFilter { it is org.gradle.api.artifacts.component.ModuleComponentIdentifier }
+}.files
+
+/** Third-party jars that packages take from [trimmedDesktopJarsDir]. Dialbird's own jars are packaged unchanged. */
+val repackagedDesktopJars: FileCollection = externalDesktopJars.filter {
+    it.name.endsWith(".jar") && (trimmedDesktopJarModule(it.name) != null || !keepsAllDesktopClasses(it.name))
+}
+val removedDesktopClassesReport = layout.buildDirectory.file("reports/desktop-trim/removed-classes.txt")
 val trimmedDesktopJarsDir = layout.buildDirectory.dir("trimmed-runtime-jars")
 val skikoSymbolsDir = layout.buildDirectory.dir("native-symbols/skiko")
 val trimDesktopRuntimeJars = tasks.register("trimDesktopRuntimeJars") {
     group = "build"
     description = "Repacks third-party runtime jars without native libraries and classes this package cannot use."
     inputs.files(desktopRuntimeJars, desktopAppJar)
+    inputs.files(repackagedDesktopJars)
     inputs.property("targetOs", desktopHostOs.name)
     inputs.property("targetArch", normalizeNativeArch())
     outputs.dir(trimmedDesktopJarsDir)
     outputs.dir(skikoSymbolsDir)
+    outputs.file(removedDesktopClassesReport)
     doLast {
         val outputDir = trimmedDesktopJarsDir.get().asFile
         outputDir.deleteRecursively()
@@ -1615,8 +1758,20 @@ val trimDesktopRuntimeJars = tasks.register("trimDesktopRuntimeJars") {
             verifyTrimmedDesktopJar(target)
             logger.lifecycle("Trimmed ${source.name}: ${source.length()} -> ${target.length()} bytes")
         }
-        val packaged = resolved.map { if (it in sources.values) File(outputDir, it.name) else it }
-        verifyDesktopClassReferences(packaged + desktopAppJar.get().asFile, sources.getValue("bcprov-jdk18on"))
+        val repackaged = repackagedDesktopJars.files
+        require(repackaged.map { it.name }.toSet().size == repackaged.size) { "Two desktop runtime jars share a file name" }
+        val removable = repackaged.map { it.name }.filterNot { keepsAllDesktopClasses(it) }.toSet()
+        val appJar = desktopAppJar.get().asFile
+        removeUnreachableDesktopClasses(
+            jars = resolved.map { if (it in sources.values) File(outputDir, it.name) else it } + appJar,
+            isRemovable = { it.name in removable },
+            outputDir = outputDir,
+            workDir = temporaryDir,
+            removedClassesReport = removedDesktopClassesReport.get().asFile,
+        )
+        val packaged = resolved.map { if (it in repackaged) File(outputDir, it.name) else it } + appJar
+        verifyNoMissingDesktopClasses(packaged, resolved + appJar)
+        verifyDesktopClassReferences(packaged, sources.getValue("bcprov-jdk18on"))
     }
 }
 val trimmedDesktopJars = fileTree(trimmedDesktopJarsDir) {
@@ -1624,13 +1779,14 @@ val trimmedDesktopJars = fileTree(trimmedDesktopJarsDir) {
     builtBy(trimDesktopRuntimeJars)
 }
 
-/** Fails unless [jars] holds exactly one trimmed copy of each trimmed module. */
+/** Fails unless [jars] holds one trimmed copy of each trimmed module and every class that its classes need. */
 fun verifyPackagedDesktopJars(jars: Collection<File>) {
     for (module in trimmedDesktopJarModules) {
         val jar = jars.singleOrNull { trimmedDesktopJarModule(it.name) == module }
             ?: throw GradleException("REFUSING TO PACKAGE: expected exactly one $module jar in the package input")
         verifyTrimmedDesktopJar(jar)
     }
+    verifyNoMissingDesktopClasses(jars.filter { it.extension == "jar" }, desktopRuntimeJars.files.filter { it.extension == "jar" })
 }
 
 val stageDesktopJpackageInput = tasks.register<Sync>("stageDesktopJpackageInput") {
@@ -1647,7 +1803,7 @@ val stageDesktopJpackageInput = tasks.register<Sync>("stageDesktopJpackageInput"
     inputs.property("linuxSourceSha", linuxSourceMaterialsSha256 ?: "")
     into(layout.buildDirectory.dir("jpackage-input"))
     from(tasks.named("jar"))
-    from(desktopRuntimeJars.filter { trimmedDesktopJarModule(it.name) == null })
+    from(desktopRuntimeJars - repackagedDesktopJars)
     from(trimmedDesktopJars)
     from(stagePackagedLicenseResources) { into("licenses") }
     val os = org.gradle.internal.os.OperatingSystem.current()
@@ -1739,7 +1895,7 @@ afterEvaluate {
     for (taskName in jpackageTaskNames) {
         tasks.named<org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask>(taskName) {
             val runtimeFiles = project.files(files.from.toList())
-            files.setFrom(runtimeFiles.filter { trimmedDesktopJarModule(it.name) == null }, trimmedDesktopJars)
+            files.setFrom(runtimeFiles - repackagedDesktopJars, trimmedDesktopJars)
             doFirst { verifyPackagedDesktopJars(files.files) }
         }
     }

@@ -1,11 +1,19 @@
 package com.dialbird.app.windows.agent
 
+import com.dialbird.app.data.config.PairingTls
+import com.dialbird.app.data.config.forgetCachedCompanionServerIdentity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.windows.PairedCompanionClient
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsTlsKeyStore
 import com.dialbird.app.recording.Recording
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -20,6 +28,9 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Resetting pairing from the desktop app must take effect in a companion server that is already running. */
 class CompanionPairingResetTest {
@@ -71,6 +82,89 @@ class CompanionPairingResetTest {
         val fresh = pairBearerToken(client, base, newSecret)
         assertEquals(200, statusCode(client, base, fresh))
         assertEquals(401, statusCode(client, base, bearer))
+    }
+
+    @Test
+    fun runningServerNoticesAReplacedTlsKeyVaultAndServesTheNewIdentityAfterARestart() = withServer { paths, server ->
+        server.start()
+        val oldFingerprint = server.fingerprint
+        assertTrue(server.isIdentityCurrent())
+        val desktopPaths = paths.asDesktopPaths()
+        val tlsKeys = desktopPaths.tlsKeysFile
+        val appStore = WindowsTlsKeyStore(desktopPaths)
+        assertFalse("A readable key vault must be kept", appStore.replaceUnreadableTlsKeyVault())
+
+        tlsKeys.writeText("not a vault")
+        assertTrue("An unreadable vault alone must not interrupt a running server", server.isIdentityCurrent())
+        assertTrue(appStore.replaceUnreadableTlsKeyVault())
+        appStore.registerGlobally()
+        forgetCachedCompanionServerIdentity()
+        PairingTls.loadOrCreateCompanionServerIdentity()
+
+        assertFalse(server.isIdentityCurrent())
+        assertEquals("not a vault", tlsKeys.parentFile.listFiles()!!.single { ".unreadable." in it.name }.readText())
+        LanDvrCompanionServer(
+            paths = paths,
+            bindAddress = InetAddress.getByName("127.0.0.1"),
+            requestedPort = 0,
+            allowLoopback = true,
+            scheduleWindowsTasks = false,
+        ).use { restarted ->
+            val base = "https://127.0.0.1:${restarted.start()}"
+            assertNotEquals(oldFingerprint, restarted.fingerprint)
+            assertTrue(restarted.isIdentityCurrent())
+            val client = createPinnedClient(restarted.fingerprint)
+            assertEquals(200, statusCode(client, base, pairBearerToken(client, base, restarted.pairingSecret())))
+        }
+    }
+
+    @Test
+    fun daemonRestartsTheServerAndItsAdvertisementWhenTheIdentityChanges() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val events = CopyOnWriteArrayList<String>()
+        val firstIsCurrent = AtomicBoolean(true)
+        val starts = AtomicInteger(0)
+        val readvertised = CompletableDeferred<Unit>()
+        try {
+            val handles = DvrAgentRunner.startDaemonSession(
+                scope = scope,
+                companionFactory = {
+                    val id = starts.incrementAndGet()
+                    object : DvrAgentRunner.DaemonCompanionHandle {
+                        override val fingerprint = "FP$id"
+                        override fun start(): Int = 44993.also { events.add("start:$id") }
+                        override fun close() {
+                            events.add("close:$id")
+                        }
+                        override fun isIdentityCurrent(): Boolean = id != 1 || firstIsCurrent.get()
+                    }
+                },
+                mdnsFactory = { _, fingerprint ->
+                    object : DvrAgentRunner.DaemonMdnsHandle {
+                        override fun start() {
+                            events.add("mdns:$fingerprint")
+                            if (fingerprint == "FP2") readvertised.complete(Unit)
+                        }
+                        override fun close() {
+                            events.add("mdns-close:$fingerprint")
+                        }
+                    }
+                },
+                recoverAction = {},
+                identityCheckMs = 10L,
+            )
+            assertEquals("FP1", handles.companion?.fingerprint)
+            firstIsCurrent.set(false)
+            withTimeout(5_000L) { readvertised.await() }
+            assertEquals(listOf("start:1", "mdns:FP1", "mdns-close:FP1", "close:1", "start:2", "mdns:FP2"), events.toList())
+            assertEquals("FP2", handles.companion?.fingerprint)
+
+            handles.mdns?.close()
+            handles.companion?.close()
+            assertEquals(listOf("mdns-close:FP2", "close:2"), events.takeLast(2))
+        } finally {
+            scope.cancel()
+        }
     }
 
     @Test

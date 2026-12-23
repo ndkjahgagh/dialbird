@@ -7,6 +7,9 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.Base64
 
+/** The vault file itself is damaged. This is found before any key is used, so no key can ever open it. */
+internal class DamagedVaultException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+
 /**
  * Shared v1 DPAPI / v2 AES-256-GCM encrypted vault codec used by [DesktopCredentialStore],
  * [com.dialbird.app.data.windows.WindowsTlsKeyStore], and sealed non-Windows parental stores
@@ -46,17 +49,17 @@ internal object DesktopEncryptedVaultCodec {
     ): ByteArray {
         val rawText = file.readText(Charsets.UTF_8)
         if (rawText.isBlank()) {
-            throw IllegalStateException("Encrypted $vaultLabel file is empty/corrupted: $file")
+            throw DamagedVaultException("Encrypted $vaultLabel file is empty/corrupted: $file")
         }
         val envelope = try {
             envelopeJson.decodeFromString(VaultEnvelope.serializer(), rawText)
-        } catch (e: Throwable) {
-            throw IllegalStateException("Encrypted $vaultLabel envelope is malformed: $file", e)
+        } catch (e: Exception) {
+            throw DamagedVaultException("Encrypted $vaultLabel envelope is malformed: $file", e)
         }
         val cipherBytes = try {
             Base64.getDecoder().decode(envelope.ciphertextBase64)
-        } catch (e: Throwable) {
-            throw IllegalStateException("Encrypted $vaultLabel ciphertext is invalid Base64: $file", e)
+        } catch (e: Exception) {
+            throw DamagedVaultException("Encrypted $vaultLabel ciphertext is invalid Base64: $file", e)
         }
         return when (envelope.version) {
             1 -> {
@@ -71,11 +74,11 @@ internal object DesktopEncryptedVaultCodec {
                 }
                 val iv = try {
                     Base64.getDecoder().decode(envelope.ivBase64 ?: "")
-                } catch (e: Throwable) {
-                    throw IllegalStateException("Invalid AES-GCM IV in $vaultLabel: $file", e)
+                } catch (e: Exception) {
+                    throw DamagedVaultException("Invalid AES-GCM IV in $vaultLabel: $file", e)
                 }
                 if (iv.size != GCM_IV_BYTES || cipherBytes.size < GCM_MIN_CIPHERTEXT_BYTES) {
-                    throw IllegalStateException("Malformed AES-GCM envelope in $vaultLabel: $file")
+                    throw DamagedVaultException("Malformed AES-GCM envelope in $vaultLabel: $file")
                 }
                 val legacyFactory = if (
                     !hasCustomKeyProvider &&

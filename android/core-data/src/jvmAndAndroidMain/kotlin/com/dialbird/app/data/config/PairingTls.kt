@@ -37,6 +37,7 @@ internal expect fun loadOrCreateTlsIdentity(
 object PairingTls {
     private const val ALIAS = "dialbird_pairing_tls_ec_p256"
     private const val CLONE_SESSION_ALIAS = "dialbird_clone_session_tls_ec_p256"
+    const val COMPANION_ALIAS = "dialbird_dvr_companion_tls_ec_p256"
 
     fun createServer(
         rotateKey: Boolean = false,
@@ -100,7 +101,7 @@ object PairingTls {
             .joinToString(if (includeColons) ":" else "") { String.format(Locale.US, "%02X", it) }
 
     fun loadOrCreateCompanionServerIdentity(
-        alias: String = "dialbird_dvr_companion_tls_ec_p256",
+        alias: String = COMPANION_ALIAS,
         bindAddress: InetAddress? = null,
     ): Pair<java.security.PrivateKey, Array<X509Certificate>> {
         val identity = loadOrCreateTlsIdentity(alias = alias, rotateKey = false)
