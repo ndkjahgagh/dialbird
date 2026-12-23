@@ -1681,6 +1681,7 @@ class LibMpvPlaybackEngine(
                         isMultiView = currentConfig.isMultiView,
                         format = currentConfig.forcedFormat,
                         backupDnsAttempted = currentConfig.backupDnsAttempted,
+                        formatFlipAttempted = it.formatFlipAttempted,
                         status = SlotPlaybackStatus.ERROR,
                         errorCode = PlaybackErrorCode.UNAVAILABLE,
                         errorMessage = evt.localizedMessage,
@@ -1778,7 +1779,8 @@ class LibMpvPlaybackEngine(
                     desiredPlayWhenReady = config.playWhenReady
                     updateSlotState(slotId) {
                         it.copy(channelId = config.channelId, isLive = config.isLive,
-                            isMultiView = config.isMultiView, playWhenReady = config.playWhenReady)
+                            isMultiView = config.isMultiView, playWhenReady = config.playWhenReady,
+                            formatFlipAttempted = it.formatFlipAttempted && it.channelId == config.channelId)
                     }
                     next
                 } else {
@@ -2152,6 +2154,7 @@ class LibMpvPlaybackEngine(
                                 hasMediaSession = config.enableMediaSession,
                                 prepGen = slotPrepGen,
                                 backupDnsAttempted = config.backupDnsAttempted,
+                                formatFlipAttempted = it.formatFlipAttempted,
                                 audioGainPercent = clampedGain,
                                 activeEngineBackend = BACKEND_NAME,
                             )
@@ -2559,7 +2562,13 @@ class LibMpvPlaybackEngine(
         override fun seekTo(positionMs: Long) {
             interruptVideoObservation()
             val gen = openGeneration.get()
-            val secs = String.format(Locale.US, "%.3f", positionMs.coerceAtLeast(0L) / 1000.0)
+            val targetMs = positionMs.coerceAtLeast(0L)
+            // A seek past the end can finish the file before mpv reports a new time.
+            if (positionGen == gen) {
+                cachedTimePosSec = targetMs / 1000.0
+                cachedPositionMs = targetMs
+            }
+            val secs = String.format(Locale.US, "%.3f", targetMs / 1000.0)
             withLiveMpv(expectedGen = gen) { mpv ->
                 LibMpvNative.command(mpv, "seek", secs, "absolute")
                 if (isPausedState) {
@@ -2683,6 +2692,9 @@ class LibMpvPlaybackEngine(
             }
         }
 
+        override fun resetRetryFlags() = updateSlotState(slotId) { it.copy(formatFlipAttempted = false) }
+        override fun markFormatFlipAttempted() = updateSlotState(slotId) { it.copy(formatFlipAttempted = true) }
+
         override fun currentPositionMs(): Long? =
             if (mpvPtr != null && positionGen == openGeneration.get()) cachedPositionMs else null
 
@@ -2710,17 +2722,7 @@ class LibMpvPlaybackEngine(
                 isSeekable = cachedSeekable,
                 cacheEndSec = cachedCacheEndSec,
             ) ?: return false
-            interruptVideoObservation()
-            val gen = openGeneration.get()
-            cachedTimePosSec = targetSec
-            cachedPositionMs = (targetSec * 1000.0).toLong().coerceAtLeast(0L)
-            val secs = String.format(Locale.US, "%.3f", targetSec)
-            withLiveMpv(expectedGen = gen) { mpv ->
-                LibMpvNative.command(mpv, "seek", secs, "absolute")
-                if (isPausedState) {
-                    renderPipeline.triggerPausedFrameDrain()
-                }
-            }
+            seekTo((targetSec * 1000.0).toLong())
             return true
         }
 

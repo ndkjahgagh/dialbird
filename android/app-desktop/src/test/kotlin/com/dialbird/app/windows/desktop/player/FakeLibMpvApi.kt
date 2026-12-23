@@ -22,6 +22,10 @@ internal class FakeLibMpvApi : LibMpvApi {
 
     val loads = CopyOnWriteArrayList<Load>()
     val strings = ConcurrentHashMap<String, String>()
+
+    /** Ends every load at once with this mpv error. */
+    @Volatile
+    var loadError: Int? = null
     private val flags = ConcurrentHashMap<String, Boolean>()
     private val events = LinkedBlockingQueue<QueuedEvent>()
     // JNA frees native memory once its Java owner is collected.
@@ -95,6 +99,14 @@ internal class FakeLibMpvApi : LibMpvApi {
         val command = args.getStringArray(0L, "UTF-8")
         if (command.firstOrNull() == "loadfile") {
             loads.add(Load(url = command[1], paused = flags["pause"] == true, vid = strings["vid"]))
+            loadError?.let { error ->
+                val end = allocate().apply {
+                    setInt(0, LibMpvNative.MPV_END_FILE_REASON_ERROR)
+                    setInt(4, error)
+                }
+                events.put(QueuedEvent(LibMpvNative.MPV_EVENT_START_FILE, null, CountDownLatch(1)))
+                events.put(QueuedEvent(LibMpvNative.MPV_EVENT_END_FILE, end, CountDownLatch(1)))
+            }
         }
         return 0
     }
