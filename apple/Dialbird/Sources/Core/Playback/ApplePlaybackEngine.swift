@@ -851,7 +851,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             headers: headers,
             config: config,
             expectedGeneration: gen,
-            notBefore: settleUntil ?? .now()
+            notBefore: settleUntil
         )
     }
 
@@ -980,7 +980,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         headers: [String: String],
         config: SlotPlaybackConfig,
         expectedGeneration: UInt64,
-        notBefore: DispatchTime = .now()
+        notBefore: DispatchTime? = nil
     ) {
         guard isCurrentGeneration(expectedGeneration) else { return }
         guard !urlString.isEmpty,
@@ -1009,7 +1009,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         }
 
         let preferMpv = shouldUseMpvBackend(url: url, config: config)
-        DispatchQueue.main.asyncAfter(deadline: notBefore) { [weak self] in
+        let start: @Sendable () -> Void = { [weak self] in
             guard let self, self.isCurrentGeneration(expectedGeneration) else { return }
             let renderView = self.currentBoundRenderView() ?? self.engine?.slotRenderViewOnMain(forSlotId: self.slotId)
             if preferMpv {
@@ -1029,6 +1029,12 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
                     expectedGeneration: expectedGeneration
                 )
             }
+        }
+        // A timer can fire late on a busy device, so only a stream that has to wait uses one.
+        if let notBefore {
+            DispatchQueue.main.asyncAfter(deadline: notBefore, execute: start)
+        } else {
+            DispatchQueue.main.async(execute: start)
         }
     }
 
