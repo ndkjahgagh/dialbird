@@ -1232,6 +1232,89 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
     }
 
     @MainActor
+    func testLibmpvOpenHonorsPauseAndPlayIssuedBeforeTheHandleStarts() async throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        let request = AppleModelBuilders.shared.makePlaybackRequest(
+            url: "https://192.0.2.10/live.ts", userAgent: "UA", headers: [:], allowPrivateLan: false
+        )
+        // The first open creates a handle; the later ones can reuse it. The command always contradicts the config.
+        for wantsPlayback in [false, true, false] {
+            slot.mpvSessionQueue.suspend()
+            slot.openResolvedStream(
+                resolved: request,
+                config: livePlaybackConfig().withPlayWhenReady(playWhenReady: !wantsPlayback)
+            )
+            // Let the main-queue hop run so the start is waiting on the suspended session queue.
+            for _ in 0..<5 {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            slot.setPlayWhenReady(playWhenReady: wantsPlayback)
+            slot.mpvSessionQueue.resume()
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                slot.mpvSessionQueue.async { continuation.resume() }
+            }
+
+            XCTAssertTrue(slot.isMpvBackendActive())
+            let nativePaused = slot.mpvLifecycle?.withActiveHandle { slot.mpvGetFlag($0, "pause") }
+            XCTAssertEqual(nativePaused, !wantsPlayback)
+            // Observed-property events are delivered asynchronously and must not undo the command.
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            XCTAssertEqual(slot.mpvPaused, !wantsPlayback)
+            XCTAssertEqual(slot.currentConfig?.playWhenReady, wantsPlayback)
+            XCTAssertEqual(engine.slotState(slotId: 0)?.playWhenReady, wantsPlayback)
+        }
+    }
+
+    @MainActor
+    func testLibmpvInitialPropertyEventsDoNotReportPlaybackBeforeTheFileLoads() throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        let config = livePlaybackConfig()
+        slot.currentConfig = config
+        slot.openGeneration = 7
+        engine.beginOrUpdateSlotOpening(slotId: 0, config: config, streamUrl: "https://cdn.example.invalid/live.ts")
+        func deliver(_ name: String, _ value: Bool?) {
+            var flag: Int32 = value == true ? 1 : 0
+            withUnsafeMutablePointer(to: &flag) { pointer in
+                slot.handleMpvFlagProperty(
+                    name: name,
+                    hasFlagFormat: value != nil,
+                    data: value == nil ? nil : UnsafeMutableRawPointer(pointer),
+                    generation: 7
+                )
+            }
+        }
+        func assertStillOpening(line: UInt = #line) {
+            let state = engine.slotState(slotId: 0)
+            XCTAssertEqual(state?.status, .buffering, line: line)
+            XCTAssertEqual(state?.isBuffering, true, line: line)
+            XCTAssertEqual(state?.isPlaying, false, line: line)
+        }
+
+        deliver("pause", false)
+        assertStillOpening()
+        deliver("paused-for-cache", nil)
+        assertStillOpening()
+        XCTAssertEqual(engine.slotState(slotId: 0)?.playWhenReady, true)
+
+        slot.mpvLoadedGeneration = 7
+        deliver("paused-for-cache", false)
+        XCTAssertEqual(engine.slotState(slotId: 0)?.status, .ready)
+        XCTAssertEqual(engine.slotState(slotId: 0)?.isPlaying, true)
+        deliver("pause", true)
+        XCTAssertEqual(engine.slotState(slotId: 0)?.isPlaying, false)
+        deliver("pause", false)
+        XCTAssertEqual(engine.slotState(slotId: 0)?.isPlaying, true)
+        // Losing the value later must not clear a stall that is still in progress.
+        deliver("paused-for-cache", true)
+        deliver("paused-for-cache", nil)
+        XCTAssertEqual(engine.slotState(slotId: 0)?.isBuffering, true)
+    }
+
+    @MainActor
     func testLiveStallNotificationCountsOnceAcrossPausedAndWaitingCallbacks() throws {
         let engine = ApplePlaybackEngine()
         defer { engine.releaseSlot(slotId: 0) }

@@ -247,6 +247,7 @@ enum AppleStreamSecurity {
     static func sanitizedRedirectRequest(
         initialOrigin: NormalizedOrigin?,
         initialTargetIsLan: Bool = false,
+        initialHostIsSplitDnsLan: Bool = false,
         redirectedRequest: URLRequest,
         customAuthHeaderNames: Set<String> = [],
         from currentUrl: URL? = nil,
@@ -258,6 +259,7 @@ enum AppleStreamSecurity {
             from: currentUrl,
             initialOrigin: initialOrigin,
             initialTargetIsLan: initialTargetIsLan,
+            initialHostIsSplitDnsLan: initialHostIsSplitDnsLan,
             stillSameOrigin: stillSameOrigin,
             leftLanZone: leftLanZone,
             newRequest: redirectedRequest,
@@ -273,19 +275,24 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
     struct RedirectPolicyContext {
         let initialOrigin: AppleStreamSecurity.NormalizedOrigin?
         let initialTargetIsLan: Bool
+        /// Private addresses a split-DNS origin resolved to; empty when the host itself names a LAN or public target.
+        let originPinnedIps: Set<String>
         let customAuthHeaderNames: Set<String>
         let blockHttpsDowngrade: Bool
         let validateResolvedDns: Bool
+        var initialHostIsSplitDnsLan: Bool { !originPinnedIps.isEmpty }
 
         init(
             initialOrigin: AppleStreamSecurity.NormalizedOrigin?,
             initialTargetIsLan: Bool = false,
+            originPinnedIps: Set<String> = [],
             customAuthHeaderNames: Set<String>,
             blockHttpsDowngrade: Bool = false,
             validateResolvedDns: Bool = false
         ) {
             self.initialOrigin = initialOrigin
             self.initialTargetIsLan = initialTargetIsLan
+            self.originPinnedIps = originPinnedIps
             self.customAuthHeaderNames = customAuthHeaderNames
             self.blockHttpsDowngrade = blockHttpsDowngrade
             self.validateResolvedDns = validateResolvedDns
@@ -550,6 +557,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
             from: response.url ?? task.currentRequest?.url ?? task.originalRequest?.url,
             initialOrigin: effectiveOrigin,
             initialTargetIsLan: initialTargetIsLan,
+            initialHostIsSplitDnsLan: registered?.initialHostIsSplitDnsLan ?? false,
             stillSameOrigin: priorHop.stillSameOrigin,
             leftLanZone: priorHop.leftLanZone,
             newRequest: request,
@@ -565,10 +573,11 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         // Defense-in-depth DNS resolution validation on redirect hops for non-mock sessions.
         if registered?.validateResolvedDns == true, let targetHost = sanitized.url?.host {
             let allowPrivateForHop = initialTargetIsLan && !eval.nextLeftLanZone
-            guard AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(
-                host: targetHost,
-                allowPrivateLan: allowPrivateForHop
-            ) != nil else {
+            let resolution = AppleNetworkAddressPolicy.enforcingPinnedLanAddresses(
+                AppleNetworkAddressPolicy.resolveUpstream(host: targetHost, allowPrivateLan: allowPrivateForHop),
+                pinnedIps: registered?.originPinnedIps ?? []
+            )
+            guard case .approved = resolution else {
                 completionHandler(nil)
                 return
             }
@@ -655,6 +664,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
                 from: currentUrl,
                 initialOrigin: state.policy.initialOrigin,
                 initialTargetIsLan: state.policy.initialTargetIsLan,
+                initialHostIsSplitDnsLan: state.policy.initialHostIsSplitDnsLan,
                 stillSameOrigin: state.hopProgress.stillSameOrigin,
                 leftLanZone: state.hopProgress.leftLanZone,
                 newRequest: candidateReq,
@@ -950,6 +960,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         return AppleStreamSecurity.sanitizedRedirectRequest(
             initialOrigin: policy.initialOrigin,
             initialTargetIsLan: policy.initialTargetIsLan,
+            initialHostIsSplitDnsLan: policy.initialHostIsSplitDnsLan,
             redirectedRequest: request,
             customAuthHeaderNames: policy.customAuthHeaderNames,
             from: response.url,
@@ -1323,7 +1334,10 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         let targetUrl: URL
         let initialTail: String
         let initialOrigin: AppleStreamSecurity.NormalizedOrigin
-        let initialTargetIsLan: Bool
+        var initialTargetIsLan: Bool
+        /// A LAN-authorized route with a public-looking host stays pending until its first request resolves it.
+        var originZonePending: Bool
+        var originPinnedIps: Set<String> = []
         let headers: [String: String]
         let customAuthHeaderNames: Set<String>
     }
@@ -1425,6 +1439,7 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
     private let delegate = AppleOriginBoundRedirectDelegate()
     private let baseConfig: URLSessionConfiguration
     private let usesCustomUrlProtocol: Bool
+    private let systemLookup: (String) -> [String]?
     private let session: URLSession
     private var listener: NWListener?
     private var port: UInt16 = 0
@@ -1438,7 +1453,11 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
     private var poolPruneScheduled = false
     private var pathObserverToken: UUID?
 
-    init(configuration config: URLSessionConfiguration = .ephemeral) {
+    init(
+        configuration config: URLSessionConfiguration = .ephemeral,
+        systemLookup: @escaping (String) -> [String]? = { AppleNetworkAddressPolicy.systemAddresses(host: $0) }
+    ) {
+        self.systemLookup = systemLookup
         let opQueue = OperationQueue()
         opQueue.name = "com.dialbird.auth.proxy.session"
         opQueue.maxConcurrentOperationCount = 1
@@ -1551,15 +1570,18 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
 
         let tail = Self.safePathTail(for: targetUrl)
         let routeId = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let hostNamesLan = AppleStreamSecurity.isPrivateOrLanHostOrTunnel(origin.host)
         routes[routeId] = RouteEntry(
             targetUrl: targetUrl,
             initialTail: tail,
             initialOrigin: origin,
             // H27 / H06: Only treat the initial route as LAN-authorized when allowPrivateLan is true
             // AND the initial origin is a private/LAN/tunnel host (not loopback/metadata or a public URL).
+            // Any other host is resolved before its first request, in case split DNS puts it on the LAN.
             initialTargetIsLan: allowPrivateLan
-                && AppleStreamSecurity.isPrivateOrLanHostOrTunnel(origin.host)
+                && hostNamesLan
                 && !AppleNetworkAddressPolicy.isLoopbackOrMetadataHost(origin.host),
+            originZonePending: allowPrivateLan && !hostNamesLan,
             headers: headers,
             customAuthHeaderNames: customAuthHeaderNames
         )
@@ -2004,6 +2026,39 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         return routes[routeId]?.initialTargetIsLan
     }
 
+    /// Blocking DNS lookup: call off the main thread and off `queue`. The first conclusive answer is final for
+    /// the route, so a later DNS change can neither grant LAN access nor widen it; a failed lookup is retried.
+    func resolveOriginZoneIfPending(routeId: String) {
+        condition.lock()
+        let pendingHost = routes[routeId].flatMap { $0.originZonePending ? $0.initialOrigin.host : nil }
+        condition.unlock()
+        guard let host = pendingHost else { return }
+
+        let dnsCache = AppleDnsCache.shared
+        let cacheGeneration = dnsCache.currentGeneration()
+        let zone = AppleNetworkAddressPolicy.splitDnsZone(host: host, systemLookup: systemLookup)
+
+        condition.lock()
+        guard var entry = routes[routeId], entry.originZonePending else {
+            condition.unlock()
+            return
+        }
+        switch zone {
+        case .lan(let ips):
+            entry.initialTargetIsLan = true
+            entry.originPinnedIps = Set(ips.map { $0.lowercased() })
+            entry.originZonePending = false
+            // An older cached answer would otherwise be checked against, and fail, the new pin.
+            dnsCache.set(host: host, allowPrivateLan: true, ips: ips, expectedGeneration: cacheGeneration)
+        case .notLan:
+            entry.originZonePending = false
+        case .unresolved:
+            break
+        }
+        routes[routeId] = entry
+        condition.unlock()
+    }
+
     func revokeRoute(_ routeId: String?) {
         guard let routeId, !routeId.isEmpty else { return }
         condition.lock()
@@ -2101,7 +2156,7 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         }
     }
 
-    private func dispatchParsedRequest(conn: NWConnection, headerData: Data) {
+    private func dispatchParsedRequest(conn: NWConnection, headerData: Data, originZoneChecked: Bool = false) {
         guard let raw = String(data: headerData, encoding: .utf8) else {
             sendSimpleErrorAndClose(conn: conn, status: "400 Bad Request")
             return
@@ -2135,6 +2190,19 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         condition.unlock()
         guard let entry else {
             sendSimpleErrorAndClose(conn: conn, status: "404 Not Found")
+            return
+        }
+        if entry.originZonePending && !originZoneChecked {
+            dnsQueue.async { [weak self] in
+                guard let self else {
+                    conn.cancel()
+                    return
+                }
+                self.resolveOriginZoneIfPending(routeId: routeId)
+                self.queue.async {
+                    self.dispatchParsedRequest(conn: conn, headerData: headerData, originZoneChecked: true)
+                }
+            }
             return
         }
 
@@ -2202,6 +2270,7 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
             policy: AppleOriginBoundRedirectDelegate.RedirectPolicyContext(
                 initialOrigin: entry.initialOrigin,
                 initialTargetIsLan: entry.initialTargetIsLan,
+                originPinnedIps: entry.originPinnedIps,
                 customAuthHeaderNames: entry.customAuthHeaderNames,
                 blockHttpsDowngrade: blockDowngrade,
                 validateResolvedDns: !usesCustomUrlProtocol
@@ -2289,9 +2358,13 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
             // A LAN-origin route may contain split-DNS names even after a redirect.
             let useDoh = !state.policy.initialTargetIsLan && IptvHttpClient.Companion.shared.isDohEnabled()
             let providerId = useDoh ? IptvHttpClient.Companion.shared.currentDohProvider().id : nil
-            switch AppleNetworkAddressPolicy.resolveUpstream(
-                host: origin.host, allowPrivateLan: allowPrivateForHop, dohProviderId: providerId
-            ) {
+            let resolution = AppleNetworkAddressPolicy.enforcingPinnedLanAddresses(
+                AppleNetworkAddressPolicy.resolveUpstream(
+                    host: origin.host, allowPrivateLan: allowPrivateForHop, dohProviderId: providerId
+                ),
+                pinnedIps: state.policy.originPinnedIps
+            )
+            switch resolution {
             case .approved(let ips): resolvedIps = ips
             case .dnsFailure:
                 self.delegate.cancelStream(state)

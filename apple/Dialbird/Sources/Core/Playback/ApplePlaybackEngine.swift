@@ -644,6 +644,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     let mpvStateLock = NSLock()
     var mpvPaused = false
     var mpvBuffering = false
+    /// Open generation whose file mpv has finished loading; 0 while an open is still in progress.
+    var mpvLoadedGeneration: UInt64 = 0
     var lastObservedHttpStatus: Int32?
     var lastObservedRetryAfter: String?
     #endif

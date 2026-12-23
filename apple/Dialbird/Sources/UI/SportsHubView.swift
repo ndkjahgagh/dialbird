@@ -1,6 +1,41 @@
 import SwiftUI
 import DialbirdCore
 
+enum SportsGameStatusText {
+    /// Scheduled games are formatted from `startTs`: the feed's own status text is English with a US Eastern time.
+    static func resolve(
+        game: GameEventItem,
+        spoilerSafe: Bool,
+        alwaysIncludeDate: Bool,
+        use24Hour: Bool,
+        timeZone: TimeZone,
+        locale: Locale,
+        localize: (String) -> String
+    ) -> String {
+        let category = GameScorecardPolicy.shared.classifyGameStatus(game: game)
+        if category == .postponed { return localize("sports_status_postponed") }
+        if category == .canceled { return localize("sports_status_canceled") }
+        if category == .scheduled && game.startTs > 0 {
+            var calendar = Calendar.current
+            calendar.timeZone = timeZone
+            let start = Date(timeIntervalSince1970: TimeInterval(game.startTs))
+            if !alwaysIncludeDate && calendar.isDateInToday(start) {
+                return DialbirdTimeFormatter.formatClockTime(epochSec: game.startTs, use24Hour: use24Hour, timeZone: timeZone, locale: locale)
+            }
+            return DialbirdTimeFormatter.formatDateAndTime(epochMs: game.startTs * 1000, use24Hour: use24Hour, timeZone: timeZone, locale: locale)
+        }
+        let detail = game.statusDetail.trimmingCharacters(in: .whitespacesAndNewlines)
+        if category != .scheduled && (spoilerSafe || detail.isEmpty) {
+            return localize(game.isCompleted ? "sports_status_final" : "common_live")
+        }
+        if detail.isEmpty { return localize("sports_status_scheduled") }
+        if detail.caseInsensitiveCompare("Provider listing") == .orderedSame {
+            return localize("sports_status_provider_listing")
+        }
+        return detail
+    }
+}
+
 struct SportsHubView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
@@ -160,25 +195,7 @@ struct SportsHubView: View {
                         .font(DialbirdTheme.font(11, weight: .bold))
                         .foregroundStyle(game.isLive ? theme.liveGreen : theme.accentText)
                     Spacer()
-                    let statusText: String = {
-                        if category == .postponed { return model.loc("sports_status_postponed") }
-                        if category == .canceled { return model.loc("sports_status_canceled") }
-                        if category == .scheduled {
-                            var calendar = Calendar.current
-                            calendar.timeZone = tz
-                            if calendar.isDateInToday(Date(timeIntervalSince1970: TimeInterval(game.startTs))) {
-                                return DialbirdTimeFormatter.formatClockTime(epochSec: game.startTs, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)
-                            }
-                            return DialbirdTimeFormatter.formatDateAndTime(epochMs: game.startTs * 1000, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)
-                        }
-                        if spoilerSafe && (game.isLive || game.isCompleted) {
-                            return game.isLive ? model.loc("common_live") : model.loc("sports_status_final", fallback: "Final")
-                        }
-                        return game.statusDetail.isEmpty
-                            ? DialbirdTimeFormatter.formatClockTime(epochSec: game.startTs, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale)
-                            : game.statusDetail
-                    }()
-                    Text(statusText)
+                    Text(gameStatusText(game, state: st, tz: tz, alwaysIncludeDate: false))
                         .font(DialbirdTheme.font(11, weight: .medium))
                         .foregroundStyle(theme.textMuted)
                 }
@@ -263,8 +280,21 @@ struct SportsHubView: View {
         }
     }
 
+    private func gameStatusText(_ game: GameEventItem, state st: MainUiState, tz: TimeZone, alwaysIncludeDate: Bool) -> String {
+        SportsGameStatusText.resolve(
+            game: game,
+            spoilerSafe: st.scoreAlertsSpoilerSafe,
+            alwaysIncludeDate: alwaysIncludeDate,
+            use24Hour: st.use24HourTime,
+            timeZone: tz,
+            locale: model.activeLocale,
+            localize: { model.loc($0) }
+        )
+    }
+
     @ViewBuilder
     private func myTeamsContent(_ st: MainUiState) -> some View {
+        let tz = DialbirdTimeFormatter.resolvedTimeZone(useDeviceLocal: st.useDeviceLocalTimezone, manualId: st.manualTimezoneId)
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if !st.myTeams.isEmpty {
@@ -281,9 +311,7 @@ struct SportsHubView: View {
                                     .buttonStyle(.borderedProminent)
                                     .tint(theme.accent)
                                 } else if let next = card.nextGame {
-                                    let nextDetail = (st.scoreAlertsSpoilerSafe && (next.isLive || next.isCompleted))
-                                        ? (next.isLive ? model.loc("common_live") : model.loc("sports_status_final"))
-                                        : next.statusDetail
+                                    let nextDetail = gameStatusText(next, state: st, tz: tz, alwaysIncludeDate: true)
                                     Text("\(next.title) · \(nextDetail)")
                                         .font(DialbirdTheme.font(13))
                                         .foregroundStyle(theme.textMuted)

@@ -202,7 +202,7 @@ struct WatchNowHomeView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 12) {
                                 ForEach(st.vodDownloads.prefix(8), id: \.downloadId) { dl in
-                                    PlexOfflineDownloadRowCard(download: dl, isKidsRestricted: st.isMutationRestricted)
+                                    PlexOfflineDownloadRowCard(download: dl, isMutationRestricted: st.isMutationRestricted)
                                         .frame(width: 260)
                                 }
                             }
@@ -667,7 +667,7 @@ struct WatchNowHomeView: View {
         DialbirdSurfaceCard(padding: 12) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text(item.itemKind.uppercased())
+                    Text((item.sourceId == "jellyfin" ? "jellyfin" : item.itemKind).uppercased())
                         .font(DialbirdTheme.font(10, weight: .bold))
                         .foregroundStyle(theme.accentText)
                     Spacer()

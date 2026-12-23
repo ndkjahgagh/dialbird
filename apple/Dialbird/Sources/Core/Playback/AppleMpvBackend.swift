@@ -434,6 +434,33 @@ extension ApplePlayerSlotHandle {
     }
 
     #if canImport(Libmpv) || canImport(MPVKit)
+    private func latestPlayWhenReady(fallback config: SlotPlaybackConfig) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return currentConfig?.playWhenReady ?? config.playWhenReady
+    }
+
+    /// Call after publishing `backend = .mpv`. play()/pause() store their intent before touching mpv, so once
+    /// the stored intent matches what was written here, a later command's own write lands after this one.
+    private func applyLatestPlayIntent(
+        to lifecycle: AppleMpvLifecycleCoordinator,
+        fallback config: SlotPlaybackConfig
+    ) {
+        var playWhenReady = latestPlayWhenReady(fallback: config)
+        while true {
+            let applied = playWhenReady
+            mpvStateLock.lock()
+            mpvPaused = !applied
+            mpvStateLock.unlock()
+            lifecycle.withActiveHandle { mpv in
+                var pauseFlag: Int32 = applied ? 0 : 1
+                _ = mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &pauseFlag)
+            }
+            playWhenReady = latestPlayWhenReady(fallback: config)
+            if playWhenReady == applied { return }
+        }
+    }
+
     private func startMpvOnSessionQueue(
         url: URL,
         headers: [String: String],
@@ -497,6 +524,8 @@ extension ApplePlayerSlotHandle {
             return
         }
 
+        // The config was captured when the open began; a pause or play may have arrived since.
+        let initialPlayWhenReady = latestPlayWhenReady(fallback: config)
         let profile = AppleMpvOptionBuilder.build(
             url: loadUrl,
             engineConfig: config.engineConfig,
@@ -504,7 +533,7 @@ extension ApplePlayerSlotHandle {
             isMultiView: config.isMultiView,
             videoDecoderOverride: config.videoDecoderOverride,
             startPositionMs: overrideStartPositionMs ?? config.startPositionMs?.int64Value,
-            playWhenReady: config.playWhenReady,
+            playWhenReady: initialPlayWhenReady,
             subUseMargins: subUseMargins
         )
         let structuralKey = AppleMpvStructuralKey(
@@ -543,7 +572,7 @@ extension ApplePlayerSlotHandle {
                     : "none"
                 var ok = true
                 if mpv_set_property_string(handle, "start", startStr) < 0 { ok = false }
-                var pauseFlag: Int32 = config.playWhenReady ? 0 : 1
+                var pauseFlag: Int32 = initialPlayWhenReady ? 0 : 1
                 if mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag) < 0 { ok = false }
                 if mpv_set_property_string(handle, "sub-ass", config.engineConfig.useLibassForAss ? "yes" : "no") < 0 { ok = false }
                 if mpv_set_property_string(handle, "sub-use-margins", subUseMargins ? "yes" : "no") < 0 { ok = false }
@@ -586,9 +615,10 @@ extension ApplePlayerSlotHandle {
                 mpvStateLock.lock()
                 lastObservedHttpStatus = nil
                 lastObservedRetryAfter = nil
-                mpvPaused = !config.playWhenReady
                 mpvBuffering = false
+                mpvLoadedGeneration = 0
                 mpvStateLock.unlock()
+                applyLatestPlayIntent(to: existingLifecycle, fallback: config)
 
                 engine?.updateSlotEngineBackend(slotId: slotId, backendName: "libmpv")
                 applyEffectiveVolume()
@@ -600,7 +630,7 @@ extension ApplePlayerSlotHandle {
                     handleLoadStatus(status, generation: expectedGeneration, coordinator: existingLifecycle)
                     return
                 }
-                updateNowPlayingInfo(isPlaying: config.playWhenReady)
+                updateNowPlayingInfo(isPlaying: latestPlayWhenReady(fallback: config))
                 return
             }
         }
@@ -625,8 +655,9 @@ extension ApplePlayerSlotHandle {
         mpvStateLock.lock()
         lastObservedHttpStatus = nil
         lastObservedRetryAfter = nil
-        mpvPaused = !config.playWhenReady
+        mpvPaused = !initialPlayWhenReady
         mpvBuffering = false
+        mpvLoadedGeneration = 0
         mpvStateLock.unlock()
 
         guard let mpv = mpv_create() else {
@@ -760,6 +791,7 @@ extension ApplePlayerSlotHandle {
         if initialSubOffsetMs != 0 {
             setSubtitleDelayMs(initialSubOffsetMs)
         }
+        applyLatestPlayIntent(to: coordinator, fallback: config)
         startMpvEventLoop(
             coordinator: coordinator,
             lifecycleGeneration: lifecycleGeneration
@@ -771,7 +803,7 @@ extension ApplePlayerSlotHandle {
             handleLoadStatus(status, generation: expectedGeneration, coordinator: coordinator)
             return
         }
-        updateNowPlayingInfo(isPlaying: config.playWhenReady)
+        updateNowPlayingInfo(isPlaying: latestPlayWhenReady(fallback: config))
     }
 
     private func teardownPreservedMpvIfCurrent(expectedGeneration: UInt64) {
@@ -1057,6 +1089,7 @@ extension ApplePlayerSlotHandle {
                     let paused = self.mpvGetFlag(mpv, "pause")
                     self.mpvStateLock.lock()
                     self.mpvPaused = paused
+                    self.mpvLoadedGeneration = eventOpenGen
                     let buffering = self.mpvBuffering
                     self.mpvStateLock.unlock()
                     if id == MPV_EVENT_PLAYBACK_RESTART {
@@ -1196,28 +1229,12 @@ extension ApplePlayerSlotHandle {
               let namePtr = prop.name else { return }
         let name = String(cString: namePtr)
         switch name {
-        case "pause":
-            let paused = (prop.data?.assumingMemoryBound(to: Int32.self).pointee ?? 0) != 0
-            mpvStateLock.lock()
-            mpvPaused = paused
-            let buffering = mpvBuffering
-            mpvStateLock.unlock()
-            observeBufferState(generation: generation, playing: !paused && !buffering, buffering: false)
-            engine?.updateSlotPlayWhenReady(slotId: slotId, playWhenReady: !paused, isPlaying: !paused && !buffering)
-            updateNowPlayingInfo(isPlaying: !paused)
-        case "paused-for-cache":
-            let buffering = (prop.data?.assumingMemoryBound(to: Int32.self).pointee ?? 0) != 0
-            mpvStateLock.lock()
-            mpvBuffering = buffering
-            let paused = mpvPaused
-            mpvStateLock.unlock()
-            observeBufferState(generation: generation, playing: !paused && !buffering, buffering: buffering && !paused)
-            engine?.updateSlotPlaybackStatus(
-                slotId: slotId,
-                status: buffering ? .buffering : .ready,
-                isPlaying: !buffering && !paused,
-                isBuffering: buffering,
-                isConnecting: false
+        case "pause", "paused-for-cache", "seekable":
+            handleMpvFlagProperty(
+                name: name,
+                hasFlagFormat: prop.format == MPV_FORMAT_FLAG,
+                data: prop.data,
+                generation: generation
             )
         case "width", "height":
             var w: Int64 = 0
@@ -1264,9 +1281,51 @@ extension ApplePlayerSlotHandle {
             refreshMpvTracks(mpv)
         case "audio-codec-name", "aid":
             _ = refreshMpvFormatTelemetry(mpv, bumpRevision: false)
+        default:
+            break
+        }
+    }
+
+    /// mpv reports an observed property it cannot read yet without a value. That is not the same as `false`.
+    func handleMpvFlagProperty(
+        name: String,
+        hasFlagFormat: Bool,
+        data: UnsafeMutableRawPointer?,
+        generation: UInt64
+    ) {
+        guard hasFlagFormat, let data else { return }
+        let value = data.assumingMemoryBound(to: Int32.self).pointee != 0
+        switch name {
+        case "pause":
+            let paused = value
+            mpvStateLock.lock()
+            mpvPaused = paused
+            let buffering = mpvBuffering
+            let loaded = mpvLoadedGeneration == generation
+            mpvStateLock.unlock()
+            observeBufferState(generation: generation, playing: !paused && !buffering, buffering: false)
+            engine?.updateSlotPlayWhenReady(
+                slotId: slotId,
+                playWhenReady: !paused,
+                isPlaying: !paused && !buffering && loaded
+            )
+            updateNowPlayingInfo(isPlaying: !paused)
+        case "paused-for-cache":
+            let buffering = value
+            mpvStateLock.lock()
+            mpvBuffering = buffering
+            let paused = mpvPaused
+            mpvStateLock.unlock()
+            observeBufferState(generation: generation, playing: !paused && !buffering, buffering: buffering && !paused)
+            engine?.updateSlotPlaybackStatus(
+                slotId: slotId,
+                status: buffering ? .buffering : .ready,
+                isPlaying: !buffering && !paused,
+                isBuffering: buffering,
+                isConnecting: false
+            )
         case "seekable":
-            let seekable = (prop.data?.assumingMemoryBound(to: Int32.self).pointee ?? 0) != 0
-            engine?.updateSlotSeekable(slotId: slotId, isSeekable: seekable)
+            engine?.updateSlotSeekable(slotId: slotId, isSeekable: value)
         default:
             break
         }

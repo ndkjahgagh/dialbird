@@ -816,7 +816,7 @@ struct PlexLibraryContentView: View {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 12)], spacing: 12) {
                         ForEach(plexDownloads, id: \.downloadId) { dl in
-                            PlexOfflineDownloadRowCard(download: dl, isKidsRestricted: st.isKidsModeRestricted)
+                            PlexOfflineDownloadRowCard(download: dl, isMutationRestricted: st.isMutationRestricted)
                         }
                     }
                     .padding(18)
@@ -942,7 +942,8 @@ struct PlexOfflineDownloadRowCard: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
     let download: VodDownloadEntity
-    let isKidsRestricted: Bool
+    let isMutationRestricted: Bool
+    @State private var pendingDelete: VodDownloadEntity?
 
     var body: some View {
         let isCompleted = download.status == VodDownloadEntity.companion.STATUS_COMPLETED
@@ -991,9 +992,9 @@ struct PlexOfflineDownloadRowCard: View {
                         .buttonStyle(.borderedProminent)
                         .tint(theme.accent)
                     }
-                    if !isKidsRestricted {
+                    if !isMutationRestricted {
                         Button(model.loc("common_delete"), role: .destructive) {
-                            model.deleteVodDownload(downloadId: download.downloadId)
+                            pendingDelete = download
                         }
                         .buttonStyle(.bordered)
                     }
@@ -1001,6 +1002,7 @@ struct PlexOfflineDownloadRowCard: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .offlineDownloadDeleteAlert(pending: $pendingDelete)
     }
 }
 
@@ -1015,6 +1017,7 @@ struct PlexDetailSheet: View {
     @State private var selectedMode: PlexPlaybackMode = .auto
     @State private var initializedTargetKey = ""
     @State private var activeSeasonTitle: String?
+    @State private var planningDownloadKeys: Set<String> = []
 
     var body: some View {
         let st = model.uiState
@@ -1049,6 +1052,7 @@ struct PlexDetailSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    if let toast = model.toastState { Text(toast.message).accessibilityAddTraits(.isStaticText) }
                     HStack(alignment: .top, spacing: 14) {
                         PlexPosterCard(item: item, plex: plex)
                             .frame(width: 130)
@@ -1239,18 +1243,15 @@ struct PlexDetailSheet: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             if let target = playableTarget {
-                                Button(model.loc("plex_download_original")) {
-                                    model.enqueuePlexDownload(item: target, mode: .original)
+                                downloadControl(target, mode: .original, state: st) {
+                                    Text(model.loc("plex_download_original"))
                                 }
-                                .buttonStyle(.bordered)
-                                Button(model.loc("plex_download_qsv_1080p")) {
-                                    model.enqueuePlexDownload(item: target, mode: PlexDownloadMode.companion.fromString(raw: "TRANSCODED_1080P_8M"))
+                                downloadControl(target, mode: PlexDownloadMode.companion.fromString(raw: "TRANSCODED_1080P_8M"), state: st) {
+                                    Text(model.loc("plex_download_qsv_1080p"))
                                 }
-                                .buttonStyle(.bordered)
-                                Button(model.loc("plex_download_qsv_720p")) {
-                                    model.enqueuePlexDownload(item: target, mode: PlexDownloadMode.companion.fromString(raw: "TRANSCODED_720P_4M"))
+                                downloadControl(target, mode: PlexDownloadMode.companion.fromString(raw: "TRANSCODED_720P_4M"), state: st) {
+                                    Text(model.loc("plex_download_qsv_720p"))
                                 }
-                                .buttonStyle(.bordered)
                             }
                             if !seriesKey.isEmpty, !plex.serverMachineId.isEmpty {
                                 let ruleActive = existingRule?.enabled == true
@@ -1359,12 +1360,10 @@ struct PlexDetailSheet: View {
                                 }
                                 .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                                 if child.type.caseInsensitiveCompare("episode") == .orderedSame {
-                                    Button {
-                                        model.enqueuePlexDownload(item: child, mode: .original)
-                                    } label: {
+                                    downloadControl(child, mode: .original, state: st) {
                                         Image(systemName: "arrow.down.circle")
+                                            .accessibilityLabel(model.loc("plex_download_original"))
                                     }
-                                    .buttonStyle(.bordered)
                                 }
                             }
                         }
@@ -1393,6 +1392,48 @@ struct PlexDetailSheet: View {
             .onChange(of: streamSelectionKey(playableTarget)) { _, _ in
                 syncStreamSelection(target: playableTarget)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func downloadControl<Label: View>(
+        _ target: PlexMediaItem,
+        mode: PlexDownloadMode,
+        state st: MainUiState,
+        @ViewBuilder label: () -> Label
+    ) -> some View {
+        let row = OfflineDownloadPresentation.plexRow(
+            in: st.vodDownloads,
+            profileId: st.activeProfile.id,
+            serverMachineId: st.plex.serverMachineId,
+            plexUserUuid: st.plex.activeHomeUserUuid,
+            ratingKey: target.ratingKey,
+            downloadMode: mode.name
+        )
+        if let row {
+            HStack(spacing: 6) {
+                label()
+                Text(OfflineDownloadPresentation.statusKey(row.status).map { model.loc($0) } ?? row.status)
+                    .font(DialbirdTheme.font(11, weight: .bold))
+                    .foregroundStyle(theme.accentText)
+                if OfflineDownloadPresentation.canRetry(row.status) {
+                    Button(model.loc("common_retry")) { model.resumeVodDownload(downloadId: row.downloadId) }
+                        .buttonStyle(.bordered)
+                }
+            }
+        } else {
+            // Planning is keyed by title, so a second request for any quality would cancel the first.
+            let key = target.ratingKey
+            Button {
+                planningDownloadKeys.insert(key)
+                model.enqueuePlexDownload(item: target, mode: mode) {
+                    planningDownloadKeys.remove(key)
+                }
+            } label: {
+                label()
+            }
+            .buttonStyle(.bordered)
+            .disabled(planningDownloadKeys.contains(key))
         }
     }
 

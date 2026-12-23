@@ -3,6 +3,15 @@ import UIKit
 import AVKit
 import DialbirdCore
 
+enum PlayerUserAgentRecovery {
+    static func isOffered(hint: PlaybackRecoveryHint, httpCode: Int32?, isMutationRestricted: Bool) -> Bool {
+        guard !isMutationRestricted else { return false }
+        if hint == .authHttp403 || hint == .providerHttp456 { return true }
+        guard let httpCode else { return false }
+        return [403, 456, 458, 511].contains(httpCode)
+    }
+}
+
 struct PlayerOverlayView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
@@ -1095,7 +1104,11 @@ struct PlayerOverlayView: View {
             category: category,
             httpStatusCode: sp.lastFailureHttpCode
         )
-        let isProvider456Like = (hint == .providerHttp456 || httpCode == 456 || httpCode == 458 || httpCode == 511)
+        let offersUserAgentOverride = PlayerUserAgentRecovery.isOffered(
+            hint: hint,
+            httpCode: httpCode,
+            isMutationRestricted: st.isMutationRestricted
+        )
 
         let dark = theme.darkOverlayTheme
         VStack(alignment: .leading, spacing: 12) {
@@ -1134,7 +1147,7 @@ struct PlayerOverlayView: View {
                         .foregroundStyle(dark.overlayText)
                     }
 
-                    if hint == .authHttp403 || isProvider456Like || httpCode == 403 {
+                    if offersUserAgentOverride {
                         Button(model.loc("source_ua_override_label", fallback: "Change User-Agent")) {
                             showUserAgentPicker = true
                         }
@@ -1695,9 +1708,12 @@ struct PlayerOverlayView: View {
                 get: { pendingDefaultAgent != nil }, set: { if !$0 { pendingDefaultAgent = nil } }
             ), presenting: pendingDefaultAgent) { agent in
                 Button(model.loc("common_confirm")) {
-                    guard !model.uiState.isMutationRestricted else { return }
-                    model.store.setDefaultUserAgent(ua: agent)
                     showUserAgentPicker = false
+                    guard !model.uiState.isMutationRestricted else {
+                        model.store.showToast(msg: model.loc("parental_access_required"), action: nil)
+                        return
+                    }
+                    model.store.setDefaultUserAgent(ua: agent)
                     model.store.retryCurrentStream(forceSoftwareDecoder: false, resumePlayback: true)
                 }
                 Button(model.loc("common_cancel"), role: .cancel) {}

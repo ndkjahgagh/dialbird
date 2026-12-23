@@ -32,9 +32,105 @@ private struct VodSearchField: View {
     }
 }
 
+enum OfflineDownloadPresentation {
+    static func statusKey(_ status: String) -> String? {
+        switch status {
+        case VodDownloadEntity.companion.STATUS_COMPLETED: return "vod_download_status_completed"
+        case VodDownloadEntity.companion.STATUS_DOWNLOADING: return "vod_download_status_downloading"
+        case VodDownloadEntity.companion.STATUS_PAUSED: return "vod_download_status_paused"
+        case VodDownloadEntity.companion.STATUS_FAILED: return "vod_download_status_failed"
+        case VodDownloadEntity.companion.STATUS_QUEUED: return "vod_download_status_queued"
+        default: return nil
+        }
+    }
+
+    static func canRetry(_ status: String) -> Bool {
+        status == VodDownloadEntity.companion.STATUS_FAILED || status == VodDownloadEntity.companion.STATUS_PAUSED
+    }
+
+    /// Each quality of a Plex title is an independent download, so the mode is part of the match.
+    static func plexRow(
+        in downloads: [VodDownloadEntity],
+        profileId: String,
+        serverMachineId: String,
+        plexUserUuid: String,
+        ratingKey: String,
+        downloadMode: String
+    ) -> VodDownloadEntity? {
+        func clean(_ value: String) -> String { value.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return downloads.first {
+            $0.sourceId == "plex"
+                && $0.profileId == profileId
+                && $0.itemId == ratingKey
+                && $0.downloadMode == downloadMode
+                && $0.status != VodDownloadEntity.companion.STATUS_CANCELLED
+                && clean($0.plexServerMachineId) == clean(serverMachineId)
+                && clean($0.plexUserUuid).caseInsensitiveCompare(clean(plexUserUuid)) == .orderedSame
+        }
+    }
+
+    static func deleteSummary(_ download: VodDownloadEntity) -> String {
+        let bytes = download.bytesDownloaded > 0 ? download.bytesDownloaded : download.totalBytes
+        return [
+            download.title,
+            download.subtitle,
+            bytes > 0 ? ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) : "",
+        ].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    enum DeleteDecision: Equatable {
+        case delete
+        case restricted
+        case alreadyGone
+    }
+
+    static func confirmDelete(downloadId: String, downloads: [VodDownloadEntity], isMutationRestricted: Bool) -> DeleteDecision {
+        if isMutationRestricted { return .restricted }
+        return downloads.contains { $0.downloadId == downloadId } ? .delete : .alreadyGone
+    }
+}
+
+private struct OfflineDownloadDeleteAlert: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Binding var pending: VodDownloadEntity?
+
+    func body(content: Content) -> some View {
+        content.alert(
+            model.loc("common_source_status_pair", model.loc("common_delete"), model.loc("vod_downloads_tab")),
+            isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+            presenting: pending
+        ) { download in
+            Button(model.loc("common_delete"), role: .destructive) {
+                switch OfflineDownloadPresentation.confirmDelete(
+                    downloadId: download.downloadId,
+                    downloads: model.uiState.vodDownloads,
+                    isMutationRestricted: model.uiState.isMutationRestricted
+                ) {
+                case .delete:
+                    model.deleteVodDownload(downloadId: download.downloadId)
+                case .restricted:
+                    model.store.showToast(msg: model.loc("parental_access_required"), action: nil)
+                case .alreadyGone:
+                    break
+                }
+            }
+            Button(model.loc("common_cancel"), role: .cancel) {}
+        } message: { download in
+            Text(OfflineDownloadPresentation.deleteSummary(download))
+        }
+    }
+}
+
+extension View {
+    func offlineDownloadDeleteAlert(pending: Binding<VodDownloadEntity?>) -> some View {
+        modifier(OfflineDownloadDeleteAlert(pending: pending))
+    }
+}
+
 struct OnDemandView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
+    @State private var pendingDelete: VodDownloadEntity?
 
     var body: some View {
         let st = model.uiState
@@ -259,7 +355,7 @@ struct OnDemandView: View {
                         DialbirdSurfaceCard(padding: 10) {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 6) {
-                                    Text(wItem.itemKind.uppercased())
+                                    Text((wItem.sourceId == "jellyfin" ? "jellyfin" : wItem.itemKind).uppercased())
                                         .font(DialbirdTheme.font(10, weight: .bold))
                                         .foregroundStyle(theme.accentText)
                                     Spacer()
@@ -331,6 +427,7 @@ struct OnDemandView: View {
                 }
             }
         }
+        .offlineDownloadDeleteAlert(pending: $pendingDelete)
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
         .background(theme.drawer.overlay(alignment: .bottom) { Divider().overlay(theme.cardDivider) })
@@ -390,7 +487,7 @@ struct OnDemandView: View {
 
                     if !st.isMutationRestricted {
                         Button(model.loc("common_delete"), role: .destructive) {
-                            model.deleteVodDownload(downloadId: dl.downloadId)
+                            pendingDelete = dl
                         }
                         .buttonStyle(.bordered)
                     }
@@ -407,11 +504,9 @@ struct OnDemandView: View {
             $0.profileId == st.activeProfile.id && $0.sourceId == sourceId && $0.itemId == itemId
         }
         if let row, row.status != VodDownloadEntity.companion.STATUS_CANCELLED {
-            let retry = row.status == VodDownloadEntity.companion.STATUS_FAILED
-                || row.status == VodDownloadEntity.companion.STATUS_PAUSED
             VStack {
                 Text(downloadStatusLabel(row.status))
-                if retry {
+                if OfflineDownloadPresentation.canRetry(row.status) {
                     Button(model.loc("common_retry")) { model.resumeVodDownload(downloadId: row.downloadId) }
                 }
             }
@@ -421,20 +516,7 @@ struct OnDemandView: View {
     }
 
     private func downloadStatusLabel(_ status: String) -> String {
-        switch status {
-        case VodDownloadEntity.companion.STATUS_COMPLETED:
-            return model.loc("vod_download_status_completed")
-        case VodDownloadEntity.companion.STATUS_DOWNLOADING:
-            return model.loc("vod_download_status_downloading")
-        case VodDownloadEntity.companion.STATUS_PAUSED:
-            return model.loc("vod_download_status_paused")
-        case VodDownloadEntity.companion.STATUS_FAILED:
-            return model.loc("vod_download_status_failed")
-        case VodDownloadEntity.companion.STATUS_QUEUED:
-            return model.loc("vod_download_status_queued")
-        default:
-            return status
-        }
+        OfflineDownloadPresentation.statusKey(status).map { model.loc($0) } ?? status
     }
 
     @ViewBuilder
@@ -597,7 +679,7 @@ struct OnDemandView: View {
                             } label: {
                                 vodPosterCard(
                                     title: item.name,
-                                    subtitle: item.seriesName.isEmpty ? (item.productionYear.map { "\($0)" } ?? item.type) : item.seriesName,
+                                    subtitle: jellyfinPosterSubtitle(item),
                                     imageUrl: jellyfinPosterUrl(for: item, serverUrl: jf.serverUrl),
                                     ratingVoteAvg: meta?.ratingVoteAvg ?? 0.0
                                 )
@@ -616,6 +698,16 @@ struct OnDemandView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func jellyfinPosterSubtitle(_ item: JellyfinItem) -> String {
+        if !item.seriesName.isEmpty { return item.seriesName }
+        if let year = item.productionYear { return "\(year)" }
+        switch item.type.lowercased() {
+        case "movie": return model.loc("watchlist_kind_movie")
+        case "series", "episode": return model.loc("watchlist_kind_series")
+        default: return ""
         }
     }
 
@@ -898,19 +990,11 @@ struct OnDemandView: View {
                         model.store.dismissJellyfinDetail()
                     }
 
-                    let inJfWatchlist = model.store.isInVodWatchlist(
-                        itemId: item.id,
-                        kind: "JELLYFIN",
-                        sourceId: "jellyfin"
-                    )
+                    let inJfWatchlist = model.store.isInJellyfinWatchlist(item: item)
                     Button {
-                        _ = model.store.toggleVodWatchlist(
-                            itemId: item.id,
-                            itemKind: "JELLYFIN",
-                            sourceId: "jellyfin",
-                            title: item.name,
-                            posterUrl: jellyfinPosterUrl(for: item, serverUrl: st.jellyfin.serverUrl),
-                            year: metaYear
+                        _ = model.store.toggleJellyfinWatchlist(
+                            item: item,
+                            posterUrl: jellyfinPosterUrl(for: item, serverUrl: st.jellyfin.serverUrl)
                         )
                     } label: {
                         Label(

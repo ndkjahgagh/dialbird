@@ -628,8 +628,12 @@ final class AppModel {
         container.enqueueJellyfinDownload(item: item)
     }
 
-    func enqueuePlexDownload(item: PlexMediaItem, mode: PlexDownloadMode = .original) {
-        vodDownloadManager.enqueuePlexDownload(container: container, item: item, mode: mode)
+    func enqueuePlexDownload(
+        item: PlexMediaItem,
+        mode: PlexDownloadMode = .original,
+        onSettled: @escaping @MainActor () -> Void
+    ) {
+        vodDownloadManager.enqueuePlexDownload(container: container, item: item, mode: mode, onSettled: onSettled)
     }
 
     // MARK: - Modular App Features & Plex Media Server

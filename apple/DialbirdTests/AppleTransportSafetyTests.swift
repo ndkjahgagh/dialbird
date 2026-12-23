@@ -1078,6 +1078,102 @@ final class AppleTransportSafetyTests: XCTestCase {
         XCTAssertEqual(resolved?.routeId, "sub-route-1")
     }
 
+    func testLanSourceAcceptsSplitDnsHostOnlyWhenEveryAnswerIsPrivate() throws {
+        let url = try XCTUnwrap(URL(string: "https://iptv.split.example.invalid/live.ts"))
+        func resolvedZone(_ answers: [String]?, allowPrivateLan: Bool) throws -> Bool? {
+            let proxy = AppleOriginBoundAuthProxy(configuration: .ephemeral, systemLookup: { host in
+                XCTAssertTrue(allowPrivateLan, "A public source must not consult split DNS")
+                XCTAssertEqual(host, "iptv.split.example.invalid")
+                return answers
+            })
+            let route = try XCTUnwrap(proxy.registerRoute(targetUrl: url, headers: [:], allowPrivateLan: allowPrivateLan))
+            defer { proxy.revokeRoute(route.routeId) }
+            XCTAssertEqual(proxy.initialTargetIsLan(routeId: route.routeId), false)
+            proxy.resolveOriginZoneIfPending(routeId: route.routeId)
+            return proxy.initialTargetIsLan(routeId: route.routeId)
+        }
+
+        XCTAssertEqual(try resolvedZone(["192.168.1.10"], allowPrivateLan: true), true)
+        XCTAssertEqual(try resolvedZone(["192.168.1.10", "fd00::10"], allowPrivateLan: true), true)
+        XCTAssertEqual(try resolvedZone(["192.168.1.10"], allowPrivateLan: false), false)
+        for rejected in [["203.0.113.7"], ["192.168.1.10", "203.0.113.7"], ["192.168.1.10", "127.0.0.1"],
+                         ["169.254.169.254"], []] {
+            XCTAssertEqual(try resolvedZone(rejected, allowPrivateLan: true), false, "\(rejected)")
+        }
+        XCTAssertEqual(try resolvedZone(nil, allowPrivateLan: true), false)
+    }
+
+    func testSplitDnsZoneIsFinalOnceAnsweredAndRetriedAfterALookupFailure() throws {
+        let url = try XCTUnwrap(URL(string: "https://rebind.split.example.invalid/live.ts"))
+        var answers: [[String]?] = [nil, ["203.0.113.7"], ["192.168.1.10"]]
+        let proxy = AppleOriginBoundAuthProxy(configuration: .ephemeral, systemLookup: { _ in answers.removeFirst() })
+        let route = try XCTUnwrap(proxy.registerRoute(targetUrl: url, headers: [:], allowPrivateLan: true))
+        defer { proxy.revokeRoute(route.routeId) }
+        for _ in 0..<3 {
+            proxy.resolveOriginZoneIfPending(routeId: route.routeId)
+            XCTAssertEqual(proxy.initialTargetIsLan(routeId: route.routeId), false)
+        }
+        // The failed lookup was retried; the public answer then settled the route.
+        XCTAssertEqual(answers.count, 1)
+    }
+
+    func testFirstRequestResolvesTheSplitDnsZoneOfALanSource() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [AppleRangeOriginFixture.self]
+        let proxy = AppleOriginBoundAuthProxy(configuration: configuration, systemLookup: { _ in ["192.168.1.10"] })
+        let target = try XCTUnwrap(URL(string: "https://d47-origin.invalid/protected/media?clip=fixture"))
+        let registration = await proxy.registerRouteAsync(
+            targetUrl: target,
+            headers: ["Authorization": AppleRangeOriginFixture.authorization],
+            allowPrivateLan: true
+        )
+        let route = try XCTUnwrap(registration)
+        defer { proxy.revokeRoute(route.routeId) }
+
+        let player = URLSession(configuration: .ephemeral)
+        defer { player.invalidateAndCancel() }
+        let (body, response) = try await player.data(for: URLRequest(url: route.proxyUrl, timeoutInterval: 8))
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(body, AppleRangeOriginFixture.media)
+        XCTAssertEqual(proxy.initialTargetIsLan(routeId: route.routeId), true)
+    }
+
+    func testSplitDnsPinRejectsOtherLanAddressesAndKeepsSameHostRedirectsOnTheLan() throws {
+        func approved(_ ips: [String], pinned: Set<String>) -> Bool {
+            if case .approved = AppleNetworkAddressPolicy.enforcingPinnedLanAddresses(.approved(ips), pinnedIps: pinned) {
+                return true
+            }
+            return false
+        }
+        XCTAssertTrue(approved(["192.168.1.10"], pinned: ["192.168.1.10"]))
+        XCTAssertTrue(approved(["203.0.113.7"], pinned: ["192.168.1.10"]))
+        XCTAssertFalse(approved(["192.168.1.1"], pinned: ["192.168.1.10"]))
+        XCTAssertFalse(approved(["192.168.1.10", "192.168.1.1"], pinned: ["192.168.1.10"]))
+        XCTAssertTrue(approved(["192.168.1.1"], pinned: []))
+
+        let start = try XCTUnwrap(URL(string: "https://iptv.split.example.invalid/live"))
+        let origin = try XCTUnwrap(AppleStreamSecurity.NormalizedOrigin(url: start))
+        func redirect(to target: String, leftLanZone: Bool = false) throws -> OriginScopedRedirectDelegate.RedirectEvaluation {
+            OriginScopedRedirectDelegate.evaluateRedirect(
+                from: start,
+                initialOrigin: origin,
+                initialTargetIsLan: true,
+                initialHostIsSplitDnsLan: true,
+                stillSameOrigin: !leftLanZone,
+                leftLanZone: leftLanZone,
+                newRequest: URLRequest(url: try XCTUnwrap(URL(string: target)))
+            )
+        }
+        let sameHost = try redirect(to: "https://iptv.split.example.invalid/live/token")
+        XCTAssertNotNil(sameHost.request)
+        XCTAssertFalse(sameHost.nextLeftLanZone)
+        let publicHost = try redirect(to: "https://cdn.example.invalid/live")
+        XCTAssertNotNil(publicHost.request)
+        XCTAssertTrue(publicHost.nextLeftLanZone)
+        XCTAssertNil(try redirect(to: "https://iptv.split.example.invalid/live", leftLanZone: true).request)
+        XCTAssertNil(try redirect(to: "https://192.168.1.1/admin").request)
+    }
+
     func testM046ResolvePlaybackDohBypassAndProviderMismatch() throws {
         let wasEnabled = IptvHttpClient.Companion.shared.isDohEnabled()
         let prevProvider = IptvHttpClient.Companion.shared.currentDohProvider().id

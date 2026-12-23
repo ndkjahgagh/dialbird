@@ -270,9 +270,12 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @uncheck
     func enqueuePlexDownload(
         container: DialbirdAppleContainer,
         item: PlexMediaItem,
-        mode: PlexDownloadMode
+        mode: PlexDownloadMode,
+        onSettled: @escaping @MainActor () -> Void
     ) {
-        container.store.enqueuePlexDownload(item: item, mode: mode)
+        container.store.enqueuePlexDownload(item: item, mode: mode, onSettled: {
+            Task { @MainActor in onSettled() }
+        })
     }
 
     // MARK: - Safe File Path Validation

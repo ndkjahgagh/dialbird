@@ -661,14 +661,36 @@ enum RecordingTimeline {
     }
 }
 
+enum SavedRecordingPlaybackPhase: Equatable {
+    case loading
+    case playing
+    case ended
+    case failed
+
+    /// While an open is in flight the slot still reports the previous part's or attempt's state, so it is ignored.
+    static func resolve(status: SlotPlaybackStatus?, isBuffering: Bool, isOpening: Bool, openFailed: Bool) -> Self {
+        if openFailed { return .failed }
+        guard !isOpening, let status else { return .loading }
+        if status == .error { return .failed }
+        if status == .ended { return .ended }
+        return isBuffering || status == .buffering ? .loading : .playing
+    }
+
+    func nextPart(after index: Int, partCount: Int) -> Int? {
+        self == .ended && index + 1 < partCount ? index + 1 : nil
+    }
+}
+
 private struct SavedRecordingPlayerSheet: View {
     private enum PlayerFocusTarget: Hashable {
         case playPause
         case videoSurface
         case skipCommercial
+        case retry
     }
 
     @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
     let target: SavedRecordingTarget
     let onClose: () -> Void
@@ -681,6 +703,10 @@ private struct SavedRecordingPlayerSheet: View {
     @State private var openPartGeneration: UInt64 = 0
     @State private var activeAdPromptMarker: AdBreakMarker?
     @State private var handledAdMarkerStarts: Set<Int64> = []
+    @State private var phase: SavedRecordingPlaybackPhase = .loading
+    @State private var isOpening = true
+    @State private var openFailed = false
+    @State private var lastPartPositionMs: Int64 = 0
     #if os(tvOS)
     @FocusState private var focusedArea: PlayerFocusTarget?
     #endif
@@ -759,11 +785,13 @@ private struct SavedRecordingPlayerSheet: View {
                         seekRelative(deltaMs: -15_000)
                     }
                     .buttonStyle(.bordered)
+                    .disabled(phase == .failed)
 
                     Button(isPaused ? model.loc("common_play") : model.loc("common_pause")) {
                         togglePlayPause()
                     }
                     .buttonStyle(.bordered)
+                    .disabled(phase == .failed)
                     #if os(tvOS)
                     .focused($focusedArea, equals: .playPause)
                     #endif
@@ -773,6 +801,7 @@ private struct SavedRecordingPlayerSheet: View {
                         seekRelative(deltaMs: jumpSec * 1_000)
                     }
                     .buttonStyle(.bordered)
+                    .disabled(phase == .failed)
 
                     if target.urls.count > 1 {
                         if currentPartIndex > 0 {
@@ -800,6 +829,7 @@ private struct SavedRecordingPlayerSheet: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(phase == .failed)
                 .focused($focusedArea, equals: .videoSurface)
                 .onMoveCommand { direction in
                     switch direction {
@@ -830,7 +860,7 @@ private struct SavedRecordingPlayerSheet: View {
                         #if os(tvOS)
                         .focused($focusedArea, equals: .skipCommercial)
                         .onAppear { focusedArea = .skipCommercial }
-                        .onDisappear { focusedArea = .videoSurface }
+                        .onDisappear { if phase != .failed { focusedArea = .videoSurface } }
                         #endif
                         Button(model.loc("common_close")) {
                             handledAdMarkerStarts.insert(adMarker.startMs)
@@ -841,18 +871,36 @@ private struct SavedRecordingPlayerSheet: View {
                     .padding(20)
                 }
             }
+
+            phaseOverlay
         }
+        .overlay(alignment: .bottom) { toastOverlay }
         .task(id: currentPartIndex) {
             // M10: auto-advance multi-part recordings on EOF and drive AUTO_SKIP / PROMPT commercial markers.
             let markers = currentPartAdMarkers
             while !Task.isCancelled && !hasClosed {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled && !hasClosed else { break }
-                if let slotState = model.playbackEngine.slotState(slotId: 0),
-                   slotState.status == .ended,
-                   currentPartIndex + 1 < target.urls.count {
-                    switchPart(to: currentPartIndex + 1)
+                let slotState = model.playbackEngine.slotState(slotId: 0)
+                let current = SavedRecordingPlaybackPhase.resolve(
+                    status: slotState?.status,
+                    isBuffering: slotState?.isBuffering ?? false,
+                    isOpening: isOpening,
+                    openFailed: openFailed
+                )
+                if phase != current { phase = current }
+                if let next = current.nextPart(after: currentPartIndex, partCount: target.urls.count) {
+                    switchPart(to: next)
                     break
+                }
+                if current == .failed {
+                    activeAdPromptMarker = nil
+                    continue
+                }
+                if current == .playing,
+                   let position = model.playbackEngine.acquireSlot(slotId: 0).currentPositionMs()?.int64Value,
+                   position > 0 {
+                    lastPartPositionMs = position
                 }
                 let mode = model.uiState.commercialSkipMode
                 if mode == .off || markers.isEmpty {
@@ -905,11 +953,11 @@ private struct SavedRecordingPlayerSheet: View {
         .onDisappear {
             closePlayback()
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase) { _, newScenePhase in
             // M139/M173: Persist progress and sync paused state whenever the app leaves active.
-            if phase != .active && !hasClosed {
+            if newScenePhase != .active && !hasClosed {
                 persistCurrentProgress()
-                if phase == .background && !isPaused {
+                if newScenePhase == .background && !isPaused {
                     isPaused = true
                 }
             }
@@ -924,7 +972,77 @@ private struct SavedRecordingPlayerSheet: View {
         #endif
     }
 
-    private func openPart(index: Int, useSavedStartPos: Bool) {
+    @ViewBuilder
+    private var phaseOverlay: some View {
+        if phase == .loading {
+            ProgressView()
+                .tint(.white)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
+        } else if phase == .failed {
+            playbackErrorCard
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    /// The root toast is drawn underneath this full-screen cover.
+    @ViewBuilder
+    private var toastOverlay: some View {
+        if let toast = model.toastState {
+            let dark = theme.darkOverlayTheme
+            Text(toast.message)
+                .font(DialbirdTheme.font(13, weight: .medium))
+                .foregroundStyle(dark.overlayText)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Capsule().fill(dark.overlayCard))
+                .padding(24)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var playbackErrorCard: some View {
+        let dark = theme.darkOverlayTheme
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(model.loc("recordings_decode_error_title"))
+                .font(DialbirdTheme.font(16, weight: .bold))
+                .foregroundStyle(dark.overlayText)
+            Text(model.loc("recordings_decode_error_body"))
+                .font(DialbirdTheme.font(13))
+                .foregroundStyle(dark.overlayTextMuted)
+            HStack(spacing: 10) {
+                Button {
+                    retryCurrentPart()
+                } label: {
+                    Text(model.loc("common_retry"))
+                        .foregroundStyle(dark.onAccent)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(dark.accent)
+                #if os(tvOS)
+                .focused($focusedArea, equals: .retry)
+                .onAppear { focusedArea = .retry }
+                .onDisappear { focusedArea = .videoSurface }
+                #endif
+                Button(model.loc("common_close")) {
+                    closePlayback()
+                }
+                .buttonStyle(.bordered)
+                .foregroundStyle(dark.overlayText)
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: 560)
+        .background(RoundedRectangle(cornerRadius: 16).fill(dark.overlayCard))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(dark.overlayBorder, lineWidth: 1))
+    }
+
+    private func retryCurrentPart() {
+        isPaused = false
+        openPart(index: currentPartIndex, useSavedStartPos: false, resumeAtMs: lastPartPositionMs)
+    }
+
+    private func openPart(index: Int, useSavedStartPos: Bool, resumeAtMs: Int64 = 0) {
         guard !hasClosed, isPlaybackAuthorized else {
             closePlayback()
             return
@@ -933,6 +1051,9 @@ private struct SavedRecordingPlayerSheet: View {
         openPartTask?.cancel()
         openPartGeneration &+= 1
         let expectedGen = openPartGeneration
+        isOpening = true
+        openFailed = false
+        phase = .loading
         let url = target.urls[index]
         let req = AppleModelBuilders.shared.makePlaybackRequest(
             url: url,
@@ -948,7 +1069,8 @@ private struct SavedRecordingPlayerSheet: View {
                 return offset > 0 ? KotlinLong(value: offset) : nil
             }
             return nil
-        }() : nil
+        }() : (resumeAtMs > 0 ? KotlinLong(value: resumeAtMs) : nil)
+        lastPartPositionMs = startMs?.int64Value ?? 0
         let cfg = AppleModelBuilders.shared.makeRecordingPlaybackConfig(
             recordingId: target.id,
             startPositionMs: startMs,
@@ -970,8 +1092,10 @@ private struct SavedRecordingPlayerSheet: View {
                 try await AppleSlotOpener.shared.openSlot(handle: handle, request: req, config: cfg)
             } catch {
                 guard !Task.isCancelled, expectedGen == openPartGeneration, !hasClosed else { return }
-                model.store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
+                openFailed = true
+                phase = .failed
             }
+            if expectedGen == openPartGeneration { isOpening = false }
             if !Task.isCancelled && expectedGen == openPartGeneration && !hasClosed && !isPlaybackAuthorized {
                 closePlayback()
             }
@@ -995,6 +1119,7 @@ private struct SavedRecordingPlayerSheet: View {
     }
 
     private func togglePlayPause() {
+        guard phase != .failed else { return }
         let slot = model.playbackEngine.acquireSlot(slotId: 0)
         if isPaused {
             slot.play()

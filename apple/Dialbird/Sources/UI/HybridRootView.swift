@@ -234,6 +234,7 @@ struct HybridRootView: View {
         )) {
             ProfilePickerSheet()
                 .environment(model)
+                .environment(\.dialbirdTheme, theme)
                 .environment(\.locale, model.activeLocale)
                 .environment(\.layoutDirection, model.activeLayoutDirection)
         }

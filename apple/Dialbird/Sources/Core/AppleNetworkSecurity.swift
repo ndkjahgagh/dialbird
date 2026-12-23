@@ -670,12 +670,56 @@ enum AppleNetworkAddressPolicy {
             return .approved(ips)
         }
 
+        guard let systemIps = systemAddresses(host: bare) else { return .dnsFailure }
+        let ordered = systemIps.filter { ip in
+            !isLoopbackOrMetadataHost(ip) && (allowPrivateLan || !isPrivateOrLanHost(ip))
+        }
+        guard !ordered.isEmpty else { return .blocked }
+        cache.set(
+            host: cacheHost,
+            allowPrivateLan: allowPrivateLan,
+            ips: ordered,
+            expectedGeneration: cacheGeneration
+        )
+        return .approved(ordered)
+    }
+
+    enum SplitDnsZone: Equatable {
+        case lan([String])
+        case notLan
+        case unresolved
+    }
+
+    /// Classifies a public-looking hostname by the addresses the system resolver returns for it. Only a name
+    /// whose every answer is a private LAN address counts as LAN; mixed or special answers never do.
+    static func splitDnsZone(
+        host: String,
+        systemLookup: (String) -> [String]? = { AppleNetworkAddressPolicy.systemAddresses(host: $0) }
+    ) -> SplitDnsZone {
+        guard let ips = systemLookup(host), !ips.isEmpty else { return .unresolved }
+        let allPrivate = ips.allSatisfy { !isLoopbackOrMetadataHost($0) && isPrivateOrLanHost($0) }
+        return allPrivate ? .lan(ips) : .notLan
+    }
+
+    /// Blocks a resolution that contains a private address outside `pinnedIps`, so a later DNS answer
+    /// cannot move an approved name to another LAN host. An empty set means the route carries no pin.
+    static func enforcingPinnedLanAddresses(
+        _ resolution: UpstreamResolution,
+        pinnedIps: Set<String>
+    ) -> UpstreamResolution {
+        guard !pinnedIps.isEmpty, case .approved(let ips) = resolution else { return resolution }
+        let hasUnpinned = ips.contains { isPrivateOrLanHost($0) && !pinnedIps.contains($0.lowercased()) }
+        return hasUnpinned ? .blocked : resolution
+    }
+
+    /// Numeric addresses from `getaddrinfo`, IPv4 first and unfiltered, or `nil` when the lookup fails.
+    static func systemAddresses(host: String) -> [String]? {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
         var resPtr: UnsafeMutablePointer<addrinfo>?
-        let rc = getaddrinfo(bare, nil, &hints, &resPtr)
-        guard rc == 0, let first = resPtr else { return .dnsFailure }
+        let rc = getaddrinfo(host, nil, &hints, &resPtr)
+        guard rc == 0, let first = resPtr else { return nil }
         defer { freeaddrinfo(first) }
 
         var ipv4List: [String] = []
@@ -697,8 +741,7 @@ enum AppleNetworkAddressPolicy {
             )
             guard gni == 0 else { continue }
             let ipLiteral = stripIpv6Zone(String(cString: hostBuf))
-            guard !ipLiteral.isEmpty, !isLoopbackOrMetadataHost(ipLiteral) else { continue }
-            if !allowPrivateLan && isPrivateOrLanHost(ipLiteral) { continue }
+            guard !ipLiteral.isEmpty else { continue }
             if seen.insert(ipLiteral).inserted {
                 if current.pointee.ai_family == AF_INET {
                     ipv4List.append(ipLiteral)
@@ -707,15 +750,7 @@ enum AppleNetworkAddressPolicy {
                 }
             }
         }
-        let ordered = ipv4List + ipv6List
-        guard !ordered.isEmpty else { return .blocked }
-        cache.set(
-            host: cacheHost,
-            allowPrivateLan: allowPrivateLan,
-            ips: ordered,
-            expectedGeneration: cacheGeneration
-        )
-        return .approved(ordered)
+        return ipv4List + ipv6List
     }
 }
 
@@ -810,6 +845,7 @@ final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
         from currentUrl: URL?,
         initialOrigin: AppleStreamSecurity.NormalizedOrigin?,
         initialTargetIsLan: Bool,
+        initialHostIsSplitDnsLan: Bool = false,
         stillSameOrigin: Bool,
         leftLanZone: Bool,
         newRequest redirectedRequest: URLRequest,
@@ -843,7 +879,11 @@ final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
             return RedirectEvaluation(request: nil, nextSameOrigin: false, nextLeftLanZone: true)
         }
 
-        let targetIsLan = AppleStreamSecurity.isPrivateOrLanHostOrTunnel(targetHost)
+        let targetOrigin = AppleStreamSecurity.NormalizedOrigin(url: targetUrl)
+        // A split-DNS name looks public, so only its resolved zone says that the initial host is on the LAN.
+        let targetIsSplitDnsLan = initialHostIsSplitDnsLan
+            && initialOrigin != nil && targetOrigin?.host == initialOrigin?.host
+        let targetIsLan = AppleStreamSecurity.isPrivateOrLanHostOrTunnel(targetHost) || targetIsSplitDnsLan
         // Block public -> LAN pivot AND LAN -> public -> LAN re-entry.
         if !initialTargetIsLan && targetIsLan {
             return RedirectEvaluation(request: nil, nextSameOrigin: false, nextLeftLanZone: true)
@@ -851,7 +891,6 @@ final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
         if initialTargetIsLan && leftLanZone && targetIsLan {
             return RedirectEvaluation(request: nil, nextSameOrigin: false, nextLeftLanZone: true)
         }
-        let targetOrigin = AppleStreamSecurity.NormalizedOrigin(url: targetUrl)
         // Pin LAN redirects strictly to the initial LAN host + portKey so one LAN target
         // cannot pivot to another RFC1918 / LAN host or service port.
         if initialTargetIsLan && targetIsLan,
