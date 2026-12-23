@@ -9,6 +9,7 @@ import com.dialbird.app.NavSection
 import com.dialbird.app.cast.CastArchiveWindow
 import com.dialbird.app.cast.CastPlexPosition
 import com.dialbird.app.cast.CastErrorReason
+import com.dialbird.app.cast.CastLease
 import com.dialbird.app.cast.CastPlaybackProgress
 import com.dialbird.app.cast.CastTargetRef
 import com.dialbird.app.data.config.ParentRules
@@ -25,7 +26,6 @@ import com.dialbird.app.player.ViewerTransport
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexPlaybackPlan
 import com.dialbird.app.recording.ProviderQuota
-import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.recording.forSource
 import com.dialbird.app.vm.core.CastDevice
 import com.dialbird.app.vm.core.CastPrefs
@@ -118,6 +118,7 @@ class CastSessionController(
     private val toasts: ToastController,
     private val strings: Strings,
     private val castProgressIntervalMs: Long = 10_000L,
+    private val castLease: CastLease = CastLease.device,
 ) : DomainController(parent) {
     private val prefJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -133,7 +134,12 @@ class CastSessionController(
     var castLoadJob: Job? = null
     /** Launched by the VM's playCastTargetLocally (on viewModelScope); stored here with the session. */
     var castToLocalHandoffJob: Job? = null
-    val castCapacityOwner = Any()
+    val castCapacityOwner: Any get() = castLease.owner
+
+    fun acquireCastLease(quota: ProviderQuota): Boolean =
+        castLease.acquire(this, quota) { stopCastingForPreemption() }
+
+    fun releaseCastLease() = castLease.release(this)
 
     private fun MainUiState.quotaFor(id: String) =
         ProviderQuota.forSource(id, sources, multiViewBudget.accountBySource)
@@ -443,6 +449,11 @@ class CastSessionController(
                         apiBaseUrl = px.activeBaseUrl,
                         activePartId = position.partId,
                         partSpan = span,
+                        owner = com.dialbird.app.plex.PlexSessionOwner(
+                            profileId = st.activeProfile.id,
+                            homeUserUuid = px.activeHomeUserUuid.trim(),
+                            serverMachineId = px.serverMachineId.trim(),
+                        ),
                     ),
                 )
             }
@@ -454,7 +465,7 @@ class CastSessionController(
         if (!castController.state.value.isConnected) return
         val st = ui.value
         if (castController.isRemoteMediaIdle()) {
-            StreamCapacity.device.release(castCapacityOwner)
+            releaseCastLease()
             updateActiveCastTarget(null, null)
             pendingResumedCastRef = null
             return
@@ -483,7 +494,7 @@ class CastSessionController(
         if (ref == null) {
             // Receiver is playing unverified/external media: clear any stale Dialbird ref & capacity lease,
             // and fail closed under parental controls.
-            StreamCapacity.device.release(castCapacityOwner)
+            releaseCastLease()
             updateActiveCastTarget(null, null)
             pendingResumedCastRef = null
             if (effRules.restricted) {
@@ -533,14 +544,7 @@ class CastSessionController(
             is ActivePlaybackTarget.PlexItemTarget -> "plex"
         }
         val quota = st.quotaFor(sourceId)
-        val acquired = StreamCapacity.device.watch(
-            owner = castCapacityOwner,
-            quota = quota,
-            isAudible = { true },
-        ) {
-            stopCastingForPreemption()
-        }
-        if (!acquired) {
+        if (!acquireCastLease(quota)) {
             stopCastingForPreemption()
             return
         }
@@ -562,6 +566,7 @@ class CastSessionController(
     fun wireCastControllerIfNeeded() {
         if (castControllerWired) return
         castControllerWired = true
+        castLease.attach(this)
         scope.launch {
             castController.state.collect { castState ->
                 PlaybackActivityGate.setCastPlaybackActive(castState.isConnectingOrConnected)
@@ -878,7 +883,7 @@ class CastSessionController(
         }
         pendingResumedCastRef = null
         if (target != null || alwaysPersistAndRelease) {
-            StreamCapacity.device.release(castCapacityOwner)
+            releaseCastLease()
         }
         if (stopRemoteMediaFirst) {
             castController.stopRemoteMedia()
@@ -939,12 +944,24 @@ class CastSessionController(
         )
     }
 
-    /** The cast half of the VM's onCleared: release the capacity lease, then the Cast SDK. */
+    /** The cast half of the VM's onCleared: hand over or release the capacity lease, then release the Cast SDK. */
     override fun onCleared() {
         super.onCleared()
         castProgressTickerJob?.cancel()
         castProgressTickerJob = null
-        StreamCapacity.device.release(castCapacityOwner)
+        // The receiver keeps streaming without us, so a running cast must keep its connection counted.
+        val ref = activeCastTargetRef ?: pendingResumedCastRef
+        castLease.detach(
+            controller = this,
+            fallbackQuota = ref?.let { ui.value.quotaFor(it.sourceId) },
+            onSessionEnded = prefs::clearLastCastRef,
+        ) { onFinished ->
+            if (ref != null && castController.state.value.isConnectingOrConnected) {
+                castController.watchUnattended(ref, onFinished)
+            } else {
+                null
+            }
+        }
         castController.release()
     }
 }

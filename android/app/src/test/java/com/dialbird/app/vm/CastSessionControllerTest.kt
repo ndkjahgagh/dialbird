@@ -8,10 +8,12 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.cast.CastConnectionState
 import com.dialbird.app.cast.CastErrorReason
+import com.dialbird.app.cast.CastLease
 import com.dialbird.app.cast.CastMediaPayload
 import com.dialbird.app.cast.CastPlaybackProgress
 import com.dialbird.app.cast.CastSessionUiState
 import com.dialbird.app.cast.CastTargetRef
+import com.dialbird.app.cast.UnattendedCastSession
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
@@ -19,6 +21,8 @@ import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.sync.PlaybackActivityGate
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
+import com.dialbird.app.recording.ProviderQuota
+import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.vm.core.CastDevice
 import com.dialbird.app.vm.core.CastPrefs
 import com.dialbird.app.vm.core.PlaybackHost
@@ -126,6 +130,17 @@ class CastSessionControllerTest {
         }
         override fun handleVolumeKeyEvent(event: KeyEvent): Boolean = true
         override fun showRoutePicker(activity: FragmentActivity, isDarkPalette: Boolean) { calls += "picker" }
+        var unattendedFinished: ((Boolean) -> Unit)? = null
+        var unattendedEnds = 0
+        var supportsUnattended = false
+        override fun watchUnattended(ref: CastTargetRef, onFinished: (sessionEnded: Boolean) -> Unit): UnattendedCastSession? {
+            if (!supportsUnattended) return null
+            unattendedFinished = onFinished
+            return object : UnattendedCastSession {
+                override fun end() { unattendedEnds++ }
+                override fun close() { calls += "closeUnattended" }
+            }
+        }
         override fun release() { calls += "release" }
     }
 
@@ -218,13 +233,17 @@ class CastSessionControllerTest {
         val parent: CoroutineScope,
     )
 
-    private fun TestScope.env(initial: MainUiState = MainUiState(), tv: Boolean = false): Env {
+    private fun TestScope.env(
+        initial: MainUiState = MainUiState(),
+        tv: Boolean = false,
+        prefs: FakePrefs = FakePrefs(),
+        castLease: CastLease = CastLease.device,
+    ): Env {
         val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
         val ui = FakeUi(initial.copy(isTvDevice = tv))
         val host = FakeHost()
         val playback = FakePlayback(ui)
         val device = FakeDevice()
-        val prefs = FakePrefs()
         val toasts = ToastController(parent, mainImmediate = dispatcher)
         val cast = CastSessionController(
             parent = parent,
@@ -235,6 +254,7 @@ class CastSessionControllerTest {
             prefs = prefs,
             toasts = toasts,
             strings = FakeStrings,
+            castLease = castLease,
         )
         return Env(ui, host, playback, device, prefs, toasts, cast, parent).also { trackedEnvs.add(it) }
     }
@@ -986,5 +1006,112 @@ class CastSessionControllerTest {
         assertEquals(0L, e.cast.pendingCastStartPosMs)
         assertTrue("Local slot 0 must resume after SESSION_START_FAILED", e.host.events.contains("resume"))
         e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    private fun Env.resumeLiveCast(ch: ChannelEntity) {
+        cast.wireCastControllerIfNeeded()
+        host.channels = mapOf(ch.channelId to ch)
+        device.supportsUnattended = true
+        device.activeRemoteMedia = true
+        device.remoteRef = CastTargetRef(type = "live", channelId = ch.channelId, sourceId = ch.sourceId)
+        device.connect()
+        device.onSessionConnected!!.invoke("TV", true)
+    }
+
+    @Test
+    fun runningCastKeepsItsConnectionAfterTheViewModelIsClearedAndRecordingEndsIt() = runTest(dispatcher) {
+        val capacity = StreamCapacity()
+        val lease = CastLease(capacity)
+        val e = env(castLease = lease)
+        e.resumeLiveCast(channel())
+        runCurrent()
+        e.cast.onCleared()
+
+        assertTrue(capacity.owns(lease.owner))
+        assertTrue(PlaybackActivityGate.isPlaybackActiveNow())
+        assertEquals("sid-1", e.prefs.sid)
+
+        val recorder = Any()
+        assertTrue(capacity.record(recorder, ProviderQuota("s1", 1)))
+        assertEquals(1, e.device.unattendedEnds)
+        assertFalse(capacity.owns(lease.owner))
+        assertFalse(PlaybackActivityGate.isPlaybackActiveNow())
+        assertNull(e.prefs.json)
+
+        // The SDK reports the end of the same session later.
+        e.device.unattendedFinished!!.invoke(true)
+        assertTrue(capacity.owns(recorder))
+        assertEquals(1, e.device.unattendedEnds)
+    }
+
+    @Test
+    fun unattendedCastReleasesItsConnectionWhenTheSessionEnds() = runTest(dispatcher) {
+        val capacity = StreamCapacity()
+        val e = env(castLease = CastLease(capacity))
+        e.resumeLiveCast(channel())
+        runCurrent()
+        e.cast.onCleared()
+        e.device.unattendedFinished!!.invoke(true)
+
+        assertEquals(0, capacity.totalUsage())
+        assertFalse(PlaybackActivityGate.isPlaybackActiveNow())
+        assertNull(e.prefs.json)
+        assertEquals(0, e.device.unattendedEnds)
+        assertTrue(e.device.calls.contains("closeUnattended"))
+    }
+
+    @Test
+    fun nextViewModelTakesOverTheUnattendedCastWithoutStoppingIt() = runTest(dispatcher) {
+        val capacity = StreamCapacity()
+        val lease = CastLease(capacity)
+        val prefs = FakePrefs()
+        val first = env(prefs = prefs, castLease = lease)
+        first.resumeLiveCast(channel())
+        first.cast.onCleared()
+
+        val second = env(prefs = prefs, castLease = lease)
+        second.resumeLiveCast(channel())
+        assertEquals(live(), second.cast.activeCastTarget)
+        assertFalse(second.device.calls.contains("stopRemote"))
+        assertEquals(0, first.device.unattendedEnds)
+        assertEquals(1, capacity.accountUsage("s1"))
+
+        // Recording now pauses the cast through the new controller only.
+        assertTrue(capacity.record(Any(), ProviderQuota("s1", 1)))
+        assertTrue(second.device.calls.contains("stopRemote"))
+        assertEquals(0, first.device.unattendedEnds)
+    }
+
+    @Test
+    fun lateClearOfAnOldViewModelLeavesTheNewCastLeaseAlone() = runTest(dispatcher) {
+        val capacity = StreamCapacity()
+        val lease = CastLease(capacity)
+        val old = env(castLease = lease)
+        old.resumeLiveCast(channel())
+        val current = env(castLease = lease)
+        current.resumeLiveCast(channel())
+        runCurrent()
+        old.cast.onCleared()
+
+        assertTrue(capacity.owns(lease.owner))
+        assertTrue(PlaybackActivityGate.isPlaybackActiveNow())
+        assertNull(old.device.unattendedFinished)
+        assertTrue(capacity.record(Any(), ProviderQuota("s1", 1)))
+        assertTrue(current.device.calls.contains("stopRemote"))
+        assertFalse(old.device.calls.contains("stopRemote"))
+    }
+
+    @Test
+    fun clearingWithAnIdleConnectedReceiverReleasesTheActivityGate() = runTest(dispatcher) {
+        val capacity = StreamCapacity()
+        val e = env(castLease = CastLease(capacity))
+        e.device.supportsUnattended = true
+        e.cast.wireCastControllerIfNeeded()
+        e.device.connect()
+        runCurrent()
+        assertTrue(PlaybackActivityGate.isPlaybackActiveNow())
+        e.cast.onCleared()
+        assertFalse(PlaybackActivityGate.isPlaybackActiveNow())
+        assertEquals(0, capacity.totalUsage())
     }
 }

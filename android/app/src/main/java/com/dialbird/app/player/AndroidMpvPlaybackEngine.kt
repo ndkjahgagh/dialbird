@@ -62,7 +62,6 @@ import java.io.File
 import java.lang.ref.WeakReference
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -289,6 +288,11 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         listeners = listeners,
         slotHandleProvider = ::acquireSlot,
     )
+    private val cachePressure = MpvCachePressureController(
+        postDelayed = { runnable, delayMs -> mainHandler.postDelayed(runnable, delayMs) },
+        removeCallbacks = { runnable -> mainHandler.removeCallbacks(runnable) },
+        targets = { synchronized(stateLock) { slotHolders.values.toList() } },
+    )
     private val nextPrepGen = AtomicLong(1L)
     private val engineRef = WeakReference(this)
 
@@ -459,8 +463,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         var playWhenReady: Boolean = true,
         // M121: Separate caller/user play intent from engine-made pause transitions (initial observe / resume-seek pause).
         var desiredPlayWhenReady: Boolean = playWhenReady,
-        // M191: Track provider account for ViewerTransport external drain handoff on disposeHolder.
-        var capacityAccount: String? = null,
+        // M191: Hands the provider account over through a ViewerTransport external drain.
+        val providerDrain: MpvProviderDrain = MpvProviderDrain(),
+        override val cacheLimits: MpvCacheLimits,
+        override var cacheShed: Boolean = false,
         var status: SlotPlaybackStatus = SlotPlaybackStatus.IDLE,
         var isPlaying: Boolean = false,
         var isBuffering: Boolean = false,
@@ -528,7 +534,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         @Volatile var released: Boolean = false,
         override var attachedSurfaceView: SurfaceView? = null,
         override var surfaceAttachedToMpv: Boolean = false,
-        @Volatile override var nativeSurfaceAttached: Boolean = false,
+        override val nativeSurface: MpvNativeSurfaceState = MpvNativeSurfaceState(),
         var eventObserver: MPVLib.EventObserver? = null,
         var logObserver: MPVLib.LogObserver? = null,
         var audioTracks: List<MediaTrackOption> = emptyList(),
@@ -554,7 +560,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         @Volatile var cachedHwdecCurrent: String = "",
         @Volatile var cachedMediaTitle: String = "",
         val aoFallbackLock: Any = Any(),
-        val aoReloadAttempts: AtomicInteger = AtomicInteger(0),
+        val audioFallbackGate: MpvAudioFallbackGate = MpvAudioFallbackGate(),
         var structuralReuseKey: MpvOptionsBuilder.MpvStructuralReuseKey? = null,
         val reusedHandle: Boolean = false,
         @Volatile var awaitingStartFile: Boolean = false,
@@ -564,11 +570,20 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         @Volatile var redirectElapsedMs: Long = -1L,
         @Volatile var loadfileElapsedMs: Long = -1L,
         @Volatile var zapPhaseLogged: Boolean = false,
-    ) : MpvSurfaceTarget {
+    ) : MpvSurfaceTarget, MpvCacheTarget {
         override val afrMode: AfrMode
             get() = engineConfig.afrMode
 
         override fun isDisposedOrDestroying(): Boolean = released || nativeExecutor.isDisposedOrDestroying
+
+        override fun applyCacheLimits(limits: MpvCacheLimits) {
+            structuralReuseKey = null
+            nativeExecutor.submit {
+                runCatching { mpv.setPropertyString("demuxer-max-bytes", limits.maxBytes) }
+                runCatching { mpv.setPropertyString("demuxer-max-back-bytes", limits.maxBackBytes) }
+                runCatching { mpv.setPropertyInt("cache-secs", limits.cacheSecs) }
+            }
+        }
 
         override fun interruptOutputObservation() {
             audioOutput = null
@@ -607,6 +622,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         unregisterEngineInstance(engineRef)
         val pendingHolders = synchronized(stateLock) { slotHolders.values.toList() }
         releaseAll()
+        cachePressure.cancel()
         playbackResourceGuard.releaseAll()
         abandonAudioFocusIfIdle()
         listeners.clear()
@@ -799,7 +815,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     supportsRawDirectBitstream = holder.audioProbe.supportsRawDirectBitstream,
                 )
                 synchronized(holder.aoFallbackLock) {
-                    holder.aoReloadAttempts.set(0)
+                    holder.audioFallbackGate.onRoutingReloadQueued()
                     holder.audioStage = targetStage
                 }
                 val (afChain, effectiveVol) = resolveAudioFiltersAndVolume(holder, targetStage)
@@ -828,8 +844,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         }
                         holder.mpv.setPropertyString("af", afChain)
                         holder.mpv.setPropertyInt("volume", effectiveVol)
-                        holder.mpv.command(arrayOf("ao-reload"))
                     }
+                    holder.audioFallbackGate.onReloadStarting()
+                    runCatching { holder.mpv.command(arrayOf("ao-reload")) }
                 }
             } else {
                 applyAudioFiltersAndVolume(holder)
@@ -973,8 +990,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder.telemetryJob?.cancel()
         holder.telemetryJob = null
         // M191: Register ViewerTransport drain BEFORE releasing StreamCapacity lease so Media3 awaits mpv teardown.
-        val drainHandle = holder.capacityAccount?.let { ViewerTransport.beginExternalDrain(it) }
-        holder.capacityAccount = null
+        holder.providerDrain.begin()
         StreamCapacity.device.release(holder)
         releaseDohSession(holder)
         holder.activeSmbProxyUrl?.let { proxyUrl ->
@@ -1018,12 +1034,12 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         runCatching { timeshiftDir.deleteRecursively() }
                     }
                 } finally {
-                    drainHandle?.complete()
+                    holder.providerDrain.complete()
                 }
             },
         )
         if (!disposedHere) {
-            drainHandle?.complete()
+            holder.providerDrain.complete()
         }
         audioFocusTracker.clearTransientPause(holder.slotId)
         updateAudioFocusForActiveHolders()
@@ -1046,8 +1062,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder.swFallbackJob = null
         holder.telemetryJob?.cancel()
         holder.telemetryJob = null
-        val drainHandle = holder.capacityAccount?.let { ViewerTransport.beginExternalDrain(it) }
-        holder.capacityAccount = null
+        holder.providerDrain.begin()
         StreamCapacity.device.release(holder)
         releaseDohSession(holder)
         holder.activeSmbProxyUrl?.let { proxyUrl ->
@@ -1075,11 +1090,11 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 runCatching { mpv.setPropertyString("aid", "auto") }
                 runCatching { mpv.setPropertyString("sid", "auto") }
             } finally {
-                drainHandle?.complete()
+                holder.providerDrain.complete()
             }
         }
         if (!queued) {
-            drainHandle?.complete()
+            holder.providerDrain.complete()
         }
         audioFocusTracker.clearTransientPause(holder.slotId)
     }
@@ -1161,16 +1176,14 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         surfaceCoordinator.applyAspectMode(holder)
     }
 
-    private fun triggerAudioStageFallback(holder: MpvSlotHolder) {
+    private fun triggerAudioStageFallback(holder: MpvSlotHolder, failedAttempt: Int) {
         val nextStage = synchronized(holder.aoFallbackLock) {
-            if (holder.isDisposedOrDestroying() || holder.aoReloadAttempts.get() >= 2) return
-            val next = if (holder.bluetoothAudioActive) {
-                if (holder.audioStage == AudioPassthroughStage.LPCM_7_1_FALLBACK) return
-                AudioPassthroughStage.LPCM_7_1_FALLBACK
-            } else {
-                holder.audioStage.nextFallback() ?: return
-            }
-            holder.aoReloadAttempts.incrementAndGet()
+            if (holder.isDisposedOrDestroying()) return
+            val next = holder.audioFallbackGate.nextStage(
+                failedAttempt = failedAttempt,
+                current = holder.audioStage,
+                bluetoothAudioActive = holder.bluetoothAudioActive,
+            ) ?: return
             holder.audioStage = next
             holder.structuralReuseKey = null
             next
@@ -1208,8 +1221,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 }
                 holder.mpv.setPropertyString("af", afChain)
                 holder.mpv.setPropertyInt("volume", effectiveVol)
-                holder.mpv.command(arrayOf("ao-reload"))
             }
+            holder.audioFallbackGate.onReloadStarting()
+            runCatching { holder.mpv.command(arrayOf("ao-reload")) }
         }
     }
 
@@ -1579,8 +1593,9 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     holder.lastObservedTlsError = tlsErr
                 }
                 if (isAudioOutputInitFailure(prefix, level, text)) {
+                    val failedAttempt = holder.audioFallbackGate.currentAttempt()
                     runOnMain {
-                        if (!holder.isDisposedOrDestroying()) triggerAudioStageFallback(holder)
+                        if (!holder.isDisposedOrDestroying()) triggerAudioStageFallback(holder, failedAttempt)
                     }
                 }
             }
@@ -2246,7 +2261,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             }
         } else {
             holder.stoppingIntentionally = true
-            holder.nativeExecutor.submit { holder.mpv.command(arrayOf("stop")) }
+            holder.providerDrain.stopNative(holder.nativeExecutor) { holder.mpv.command(arrayOf("stop")) }
             val message = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
             failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, message)
         }
@@ -2462,19 +2477,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             return
         }
         val isCritical = tier == DynamicAdaptiveLoadControl.Companion.MemoryPressureTier.CRITICAL
-        val shedBytes = if (isCritical) "4MiB" else "8MiB"
-        val shedBackBytes = if (isCritical) "2MiB" else "4MiB"
-        val shedCacheSecs = if (isCritical) 3 else 5
-        val holders = synchronized(stateLock) { slotHolders.values.toList() }
-        for (holder in holders) {
-            if (holder.isDisposedOrDestroying()) continue
-            holder.structuralReuseKey = null
-            holder.nativeExecutor.submit {
-                runCatching { holder.mpv.setPropertyString("demuxer-max-bytes", shedBytes) }
-                runCatching { holder.mpv.setPropertyString("demuxer-max-back-bytes", shedBackBytes) }
-                runCatching { holder.mpv.setPropertyInt("cache-secs", shedCacheSecs) }
-            }
-        }
+        runOnMain { cachePressure.shed(isCritical) }
     }
 
     private fun runOnMain(block: () -> Unit) {
@@ -2716,7 +2719,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     val allocatedTimeshiftDir: File?
                     val inheritedSurfaceView: SurfaceView?
                     val inheritedSurfaceAttached: Boolean
-                    val inheritedNativeSurfaceAttached: Boolean
+                    val nativeSurface: MpvNativeSurfaceState
+                    val cacheLimits: MpvCacheLimits
                     val inheritedSurfaceFrameRate: Float
                     val inheritedVoPassesSubPropUnsupported: Boolean
                     val inheritedVoPassesUnsupported: Boolean
@@ -2730,7 +2734,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         if (removed === existingHolder) {
                             inheritedSurfaceView = existingHolder.attachedSurfaceView
                             inheritedSurfaceAttached = existingHolder.surfaceAttachedToMpv
-                            inheritedNativeSurfaceAttached = existingHolder.nativeSurfaceAttached
+                            nativeSurface = existingHolder.nativeSurface
+                            cacheLimits = MpvCacheLimits.fromOptions(basePreInitOptions)
                             inheritedSurfaceFrameRate = existingHolder.lastAppliedSurfaceFrameRate
                             inheritedVoPassesSubPropUnsupported = existingHolder.voPassesSubPropUnsupported
                             inheritedVoPassesUnsupported = existingHolder.voPassesUnsupported
@@ -2904,7 +2909,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         allocatedTimeshiftDir = createdTimeshiftDir
                         inheritedSurfaceView = null
                         inheritedSurfaceAttached = false
-                        inheritedNativeSurfaceAttached = false
+                        nativeSurface = MpvNativeSurfaceState()
+                        cacheLimits = MpvCacheLimits.fromOptions(preInitOptions)
                         inheritedSurfaceFrameRate = 0f
                         inheritedVoPassesSubPropUnsupported = false
                         inheritedVoPassesUnsupported = false
@@ -2952,7 +2958,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         dhdr10PlusUnsupported = inheritedDhdr10PlusUnsupported,
                         attachedSurfaceView = inheritedSurfaceView,
                         surfaceAttachedToMpv = inheritedSurfaceAttached,
-                        nativeSurfaceAttached = inheritedNativeSurfaceAttached,
+                        nativeSurface = nativeSurface,
+                        cacheLimits = cacheLimits,
                         lastAppliedSurfaceFrameRate = inheritedSurfaceFrameRate,
                         structuralReuseKey = if (!wantsTimeshift && allocatedTimeshiftDir == null) candidateReuseKey else null,
                         reusedHandle = reusedHandle,
@@ -3013,6 +3020,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                             quota,
                             isAudible = { holder.playWhenReady && holder.volumeFactor > 0f },
                         ) {
+                            // The recorder may claim the account off Main, so register the drain before posting.
+                            holder.providerDrain.begin()
                             runOnMain {
                                 val isCurrent = synchronized(stateLock) { slotHolders[slotId] === holder }
                                 if (isCurrent && !holder.isDisposedOrDestroying()) {
@@ -3021,7 +3030,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                                     holder.openJob = null
                                     releaseHolderMediaSession(holder)
                                     val dirToDelete = holder.timeshiftDir.also { holder.timeshiftDir = null }
-                                    holder.nativeExecutor.submit {
+                                    holder.providerDrain.stopNative(holder.nativeExecutor) {
                                         runCatching { holder.mpv.command(arrayOf("stop")) }
                                         if (dirToDelete != null) {
                                             runCatching { holder.mpv.setOptionString("demuxer-cache-dir", "") }
@@ -3042,7 +3051,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                             failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg)
                             return@withContext
                         }
-                        holder.capacityAccount = quota.account
+                        holder.providerDrain.onLeaseAcquired(quota.account)
                     }
 
                     holder.openJob = scope.launch {
@@ -3459,6 +3468,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 holder.telemetryJob?.cancel()
                 holder.telemetryJob = null
                 audioFocusTracker.clearTransientPause(slotId)
+                holder.providerDrain.begin()
                 StreamCapacity.device.release(holder)
                 releaseDohSession(holder)
                 holder.activeSmbProxyUrl?.let { proxyUrl ->
@@ -3480,7 +3490,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 } else {
                     null
                 }
-                holder.nativeExecutor.submit {
+                holder.providerDrain.stopNative(holder.nativeExecutor) {
                     runCatching { holder.mpv.command(arrayOf("stop")) }
                     if (dirToDelete != null) {
                         runCatching { holder.mpv.setOptionString("demuxer-cache-dir", "") }
@@ -3971,6 +3981,17 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             }
             for (engine in targets) {
                 engine.onTrimMemory(level)
+            }
+        }
+
+        /** Restores demuxer caches shed by [notifyTrimMemory] when the host returns to the foreground. */
+        fun notifyHostForeground() {
+            val targets = synchronized(activeInstancesLock) {
+                activeInstances.removeAll { it.get() == null }
+                activeInstances.mapNotNull { it.get() }
+            }
+            for (engine in targets) {
+                engine.runOnMain { engine.cachePressure.restore() }
             }
         }
 

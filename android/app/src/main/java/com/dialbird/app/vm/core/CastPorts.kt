@@ -10,6 +10,7 @@ import com.dialbird.app.cast.CastPlaybackProgress
 import com.dialbird.app.cast.CastSessionUiState
 import com.dialbird.app.cast.CastTargetRef
 import com.dialbird.app.cast.DialbirdCastController
+import com.dialbird.app.cast.UnattendedCastSession
 import kotlinx.coroutines.flow.StateFlow
 import java.security.MessageDigest
 
@@ -51,6 +52,8 @@ interface CastDevice {
     fun disconnect(stopCasting: Boolean = true, notifyDisconnected: Boolean = false)
     fun handleVolumeKeyEvent(event: KeyEvent): Boolean
     fun showRoutePicker(activity: FragmentActivity, isDarkPalette: Boolean)
+    /** Observes the running session independently of this device, which is about to be released. Null if there is none. */
+    fun watchUnattended(ref: CastTargetRef, onFinished: (sessionEnded: Boolean) -> Unit): UnattendedCastSession? = null
     fun release()
 }
 
@@ -103,6 +106,8 @@ class DialbirdCastDevice(private val controller: DialbirdCastController) : CastD
     override fun handleVolumeKeyEvent(event: KeyEvent): Boolean = controller.handleVolumeKeyEvent(event)
     override fun showRoutePicker(activity: FragmentActivity, isDarkPalette: Boolean) =
         controller.showRoutePicker(activity, isDarkPalette)
+    override fun watchUnattended(ref: CastTargetRef, onFinished: (sessionEnded: Boolean) -> Unit): UnattendedCastSession? =
+        controller.watchUnattended(ref, onFinished)
     override fun release() = controller.release()
 }
 

@@ -22,7 +22,12 @@ internal interface MpvSurfaceTarget {
     val afrMode: AfrMode
     var attachedSurfaceView: SurfaceView?
     var surfaceAttachedToMpv: Boolean
+    val nativeSurface: MpvNativeSurfaceState
     var nativeSurfaceAttached: Boolean
+        get() = nativeSurface.attached
+        set(value) {
+            nativeSurface.attached = value
+        }
     var lastAppliedSurfaceFrameRate: Float
     fun isDisposedOrDestroying(): Boolean
     fun interruptOutputObservation()

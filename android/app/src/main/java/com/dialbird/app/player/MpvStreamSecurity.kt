@@ -10,7 +10,7 @@ import com.dialbird.app.data.ingest.CredentialTransportException
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.net.LanHostAddressPolicy
-import okhttp3.Dns
+import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -19,6 +19,7 @@ import okhttp3.Response
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
+import java.net.Proxy
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -100,20 +101,12 @@ internal object MpvStreamSecurity {
         "x509",
     )
 
-    private val plexDirectAwareDns: Dns = object : Dns {
-        override fun lookup(hostname: String): List<InetAddress> {
-            LanHostAddressPolicy.parsePlexDirectIpBytes(hostname)?.let { bytes ->
-                return listOf(InetAddress.getByAddress(hostname, bytes))
-            }
-            return Dns.SYSTEM.lookup(hostname)
-        }
-    }
-
-    private val guardedRedirectDns = IptvHttpClient.CachedIpv4FirstDns(plexDirectAwareDns, allowDoh = true)
-
     val defaultRedirectProbeClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .dns(guardedRedirectDns)
+            // The socket guard judges the connected peer, which must be the origin and not a system proxy.
+            .proxy(Proxy.NO_PROXY)
+            // Shared with the playback proxy so connectivity changes flush every playback lookup together.
+            .dns(OriginBoundPlaybackProxy.guardedDns)
             .addNetworkInterceptor(IptvHttpClient.SocketZoneGuardInterceptor(defaultAllowPrivateLan = false))
             .followRedirects(false)
             .followSslRedirects(false)

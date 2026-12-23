@@ -5,6 +5,7 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelDao
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.mapping.ChannelFeedKeys
 import com.dialbird.app.player.MultiViewBudgetPolicy
 
 /** Stream numbers are provider-local. Keep the primary account fixed across admission, tuning and mirrors. */
@@ -41,7 +42,11 @@ internal suspend fun resolveRecordingChannel(
 
     // The booking was approved when scheduled. A profile switch alone must not prevent its capture.
     if (direct != null && direct.channelId == booking.channelId && direct.sourceId == booking.sourceId) {
-        val matches = if (feed.isBlank()) matchesTitle(direct) else direct.canonicalKey == feed
+        val matches = if (feed.isBlank()) {
+            matchesTitle(direct)
+        } else {
+            ChannelFeedKeys.isBookedChannel(direct, booking.channelId, booking.sourceId, feed)
+        }
         if (matches) return direct
     }
 

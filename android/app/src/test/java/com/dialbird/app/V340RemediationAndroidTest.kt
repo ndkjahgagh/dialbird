@@ -1036,6 +1036,7 @@ class V340RemediationAndroidTest {
                     positionMs: Long,
                     durationMs: Long,
                     forceOffline: Boolean,
+                    owner: com.dialbird.app.plex.PlexSessionOwner?,
                 ) {
                     timelineCalls.add(Triple(item.ratingKey, state, positionMs))
                 }

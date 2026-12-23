@@ -88,9 +88,7 @@ class DialbirdApplication : Application(), Configuration.Provider, SingletonImag
                         validated = false,
                     )
                     lastDnsNetworkFingerprint.set(next)
-                    if (shouldFlushNegativeDnsCache(prev, next)) {
-                        IptvHttpClient.clearNegativeDnsCache()
-                    }
+                    invalidateDnsCaches(prev, next)
                 }
 
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
@@ -101,9 +99,7 @@ class DialbirdApplication : Application(), Configuration.Provider, SingletonImag
                         validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
                     )
                     val prev = lastDnsNetworkFingerprint.getAndSet(next)
-                    if (shouldFlushNegativeDnsCache(prev, next)) {
-                        IptvHttpClient.clearNegativeDnsCache()
-                    }
+                    invalidateDnsCaches(prev, next)
                 }
 
                 override fun onLost(network: Network) {
@@ -183,16 +179,30 @@ class DialbirdApplication : Application(), Configuration.Provider, SingletonImag
             ) {
                 return false
             }
-            if (previous.networkHandle != next.networkHandle) return true
-            if (previous.transportMask != next.transportMask &&
-                previous.transportMask != TRANSPORT_MASK_UNKNOWN &&
-                next.transportMask != TRANSPORT_MASK_UNKNOWN
-            ) {
-                return true
-            }
+            if (isDifferentNetwork(previous, next)) return true
             if (!previous.hasInternet) return true
             if (!previous.validated && next.validated) return true
             return false
+        }
+
+        private fun isDifferentNetwork(
+            previous: NetworkStateFingerprint,
+            next: NetworkStateFingerprint,
+        ): Boolean = previous.networkHandle != next.networkHandle ||
+            (
+                previous.transportMask != next.transportMask &&
+                    previous.transportMask != TRANSPORT_MASK_UNKNOWN &&
+                    next.transportMask != TRANSPORT_MASK_UNKNOWN
+                )
+
+        /** Resolved addresses survive a reconnect to the same network but not a move to another one. */
+        internal fun invalidateDnsCaches(previous: NetworkStateFingerprint?, next: NetworkStateFingerprint) {
+            if (previous == null || !shouldFlushNegativeDnsCache(previous, next)) return
+            if (isDifferentNetwork(previous, next)) {
+                IptvHttpClient.clearDnsCaches()
+            } else {
+                IptvHttpClient.clearNegativeDnsCache()
+            }
         }
 
         // Android 14+ (API 34+) active trim levels (non-deprecated).

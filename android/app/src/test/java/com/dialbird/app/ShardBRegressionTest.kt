@@ -302,6 +302,7 @@ class ShardBRegressionTest {
                     positionMs: Long,
                     durationMs: Long,
                     forceOffline: Boolean,
+                    owner: com.dialbird.app.plex.PlexSessionOwner?,
                 ) {
                     timelineCalls += Triple(sessionIdentifier, state, positionMs)
                 }

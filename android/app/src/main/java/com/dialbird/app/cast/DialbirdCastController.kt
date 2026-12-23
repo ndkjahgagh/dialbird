@@ -847,6 +847,12 @@ class DialbirdCastController(
         }
     }
 
+    fun watchUnattended(ref: CastTargetRef, onFinished: (sessionEnded: Boolean) -> Unit): UnattendedCastSession? {
+        val sessions = castContext?.sessionManager ?: return null
+        val session = activeSession ?: return null
+        return runCatching { GmsUnattendedCastSession(sessions, session, ref, onFinished) }.getOrNull()
+    }
+
     fun release() {
         released = true
         detachObservedClient()

@@ -27,7 +27,6 @@ import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.ViewerTransport
 import com.dialbird.app.recording.ProviderQuota
-import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.recording.forSource
 import com.dialbird.app.vm.CastHost
 import com.dialbird.app.vm.CastSessionController
@@ -641,7 +640,7 @@ class AndroidCastBridge(
         controller.castToLocalHandoffJob = null
         controller.updateActiveCastTarget(null, null)
         controller.pendingResumedCastRef = null
-        StreamCapacity.device.release(controller.castCapacityOwner)
+        controller.releaseCastLease()
         castDevice.stopRemoteMedia()
         castDevice.disconnect(stopCasting = true, notifyDisconnected = false)
         ops.ui.update { cur ->
@@ -1100,7 +1099,7 @@ class AndroidCastBridge(
 
                     if (prevCast != null) {
                         val prevAccount = castAccountForTarget(prevCast)
-                        StreamCapacity.device.release(controller.castCapacityOwner)
+                        controller.releaseCastLease()
                         castDevice.stopRemoteMedia()
                         controller.updateActiveCastTarget(null, null)
                         ViewerTransport.remoteCastClosed(prevAccount)
@@ -1129,14 +1128,7 @@ class AndroidCastBridge(
                         return@launch
                     }
 
-                    val acquired = StreamCapacity.device.watch(
-                        owner = controller.castCapacityOwner,
-                        quota = quota,
-                        isAudible = { true },
-                    ) {
-                        stopCastingForPreemption()
-                    }
-                    if (!acquired) {
+                    if (!controller.acquireCastLease(quota)) {
                         ops.toasts.showToast(ops.strings.str(VmStringKey.CAST_CAPACITY_BUSY))
                         if (ops.ui.value.singlePlayer.isSinglePlayerOpen && controller.activeCastTarget == null) {
                             ops.playback.closeSinglePlayer()
@@ -1169,9 +1161,10 @@ class AndroidCastBridge(
                                 positionMs = startPositionMs.coerceAtLeast(0L),
                                 durationMs = durFallback,
                                 forceOffline = resolvedTarget.plan.isOffline,
+                                owner = resolvedTarget.plan.owner,
                             )
                         }
-                        StreamCapacity.device.release(controller.castCapacityOwner)
+                        controller.releaseCastLease()
                         controller.updateActiveCastTarget(null, null)
                         if (ops.ui.value.singlePlayer.isSinglePlayerOpen) {
                             ops.playback.closeSinglePlayer()
@@ -1189,6 +1182,7 @@ class AndroidCastBridge(
                             positionMs = startPositionMs.coerceAtLeast(0L),
                             durationMs = durFallback,
                             forceOffline = resolvedTarget.plan.isOffline,
+                            owner = resolvedTarget.plan.owner,
                         )
                     }
                 }
@@ -1299,6 +1293,7 @@ class AndroidCastBridge(
                     positionMs = effectivePosMs,
                     durationMs = effectiveDurMs,
                     forceOffline = target.plan.isOffline,
+                    owner = target.plan.owner,
                 )
             }
             is ActivePlaybackTarget.LiveChannel -> Unit

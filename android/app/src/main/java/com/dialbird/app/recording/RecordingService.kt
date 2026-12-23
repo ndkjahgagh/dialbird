@@ -5,6 +5,7 @@ import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.vm.ExternalProfilePolicy
 import com.dialbird.app.vm.ProfileController
+import com.dialbird.app.vm.core.SharedPrefsCastPrefs
 import android.app.*
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -15,6 +16,8 @@ import androidx.core.app.NotificationCompat
 import com.dialbird.app.CustomSeedApplier
 import com.dialbird.app.MainActivity
 import com.dialbird.app.R
+import com.dialbird.app.cast.CastLease
+import com.dialbird.app.cast.connectPersistedCastSession
 import com.dialbird.app.data.config.AndroidSharedPreferencesStore
 import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -424,6 +427,7 @@ class RecordingService : Service() {
             val provider = withContext(Dispatchers.IO) { RecordingProvider(channel, sources, store::getSecrets) }
             val quota = provider.quota
             activeQuotaRef.set(quota)
+            reclaimUnattendedCast(quota, sources, provider)
             claimed = StreamCapacity.device.record(task, quota)
             // Exact alarms may deliver the next programme slightly before the boundary while
             // the previous writer is still closing its response. Never open a second connection
@@ -447,6 +451,18 @@ class RecordingService : Service() {
             if (task.stopped || System.currentTimeMillis() >= item.endMs) return null
             return Admission(item, store, sources, provider)
         }
+
+        /** A cast that outlived the process still uses a provider connection that no lease accounts for. */
+        private suspend fun reclaimUnattendedCast(
+            quota: ProviderQuota,
+            sources: List<com.dialbird.app.data.db.PlaylistSourceEntity>,
+            provider: RecordingProvider,
+        ) = CastLease.device.reclaim(
+            prefs = SharedPrefsCastPrefs(getSharedPreferences("dialbird_prefs", MODE_PRIVATE)),
+            recording = quota,
+            quotaFor = { sourceId -> ProviderQuota.forSource(sourceId, sources, provider.groups) },
+            connect = { sessionId, ref -> connectPersistedCastSession(this@RecordingService, sessionId, ref) },
+        )
 
         private suspend fun planRequests(admission: Admission): RequestPlan {
             val provider = admission.provider
@@ -551,6 +567,16 @@ class RecordingService : Service() {
                         if (!nextTarget.isSamePrimarySource) {
                             val bQuota = ProviderQuota.forSource(bSrc.id, sources, provider.groups)
                             if (bQuota.account != currentQuota.account) {
+                                runBoundedFailoverStep(
+                                    parentScope = scope,
+                                    dispatcher = Dispatchers.Main.immediate,
+                                    timeoutMs = FAILOVER_CAST_RECLAIM_TIMEOUT_MS,
+                                    isCancelled = { !isFailoverActive() },
+                                    onJobCreated = { task.backupJob = it },
+                                    onJobCleared = { if (task.backupJob === it) task.backupJob = null },
+                                ) {
+                                    reclaimUnattendedCast(bQuota, sources, provider)
+                                }
                                 val transferred = runBoundedFailoverStep(
                                     parentScope = scope,
                                     dispatcher = Dispatchers.Main.immediate,
@@ -1303,6 +1329,7 @@ class RecordingService : Service() {
         internal const val FINAL_STATE_PERSIST_RETRY_DELAY_MS = 50L
         internal const val FAILOVER_MAIN_TRANSFER_TIMEOUT_MS = 2_000L
         internal const val FAILOVER_HANDOFF_TIMEOUT_MS = 5_000L
+        internal const val FAILOVER_CAST_RECLAIM_TIMEOUT_MS = 7_000L
         internal const val FAILOVER_RESOLVE_TIMEOUT_MS = 8_000L
         internal const val FAILOVER_POLICY_TIMEOUT_MS = 2_000L
 

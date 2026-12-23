@@ -63,6 +63,19 @@ class RecordingProviderTest {
     }
 
     @Test
+    fun bookingStoredBeforeCountrySuffixesKeepsItsOwnChannel() = runBlocking {
+        val stored = booking.copy(feedKey = "lin:BBC ONE")
+        val tagged = newsA.copy(channelId = booking.channelId, canonicalKey = "lin:BBC ONE@UK")
+        val untagged = newsB.copy(canonicalKey = "lin:BBC ONE")
+        assertSame(tagged, resolveRecordingChannel(stored, sources, tagged, { listOf(untagged) }) { true })
+        val recycled = tagged.copy(canonicalKey = "lin:ITV@UK")
+        assertNull(resolveRecordingChannel(stored, sources, recycled, { listOf(recycled) }) { true })
+        // A tagged row that is not the booked one could be another country's station.
+        val sibling = tagged.copy(channelId = "sibling")
+        assertNull(resolveRecordingChannel(stored, sources, null, { listOf(sibling) }) { true })
+    }
+
+    @Test
     fun blockedFirstPageDoesNotHidePermittedStation() = runBlocking {
         val blocked = List(RECORDING_FEED_PAGE_SIZE) { newsA.copy(channelId = "blocked-$it") }
         val offsets = mutableListOf<Int>()

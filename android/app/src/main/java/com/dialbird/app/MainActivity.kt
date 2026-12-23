@@ -529,6 +529,7 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
         thermalMonitor.register()
         pipController.onStart()
         com.dialbird.app.player.IptvPlayerPool.notifyHostForeground()
+        com.dialbird.app.player.AndroidMpvPlaybackEngine.notifyHostForeground()
         com.dialbird.app.recording.RecordingScheduler.startForegroundDueWatcher(applicationContext, lifecycleScope)
         viewModel.onForegroundStart()
     }
