@@ -410,7 +410,7 @@ object SmartChannelMapper {
     private val GUIDE_FILLER_RE = Regex(
         """\bno (live )?(games?|events?|match(es)?|fights?|races?|broadcasts?) """ +
             """(right now|scheduled|today|tonight|currently|available|airing|at this time)\b|""" +
-            """^\s*(next|upcoming) (game|event|match|fight|race)\s*[:\-–—]|^\s*upcoming\s*[:\-–—]""",
+            """^\s*(next|upcoming) (scheduled )?(game|event|match|fight|race)\s*[:\-–—]|^\s*upcoming\s*[:\-–—]""",
         RegexOption.IGNORE_CASE,
     )
     private val ENDED_EVENT_RE = Regex("""^\s*(?:end|ended|off\s*air)\s*\|""", RegexOption.IGNORE_CASE)
@@ -854,8 +854,9 @@ object SmartChannelMapper {
 
     fun isEventContext(group: String): Boolean = eventContext.containsMatchIn(group)
 
-    /** Guides fill the gaps on team and event channels with titles that name the team but show nothing to record. */
-    fun isGuideFiller(title: String): Boolean = GUIDE_FILLER_RE.containsMatchIn(title)
+    /** Guides fill the gaps on team and event channels with a title or subtitle that names the team but shows nothing to record. */
+    fun isGuideFiller(title: String, subtitle: String = ""): Boolean =
+        GUIDE_FILLER_RE.containsMatchIn(title) || GUIDE_FILLER_RE.containsMatchIn(subtitle)
 
     fun isNamedProviderEvent(title: String): Boolean =
         (namedEventKeyword.containsMatchIn(title) || hasUnicodeMatchup(title)) && !nonEvent.containsMatchIn(title)

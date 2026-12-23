@@ -420,7 +420,7 @@ internal class FollowAndWatchlistDelegate(
                 if (!ParentalGate.allowsEpgProgramRating(prog.contentRating, effectiveRules)) continue
                 for (rule in candidateRules) {
                     if (!UxPreferencesStore.matchesFollowedProgramme(rule, prog.title, chId)) continue
-                    if (SmartChannelMapper.isGuideFiller(prog.title)) continue
+                    if (SmartChannelMapper.isGuideFiller(prog.title, prog.subtitle)) continue
                     val dedupKey = "${rule.id}|$chId|${prog.providerStartEpochSec()}"
                     if (!seenMatches.add(dedupKey)) continue
                     val leadSec = rule.notifyBeforeMinutes.coerceIn(0, 120) * 60L

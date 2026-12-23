@@ -151,6 +151,23 @@ class AutoDvrTeamRebookTest {
     }
 
     @Test
+    fun fillerDescribedOnlyInTheSubtitleIsNeverRecorded() {
+        for (type in listOf(AutoDvrRuleTypes.TEAM, AutoDvrRuleTypes.KEYWORD)) {
+            val booked = AutoDvrRuleEvaluator.planNewProgramsToSchedule(
+                rules = listOf(rule.copy(ruleType = type)),
+                upcomingPrograms = listOf(
+                    airing("a", "Detroit Lions event feed", subtitle = "Next scheduled game: Detroit Lions at Chicago Bears"),
+                    airing("b", "NFL Football", subtitle = "Detroit Lions at Chicago Bears"),
+                ),
+                channels = listOf(channel("a", 1080), channel("b", 480)),
+                existingRecordings = emptyList(),
+                nowSec = nowSec,
+            ).candidates.map { it.channel.channelId }
+            assertEquals(listOf("b"), booked, type)
+        }
+    }
+
+    @Test
     fun programsTheGuideLabelsAsSomethingElseAreNotTheTeam() {
         fun booked(title: String, category: String, type: String = AutoDvrRuleTypes.TEAM) =
             AutoDvrRuleEvaluator.planNewProgramsToSchedule(

@@ -242,7 +242,11 @@ class FollowAlertBookingTest {
     fun guideFillerNamingAFollowedTitleGetsNoAlert() = withEnv { env ->
         val real = nowSec + 14_400L
         env.db.epgProgramDao().insertBatch(
-            listOf(airing("a", nowSec + 7_200L).copy(title = "Next game: Big Match at 7:00 PM"), airing("b", real)),
+            listOf(
+                airing("a", nowSec + 7_200L).copy(title = "Next game: Big Match at 7:00 PM"),
+                airing("a", nowSec + 10_800L).copy(subtitle = "Next scheduled game: Big Match at 7:00 PM"),
+                airing("b", real),
+            ),
         )
         env.evaluate()
         assertEquals(listOf("b"), env.ui.value.upcomingFollowedMatches.map { it.channelId })

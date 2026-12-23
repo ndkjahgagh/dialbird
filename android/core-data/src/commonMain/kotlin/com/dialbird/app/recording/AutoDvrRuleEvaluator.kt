@@ -486,7 +486,7 @@ object AutoDvrRuleEvaluator {
                     // 1. Match EPG programs against title + subtitle ONLY (not description) to prevent false team triggers (P1-DVR-01).
                     for (prog in validPrograms) {
                         if (rule.newOnly && prog.isPreviouslyShown) continue
-                        if (SmartChannelMapper.isGuideFiller(prog.title) || isLabelledNonSport(prog)) continue
+                        if (SmartChannelMapper.isGuideFiller(prog.title, prog.subtitle) || isLabelledNonSport(prog)) continue
                         val haystack = buildString {
                             append(prog.title)
                             if (prog.subtitle.isNotBlank()) append(' ').append(prog.subtitle)
@@ -551,7 +551,7 @@ object AutoDvrRuleEvaluator {
                 AutoDvrRuleTypes.KEYWORD -> {
                     for (prog in validPrograms) {
                         if (rule.newOnly && prog.isPreviouslyShown) continue
-                        if (SmartChannelMapper.isGuideFiller(prog.title)) continue
+                        if (SmartChannelMapper.isGuideFiller(prog.title, prog.subtitle)) continue
                         val matches = if (rule.isFollow()) {
                             UxPreferencesStore.matchesFollowedTitle(query, prog.title)
                         } else {
