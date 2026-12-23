@@ -468,4 +468,18 @@ class CorePlayerApiCommonTest {
         assertTrue("ac3" in hdmiAudio)
         assertTrue("iamf" in hdmiAudio)
     }
+
+    @Test
+    fun portalAddressKeepsTheConnectionLimitOfItsAccount() = runTest {
+        val account = ProviderQuota("portal", 1)
+        val other = ProviderQuota("other", 2)
+        fun request(resolved: ResolvedPlaybackRequest) = ResolvedPlaybackRequest(
+            url = "portal:1", userAgent = "", quota = account,
+            resolvePortalLink = { resolved }, resolvePortalLinkSuspend = { resolved },
+        )
+        val link = ResolvedPlaybackRequest("https://stream.example.com/1.ts", "")
+        assertEquals(link.copy(quota = account), request(link).materializeAsync())
+        assertEquals(link.copy(quota = account), request(link).materialize())
+        assertEquals(other, request(link.copy(quota = other)).materializeAsync().quota)
+    }
 }
