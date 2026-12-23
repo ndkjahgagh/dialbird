@@ -5,6 +5,7 @@ import com.dialbird.app.JellyfinChapterInfo
 import com.dialbird.app.JellyfinSkipSegmentMode
 import com.dialbird.app.JellyfinTrickplayInfo
 import com.dialbird.app.JellyfinTrickplayTileSpec
+import com.dialbird.app.JellyfinUiState
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
@@ -23,9 +24,12 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.ControllerAccessPolicy
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -56,6 +60,7 @@ internal class JellyfinPlaybackSessionDelegate(
     private var activeSessionId: String = ""
     private var activeSessionStartPosMs: Long = 0L
     private var activeSessionReachedStart: Boolean = true
+    private val savedStopSessions = LinkedHashSet<String>()
 
     fun recordSessionStartPosition(playSessionId: String, requestedStartPosMs: Long) {
         val safeStart = requestedStartPosMs.takeIf { it != PlaybackConstants.TIME_UNSET && it > 0L } ?: 0L
@@ -503,6 +508,9 @@ internal class JellyfinPlaybackSessionDelegate(
         val devName = ctx.jellyfinDeviceName()
         val effectiveMethod = JellyfinClient.resolveEffectivePlayMethod(plan, isTranscoding, playMethod)
         val sessionGen = ctx.jellyfinSessionGen.get()
+        val owner = ctx.ui.value.jellyfin
+        val stoppedAtMs = vmCurrentTimeMs()
+        val savedRevision = if (stopped) saveStopAsync(profileId, owner, plan, positionMs) else null
         launchReport { cfg ->
             if (plan.playSessionId in ctx.stoppedJellyfinSessions || ctx.isSessionRetired(plan.playSessionId)) return@launchReport
             if (!stopped) {
@@ -536,6 +544,7 @@ internal class JellyfinPlaybackSessionDelegate(
                 )
                 if (ctx.jellyfinSessionGen.get() != sessionGen) return@launchReport
             }
+            val revision = savedRevision?.await() ?: stoppedAtMs
             ctx.markSessionStopped(plan.playSessionId)
             val sent = client.reportPlaybackStoppedAsync(
                 config = cfg,
@@ -547,7 +556,11 @@ internal class JellyfinPlaybackSessionDelegate(
                 audioStreamIndex = audioStreamIndex,
                 subtitleStreamIndex = subtitleStreamIndex,
             )
-            if (sent.isFailure) queueUnsentStop(profileId, cfg, plan.itemId, positionMs)
+            if (sent.isSuccess) {
+                retireQueuedProgress(owner.serverUrl, owner.userId, plan.itemId, revision)
+            } else {
+                scheduleOutboxFlush()
+            }
             ctx.jellyfinHomeStale = true
         }
     }
@@ -576,6 +589,7 @@ internal class JellyfinPlaybackSessionDelegate(
     fun reportPlaybackStart(target: ActivePlaybackTarget.JellyfinItemTarget, positionMs: Long) {
         val client = ctx.jellyfinClientInstance ?: return
         if (target.plan.playSessionId.isBlank()) return
+        synchronized(sessionStartLock) { savedStopSessions.remove(target.plan.playSessionId) }
         launchReport { cfg ->
             if (ctx.playback.activeTarget !== target) return@launchReport
             // A session stopped on background may be starting again.
@@ -597,10 +611,37 @@ internal class JellyfinPlaybackSessionDelegate(
         launchReport { cfg -> client.stopActiveTranscodeAsync(cfg, plan.playSessionId, ctx.jellyfinDeviceName()) }
     }
 
+    /** Stores the first stop of a session before it is sent, outside [ctx]'s scope so that closing the app does not lose it. */
+    private fun saveStopAsync(
+        profileId: String,
+        owner: JellyfinUiState,
+        plan: JellyfinPlaybackPlan,
+        positionMs: Long,
+    ): Deferred<Long?>? {
+        if (ctx.isSessionRetired(plan.playSessionId)) return null
+        synchronized(sessionStartLock) {
+            if (!savedStopSessions.add(plan.playSessionId)) return null
+            if (savedStopSessions.size > 32) savedStopSessions.remove(savedStopSessions.first())
+        }
+        return CoroutineScope(ctx.ioDispatcher).async { saveStop(profileId, owner.serverUrl, owner.userId, plan.itemId, positionMs) }
+    }
+
     /** The server applies its own watched rule to a stop report, so only the position is kept. */
-    private suspend fun queueUnsentStop(profileId: String, cfg: JellyfinConfig, itemId: String, positionMs: Long) {
-        if (positionMs < MIN_QUEUED_POSITION_MS) return
-        queueOfflineProgress(profileId, cfg.serverUrl, cfg.userId, itemId, positionMs, durationMs = 0L, markedWatched = false)
+    private suspend fun saveStop(profileId: String, serverUrl: String, userId: String, itemId: String, positionMs: Long): Long? =
+        if (positionMs < MIN_QUEUED_POSITION_MS) null
+        else saveProgress(profileId, serverUrl, userId, itemId, positionMs, durationMs = 0L, markedWatched = false)
+
+    private suspend fun retireQueuedProgress(serverUrl: String, userId: String, itemId: String, upToEpochMs: Long) {
+        val db = ctx.dbProvider ?: return
+        runSuspendCatching {
+            db().plexOfflineProgressOutboxDao().retireProgress(
+                plexUserUuid = userId.trim(),
+                serverMachineId = PlexOfflineOutboxSyncer.jellyfinServerId(serverUrl),
+                ratingKey = itemId.trim(),
+                upToEpochMs = upToEpochMs,
+                syncedAtEpochMs = vmCurrentTimeMs(),
+            )
+        }
     }
 
     suspend fun queueOfflineProgress(
@@ -612,10 +653,23 @@ internal class JellyfinPlaybackSessionDelegate(
         durationMs: Long,
         markedWatched: Boolean,
     ) {
-        val db = ctx.dbProvider ?: return
+        if (saveProgress(profileId, serverUrl, userId, itemId, positionMs, durationMs, markedWatched) != null) scheduleOutboxFlush()
+    }
+
+    /** Returns the stored revision, or null when nothing was stored. */
+    private suspend fun saveProgress(
+        profileId: String,
+        serverUrl: String,
+        userId: String,
+        itemId: String,
+        positionMs: Long,
+        durationMs: Long,
+        markedWatched: Boolean,
+    ): Long? {
+        val db = ctx.dbProvider ?: return null
         val serverId = PlexOfflineOutboxSyncer.jellyfinServerId(serverUrl)
-        if (serverId.isEmpty() || userId.isBlank() || itemId.isBlank()) return
-        withContext(ctx.ioDispatcher) {
+        if (serverId.isEmpty() || userId.isBlank() || itemId.isBlank()) return null
+        return withContext(ctx.ioDispatcher) {
             runSuspendCatching {
                 db().plexOfflineProgressOutboxDao().queueNewProgress(
                     PlexOfflineProgressOutboxEntity(
@@ -629,8 +683,11 @@ internal class JellyfinPlaybackSessionDelegate(
                         updatedAtEpochMs = vmCurrentTimeMs(),
                     ),
                 )
-            }
+            }.getOrNull()
         }
+    }
+
+    private fun scheduleOutboxFlush() {
         // Longer than the save interval, so a playing download is sent once, after it stops.
         outboxFlushJob?.cancel()
         outboxFlushJob = ctx.scope.launch {
@@ -706,6 +763,7 @@ internal class JellyfinPlaybackSessionDelegate(
         val plan = snapshot.plan
         withContext(NonCancellable + ctx.ioDispatcher) {
             var unsent: JellyfinConfig? = null
+            var delivered: JellyfinConfig? = null
             withTimeoutOrNull(SHUTDOWN_STOP_TIMEOUT_MS) {
                 val cfg = runSuspendCatching { ctx.secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
                 if (!cfg.isConfigured) return@withTimeoutOrNull
@@ -723,10 +781,14 @@ internal class JellyfinPlaybackSessionDelegate(
                         deviceName = snapshot.deviceName,
                         playMethod = snapshot.playMethod,
                     )
-                    if (sent.isSuccess) unsent = null
+                    if (sent.isSuccess) {
+                        unsent = null
+                        delivered = cfg
+                    }
                 }
             }
-            unsent?.let { queueUnsentStop(snapshot.profileId, it, plan.itemId, snapshot.positionMs) }
+            unsent?.let { saveStop(snapshot.profileId, it.serverUrl, it.userId, plan.itemId, snapshot.positionMs) }
+            delivered?.let { retireQueuedProgress(it.serverUrl, it.userId, plan.itemId, vmCurrentTimeMs()) }
             runCatching { snapshot.client.clearCache() }
         }
     }

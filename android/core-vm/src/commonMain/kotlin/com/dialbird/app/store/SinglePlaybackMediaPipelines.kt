@@ -640,6 +640,7 @@ internal class SinglePlaybackMediaPipelines(
                     null
                 }
             var seasonFetchHandedOff = false
+            var unopenedPlan: JellyfinPlaybackPlan? = null
             try {
                 var resolvedNextEpisode = nextEpisode?.let { ne ->
                     if (ne.libraryViewName.isBlank() && resolvedViewName.isNotBlank()) ne.copy(libraryViewName = resolvedViewName) else ne
@@ -656,7 +657,7 @@ internal class SinglePlaybackMediaPipelines(
                                 deviceCapabilities = caps,
                                 ffmpegAudioAvailable = ffmpegOk,
                             )
-                        }
+                        }.also { unopenedPlan = it }
                     }
                 }
                 // A receiver gets its target once, so Cast waits for the list. Local playback does not.
@@ -666,10 +667,7 @@ internal class SinglePlaybackMediaPipelines(
                     resolvedQueue = seasonFetch.await()
                 }
                 val curState = store.uiStateHolder.value
-                if (store.jellyfin.jellyfinPlaybackPlanGen.get() != planGen || !isStillAllowed(curState)) {
-                    planResult.onSuccess(store.jellyfin::discardPlaybackPlan)
-                    return@launch
-                }
+                if (store.jellyfin.jellyfinPlaybackPlanGen.get() != planGen || !isStillAllowed(curState)) return@launch
                 val allowedQueue = resolvedQueue.filter { ep ->
                     isJellyfinEpisodeAllowed(ep, resolvedViewName, curState)
                 }
@@ -703,14 +701,18 @@ internal class SinglePlaybackMediaPipelines(
                         playback.applyRewindOnResume(item.resumePositionMs)
                     else -> PlaybackConstants.TIME_UNSET
                 }
-                if (playback.tryRouteToCast(target, resumePosMs)) return@launch
-                if (!store.hostLifecycle.isHostForeground) return@launch store.jellyfin.discardPlaybackPlan(plan)
+                if (playback.tryRouteToCast(target, resumePosMs)) {
+                    unopenedPlan = null
+                    return@launch
+                }
+                if (!store.hostLifecycle.isHostForeground) return@launch
 
                 val adjacentEps = jellyfinEpisodeOptions(allowedQueue, item.id)
                 val epPrefix = if (item.seasonNumber != null && item.episodeNumber != null) {
                     "S${item.seasonNumber}E${item.episodeNumber} · "
                 } else ""
                 val title = if (item.seriesName.isNotBlank()) "${item.seriesName}: $epPrefix${item.name}" else item.name
+                unopenedPlan = null
                 playback.beginLocalTargetTransition(
                     target = target,
                     ownerProfileId = playbackOwnerProfileId,
@@ -768,6 +770,7 @@ internal class SinglePlaybackMediaPipelines(
                 }
             } finally {
                 if (!seasonFetchHandedOff) seasonFetch?.cancel()
+                unopenedPlan?.let(store.jellyfin::discardPlaybackPlan)
             }
         }
     }

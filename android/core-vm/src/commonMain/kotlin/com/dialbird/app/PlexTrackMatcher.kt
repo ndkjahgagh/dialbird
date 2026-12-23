@@ -136,7 +136,7 @@ internal object PlexTrackMatcher {
                 externalSubtitles = plan.externalSubtitles.map { it.copy(isDefault = it.streamId == streamId) },
             )
         } else {
-            plan.copy(selectedAudioStreamId = streamId, explicitAudioSelection = streamId != null)
+            plan.copy(selectedAudioStreamId = streamId, grantedAudioStreamId = null, explicitAudioSelection = streamId != null)
         }
     }
 

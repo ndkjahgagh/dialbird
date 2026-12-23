@@ -9,6 +9,7 @@ import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.vm.core.CastBridge
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -40,7 +41,13 @@ class JellyfinEpisodeStartTest {
         libraryViewName = "Shows",
     )
 
-    private class SeasonServer {
+    private class SeasonServer(converting: Boolean = false) {
+        val released = CopyOnWriteArrayList<String>()
+        private val source = if (converting) {
+            """"SupportsDirectPlay":false,"SupportsTranscoding":true,"TranscodingUrl":"/videos/ep-1/master.m3u8?PlaySessionId=sess-1","""
+        } else {
+            """"SupportsDirectPlay":true,"""
+        }
         val seasonRequests = AtomicInteger(0)
         val planRequests = AtomicInteger(0)
         val releaseSeason = CountDownLatch(1)
@@ -60,7 +67,11 @@ class JellyfinEpisodeStartTest {
                     }
                     path.endsWith("/PlaybackInfo") -> {
                         planRequests.incrementAndGet()
-                        """{"PlaySessionId":"sess-1","MediaSources":[{"Id":"ms1","Container":"mp4","SupportsDirectPlay":true,"MediaStreams":[]}]}"""
+                        """{"PlaySessionId":"sess-1","MediaSources":[{"Id":"ms1","Container":"mp4",$source"MediaStreams":[]}]}"""
+                    }
+                    path.endsWith("/ActiveEncodings") -> {
+                        released += chain.request().url.queryParameter("playSessionId").orEmpty()
+                        ""
                     }
                     else -> "{}"
                 }
@@ -72,9 +83,10 @@ class JellyfinEpisodeStartTest {
 
     private fun withSeasonServer(
         castBridge: CastBridge = CastBridge.NoOp,
+        converting: Boolean = false,
         block: suspend (DialbirdStore, StoreTestPlaybackEngine, SeasonServer) -> Unit,
     ) {
-        val season = SeasonServer()
+        val season = SeasonServer(converting)
         val secrets = InMemorySecretStore().apply {
             setJellyfinConfig(
                 JellyfinConfig(
@@ -163,6 +175,22 @@ class JellyfinEpisodeStartTest {
         assertNull(target.nextEpisode)
         assertFalse(store.uiState.value.singlePlayer.hasNextEpisode)
         assertTrue(store.uiState.value.singlePlayer.adjacentEpisodes.isEmpty())
+    }
+
+    @Test
+    fun aConversionIsReleasedWhenItsStartIsCancelled() = withSeasonServer(converting = true) { store, engine, season ->
+        // Cast waits for the season list, so the plan is ready but not opened yet.
+        store.uiStateHolder.update { it.copy(cast = CastSessionUiState(connectionState = CastConnectionState.CONNECTING)) }
+        store.openJellyfinPlayback(firstEpisode)
+        assertTrue(awaitCondition(5_000L) { season.planRequests.get() == 1 && season.seasonRequests.get() == 1 })
+        delay(300L)
+        assertTrue(season.released.isEmpty())
+
+        store.jellyfin.cancelPendingJellyfinPlaybackPlan()
+
+        assertTrue(awaitCondition(5_000L) { season.released.isNotEmpty() })
+        assertEquals(listOf("sess-1"), season.released.toList())
+        assertTrue(engine.openCalls.isEmpty())
     }
 
     @Test

@@ -1,6 +1,7 @@
 package com.dialbird.app.vm
 
 import com.dialbird.app.MainUiState
+import com.dialbird.app.data.config.CatchupTemplateEngine
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
@@ -86,8 +87,8 @@ internal object CatchupDownload {
             nowEpochSec = now, catchupOffsetMinutes = offsetMinutes,
         ) ?: return null
         val url = request.url.toParsedHttpUrlOrNull() ?: return null
-        if (request.drmConfig != null || !url.encodedPath.endsWith(".ts", ignoreCase = true) ||
-            (template.isBlank() && "/timeshift/" !in url.encodedPath) ||
+        if (request.drmConfig != null || listOf(".ts", "/timeshift.php").none { url.encodedPath.endsWith(it, ignoreCase = true) } ||
+            (template.isBlank() && !CatchupTemplateEngine.isXtreamTimeshiftUrl(url.encodedPath)) ||
             request.url.contains(".m3u8", true) || request.url.contains(".mpd", true) ||
             url.queryParameter("output").orEmpty().lowercase() in setOf("m3u8", "hls", "dash")
         ) return null

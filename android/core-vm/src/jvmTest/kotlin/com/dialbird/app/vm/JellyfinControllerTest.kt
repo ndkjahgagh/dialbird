@@ -1056,6 +1056,87 @@ class JellyfinControllerTest {
         }
     }
 
+    @Test fun aDeliveredStopReplacesOlderQueuedPositionsButNotAWatchedMark() = runTest(dispatcher) {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val stops = CopyOnWriteArrayList<String>()
+            val e = mockEnv(initial = configuredUi { it.copy(userId = "u1") }, dbProvider = { db }) { req, body ->
+                if (req.url.encodedPath.endsWith("/Stopped")) stops += body
+                json(req, "", 204)
+            }
+            e.c.getOrCreateJellyfinClient()
+            val dao = db.plexOfflineProgressOutboxDao()
+            suspend fun queue(profile: String, watched: Boolean = false) = e.c.queueOfflineProgress(
+                profile, configured.serverUrl, "u1", "m1", 3_600_000L, durationMs = 0L, markedWatched = watched,
+            )
+            suspend fun awaitPending(vararg profiles: String) {
+                val deadline = System.nanoTime() + 5_000_000_000L
+                while (dao.getPending().map { it.profileId } != profiles.toList() && System.nanoTime() < deadline) {
+                    runCurrent()
+                    Thread.sleep(15L)
+                }
+                assertEquals(profiles.toList(), dao.getPending().map { it.profileId })
+            }
+            val own = e.ui.value.activeProfile.id
+            queue(own)
+            queue("another-profile")
+            e.c.stopActiveJellyfinSessionIfNeeded(target("first"), posMs = 5_400_000L)
+            awaitPending()
+            assertTrue(stops.single().contains("54000000000"))
+
+            queue(own, watched = true)
+            e.c.stopActiveJellyfinSessionIfNeeded(target("second"), posMs = 60_000L)
+            awaitCondition { stops.size == 2 }
+            awaitPending(own)
+            assertTrue(dao.getPending().single().markedWatched)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test fun aStopStillBeingSentWhenTheAppClosesIsKept() = runTest(dispatcher) {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        val sending = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        try {
+            val e = mockEnv(
+                initial = configuredUi { it.copy(userId = "u1") }, ioDispatcher = Dispatchers.IO, dbProvider = { db },
+            ) { _, _ ->
+                sending.countDown()
+                release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                throw java.io.IOException("unreachable")
+            }
+            e.c.getOrCreateJellyfinClient()
+            e.playback.activeTarget = target("waiting")
+            e.c.onPlaybackPauseChanged(isPaused = true, positionMs = 60_000L)
+            assertTrue(sending.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            // The stop waits behind the report above, and a repeated stop does not replace its position.
+            e.c.stopActiveJellyfinSessionIfNeeded(target("waiting"), posMs = 61_000L)
+            e.c.stopActiveJellyfinSessionIfNeeded(target("waiting"), posMs = 9_000L)
+            e.c.onCleared(isCasting = false, activeTarget = null, slot0PositionMs = null)
+            val dao = db.plexOfflineProgressOutboxDao()
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (dao.getPending().isEmpty() && System.nanoTime() < deadline) Thread.sleep(15L)
+            assertEquals(listOf("m1" to 61_000L), dao.getPending().map { it.ratingKey to it.positionMs })
+        } finally {
+            release.countDown()
+            db.close()
+        }
+    }
+
+    @Test fun aStopDeliveredDuringShutdownReplacesTheQueuedPosition() = runTest(dispatcher) {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val e = mockEnv(initial = configuredUi(), ioDispatcher = Dispatchers.IO, dbProvider = { db }) { req, _ -> json(req, "", 204) }
+            e.c.getOrCreateJellyfinClient()
+            e.c.queueOfflineProgress("p", configured.serverUrl, "u1", "m1", 3_600_000L, durationMs = 0L, markedWatched = false)
+            e.c.flushActiveSessionStops(isCasting = false, activeTarget = target(), slot0PositionMs = 5_400_000L)
+            assertTrue(db.plexOfflineProgressOutboxDao().getPending().isEmpty())
+        } finally {
+            db.close()
+        }
+    }
+
     // ---- home feed and search run side by side ----
 
     private fun json(req: okhttp3.Request, body: String, code: Int = 200): Response =

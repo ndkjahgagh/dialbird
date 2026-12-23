@@ -3425,7 +3425,9 @@ internal class SinglePlaybackCoordinator(
             if (audioRestore.isPending(prepGen) && audioOptions.isNotEmpty()) {
                 val explicit = plex != null && plex.plan.explicitAudioSelection
                 val audioMatch = if (plex != null && explicit) {
-                    PlexTrackMatcher.match(plex.item, plex.plan.selectedAudioStreamId, audioOptions, subtitles = false)
+                    PlexTrackMatcher.match(
+                        plex.item, plex.plan.grantedAudioStreamId ?: plex.plan.selectedAudioStreamId, audioOptions, subtitles = false,
+                    )
                 } else VodTrackMatcher.matchAudioTrack(
                     options = audioOptions,
                     saved = savedPref?.audio,

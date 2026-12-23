@@ -491,6 +491,8 @@ internal fun DialbirdStore.bootstrap_startBackgroundInitialization(skipCustomSee
             // H37: Startup profile & Plex state are now hydrated; release any held cold-start Plex deep link.
             startupStateHydrated = true
             deepLinks.maybeExecutePendingDeepLink()
+            // The foreground start above ran before the server was known.
+            if (shouldHydrateJellyfin) jellyfin.flushOfflineProgress()
         }
         if (effectiveModules.effectiveDvr && smbCfg.isConfigured && uiStateHolder.value.smbDvr.enabled) {
             dvr.syncSharedNasDvrLibrary(silent = true)

@@ -13,6 +13,7 @@ object CredentialRedactor {
         """([?&](?:token|tok|access_token|auth_token|x-plex-token|x-emby-token|x-mediabrowser-token|x-auth-token|apikey|api_key|pass|password|auth|key|secret|jwt|session|session_id|sessionid|sid|sig|signature)=)([^&#\s]+)""",
         RegexOption.IGNORE_CASE,
     )
+    private val QUERY_USERNAME_RE = Regex("""([?&]username=)([^&#\s]+)""", RegexOption.IGNORE_CASE)
     internal val HEADER_SECRET_RE = Regex(
         """((?:X-Plex-Token|X-Emby-Token|X-MediaBrowser-Token|X-Auth-Token|X-Api-Key|Api-Key)\s*[:=]\s*|Bearer\s+|Token=")([^\s",;]+)""",
         RegexOption.IGNORE_CASE,
@@ -69,6 +70,7 @@ object CredentialRedactor {
         }
         out = BASIC_AUTH_IN_TEXT_RE.replace(out) { mr -> "${mr.groupValues[1]}***@" }
         out = QUERY_SECRET_RE.replace(out) { mr -> "${mr.groupValues[1]}***" }
+        out = QUERY_USERNAME_RE.replace(out) { mr -> "${mr.groupValues[1]}***" }
         out = HEADER_SECRET_RE.replace(out) { mr -> "${mr.groupValues[1]}***" }
         out = XTREAM_PATH_CREDENTIALS_RE.replace(out) { mr -> "/${mr.groupValues[1]}/***/***/" }
         return XTREAM_ROOT_PATH_CREDENTIALS_RE.replace(out) { mr -> "${mr.groupValues[1]}/***/***/${mr.groupValues[2]}" }
