@@ -74,7 +74,7 @@ class UpgradeRetentionTest {
             check(prefs.edit().putInt("upgrade_fixture_origin", BuildConfig.VERSION_CODE)
                 .putLong("upgrade_fixture_watched", watchedAt).commit())
         } else {
-            assertEquals(364, BuildConfig.VERSION_CODE)
+            assertEquals(365, BuildConfig.VERSION_CODE)
         }
         assertEquals(363, prefs.getInt("upgrade_fixture_origin", -1))
         assertEquals("Ordinary", db.userProfileDao().getById("ordinary")?.name)

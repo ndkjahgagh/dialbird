@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased]
+## [3.6.5] - 2026-12-22 (`versionCode 365`)
 
 The local database moves to Room schema `v17`. Existing recordings are kept, but 3.6.4 and earlier cannot open an upgraded database.
 
