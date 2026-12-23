@@ -24,10 +24,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import okio.Buffer
 import okio.BufferedSource
-import okio.HashingSink
 import okio.IOException
-import okio.blackholeSink
-import okio.buffer
 import okio.use
 import kotlin.math.abs
 
@@ -74,13 +71,27 @@ internal class PlaylistIngestContext(
     private var parsedBeforeFilter = 0
     private val hiddenSavedIds = HashSet<String>()
     private val batch = ArrayList<ChannelStagingEntity>(500)
-    private var lineup = HashingSink.sha256(blackholeSink())
-    private var lineupText = lineup.buffer()
-    private var lineupDigest = ""
+    private val lineupText = Buffer()
+    private val digests = ArrayList<String>()
+    private var storedDigests = emptyList<String>()
+
+    /** True while every batch repeats the stored line-up. Its rows are then only noted in [repeatedIds], not staged. */
+    private var repeating = false
+    private val repeatedIds = ArrayList<String>()
+    private var adjusted = false
     private var unchanged = false
 
-    /** Runs one import attempt with empty staging, and empties it again if the attempt fails. */
-    suspend fun <R> staging(block: suspend () -> R): R {
+    private suspend fun storedLineup(): String {
+        val lineup = db.playlistSourceDao().getById(source.id)?.lineupDigest.orEmpty()
+        val size = lineup.substringBefore(':').removePrefix("~")
+        return if (size == db.channelDao().countForSource(source.id).toString()) lineup else ""
+    }
+
+    /**
+     * Runs one import attempt with empty staging, and empties it again if the attempt fails.
+     * [streamKey] is the key that seals the rows.
+     */
+    suspend fun <R> staging(streamKey: String = "", block: suspend () -> R): R {
         batch.clear()
         seenIds.clear()
         hiddenSavedIds.clear()
@@ -88,8 +99,14 @@ internal class PlaylistIngestContext(
         visibleCount = 0
         parsedBeforeFilter = 0
         fallbackNotice = ""
-        lineup = HashingSink.sha256(blackholeSink())
-        lineupText = lineup.buffer()
+        adjusted = false
+        digests.clear()
+        repeatedIds.clear()
+        lineupText.clear()
+        lineupText.writeUtf8("$streamKey\n${source.classificationMode}\n$allowedGroupKeys\n")
+        val stored = storedLineup()
+        storedDigests = stored.substringAfter(':').split(' ')
+        repeating = stored.isNotEmpty() && !stored.startsWith("~")
         try {
             db.channelDao().deleteStagingBySource(stagingId)
             return block()
@@ -108,20 +125,41 @@ internal class PlaylistIngestContext(
     }
 
     private suspend fun flush() {
-        if (batch.isNotEmpty()) db.channelDao().insertStagingBatch(batch)
+        if (batch.isEmpty()) return
+        // Each digest also covers the ones before it.
+        val digest = lineupText.sha256().substring(0, 12).base64()
+        lineupText.clear()
+        lineupText.writeUtf8(digest)
+        if (repeating && storedDigests.getOrNull(digests.size) != digest) stageRepeated()
+        digests.add(digest)
+        // Fallback rows are never part of the stored line-up.
+        val (repeated, rows) = batch.partition { repeating && it.visibility != "import_fallback" }
+        repeated.mapTo(repeatedIds) { it.channelId }
+        if (rows.isNotEmpty()) db.channelDao().insertStagingBatch(rows)
         batch.clear()
+    }
+
+    /** The line-up turned out to differ, so staging needs the stored rows it has repeated so far. */
+    private suspend fun stageRepeated() {
+        repeating = false
+        if (repeatedIds.isEmpty()) return
+        val before = db.channelDao().countStagingForSource(stagingId)
+        repeatedIds.chunked(900).forEach { db.channelDao().stageStoredChannels(stagingId, source.id, it) }
+        if (db.channelDao().countStagingForSource(stagingId) - before != repeatedIds.size) {
+            throw IOException("The channels changed during their refresh")
+        }
+        repeatedIds.clear()
     }
 
     /**
      * Runs [block] in one write transaction. It must call [replaceChannels], which keeps the stored rows, and with
-     * them the search index, when they already hold this exact line-up. [streamKey] is the key that sealed the rows.
+     * them the search index, when they already hold this exact line-up.
      */
-    suspend fun <R> commit(streamKey: String = "", block: suspend () -> R): R {
+    suspend fun <R> commit(block: suspend () -> R): R {
         flush()
-        lineupText.writeUtf8("$streamKey\n${source.classificationMode}\n$allowedGroupKeys").flush()
-        lineupDigest = lineup.hash.hex()
-        val stored = db.playlistSourceDao().getById(source.id)?.lineupDigest
-        unchanged = stored == "$lineupDigest:${db.channelDao().countForSource(source.id)}"
+        val stored = storedLineup()
+        unchanged = stored.isNotEmpty() && stored.substringAfter(':') == digests.joinToString(" ")
+        if (!unchanged) stageRepeated()
         return db.runWithDeferredFtsRebuild(deferChannelsFts = !unchanged, block = block)
     }
 
@@ -133,7 +171,11 @@ internal class PlaylistIngestContext(
             onCatalogCommit()
             db.channelDao().commitStagingChannels(stagingId, source.id)
         }
-        val digest = if (exact) "$lineupDigest:${db.channelDao().countForSource(source.id)}" else ""
+        val digest = if (exact) {
+            (if (adjusted) "~" else "") + "${db.channelDao().countForSource(source.id)}:${digests.joinToString(" ")}"
+        } else {
+            ""
+        }
         db.playlistSourceDao().saveLineup(source.id, rawCount, visibleCount, digest)
     }
 
@@ -219,13 +261,16 @@ internal class PlaylistIngestContext(
         if (visibleCount > 0) {
             // Apply the existing empty-lineup fallback per explicit group. A smart match in
             // another group must not hide a whole selected market, or revive rejected peers.
-            val restored = if (allowedGroupKeys.isNotEmpty() &&
+            // A line-up that is still only noted needed no such change when it was stored.
+            val restored = if (repeatedIds.isEmpty() && allowedGroupKeys.isNotEmpty() &&
                 source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name
             ) restoreSelectedGroups() else 0
             db.channelDao().discardStagingFallback(stagingId)
             visibleCount += restored
+            adjusted = restored > 0
             return
         }
+        adjusted = true
         val count = db.channelDao().keepStagingOriginalGroups(stagingId)
         // Only treat zero-channel outcomes as a sync warning; graceful fallback to original groups is informational, not an error.
         fallbackNotice = when {
@@ -385,7 +430,7 @@ internal class SourcePlaylistIngest(
         val epgIds = mutableMapOf<String, String>()
         val seenGuideIds = HashSet<String>()
         try {
-            ctx.staging {
+            ctx.staging(secured.streamStorageKey) {
                 portal.channelsAsync { candidate, command ->
                     SyncRequests.checkActive()
                     val portalId = candidate.streamRef.removePrefix("stalker:")
@@ -399,7 +444,7 @@ internal class SourcePlaylistIngest(
                         ctx.stage(channel.copy(streamRef = cipher.seal(command)), channel.copy(streamRef = command))
                     }
                 }
-                ctx.commit(secured.streamStorageKey) {
+                ctx.commit {
                     ctx.guardEmptyCatalogOverwrite()
                     ctx.finishGroups()
                     // Stage 2: Durably persist streamStorageKey BEFORE committing live rows so published
@@ -528,7 +573,7 @@ internal class SourcePlaylistIngest(
             )
         }
 
-        suspend fun parseAndCommit(stream: BufferedSource): M3uStreamStats = ctx.staging {
+        suspend fun parseAndCommit(stream: BufferedSource): M3uStreamStats = ctx.staging(storedSecrets.streamStorageKey) {
             val storage = M3uChannelStorage(db.channelDao().storedIdentities(source.id), storedSecrets, source.id, ctx.protectedIds)
             val udpxyBase = ctx.udpxyBaseUrl?.trim()?.takeIf { it.isNotEmpty() }
             val udpxyRewrite: ((String) -> String)? = if (udpxyBase != null && allowLanM3u) {
@@ -554,7 +599,7 @@ internal class SourcePlaylistIngest(
             if (stats.truncated && ctx.rawCount == 0) {
                 throw IOException(msg(SyncStringKey.ERR_PLAYLIST_CATALOG_LIMIT, "Playlist exceeds the catalog limit. Existing channels retained."))
             }
-            ctx.commit(storedSecrets.streamStorageKey) {
+            ctx.commit {
                 ctx.guardEmptyCatalogOverwrite(stats.parsedCount)
                 ctx.finishGroups()
                 if ((stats.parsedCount == 0 && stats.discoveredReplays.isEmpty() && !stats.validHeader) ||
@@ -712,7 +757,7 @@ internal class SourcePlaylistIngest(
             val newIdByNum = HashMap<Int, String?>()
             val titles = HashMap<String, String>()
             // Parse, seal, and stage OUTSIDE runWithDeferredFtsRebuild so UI writes are not blocked (P1-45).
-            ctx.staging {
+            ctx.staging(storedSecrets.streamStorageKey) {
                 val stats = DispatcharrIngest.parsePlaylistAsync(
                     source = Buffer().write(bytes),
                     cfg = cfg,
@@ -751,7 +796,7 @@ internal class SourcePlaylistIngest(
                 ) {
                     throw IOException(msg(SyncStringKey.ERR_INVALID_PLAYLIST, "Invalid playlist. Existing catalog retained."))
                 }
-                ctx.commit(storedSecrets.streamStorageKey) {
+                ctx.commit {
                     if (!emptyValidDispatcharrExport) {
                         ctx.guardEmptyCatalogOverwrite()
                     }

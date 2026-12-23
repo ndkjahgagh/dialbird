@@ -212,6 +212,24 @@ class GuideRefreshProgressTest {
     }
 
     @Test
+    fun aLongGuideLosesOnlyTheListingsLeftOut() = withRepo("https://guide.example.com/a.xml") { db, _ ->
+        val dao = db.epgProgramDao()
+        val rows = List(12_000) {
+            EpgProgramEntity(sourceId = source.id, tvgIdLower = "ch${it % 40}", title = "Show $it", startEpochSec = now + it / 40, endEpochSec = now + it / 40 + 1, feedKey = -5L)
+        }
+        dao.insertBatch(rows)
+        val stored = db.rows()
+        val left = setOf(0, 4_999, 5_000, 11_999)
+        val unchanged = UnchangedRows()
+        db.stageAgainstLive(source.id, "stage", rows.filterIndexed { index, _ -> index !in left }, unchanged, -5L)
+        assertEquals(0, dao.countStagingForSource("stage"))
+        assertTrue(db.commitStagedGuide("stage", source.id, mapOf(-5L to unchanged)) {
+            dao.commitStagingPrograms("stage", source.id, mapOf(-5L to unchanged))
+        })
+        assertEquals(stored.filter { it.title.removePrefix("Show ").toInt() !in left }, db.rows())
+    }
+
+    @Test
     fun severalFeedsAreAskedOnlyForWhatChanged() =
         withRepo("https://guide.example.com/a.xml,https://guide.example.com/b.xml") { db, repo ->
             val a = Feed(guide(programme("A one", now, now + 3_600)), etag = "\"a1\"").also { feeds["/a.xml"] = it }
@@ -244,6 +262,12 @@ class GuideRefreshProgressTest {
             feeds["/b.xml"] = b
             assertEquals(listOf("/a.xml 304", "/b.xml 200"), refresh())
             assertEquals(listOf("A now", "A one", "B two", "A late"), db.titles())
+
+            // A new listing in the higher feed replaces the one that the lower feed repeats unchanged.
+            a.body = guide(programme("A one", now, now + 3_600), programme("A two", now + 3_600, now + 7_200))
+            a.etag = "\"a4\""
+            assertEquals(listOf("/a.xml 200", "/b.xml 200"), refresh())
+            assertEquals(listOf("A now", "A one", "A two", "A late"), db.titles())
         }
 
     @Test

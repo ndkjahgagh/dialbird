@@ -191,6 +191,13 @@ data class CatalogPageRow(
     @androidx.room.Embedded val channel: ChannelEntity,
 )
 
+private const val CHANNEL_COLUMNS =
+    "channelId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, " +
+        "visibility, channelNumber, logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, " +
+        "fpsTier, heightPx, hasCatchup, catchupType, catchupDays, catchupSource, streamUserAgent, " +
+        "streamReferer, normBlob, paddedBlob, sortOrder, drmScheme, drmLicenseRef, tvgShiftMinutes, " +
+        "catchupCorrectionMinutes, streamHeadersRef, isAdult"
+
 @Dao
 interface ChannelDao {
     @Query(
@@ -413,21 +420,16 @@ interface ChannelDao {
     suspend fun countStagingForSource(sourceId: String): Int
 
     @Query(
-        "INSERT OR REPLACE INTO channels (" +
-            "channelId, sourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, " +
-            "visibility, channelNumber, logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, " +
-            "fpsTier, heightPx, hasCatchup, catchupType, catchupDays, catchupSource, streamUserAgent, " +
-            "streamReferer, normBlob, paddedBlob, sortOrder, drmScheme, drmLicenseRef, tvgShiftMinutes, " +
-            "catchupCorrectionMinutes, streamHeadersRef, isAdult" +
-            ") SELECT " +
-            "channelId, :liveSourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, " +
-            "visibility, channelNumber, logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, " +
-            "fpsTier, heightPx, hasCatchup, catchupType, catchupDays, catchupSource, streamUserAgent, " +
-            "streamReferer, normBlob, paddedBlob, sortOrder, drmScheme, drmLicenseRef, tvgShiftMinutes, " +
-            "catchupCorrectionMinutes, streamHeadersRef, isAdult " +
+        "INSERT OR REPLACE INTO channels (sourceId, $CHANNEL_COLUMNS) SELECT :liveSourceId, $CHANNEL_COLUMNS " +
             "FROM channels_staging WHERE sourceId = :stagingSourceId"
     )
     suspend fun copyStagingChannelsToLive(stagingSourceId: String, liveSourceId: String)
+
+    @Query(
+        "INSERT INTO channels_staging (sourceId, $CHANNEL_COLUMNS) SELECT :stagingSourceId, $CHANNEL_COLUMNS " +
+            "FROM channels WHERE sourceId = :liveSourceId AND channelId IN (:ids)"
+    )
+    suspend fun stageStoredChannels(stagingSourceId: String, liveSourceId: String, ids: List<String>)
 
     @Transaction
     suspend fun commitStagingChannels(stagingSourceId: String, liveSourceId: String) {

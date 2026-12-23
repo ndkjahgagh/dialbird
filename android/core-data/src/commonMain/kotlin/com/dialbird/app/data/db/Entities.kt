@@ -70,7 +70,10 @@ data class PlaylistSourceEntity(
     val providerConnectionLimit: Int? = null,
     val includedGroupsJson: String? = null,
     val manualExpiryEpochSec: Long? = null,
-    /** Digest and size of the line-up behind the stored channel rows, blank when they may differ from it. */
+    /**
+     * Size of the line-up behind the stored channel rows and a digest for each 500 channels read, blank when the
+     * rows may differ from it. A leading "~" marks rows that the import adjusted after reading them all.
+     */
     @ColumnInfo(defaultValue = "''") val lineupDigest: String = "",
 )
 
