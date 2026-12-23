@@ -27,7 +27,6 @@ import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.store.CompositeJobRegistry
-import com.dialbird.app.store.SlicedUiStateHolder
 import com.dialbird.app.vm.PeriodicRefreshOutcome
 import com.dialbird.app.vm.ProfileController
 import kotlinx.coroutines.CompletableDeferred
@@ -200,20 +199,6 @@ class V355CoreVmRemediationCommonTest {
         )
         assertFalse(filter.accepts(ch1, p1))
         assertTrue(filter.accepts(ch2, p2))
-    }
-
-    @Test
-    fun slicedUiStateHolderEmitsOnlyToAffectedSlices() {
-        val holder = SlicedUiStateHolder(MainUiState())
-        val initialCatalog = holder.catalogState.value
-        val initialSettings = holder.settingsState.value
-        val initialPlayback = holder.playbackState.value
-
-        holder.update { it.copy(pgsHdrBrightnessPercent = 85) }
-        assertEquals(85, holder.settingsState.value.pgsHdrBrightnessPercent)
-        assertTrue(holder.catalogState.value === initialCatalog)
-        assertTrue(holder.playbackState.value === initialPlayback)
-        assertFalse(holder.settingsState.value === initialSettings)
     }
 
     @Test

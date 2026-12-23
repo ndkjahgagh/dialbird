@@ -874,13 +874,9 @@ class V355StoreRemediationTest {
     }
 
     @Test
-    fun p2_02_and_p2_07_slicedFlowsAndDiagnosticSecretRedactionAndOnClearedFlush() = runIsolatedStoreTest { store, _, _, _, _, platform ->
-        val beforeCatalog = store.catalogState.value
-        val beforeSettings = store.settingsState.value
+    fun p2_07_diagnosticSecretRedactionAndOnClearedFlush() = runIsolatedStoreTest { store, _, _, _, _, platform ->
         store.setPgsHdrBrightnessPercent(85)
-        assertEquals(85, store.settingsState.value.pgsHdrBrightnessPercent)
-        assertTrue(store.catalogState.value === beforeCatalog)
-        assertFalse(store.settingsState.value === beforeSettings)
+        assertEquals(85, store.uiState.value.pgsHdrBrightnessPercent)
 
         StreamUrlResolver.updateActiveConfiguredSecrets(
             allSecrets = emptyList(),

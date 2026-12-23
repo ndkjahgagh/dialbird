@@ -7,8 +7,16 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.key
 import com.dialbird.app.DialbirdStore
+import com.dialbird.app.MainUiState
+import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import org.jetbrains.compose.resources.stringResource
 
 /** A held key must not repeat digits or select the control behind a completed tune. */
@@ -96,9 +104,9 @@ internal fun rememberChannelNumberInput(
     }
     val choice = input.pendingChoice
     if (choice.isNotEmpty()) {
-        val state by store.catalogState.collectAsStateMultiplatform()
-        val security by store.securityProfileState.collectAsStateMultiplatform()
-        val matches = remember(choice, state.visibleChannels, state.channelPrefs, security.activeProfile, security.parent) {
+        val inputs by remember(store) { store.uiState.map(::ChannelNumberInputs).distinctUntilChanged() }
+            .collectAsStateMultiplatform(remember(store) { ChannelNumberInputs(store.uiState.value) })
+        val matches = remember(choice, inputs) {
             store.channelNumberMatches(choice)
         }
         if (matches.size < 2) {
@@ -112,7 +120,7 @@ internal fun rememberChannelNumberInput(
             ChannelPickerDialog(
                 title = stringResource(Res.string.recordings_choose_channel),
                 channels = matches,
-                sources = state.sources,
+                sources = inputs.sources,
                 onSelect = { ch ->
                     input.cancel()
                     store.openChannelInSinglePlayer(ch)
@@ -122,4 +130,15 @@ internal fun rememberChannelNumberInput(
         }
     }
     return input
+}
+
+private data class ChannelNumberInputs(
+    val visibleChannels: List<ChannelEntity>,
+    val channelPrefs: Map<String, ChannelPrefEntity>,
+    val sources: List<PlaylistSourceEntity>,
+    val activeProfile: UserProfileEntity,
+    val parent: ParentRules,
+) {
+    constructor(state: MainUiState) :
+        this(state.visibleChannels, state.channelPrefs, state.sources, state.activeProfile, state.parent)
 }

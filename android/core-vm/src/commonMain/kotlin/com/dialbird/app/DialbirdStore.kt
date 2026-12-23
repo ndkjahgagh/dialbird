@@ -119,7 +119,7 @@ import com.dialbird.app.store.ParentalSessionCoordinator
 import com.dialbird.app.store.SettingsCoordinator
 import com.dialbird.app.store.SinglePlaybackCoordinator
 import com.dialbird.app.store.StreamFormatHintCache
-import com.dialbird.app.store.SlicedUiStateHolder
+import com.dialbird.app.store.UiStateHolder
 import com.dialbird.app.ui.theme.AppThemeMode
 import com.dialbird.app.vm.DvrController
 import com.dialbird.app.vm.IptvVodController
@@ -344,7 +344,7 @@ class DialbirdStore(
 
     internal val parentalSession = ParentalSessionCoordinator(this)
 
-    internal val uiStateHolder: SlicedUiStateHolder = SlicedUiStateHolder(
+    internal val uiStateHolder: UiStateHolder = UiStateHolder(
         run {
             val isTv = storePlatform.isTvDevice()
             val savedCap = prefs.getInt("mv_decoder_cap", 2).coerceIn(1, 4)
@@ -502,15 +502,6 @@ class DialbirdStore(
     /** Exposed for instrumentation reflection compatibility via `MainViewModel._uiState`. */
     val mutableUiState: MutableStateFlow<MainUiState> get() = uiStateHolder.raw
     val uiState: StateFlow<MainUiState> = uiStateHolder.uiState
-
-    /** Focused domain-sliced UI StateFlows (`P2-02`) backed by [SlicedUiStateHolder]. */
-    val catalogState: StateFlow<CatalogUiState> by lazy { uiStateHolder.catalogState }
-    val playbackState: StateFlow<PlaybackUiState> by lazy { uiStateHolder.playbackState }
-    val epgState: StateFlow<EpgUiState> by lazy { uiStateHolder.epgState }
-    val vodHubState: StateFlow<VodHubUiState> by lazy { uiStateHolder.vodHubState }
-    val securityProfileState: StateFlow<SecurityProfileUiState> by lazy { uiStateHolder.securityProfileState }
-    val settingsState: StateFlow<SettingsUiState> by lazy { uiStateHolder.settingsState }
-    val diagnosticsState: StateFlow<DiagnosticsUiState> by lazy { uiStateHolder.diagnosticsState }
 
     val uiStateAccess: UiStateAccess = object : UiStateAccess {
         override val value: MainUiState get() = uiStateHolder.value
