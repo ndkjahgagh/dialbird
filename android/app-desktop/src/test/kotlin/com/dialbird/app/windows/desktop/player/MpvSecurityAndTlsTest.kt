@@ -267,7 +267,7 @@ class MpvSecurityAndTlsTest {
         )
         val mainHeaders = mapOf(
             "X-Plex-Token" to "secret-plex-token",
-            LibMpvPlaybackEngine.PLEX_SMB_FALLBACK_URL_HEADER to "https://192-168-1-50.deadbeef12345678.plex.direct:32400/library/parts/1/file.mkv",
+            MpvSlotSecurity.PLEX_SMB_FALLBACK_URL_HEADER to "https://192-168-1-50.deadbeef12345678.plex.direct:32400/library/parts/1/file.mkv",
         )
 
         val pmsSubOrigin = OriginBoundPlaybackProxy.OriginKey.fromUrl("https://192.168.1.50:32400/library/streams/99")

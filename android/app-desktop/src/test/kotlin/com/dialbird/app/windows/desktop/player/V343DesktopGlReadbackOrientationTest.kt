@@ -87,11 +87,11 @@ class V343DesktopGlReadbackOrientationTest {
             // uploads the frame to the GPU: wait until the red/blue pattern is visible in either orientation.
             val warmDeadline = System.nanoTime() + 10_000_000_000L
             while (System.nanoTime() < warmDeadline) {
-                val (t, b) = renderWithFlip(LibMpvPlaybackEngine.FBO_READBACK_FLIP_Y)
+                val (t, b) = renderWithFlip(MpvRenderPipeline.FBO_READBACK_FLIP_Y)
                 if ((t.isRed() && b.isBlue()) || (t.isBlue() && b.isRed())) break
                 Thread.sleep(20)
             }
-            val (prodTop, prodBottom) = renderWithFlip(LibMpvPlaybackEngine.FBO_READBACK_FLIP_Y)
+            val (prodTop, prodBottom) = renderWithFlip(MpvRenderPipeline.FBO_READBACK_FLIP_Y)
             assertTrue("production flip: first readback row must be the red top half, was $prodTop", prodTop.isRed())
             assertTrue("production flip: last readback row must be the blue bottom half, was $prodBottom", prodBottom.isBlue())
 

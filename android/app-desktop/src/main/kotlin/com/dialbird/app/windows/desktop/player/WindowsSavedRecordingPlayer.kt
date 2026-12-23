@@ -414,8 +414,6 @@ class WindowsSavedRecordingPlayer(
     )
     private val slot = engine.acquireSlot(SAVED_SLOT_ID)
     val frameFlow: StateFlow<SlotRenderFrame?> = engine.frameFlow(SAVED_SLOT_ID)
-    val hdrWhiteLevelMetadataFlow: StateFlow<Bt2408WhiteLevelMetadata> =
-        engine.hdrWhiteLevelMetadataFlow(SAVED_SLOT_ID)
 
     @Volatile
     private var activeEngineConfig: PlayerEngineConfig = engineConfigProvider().normalized()
@@ -489,10 +487,6 @@ class WindowsSavedRecordingPlayer(
         engine.setSurfaceViewportSize(SAVED_SLOT_ID, widthPx, heightPx)
     }
 
-    fun stepFrame(forward: Boolean = true) {
-        engine.stepFrame(SAVED_SLOT_ID, forward)
-    }
-
     fun updatePictureSettings(settings: DesktopPictureSettings) {
         engine.updatePictureSettings(SAVED_SLOT_ID, settings)
     }
@@ -500,10 +494,6 @@ class WindowsSavedRecordingPlayer(
     fun applyEngineConfig(config: PlayerEngineConfig) {
         activeEngineConfig = config
         engine.applyLiveSettings(SAVED_SLOT_ID, config, VideoAspectMode.FIT)
-    }
-
-    fun setAudioMatrixConfig(matrix: DesktopAudioMatrixConfig) {
-        engine.setAudioMatrixConfig(matrix)
     }
 
     /** M246: Applies app media volume fraction to the saved-recording engine and active slot. */

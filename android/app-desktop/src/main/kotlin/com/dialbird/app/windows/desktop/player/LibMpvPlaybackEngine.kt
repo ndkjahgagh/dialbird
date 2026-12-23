@@ -2,14 +2,12 @@ package com.dialbird.app.windows.desktop.player
 
 import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import com.dialbird.app.data.config.CaptionStylePrefs
-import com.dialbird.app.data.config.PlexAudioPassthroughCodec
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.detectDesktopOs
-import com.dialbird.app.data.net.MulticastScope
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.player.AudioOutput
 import com.dialbird.app.player.BroadcastLoudnessMode
@@ -114,8 +112,6 @@ class LibMpvPlaybackEngine(
     private val frameFlowViews = ConcurrentHashMap<Int, StateFlow<SlotRenderFrame?>>()
     private val nativeWidPreferredFlows = ConcurrentHashMap<Int, MutableStateFlow<Boolean>>()
     private val nativeWidPreferredFlowViews = ConcurrentHashMap<Int, StateFlow<Boolean>>()
-    private val hdrWhiteLevelFlows = ConcurrentHashMap<Int, MutableStateFlow<Bt2408WhiteLevelMetadata>>()
-    private val hdrWhiteLevelFlowViews = ConcurrentHashMap<Int, StateFlow<Bt2408WhiteLevelMetadata>>()
 
     @Volatile
     private var focusedAudioSlotId: Int = 0
@@ -144,9 +140,6 @@ class LibMpvPlaybackEngine(
         d3d11Adapter = System.getProperty("dialbird.mpv.d3d11Adapter")?.trim()?.takeIf { it.isNotEmpty() },
         autoDisplayHdrToggle = displayHdrController.autoToggleEnabled,
     )
-
-    @Volatile
-    private var audioMatrixOverrides: DesktopAudioMatrixConfig = DesktopAudioMatrixConfig()
 
     private val engineReleased = AtomicBoolean(false)
     private val sharedGlRegistry = SharedGlContextRegistry()
@@ -210,11 +203,6 @@ class LibMpvPlaybackEngine(
             nativeWidPreferredFlows.getOrPut(slotId) { MutableStateFlow(false) }.asStateFlow()
         }
 
-    fun hdrWhiteLevelMetadataFlow(slotId: Int): StateFlow<Bt2408WhiteLevelMetadata> =
-        hdrWhiteLevelFlowViews.getOrPut(slotId) {
-            hdrWhiteLevelFlows.getOrPut(slotId) { MutableStateFlow(Bt2408WhiteLevelMetadata.SDR_DEFAULT) }.asStateFlow()
-        }
-
     fun setNativeWidPreferred(slotId: Int, enabled: Boolean) {
         nativeWidPreferredFlows.getOrPut(slotId) { MutableStateFlow(false) }.value = enabled
         if (!enabled) {
@@ -265,10 +253,6 @@ class LibMpvPlaybackEngine(
         slotPlayers[slotId]?.setUserMuted(muted)
     }
 
-    fun stepFrame(slotId: Int, forward: Boolean = true) {
-        slotPlayers[slotId]?.stepFrame(forward)
-    }
-
     fun updatePictureSettings(slotId: Int, settings: DesktopPictureSettings) {
         val normalized = settings.normalized()
         videoEnhancementConfig = videoEnhancementConfig.copy(pictureSettings = normalized)
@@ -288,13 +272,6 @@ class LibMpvPlaybackEngine(
                 sharpen = norm.sharpen,
             ),
         )
-    }
-
-    fun setAudioMatrixConfig(matrix: DesktopAudioMatrixConfig) {
-        audioMatrixOverrides = matrix.copy(
-            audioBufferSeconds = clampWasapiAudioBufferSec(matrix.audioBufferSeconds),
-        )
-        slotPlayers.values.forEach { it.reapplyAudioMatrix() }
     }
 
     private class ReleasedSlotHandle(private val slotId: Int) : PlayerSlotHandle {
@@ -347,7 +324,6 @@ class LibMpvPlaybackEngine(
     override fun releaseSlot(slotId: Int) {
         slotPlayers.remove(slotId)?.releaseInternal()
         hotplugMonitor.updateActiveSlots(!engineReleased.get() && slotPlayers.isNotEmpty())
-        hdrWhiteLevelFlows[slotId]?.value = Bt2408WhiteLevelMetadata.SDR_DEFAULT
         displayHdrController.onSlotStoppedOrReleasedAsync(slotId)
         _slots.update { it - slotId }
         listeners.forEach {
@@ -462,7 +438,6 @@ class LibMpvPlaybackEngine(
         for ((id, player) in removedPlayers) {
             // A bounded shutdown may return while a native handle is still being released.
             player.clearPublishedFrames()
-            hdrWhiteLevelFlows[id]?.value = Bt2408WhiteLevelMetadata.SDR_DEFAULT
         }
         _slots.value = emptyMap()
         runCatching { File(paths.cacheDir, cacheSubdirName).deleteRecursively() }
@@ -892,9 +867,7 @@ class LibMpvPlaybackEngine(
                         val liveMpv = mpvPtr ?: return@synchronized
                         if (released.get() || openGeneration.get() != gen || liveMpv != mpv) return@synchronized
                         if (currentConfig.isMultiView || loadedOpenGen != gen) return@synchronized
-                        val requested = buildDesktopAudioOptions(
-                            MpvAudioMatrix.effectiveAudioMatrixConfig(audioMatrixOverrides, currentConfig.engineConfig, 0),
-                        )
+                        val requested = buildDesktopAudioOptions(currentConfig.engineConfig)
                         if (requested["audio-exclusive"] != "yes" && requested["audio-spdif"].isNullOrBlank()) return@synchronized
                         val step = wasapiStepAfterFailure(
                             current = wasapiFallbackStep.get(),
@@ -1534,7 +1507,6 @@ class LibMpvPlaybackEngine(
             }
 
             if (bt2408Changed) {
-                hdrWhiteLevelFlows.getOrPut(slotId) { MutableStateFlow(Bt2408WhiteLevelMetadata.SDR_DEFAULT) }.value = bt2408
                 val gen = openGeneration.get()
                 withLiveMpv(expectedGen = gen) { liveMpv ->
                     applyCaptionStyleLocked(liveMpv, globalCaptionStyle, bt2408)
@@ -2277,9 +2249,8 @@ class LibMpvPlaybackEngine(
             mode: BroadcastLoudnessMode = loudnessMode,
         ) {
             val api = LibMpvNative.api
-            val matrix = MpvAudioMatrix.effectiveAudioMatrixConfig(audioMatrixOverrides, config, wasapiFallbackStep.get())
+            val matrix = MpvAudioMatrix.effectiveAudioMatrixConfig(config, wasapiFallbackStep.get())
             buildDesktopAudioOptions(matrix).forEach { (key, value) ->
-                if (key == "af") return@forEach
                 val effectiveVal = if (currentConfig.isMultiView && key == "audio-exclusive") "no" else value
                 api.mpv_set_property_string(mpv, key, effectiveVal)
             }
@@ -2288,12 +2259,7 @@ class LibMpvPlaybackEngine(
 
         private fun applyAudioFiltersLocked(mpv: Pointer, mode: BroadcastLoudnessMode) {
             loudnessMode = mode
-            val af = buildDesktopAudioFilterChain(
-                loudnessMode = mode,
-                opticalAc3Encode = audioMatrixOverrides.opticalAc3Encode ||
-                    audioMatrixOverrides.routingMode == DesktopWasapiRoutingMode.OPTICAL_AC3_ENCODE,
-            )
-            LibMpvNative.api.mpv_set_property_string(mpv, "af", af)
+            LibMpvNative.api.mpv_set_property_string(mpv, "af", buildDesktopAudioFilterChain(mode))
         }
 
         private fun applyPictureSettingsLocked(mpv: Pointer, settings: DesktopPictureSettings) {
@@ -2310,12 +2276,11 @@ class LibMpvPlaybackEngine(
         private fun applyVideoFilterAndHdrLocked(mpv: Pointer, config: PlayerEngineConfig) {
             val api = LibMpvNative.api
             val useD3d11Api = initializedInWidMode && desktopOsProvider() == DesktopOs.WINDOWS
-            val deinterlaceActive = shouldDeinterlace(enhancementConfig.deinterlaceMode, streamInterlaced)
             buildDesktopVideoHdrOptions(
                 config = config,
                 enhancement = enhancementConfig,
                 useD3d11Api = useD3d11Api,
-                streamInterlaced = deinterlaceActive,
+                streamInterlaced = streamInterlaced,
             ).forEach { (key, value) ->
                 api.mpv_set_property_string(mpv, key, value)
             }
@@ -2338,7 +2303,6 @@ class LibMpvPlaybackEngine(
             synchronized(videoFormatMemoLock) {
                 lastAppliedBt2408 = bt2408
             }
-            hdrWhiteLevelFlows.getOrPut(slotId) { MutableStateFlow(Bt2408WhiteLevelMetadata.SDR_DEFAULT) }.value = bt2408
             applyCaptionStyleLocked(mpv, globalCaptionStyle, bt2408)
         }
 
@@ -2502,20 +2466,6 @@ class LibMpvPlaybackEngine(
             }
         }
 
-        fun reapplyAudioMatrix() {
-            wasapiFallbackStep.set(0)
-            wasapiStepPending.set(false)
-            lastWasapiStepAtMs.set(MpvAudioMatrix.WASAPI_STEP_TIME_UNSET)
-            withLiveMpv { mpv ->
-                if (desktopOsProvider() == DesktopOs.WINDOWS) {
-                    applyDesktopAudioOptionsLocked(mpv, currentConfig.engineConfig)
-                } else {
-                    applyAudioFiltersLocked(mpv, loudnessMode)
-                }
-                LibMpvNative.commandAsync(mpv, 0L, "ao-reload")
-            }
-        }
-
         private fun applyAspectModeLocked(mpv: Pointer, mode: VideoAspectMode) {
             val opts = resolveEffectiveAspectMpvOptions(
                 initializedInWidMode = initializedInWidMode,
@@ -2601,19 +2551,6 @@ class LibMpvPlaybackEngine(
             }
         }
 
-        fun stepFrame(forward: Boolean = true) {
-            val gen = openGeneration.get()
-            val cmd = if (forward) "frame-step" else "frame-back-step"
-            // mpv pauses itself after a frame step.
-            synchronized(openGenerationLock) {
-                if (!isOpenPending()) desiredPlayWhenReady = false
-            }
-            withLiveMpv(expectedGen = gen) { mpv ->
-                LibMpvNative.command(mpv, cmd)
-                renderPipeline.triggerPausedFrameDrain()
-            }
-        }
-
         override fun stop() {
             val stopGen: Long
             synchronized(openGenerationLock) {
@@ -2656,7 +2593,6 @@ class LibMpvPlaybackEngine(
             clearPublishedFrames()
             withLiveMpv(expectedGen = stopGen) { mpv -> LibMpvNative.command(mpv, "stop") }
             displayHdrController.onSlotStoppedOrReleasedAsync(slotId)
-            hdrWhiteLevelFlows[slotId]?.value = Bt2408WhiteLevelMetadata.SDR_DEFAULT
             synchronized(openGenerationLock) {
                 if (openGeneration.get() == stopGen) {
                     updateSlotState(slotId) { st ->
@@ -2961,17 +2897,8 @@ class LibMpvPlaybackEngine(
 
     companion object {
         const val BACKEND_NAME = "libmpv"
-        internal const val FBO_READBACK_FLIP_Y = MpvRenderPipeline.FBO_READBACK_FLIP_Y
-        const val PLEX_SMB_FALLBACK_URL_HEADER = MpvSlotSecurity.PLEX_SMB_FALLBACK_URL_HEADER
-        const val WASAPI_AUDIO_CATEGORY = MpvAudioMatrix.WASAPI_AUDIO_CATEGORY
-        const val WASAPI_AUDIO_CATEGORY_ID = MpvAudioMatrix.WASAPI_AUDIO_CATEGORY_ID
-        const val DEFAULT_WASAPI_AUDIO_BUFFER_SEC = MpvAudioMatrix.DEFAULT_WASAPI_AUDIO_BUFFER_SEC
-        const val MIN_WASAPI_AUDIO_BUFFER_SEC = MpvAudioMatrix.MIN_WASAPI_AUDIO_BUFFER_SEC
-        const val MAX_WASAPI_AUDIO_BUFFER_SEC = MpvAudioMatrix.MAX_WASAPI_AUDIO_BUFFER_SEC
         const val AUDIO_HOTPLUG_POLL_INTERVAL_MS = 1500L
-        val DEFAULT_CHANNEL_STEP_DOWN: List<String> = MpvAudioMatrix.DEFAULT_CHANNEL_STEP_DOWN
         val ALLOWED_REMOTE_PLAYBACK_SCHEMES: Set<String> = MpvSlotSecurity.ALLOWED_REMOTE_PLAYBACK_SCHEMES
-        val ALLOWED_PLAYBACK_SCHEMES: Set<String> = MpvSlotSecurity.ALLOWED_PLAYBACK_SCHEMES
 
         internal val OBSERVED_MPV_PROPERTIES: List<Pair<String, Int>> = MpvHdrMetadataExtractor.OBSERVED_MPV_PROPERTIES
         internal val VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES: Set<String> = MpvHdrMetadataExtractor.VIDEO_FORMAT_SYNC_TRIGGER_PROPERTIES
@@ -3014,17 +2941,8 @@ class LibMpvPlaybackEngine(
             dns: Dns = OriginBoundPlaybackProxy.guardedDns,
         ): Boolean = MpvSlotSecurity.isAllowedNativeNetworkTarget(rawUrl, allowPrivateLan, dns)
 
-        internal fun classifyMulticastScope(address: ByteArray): MulticastScope =
-            MpvSlotSecurity.classifyMulticastScope(address)
-
         internal fun resolveDesktopDrmPlan(drm: DrmPlaybackConfig?): DesktopDrmPlan =
             MpvSlotSecurity.resolveDesktopDrmPlan(drm)
-
-        internal fun buildClearKeyDemuxerLavfOptions(kidKeyHexPairs: List<Pair<String, String>>): String =
-            MpvSlotSecurity.buildClearKeyDemuxerLavfOptions(kidKeyHexPairs)
-
-        internal fun normalizeClearKeyHex(raw: String): String? =
-            MpvSlotSecurity.normalizeClearKeyHex(raw)
 
         internal fun isEngineLibraryLoadFailure(t: Throwable): Boolean =
             MpvSlotSecurity.isEngineLibraryLoadFailure(t)
@@ -3047,21 +2965,6 @@ class LibMpvPlaybackEngine(
         fun buildMpvSecurityOptions(caBundleFile: File? = null): Map<String, String> =
             MpvSlotSecurity.buildMpvSecurityOptions(caBundleFile)
 
-        internal fun ffmpegProtocolWhitelist(loadUrl: String, isVerifiedLocalFile: Boolean): List<String> =
-            MpvSlotSecurity.ffmpegProtocolWhitelist(loadUrl, isVerifiedLocalFile)
-
-        internal fun ffmpegStreamProtocolWhitelist(demuxerWhitelist: List<String>): List<String> =
-            MpvSlotSecurity.ffmpegStreamProtocolWhitelist(demuxerWhitelist)
-
-        internal fun protocolWhitelistLavfOption(protocols: List<String>): String =
-            MpvSlotSecurity.protocolWhitelistLavfOption(protocols)
-
-        internal fun joinLavfOptions(vararg parts: String): String =
-            MpvSlotSecurity.joinLavfOptions(*parts)
-
-        fun clampWasapiAudioBufferSec(seconds: Double): Double =
-            MpvAudioMatrix.clampWasapiAudioBufferSec(seconds)
-
         internal fun wasapiStepAfterFailure(current: Int, codec: String?, passthrough: String?): Int? =
             MpvAudioMatrix.wasapiStepAfterFailure(current, codec, passthrough)
 
@@ -3071,30 +2974,14 @@ class LibMpvPlaybackEngine(
         internal fun isWasapiExclusiveFormatFailureLog(text: String, prefix: String? = null): Boolean =
             MpvAudioMatrix.isWasapiExclusiveFormatFailureLog(text, prefix)
 
-        fun buildAudioSpdifString(
-            codecs: Set<PlexAudioPassthroughCodec>,
-            forceTrueHd: Boolean = false,
-        ): String = MpvAudioMatrix.buildAudioSpdifString(codecs, forceTrueHd)
-
         fun buildDesktopAudioOptions(config: PlayerEngineConfig): Map<String, String> =
             MpvAudioMatrix.buildDesktopAudioOptions(config)
 
         fun buildDesktopAudioOptions(matrix: DesktopAudioMatrixConfig): Map<String, String> =
             MpvAudioMatrix.buildDesktopAudioOptions(matrix)
 
-        fun buildDesktopAudioFilterChain(
-            loudnessMode: BroadcastLoudnessMode,
-            opticalAc3Encode: Boolean,
-        ): String = MpvAudioMatrix.buildDesktopAudioFilterChain(loudnessMode, opticalAc3Encode)
-
-        fun shouldDeinterlace(mode: DesktopDeinterlaceMode, streamInterlaced: Boolean): Boolean =
-            MpvHdrMetadataExtractor.shouldDeinterlace(mode, streamInterlaced)
-
-        fun buildDesktopVideoFilterChain(
-            d3d11VsrEnabled: Boolean,
-            useD3d11Api: Boolean,
-            deinterlaceActive: Boolean,
-        ): String = MpvHdrMetadataExtractor.buildDesktopVideoFilterChain(d3d11VsrEnabled, useD3d11Api, deinterlaceActive)
+        fun buildDesktopAudioFilterChain(loudnessMode: BroadcastLoudnessMode): String =
+            MpvAudioMatrix.buildDesktopAudioFilterChain(loudnessMode)
 
         fun buildDesktopCacheOptions(
             config: PlayerEngineConfig,
@@ -3201,44 +3088,10 @@ class LibMpvPlaybackEngine(
         ): MpvRenderPipeline.Companion.AspectMpvOptions =
             MpvRenderPipeline.resolveEffectiveAspectMpvOptions(initializedInWidMode, aspectMode)
 
-        fun classifyStreamFormats(
-            colormatrix: String = "",
-            primaries: String = "",
-            gamma: String = "",
-            doviProfileProp: Int = 0,
-            hasHdr10PlusSceneMetadata: Boolean = false,
-            videoCodec: String = "",
-            audioCodec: String = "",
-            audioCodecDescription: String = "",
-            audioTrackTitle: String = "",
-            mediaTitle: String = "",
-            metadataJson: String = "",
-            aspectRatio: Float = 0f,
-        ): ClassifiedStreamFormats = MpvHdrMetadataExtractor.classifyStreamFormats(
-            colormatrix = colormatrix,
-            primaries = primaries,
-            gamma = gamma,
-            doviProfileProp = doviProfileProp,
-            hasHdr10PlusSceneMetadata = hasHdr10PlusSceneMetadata,
-            videoCodec = videoCodec,
-            audioCodec = audioCodec,
-            audioCodecDescription = audioCodecDescription,
-            audioTrackTitle = audioTrackTitle,
-            mediaTitle = mediaTitle,
-            metadataJson = metadataJson,
-            aspectRatio = aspectRatio,
-        )
-
         fun rewritePlexDirectForMpv(url: String): Pair<String, String?> =
             MpvSlotSecurity.rewritePlexDirectForMpv(url)
 
         fun isPlexSmbUri(uriString: String?): Boolean =
             MpvSlotSecurity.isPlexSmbUri(uriString)
-
-        fun resolvePlexSmbToUnc(
-            plexSmbUrl: String,
-            plexConfig: PlexConfig?,
-            fallbackSmbDvrConfig: SmbDvrConfig? = null,
-        ): String? = MpvSlotSecurity.resolvePlexSmbToUnc(plexSmbUrl, plexConfig, fallbackSmbDvrConfig)
     }
 }

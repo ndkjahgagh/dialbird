@@ -16,6 +16,7 @@ import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
+import com.dialbird.app.windows.desktop.player.MpvSlotSecurity
 import com.sun.jna.Platform
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -139,7 +140,7 @@ class DesktopV34PlexTest {
         )
         assertEquals(
             """\\192.168.0.50\media\Movies\Age of Ultron (2015).mkv""",
-            LibMpvPlaybackEngine.resolvePlexSmbToUnc(
+            MpvSlotSecurity.resolvePlexSmbToUnc(
                 plexSmbUrl = "plexsmb://media/Movies/Age%20of%20Ultron%20(2015).mkv",
                 plexConfig = plexWithOverride,
             ),
@@ -152,7 +153,7 @@ class DesktopV34PlexTest {
         )
         assertEquals(
             """\\192.168.0.88\tv\Show\S01E01.mkv""",
-            LibMpvPlaybackEngine.resolvePlexSmbToUnc(
+            MpvSlotSecurity.resolvePlexSmbToUnc(
                 plexSmbUrl = "plexsmb://tv/Show/S01E01.mkv",
                 plexConfig = plexFromLanBase,
             ),
@@ -161,7 +162,7 @@ class DesktopV34PlexTest {
         // Falls back to SmbDvrConfig host when PlexConfig has no host.
         assertEquals(
             """\\unraid.local\media\sub\movie.mkv""",
-            LibMpvPlaybackEngine.resolvePlexSmbToUnc(
+            MpvSlotSecurity.resolvePlexSmbToUnc(
                 plexSmbUrl = "plexsmb://media/sub/movie.mkv",
                 plexConfig = PlexConfig(),
                 fallbackSmbDvrConfig = SmbDvrConfig(enabled = true, host = "unraid.local", share = "dvr"),
@@ -188,19 +189,19 @@ class DesktopV34PlexTest {
         for (bad in badUrls) {
             assertNull(
                 "Expected UNC resolution to reject '$bad'",
-                LibMpvPlaybackEngine.resolvePlexSmbToUnc(bad, plexWithOverride),
+                MpvSlotSecurity.resolvePlexSmbToUnc(bad, plexWithOverride),
             )
         }
 
         // Unsafe / non-LAN hosts must also be rejected.
         assertNull(
-            LibMpvPlaybackEngine.resolvePlexSmbToUnc(
+            MpvSlotSecurity.resolvePlexSmbToUnc(
                 "plexsmb://media/Movies/movie.mkv",
                 PlexConfig(smbHostOverride = "169.254.169.254"),
             ),
         )
         assertNull(
-            LibMpvPlaybackEngine.resolvePlexSmbToUnc(
+            MpvSlotSecurity.resolvePlexSmbToUnc(
                 "plexsmb://media/Movies/movie.mkv",
                 PlexConfig(smbHostOverride = "8.8.8.8"),
             ),

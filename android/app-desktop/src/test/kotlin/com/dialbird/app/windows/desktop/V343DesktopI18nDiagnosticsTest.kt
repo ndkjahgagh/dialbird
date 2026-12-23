@@ -14,6 +14,7 @@ import com.dialbird.app.ui.settings.FeedbackEvents
 import com.dialbird.app.vm.core.VmStringKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.file.Files
@@ -45,10 +46,9 @@ class V343DesktopI18nDiagnosticsTest {
             assertEquals("fr", Locale.getDefault().language)
             assertEquals("fr", host.readStoredLanguageTag())
             // VM strings and the JVM default agree on the selected language.
-            assertEquals(
-                ComposeResourceStrings.environmentForTag("fr"),
-                strings.environmentForCurrentLocale().second,
-            )
+            val key = VmStringKey.ERR_DVR_MODULE_DISABLED
+            assertEquals(ComposeResourceStrings { "fr" }.str(key), strings.str(key))
+            assertNotEquals(ComposeResourceStrings { "en" }.str(key), strings.str(key))
 
             host.applyApplicationLocale("zh-CN")
             assertEquals(Locale.forLanguageTag("zh-CN"), Locale.getDefault())

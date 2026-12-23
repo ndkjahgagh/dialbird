@@ -171,13 +171,6 @@ class DesktopSingleInstanceCoordinator private constructor(
         private const val ACCEPT_RETRY_MAX_MS = 200L
         private val secureRandom = SecureRandom()
 
-        fun acquireOrSignalExisting(
-            rootDir: File,
-            onRaiseRequested: () -> Unit,
-            wakeupTimeoutMs: Int = 800,
-        ): DesktopSingleInstanceCoordinator? =
-            (acquireOrSignalExistingResult(rootDir, onRaiseRequested, wakeupTimeoutMs) as? AcquireResult.Acquired)?.coordinator
-
         fun acquireOrSignalExistingResult(
             rootDir: File,
             onRaiseRequested: () -> Unit,

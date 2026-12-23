@@ -1,4 +1,7 @@
 import groovy.json.JsonSlurper
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Paths
@@ -6,7 +9,11 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
+import java.util.jar.JarFile
+import java.util.jar.Manifest
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 
 plugins {
@@ -35,7 +42,6 @@ dependencies {
     implementation(project(":shared-ui"))
     implementation(project(":dvr-agent"))
 
-    implementation(libs.cmp.material)
     implementation(libs.cmp.runtime)
     implementation(libs.cmp.runtime.saveable)
     implementation(libs.cmp.foundation)
@@ -312,9 +318,7 @@ compose.desktop {
                 "java.logging",
                 "java.management",
                 "java.naming",
-                "java.net.http",
                 "java.security.jgss",
-                "java.sql",
                 "java.xml",
                 // Java Access Bridge (NVDA/JAWS/Narrator) for the Compose semantics tree on Windows.
                 "jdk.accessibility",
@@ -1330,6 +1334,305 @@ verifyDesktopBundledAssets.configure {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Packaged runtime jars without files the target cannot use
+// -----------------------------------------------------------------------------
+
+// Only packages use the trimmed copies. Tests and `run` keep the resolved jars.
+val trimmedDesktopJarModules = listOf("skiko-awt-runtime-all", "sqlite-bundled-jvm", "jna", "bcprov-jdk18on")
+
+fun trimmedDesktopJarModule(fileName: String): String? = trimmedDesktopJarModules.firstOrNull { module ->
+    fileName.startsWith("$module-") && fileName.endsWith(".jar") && fileName[module.length + 1].isDigit()
+}
+
+/** The entries of a multi-platform jar that hold native code, and the ones the packaged runtime loads. */
+class DesktopNativeEntries(val pattern: Regex, val host: Set<String>)
+
+fun desktopNativeEntries(
+    module: String,
+    os: org.gradle.internal.os.OperatingSystem = org.gradle.internal.os.OperatingSystem.current(),
+    arch: String = normalizeNativeArch(),
+): DesktopNativeEntries? {
+    val shortArch = when (arch) {
+        "x86_64" -> "x64"
+        "aarch64" -> "arm64"
+        else -> arch
+    }
+    return when (module) {
+        "skiko-awt-runtime-all" -> {
+            val library = when {
+                os.isWindows -> "skiko-windows-$shortArch.dll"
+                os.isMacOsX -> "libskiko-macos-$shortArch.dylib"
+                else -> "libskiko-linux-$shortArch.so"
+            }
+            DesktopNativeEntries(
+                Regex("(lib)?skiko-[a-z0-9]+-[a-z0-9]+\\.(dll|dylib|so)(\\.sha256)?"),
+                setOf(library, "$library.sha256"),
+            )
+        }
+        "sqlite-bundled-jvm" -> DesktopNativeEntries(
+            Regex("natives/[^/]+/[^/]+"),
+            setOf(
+                when {
+                    os.isWindows -> "natives/windows_$shortArch/sqliteJni.dll"
+                    os.isMacOsX -> "natives/osx_$shortArch/libsqliteJni.dylib"
+                    else -> "natives/linux_$shortArch/libsqliteJni.so"
+                },
+            ),
+        )
+        "jna" -> {
+            val jnaArch = if (arch == "x86_64") "x86-64" else arch
+            DesktopNativeEntries(
+                Regex("com/sun/jna/[^/]+/(lib)?jnidispatch\\.[a-z]+"),
+                setOf(
+                    when {
+                        os.isWindows -> "com/sun/jna/win32-$jnaArch/jnidispatch.dll"
+                        os.isMacOsX -> "com/sun/jna/darwin-$jnaArch/libjnidispatch.jnilib"
+                        else -> "com/sun/jna/linux-$jnaArch/libjnidispatch.so"
+                    },
+                ),
+            )
+        }
+        else -> null
+    }
+}
+
+// SMBJ calls the lightweight crypto API directly. The JCA provider and the packages only it needs are not used.
+// verifyDesktopClassReferences fails the build if a packaged class can reach anything removed here.
+val unusedBouncyCastlePackages = listOf("i18n", "jcajce", "jce", "ldap", "pqc", "x509").map { "org/bouncycastle/$it/" }
+val multiReleasePrefix = Regex("^META-INF/versions/\\d+/")
+val jarSignatureEntry = Regex("META-INF/[^/]+\\.(SF|RSA|DSA|EC)")
+
+fun isUnusedBouncyCastleEntry(name: String): Boolean {
+    val path = name.replaceFirst(multiReleasePrefix, "")
+    return path == "module-info.class" ||
+        unusedBouncyCastlePackages.any { path.startsWith(it) } ||
+        jarSignatureEntry.matches(name) ||
+        name == "META-INF/services/java.security.Provider"
+}
+
+fun repackDesktopJar(source: File, target: File, drop: (String) -> Boolean, rewritten: Map<String, ByteArray>) {
+    ZipFile(source).use { zip ->
+        ZipOutputStream(target.outputStream().buffered()).use { out ->
+            for (entry in zip.entries().asSequence().filterNot { drop(it.name) }) {
+                out.putNextEntry(ZipEntry(entry.name).apply { time = entry.time })
+                if (!entry.isDirectory) {
+                    out.write(rewritten[entry.name] ?: zip.getInputStream(entry).use { it.readBytes() })
+                }
+                out.closeEntry()
+            }
+        }
+    }
+}
+
+/** Removes the static symbol table in place. The unstripped library is kept in [symbolsDir] for crash analysis. */
+fun stripLinuxLibrary(library: File, symbolsDir: File) {
+    symbolsDir.mkdirs()
+    library.copyTo(File(symbolsDir, library.name), overwrite = true)
+    if (runBoundedToolOutput(listOf("strip", "--strip-unneeded", library.absolutePath), timeoutSeconds = 120L) == null) {
+        throw GradleException("strip --strip-unneeded failed for ${library.absolutePath}; Linux packaging requires binutils")
+    }
+    require(library.isFile && library.length() > 0L) { "strip removed ${library.absolutePath}" }
+}
+
+fun trimDesktopRuntimeJar(source: File, target: File, workDir: File, symbolsDir: File) {
+    val module = requireNotNull(trimmedDesktopJarModule(source.name)) { "No trimming rule for ${source.name}" }
+    val os = org.gradle.internal.os.OperatingSystem.current()
+    val natives = desktopNativeEntries(module)
+    if (natives == null) {
+        // The entry digests belong to the removed signature.
+        val manifest = ZipFile(source).use { zip ->
+            Manifest(zip.getInputStream(zip.getEntry(JarFile.MANIFEST_NAME)))
+        }
+        manifest.entries.clear()
+        val manifestBytes = ByteArrayOutputStream().also { manifest.write(it) }.toByteArray()
+        repackDesktopJar(source, target, { isUnusedBouncyCastleEntry(it) }, mapOf(JarFile.MANIFEST_NAME to manifestBytes))
+        return
+    }
+    if (isSqliteWithoutIntelMacLibrary(module)) {
+        logger.warn("${source.name} has no Intel macOS library; packaging it unchanged")
+        source.copyTo(target, overwrite = true)
+        return
+    }
+    val rewritten = HashMap<String, ByteArray>()
+    if (os.isLinux && module == "skiko-awt-runtime-all") {
+        val libraryName = natives.host.single { it.endsWith(".so") }
+        val library = File(workDir, libraryName)
+        ZipFile(source).use { zip ->
+            val entry = zip.getEntry(libraryName) ?: throw GradleException("${source.name} has no $libraryName")
+            library.writeBytes(zip.getInputStream(entry).use { it.readBytes() })
+        }
+        stripLinuxLibrary(library, symbolsDir)
+        rewritten[libraryName] = library.readBytes()
+        rewritten["$libraryName.sha256"] = computeFileSha256Hex(library).toByteArray(Charsets.US_ASCII)
+    }
+    repackDesktopJar(source, target, { natives.pattern.matches(it) && it !in natives.host }, rewritten)
+}
+
+// SQLite publishes no Intel macOS library, so there is nothing to select on that host.
+fun isSqliteWithoutIntelMacLibrary(module: String): Boolean =
+    module == "sqlite-bundled-jvm" &&
+        org.gradle.internal.os.OperatingSystem.current().isMacOsX &&
+        normalizeNativeArch() == "x86_64"
+
+/** Fails unless [jar] has every file the packaged runtime needs and no native library for another target. */
+fun verifyTrimmedDesktopJar(jar: File) {
+    val module = requireNotNull(trimmedDesktopJarModule(jar.name)) { "No trimming rule for ${jar.name}" }
+    if (isSqliteWithoutIntelMacLibrary(module)) return
+    val sizes = ZipFile(jar).use { zip ->
+        zip.entries().asSequence().filterNot { it.isDirectory }.associate { it.name to it.size }
+    }
+    val natives = desktopNativeEntries(module)
+    val required = natives?.host.orEmpty() + when (module) {
+        "skiko-awt-runtime-all" ->
+            if (org.gradle.internal.os.OperatingSystem.current().isWindows) listOf("icudtl.dat") else emptyList()
+        "sqlite-bundled-jvm" -> listOf(
+            "androidx/sqlite/driver/bundled/NativeLibraryLoader.class",
+            "META-INF/androidx/sqlite/sqlite-bundled/LICENSE.txt",
+        )
+        "jna" -> listOf("com/sun/jna/Native.class", "META-INF/LICENSE", "META-INF/AL2.0", "META-INF/LGPL2.1")
+        else -> listOf("org/bouncycastle/LICENSE.class", "META-INF/LICENSE.md")
+    }
+    val missing = required.filter { (sizes[it] ?: 0L) <= 0L }
+    if (missing.isNotEmpty()) {
+        throw GradleException("REFUSING TO PACKAGE: ${jar.name} is missing ${missing.joinToString()}")
+    }
+    val nativeFile = Regex(".*\\.(a|dll|dylib|jnilib|so)(\\.sha256)?")
+    val unexpected = sizes.keys.filter { name ->
+        if (natives == null) isUnusedBouncyCastleEntry(name) else nativeFile.matches(name) && name !in natives.host
+    }
+    if (unexpected.isNotEmpty()) {
+        throw GradleException("REFUSING TO PACKAGE: ${jar.name} still contains ${unexpected.take(5).joinToString()}")
+    }
+}
+
+/** Every UTF-8 constant of a class file: class names, descriptors and string literals. */
+fun classFileStrings(name: String, bytes: ByteArray): List<String> {
+    val input = DataInputStream(ByteArrayInputStream(bytes))
+    require(input.readInt() == 0xCAFEBABE.toInt()) { "Not a class file: $name" }
+    input.readInt()
+    val count = input.readUnsignedShort()
+    val strings = ArrayList<String>()
+    var index = 1
+    while (index < count) {
+        when (val tag = input.readUnsignedByte()) {
+            1 -> strings.add(input.readUTF())
+            7, 8, 16, 19, 20 -> input.readFully(ByteArray(2))
+            15 -> input.readFully(ByteArray(3))
+            3, 4, 9, 10, 11, 12, 17, 18 -> input.readFully(ByteArray(4))
+            5, 6 -> {
+                input.readFully(ByteArray(8))
+                index++ // long and double constants take two slots
+            }
+            else -> throw GradleException("Unknown constant pool tag $tag in $name")
+        }
+        index++
+    }
+    return strings
+}
+
+fun forEachClassFile(jar: File, action: (name: String, strings: List<String>) -> Unit) {
+    ZipFile(jar).use { zip ->
+        zip.entries().asSequence().filter { it.name.endsWith(".class") }.forEach { entry ->
+            action(entry.name, classFileStrings("${jar.name}!${entry.name}", zip.getInputStream(entry).use { it.readBytes() }))
+        }
+    }
+}
+
+/**
+ * Follows class references, including names held in string constants, from every packaged jar into Bouncy Castle and
+ * fails if one leads to a removed class. Also fails if a packaged class names a JDK package that is not linked into
+ * the runtime image.
+ */
+fun verifyDesktopClassReferences(packagedJars: List<File>, originalBouncyCastle: File) {
+    val bouncyCastleName = Regex("org[/.]bouncycastle[/.][\\w/.$]+")
+    val unlinkedJdkName = Regex("(^|[^\\w/.])L?(java[/.]sql|javax[/.]sql|java[/.]net[/.]http)[/.]\\w")
+    fun bouncyCastleNames(strings: List<String>): Set<String> = strings
+        .filter { "bouncycastle" in it }
+        .flatMapTo(HashSet<String>()) { text -> bouncyCastleName.findAll(text).map { it.value.replace('.', '/') } }
+
+    val entriesByClass = HashMap<String, MutableList<String>>()
+    val referencesByClass = HashMap<String, MutableSet<String>>()
+    forEachClassFile(originalBouncyCastle) { name, strings ->
+        val className = name.replaceFirst(multiReleasePrefix, "").removeSuffix(".class")
+        entriesByClass.getOrPut(className) { ArrayList() }.add(name)
+        referencesByClass.getOrPut(className) { HashSet() }.addAll(bouncyCastleNames(strings))
+    }
+
+    val queue = ArrayDeque<String>()
+    val packagedBouncyCastle = packagedJars.single { it.name == originalBouncyCastle.name }
+    for (jar in packagedJars) {
+        forEachClassFile(jar) { name, strings ->
+            strings.firstOrNull { unlinkedJdkName.containsMatchIn(it) }?.let {
+                throw GradleException("REFUSING TO PACKAGE: ${jar.name}!$name uses a JDK module missing from the runtime image: $it")
+            }
+            if (jar != packagedBouncyCastle) queue.addAll(bouncyCastleNames(strings))
+        }
+    }
+    val reached = HashSet<String>()
+    while (queue.isNotEmpty()) {
+        val className = queue.removeFirst()
+        if (className in entriesByClass && reached.add(className)) {
+            queue.addAll(referencesByClass.getValue(className))
+        }
+    }
+    // SMB signing and encryption always need AES, so an empty or partial walk means the scan itself is broken.
+    require("org/bouncycastle/crypto/engines/AESEngine" in reached) { "Found no SMB use of Bouncy Castle" }
+    val packagedEntries = ZipFile(packagedBouncyCastle).use { zip -> zip.entries().asSequence().map { it.name }.toHashSet() }
+    val removed = reached.flatMap { entriesByClass.getValue(it) }.filter { it !in packagedEntries }.sorted()
+    if (removed.isNotEmpty()) {
+        throw GradleException("REFUSING TO PACKAGE: SMB support needs removed Bouncy Castle classes: ${removed.take(10).joinToString()}")
+    }
+    logger.lifecycle("Desktop class references verified; SMB reaches ${reached.size} Bouncy Castle classes")
+}
+
+val desktopRuntimeJars: FileCollection = files(configurations.runtimeClasspath)
+val trimmedDesktopJarsDir = layout.buildDirectory.dir("trimmed-runtime-jars")
+val skikoSymbolsDir = layout.buildDirectory.dir("native-symbols/skiko")
+val trimDesktopRuntimeJars = tasks.register("trimDesktopRuntimeJars") {
+    group = "build"
+    description = "Repacks third-party runtime jars without native libraries and classes this package cannot use."
+    inputs.files(desktopRuntimeJars, desktopAppJar)
+    inputs.property("targetOs", desktopHostOs.name)
+    inputs.property("targetArch", normalizeNativeArch())
+    outputs.dir(trimmedDesktopJarsDir)
+    outputs.dir(skikoSymbolsDir)
+    doLast {
+        val outputDir = trimmedDesktopJarsDir.get().asFile
+        outputDir.deleteRecursively()
+        outputDir.mkdirs()
+        val symbolsDir = skikoSymbolsDir.get().asFile
+        symbolsDir.deleteRecursively()
+        symbolsDir.mkdirs()
+        val resolved = desktopRuntimeJars.files.filter { it.isFile && it.name.endsWith(".jar") }
+        val sources = trimmedDesktopJarModules.associateWith { module ->
+            resolved.singleOrNull { trimmedDesktopJarModule(it.name) == module }
+                ?: throw GradleException("Expected exactly one $module jar on the desktop runtime classpath")
+        }
+        for (source in sources.values) {
+            val target = File(outputDir, source.name)
+            trimDesktopRuntimeJar(source, target, temporaryDir, symbolsDir)
+            verifyTrimmedDesktopJar(target)
+            logger.lifecycle("Trimmed ${source.name}: ${source.length()} -> ${target.length()} bytes")
+        }
+        val packaged = resolved.map { if (it in sources.values) File(outputDir, it.name) else it }
+        verifyDesktopClassReferences(packaged + desktopAppJar.get().asFile, sources.getValue("bcprov-jdk18on"))
+    }
+}
+val trimmedDesktopJars = fileTree(trimmedDesktopJarsDir) {
+    include("*.jar")
+    builtBy(trimDesktopRuntimeJars)
+}
+
+/** Fails unless [jars] holds exactly one trimmed copy of each trimmed module. */
+fun verifyPackagedDesktopJars(jars: Collection<File>) {
+    for (module in trimmedDesktopJarModules) {
+        val jar = jars.singleOrNull { trimmedDesktopJarModule(it.name) == module }
+            ?: throw GradleException("REFUSING TO PACKAGE: expected exactly one $module jar in the package input")
+        verifyTrimmedDesktopJar(jar)
+    }
+}
+
 val stageDesktopJpackageInput = tasks.register<Sync>("stageDesktopJpackageInput") {
     if (org.gradle.internal.os.OperatingSystem.current().isLinux) {
         inputs.property("requirePinnedInventory", linuxRequirePinnedInventory)
@@ -1344,7 +1647,8 @@ val stageDesktopJpackageInput = tasks.register<Sync>("stageDesktopJpackageInput"
     inputs.property("linuxSourceSha", linuxSourceMaterialsSha256 ?: "")
     into(layout.buildDirectory.dir("jpackage-input"))
     from(tasks.named("jar"))
-    from(configurations.runtimeClasspath)
+    from(desktopRuntimeJars.filter { trimmedDesktopJarModule(it.name) == null })
+    from(trimmedDesktopJars)
     from(stagePackagedLicenseResources) { into("licenses") }
     val os = org.gradle.internal.os.OperatingSystem.current()
     if (os.isWindows) {
@@ -1387,6 +1691,7 @@ val stageDesktopJpackageInput = tasks.register<Sync>("stageDesktopJpackageInput"
                 releaseChannelUrl = linuxReleaseChannelUrl,
             )
         }
+        verifyPackagedDesktopJars(destinationDir.listFiles().orEmpty().toList())
         verifyDesktopNoticeCopies(
             File(destinationDir, desktopAppJar.get().asFile.name),
             File(stagedLicDir, desktopNoticesName),
@@ -1423,6 +1728,36 @@ tasks.withType<org.jetbrains.compose.desktop.application.tasks.AbstractJPackageT
     }
 }
 
+// The Compose plugin registers its packaging tasks in its own afterEvaluate, which runs before this one. Release
+// variants take ProGuard output instead of the runtime classpath, and Dialbird does not ship them.
+afterEvaluate {
+    val jpackageTaskNames = tasks.withType<org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask>().names
+        .filterNot { "Release" in it }
+    if (jpackageTaskNames.isEmpty()) {
+        throw GradleException("Found no Compose packaging task to give the trimmed runtime jars to")
+    }
+    for (taskName in jpackageTaskNames) {
+        tasks.named<org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask>(taskName) {
+            val runtimeFiles = project.files(files.from.toList())
+            files.setFrom(runtimeFiles.filter { trimmedDesktopJarModule(it.name) == null }, trimmedDesktopJars)
+            doFirst { verifyPackagedDesktopJars(files.files) }
+        }
+    }
+}
+
+if (desktopHostOs.isLinux) {
+    // Every Linux package format copies this runtime image.
+    tasks.withType<org.jetbrains.compose.desktop.application.tasks.AbstractJLinkTask>().configureEach {
+        val symbolsDir = layout.buildDirectory.dir("native-symbols/$name").get().asFile
+        outputs.dir(symbolsDir)
+        doLast {
+            val libjvm = File(destinationDir.asFile.get(), "lib/server/libjvm.so")
+            if (!libjvm.isFile) throw GradleException("REFUSING TO PACKAGE: the runtime image has no ${libjvm.absolutePath}")
+            stripLinuxLibrary(libjvm, symbolsDir)
+        }
+    }
+}
+
 tasks.matching {
     it.name.startsWith("package") ||
         it.name.startsWith("createDistributable") ||
@@ -1453,6 +1788,23 @@ tasks.withType<Test>().configureEach {
     resolveCachedTestMediaDir()?.let { dir ->
         inputs.files(dir.listFiles().orEmpty().filter { it.name.matches(Regex("test_1080p60_ch[1-4]\\.ts")) })
         systemProperty("dialbird.testMedia.dir", dir.absolutePath)
+    }
+}
+
+// Runs the native desktop tests in plain JVMs that must exit cleanly after the packaged libmpv is torn down.
+// Linux only, and it needs a display (xvfb-run in CI).
+val exitGateClasspath = sourceSets["test"].runtimeClasspath
+tasks.register<Exec>("linuxDesktopExitGate") {
+    group = "verification"
+    description = "Checks that JVMs exit cleanly after native desktop playback teardown on Linux."
+    dependsOn(stagePackagedMpvResources, stagePackagedLicenseResources)
+    inputs.files(exitGateClasspath)
+    workingDir(projectDir)
+    environment("DIALBIRD_MPV_DIR", layout.buildDirectory.dir("desktop-app-resources/linux").get().asFile.absolutePath)
+    environment("DIALBIRD_STAGED_NOTICES", stagedDesktopNotices.get().asFile.absolutePath)
+    commandLine("bash", rootProject.file("scripts/linux-desktop-exit-gate.sh").absolutePath)
+    doFirst {
+        environment("CLASSPATH", exitGateClasspath.asPath)
     }
 }
 

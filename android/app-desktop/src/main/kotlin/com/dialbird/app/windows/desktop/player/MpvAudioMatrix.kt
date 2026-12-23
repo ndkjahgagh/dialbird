@@ -5,23 +5,14 @@ import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.PlayerEngineConfig
 import java.util.Locale
-import kotlin.math.roundToInt
-
-enum class DesktopWasapiRoutingMode {
-    SHARED_AUTO,
-    EXCLUSIVE_PCM,
-    HDMI_PASSTHROUGH,
-    OPTICAL_AC3_ENCODE,
-}
 
 data class DesktopAudioMatrixConfig(
     val engineConfig: PlayerEngineConfig = PlayerEngineConfig(),
-    val routingMode: DesktopWasapiRoutingMode? = null,
+    /** WASAPI fallback step that keeps exclusive output with a smaller PCM channel layout. */
     val exclusivePcm: Boolean = false,
-    val opticalAc3Encode: Boolean = false,
-    val audioBufferSeconds: Double = MpvAudioMatrix.DEFAULT_WASAPI_AUDIO_BUFFER_SEC,
+    /** Final WASAPI fallback step: decoded PCM through the shared mixer, never a bitstream. */
+    val sharedPcm: Boolean = false,
     val channelStepDownOrder: List<String> = MpvAudioMatrix.DEFAULT_CHANNEL_STEP_DOWN,
-    val audioDevice: String = "auto",
 )
 
 /**
@@ -29,11 +20,7 @@ data class DesktopAudioMatrixConfig(
  * chain, and Multi-View effective audibility rules for [LibMpvPlaybackEngine].
  */
 internal object MpvAudioMatrix {
-    const val WASAPI_AUDIO_CATEGORY = "AudioCategory_Media"
-    const val WASAPI_AUDIO_CATEGORY_ID = 11
-    const val DEFAULT_WASAPI_AUDIO_BUFFER_SEC = 0.05
-    const val MIN_WASAPI_AUDIO_BUFFER_SEC = 0.05
-    const val MAX_WASAPI_AUDIO_BUFFER_SEC = 0.50
+    private const val WASAPI_AUDIO_BUFFER_SEC = "0.05"
     const val WASAPI_STEP_DEBOUNCE_MS = 250L
     const val WASAPI_STEP_TIME_UNSET = Long.MIN_VALUE
     private const val SHARED_PCM_STEP = 3
@@ -56,16 +43,6 @@ internal object MpvAudioMatrix {
         slotId: Int,
         focusedAudioSlotId: Int,
     ): Boolean = !(userMuted || userVolume <= 0.001f || (isMultiView && slotId != focusedAudioSlotId))
-
-    /**
-     * Clamps WASAPI `audio-buffer` to `>= 0.05` seconds and aligns to 10ms device-period
-     * increments (Kodi clean-room Exclusive hardening).
-     */
-    fun clampWasapiAudioBufferSec(seconds: Double): Double {
-        if (seconds.isNaN() || seconds.isInfinite()) return MIN_WASAPI_AUDIO_BUFFER_SEC
-        val clamped = seconds.coerceIn(MIN_WASAPI_AUDIO_BUFFER_SEC, MAX_WASAPI_AUDIO_BUFFER_SEC)
-        return ((clamped * 100.0).roundToInt() / 100.0).coerceAtLeast(MIN_WASAPI_AUDIO_BUFFER_SEC)
-    }
 
     // Changing PCM channel layouts cannot repair a rejected encoded bitstream. A single
     // WASAPI error may be all mpv sends, so recover on that event instead of waiting for more.
@@ -128,25 +105,18 @@ internal object MpvAudioMatrix {
     }
 
     fun effectiveAudioMatrixConfig(
-        overrides: DesktopAudioMatrixConfig,
         config: PlayerEngineConfig,
         activeStep: Int,
     ): DesktopAudioMatrixConfig {
-        if (activeStep <= 0) {
-            return overrides.copy(engineConfig = config)
-        }
-        val fallback = nextWasapiExclusiveFallbackStep(activeStep) ?: nextWasapiExclusiveFallbackStep(SHARED_PCM_STEP)
-            ?: return overrides.copy(engineConfig = config)
-        val (channelsOverride, exclusive) = fallback
-        return overrides.copy(
+        if (activeStep <= 0) return DesktopAudioMatrixConfig(engineConfig = config)
+        val (channels, exclusive) = nextWasapiExclusiveFallbackStep(activeStep)
+            ?: nextWasapiExclusiveFallbackStep(SHARED_PCM_STEP)
+            ?: return DesktopAudioMatrixConfig(engineConfig = config)
+        return DesktopAudioMatrixConfig(
             engineConfig = config,
-            channelStepDownOrder = listOf(channelsOverride),
+            channelStepDownOrder = listOf(channels),
             exclusivePcm = exclusive,
-            routingMode = if (!exclusive && overrides.routingMode != DesktopWasapiRoutingMode.OPTICAL_AC3_ENCODE) {
-                DesktopWasapiRoutingMode.SHARED_AUTO
-            } else {
-                overrides.routingMode
-            },
+            sharedPcm = !exclusive,
         )
     }
 
@@ -158,10 +128,7 @@ internal object MpvAudioMatrix {
         val opts = LinkedHashMap<String, String>(14)
         opts.putAll(PLEX_STABILITY_OPTIONS)
         opts["ao"] = "wasapi"
-        opts["audio-buffer"] = String.format(Locale.US, "%.2f", clampWasapiAudioBufferSec(matrix.audioBufferSeconds))
-        matrix.audioDevice.trim().takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }?.let {
-            opts["audio-device"] = it
-        }
+        opts["audio-buffer"] = WASAPI_AUDIO_BUFFER_SEC
 
         val stepDown = matrix.channelStepDownOrder
             .map { it.trim() }
@@ -174,66 +141,30 @@ internal object MpvAudioMatrix {
             forceTrueHd = normalized.forceTrueHdPassthrough,
         )
 
-        val opticalAc3 = matrix.opticalAc3Encode || matrix.routingMode == DesktopWasapiRoutingMode.OPTICAL_AC3_ENCODE
-        if (opticalAc3) {
-            opts["audio-exclusive"] = if (matrix.exclusivePcm && !normalized.stereoDownmix) "yes" else "no"
+        val wantsPassthrough = !matrix.sharedPcm && !normalized.stereoDownmix && (
+            normalized.audioOutputMode == AudioOutputMode.HDMI_PASSTHROUGH ||
+                (normalized.audioOutputMode == AudioOutputMode.AUTO && normalized.plexAudioPassthroughCodecs.isNotEmpty())
+            )
+        if (matrix.exclusivePcm && !normalized.stereoDownmix) {
+            opts["audio-exclusive"] = "yes"
+            opts["audio-spdif"] = if (normalized.audioOutputMode == AudioOutputMode.HDMI_PASSTHROUGH) spdif else ""
+            opts["audio-channels"] = stepDown
+        } else if (wantsPassthrough && spdif.isNotEmpty()) {
+            opts["audio-exclusive"] = "yes"
+            opts["audio-spdif"] = spdif
+            opts["audio-channels"] = stepDown
+        } else {
+            opts["audio-exclusive"] = "no"
             opts["audio-spdif"] = ""
-            opts["audio-channels"] = if (normalized.stereoDownmix) "stereo" else "5.1,stereo"
-            opts["af"] = "@ac3:lavcac3enc=tospdif=yes"
-            return opts
-        }
-
-        when (matrix.routingMode) {
-            DesktopWasapiRoutingMode.SHARED_AUTO -> {
-                opts["audio-exclusive"] = "no"
-                opts["audio-spdif"] = ""
-                opts["audio-channels"] = if (normalized.stereoDownmix) "stereo" else stepDown
-            }
-            DesktopWasapiRoutingMode.EXCLUSIVE_PCM -> {
-                opts["audio-exclusive"] = if (normalized.stereoDownmix) "no" else "yes"
-                opts["audio-spdif"] = ""
-                opts["audio-channels"] = if (normalized.stereoDownmix) "stereo" else stepDown
-            }
-            DesktopWasapiRoutingMode.HDMI_PASSTHROUGH, null -> {
-                if (matrix.exclusivePcm && !normalized.stereoDownmix && matrix.routingMode == null) {
-                    opts["audio-exclusive"] = "yes"
-                    opts["audio-spdif"] = if (normalized.audioOutputMode == AudioOutputMode.HDMI_PASSTHROUGH) spdif else ""
-                    opts["audio-channels"] = stepDown
-                } else {
-                    val wantsPassthrough = !normalized.stereoDownmix && (
-                        normalized.audioOutputMode == AudioOutputMode.HDMI_PASSTHROUGH ||
-                            (normalized.audioOutputMode == AudioOutputMode.AUTO && normalized.plexAudioPassthroughCodecs.isNotEmpty())
-                        )
-                    if (wantsPassthrough && spdif.isNotEmpty()) {
-                        opts["audio-exclusive"] = "yes"
-                        opts["audio-spdif"] = spdif
-                        opts["audio-channels"] = stepDown
-                    } else {
-                        opts["audio-exclusive"] = "no"
-                        opts["audio-spdif"] = ""
-                        opts["audio-channels"] = if (normalized.stereoDownmix) "stereo" else stepDown
-                    }
-                }
-            }
-            DesktopWasapiRoutingMode.OPTICAL_AC3_ENCODE -> Unit // handled above
+            opts["audio-channels"] = if (normalized.stereoDownmix) "stereo" else stepDown
         }
         return opts
     }
 
-    fun buildDesktopAudioFilterChain(
-        loudnessMode: BroadcastLoudnessMode,
-        opticalAc3Encode: Boolean,
-    ): String {
-        val filters = ArrayList<String>(2)
-        when (loudnessMode) {
-            BroadcastLoudnessMode.OFF -> Unit
-            BroadcastLoudnessMode.STANDARD -> filters.add("lavfi=[loudnorm=I=-16:TP=-1.5:LRA=11]")
-            BroadcastLoudnessMode.SPEECH -> filters.add("lavfi=[dynaudnorm=f=150:g=15:p=0.9]")
-            BroadcastLoudnessMode.NIGHT -> filters.add("lavfi=[loudnorm=I=-23:TP=-2.0:LRA=6]")
-        }
-        if (opticalAc3Encode) {
-            filters.add("@ac3:lavcac3enc=tospdif=yes")
-        }
-        return filters.joinToString(",")
+    fun buildDesktopAudioFilterChain(loudnessMode: BroadcastLoudnessMode): String = when (loudnessMode) {
+        BroadcastLoudnessMode.OFF -> ""
+        BroadcastLoudnessMode.STANDARD -> "lavfi=[loudnorm=I=-16:TP=-1.5:LRA=11]"
+        BroadcastLoudnessMode.SPEECH -> "lavfi=[dynaudnorm=f=150:g=15:p=0.9]"
+        BroadcastLoudnessMode.NIGHT -> "lavfi=[loudnorm=I=-23:TP=-2.0:LRA=6]"
     }
 }

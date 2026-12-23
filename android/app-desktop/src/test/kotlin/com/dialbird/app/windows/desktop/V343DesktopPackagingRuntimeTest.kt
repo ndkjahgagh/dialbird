@@ -100,7 +100,7 @@ class V343DesktopPackagingRuntimeTest {
         val gradle = gradleModules()
         val msix = msixModules()
         assertEquals("app-desktop/build.gradle.kts and build-msix.ps1 jlink module lists must be identical", msix, gradle)
-        for (required in listOf("jdk.crypto.mscapi", "jdk.accessibility", "jdk.crypto.ec", "java.net.http")) {
+        for (required in listOf("jdk.crypto.mscapi", "jdk.accessibility", "jdk.crypto.ec", "java.naming", "java.security.jgss")) {
             assertTrue("jlink runtime must include $required", required in msix)
         }
         val script = repoFile("windows/scripts/build-msix.ps1").readText()

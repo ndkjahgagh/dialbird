@@ -118,9 +118,7 @@ class WindowsDisplayHdrController(
     private val backendLock = Any()
     private val activeSlotHdr = HashMap<Int, Boolean>()
 
-    @Volatile
-    var autoToggleEnabled: Boolean = initialAutoToggleEnabled
-        private set
+    val autoToggleEnabled: Boolean = initialAutoToggleEnabled
 
     @Volatile
     var toggledToHdrByDialbird: Boolean = false
@@ -157,18 +155,6 @@ class WindowsDisplayHdrController(
         asyncExecutor ?: Executors.newSingleThreadExecutor { r ->
             Thread(r, "dialbird-win32-hdr-worker").apply { isDaemon = true }
         }.also { asyncExecutor = it }
-    }
-
-    fun queryCurrentDisplayCapability(targetHwnd: Long = activeTargetHwnd): DisplayHdrCapability? =
-        backend.queryDisplayCapability(targetHwnd)
-
-    fun setAutoToggleEnabled(enabled: Boolean): HdrToggleDecision {
-        synchronized(stateLock) {
-            autoToggleEnabled = enabled
-        }
-        return synchronized(backendLock) {
-            reconcileFromCurrentStateLocked()
-        }
     }
 
     fun onSlotFormatChanged(

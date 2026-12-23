@@ -247,8 +247,8 @@ class V343DesktopPlaybackCoreTest {
         // W3C ClearKey JSON form uses base64url (unpadded) KIDs and keys.
         val kidB64 = "ASNFZ4mrze8BI0VniavN7w"
         val keyB64 = "_ty6mHZUMhD-3LqYdlQyEA"
-        assertEquals("0123456789abcdef0123456789abcdef", LibMpvPlaybackEngine.normalizeClearKeyHex(kidB64))
-        assertEquals("fedcba9876543210fedcba9876543210", LibMpvPlaybackEngine.normalizeClearKeyHex(keyB64))
+        assertEquals("0123456789abcdef0123456789abcdef", MpvSlotSecurity.normalizeClearKeyHex(kidB64))
+        assertEquals("fedcba9876543210fedcba9876543210", MpvSlotSecurity.normalizeClearKeyHex(keyB64))
 
         val multi = LibMpvPlaybackEngine.resolveDesktopDrmPlan(
             DrmPlaybackConfig(
@@ -270,8 +270,8 @@ class V343DesktopPlaybackCoreTest {
             DrmPlaybackConfig(scheme = DrmScheme.CLEARKEY, clearKeyPairs = mapOf("0123456789abcdef_0123" to "zz")),
         )
         assertTrue(bad is DesktopDrmPlan.Unsupported)
-        assertNull(LibMpvPlaybackEngine.normalizeClearKeyHex("not,a=key"))
-        assertNull(LibMpvPlaybackEngine.normalizeClearKeyHex("0123456789abcdef"))
+        assertNull(MpvSlotSecurity.normalizeClearKeyHex("not,a=key"))
+        assertNull(MpvSlotSecurity.normalizeClearKeyHex("0123456789abcdef"))
     }
 
     // ---------------------------------------------------------------- D-27

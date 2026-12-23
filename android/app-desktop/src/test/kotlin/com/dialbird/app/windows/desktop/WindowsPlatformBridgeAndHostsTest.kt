@@ -135,17 +135,13 @@ class WindowsPlatformBridgeAndHostsTest {
     }
 
     @Test
-    fun libMpvHttpHeaderFieldsStripCrlfAndPreserveCommas() {
-        val fields = LibMpvNative.buildSanitizedHttpHeaderFields(
-            linkedMapOf(
-                "Accept" to "text/html,application/xhtml+xml\r\nX-Injected: evil",
-                "X-Test:\r\n" to "val1, val2\n",
-                "   " to "ignored",
-            ),
+    fun libMpvOptionTextStripsCrlfAndControlsAndPreservesCommas() {
+        assertEquals(
+            "text/html,application/xhtml+xmlX-Injected: evil",
+            LibMpvNative.stripCrlfAndControl("text/html,application/xhtml+xml\r\nX-Injected: evil"),
         )
-        assertEquals(2, fields.size)
-        assertEquals("Accept: text/html,application/xhtml+xmlX-Injected: evil", fields[0])
-        assertEquals("X-Test: val1, val2", fields[1])
+        assertEquals("val1, val2", LibMpvNative.stripCrlfAndControl("val1,\u0000 val2\n\u007f"))
+        assertEquals("", LibMpvNative.stripCrlfAndControl("\r\n"))
     }
 
     @Test

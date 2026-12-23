@@ -605,17 +605,21 @@ class Wave6BDesktopOsIntegrationTest {
             // Single-instance lock + loopback wakeup socket
             val raisedLatch = CountDownLatch(1)
             val lockRoot = File(tempDir, "single-instance")
-            val primary = DesktopSingleInstanceCoordinator.acquireOrSignalExisting(
+            val primary = DesktopSingleInstanceCoordinator.acquireOrSignalExistingResult(
                 rootDir = lockRoot,
                 onRaiseRequested = { raisedLatch.countDown() },
             )
-            assertNotNull(primary)
-            primary!!.use {
-                val secondary = DesktopSingleInstanceCoordinator.acquireOrSignalExisting(
+            assertTrue("Unexpected result: $primary", primary is DesktopSingleInstanceCoordinator.AcquireResult.Acquired)
+            (primary as DesktopSingleInstanceCoordinator.AcquireResult.Acquired).coordinator.use {
+                val secondary = DesktopSingleInstanceCoordinator.acquireOrSignalExistingResult(
                     rootDir = lockRoot,
                     onRaiseRequested = {},
                 )
-                assertNull("Second instance must return null and exit", secondary)
+                assertEquals(
+                    "Second instance must signal the first and exit",
+                    DesktopSingleInstanceCoordinator.AcquireResult.SignaledExisting,
+                    secondary,
+                )
                 assertTrue("Primary instance must receive wakeup raise signal", raisedLatch.await(2, TimeUnit.SECONDS))
             }
             assertFalse(File(lockRoot, "desktop-ui.wakeup").exists())

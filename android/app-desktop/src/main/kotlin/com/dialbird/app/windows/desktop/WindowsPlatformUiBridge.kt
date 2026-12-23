@@ -32,8 +32,6 @@ import com.dialbird.shared.ui.generated.resources.external_player_url_copied
 import com.sun.jna.Native
 import com.sun.jna.Platform
 import com.sun.jna.Pointer
-import com.sun.jna.platform.win32.Advapi32Util
-import com.sun.jna.platform.win32.WinReg
 import com.sun.jna.ptr.IntByReference
 import com.sun.jna.win32.StdCallLibrary
 import kotlinx.coroutines.CoroutineScope
@@ -56,8 +54,6 @@ import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
-import java.text.DateFormat
-import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
@@ -379,22 +375,6 @@ class WindowsPlatformUiBridge(
 
     override fun activeLocale(): Locale =
         DialbirdLocales.resolveLocaleForTag(localeHost.activeLocaleTag())
-
-    override fun is24HourFormat(): Boolean {
-        if (Platform.isWindows()) {
-            val winResult = runCatching {
-                val sTime = Advapi32Util.registryGetStringValue(
-                    WinReg.HKEY_CURRENT_USER,
-                    "Control Panel\\International",
-                    "sShortTime",
-                )
-                sTime.takeIf { it.isNotBlank() }?.contains('H')
-            }.getOrNull()
-            if (winResult != null) return winResult
-        }
-        val fmt = DateFormat.getTimeInstance(DateFormat.SHORT, activeLocale()) as? SimpleDateFormat
-        return fmt?.toPattern()?.contains('H') == true
-    }
 
     override fun copyToClipboard(label: String, text: String, sensitive: Boolean): Boolean =
         DesktopSensitiveClipboard.copy(text = text, sensitive = sensitive)

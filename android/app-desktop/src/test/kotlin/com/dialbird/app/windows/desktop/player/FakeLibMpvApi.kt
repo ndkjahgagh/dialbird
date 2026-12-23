@@ -116,7 +116,6 @@ internal class FakeLibMpvApi : LibMpvApi {
         events.put(QueuedEvent(LibMpvNative.MPV_EVENT_NONE, null, CountDownLatch(1)))
     }
 
-    override fun mpv_set_wakeup_callback(ctx: Pointer, cb: MpvWakeupCallback?, d: Pointer?) = Unit
     override fun mpv_free(data: Pointer) = Unit
     override fun mpv_error_string(error: Int): String = "error $error"
 

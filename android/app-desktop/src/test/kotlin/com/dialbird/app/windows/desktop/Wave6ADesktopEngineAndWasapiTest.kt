@@ -13,16 +13,15 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.windows.desktop.player.AudioEndpointSnapshot
 import com.dialbird.app.windows.desktop.player.Bt2408WhiteLevelMetadata
 import com.dialbird.app.windows.desktop.player.DesktopAudioEndpointMonitor
-import com.dialbird.app.windows.desktop.player.DesktopAudioMatrixConfig
-import com.dialbird.app.windows.desktop.player.DesktopDeinterlaceMode
 import com.dialbird.app.windows.desktop.player.DesktopPictureSettings
 import com.dialbird.app.windows.desktop.player.DesktopVideoEnhancementConfig
-import com.dialbird.app.windows.desktop.player.DesktopWasapiRoutingMode
 import com.dialbird.app.windows.desktop.player.DisplayHdrCapability
 import com.dialbird.app.windows.desktop.player.HdrSignalType
 import com.dialbird.app.windows.desktop.player.HdrToggleDecision
 import com.dialbird.app.windows.desktop.player.LibMpvNative
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
+import com.dialbird.app.windows.desktop.player.MpvHdrMetadataExtractor
+import com.dialbird.app.windows.desktop.player.MpvAudioMatrix
 import com.dialbird.app.windows.desktop.player.Win32GlContext
 import com.dialbird.app.windows.desktop.player.WindowsDisplayHdrBackend
 import com.dialbird.app.windows.desktop.player.WindowsDisplayHdrController
@@ -143,14 +142,23 @@ class Wave6ADesktopEngineAndWasapiTest {
     }
 
     @Test
-    fun wasapiAudioMatrixCoversSharedExclusivePcmHdmiPassthroughOpticalAc3AndKodiHardening() {
-        // 1. Shared AUTO
-        val sharedAuto = LibMpvPlaybackEngine.buildDesktopAudioOptions(
-            DesktopAudioMatrixConfig(
-                routingMode = DesktopWasapiRoutingMode.SHARED_AUTO,
-                audioBufferSeconds = 0.01, // must clamp >= 0.05
+    fun wasapiAudioMatrixCoversSharedExclusivePcmHdmiPassthroughLoudnessAndKodiHardening() {
+        val passthrough = PlayerEngineConfig(
+            audioOutputMode = AudioOutputMode.HDMI_PASSTHROUGH,
+            forceTrueHdPassthrough = true,
+            plexAudioPassthroughCodecs = setOf(
+                PlexAudioPassthroughCodec.AC3,
+                PlexAudioPassthroughCodec.EAC3,
+                PlexAudioPassthroughCodec.DTS,
+                PlexAudioPassthroughCodec.DTS_HD,
+                PlexAudioPassthroughCodec.TRUEHD,
             ),
         )
+        fun optionsAtStep(config: PlayerEngineConfig, step: Int) =
+            LibMpvPlaybackEngine.buildDesktopAudioOptions(MpvAudioMatrix.effectiveAudioMatrixConfig(config, step))
+
+        // 1. The final fallback step is shared PCM, even when passthrough was requested
+        val sharedAuto = optionsAtStep(passthrough, step = 3)
         assertEquals("wasapi", sharedAuto["ao"])
         assertEquals("no", sharedAuto["audio-exclusive"])
         assertEquals("", sharedAuto["audio-spdif"])
@@ -158,52 +166,24 @@ class Wave6ADesktopEngineAndWasapiTest {
         assertEquals("7.1,5.1,stereo", sharedAuto["audio-channels"])
         assertEquals("surround_mix_level=1", sharedAuto["audio-swresample-o"])
 
-        // 2. Exclusive PCM
-        val exclusivePcm = LibMpvPlaybackEngine.buildDesktopAudioOptions(
-            DesktopAudioMatrixConfig(
-                routingMode = DesktopWasapiRoutingMode.EXCLUSIVE_PCM,
-                audioBufferSeconds = 0.08,
-            ),
-        )
+        // 2. The first fallback step keeps exclusive PCM with fewer channels
+        val exclusivePcm = optionsAtStep(PlayerEngineConfig(), step = 1)
         assertEquals("wasapi", exclusivePcm["ao"])
         assertEquals("yes", exclusivePcm["audio-exclusive"])
         assertEquals("", exclusivePcm["audio-spdif"])
-        assertEquals("0.08", exclusivePcm["audio-buffer"])
-        assertEquals("7.1,5.1,stereo", exclusivePcm["audio-channels"])
+        assertEquals("0.05", exclusivePcm["audio-buffer"])
+        assertEquals("5.1,stereo", exclusivePcm["audio-channels"])
 
         // 3. HDMI passthrough with DTS-HD priority (never emits lossy `dts` alongside `dts-hd`)
-        val hdmi = LibMpvPlaybackEngine.buildDesktopAudioOptions(
-            DesktopAudioMatrixConfig(
-                routingMode = DesktopWasapiRoutingMode.HDMI_PASSTHROUGH,
-                engineConfig = PlayerEngineConfig(
-                    audioOutputMode = AudioOutputMode.HDMI_PASSTHROUGH,
-                    forceTrueHdPassthrough = true,
-                    plexAudioPassthroughCodecs = setOf(
-                        PlexAudioPassthroughCodec.AC3,
-                        PlexAudioPassthroughCodec.EAC3,
-                        PlexAudioPassthroughCodec.DTS,
-                        PlexAudioPassthroughCodec.DTS_HD,
-                        PlexAudioPassthroughCodec.TRUEHD,
-                    ),
-                ),
-            ),
-        )
+        val hdmi = optionsAtStep(passthrough, step = 0)
         assertEquals("yes", hdmi["audio-exclusive"])
         assertEquals("ac3,eac3,dts-hd,truehd", hdmi["audio-spdif"])
 
-        // 4. Optical S/PDIF live AC-3 encode mode + loudness filter composition
-        val optical = LibMpvPlaybackEngine.buildDesktopAudioOptions(
-            DesktopAudioMatrixConfig(
-                routingMode = DesktopWasapiRoutingMode.OPTICAL_AC3_ENCODE,
-                opticalAc3Encode = true,
-            ),
-        )
-        assertEquals("wasapi", optical["ao"])
-        assertEquals("5.1,stereo", optical["audio-channels"])
-        assertEquals("@ac3:lavcac3enc=tospdif=yes", optical["af"])
+        // 4. Loudness filters
+        assertEquals("", LibMpvPlaybackEngine.buildDesktopAudioFilterChain(BroadcastLoudnessMode.OFF))
         assertEquals(
-            "lavfi=[loudnorm=I=-23:TP=-2.0:LRA=6],@ac3:lavcac3enc=tospdif=yes",
-            LibMpvPlaybackEngine.buildDesktopAudioFilterChain(BroadcastLoudnessMode.NIGHT, opticalAc3Encode = true),
+            "lavfi=[loudnorm=I=-23:TP=-2.0:LRA=6]",
+            LibMpvPlaybackEngine.buildDesktopAudioFilterChain(BroadcastLoudnessMode.NIGHT),
         )
 
         // 5. Kodi clean-room Exclusive channel step-down & failure detection + AudioCategory_Media semantics
@@ -216,11 +196,6 @@ class Wave6ADesktopEngineAndWasapiTest {
         assertTrue(LibMpvPlaybackEngine.isWasapiExclusiveFormatFailureLog("[ao/wasapi] Unsupported format 7.1"))
         assertTrue(LibMpvPlaybackEngine.isWasapiExclusiveFormatFailureLog("[ao/wasapi] AUDCLNT_E_DEVICE_IN_USE"))
         assertFalse(LibMpvPlaybackEngine.isWasapiExclusiveFormatFailureLog("[ffmpeg] HTTP error 404"))
-        assertEquals(0.05, LibMpvPlaybackEngine.clampWasapiAudioBufferSec(Double.NaN), 0.0001)
-        assertEquals(0.05, LibMpvPlaybackEngine.clampWasapiAudioBufferSec(0.01), 0.0001)
-        assertEquals(0.12, LibMpvPlaybackEngine.clampWasapiAudioBufferSec(0.123), 0.0001)
-        assertEquals("AudioCategory_Media", LibMpvPlaybackEngine.WASAPI_AUDIO_CATEGORY)
-        assertEquals(11, LibMpvPlaybackEngine.WASAPI_AUDIO_CATEGORY_ID)
     }
 
     @Test
@@ -241,15 +216,10 @@ class Wave6ADesktopEngineAndWasapiTest {
     @Test
     fun videoEnhancementFiltersDeinterlacingDiskCacheAndPictureControlsBuildCleanly() {
         // VSR only activates when d3d11VsrEnabled && useD3d11Api (gpu-next d3d11)
-        assertEquals("", LibMpvPlaybackEngine.buildDesktopVideoFilterChain(d3d11VsrEnabled = true, useD3d11Api = false, deinterlaceActive = false))
-        assertEquals("d3d11vpp", LibMpvPlaybackEngine.buildDesktopVideoFilterChain(d3d11VsrEnabled = true, useD3d11Api = true, deinterlaceActive = false))
-        assertEquals("bwdif=mode=send_field:deint=interlaced", LibMpvPlaybackEngine.buildDesktopVideoFilterChain(d3d11VsrEnabled = false, useD3d11Api = true, deinterlaceActive = true))
-        assertEquals("bwdif=mode=send_field:deint=interlaced,d3d11vpp", LibMpvPlaybackEngine.buildDesktopVideoFilterChain(d3d11VsrEnabled = true, useD3d11Api = true, deinterlaceActive = true))
-
-        assertTrue(LibMpvPlaybackEngine.shouldDeinterlace(DesktopDeinterlaceMode.AUTO, streamInterlaced = true))
-        assertFalse(LibMpvPlaybackEngine.shouldDeinterlace(DesktopDeinterlaceMode.AUTO, streamInterlaced = false))
-        assertTrue(LibMpvPlaybackEngine.shouldDeinterlace(DesktopDeinterlaceMode.ON, streamInterlaced = false))
-        assertFalse(LibMpvPlaybackEngine.shouldDeinterlace(DesktopDeinterlaceMode.OFF, streamInterlaced = true))
+        assertEquals("", MpvHdrMetadataExtractor.buildDesktopVideoFilterChain(d3d11VsrEnabled = true, useD3d11Api = false, deinterlaceActive = false))
+        assertEquals("d3d11vpp", MpvHdrMetadataExtractor.buildDesktopVideoFilterChain(d3d11VsrEnabled = true, useD3d11Api = true, deinterlaceActive = false))
+        assertEquals("bwdif=mode=send_field:deint=interlaced", MpvHdrMetadataExtractor.buildDesktopVideoFilterChain(d3d11VsrEnabled = false, useD3d11Api = true, deinterlaceActive = true))
+        assertEquals("bwdif=mode=send_field:deint=interlaced,d3d11vpp", MpvHdrMetadataExtractor.buildDesktopVideoFilterChain(d3d11VsrEnabled = true, useD3d11Api = true, deinterlaceActive = true))
 
         val hdrOpts = LibMpvPlaybackEngine.buildDesktopVideoHdrOptions(
             config = PlayerEngineConfig(doviProfile7Mode = DoviProfile7Mode.CONVERT_TO_8_1),
@@ -307,7 +277,7 @@ class Wave6ADesktopEngineAndWasapiTest {
 
     @Test
     fun classifyStreamFormatsPopulatesDvHdr10PlusAudioObjectsAndImaxEnhanced() {
-        val dvAtmos = LibMpvPlaybackEngine.classifyStreamFormats(
+        val dvAtmos = MpvHdrMetadataExtractor.classifyStreamFormats(
             colormatrix = "dolbyvision",
             primaries = "bt.2020",
             gamma = "pq",
@@ -321,7 +291,7 @@ class Wave6ADesktopEngineAndWasapiTest {
         assertEquals("Dolby Atmos (TrueHD)", dvAtmos.audioObjectFormat)
         assertFalse(dvAtmos.isImaxEnhanced)
 
-        val hdr10PlusImax = LibMpvPlaybackEngine.classifyStreamFormats(
+        val hdr10PlusImax = MpvHdrMetadataExtractor.classifyStreamFormats(
             primaries = "bt.2020",
             gamma = "pq",
             hasHdr10PlusSceneMetadata = true,
@@ -334,7 +304,7 @@ class Wave6ADesktopEngineAndWasapiTest {
         assertEquals("DTS:X", hdr10PlusImax.audioObjectFormat)
         assertTrue(hdr10PlusImax.isImaxEnhanced)
 
-        val hlgEac3Joc = LibMpvPlaybackEngine.classifyStreamFormats(
+        val hlgEac3Joc = MpvHdrMetadataExtractor.classifyStreamFormats(
             primaries = "bt.2020",
             gamma = "hlg",
             audioCodec = "eac3",
@@ -427,7 +397,7 @@ class Wave6ADesktopEngineAndWasapiTest {
             val slotCacheDir = File(File(paths.cacheDir, "mpv-cache"), "slot-0")
             assertFalse("Expected no on-disk slot cache directory with bounded RAM cache", slotCacheDir.exists())
 
-            // Pause, capture frameNumber, then perform paused seek & frame step -> must emit fresh frameNumber!
+            // Pause, capture frameNumber, then perform a paused seek -> must emit fresh frameNumber!
             slot.pause()
             withTimeout(5_000L) {
                 createdEngine.slots.first { it[0]?.playWhenReady == false }
@@ -438,13 +408,6 @@ class Wave6ADesktopEngineAndWasapiTest {
                 createdEngine.frameFlow(0).first { it != null && it.frameNumber > frameBeforeSeek }
             }!!
             assertTrue("Expected paused seek to drain a fresh frame", afterSeekFrame.frameNumber > frameBeforeSeek)
-
-            val frameBeforeStep = afterSeekFrame.frameNumber
-            createdEngine.stepFrame(0, forward = true)
-            val afterStepFrame = withTimeout(10_000L) {
-                createdEngine.frameFlow(0).first { it != null && it.frameNumber > frameBeforeStep }
-            }!!
-            assertTrue("Expected paused frame step to drain a fresh frame", afterStepFrame.frameNumber > frameBeforeStep)
 
             // Live picture controls, optical AC-3 toggle, and audio hotplug renegotiation without killing video
             createdEngine.updatePictureSettings(0, DesktopPictureSettings(contrast = 10, brightness = 5, saturation = 12, gamma = 4, sharpen = 0.5f))

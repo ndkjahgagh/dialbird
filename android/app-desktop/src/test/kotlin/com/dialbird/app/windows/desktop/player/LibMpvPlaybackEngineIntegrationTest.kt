@@ -35,15 +35,12 @@ class LibMpvPlaybackEngineIntegrationTest {
         )
         try {
             val frames = engine.frameFlow(0)
-            val hdr = engine.hdrWhiteLevelMetadataFlow(0)
             engine.acquireSlot(0)
             for (release in listOf({ engine.releaseSlot(0) }, { engine.releaseAll() })) {
                 release()
                 assertNull(frames.value)
-                assertEquals(Bt2408WhiteLevelMetadata.SDR_DEFAULT, hdr.value)
                 engine.acquireSlot(0)
                 assertSame(frames, engine.frameFlow(0))
-                assertSame(hdr, engine.hdrWhiteLevelMetadataFlow(0))
             }
         } finally {
             engine.shutdown()

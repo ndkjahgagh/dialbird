@@ -761,7 +761,6 @@ internal fun ApplicationScope.DesktopApplicationHost(
             timeZone = activeTimeZone,
             lightStartMin = uiState.themeLightStartMin,
             darkStartMin = uiState.themeDarkStartMin,
-            isTv = false,
         )
     }
     val activeLocale = remember(services.languageTagState.value) {

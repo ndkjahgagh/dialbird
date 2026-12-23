@@ -6,12 +6,6 @@ import com.dialbird.app.player.PremiumFormatFormatter
 import com.sun.jna.Pointer
 import java.util.Locale
 
-enum class DesktopDeinterlaceMode {
-    AUTO,
-    ON,
-    OFF,
-}
-
 data class DesktopPictureSettings(
     val contrast: Int = 0,
     val brightness: Int = 0,
@@ -33,7 +27,6 @@ data class DesktopPictureSettings(
 data class DesktopVideoEnhancementConfig(
     val d3d11VsrEnabled: Boolean = false,
     val d3d11Adapter: String? = null,
-    val deinterlaceMode: DesktopDeinterlaceMode = DesktopDeinterlaceMode.AUTO,
     val autoDisplayHdrToggle: Boolean = true,
     val pictureSettings: DesktopPictureSettings = DesktopPictureSettings(),
 )
@@ -155,12 +148,6 @@ internal object MpvHdrMetadataExtractor {
             hasPositiveSceneMax = nowPositive
             return true
         }
-    }
-
-    fun shouldDeinterlace(mode: DesktopDeinterlaceMode, streamInterlaced: Boolean): Boolean = when (mode) {
-        DesktopDeinterlaceMode.ON -> true
-        DesktopDeinterlaceMode.OFF -> false
-        DesktopDeinterlaceMode.AUTO -> streamInterlaced
     }
 
     fun buildDesktopVideoFilterChain(

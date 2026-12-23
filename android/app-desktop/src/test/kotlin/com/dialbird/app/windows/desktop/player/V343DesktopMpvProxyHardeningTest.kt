@@ -21,49 +21,49 @@ class V343DesktopMpvProxyHardeningTest {
 
     @Test
     fun ffmpegProtocolWhitelistIsPerTargetAndNeverOpensLocalFilesForNetworkTargets() {
-        val proxied = LibMpvPlaybackEngine.ffmpegProtocolWhitelist("http://127.0.0.1:40000/tok/fetch?s=s1&u=abc", false)
+        val proxied = MpvSlotSecurity.ffmpegProtocolWhitelist("http://127.0.0.1:40000/tok/fetch?s=s1&u=abc", false)
         assertEquals(listOf("http", "tcp", "crypto", "data"), proxied)
-        assertEquals(listOf("udp"), LibMpvPlaybackEngine.ffmpegProtocolWhitelist("udp://@239.1.1.1:1234", false))
-        assertEquals(listOf("rtp", "udp"), LibMpvPlaybackEngine.ffmpegProtocolWhitelist("rtp://239.1.1.1:5004", false))
-        assertTrue("tcp" in LibMpvPlaybackEngine.ffmpegProtocolWhitelist("rtsp://192.168.1.50/stream", false))
-        assertTrue("tls" in LibMpvPlaybackEngine.ffmpegProtocolWhitelist("rtmps://192.168.1.50/live/key", false))
-        assertEquals(listOf("srt"), LibMpvPlaybackEngine.ffmpegProtocolWhitelist("srt://192.168.1.50:9000", false))
+        assertEquals(listOf("udp"), MpvSlotSecurity.ffmpegProtocolWhitelist("udp://@239.1.1.1:1234", false))
+        assertEquals(listOf("rtp", "udp"), MpvSlotSecurity.ffmpegProtocolWhitelist("rtp://239.1.1.1:5004", false))
+        assertTrue("tcp" in MpvSlotSecurity.ffmpegProtocolWhitelist("rtsp://192.168.1.50/stream", false))
+        assertTrue("tls" in MpvSlotSecurity.ffmpegProtocolWhitelist("rtmps://192.168.1.50/live/key", false))
+        assertEquals(listOf("srt"), MpvSlotSecurity.ffmpegProtocolWhitelist("srt://192.168.1.50:9000", false))
         for (url in listOf(
             "http://127.0.0.1:40000/x", "https://cdn.example.invalid/x", "udp://239.1.1.1:1", "rtp://239.1.1.1:1",
             "rtsp://192.168.1.50/s", "rtsps://192.168.1.50/s", "rtmp://192.168.1.50/l", "rtmps://192.168.1.50/l",
             "srt://192.168.1.50:9000", "smb://192.168.1.50/share/a.ts", "concat:a|b", "subfile:x",
         )) {
-            val demuxer = LibMpvPlaybackEngine.ffmpegProtocolWhitelist(url, isVerifiedLocalFile = false)
-            val stream = LibMpvPlaybackEngine.ffmpegStreamProtocolWhitelist(demuxer)
+            val demuxer = MpvSlotSecurity.ffmpegProtocolWhitelist(url, isVerifiedLocalFile = false)
+            val stream = MpvSlotSecurity.ffmpegStreamProtocolWhitelist(demuxer)
             for (local in listOf("file", "concat", "subfile", "pipe", "fd")) {
                 assertFalse("$local must not be reachable for $url", local in demuxer || local in stream)
             }
         }
         // Unverified scheme-less paths fail closed.
-        assertEquals(emptyList<String>(), LibMpvPlaybackEngine.ffmpegProtocolWhitelist("/etc/passwd", false))
+        assertEquals(emptyList<String>(), MpvSlotSecurity.ffmpegProtocolWhitelist("/etc/passwd", false))
 
         // The dedicated local/saved-recording path keeps file access (local HLS segments) but no network transport,
         // while the SMB saved-recording range proxy (loopback http) uses the proxied set.
-        val local = LibMpvPlaybackEngine.ffmpegProtocolWhitelist("C:\\Users\\me\\Videos\\Dialbird\\rec.ts", true)
+        val local = MpvSlotSecurity.ffmpegProtocolWhitelist("C:\\Users\\me\\Videos\\Dialbird\\rec.ts", true)
         assertEquals(listOf("file", "crypto", "data"), local)
-        assertEquals(proxied, LibMpvPlaybackEngine.ffmpegProtocolWhitelist("http://127.0.0.1:41000/t/p/recording.ts", false))
+        assertEquals(proxied, MpvSlotSecurity.ffmpegProtocolWhitelist("http://127.0.0.1:41000/t/p/recording.ts", false))
         // Stream level adds only loopback-proxy http/tcp (external subtitles are always proxied).
-        assertEquals(listOf("file", "crypto", "data", "http", "tcp"), LibMpvPlaybackEngine.ffmpegStreamProtocolWhitelist(local))
+        assertEquals(listOf("file", "crypto", "data", "http", "tcp"), MpvSlotSecurity.ffmpegStreamProtocolWhitelist(local))
     }
 
     @Test
     fun protocolWhitelistIsQuotedForMpvAndMergedWithClearKeyOptions() {
-        val wl = LibMpvPlaybackEngine.protocolWhitelistLavfOption(listOf("http", "tcp", "crypto", "data"))
+        val wl = MpvSlotSecurity.protocolWhitelistLavfOption(listOf("http", "tcp", "crypto", "data"))
         assertEquals("protocol_whitelist=[http,tcp,crypto,data]", wl)
-        val clearKey = LibMpvPlaybackEngine.buildClearKeyDemuxerLavfOptions(
+        val clearKey = MpvSlotSecurity.buildClearKeyDemuxerLavfOptions(
             listOf("0123456789abcdef0123456789abcdef" to "fedcba9876543210fedcba9876543210"),
         )
         assertEquals(
             "protocol_whitelist=[http,tcp,crypto,data]," +
                 "decryption_key=fedcba9876543210fedcba9876543210,cenc_decryption_key=fedcba9876543210fedcba9876543210",
-            LibMpvPlaybackEngine.joinLavfOptions(wl, clearKey),
+            MpvSlotSecurity.joinLavfOptions(wl, clearKey),
         )
-        assertEquals(wl, LibMpvPlaybackEngine.joinLavfOptions("", wl, ""))
+        assertEquals(wl, MpvSlotSecurity.joinLavfOptions("", wl, ""))
         // Before any open, both lavf layers are already restricted (fail closed).
         val sec = LibMpvPlaybackEngine.buildMpvSecurityOptions(null)
         assertEquals(wl, sec["stream-lavf-o"])
@@ -92,10 +92,10 @@ class V343DesktopMpvProxyHardeningTest {
             assertTrue("$url is a routed group", allowed(url, lan = false))
         }
 
-        assertEquals(MulticastScope.LOCAL_NETWORK, LibMpvPlaybackEngine.classifyMulticastScope(byteArrayOf(224.toByte(), 0, 0, 1)))
-        assertEquals(MulticastScope.ROUTED, LibMpvPlaybackEngine.classifyMulticastScope(byteArrayOf(224.toByte(), 0, 1, 1)))
-        assertEquals(MulticastScope.ROUTED, LibMpvPlaybackEngine.classifyMulticastScope(byteArrayOf(239.toByte(), 251.toByte(), 0, 1)))
-        assertEquals(MulticastScope.LOCAL_NETWORK, LibMpvPlaybackEngine.classifyMulticastScope(byteArrayOf(239.toByte(), 252.toByte(), 0, 1)))
+        assertEquals(MulticastScope.LOCAL_NETWORK, MpvSlotSecurity.classifyMulticastScope(byteArrayOf(224.toByte(), 0, 0, 1)))
+        assertEquals(MulticastScope.ROUTED, MpvSlotSecurity.classifyMulticastScope(byteArrayOf(224.toByte(), 0, 1, 1)))
+        assertEquals(MulticastScope.ROUTED, MpvSlotSecurity.classifyMulticastScope(byteArrayOf(239.toByte(), 251.toByte(), 0, 1)))
+        assertEquals(MulticastScope.LOCAL_NETWORK, MpvSlotSecurity.classifyMulticastScope(byteArrayOf(239.toByte(), 252.toByte(), 0, 1)))
     }
 
     // ---------------------------------------------------------------- D-29

@@ -359,6 +359,37 @@ try {
 }
 Write-Host "Bundled desktop assets verified in $mainJar."
 
+# Packaging gate for -SkipGradleStage too: only this target's native libraries may be staged.
+$nativeJarRules = @(
+    @{ Filter = "skiko-awt-runtime-all-*.jar"; Required = @("skiko-windows-x64.dll", "skiko-windows-x64.dll.sha256", "icudtl.dat") }
+    @{ Filter = "sqlite-bundled-jvm-*.jar"; Required = @("natives/windows_x64/sqliteJni.dll") }
+    @{ Filter = "jna-[0-9]*.jar"; Required = @("com/sun/jna/win32-x86-64/jnidispatch.dll") }
+)
+foreach ($rule in $nativeJarRules) {
+    $nativeJars = @(Get-ChildItem -LiteralPath $jpackageInputDir -File | Where-Object { $_.Name -like $rule.Filter })
+    if ($nativeJars.Count -ne 1) {
+        throw "REFUSING TO PACKAGE: expected one $($rule.Filter) in $jpackageInputDir, found $($nativeJars.Count)"
+    }
+    $nativeZip = [System.IO.Compression.ZipFile]::OpenRead($nativeJars[0].FullName)
+    try {
+        foreach ($requiredEntry in $rule.Required) {
+            $nativeEntry = $nativeZip.GetEntry($requiredEntry)
+            if ($null -eq $nativeEntry -or $nativeEntry.Length -le 0) {
+                throw "REFUSING TO PACKAGE: $($nativeJars[0].Name) is missing $requiredEntry"
+            }
+        }
+        $foreignEntries = @($nativeZip.Entries | Where-Object {
+                $_.FullName -match '\.(a|dll|dylib|jnilib|so)(\.sha256)?$' -and $rule.Required -notcontains $_.FullName
+            })
+        if ($foreignEntries.Count -gt 0) {
+            throw "REFUSING TO PACKAGE: $($nativeJars[0].Name) contains $($foreignEntries[0].FullName) for another target"
+        }
+    } finally {
+        $nativeZip.Dispose()
+    }
+}
+Write-Host "Native libraries in staged jars match Windows x64."
+
 # 3. Build dual-launcher app-image (`DialbirdDesktop.exe` + `dialbird-dvr-agent.exe`) via jpackage.
 $appImageParent = Join-Path $buildDir "app-image-out"
 if (Test-Path $appImageParent) {
@@ -378,13 +409,14 @@ $customRuntime = Join-Path $buildDir "jlink-runtime"
 if (Test-Path $customRuntime) {
     Remove-Item $customRuntime -Recurse -Force
 }
+# The ZIP and MSIX compress an uncompressed runtime image better than one that jlink has already compressed.
 Write-Host "Building trimmed JVM runtime with jlink..."
 & $jlinkExe `
-    --add-modules "java.base,java.desktop,java.logging,java.management,java.naming,java.net.http,java.security.jgss,java.sql,java.xml,jdk.accessibility,jdk.charsets,jdk.crypto.ec,jdk.crypto.mscapi,jdk.localedata,jdk.unsupported" `
+    --add-modules "java.base,java.desktop,java.logging,java.management,java.naming,java.security.jgss,java.xml,jdk.accessibility,jdk.charsets,jdk.crypto.ec,jdk.crypto.mscapi,jdk.localedata,jdk.unsupported" `
     --strip-debug `
     --no-header-files `
     --no-man-pages `
-    --compress=2 `
+    --compress=0 `
     --output $customRuntime
 if ($LASTEXITCODE -ne 0) {
     throw "jlink failed ($LASTEXITCODE)"

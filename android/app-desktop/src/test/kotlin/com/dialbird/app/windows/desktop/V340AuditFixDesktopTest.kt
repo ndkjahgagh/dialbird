@@ -3,6 +3,7 @@ package com.dialbird.app.windows.desktop
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.windows.desktop.player.LibMpvNative
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
+import com.dialbird.app.windows.desktop.player.MpvHdrMetadataExtractor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -41,7 +42,7 @@ class V340AuditFixDesktopTest {
 
     @Test
     fun d39Bt2020WithSdrTransferIsClassifiedAsSdrNotHdr10() {
-        val bt2020Bt1886 = LibMpvPlaybackEngine.classifyStreamFormats(
+        val bt2020Bt1886 = MpvHdrMetadataExtractor.classifyStreamFormats(
             colormatrix = "bt.2020-ncl",
             primaries = "bt.2020",
             gamma = "bt.1886",
@@ -49,25 +50,25 @@ class V340AuditFixDesktopTest {
         assertEquals("SDR", bt2020Bt1886.hdrFormat)
         assertFalse(bt2020Bt1886.hdr10PlusPresent)
 
-        val bt2020Srgb = LibMpvPlaybackEngine.classifyStreamFormats(
+        val bt2020Srgb = MpvHdrMetadataExtractor.classifyStreamFormats(
             primaries = "bt.2020",
             gamma = "srgb",
         )
         assertEquals("SDR", bt2020Srgb.hdrFormat)
 
-        val bt2020Gamma22 = LibMpvPlaybackEngine.classifyStreamFormats(
+        val bt2020Gamma22 = MpvHdrMetadataExtractor.classifyStreamFormats(
             primaries = "bt.2020",
             gamma = "gamma2.2",
         )
         assertEquals("SDR", bt2020Gamma22.hdrFormat)
 
-        val bt2020EmptyGamma = LibMpvPlaybackEngine.classifyStreamFormats(
+        val bt2020EmptyGamma = MpvHdrMetadataExtractor.classifyStreamFormats(
             primaries = "bt.2020",
             gamma = "",
         )
         assertEquals("SDR", bt2020EmptyGamma.hdrFormat)
 
-        val bt2020SdrWithBogusMeta = LibMpvPlaybackEngine.classifyStreamFormats(
+        val bt2020SdrWithBogusMeta = MpvHdrMetadataExtractor.classifyStreamFormats(
             primaries = "bt.2020",
             gamma = "bt.1886",
             metadataJson = """{"HDR10+":"SMPTE2094-40"}""",
@@ -75,19 +76,19 @@ class V340AuditFixDesktopTest {
         assertEquals("SDR", bt2020SdrWithBogusMeta.hdrFormat)
         assertFalse(bt2020SdrWithBogusMeta.hdr10PlusPresent)
 
-        val truePq = LibMpvPlaybackEngine.classifyStreamFormats(
+        val truePq = MpvHdrMetadataExtractor.classifyStreamFormats(
             primaries = "bt.2020",
             gamma = "pq",
         )
         assertEquals("HDR10", truePq.hdrFormat)
 
-        val trueHlg = LibMpvPlaybackEngine.classifyStreamFormats(
+        val trueHlg = MpvHdrMetadataExtractor.classifyStreamFormats(
             primaries = "bt.2020",
             gamma = "arib-std-b67",
         )
         assertEquals("HLG", trueHlg.hdrFormat)
 
-        val trueHdr10Plus = LibMpvPlaybackEngine.classifyStreamFormats(
+        val trueHdr10Plus = MpvHdrMetadataExtractor.classifyStreamFormats(
             primaries = "bt.2020",
             gamma = "smpte2084",
             hasHdr10PlusSceneMetadata = true,
@@ -99,7 +100,7 @@ class V340AuditFixDesktopTest {
     @Test
     fun d39DescriptiveMetadataCannotTriggerTheDisplayHdrToggle() {
         val untrustedTags = """{"title":"Dolby Vision dvhe.07.06 and HDR10+ SMPTE2094-40"}"""
-        val sdr = LibMpvPlaybackEngine.classifyStreamFormats(
+        val sdr = MpvHdrMetadataExtractor.classifyStreamFormats(
             primaries = "bt.2020",
             gamma = "bt.1886",
             metadataJson = untrustedTags,
@@ -107,10 +108,10 @@ class V340AuditFixDesktopTest {
         assertEquals("SDR", sdr.hdrFormat)
         assertEquals(0, sdr.dolbyVisionProfile)
         assertFalse(sdr.hdr10PlusPresent)
-        val hdr10 = LibMpvPlaybackEngine.classifyStreamFormats(gamma = "pq", metadataJson = untrustedTags)
+        val hdr10 = MpvHdrMetadataExtractor.classifyStreamFormats(gamma = "pq", metadataJson = untrustedTags)
         assertEquals("HDR10", hdr10.hdrFormat)
         assertFalse(hdr10.hdr10PlusPresent)
-        val dv = LibMpvPlaybackEngine.classifyStreamFormats(videoCodec = "dvhe.07.06")
+        val dv = MpvHdrMetadataExtractor.classifyStreamFormats(videoCodec = "dvhe.07.06")
         assertEquals("Dolby Vision", dv.hdrFormat)
         assertEquals(7, dv.dolbyVisionProfile)
     }

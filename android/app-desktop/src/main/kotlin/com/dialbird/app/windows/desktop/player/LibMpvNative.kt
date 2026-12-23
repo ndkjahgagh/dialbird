@@ -25,10 +25,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
-internal interface MpvWakeupCallback : Callback {
-    fun invoke(d: Pointer?)
-}
-
 internal interface MpvRenderUpdateCallback : Callback {
     fun invoke(ctx: Pointer?)
 }
@@ -98,7 +94,6 @@ internal interface LibMpvApi : Library {
     fun mpv_command_async(ctx: Pointer, replyUserdata: Long, args: StringArray): Int
     fun mpv_wait_event(ctx: Pointer, timeout: Double): MpvEvent.ByReference?
     fun mpv_wakeup(ctx: Pointer)
-    fun mpv_set_wakeup_callback(ctx: Pointer, cb: MpvWakeupCallback?, d: Pointer?)
     fun mpv_free(data: Pointer)
     fun mpv_error_string(error: Int): String
 
@@ -1160,18 +1155,6 @@ internal object LibMpvNative {
         "postproc", "libpostproc",
         "avfilter", "libavfilter",
     )
-
-    internal fun buildSanitizedHttpHeaderFields(headers: Map<String, String>): List<String> {
-        if (headers.isEmpty()) return emptyList()
-        val out = ArrayList<String>(headers.size)
-        for ((rawKey, rawVal) in headers) {
-            val cleanKey = stripCrlfAndControl(rawKey).replace(":", "").trim()
-            if (cleanKey.isEmpty()) continue
-            val cleanVal = stripCrlfAndControl(rawVal).trim()
-            out.add("$cleanKey: $cleanVal")
-        }
-        return out
-    }
 
     internal fun stripCrlfAndControl(raw: String): String =
         com.dialbird.app.data.playback.stripPlaybackHeaderControls(raw)

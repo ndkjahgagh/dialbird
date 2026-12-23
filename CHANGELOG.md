@@ -119,7 +119,7 @@ Feature, schema, performance, reliability, and roadmap rollout across Android, A
   - `FuzzyEpgRemapper`: fixed JDK-only `putIfAbsent` for Apple KMP compatibility and wired `EpgGuideCoordinator.previewFuzzyEpgRemap()`/`DialbirdStore.previewFuzzyEpgRemap()`.
 - **Partial Deferred Items Landed:**
   - `A3` lazy `normTitle` index (`CatalogProjectionCoordinator.rawChannelsByNormTitle`) avoids eagerly normalizing 50k+ channel titles on every catalog reload.
-  - `D-26` Desktop remote ClearKey JSON license-URL fetch (`MpvSlotLifecycle.fetchRemoteClearKeyPairs` with `OriginZonePolicy`, `PinnedOriginPolicy`, blocked redirects, 64 KiB cap, and redacted errors). *(Widevine CDM remains unsupported on LGPL `libmpv`.)*
+  - `D-26` Desktop ClearKey playback supports inline `kid:key` pairs only. Channels that need a ClearKey license server show the unsupported-DRM error. *(Widevine CDM remains unsupported on LGPL `libmpv`.)*
 
 ### Performance, Reliability & Cross-Platform Hardening (`Batch 1A`, `2A`, `2B`)
 - **Batch 1A (`P99`/`P81`/`P154`/`P179`/`P108`/`P157`/`P117`/`P198`/`M77`/`P147`/`L347`/`P164`/`P138`):** Tightened artwork loading, Xtream client parsing, recording/recovery paths, Windows parental store sealing, `ci_guards.py` checks, and doc synchronization.
