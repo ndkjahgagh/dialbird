@@ -777,7 +777,7 @@ class SyncRepository(
                     SourceType.fromString(src.sourceType) == SourceType.STALKER && secrets.epgUrl.isBlank()
                 ) {
                     try {
-                        val portal = StalkerPortal(secrets, ua, httpClient).connectAsync()
+                        val portal = StalkerPortal.acquireSharedSessionAsync(src.id, secrets, ua, httpClient)
                         val epgIds = HashMap<String, String>()
                         val seenGuideIds = HashSet<String>()
                         val published = aliasesBySource[src.id].orEmpty().mapTo(HashSet()) { it.tvgIdLower }
@@ -1108,7 +1108,7 @@ class SyncRepository(
                     if (lastGroupErr != null) throw lastGroupErr
                 }
                 SourceType.STALKER -> {
-                    val portal = StalkerPortal(secrets, ua, httpClient).connectAsync()
+                    val portal = StalkerPortal.acquireSharedSessionAsync(source.id, secrets, ua, httpClient)
                     portal.channelsAsync { cand, _ -> tally(cand.rawGroup) }
                 }
                 SourceType.HDHOMERUN -> {

@@ -325,7 +325,7 @@ internal class SourcePlaylistIngest(
             secrets
         }
         val cipher = StreamFieldCipher(secured.streamStorageKey)
-        val portal = StalkerPortal(secured, ctx.ua, httpClient).connectAsync()
+        val portal = StalkerPortal.acquireSharedSessionAsync(source.id, secured, ctx.ua, httpClient)
         val batch = ArrayList<ChannelStagingEntity>(500)
         val epgIds = mutableMapOf<String, String>()
         val seenGuideIds = HashSet<String>()

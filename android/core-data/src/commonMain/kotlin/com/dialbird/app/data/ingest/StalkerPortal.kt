@@ -612,103 +612,81 @@ class StalkerPortal(
         return ResolvedPlaybackRequest(link, agent, allowPrivateLan = allowLan)
     }
 
+    /** The request and the session token it carries. */
+    private fun portalRequest(
+        type: String,
+        action: String,
+        params: Map<String, String>,
+        authenticated: Boolean,
+        post: Boolean = false,
+    ): Pair<HttpRequestSpec, String> {
+        val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
+        val fields = mapOf("type" to type, "action" to action, "JsHttpRequest" to "1-xml") + params
+        val allowLan = StreamUrlResolver.isPrivateLanHostString(currentEndpoint.host)
+        val token = tokenRef.value
+        val target = if (post) currentEndpoint else currentEndpoint.newBuilder().apply {
+            fields.forEach { (k, v) -> addQueryParameter(k, v) }
+        }.build()
+        return HttpRequestSpec(
+            url = target.toString(),
+            method = if (post) "POST" else "GET",
+            headers = buildMap {
+                put("User-Agent", agent)
+                put("X-User-Agent", "Model: MAG254; Link: Ethernet")
+                if (authenticated) put("Authorization", "Bearer $token")
+            },
+            userAgent = null,
+            formBody = if (post) fields.entries.map { it.key to it.value } else null,
+            zonePolicy = IptvHttpClient.OriginZonePolicy(
+                allowPrivateLan = allowLan,
+                lanOnly = allowLan,
+                rootOriginHost = currentEndpoint.host,
+            ),
+            cookieHeader = "mac=" + secrets.portalMac.uppercase() + "; stb_lang=en; timezone=UTC",
+        ) to token
+    }
+
+    /** Signs in again unless another call already replaced [usedToken]. */
+    private suspend fun reconnectIfStale(usedToken: String) = connectMutex.withLock {
+        if (!connectedRef.value || tokenRef.value == usedToken) connectLocked()
+    }
+
     private suspend fun callStreamAsync(
         type: String,
         action: String,
         params: Map<String, String> = emptyMap(),
-        authenticated: Boolean = true,
-        post: Boolean = false,
         allowReauth: Boolean = true,
-        callTimeoutMs: Long = 10L * 60_000L,
     ): HttpBufferedResponse {
-        val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
-        val fields = mapOf("type" to type, "action" to action, "JsHttpRequest" to "1-xml") + params
-        val allowLan = StreamUrlResolver.isPrivateLanHostString(currentEndpoint.host)
-        val usedToken = tokenRef.value
-        val hdrs = LinkedHashMap<String, String>().apply {
-            put("User-Agent", agent)
-            put("X-User-Agent", "Model: MAG254; Link: Ethernet")
-            if (authenticated) put("Authorization", "Bearer $usedToken")
-        }
-        val targetUrl = if (post) {
-            currentEndpoint.toString()
-        } else {
-            currentEndpoint.newBuilder().apply {
-                fields.forEach { (k, v) -> addQueryParameter(k, v) }
-            }.build().toString()
-        }
-
-        val resp = httpClient.openRawStreamAsync(
-            HttpRequestSpec(
-                url = targetUrl,
-                method = if (post) "POST" else "GET",
-                headers = hdrs,
-                userAgent = null,
-                formBody = if (post) fields.entries.map { it.key to it.value } else null,
-                zonePolicy = IptvHttpClient.OriginZonePolicy(
-                    allowPrivateLan = allowLan,
-                    lanOnly = allowLan,
-                    rootOriginHost = currentEndpoint.host,
-                ),
-                callTimeoutMs = callTimeoutMs,
-                cookieHeader = "mac=" + secrets.portalMac.uppercase() + "; stb_lang=en; timezone=UTC",
-            ),
-        )
-        val canReauth = authenticated && allowReauth
+        val (request, usedToken) = portalRequest(type, action, params, authenticated = true)
+        val resp = httpClient.openRawStreamAsync(request.copy(callTimeoutMs = 10L * 60_000L))
         var keepOpen = false
         try {
             if (resp.code == 404 || resp.code == 405) throw MissingEndpoint()
-            if ((resp.code == 401 || resp.code == 403) && canReauth) {
-                runCatching { resp.close() }
-                connectMutex.withLock {
-                    if (!connectedRef.value || tokenRef.value == usedToken) connectLocked()
-                }
-                return callStreamAsync(
-                    type = type,
-                    action = action,
-                    params = params,
-                    authenticated = true,
-                    post = post,
-                    allowReauth = false,
-                    callTimeoutMs = callTimeoutMs,
-                )
+            var refused = resp.code == 401 || resp.code == 403
+            if (!refused || !allowReauth) {
+                if (resp.code !in 200..299) throw IOException("Portal $action failed (HTTP ${resp.code})")
+                val peek = resp.source.peek()
+                if (peek.exhausted()) throw IOException("Empty portal reply")
+                refused = !peek.request(4097L) && isRefusal(peek.readUtf8().trimStart('\uFEFF', ' ', '\r', '\n', '\t'))
             }
-            if (resp.code !in 200..299) throw IOException("Portal $action failed (HTTP ${resp.code})")
-            val peek = resp.source.peek()
-            if (peek.exhausted()) throw IOException("Empty portal reply")
-            if (authenticated && !peek.request(4097L)) {
-                val headText = peek.readUtf8().trimStart('\uFEFF', ' ', '\r', '\n', '\t')
-                val isAuthErr = headText.contains("Authorization failed", ignoreCase = true) ||
-                    runCatching {
-                        val obj = Json.parseToJsonElement(headText) as? JsonObject ?: return@runCatching false
-                        val js = obj["js"]
-                        js == null || js is JsonNull
-                    }.getOrDefault(false)
-                if (isAuthErr) {
-                    if (canReauth) {
-                        runCatching { resp.close() }
-                        connectMutex.withLock {
-                            if (!connectedRef.value || tokenRef.value == usedToken) connectLocked()
-                        }
-                        return callStreamAsync(
-                            type = type,
-                            action = action,
-                            params = params,
-                            authenticated = true,
-                            post = post,
-                            allowReauth = false,
-                            callTimeoutMs = callTimeoutMs,
-                        )
-                    }
-                    throw IOException("Portal did not authorize this device")
-                }
+            if (!refused) {
+                keepOpen = true
+                return resp
             }
-            keepOpen = true
-            return resp
         } finally {
             if (!keepOpen) runCatching { resp.close() }
         }
+        if (!allowReauth) throw IOException("Portal did not authorize this device")
+        reconnectIfStale(usedToken)
+        return callStreamAsync(type, action, params, allowReauth = false)
     }
+
+    private fun isRefusal(reply: String): Boolean = reply.contains("Authorization failed", ignoreCase = true) ||
+        runCatching {
+            val obj = Json.parseToJsonElement(reply) as? JsonObject ?: return@runCatching false
+            val js = obj["js"]
+            js == null || js is JsonNull
+        }.getOrDefault(false)
 
     private suspend fun callAsync(
         type: String,
@@ -718,45 +696,11 @@ class StalkerPortal(
         post: Boolean = false,
         allowReauth: Boolean = true,
     ): JsonElement {
-        val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
-        val fields = mapOf("type" to type, "action" to action, "JsHttpRequest" to "1-xml") + params
-        val allowLan = StreamUrlResolver.isPrivateLanHostString(currentEndpoint.host)
-        val usedToken = tokenRef.value
-        val hdrs = LinkedHashMap<String, String>().apply {
-            put("User-Agent", agent)
-            put("X-User-Agent", "Model: MAG254; Link: Ethernet")
-            if (authenticated) put("Authorization", "Bearer $usedToken")
-        }
-        val targetUrl = if (post) {
-            currentEndpoint.toString()
-        } else {
-            currentEndpoint.newBuilder().apply {
-                fields.forEach { (k, v) -> addQueryParameter(k, v) }
-            }.build().toString()
-        }
-
-        val resp = httpClient.executeRawAsync(
-            HttpRequestSpec(
-                url = targetUrl,
-                method = if (post) "POST" else "GET",
-                headers = hdrs,
-                userAgent = null,
-                formBody = if (post) fields.entries.map { it.key to it.value } else null,
-                zonePolicy = IptvHttpClient.OriginZonePolicy(
-                    allowPrivateLan = allowLan,
-                    lanOnly = allowLan,
-                    rootOriginHost = currentEndpoint.host,
-                ),
-                maxResponseBytes = 32L * 1024L * 1024L,
-                cookieHeader = "mac=" + secrets.portalMac.uppercase() + "; stb_lang=en; timezone=UTC",
-            ),
-        )
+        val (request, usedToken) = portalRequest(type, action, params, authenticated, post)
+        val resp = httpClient.executeRawAsync(request.copy(maxResponseBytes = 32L * 1024L * 1024L))
         val canReauth = authenticated && allowReauth
-        var needsReauth = false
         if (resp.code == 404 || resp.code == 405) throw MissingEndpoint()
-        if ((resp.code == 401 || resp.code == 403) && canReauth) {
-            needsReauth = true
-        } else {
+        if ((resp.code != 401 && resp.code != 403) || !canReauth) {
             if (resp.code !in 200..299) throw IOException("Portal $action failed (HTTP ${resp.code})")
             if (resp.bodyBytes.isEmpty()) throw IOException("Empty portal reply")
             val raw = resp.bodyText.trimStart('\uFEFF', ' ', '\r', '\n', '\t')
@@ -773,23 +717,11 @@ class StalkerPortal(
                             (root != null && "js" in root && root["js"] is JsonNull)
                         ))
                 )
-            if (isJsonAuthFailure) {
-                if (canReauth) {
-                    needsReauth = true
-                } else {
-                    throw IOException("Portal did not authorize this device")
-                }
-            } else {
-                return js ?: throw IOException("Invalid reply to portal $action")
-            }
+            if (!isJsonAuthFailure) return js ?: throw IOException("Invalid reply to portal $action")
+            if (!canReauth) throw IOException("Portal did not authorize this device")
         }
-        if (needsReauth) {
-            connectMutex.withLock {
-                if (!connectedRef.value || tokenRef.value == usedToken) connectLocked()
-            }
-            return callAsync(type, action, params, authenticated = true, post = post, allowReauth = false)
-        }
-        throw IOException("Invalid reply to portal $action")
+        reconnectIfStale(usedToken)
+        return callAsync(type, action, params, post = post, allowReauth = false)
     }
 
     private fun isCensored(flag: String): Boolean =

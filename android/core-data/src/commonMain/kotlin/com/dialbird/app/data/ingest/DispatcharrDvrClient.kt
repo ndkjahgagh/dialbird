@@ -1,11 +1,14 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.SynchronizedHashMap
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.datetime.LocalDateTime
@@ -607,23 +610,48 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         onTokenRefreshed: suspend (String) -> Unit,
         tokenSession: TokenSession = TokenSession(secrets.dispatcharrApiToken),
     ): String {
-        var token = tokenSession.activeToken
-        val hasLogin = secrets.dispatcharrApiUsername.trim().isNotEmpty() &&
-            secrets.dispatcharrApiPassword.trim().isNotEmpty()
-        if (token.isEmpty() && hasLogin) {
-            token = loginJwt(cfg, secrets.dispatcharrApiUsername.trim(), secrets.dispatcharrApiPassword.trim(), userAgent)
+        val hasLogin = secrets.dispatcharrApiUsername.isNotBlank() && secrets.dispatcharrApiPassword.isNotBlank()
+        var mayRenew = hasLogin
+        suspend fun renew() {
+            val (token, issuedNow) = renewToken(cfg, secrets, tokenSession.activeToken, userAgent)
             tokenSession.activeToken = token
+            // A token that another call obtained may have expired since. One just issued has not.
+            mayRenew = !issuedNow
             onTokenRefreshed(token)
         }
-        if (token.isEmpty()) throw DispatcharrHttpException(401)
-        try {
-            return executeRaw(cfg, url, method, jsonBody, token, userAgent)
-        } catch (e: DispatcharrHttpException) {
-            if (e.code != 401 || !hasLogin) throw e
-            val freshToken = loginJwt(cfg, secrets.dispatcharrApiUsername.trim(), secrets.dispatcharrApiPassword.trim(), userAgent)
-            tokenSession.activeToken = freshToken
-            onTokenRefreshed(freshToken)
-            return executeRaw(cfg, url, method, jsonBody, freshToken, userAgent)
+        if (tokenSession.activeToken.isEmpty() && hasLogin) renew()
+        if (tokenSession.activeToken.isEmpty()) throw DispatcharrHttpException(401)
+        while (true) {
+            try {
+                return executeRaw(cfg, url, method, jsonBody, tokenSession.activeToken, userAgent)
+            } catch (e: DispatcharrHttpException) {
+                if (e.code != 401 || !mayRenew) throw e
+                renew()
+            }
+        }
+    }
+
+    private class Login {
+        val mutex = Mutex()
+        var token = ""
+    }
+
+    private val logins = SynchronizedHashMap<Triple<String, String, String>, Login>()
+
+    /** Returns a token other than [refused] and whether it is new, so that parallel calls share one sign-in. */
+    private suspend fun renewToken(
+        cfg: DispatcharrConfig,
+        secrets: SourceSecrets,
+        refused: String,
+        userAgent: String,
+    ): Pair<String, Boolean> {
+        val username = secrets.dispatcharrApiUsername.trim()
+        val password = secrets.dispatcharrApiPassword.trim()
+        val login = logins.getOrPut(Triple(cfg.baseUrl, username, password)) { Login() }
+        return login.mutex.withLock {
+            if (login.token.isNotEmpty() && login.token != refused) return@withLock login.token to false
+            login.token = loginJwt(cfg, username, password, userAgent)
+            login.token to true
         }
     }
 

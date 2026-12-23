@@ -1106,6 +1106,53 @@ class DvrControllerTest {
     }
 
     @Test
+    fun aTokenAlreadyStoredByAParallelSignInKeepsTheRecordingsList() = runBlocking {
+        val old = SourceSecrets(
+            dispatcharrUrl = "https://a.example.com", dispatcharrApiUsername = "demo",
+            dispatcharrApiPassword = "pw", dispatcharrApiToken = "tok-1",
+        )
+        val secretsProvider = InMemorySecretStore().apply { setSecrets("disp-1", old) }
+        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val path = req.url.encodedPath
+            val signIn = path.endsWith("/api/accounts/token/")
+            if (signIn) secretsProvider.setSecrets("disp-1", old.copy(dispatcharrApiToken = "tok-2"))
+            val body = when {
+                signIn -> """{"access":"tok-2"}"""
+                path.endsWith("/api/accounts/users/me/") -> """{"id":1,"username":"demo","is_superuser":true,"user_level":10}"""
+                else -> """[{"id":12,"channel":2,"title":"Evening News","start_time":1700000100,"end_time":1700003700,"status":"completed"}]"""
+            }
+            val accepted = signIn || req.header("Authorization") == "Bearer tok-2"
+            okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(if (accepted) 200 else 401)
+                .message("fixture").body(body.toResponseBody(null)).build()
+        }.build()
+        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val source = PlaylistSourceEntity(
+            id = "disp-1", name = "Dispatcharr", sourceType = SourceType.DISPATCHARR.name,
+            classificationMode = "CURATED_PASSTHROUGH", enabled = true,
+        )
+        val ui = FakeUi(MainUiState(sources = listOf(source)))
+        val c = DvrController(
+            parent = parent, ui = ui, host = FakeHost(), platform = FakePlatform(), secretStore = FakeSecrets(),
+            dbProvider = { error("no Room needed") }, configMutex = Mutex(),
+            toasts = ToastController(parent, mainImmediate = Dispatchers.Default), strings = FakeStrings,
+            ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Default, nowMs = { NOW_MS },
+            sourceSecretProvider = secretsProvider, dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
+        )
+        try {
+            c.refreshDispatcharrDvr(silent = true)
+            withTimeout(10_000) { while (ui.value.dispatcharrRecordings.isEmpty()) delay(10) }
+            assertEquals(listOf(12L), ui.value.dispatcharrRecordings.map { it.id })
+        } finally {
+            withContext(NonCancellable) {
+                c.onCleared()
+                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+            }
+            parent.cancel()
+        }
+    }
+
+    @Test
     fun scheduleDispatcharrRecordingUsesPaddedStartMsForPaddedEndSec() = runTest(dispatcher) {
         var postedBody = ""
         val mockOkHttp = okhttp3.OkHttpClient.Builder()
