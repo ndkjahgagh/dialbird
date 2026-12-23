@@ -11,7 +11,7 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /** One Media3 preparation. Late loads from a retired playback generation are never sent. */
-internal class ViewerTransport(private val account: String) : EventListener() {
+class ViewerTransport(private val account: String) : EventListener() {
     private val calls = mutableSetOf<Call>()
     private val closed = CompletableDeferred<Unit>()
     private var retired = false
@@ -59,7 +59,7 @@ internal class ViewerTransport(private val account: String) : EventListener() {
         )
 
         /** M191: Handle representing an asynchronous external engine teardown (e.g. Android libmpv). */
-        internal class ExternalDrainHandle internal constructor(
+        class ExternalDrainHandle internal constructor(
             private val entry: ExternalDrainEntry,
         ) {
             private var completed = false
@@ -74,7 +74,7 @@ internal class ViewerTransport(private val account: String) : EventListener() {
             }
         }
 
-        internal fun beginExternalDrain(account: String?): ExternalDrainHandle {
+        fun beginExternalDrain(account: String?): ExternalDrainHandle {
             val entry = ExternalDrainEntry(account = account?.takeIf { it.isNotBlank() })
             synchronized(lock) { externalDraining.add(entry) }
             return ExternalDrainHandle(entry)
@@ -102,6 +102,11 @@ internal class ViewerTransport(private val account: String) : EventListener() {
             }
         }
 
+        /** For a viewer whose upstream sockets are already closed. */
+        fun viewerClosed(account: String) {
+            synchronized(lock) { extendSettleWindow(VIEWER_CLOSE_MS, account) }
+        }
+
         fun captureClosed(account: String? = null) {
             synchronized(lock) { extendSettleWindow(RECORDER_CLOSE_MS, account) }
         }
@@ -110,7 +115,7 @@ internal class ViewerTransport(private val account: String) : EventListener() {
             synchronized(lock) { extendSettleWindow(REMOTE_CAST_CLOSE_MS, account) }
         }
 
-        internal fun resetForTests() {
+        fun resetForTests() {
             synchronized(lock) {
                 draining.clear()
                 externalDraining.clear()
@@ -119,12 +124,12 @@ internal class ViewerTransport(private val account: String) : EventListener() {
             }
         }
 
-        internal fun shouldWaitForSameAccountSettle(
+        fun shouldWaitForSameAccountSettle(
             accountLimit: Int,
             accountUsage: Int?,
         ): Boolean = accountLimit <= 1 || accountUsage == null || accountUsage >= accountLimit
 
-        internal fun shouldWaitForSameAccountDrain(
+        fun shouldWaitForSameAccountDrain(
             accountLimit: Int,
             accountUsage: Int?,
             sameAccountDrainCount: Int,
@@ -134,7 +139,7 @@ internal class ViewerTransport(private val account: String) : EventListener() {
                 (accountUsage + sameAccountDrainCount) > accountLimit
             )
 
-        internal fun shouldWaitForCrossAccountDrain(
+        fun shouldWaitForCrossAccountDrain(
             totalUsage: Int?,
             crossAccountDrainCount: Int,
         ): Boolean = crossAccountDrainCount > 0 && (
@@ -166,7 +171,7 @@ internal class ViewerTransport(private val account: String) : EventListener() {
             totalUsageProvider = { totalUsage },
         )
 
-        internal suspend fun awaitHandoffForQuota(
+        suspend fun awaitHandoffForQuota(
             account: String,
             accountLimit: Int,
             accountUsageProvider: () -> Int = { StreamCapacity.device.accountUsage(account) },

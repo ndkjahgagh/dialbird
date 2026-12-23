@@ -23,6 +23,7 @@ import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TrackType
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.VideoDecoderMode
+import com.dialbird.app.player.ViewerTransport
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
@@ -505,6 +506,7 @@ class LibMpvPlaybackEngine(
         @Volatile private var mpvPtr: Pointer? = null
         @Volatile private var instanceStopFlag: AtomicBoolean? = null
         @Volatile private var activeProxySessionUrl: String? = null
+        @Volatile private var activeProxyAccount: String? = null
         @Volatile private var activeSmbProxyTargetUrl: String? = null
         private val activeSubtitleProxySessionUrls = CopyOnWriteArrayList<String>()
         @Volatile private var currentMainIsVerifiedLocal: Boolean = false
@@ -1711,8 +1713,10 @@ class LibMpvPlaybackEngine(
         private fun unregisterAllProxySessions() {
             activeProxySessionUrl?.let { proxyUrl ->
                 runCatching { activePlaybackProxy?.unregisterSession(proxyUrl) }
+                activeProxyAccount?.let(ViewerTransport::viewerClosed)
             }
             activeProxySessionUrl = null
+            activeProxyAccount = null
             activeSmbProxyTargetUrl?.let { smbUrl ->
                 runCatching { plexSmbProxy?.unregisterTarget(smbUrl) }
             }
@@ -1997,6 +2001,10 @@ class LibMpvPlaybackEngine(
                 if (released.get() || openGeneration.get() != gen || mpv == null) return@withLock
 
                 unregisterAllProxySessions()
+                resolvedReq.quota?.let {
+                    ViewerTransport.awaitHandoffForQuota(it.account, it.limit)
+                    if (released.get() || openGeneration.get() != gen) return@withLock
+                }
                 val effectiveLoadUrl: String
                 val effectiveMpvHeaders: Map<String, String> = emptyMap()
                 if (pendingSmbProxyTarget != null) {
@@ -2047,6 +2055,7 @@ class LibMpvPlaybackEngine(
                         runCatching { regPair.first.unregisterSession(regPair.second) }
                         return@withLock
                     }
+                    activeProxyAccount = resolvedReq.quota?.account
                     activeProxySessionUrl = regPair.second
                     effectiveLoadUrl = regPair.second
                 } else if (targetVerifiedLocal && loadTargetUrl.startsWith("file:", ignoreCase = true)) {

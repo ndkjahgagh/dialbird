@@ -2,16 +2,21 @@ package com.dialbird.app.windows.desktop.player
 
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.windows.WindowsPlatformPaths
+import com.dialbird.app.player.ViewerTransport
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.SlotErrorEvent
 import com.dialbird.app.player.api.SlotPlaybackConfig
+import com.dialbird.app.recording.ProviderQuota
 import com.sun.jna.Platform
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -20,6 +25,9 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class LibMpvLifecycleAndHttpStatusTest {
@@ -66,6 +74,56 @@ class LibMpvLifecycleAndHttpStatusTest {
         } finally {
             engine.releaseAll()
             server.stop(0)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun oneConnectionAccountOpensOnlyAfterTheOldStreamHasClosed() = runBlocking {
+        assumeTrue("libmpv Windows test requires Windows + libmpv-2.dll", Platform.isWindows() && LibMpvNative.isAvailable())
+        val tempDir = Files.createTempDirectory("dialbird-mpv-handoff-").toFile()
+        val engine = LibMpvPlaybackEngine(paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories())
+        val requests = LinkedBlockingQueue<Long>()
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0).apply {
+            executor = Executors.newCachedThreadPool { Thread(it).apply { isDaemon = true } }
+            createContext("/") { exchange ->
+                requests.add(System.nanoTime())
+                exchange.sendResponseHeaders(200, 0)
+                // Keeps the connection open until the player leaves.
+                runCatching { exchange.responseBody.use { out -> while (true) { out.write(ByteArray(188)); out.flush(); Thread.sleep(20) } } }
+            }
+            start()
+        }
+        suspend fun open(path: String, quota: ProviderQuota): Long {
+            requests.clear()
+            val from = System.nanoTime()
+            engine.acquireSlot(0).open(
+                ResolvedPlaybackRequest(
+                    url = "http://127.0.0.1:${server.address.port}/$path", userAgent = "", allowPrivateLan = true, quota = quota,
+                ),
+                SlotPlaybackConfig(channelId = path, isLive = true, playWhenReady = true),
+            )
+            val at = withContext(Dispatchers.IO) { requests.poll(10, TimeUnit.SECONDS) }
+            assertNotNull("No request for $path", at)
+            return TimeUnit.NANOSECONDS.toMillis(at!! - from)
+        }
+        ViewerTransport.resetForTests()
+        try {
+            open("first", ProviderQuota("one", 1))
+            assertTrue(open("second", ProviderQuota("one", 1)) >= 250L)
+            engine.acquireSlot(0).stop()
+            assertTrue(open("third", ProviderQuota("one", 1)) >= 200L)
+            var from = System.nanoTime()
+            ViewerTransport.awaitHandoffForQuota("other", 1)
+            assertTrue(System.nanoTime() - from < TimeUnit.MILLISECONDS.toNanos(100))
+            engine.acquireSlot(0).stop()
+            from = System.nanoTime()
+            ViewerTransport.awaitHandoffForQuota("one", 2)
+            assertTrue(System.nanoTime() - from < TimeUnit.MILLISECONDS.toNanos(100))
+        } finally {
+            engine.releaseAll()
+            server.stop(0)
+            ViewerTransport.resetForTests()
             tempDir.deleteRecursively()
         }
     }
