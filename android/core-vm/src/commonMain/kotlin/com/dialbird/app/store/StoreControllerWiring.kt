@@ -30,6 +30,7 @@ import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.plex.PlexSessionOwner
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.sports.GameFeedOption
 import com.dialbird.app.sports.UserMarketPrefs
@@ -200,6 +201,15 @@ internal fun DialbirdStore.createUserSync(): UserSyncController = UserSyncContro
     mainImmediate = mainImmediate,
 )
 
+private fun DialbirdStore.reloadActiveMediaSection(state: MainUiState) {
+    when (state.activeSection) {
+        NavSection.VOD_LIBRARY -> ensureOnDemandTabLoaded()
+        NavSection.HOME -> {
+            if (state.jellyfin.views.isEmpty() || jellyfin.jellyfinHomeStale) loadJellyfinHome()
+        }
+        else -> Unit
+    }
+}
 
 internal fun DialbirdStore.createProfileController(): ProfileController = ProfileController(
     strings = strings,
@@ -301,6 +311,7 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
             val rawDls = catalogProjection.rawVodDownloads
             val rawReps = catalogProjection.rawReplays
             val watchlistRaw = UxPreferencesStore.readVodWatchlist(prefs, profileId = next.id)
+            var jellyfinShelvesCleared = false
             withContext(mainImmediate) {
                 uiStateHolder.update { cur ->
                     if (cur.activeProfile != next) return@update cur
@@ -345,6 +356,7 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
                             !next.allowedGroupsJson.isNullOrBlank() ||
                             allowedViews.size < cur.jellyfin.views.size
                         val failClosedMultiView = cur.jellyfin.views.size > 1 && restrictedOrPartialViews
+                        jellyfinShelvesCleared = failClosedMultiView
                         if (failClosedMultiView) {
                             cur.jellyfin.copy(
                                 views = allowedViews,
@@ -433,6 +445,14 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
                 }
             }
             if (uiStateHolder.value.activeProfile != next) return
+            // A load the screen started for this profile may have been cancelled or cleared above,
+            // and nothing else restarts it while the same section stays open.
+            withContext(mainImmediate) {
+                val state = uiStateHolder.value
+                if (state.activeProfile != next) return@withContext
+                if (jellyfinShelvesCleared) jellyfin.jellyfinHomeStale = true
+                reloadActiveMediaSection(state)
+            }
             if (curSt.enabledModules.plex) {
                 plexController.onAppProfileSwitched(next)
                 vodDownloadController.refreshPlexSmartRules(next.id)
@@ -827,6 +847,8 @@ internal fun DialbirdStore.createMultiView(): MultiViewController = MultiViewCon
             rules: ParentRules,
             channelPrefs: Map<String, ChannelPrefEntity>,
         ): (ChannelEntity) -> Boolean = parentalSession.compileChannelPredicate(rules, channelPrefs)
+        override suspend fun allowsCurrentBroadcast(channel: ChannelEntity): Boolean =
+            epgGuide.allowsCurrentBroadcast(this@createMultiView.resolveAuthoritativeChannel(channel))
         override fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity =
             this@createMultiView.resolveAuthoritativeChannel(channel)
         override fun liveRequest(channel: ChannelEntity): ResolvedPlaybackRequest? =
@@ -1103,6 +1125,7 @@ internal fun DialbirdStore.createCastStoreOps(): CastStoreOps = object : CastSto
         positionMs: Long,
         durationMs: Long,
         forceOffline: Boolean,
+        owner: PlexSessionOwner?,
     ) = plexController.reportTimelineTransition(
         item = item,
         sessionIdentifier = sessionIdentifier,
@@ -1110,5 +1133,6 @@ internal fun DialbirdStore.createCastStoreOps(): CastStoreOps = object : CastSto
         positionMs = positionMs,
         durationMs = durationMs,
         forceOffline = forceOffline,
+        owner = owner,
     )
 }

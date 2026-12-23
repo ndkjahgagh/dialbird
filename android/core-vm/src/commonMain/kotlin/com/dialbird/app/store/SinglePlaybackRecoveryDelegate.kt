@@ -39,6 +39,7 @@ import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.decoderLabel
 import com.dialbird.app.data.config.runSuspendCatching
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 
@@ -324,11 +325,14 @@ internal class SinglePlaybackRecoveryDelegate(
         }
         val current = sp.activeChannelId?.let(playback::lookupEnabledChannelById) ?: return
         playback.singleSessionTriedChannelIds.add(current.channelId)
-        val peer = findNextPeer(current)
-        if (peer == null) {
-            store.showToast(store.str(VmStringKey.ERR_NO_BACKUP_FEED))
-            return
+        selectAllowedPeer(current) { peer ->
+            if (peer == null) store.showToast(store.str(VmStringKey.ERR_NO_BACKUP_FEED))
+            else openBackupPeer(peer)
         }
+    }
+
+    private fun openBackupPeer(peer: ChannelEntity) {
+        val sp = store.uiStateHolder.value.singlePlayer
         val nextFeedIdx = sp.feedOptions.indexOfFirst { it.channelId == peer.channelId }.let { if (it >= 0) it else sp.activeFeedIndex }
         val peerTarget = ActivePlaybackTarget.LiveChannel(
             peer,
@@ -345,12 +349,47 @@ internal class SinglePlaybackRecoveryDelegate(
         transitionLivePlayerToPeer(peer, nextFeedIdx)
     }
 
-    private fun attemptLivePeerFailover(ch: ChannelEntity): Boolean {
+    /**
+     * Reports the next backup feed, or null when none is left. For a restricted profile the current programme of
+     * each candidate is checked first, and nothing is reported once the viewer has moved to another channel.
+     */
+    private fun selectAllowedPeer(current: ChannelEntity, onSelected: (ChannelEntity?) -> Unit) {
+        val start = store.uiStateHolder.value
+        if (!start.effectiveParentRules.restricted) {
+            onSelected(findNextPeer(current))
+            return
+        }
+        val sequence = playback.singlePlayerTargetSeq
+        store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_ERROR_RECOVERY, store.mainImmediate) {
+            while (true) {
+                val rules = store.uiStateHolder.value.effectiveParentRules
+                val peer = findNextPeer(current)
+                val allowed = peer == null ||
+                    runSuspendCatching { store.epgGuide.allowsCurrentBroadcast(peer) }.getOrDefault(false)
+                ensureActive()
+                val now = store.uiStateHolder.value
+                if (sequence != playback.singlePlayerTargetSeq || start.activeProfile.id != now.activeProfile.id ||
+                    now.isProfileSelectionRequired || !now.singlePlayer.isSinglePlayerOpen ||
+                    now.singlePlayer.activeChannelId != current.channelId
+                ) return@launchKeyed
+                if (rules != now.effectiveParentRules) continue
+                if (allowed) {
+                    onSelected(peer)
+                    return@launchKeyed
+                }
+                if (peer != null) playback.singleSessionTriedChannelIds.add(peer.channelId)
+            }
+        }
+    }
+
+    private fun attemptLivePeerFailover(ch: ChannelEntity, onNoPeer: () -> Unit) {
         store.feedHealthStoreInternal.recordFailure(ch.channelId, ch.title, nowMs = store.storePlatform.currentTimeMs())
         store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStoreInternal.unhealthyChannelIds()) }
         playback.singleSessionTriedChannelIds.add(ch.channelId)
-        val peer = findNextPeer(ch) ?: return false
+        selectAllowedPeer(ch) { peer -> if (peer == null) onNoPeer() else failOverToPeer(peer) }
+    }
 
+    private fun failOverToPeer(peer: ChannelEntity) {
         val peerDisplayTitle = store.catalogProjection.resolveDisplayChannelTitle(peer, store.uiStateHolder.value)
         store.showToast(store.str(VmStringKey.ERR_STREAM_FAILOVER, peerDisplayTitle))
         val nextIdx = store.uiStateHolder.value.singlePlayer.feedOptions
@@ -364,7 +403,6 @@ internal class SinglePlaybackRecoveryDelegate(
             store.uiStateHolder.value.lastReturnedTeamKey,
         )
         transitionLivePlayerToPeer(peer, nextIdx)
-        return true
     }
 
     private fun archiveRequestCandidates(
@@ -741,26 +779,29 @@ internal class SinglePlaybackRecoveryDelegate(
         } else if (slotIndex == 0 && store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen) {
             if (isLive) {
                 val ch = (store.activeTarget as? ActivePlaybackTarget.LiveChannel)?.channel
-                if (ch != null && attemptLivePeerFailover(ch)) return
-                if (hasSlot0) store.slot0HandleInternal().stop(clearItems = false)
-                if (ch != null) {
-                    store.feedHealthStoreInternal.recordFailure(ch.channelId, ch.title, hardDead = true, nowMs = store.storePlatform.currentTimeMs())
-                    store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStoreInternal.unhealthyChannelIds()) }
+                fun showEnded() {
+                    if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().stop(clearItems = false)
+                    if (ch != null) {
+                        store.feedHealthStoreInternal.recordFailure(ch.channelId, ch.title, hardDead = true, nowMs = store.storePlatform.currentTimeMs())
+                        store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStoreInternal.unhealthyChannelIds()) }
+                    }
+                    store.uiStateHolder.update {
+                        it.copy(
+                            singlePlayer = it.singlePlayer.copy(
+                                isBuffering = false,
+                                errorMessage = store.str(VmStringKey.ERR_STREAM_ENDED_REPEATEDLY),
+                                errorCode = PlaybackErrorCode.UNAVAILABLE,
+                            ),
+                        )
+                    }
                 }
-                store.uiStateHolder.update {
-                    it.copy(
-                        singlePlayer = it.singlePlayer.copy(
-                            isBuffering = false,
-                            errorMessage = store.str(VmStringKey.ERR_STREAM_ENDED_REPEATEDLY),
-                            errorCode = PlaybackErrorCode.UNAVAILABLE,
-                        ),
-                    )
-                }
+                if (ch == null) showEnded() else attemptLivePeerFailover(ch, onNoPeer = ::showEnded)
             } else {
                 if (!hasSlot0 || playback.isSlot0CallbackStale()) return
                 val event = playback.singlePlayerTargetSeq to expectedGen
                 if (playback.handledVodEnd == event) return
                 playback.handledVodEnd = event
+                playback.soughtAfterEndMs = null
                 val slot = store.slot0HandleInternal()
                 val endPosMs = slot.currentPositionMs()?.takeIf { it >= 0L }
                 // RC-05: Non-live VOD that ends before rendering any video frame at position ~0
@@ -840,6 +881,8 @@ internal class SinglePlaybackRecoveryDelegate(
                     }
                 }
 
+                playback.nonLiveFinished = complete
+                if (complete) playback.interruptedPosition = null
                 slot.pause()
                 store.uiStateHolder.update { cur ->
                     cur.copy(singlePlayer = cur.singlePlayer.copy(isPaused = true, isBuffering = false))
@@ -1453,7 +1496,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 val ch = (curTarget as? ActivePlaybackTarget.LiveChannel)?.channel
                 if (ch != null) {
                     launchFenced(delayMs) {
-                        if (!attemptLivePeerFailover(ch)) {
+                        attemptLivePeerFailover(ch) {
                             if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().stop(clearItems = false)
                             store.uiStateHolder.update {
                                 it.copy(

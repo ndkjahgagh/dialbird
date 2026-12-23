@@ -501,6 +501,21 @@ fun PlayerScreen(
         LaunchedEffect(adjacentEpisodes.size) {
             if (adjacentEpisodes.size <= 1 && showEpisodeSwitcher) showEpisodeSwitcher = false
         }
+        val canShowGoBack = activeChannel?.hasCatchup == true &&
+            !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays)
+        val canShowStreamVariants = sp.streamVariants.size > 1
+        val canShowChapters = sp.jellyfinChapters.isNotEmpty()
+        // Failover can replace the channel while one of these is open. A flag left set would keep
+        // hasModalOpen true with nothing on screen, or bring the dialog back on a later channel.
+        LaunchedEffect(canShowGoBack) {
+            if (!canShowGoBack) showGoBackToModal = false
+        }
+        LaunchedEffect(canShowStreamVariants) {
+            if (!canShowStreamVariants) showStreamVariants = false
+        }
+        LaunchedEffect(canShowChapters) {
+            if (!canShowChapters) showChaptersSheet = false
+        }
         LaunchedEffect(sp.isLiveStream) {
             if (!sp.isLiveStream) osdOpenedByZap = false
         }
@@ -528,8 +543,9 @@ fun PlayerScreen(
             state.catchupDiagnostics.channelId.isNotBlank()
         val hasDialogModalOpen = feedbackOpen || canShowRecordDialog ||
             (showBroadcastPicker && sp.feedOptions.size > 1) || trackPickerMode != null ||
-            showSleepTimerModal || showTuningModal || showRecoveryOptions || showGoBackToModal || showCatchupDiagnosticsModal ||
-            showChannelDiag30sModal || showExternalWarningDialog || showEpisodeSwitcher || showStreamVariants || showChaptersSheet
+            showSleepTimerModal || showTuningModal || showRecoveryOptions || (showGoBackToModal && canShowGoBack) || showCatchupDiagnosticsModal ||
+            showChannelDiag30sModal || showExternalWarningDialog || (showEpisodeSwitcher && adjacentEpisodes.size > 1) ||
+            (showStreamVariants && canShowStreamVariants) || (showChaptersSheet && canShowChapters)
         val hasModalOpen = hasDialogModalOpen || showMiniGuide || showRecentStrip
         val tvTimelineFocusRequester = remember { FocusRequester() }
         val osdMiniGuideFocus = remember { FocusRequester() }
@@ -538,6 +554,10 @@ fun PlayerScreen(
         val osdAudioFocus = remember { FocusRequester() }
         val osdCaptionsFocus = remember { FocusRequester() }
         val osdOptionsFocus = remember { FocusRequester() }
+        val osdGoBackFocus = remember { FocusRequester() }
+        val osdEpisodesFocus = remember { FocusRequester() }
+        val osdVariantsFocus = remember { FocusRequester() }
+        val osdChaptersFocus = remember { FocusRequester() }
         val upNextPlayFocus = remember { FocusRequester() }
         // M242: Do not gate Up Next on !sp.isPaused — handleSlotStreamEnded pauses slot 0 before starting the countdown.
         val showUpNextCard = sp.upNextCountdownSec > 0 &&
@@ -1853,6 +1873,10 @@ fun PlayerScreen(
                     osdAudioFocus = osdAudioFocus,
                     osdCaptionsFocus = osdCaptionsFocus,
                     osdOptionsFocus = osdOptionsFocus,
+                    osdGoBackFocus = osdGoBackFocus,
+                    osdEpisodesFocus = osdEpisodesFocus,
+                    osdVariantsFocus = osdVariantsFocus,
+                    osdChaptersFocus = osdChaptersFocus,
                     onBumpOsdTimer = ::bumpOsdTimer,
                     onRememberFocusTarget = { flags.lastOsdFocusTarget = it },
                     onSeekTo = { targetMs ->
@@ -2124,7 +2148,7 @@ fun PlayerScreen(
                 )
             }
 
-            if (showGoBackToModal && activeChannel != null && activeChannel.hasCatchup && !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays)) {
+            if (showGoBackToModal && activeChannel != null && canShowGoBack) {
                 GoBackToCatchupDialog(
                     channelTitle = sp.title,
                     onSelectLookback = { startEpochSec, durationMinutes ->
@@ -2149,7 +2173,7 @@ fun PlayerScreen(
                 )
             }
 
-            if (showStreamVariants && sp.streamVariants.size > 1) {
+            if (showStreamVariants && canShowStreamVariants) {
                 StreamVariantsDialog(
                     variants = sp.streamVariants,
                     activeVariantId = sp.activeStreamVariantId,
@@ -2162,7 +2186,7 @@ fun PlayerScreen(
                 )
             }
 
-            if (showChaptersSheet && sp.jellyfinChapters.isNotEmpty()) {
+            if (showChaptersSheet && canShowChapters) {
                 PlayerChaptersModal(
                     chapters = sp.jellyfinChapters,
                     progressState = progressState,

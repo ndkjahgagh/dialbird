@@ -8,13 +8,28 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertContentDescriptionContains
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isFocusable
+import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
+import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.IptvVodUiState
@@ -53,6 +68,7 @@ import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.withTestDialbirdStore
 import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.vm.core.StorePlatformHost
 import com.dialbird.shared.ui.generated.resources.*
@@ -382,6 +398,150 @@ class TvGuidePagingAndFocusTest {
             Locale.setDefault(originalLocale)
         }
     }
+
+    private val tvGuideChannels = listOf("Alpha News", "Bravo News").mapIndexed { index, title ->
+        ChannelEntity(
+            channelId = "ch-${index + 1}",
+            sourceId = "src-ui",
+            streamRef = "https://example.invalid/${index + 1}.ts",
+            tvgId = "ch${index + 1}.tv",
+            tvgIdLower = "ch${index + 1}.tv",
+            title = title,
+            visibility = "visible",
+        )
+    }
+
+    private fun withTvGuide(
+        gridMode: Boolean,
+        programs: List<EpgProgramEntity>,
+        block: ComposeUiTest.(DialbirdStore) -> Unit,
+    ) = withTestDialbirdStore(
+        channels = tvGuideChannels,
+        isTvDevice = true,
+        initialSection = NavSection.TV_GUIDE,
+        startForeground = true,
+        seedDb = { db -> if (programs.isNotEmpty()) db.epgProgramDao().insertBatch(programs) },
+        configurePrefs = { prefs ->
+            prefs.edit(commit = true) {
+                putBoolean("sync_on_launch", false)
+                putBoolean("bg_sync_enabled", false)
+            }
+        },
+    ) { store, _ ->
+        store.setTvGuideGridMode(gridMode)
+        store.setAutoPreviewInGuide(false)
+        runComposeUiTest {
+            setContent {
+                val st by store.uiState.collectAsStateMultiplatform()
+                val bridge = remember { object : PlatformUiBridge {} }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalDialbirdPlatformUi provides bridge,
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                            TvGuideScreen(
+                                state = st,
+                                viewModel = store,
+                                activeTimeZone = TimeZone.getTimeZone("UTC"),
+                                isPhoneCompact = false,
+                            )
+                        }
+                    }
+                }
+            }
+            block(store)
+        }
+    }
+
+    private fun guideCell(program: String): SemanticsMatcher =
+        hasContentDescription(program, substring = true) and isFocusable()
+
+    private fun ComposeUiTest.awaitNode(matcher: SemanticsMatcher) =
+        waitUntil(timeoutMillis = 5_000) { onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty() }
+
+    @Test
+    fun movingDownRightAfterPagingTheTvGuideKeepsFocusOnTheNewRow() {
+        val slotFloor = GuideTimeGrid.localSlotFloorSec(System.currentTimeMillis() / 1000L, ZoneId.of("UTC"))
+        val programs = listOf("Alpha Marathon", "Bravo Marathon").mapIndexed { index, title ->
+            sampleProgram(title, slotFloor - 3_600L, slotFloor + 36_000L, tvgIdLower = "ch${index + 1}.tv", sourceId = "src-ui")
+        }
+        withTvGuide(gridMode = true, programs = programs) {
+            awaitNode(guideCell("Alpha Marathon"))
+            awaitNode(guideCell("Bravo Marathon"))
+            onNode(guideCell("Alpha Marathon")).requestFocus()
+            waitForIdle()
+
+            // Hold the clock so Down arrives while the paged row is still waiting to restore focus.
+            // pressKey would hold each key for 50 ms, which is longer than that wait.
+            mainClock.autoAdvance = false
+            onNode(isFocused()).performKeyInput { keyDown(Key.MediaFastForward) }
+            mainClock.advanceTimeByFrame()
+            onNode(isFocused()).performKeyInput {
+                keyDown(Key.DirectionDown)
+                keyUp(Key.DirectionDown)
+                keyUp(Key.MediaFastForward)
+            }
+            mainClock.autoAdvance = true
+            mainClock.advanceTimeBy(1_500L)
+            waitForIdle()
+            onNode(isFocused()).assertContentDescriptionContains("Bravo Marathon", substring = true)
+        }
+    }
+
+    @Test
+    fun pagingTheTvGuideMovesFocusWithinTheRowWhenTheFocusedProgrammeLeaves() {
+        val slotFloor = GuideTimeGrid.localSlotFloorSec(System.currentTimeMillis() / 1000L, ZoneId.of("UTC"))
+        val programs = (0 until 10).map { hour ->
+            sampleProgram("Alpha Hour $hour", slotFloor + hour * 3_600L, slotFloor + (hour + 1) * 3_600L, sourceId = "src-ui")
+        }
+        withTvGuide(gridMode = true, programs = programs) {
+            awaitNode(guideCell("Alpha Hour 0"))
+            onNode(guideCell("Alpha Hour 0")).requestFocus()
+            waitForIdle()
+            onNode(isFocused()).performKeyInput { pressKey(Key.MediaFastForward) }
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodes(guideCell("Alpha Hour 0")).fetchSemanticsNodes().isEmpty() &&
+                    onAllNodes(guideCell("Alpha Hour") and isFocused()).fetchSemanticsNodes().isNotEmpty()
+            }
+        }
+    }
+
+    @Test
+    fun switchingToTheTimelineAfterClosingChannelOptionsKeepsFocusOnTheViewButton() =
+        withTvGuide(gridMode = false, programs = emptyList()) { store ->
+            val optionsLabel = runBlocking { getString(Res.string.guide_channel_options) }
+            val closeLabel = runBlocking { getString(Res.string.common_close) }
+            val timelineLabel = runBlocking { getString(Res.string.guide_timeline_view) }
+            val listLabel = runBlocking { getString(Res.string.guide_list_view) }
+            val row = hasText("Alpha News") and isFocusable() and
+                SemanticsMatcher.keyIsDefined(SemanticsActions.CustomActions)
+            awaitNode(row)
+            onNode(row).requestFocus()
+            waitForIdle()
+            val openOptions = onNode(row).fetchSemanticsNode().config[SemanticsActions.CustomActions]
+                .first { it.label == optionsLabel }
+            runOnIdle { openOptions.action() }
+            waitForIdle()
+
+            val close = onNode(hasText(closeLabel) and isFocusable() and hasAnyAncestor(isDialog()))
+            close.requestFocus()
+            waitForIdle()
+            close.performKeyInput { pressKey(Key.Enter) }
+            waitUntil(timeoutMillis = 5_000) { onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() }
+            mainClock.advanceTimeBy(500L)
+            waitForIdle()
+
+            val timelinePill = onNode(hasText(timelineLabel) and isFocusable())
+            timelinePill.requestFocus()
+            waitForIdle()
+            timelinePill.performKeyInput { pressKey(Key.Enter) }
+            waitUntil(timeoutMillis = 5_000) { store.uiState.value.tvGuideGridMode }
+            awaitNode(hasText(listLabel) and isFocusable())
+            mainClock.advanceTimeBy(1_500L)
+            waitForIdle()
+            onNode(hasText(listLabel) and isFocusable()).assertIsFocused()
+        }
 
     @Test
     fun guideWindowSliceCacheInvalidatesSnapshotFlowOnEmptyAndRepeatedFetches() = runBlocking {

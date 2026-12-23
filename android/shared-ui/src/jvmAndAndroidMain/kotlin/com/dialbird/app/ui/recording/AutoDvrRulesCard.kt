@@ -335,9 +335,13 @@ internal fun AddAutoDvrRuleDialog(
     }
     var label by remember(initialRule?.id) { mutableStateOf(initialRule?.label.orEmpty()) }
     var matchQuery by remember(initialRule?.id) { mutableStateOf(initialRule?.matchQuery.orEmpty()) }
-    var selectedChannel by remember(initialRule?.id, channels) {
-        mutableStateOf(initialRule?.channelId?.let { cid -> channels.firstOrNull { it.channelId == cid } })
+    // Hold the id, not the row: a source sync can republish channels while the dialog is open.
+    var selectedChannelId by remember(initialRule?.id) { mutableStateOf(initialRule?.channelId) }
+    val selectedChannel = remember(channels, selectedChannelId) {
+        channels.firstOrNull { it.channelId == selectedChannelId }
     }
+    var pickedChannelTitle by remember(initialRule?.id) { mutableStateOf<String?>(null) }
+    val selectedChannelTitle = selectedChannel?.title ?: pickedChannelTitle
     var prePad by remember(initialRule?.id) {
         mutableIntStateOf(
             com.dialbird.app.data.config.DvrPaddingPolicy.clampPre(initialRule?.prePaddingMinutes ?: defaultPrePad),
@@ -398,9 +402,12 @@ internal fun AddAutoDvrRuleDialog(
                             return@DialbirdActionPill
                         }
                         val chosenChId = when {
-                            ruleType == AutoDvrRuleTypes.CHANNEL_SHOW -> selectedChannel?.channelId
-                                ?: initialRule?.takeIf { AutoDvrRuleTypes.normalize(it.ruleType) == ruleType }?.channelId
-                            ruleType == AutoDvrRuleTypes.RECURRING -> selectedChannel?.channelId ?: initialRule?.channelId
+                            // A channel that is no longer listed may only carry over from a rule of the same type.
+                            ruleType == AutoDvrRuleTypes.CHANNEL_SHOW -> selectedChannelId.takeIf {
+                                selectedChannelTitle != null ||
+                                    initialRule?.let { rule -> AutoDvrRuleTypes.normalize(rule.ruleType) } == ruleType
+                            }
+                            ruleType == AutoDvrRuleTypes.RECURRING -> selectedChannelId
                             initialRule != null && ruleType == AutoDvrRuleTypes.normalize(initialRule.ruleType) -> initialRule.channelId
                             else -> null
                         }
@@ -436,7 +443,8 @@ internal fun AddAutoDvrRuleDialog(
             ) {
                 items(filteredChannels, key = { it.channelId }, contentType = { "rule_picker_ch" }) { ch ->
                     DialbirdActionPill(ch.title, modifier = Modifier.fillMaxWidth()) {
-                        selectedChannel = ch
+                        selectedChannelId = ch.channelId
+                        pickedChannelTitle = ch.title
                         validationError = null
                         pickingChannel = false
                     }
@@ -501,16 +509,16 @@ internal fun AddAutoDvrRuleDialog(
                 if (ruleType == AutoDvrRuleTypes.CHANNEL_SHOW || ruleType == AutoDvrRuleTypes.RECURRING) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = selectedChannel?.let {
-                                stringResource(Res.string.recordings_auto_dvr_selected_channel, it.title)
+                            text = selectedChannelTitle?.let {
+                                stringResource(Res.string.recordings_auto_dvr_selected_channel, it)
                             } ?: stringResource(Res.string.recordings_auto_dvr_no_channel),
-                            color = if (selectedChannel != null) DialbirdAccentText else DialbirdTextMuted,
+                            color = if (selectedChannelTitle != null) DialbirdAccentText else DialbirdTextMuted,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                         DialbirdActionPill(
                             label = stringResource(Res.string.recordings_choose_channel),
-                            selected = selectedChannel == null,
+                            selected = selectedChannelTitle == null,
                             accentTint = DialbirdGold,
                             enabled = channels.isNotEmpty(),
                         ) {

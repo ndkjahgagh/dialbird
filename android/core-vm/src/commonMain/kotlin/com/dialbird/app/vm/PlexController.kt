@@ -22,6 +22,7 @@ import com.dialbird.app.plex.PlexMarker
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexPlaybackPlan
+import com.dialbird.app.plex.PlexSessionOwner
 import com.dialbird.app.plex.PlexSubtitleMatch
 import com.dialbird.app.vm.core.DomainController
 import com.dialbird.app.vm.core.PlaybackHost
@@ -504,6 +505,7 @@ class PlexController(
         durationMsProvider: () -> Long,
         pausedProvider: () -> Boolean,
         sessionIdentifier: String = PlatformCrypto.generateUuid(),
+        owner: PlexSessionOwner? = null,
     ) = timelineDelegate.startTimelineHeartbeat(
         item = item,
         part = part,
@@ -511,6 +513,7 @@ class PlexController(
         durationMsProvider = durationMsProvider,
         pausedProvider = pausedProvider,
         sessionIdentifier = sessionIdentifier,
+        owner = owner,
     )
 
     fun stopTimelineHeartbeat() = timelineDelegate.stopTimelineHeartbeat()
@@ -522,6 +525,7 @@ class PlexController(
         positionMs: Long,
         durationMs: Long,
         forceOffline: Boolean = false,
+        owner: PlexSessionOwner? = null,
     ) = timelineDelegate.reportTimelineTransition(
         item = item,
         sessionIdentifier = sessionIdentifier,
@@ -529,6 +533,7 @@ class PlexController(
         positionMs = positionMs,
         durationMs = durationMs,
         forceOffline = forceOffline,
+        owner = owner,
     )
 
     @Throws(Exception::class)

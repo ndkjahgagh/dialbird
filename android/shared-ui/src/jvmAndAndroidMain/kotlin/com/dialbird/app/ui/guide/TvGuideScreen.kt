@@ -827,6 +827,7 @@ fun TvGuideScreen(
                                 // The Now and Date actions enter or leave the start of this row.
                                 // Re-anchor on the next measure so the focused mode label stays visible.
                                 if (state.isTvDevice) filterBarState.requestScrollToItem(0)
+                                modalRestoreTarget = null
                                 viewModel.setTvGuideGridMode(!state.tvGuideGridMode)
                             },
                         )
@@ -1241,7 +1242,6 @@ fun TvGuideScreen(
                                 onLongClick = {
                                     detailReturnFocus = null
                                     hasOpenedChannelOptions = true
-                                    modalRestoreTarget = GuideFocusRestoreTarget(ch.channelId, originType = GuideFocusOriginType.CHANNEL)
                                     contextChannel = ch
                                 },
                                 onClick = {

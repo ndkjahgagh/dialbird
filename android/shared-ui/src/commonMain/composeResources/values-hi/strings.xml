@@ -2171,6 +2171,7 @@
     <string name="sports_standings_col_team">टीम</string>
     <string name="sports_standings_col_wl">जीत-हार</string>
     <string name="sports_standings_col_pct">प्रतिशत</string>
+    <string name="sports_standings_col_pts">अंक</string>
     <string name="sports_standings_col_gb">पीछे</string>
     <string name="player_stats_engine_line">इंजन: %1$s</string>
     <string name="player_stats_plex_route_line">Plex: %1$s · रूट: %2$s</string>

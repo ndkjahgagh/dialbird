@@ -612,10 +612,7 @@ fun ParentRestrictions(state: MainUiState, store: DialbirdStore, onClose: () -> 
                 }
             } else {
                 items(channels, key = { it.channelId }, contentType = { "parent_ch" }) { ch ->
-                    val key = ch.canonicalKey.takeIf { it.isNotEmpty() }?.let { "feed:$it" } ?: ch.channelId
-                    val siblingIds = ch.canonicalKey.takeIf { it.isNotEmpty() }?.let { siblingIdsByCanonicalKey[it] }
-                    val locked = key in rules.channels || ch.channelId in rules.channels ||
-                        (siblingIds != null && siblingIds.any { it in rules.channels })
+                    val locked = rules.isChannelLocked(ch, siblingIdsByCanonicalKey)
                     DialbirdActionPill(
                         stringResource(if (locked) Res.string.parental_locked_item else Res.string.parental_allowed_item, ch.title),
                         selected = locked,
@@ -624,17 +621,7 @@ fun ParentRestrictions(state: MainUiState, store: DialbirdStore, onClose: () -> 
                         role = Role.Checkbox,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        val nextChannels = if (locked) {
-                            val keysToRemove = buildSet {
-                                add(key)
-                                add(ch.channelId)
-                                if (siblingIds != null) addAll(siblingIds)
-                            }
-                            rules.channels - keysToRemove
-                        } else {
-                            rules.channels + setOf(key, ch.channelId)
-                        }
-                        store.changeParentRules(rules.copy(channels = nextChannels))
+                        store.changeParentRules(rules.toggleChannelLock(ch, siblingIdsByCanonicalKey))
                     }
                 }
             }

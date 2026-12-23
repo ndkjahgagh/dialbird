@@ -130,6 +130,15 @@ internal class SinglePlaybackCoordinator(
     var plexEndRetryUsed: Boolean = false
     var interruptedPosition: Pair<Long, Long>? = null
     var handledVodEnd: Pair<Long, Long>? = null
+
+    /** The non-live item in slot 0 played to its end and its watch progress was cleared. */
+    internal var nonLiveFinished: Boolean = false
+
+    /** Title position chosen after the end, for engines that unload the file at EOF and cannot seek in it. */
+    internal var soughtAfterEndMs: Long? = null
+
+    /** Slot 0 still holds what played before the current target, so its position is not the target's. */
+    internal var slot0AwaitingOpen: Boolean = false
     // M32/M46: Remember intended / last-good non-live title position per target seq across error stops & retries.
     @Volatile internal var rememberedNonLivePosition: Pair<Long, Long>? = null
     // M157: Bounded background live audio reload counter (reset on first video frame / foreground / target change).
@@ -167,6 +176,7 @@ internal class SinglePlaybackCoordinator(
     val singleSessionTriedChannelIds = mutableSetOf<String>()
     var singlePlayerBackupDnsIndex: Int = 0
     var pendingZapChannelId: String? = null
+    private var zapPreviewShown: Boolean = false
     var previousPlayedChannelId: String? = null
     @Volatile internal var lastZapOrOpenElapsedMs: Long = -1L
     @Volatile private var lastZapPressElapsedMs: Long = -1L
@@ -251,6 +261,7 @@ internal class SinglePlaybackCoordinator(
         slot0ActiveCatchupSourceId = (target as? ActivePlaybackTarget.CatchupProgram)?.channel?.sourceId.orEmpty()
         slot0TriedCatchupFormats.clear()
         slot0CatchupFormatDiscovered = false
+        slot0AwaitingOpen = true
         slot0ActiveSourceId = when (target) {
             is ActivePlaybackTarget.LiveChannel -> target.channel.sourceId
             is ActivePlaybackTarget.CatchupProgram -> target.channel.sourceId
@@ -331,6 +342,17 @@ internal class SinglePlaybackCoordinator(
         store.jobs.cancel(HostLifecycleCoordinator.JOB_OPEN_SLOT0)
     }
 
+    /** Ends what played before a target whose request cannot be resolved. A retry of the same item is kept. */
+    internal fun stopStaleSlot0(expectedChannelId: String, isLive: Boolean) {
+        cancelPendingSlot0Open()
+        val slot = store.slotState0Internal() ?: return
+        if (!store.playbackEngine.hasSlot(0)) return
+        // Two catch-up programmes share a channel id, so matching ids alone do not prove it is the same archive item.
+        if ((!isLive && slot0AwaitingOpen) || slot.channelId != expectedChannelId || slot.isLive != isLive) {
+            store.slot0HandleInternal().stop(clearItems = true)
+        }
+    }
+
     fun openSlot0(
         request: ResolvedPlaybackRequest,
         config: SlotPlaybackConfig,
@@ -345,6 +367,9 @@ internal class SinglePlaybackCoordinator(
             handle.open(request, config)
             ensureActive()
             if (openSlot0Gen.get() != gen) return@launchKeyed
+            slot0AwaitingOpen = false
+            nonLiveFinished = false
+            soughtAfterEndMs = null
             val liveSlot = store.slotState0Internal()
             if (liveSlot != null && liveSlot.channelId.isNotEmpty() && liveSlot.channelId != config.channelId) {
                 return@launchKeyed
@@ -1104,17 +1129,19 @@ internal class SinglePlaybackCoordinator(
         if (isTarget(store.castBridge.pendingCastTarget)) store.castBridge.pendingCastTarget = null
         if (isTarget(store.castBridge.activeCastTarget)) store.castBridge.stopCastPlaybackIfMatches(isTarget)
         if (isTarget(store.activeTarget)) store.closeSinglePlayer(resumeGuidePreview = false)
+        store.multiView.blockTilesForBroadcast(channelId)
     }
 
     internal fun checkActiveBroadcastRatings() {
         val state = store.uiStateHolder.value
         if (!state.effectiveParentRules.restricted) return
+        val tiles = if (state.activeSection == NavSection.MULTI_VIEW) state.multiView.tileChannels else emptyList()
         val channels = listOfNotNull(
             (store.activeTarget as? ActivePlaybackTarget.LiveChannel)?.channel,
             (store.castBridge.activeCastTarget as? ActivePlaybackTarget.LiveChannel)?.channel,
             (store.castBridge.pendingCastTarget as? ActivePlaybackTarget.LiveChannel)?.channel,
             state.guidePreviewChannelId?.let { store.catalogProjection.enabledChannelsById[it] },
-        ).distinctBy { it.channelId }
+        ).plus(tiles).distinctBy { it.channelId }
         if (channels.isEmpty()) return
         store.jobs.launchKeyed(store.parentScope, "activeLiveRatings", store.mainImmediate) {
             for (channel in channels) {
@@ -1238,6 +1265,9 @@ internal class SinglePlaybackCoordinator(
         store.jobs.cancel(ParentalSessionCoordinator.JOB_GUIDE_PREVIEW)
         cancelPendingSlot0Open()
         persistActiveNonLiveProgress(includeJellyfin = false)
+        nonLiveFinished = false
+        soughtAfterEndMs = null
+        zapPreviewShown = false
         activePlaybackOwnerProfileId = null
         mediaPipelines.stopActiveJellyfinSessionIfNeeded()
         store.jellyfin.cancelPendingJellyfinPlaybackPlan()
@@ -1304,6 +1334,7 @@ internal class SinglePlaybackCoordinator(
                 snapshot.effectiveParentRules != checkSnapshot.effectiveParentRules ||
                 checkSnapshot.isProfileSelectionRequired
             ) {
+                restoreActiveLiveOverlay()
                 return@launchKeyed
             }
             var allowed = false
@@ -1316,6 +1347,7 @@ internal class SinglePlaybackCoordinator(
                     checkSnapshot.effectiveParentRules != current.effectiveParentRules ||
                     current.isProfileSelectionRequired
                 ) {
+                    restoreActiveLiveOverlay()
                     return@launchKeyed
                 }
                 if (checkSnapshot.catalogRevision == current.catalogRevision &&
@@ -1325,9 +1357,53 @@ internal class SinglePlaybackCoordinator(
                     break
                 }
                 checkSnapshot = current
-                if (++attempts >= 5) return@launchKeyed
+                if (++attempts >= 5) {
+                    restoreActiveLiveOverlay()
+                    return@launchKeyed
+                }
             }
-            if (allowed) open() else store.selectSection(NavSection.SETTINGS)
+            if (allowed) open() else refuseLiveTune()
+        }
+    }
+
+    private fun refuseLiveTune() {
+        restoreActiveLiveOverlay()
+        store.selectSection(NavSection.SETTINGS)
+    }
+
+    /**
+     * A fast zap shows the next channel before it is tuned. When that channel does not open, show the channel
+     * that is still playing again. A newer zap keeps its own preview.
+     */
+    private fun restoreActiveLiveOverlay() {
+        if (!zapPreviewShown || pendingZapChannelId != null) return
+        zapPreviewShown = false
+        val st = store.uiStateHolder.value
+        val activeId = st.singlePlayer.activeChannelId ?: return
+        val channel = lookupEnabledChannelById(activeId)
+            ?: (store.activeTarget as? ActivePlaybackTarget.LiveChannel)?.channel?.takeIf { it.channelId == activeId }
+            ?: return
+        val nowSec = store.storePlatform.currentTimeMs() / 1000L
+        val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(st.epgByChannelId[activeId].orEmpty(), nowSec)
+        val restoredTitle = store.catalogProjection.resolveDisplayChannelTitle(channel, st)
+        val stillBuffering = store.slotState0Internal()?.status == SlotPlaybackStatus.BUFFERING
+        store.uiStateHolder.update { cur ->
+            if (!cur.singlePlayer.isSinglePlayerOpen || !cur.singlePlayer.isLiveStream || cur.singlePlayer.activeChannelId != activeId) {
+                return@update cur
+            }
+            cur.copy(
+                singlePlayer = cur.singlePlayer.copy(
+                    title = restoredTitle,
+                    subtitle = nowProg?.title.orEmpty(),
+                    currentProgramTitle = nowProg?.title.orEmpty(),
+                    currentProgramStartSec = nowProg?.startEpochSec ?: 0L,
+                    currentProgramEndSec = nowProg?.endEpochSec ?: 0L,
+                    nextProgramTitle = nextProg?.title.orEmpty(),
+                    isBuffering = stillBuffering,
+                    errorMessage = null,
+                    errorCode = PlaybackErrorCode.NONE,
+                ),
+            )
         }
     }
 
@@ -1344,11 +1420,12 @@ internal class SinglePlaybackCoordinator(
         // D-17: nothing (reminder auto-tune, host tune, restore) may start playback behind the mandatory picker.
         if (store.uiStateHolder.value.isProfileSelectionRequired) return
         if (store.uiStateHolder.value.sources.none { it.enabled && it.id == channel.sourceId }) {
+            restoreActiveLiveOverlay()
             return store.showToast(store.str(VmStringKey.ERR_SOURCE_DISABLED))
         }
         val rawChannel = store.catalogProjection.enabledChannelsById[channel.channelId] ?: store.resolveAuthoritativeChannel(channel)
         if (!store.parentalSession.allowsChannelWithPrefs(rawChannel) || !store.parentalSession.allowsChannelWithPrefs(channel)) {
-            return store.selectSection(NavSection.SETTINGS)
+            return refuseLiveTune()
         }
 
         val stSnapshot = store.uiStateHolder.value
@@ -1400,7 +1477,7 @@ internal class SinglePlaybackCoordinator(
         val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(currentProgs, nowSec)
         val effRulesForOpen = store.uiStateHolder.value.effectiveParentRules
         if (nowProg != null && !com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(nowProg.contentRating, effRulesForOpen)) {
-            return store.selectSection(NavSection.SETTINGS)
+            return refuseLiveTune()
         }
         if (tryRouteToCast(liveTarget, PlaybackConstants.TIME_UNSET)) return
         val displayTitle = store.catalogProjection.resolveDisplayChannelTitle(rawChannel, store.uiStateHolder.value)
@@ -2224,6 +2301,7 @@ internal class SinglePlaybackCoordinator(
             else -> baseReq
         }
         if (req == null) {
+            stopStaleSlot0(channel.channelId, isLive = true)
             store.uiStateHolder.update {
                 it.copy(
                     singlePlayer = it.singlePlayer.copy(
@@ -2304,6 +2382,7 @@ internal class SinglePlaybackCoordinator(
             xtreamTimeshiftFormatOverride = xtreamTimeshiftFormatOverride,
         )
         if (req == null) {
+            stopStaleSlot0(channel.channelId, isLive = false)
             store.uiStateHolder.update {
                 it.copy(
                     singlePlayer = it.singlePlayer.copy(
@@ -2369,6 +2448,7 @@ internal class SinglePlaybackCoordinator(
         val wantPlay = resumePlayback ?: prevState?.takeIf { it.hasMediaItem }?.playWhenReady ?: true
         val req = replayRequestAtDnsIndex(replay, backupDnsIndex, preparingSinglePlayer = true)
         if (req == null) {
+            stopStaleSlot0(replay.replayId, isLive = false)
             val msg = store.str(VmStringKey.ERR_ARCHIVE_UNAVAILABLE)
             store.uiStateHolder.update {
                 it.copy(
@@ -2420,28 +2500,7 @@ internal class SinglePlaybackCoordinator(
                 lastZapPressElapsedMs = store.storePlatform.elapsedRealtimeMs()
                 lastZapOrOpenElapsedMs = lastZapPressElapsedMs
                 pendingZapChannelId = null
-                val nowSec = store.storePlatform.currentTimeMs() / 1000L
-                val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(st.epgByChannelId[target.channelId].orEmpty(), nowSec)
-                val restoredTitle = store.catalogProjection.resolveDisplayChannelTitle(target, st)
-                val stillBuffering = store.slotState0Internal()?.status == SlotPlaybackStatus.BUFFERING
-                store.uiStateHolder.update { cur ->
-                    if (!cur.singlePlayer.isSinglePlayerOpen || !cur.singlePlayer.isLiveStream || cur.singlePlayer.activeChannelId != target.channelId) {
-                        return@update cur
-                    }
-                    cur.copy(
-                        singlePlayer = cur.singlePlayer.copy(
-                            title = restoredTitle,
-                            subtitle = nowProg?.title.orEmpty(),
-                            currentProgramTitle = nowProg?.title.orEmpty(),
-                            currentProgramStartSec = nowProg?.startEpochSec ?: 0L,
-                            currentProgramEndSec = nowProg?.endEpochSec ?: 0L,
-                            nextProgramTitle = nextProg?.title.orEmpty(),
-                            isBuffering = stillBuffering,
-                            errorMessage = null,
-                            errorCode = PlaybackErrorCode.NONE,
-                        ),
-                    )
-                }
+                restoreActiveLiveOverlay()
             }
             return
         }
@@ -2457,6 +2516,7 @@ internal class SinglePlaybackCoordinator(
             return
         }
         pendingZapChannelId = target.channelId
+        zapPreviewShown = true
         val nowSec = store.storePlatform.currentTimeMs() / 1000L
         val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(st.epgByChannelId[target.channelId].orEmpty(), nowSec)
         val previewTitle = store.catalogProjection.resolveDisplayChannelTitle(target, st)
@@ -2588,6 +2648,10 @@ internal class SinglePlaybackCoordinator(
         store.jellyfin.jellyfinBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
         store.plexController.plexBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
         persistActiveNonLiveProgress(includeJellyfin = isCasting)
+        nonLiveFinished = false
+        soughtAfterEndMs = null
+        slot0AwaitingOpen = false
+        zapPreviewShown = false
         activePlaybackOwnerProfileId = null
         store.jellyfin.cancelPendingJellyfinPlaybackPlan()
         store.plexController.cancelPendingPlaybackPlan()
@@ -2742,7 +2806,10 @@ internal class SinglePlaybackCoordinator(
             if (!state.singlePlayer.isLiveStream && !usesExternalHeartbeat) startWatchProgressTracker()
             return
         }
-        if (!hasLease ||
+        // The chosen position is opened anew, so the lease of the ended stream does not matter.
+        val reopensAfterEnd = !state.singlePlayer.isLiveStream && soughtAfterEndMs != null &&
+            state0.status == SlotPlaybackStatus.ENDED
+        if ((!hasLease && !reopensAfterEnd) ||
             state0.status == SlotPlaybackStatus.ERROR ||
             state0.status == SlotPlaybackStatus.IDLE ||
             !state0.hasMediaItem ||
@@ -2752,6 +2819,8 @@ internal class SinglePlaybackCoordinator(
             return
         }
         if (state0.playWhenReady) return
+        val soughtMs = soughtAfterEndMs
+        soughtAfterEndMs = null
         if (state.singlePlayer.isLiveStream) {
             if (state.liveTimeshiftSec <= 0) {
                 if (!slot0.jumpToLiveEdge()) {
@@ -2765,7 +2834,7 @@ internal class SinglePlaybackCoordinator(
             val interruptedMs = interruptedPosition?.takeIf { it.first == singlePlayerTargetSeq }?.second?.takeIf { it > 0L }
             handledVodEnd = null
             interruptedPosition = null
-            val restartPosMs = interruptedMs ?: 0L
+            val restartPosMs = soughtMs ?: interruptedMs ?: 0L
             val prefExt = state0.preferExtensionAudio || state.singlePlayer.videoDecoderOverride == VideoDecoderMode.SOFTWARE
             when (val active = store.activeTarget) {
                 is ActivePlaybackTarget.PlexItemTarget -> {
@@ -2883,6 +2952,17 @@ internal class SinglePlaybackCoordinator(
     fun playerTitlePosition(local: Long): Long = activePlexSpan()?.titleTime(local) ?: local
     fun playerTitleDuration(local: Long): Long = activePlexSpan()?.totalMs ?: local
 
+    /** Rewinding a finished item makes it unfinished: its next end must be handled and its progress saved again. */
+    private fun noteSeekAfterEnd(state0: PlayerSlotState, slot0: PlayerSlotHandle, titlePositionMs: Long) {
+        if (state0.status != SlotPlaybackStatus.ENDED) return
+        val endMs = slot0.currentPositionMs()?.let(::playerTitlePosition)
+        if (soughtAfterEndMs == null && endMs != null && titlePositionMs >= endMs) return
+        handledVodEnd = null
+        nonLiveFinished = false
+        soughtAfterEndMs = titlePositionMs
+        recordNonLivePosition(titlePositionMs)
+    }
+
     fun seekToSinglePlayer(positionMs: Long) = seekToSinglePlayerInternal(positionMs, requireSeekable = true)
 
     internal fun seekToSinglePlayerInternal(positionMs: Long, requireSeekable: Boolean) {
@@ -2916,6 +2996,7 @@ internal class SinglePlaybackCoordinator(
                 mediaPipelines.reopenPlexAt(plex, titleTime, resume = false)
             } else if (!requireSeekable || state0.isSeekable) {
                 val local = span.localTime(titleTime)
+                noteSeekAfterEnd(state0, slot0, titleTime)
                 slot0.seekTo(local)
                 mediaPipelines.reportPlexTimelineTransition(plex, if (st.singlePlayer.isPaused) "paused" else "playing", local)
             }
@@ -2923,6 +3004,7 @@ internal class SinglePlaybackCoordinator(
         }
         val target = if (duration > 0L) positionMs.coerceIn(0L, duration) else positionMs.coerceAtLeast(0L)
         if (!requireSeekable || state0.isSeekable) {
+            noteSeekAfterEnd(state0, slot0, target)
             slot0.seekTo(target)
             val plexTarget = store.activeTarget as? ActivePlaybackTarget.PlexItemTarget
             if (plexTarget != null) {
@@ -2962,13 +3044,16 @@ internal class SinglePlaybackCoordinator(
         }
         // M83: Rewinding/seeking during an active Up Next countdown cancels auto-advance.
         cancelUpNextCountdown()
+        // An engine that unloads at EOF stays at the end, so repeated rewinds continue from the last chosen position.
+        val soughtMs = soughtAfterEndMs.takeIf { state0.status == SlotPlaybackStatus.ENDED }
         if (activePlexSpan() != null) {
-            seekToSinglePlayer(playerTitlePosition(slot0.currentPositionMs() ?: 0L) + deltaMs)
+            seekToSinglePlayer((soughtMs ?: playerTitlePosition(slot0.currentPositionMs() ?: 0L)) + deltaMs)
             return
         }
         val dur = slot0.durationMs()?.takeIf { it > 0L } ?: Long.MAX_VALUE
-        val target = ((slot0.currentPositionMs() ?: 0L) + deltaMs).coerceIn(0L, dur)
+        val target = ((soughtMs ?: slot0.currentPositionMs() ?: 0L) + deltaMs).coerceIn(0L, dur)
         if (state0.isSeekable) {
+            noteSeekAfterEnd(state0, slot0, target)
             slot0.seekTo(target)
             val plexTarget = store.activeTarget as? ActivePlaybackTarget.PlexItemTarget
             if (plexTarget != null) {

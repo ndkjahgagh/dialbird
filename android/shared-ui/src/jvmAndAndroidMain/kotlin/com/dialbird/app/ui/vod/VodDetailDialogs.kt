@@ -308,7 +308,16 @@ internal fun IptvVodDetailDialog(
     val item = detail.item
     val isMovie = item.kind == VodKind.MOVIE
     val sortedSeasons = remember(detail.seasons) { detail.seasons.keys.sorted() }
-    var selectedSeason by remember(sortedSeasons) { mutableStateOf(sortedSeasons.firstOrNull() ?: 1) }
+    // Chosen once per loaded season list, so a progress update never overrides a manual selection.
+    var selectedSeason by remember(item.id, sortedSeasons) {
+        val lastWatchedSeason = detail.seasons.entries
+            .mapNotNull { (season, episodes) ->
+                episodes.mapNotNull { findIptvVodProgress(progressByKey, it.id)?.updatedAtEpochMs }.maxOrNull()?.let { season to it }
+            }
+            .maxByOrNull { it.second }
+            ?.first
+        mutableStateOf(lastWatchedSeason ?: sortedSeasons.firstOrNull() ?: 1)
+    }
     val allFlat = remember(detail.seasons) { detail.seasons.entries.sortedBy { it.key }.flatMap { it.value }.distinctBy { it.id } }
     val nextByEpisodeId = remember(allFlat) {
         buildMap(allFlat.size) {

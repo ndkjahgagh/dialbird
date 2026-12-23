@@ -239,19 +239,20 @@ class IptvVodController(
                 val curSt = ui.value
                 val cats = rawCats.distinctBy { it.id }
                     .filter { allowsVodCategory(it.name, curSt) }
-                val firstCat = cats.firstOrNull()
+                // Source and kind changes clear the selection, so only a refresh keeps it.
+                val category = cats.firstOrNull { it.id == curSt.iptvVod.selectedCategoryId } ?: cats.firstOrNull()
                 ui.update { cur ->
                     cur.copy(
                         iptvVod = cur.iptvVod.copy(
                             categories = cats,
-                            selectedCategoryId = firstCat?.id,
+                            selectedCategoryId = category?.id,
                             isLoadingCategories = false,
                             errorMessage = null,
                         ),
                     )
                 }
-                if (firstCat != null) {
-                    selectIptvVodCategory(firstCat.id, firstCat.name)
+                if (category != null) {
+                    selectIptvVodCategory(category.id, category.name)
                 }
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err

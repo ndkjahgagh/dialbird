@@ -59,6 +59,11 @@ internal class UserSyncDrafts(config: UserSyncConfig) {
     val passphrase = mutableStateOf("")
 }
 
+/** Unsaved input survives a completed sync, which republishes the same settings with a new timestamp. */
+@Composable
+internal fun rememberUserSyncDrafts(config: UserSyncConfig, owner: String? = null): UserSyncDrafts =
+    remember(owner, config.copy(lastSyncEpochMs = 0L)) { UserSyncDrafts(config) }
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun UserSyncSettingsCard(
@@ -79,7 +84,7 @@ internal fun UserSyncSettingsCard(
     onDismissProfileSync: (Long) -> Unit,
     onClearSync: () -> Unit,
     scope: kotlinx.coroutines.CoroutineScope = rememberCoroutineScope(),
-    drafts: UserSyncDrafts = remember(syncConfig) { UserSyncDrafts(syncConfig) },
+    drafts: UserSyncDrafts = rememberUserSyncDrafts(syncConfig),
 ) {
     val isTv = LocalIsTvDevice.current
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl

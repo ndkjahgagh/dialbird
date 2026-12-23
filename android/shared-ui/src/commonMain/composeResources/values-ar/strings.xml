@@ -2283,6 +2283,7 @@
     <string name="sports_standings_col_team">الفريق</string>
     <string name="sports_standings_col_wl">ف-خ</string>
     <string name="sports_standings_col_pct">النسبة</string>
+    <string name="sports_standings_col_pts">نقاط</string>
     <string name="sports_standings_col_gb">الفارق</string>
     <string name="player_stats_engine_line">المحرك: %1$s</string>
     <string name="player_stats_plex_route_line">Plex: %1$s · المسار: %2$s</string>

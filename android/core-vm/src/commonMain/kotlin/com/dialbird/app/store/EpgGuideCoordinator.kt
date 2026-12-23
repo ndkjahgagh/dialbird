@@ -105,7 +105,7 @@ internal class EpgGuideCoordinator(
             profileId = currentState.activeProfile.id,
             parentRules = currentState.effectiveParentRules,
             sourcesSig = preSourcesSig,
-            channelPrefs = currentState.channelPrefs,
+            channelPrefs = guidePrefs(currentState.channelPrefs),
             profile = currentState.activeProfile,
         )
         // Never leave cards from a previous profile or guide mapping on screen
@@ -140,7 +140,7 @@ internal class EpgGuideCoordinator(
         store.jobs.launchKeyed(store.parentScope, ParentalSessionCoordinator.JOB_EPG_RELOAD, store.ioDispatcher) {
             val state = store.uiStateHolder.value
             if (state.activeProfile != currentRebuildKey.profile || state.effectiveParentRules != currentRebuildKey.parentRules ||
-                state.channelPrefs != currentRebuildKey.channelPrefs || state.catalogRevision != currentRebuildKey.catalogRev
+                guidePrefs(state.channelPrefs) != currentRebuildKey.channelPrefs || state.catalogRevision != currentRebuildKey.catalogRev
             ) return@launchKeyed
             val effParent = state.effectiveParentRules
             val enabledSources = state.sources.filter { it.enabled }
@@ -272,8 +272,11 @@ internal class EpgGuideCoordinator(
                 }
             }
 
-            suspend fun publishSummarySnapshot(snapshot: Map<String, List<EpgProgramEntity>>, nowSec: Long) {
-                val prior = store.uiStateHolder.value.epgByChannelId
+            fun mergeSummaries(
+                prior: Map<String, List<EpgProgramEntity>>,
+                snapshot: Map<String, List<EpgProgramEntity>>,
+                nowSec: Long,
+            ): Map<String, List<EpgProgramEntity>> {
                 val enabledById = store.catalogProjection.enabledChannelsById
                 val summaries = HashMap<String, List<EpgProgramEntity>>(snapshot.size + 16)
                 for ((id, programs) in prior) {
@@ -291,17 +294,36 @@ internal class EpgGuideCoordinator(
                         }
                     }
                 }
-                val filteredSummaries = if (summaries == prior) prior else summaries
-                withContext(store.mainImmediate) {
-                    val latest = store.uiStateHolder.value
-                    if (epgIndexGen.get() != expectedEpgGen || !latest.isHostWindowVisible ||
-                        latest.activeProfile.id != state.activeProfile.id || latest.effectiveParentRules != effParent ||
-                        latest.epgByChannelId !== prior
-                    ) return@withContext
+                return if (summaries == prior) prior else summaries
+            }
+
+            /** Null means another writer replaced the map after [prior] was read, so merge again. */
+            suspend fun tryPublishSummaries(
+                snapshot: Map<String, List<EpgProgramEntity>>,
+                nowSec: Long,
+                mergeUnderLock: Boolean,
+            ): Boolean? {
+                val prior = store.uiStateHolder.value.epgByChannelId
+                val merged = mergeSummaries(prior, snapshot, nowSec)
+                val enabledById = store.catalogProjection.enabledChannelsById
+                return withContext(store.mainImmediate) {
+                    var outcome: Boolean? = false
                     store.uiStateHolder.update { cur ->
-                        if (cur.epgByChannelId !== prior || cur.effectiveParentRules != effParent ||
-                            cur.activeProfile.id != state.activeProfile.id
-                        ) return@update cur
+                        if (epgIndexGen.get() != expectedEpgGen || !cur.isHostWindowVisible ||
+                            cur.activeProfile.id != state.activeProfile.id || cur.effectiveParentRules != effParent
+                        ) {
+                            outcome = false
+                            return@update cur
+                        }
+                        val filteredSummaries = when {
+                            cur.epgByChannelId === prior -> merged
+                            mergeUnderLock -> mergeSummaries(cur.epgByChannelId, snapshot, nowSec)
+                            else -> {
+                                outcome = null
+                                return@update cur
+                            }
+                        }
+                        outcome = true
                         val updatedSp = if (cur.singlePlayer.isSinglePlayerOpen && cur.singlePlayer.isLiveStream) {
                             val chId = cur.singlePlayer.activeChannelId
                             val ch = enabledById[chId]
@@ -322,6 +344,7 @@ internal class EpgGuideCoordinator(
                         }
                         cur.copy(epgByChannelId = filteredSummaries, epgSummaryEpochSec = nowSec, singlePlayer = updatedSp)
                     }
+                    if (outcome != true) return@withContext outcome
                     if (effParent.restricted) store.singlePlayback.checkActiveBroadcastRatings()
                     // Rule edits have their own observer. A guide boundary alone must not
                     // schedule another seven-day scan every few seconds.
@@ -330,7 +353,23 @@ internal class EpgGuideCoordinator(
                         lastFollowRevision = revision
                         store.uxPersonalization.evaluateFollowedProgrammesAsync()
                     }
+                    outcome
                 }
+            }
+
+            suspend fun publishSummarySnapshot(snapshot: Map<String, List<EpgProgramEntity>>, nowSec: Long): Boolean {
+                for (attempt in 1..SUMMARY_PUBLISH_ATTEMPTS) {
+                    // Merging off-main avoids jank. The last attempt merges under the update lock,
+                    // where a concurrent short-guide write cannot make it lose again.
+                    val outcome = tryPublishSummaries(snapshot, nowSec, mergeUnderLock = attempt == SUMMARY_PUBLISH_ATTEMPTS)
+                    if (outcome != null) return outcome
+                }
+                return false
+            }
+
+            fun recordRebuildResult(published: Boolean) {
+                lastCompletedRebuildKey = if (published) currentRebuildKey.copy(epgRev = revision) else null
+                lastCompletedRebuildAtMs = store.storePlatform.currentTimeMs()
             }
 
             fun snapshotCachedSummaries(): Map<String, List<EpgProgramEntity>> = synchronized(summaryCacheLock) {
@@ -432,17 +471,11 @@ internal class EpgGuideCoordinator(
                             }
                         }
                     }
-                    publishSummarySnapshot(snapshotCachedSummaries(), now)
-                    publishedInitialForRebuild = true
-                    lastCompletedRebuildKey = currentRebuildKey.copy(epgRev = revision)
-                    lastCompletedRebuildAtMs = store.storePlatform.currentTimeMs()
+                    publishedInitialForRebuild = publishSummarySnapshot(snapshotCachedSummaries(), now)
+                    recordRebuildResult(publishedInitialForRebuild)
                 } else if (!publishedInitialForRebuild) {
-                    if (!isFreshForegroundReturn) {
-                        publishSummarySnapshot(snapshotCachedSummaries(), now)
-                    }
-                    publishedInitialForRebuild = true
-                    lastCompletedRebuildKey = currentRebuildKey.copy(epgRev = revision)
-                    lastCompletedRebuildAtMs = store.storePlatform.currentTimeMs()
+                    publishedInitialForRebuild = isFreshForegroundReturn || publishSummarySnapshot(snapshotCachedSummaries(), now)
+                    recordRebuildResult(publishedInitialForRebuild)
                 }
                 var sportsWaitMs: Long? = null
                 if (now >= nextEventRefresh) {
@@ -580,7 +613,7 @@ internal class EpgGuideCoordinator(
                                 store.uiStateHolder.value.effectiveParentRules == effParent
                             ) {
                                 store.uiStateHolder.update {
-                                    if (it.activeProfile == state.activeProfile && it.channelPrefs == state.channelPrefs &&
+                                    if (it.activeProfile == state.activeProfile &&
                                         it.effectiveParentRules == effParent && it.catalogRevision == state.catalogRevision
                                     ) it.copy(providerEvents = listings) else it
                                 }
@@ -613,6 +646,27 @@ internal class EpgGuideCoordinator(
                 }
             }
         }
+    }
+
+    /**
+     * Only the fields that change guide mapping or channel visibility. Decoder, engine, audio and
+     * backup edits do not start a rebuild, so they must not make a running one look outdated.
+     */
+    private fun guidePrefs(prefs: Map<String, ChannelPrefEntity>): Map<String, ChannelPrefEntity> {
+        val out = HashMap<String, ChannelPrefEntity>()
+        for ((id, pref) in prefs) {
+            val guideOnly = ChannelPrefEntity(
+                channelId = pref.channelId,
+                hidden = pref.hidden,
+                customEpgTvgId = pref.customEpgTvgId,
+                epgOffsetMinutes = pref.epgOffsetMinutes,
+                customSortOrder = pref.customSortOrder,
+                customTitle = pref.customTitle,
+                customGroup = pref.customGroup,
+            )
+            if (!guideOnly.isDefault()) out[id] = guideOnly
+        }
+        return out
     }
 
     private fun replayDays(channel: ChannelEntity, cap: Int = 14): Int = when {
@@ -1477,6 +1531,7 @@ internal class EpgGuideCoordinator(
         private const val MIN_EPG_REFRESH_POLL_MS = 5_000L
         private const val MIN_BOUNDARY_STEP_SEC = 5L
         private const val SUMMARY_CHUNK_SIZE = 256
+        private const val SUMMARY_PUBLISH_ATTEMPTS = 3
         internal const val FAST_SUMMARY_HORIZON_SEC = 3L * 3600L
         internal const val SPORTS_SWEEP_GRACE_MS = 6_000L
         private const val ZAP_PAUSE_POLL_MS = 150L

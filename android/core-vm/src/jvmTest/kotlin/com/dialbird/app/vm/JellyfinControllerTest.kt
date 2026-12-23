@@ -917,4 +917,135 @@ class JellyfinControllerTest {
         assertNull(e.c.client)
         assertTrue(requests.any { it.first.endsWith("/Sessions/Playing/Stopped") })
     }
+
+    // ---- home feed and search run side by side ----
+
+    private fun json(req: okhttp3.Request, body: String, code: Int = 200): Response =
+        Response.Builder().request(req).protocol(Protocol.HTTP_1_1).message("fixture")
+            .code(code).body(body.toResponseBody(null)).build()
+
+    private fun libraryResponse(req: okhttp3.Request): Response = json(
+        req,
+        when {
+            req.url.encodedPath.endsWith("/Views") -> """{"Items":[{"Id":"v1","Name":"Movies","CollectionType":"movies"}]}"""
+            req.url.encodedPath.endsWith("/Items") -> """{"TotalRecordCount":1,"Items":[{"Id":"hit","Name":"Film","Type":"Movie"}]}"""
+            else -> """{"TotalRecordCount":0,"Items":[]}"""
+        },
+    )
+
+    @Test fun homeRefreshDuringSearchDebounceKeepsBothResults() = runTest(dispatcher) {
+        val e = mockEnv(initial = configuredUi()) { req, _ -> libraryResponse(req) }
+        e.c.loadJellyfinHome()
+        runCurrent()
+        e.c.updateJellyfinSearchQuery("Film")
+        e.c.loadJellyfinHome(forceRefresh = true)
+        advanceTimeBy(300)
+        awaitCondition { e.ui.value.jellyfin.let { it.views.isNotEmpty() && it.browseItems.isNotEmpty() && !it.isLoadingHome } }
+        val jf = e.ui.value.jellyfin
+        assertEquals(listOf("v1"), jf.views.map { it.id })
+        assertEquals(listOf("hit"), jf.browseItems.map { it.id })
+        assertFalse(jf.isLoadingHome)
+        assertFalse(jf.isLoadingItems)
+    }
+
+    @Test fun clearingSearchTypedDuringHomeLoadStillFillsHome() = runTest(dispatcher) {
+        val e = mockEnv(initial = configuredUi()) { req, _ -> libraryResponse(req) }
+        e.c.loadJellyfinHome()
+        runCurrent()
+        e.c.updateJellyfinSearchQuery("F")
+        e.c.updateJellyfinSearchQuery("")
+        awaitCondition { e.ui.value.jellyfin.views.isNotEmpty() && !e.ui.value.jellyfin.isLoadingHome }
+        assertEquals(listOf("v1"), e.ui.value.jellyfin.views.map { it.id })
+        assertFalse(e.ui.value.jellyfin.isLoadingHome)
+    }
+
+    @Test fun gatedSearchTypedBeforeLibrariesLoadRunsOnceTheyAreKnown() = runTest(dispatcher) {
+        val releaseViews = java.util.concurrent.CountDownLatch(1)
+        val ui = configuredUi()
+        val e = mockEnv(
+            initial = ui.copy(activeProfile = ui.activeProfile.copy(allowedGroupsJson = """["Movies"]""")),
+        ) { req, _ ->
+            if (req.url.encodedPath.endsWith("/Views")) releaseViews.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            libraryResponse(req)
+        }
+        try {
+            e.c.loadJellyfinHome()
+            runCurrent()
+            e.c.updateJellyfinSearchQuery("Film")
+            advanceTimeBy(300)
+            awaitCondition { !e.ui.value.jellyfin.isLoadingItems }
+            assertTrue(e.ui.value.jellyfin.browseItems.isEmpty())
+            releaseViews.countDown()
+            awaitCondition { e.ui.value.jellyfin.views.isNotEmpty() }
+            advanceTimeBy(300)
+            awaitCondition { e.ui.value.jellyfin.browseItems.isNotEmpty() }
+            assertEquals(listOf("hit"), e.ui.value.jellyfin.browseItems.map { it.id })
+        } finally {
+            releaseViews.countDown()
+        }
+    }
+
+    // ---- Quick Connect to another server ----
+
+    @Test fun quickConnectKeepsTheCurrentServerUntilSignInSucceeds() = runTest(dispatcher) {
+        val otherServer = "http://192.168.1.30:8096"
+        var approved = false
+        var authCode = 200
+        val e = mockEnv(initial = configuredUi()) { req, _ ->
+            when (req.url.encodedPath) {
+                "/System/Info/Public" -> json(req, """{"ServerName":"Loft","Id":"srv-b","Version":"10.10.0"}""")
+                "/QuickConnect/Enabled" -> json(req, "true")
+                "/QuickConnect/Initiate" -> json(req, """{"Secret":"s-1","Code":"123456","Authenticated":false}""")
+                "/QuickConnect/Connect" -> json(req, """{"Secret":"s-1","Code":"123456","Authenticated":$approved}""")
+                "/Users/AuthenticateWithQuickConnect" -> json(
+                    req,
+                    """{"User":{"Id":"u2","Name":"sam"},"AccessToken":"tok-b","ServerId":"srv-b"}""",
+                    authCode,
+                )
+                else -> json(req, "{}")
+            }
+        }
+        val download = com.dialbird.app.data.db.VodDownloadEntity(
+            downloadId = "dl-1",
+            sourceId = "jellyfin",
+            itemKind = "jellyfin_movie",
+            itemId = "m1",
+            title = "Movie",
+            streamRef = "",
+            localPath = "movie.mp4",
+            status = com.dialbird.app.data.db.VodDownloadEntity.STATUS_COMPLETED,
+            markersJson = com.dialbird.app.vod.OfflineDownloadMetadataCodec.encode(serverIdentity = configured.serverUrl),
+        )
+        fun assertStillOnCurrentServer(step: String) {
+            assertEquals(step, configured.serverUrl, e.ui.value.jellyfin.serverUrl)
+            assertEquals(step, "Den", e.ui.value.jellyfin.serverName)
+            assertTrue(step, OfflineDownloadPolicy.canAccess(download, e.ui.value))
+        }
+
+        e.c.startJellyfinQuickConnect(otherServer)
+        awaitCondition { e.ui.value.jellyfin.quickConnectCode == "123456" }
+        assertEquals("123456", e.ui.value.jellyfin.quickConnectCode)
+        assertStillOnCurrentServer("code shown")
+        e.c.cancelJellyfinQuickConnect()
+        assertStillOnCurrentServer("cancelled")
+
+        approved = true
+        authCode = 401
+        e.c.startJellyfinQuickConnect(otherServer)
+        awaitCondition { e.ui.value.jellyfin.quickConnectPolling }
+        advanceTimeBy(3_001)
+        awaitCondition { e.ui.value.jellyfin.authError != null }
+        assertNotNull(e.ui.value.jellyfin.authError)
+        assertStillOnCurrentServer("sign-in rejected")
+
+        authCode = 200
+        e.c.startJellyfinQuickConnect(otherServer)
+        awaitCondition { e.ui.value.jellyfin.quickConnectPolling }
+        advanceTimeBy(3_001)
+        awaitCondition { e.ui.value.jellyfin.serverUrl == otherServer }
+        assertEquals(otherServer, e.ui.value.jellyfin.serverUrl)
+        assertEquals("Loft", e.ui.value.jellyfin.serverName)
+        assertEquals(otherServer, e.secrets.cfg.serverUrl)
+        assertFalse(OfflineDownloadPolicy.canAccess(download, e.ui.value))
+    }
 }

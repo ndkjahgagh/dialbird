@@ -401,4 +401,94 @@ class Wave4BPlexControllerTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun progressStaysWithTheHomeUserWhoStartedPlayback() = runBlocking {
+        val (db, dir) = createTempDb()
+        val scope = CoroutineScope(SupervisorJob() + testDispatcher)
+        val secrets = InMemorySecretStore()
+        secrets.setPlexConfig(
+            PlexConfig(
+                enabled = true,
+                accountToken = "acct-tok",
+                serverName = "HomeNAS",
+                serverMachineId = "srv-machine-1",
+                lanBaseUrls = listOf("http://192.168.0.50:32400"),
+                serverAccessToken = "srv-tok",
+                ownerUserUuid = "u-owner",
+                activeHomeUserUuid = "u-a",
+                homeUserTokens = mapOf("u-a" to "tok-a", "u-b" to "tok-b"),
+                clientIdentifier = "dialbird-owner-test",
+                preferredPlaybackMode = PlexPlaybackMode.FORCE_DIRECT_STREAM,
+            ),
+        )
+        val (controller, _, recorded) = buildControllerHarness(
+            db = db,
+            scope = scope,
+            secrets = secrets,
+            platformNameProvider = { "Android" },
+        )
+        val movie = PlexMediaItem(
+            ratingKey = "888",
+            key = "/library/metadata/888",
+            type = "movie",
+            title = "Shared Film",
+            media = listOf(
+                PlexMediaVersion(
+                    id = 1L,
+                    bitrateKbps = 10_000,
+                    container = "mp4",
+                    selected = true,
+                    parts = listOf(PlexMediaPart(id = 101L, key = "/library/parts/101/file.mp4", container = "mp4")),
+                ),
+            ),
+        )
+        fun reports() = recorded.filter { "/:/timeline" in it.second || "/:/scrobble" in it.second }
+        suspend fun await(what: String, condition: suspend () -> Boolean) = assertTrue(what, awaitCondition(5_000L) { condition() })
+        try {
+            controller.initializeFromStore()
+            val (item, plan) = controller.planPlayback(movie, part = movie.primaryPart)
+
+            // Someone picks another Home user while the first user's film keeps playing.
+            secrets.setPlexConfig(secrets.getPlexConfig().copy(activeHomeUserUuid = "u-b"))
+            recorded.clear()
+            fun report(state: String, positionMs: Long, target: PlexMediaItem = item, session: String = plan.sessionIdentifier, offline: Boolean = false) =
+                controller.reportTimelineTransition(
+                    item = target,
+                    sessionIdentifier = session,
+                    state = state,
+                    positionMs = positionMs,
+                    durationMs = 1_000_000L,
+                    forceOffline = offline,
+                    owner = plan.owner,
+                )
+            report("playing", 100_000L)
+            await("playing report") { reports().any { "state=playing" in it.second } }
+            report("playing", 990_000L)
+            await("watched report") { reports().any { "/:/scrobble" in it.second } }
+            report("stopped", 995_000L)
+            await("stopped report") { reports().any { "state=stopped" in it.second } }
+            assertEquals(setOf("tok-a"), reports().map { it.third["X-Plex-Token"] }.toSet())
+
+            val dao = db.plexOfflineProgressOutboxDao()
+            report("stopped", 200_000L, target = item.copy(ratingKey = "901"), session = "offline-session", offline = true)
+            await("offline row") { dao.getPending().any { it.ratingKey == "901" } }
+            assertEquals("u-a", dao.getPending().single { it.ratingKey == "901" }.plexUserUuid)
+
+            // Without a token for the first user the report waits; it is never sent as the active user.
+            secrets.setPlexConfig(secrets.getPlexConfig().copy(homeUserTokens = mapOf("u-b" to "tok-b")))
+            recorded.clear()
+            report("stopped", 300_000L, target = item.copy(ratingKey = "902"), session = "no-token-session")
+            await("queued row") { dao.getPending().any { it.ratingKey == "902" } }
+            assertEquals("u-a", dao.getPending().single { it.ratingKey == "902" }.plexUserUuid)
+            assertTrue(reports().isEmpty())
+        } finally {
+            withContext(NonCancellable) {
+                controller.shutdownForModuleDisabled()
+                scope.coroutineContext[Job]?.cancelAndJoin()
+            }
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
 }

@@ -80,6 +80,7 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
     val slotDurations = ConcurrentHashMap<Int, Long>()
     @Volatile var supportsSoftwareDecoderFlag: Boolean = true
     @Volatile var autoEmitReadyOnOpen: Boolean = false
+    @Volatile var ownsCapacityLeaseFlag: Boolean = false
 
     private val handles = ConcurrentHashMap<Int, FakeSlotHandle>()
 
@@ -217,6 +218,7 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
             isLive = false,
             playbackSpeed = 1f,
         )
+        override fun ownsCapacityLease(): Boolean = ownsCapacityLeaseFlag
         override fun currentPositionMs(): Long? = slotPositions[slotId]
         override fun durationMs(): Long? = slotDurations[slotId]
     }
@@ -262,6 +264,7 @@ internal fun runIsolatedStoreTest(
     lanPlatform: LanPlatform? = null,
     castBridgeFactory: (CastStoreOps) -> CastBridge = { CastBridge.NoOp },
     autoStartStartupLoads: Boolean = false,
+    httpClient: IptvHttpClient? = null,
     runCustomSeedBootstrap: (suspend () -> CustomSeedBootstrapResult)? = null,
     initialCustomSeedPresent: Boolean = false,
     block: suspend (
@@ -307,7 +310,7 @@ internal fun runIsolatedStoreTest(
             storePlatform = platform,
             dvrPlatform = dvrPlatform ?: JvmDvrPlatform(prefs),
             lanPlatform = lanPlatform,
-            httpClient = offlineHttp,
+            httpClient = httpClient ?: offlineHttp,
             castBridgeFactory = castBridgeFactory,
             ioDispatcher = Dispatchers.IO,
             defaultDispatcher = Dispatchers.Default,

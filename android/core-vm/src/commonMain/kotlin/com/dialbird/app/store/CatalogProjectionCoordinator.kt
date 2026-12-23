@@ -597,7 +597,7 @@ internal class CatalogProjectionCoordinator(
         val hasProfileFilter = hasProfileGroupFilter || hasProfileCountryFilter
         val effRecordings = snap.recordings
         val effContinueWatching = allProgressRows
-        val effVodDownloads = rawVodDownloads.ifEmpty { snap.vodDownloads }
+        val effVodDownloads = currentRawDownloads(snap)
         val enabled = effSources.filter { it.enabled }
 
         val computed = withContext(store.defaultDispatcher) {
@@ -720,7 +720,7 @@ internal class CatalogProjectionCoordinator(
             enabledChannelsById = computed.allowedById
             manualFeedGroups = computed.manualGroups
             published = true
-            cur.copy(
+            val next = cur.copy(
                 hasLoadedCatalog = true,
                 catalogFromDatabase = true,
                 sources = effSources,
@@ -743,7 +743,20 @@ internal class CatalogProjectionCoordinator(
                 unifiedContinueWatching = computed.unifiedContinueWatching,
                 vodDownloads = computed.vodDownloads,
                 unhealthyChannelIds = computed.unhealthyIds,
-            ).withLatestWatchProgress(effContinueWatching)
+            )
+            // Download rows and session changes do not invalidate a projection, so rows
+            // captured before the computation must not replace newer ones here.
+            val latestDownloads = currentRawDownloads(cur)
+            if (latestDownloads === effVodDownloads && sameProjectionSessionGuard(cur, snap)) {
+                next.withLatestWatchProgress(effContinueWatching)
+            } else {
+                projectWatchProgress(
+                    next.copy(
+                        vodDownloads = latestDownloads.filter { store.parentalSession.canAccessOfflineDownload(it, next) },
+                    ),
+                    allProgressRows,
+                )
+            }
         }
         if (!published) return false
         // A nonempty previous result may still omit a newly visible group.
@@ -801,6 +814,12 @@ internal class CatalogProjectionCoordinator(
             return
         }
         store.multiView.maybeRestorePendingTiles(allowedChannels)
+    }
+
+    /** Raw rows once they have loaded, even when empty, so a deleted last download stays deleted. */
+    fun currentRawDownloads(state: MainUiState): List<VodDownloadEntity> {
+        val raw = rawVodDownloads
+        return if (hasLoadedVodDownloads || raw.isNotEmpty()) raw else state.vodDownloads
     }
 
     private fun sameDownloadAccess(a: List<VodDownloadEntity>, b: List<VodDownloadEntity>): Boolean =
@@ -892,7 +911,7 @@ internal class CatalogProjectionCoordinator(
                         allEnabledChannels = rawChannels,
                         channelPrefs = snap.channelPrefs,
                         activeProfile = snap.activeProfile,
-                        vodDownloads = rawVodDownloads.ifEmpty { snap.vodDownloads },
+                        vodDownloads = currentRawDownloads(snap),
                         stateForOfflineCheck = snap,
                     )
                     val map = cw.associateBy { it.itemKey }
@@ -936,7 +955,7 @@ internal class CatalogProjectionCoordinator(
                         allEnabledChannels = rawChannels,
                         channelPrefs = snap.channelPrefs,
                         activeProfile = snap.activeProfile,
-                        vodDownloads = rawVodDownloads.ifEmpty { snap.vodDownloads },
+                        vodDownloads = currentRawDownloads(snap),
                         stateForOfflineCheck = snap,
                     )
                     val map = cw.associateBy { it.itemKey }

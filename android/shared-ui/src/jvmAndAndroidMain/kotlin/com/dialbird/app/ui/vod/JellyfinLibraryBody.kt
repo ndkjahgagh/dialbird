@@ -443,15 +443,10 @@ internal fun JellyfinLibraryBody(
                             shelfKeyPrefix = "jf_resume",
                             rowEntryFocusRequester = if (firstShelfKey == "jf_resume") bodyContentEntryRequester else null,
                             isInWatchlist = remember(state.vodWatchlist, viewModel) {
-                                { item: JellyfinItem ->
-                                    val kind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
-                                    viewModel.isInVodWatchlist(item.id, kind, "jellyfin")
-                                }
+                                { item: JellyfinItem -> viewModel.isInJellyfinWatchlist(item) }
                             },
                             onToggleWatchlist = { item ->
-                                val kind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
-                                val poster = jellyfinWatchlistPosterUrl(serverUrl, item)
-                                viewModel.toggleVodWatchlist(item.id, kind, "jellyfin", item.seriesName.ifBlank { item.name }, posterUrl = poster, year = item.productionYear?.toString().orEmpty())
+                                viewModel.toggleJellyfinWatchlist(item, jellyfinWatchlistPosterUrl(serverUrl, item))
                             },
                             onPosterTerminalResult = onPosterTerminalResult,
                             onClickItem = { item ->
@@ -474,15 +469,10 @@ internal fun JellyfinLibraryBody(
                             shelfKeyPrefix = "jf_nextup",
                             rowEntryFocusRequester = if (firstShelfKey == "jf_nextup") bodyContentEntryRequester else null,
                             isInWatchlist = remember(state.vodWatchlist, viewModel) {
-                                { item: JellyfinItem ->
-                                    val kind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
-                                    viewModel.isInVodWatchlist(item.id, kind, "jellyfin")
-                                }
+                                { item: JellyfinItem -> viewModel.isInJellyfinWatchlist(item) }
                             },
                             onToggleWatchlist = { item ->
-                                val kind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
-                                val poster = jellyfinWatchlistPosterUrl(serverUrl, item)
-                                viewModel.toggleVodWatchlist(item.id, kind, "jellyfin", item.seriesName.ifBlank { item.name }, posterUrl = poster, year = item.productionYear?.toString().orEmpty())
+                                viewModel.toggleJellyfinWatchlist(item, jellyfinWatchlistPosterUrl(serverUrl, item))
                             },
                             onPosterTerminalResult = onPosterTerminalResult,
                             onClickItem = { item ->
@@ -505,15 +495,10 @@ internal fun JellyfinLibraryBody(
                             shelfKeyPrefix = "jf_latest",
                             rowEntryFocusRequester = if (firstShelfKey == "jf_latest") bodyContentEntryRequester else null,
                             isInWatchlist = remember(state.vodWatchlist, viewModel) {
-                                { item: JellyfinItem ->
-                                    val kind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
-                                    viewModel.isInVodWatchlist(item.id, kind, "jellyfin")
-                                }
+                                { item: JellyfinItem -> viewModel.isInJellyfinWatchlist(item) }
                             },
                             onToggleWatchlist = { item ->
-                                val kind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
-                                val poster = jellyfinWatchlistPosterUrl(serverUrl, item)
-                                viewModel.toggleVodWatchlist(item.id, kind, "jellyfin", item.seriesName.ifBlank { item.name }, posterUrl = poster, year = item.productionYear?.toString().orEmpty())
+                                viewModel.toggleJellyfinWatchlist(item, jellyfinWatchlistPosterUrl(serverUrl, item))
                             },
                             onPosterTerminalResult = onPosterTerminalResult,
                             onClickItem = { item ->
@@ -606,10 +591,7 @@ internal fun JellyfinLibraryBody(
                         gridItemsIndexed(visibleBrowseItems, key = { _, it -> it.id }, contentType = { _, _ -> "jf_poster" }) { idx, item ->
                             val isFirstCol = (idx % columns) == 0
                             val isLastCol = (idx % columns) == (columns - 1) || idx == visibleBrowseItems.lastIndex
-                            val itemKind = if (item.type.equals("Series", true) || item.type.equals("Episode", true)) "jellyfin_series" else "jellyfin_movie"
-                            val inWatchlist = remember(item.id, itemKind, state.vodWatchlist) {
-                                viewModel.isInVodWatchlist(item.id, itemKind, "jellyfin")
-                            }
+                            val inWatchlist = remember(item, state.vodWatchlist) { viewModel.isInJellyfinWatchlist(item) }
                             JellyfinPosterCard(
                                 item = item,
                                 serverUrl = serverUrl,
@@ -618,15 +600,7 @@ internal fun JellyfinLibraryBody(
                                 retryGeneration = retryGeneration,
                                 isInWatchlist = inWatchlist,
                                 onToggleWatchlist = {
-                                    val poster = jellyfinWatchlistPosterUrl(serverUrl, item)
-                                    viewModel.toggleVodWatchlist(
-                                        itemId = item.id,
-                                        itemKind = itemKind,
-                                        sourceId = "jellyfin",
-                                        title = item.seriesName.ifBlank { item.name },
-                                        posterUrl = poster,
-                                        year = item.productionYear?.toString().orEmpty(),
-                                    )
+                                    viewModel.toggleJellyfinWatchlist(item, jellyfinWatchlistPosterUrl(serverUrl, item))
                                 },
                                 onPosterTerminalResult = onPosterTerminalResult,
                                 modifier = Modifier
@@ -846,7 +820,9 @@ fun JellyfinPosterCard(
             "$se${item.seriesName}"
         }
         item.productionYear != null -> item.productionYear.toString()
-        else -> item.type
+        item.type.equals("Movie", true) -> stringResource(Res.string.watchlist_kind_movie)
+        item.type.equals("Series", true) || item.type.equals("Episode", true) -> stringResource(Res.string.watchlist_kind_series)
+        else -> ""
     }
 
     VodPosterCardBase(

@@ -21,6 +21,7 @@ import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexPartSpan
 import com.dialbird.app.plex.PlexPlaybackPlan
 import com.dialbird.app.plex.PlexPlaybackPlanner
+import com.dialbird.app.plex.PlexSessionOwner
 import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.PlexController
 import com.dialbird.app.vm.core.VmStringKey
@@ -355,6 +356,11 @@ internal class PlexPlaybackDelegate(
     ): Pair<PlexMediaItem, PlexPlaybackPlan> {
         val cfg = withContext(ctx.ioDispatcher) { ctx.secretStore.getPlexConfig() }
         val profileId = ctx.ui.value.activeProfile.id
+        val owner = PlexSessionOwner(
+            profileId = profileId,
+            homeUserUuid = cfg.activeHomeUserUuid.trim(),
+            serverMachineId = ctx.serverMachineId(cfg),
+        )
         val offlineDl = withContext(ctx.ioDispatcher) {
             val kinds = if (item.type.equals("episode", ignoreCase = true) || item.grandparentRatingKey.isNotBlank()) {
                 listOf("plex_episode", "plex_movie")
@@ -422,7 +428,11 @@ internal class PlexPlaybackDelegate(
             } else {
                 mergedItem
             }
-            return updatedOfflineItem to plan.copy(activePartId = offlinePart?.id, automaticSubtitles = automaticSubtitles)
+            return updatedOfflineItem to plan.copy(
+                activePartId = offlinePart?.id,
+                automaticSubtitles = automaticSubtitles,
+                owner = owner,
+            )
         }
 
         if (!cfg.isConfigured) {
@@ -593,6 +603,7 @@ internal class PlexPlaybackDelegate(
             activePartId = targetPart?.id,
             clientIdentifier = cfg.clientIdentifier,
             automaticSubtitles = automaticSubtitles,
+            owner = owner,
         )
     }
 

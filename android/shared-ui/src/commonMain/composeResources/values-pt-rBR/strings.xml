@@ -2171,6 +2171,7 @@
     <string name="sports_standings_col_team">Equipe</string>
     <string name="sports_standings_col_wl">V-D</string>
     <string name="sports_standings_col_pct">PCT</string>
+    <string name="sports_standings_col_pts">Pts</string>
     <string name="sports_standings_col_gb">JD</string>
     <string name="player_stats_engine_line">Mecanismo: %1$s</string>
     <string name="player_stats_plex_route_line">Plex: %1$s · Rota: %2$s</string>

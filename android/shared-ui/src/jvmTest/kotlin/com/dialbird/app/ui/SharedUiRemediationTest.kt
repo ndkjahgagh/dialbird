@@ -62,7 +62,9 @@ import com.dialbird.app.ui.player.GoBackToCatchupDialog
 import com.dialbird.app.ui.player.PlayerSkipSegmentOverlay
 import com.dialbird.app.ui.player.resolveRecoveryReasonRes
 import com.dialbird.app.ui.player.resolveStatsSubtitleRendererLabel
+import com.dialbird.app.ui.settings.UserSyncDrafts
 import com.dialbird.app.ui.settings.UserSyncSettingsCard
+import com.dialbird.app.ui.settings.rememberUserSyncDrafts
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.CinemaGlassLightPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
@@ -732,6 +734,43 @@ class SharedUiRemediationTest {
         onNodeWithText(saveLabel).performScrollTo().performClick()
         waitForIdle()
         assertEquals(listOf<String?>("hunter2", "hunter2", null), savedPasswords)
+    }
+
+    @Test
+    fun completedSyncKeepsUnsavedDraftsAndChangedSettingsReplaceThem() = runComposeUiTest {
+        var config by mutableStateOf(
+            UserSyncConfig(
+                enabled = true,
+                backend = UserSyncBackend.WEBDAV,
+                webDavBaseUrl = "https://nas.example.invalid/dav",
+                lastSyncEpochMs = 1L,
+            ),
+        )
+        var profile by mutableStateOf("first")
+        lateinit var drafts: UserSyncDrafts
+        setContent { drafts = rememberUserSyncDrafts(config, profile) }
+        fun type() = runOnIdle {
+            drafts.webDavUrl.value = "https://new.example.invalid/dav"
+            drafts.webDavPass.value = "typed-password"
+            drafts.passphrase.value = "typed-passphrase"
+        }
+
+        type()
+        runOnIdle { config = config.copy(lastSyncEpochMs = 2L) }
+        runOnIdle {
+            assertEquals("https://new.example.invalid/dav", drafts.webDavUrl.value)
+            assertEquals("typed-password", drafts.webDavPass.value)
+            assertEquals("typed-passphrase", drafts.passphrase.value)
+            config = config.copy(webDavBaseUrl = "https://other.example.invalid/dav")
+        }
+        runOnIdle {
+            assertEquals("https://other.example.invalid/dav", drafts.webDavUrl.value)
+            assertEquals("", drafts.webDavPass.value)
+        }
+
+        type()
+        runOnIdle { profile = "second" }
+        runOnIdle { assertEquals("", drafts.passphrase.value) }
     }
 
     @Test

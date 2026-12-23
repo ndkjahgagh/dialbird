@@ -28,6 +28,8 @@ import kotlinx.coroutines.withContext
 internal class JellyfinLibraryDelegate(
     private val ctx: JellyfinControllerContext,
 ) {
+    // Home owns its own job so a search or library selection never cancels it, or the reverse.
+    private var jellyfinHomeJob: Job? = null
     private var jellyfinBrowseJob: Job? = null
     private var jellyfinDetailJob: Job? = null
     private val homeLoadGen = VmAtomicLong(0L)
@@ -40,6 +42,8 @@ internal class JellyfinLibraryDelegate(
     internal var searchDebounceMs: Long = DEFAULT_SEARCH_DEBOUNCE_MS
 
     fun cancelAllJobs() {
+        jellyfinHomeJob?.cancel()
+        jellyfinHomeJob = null
         jellyfinBrowseJob?.cancel()
         jellyfinBrowseJob = null
         jellyfinDetailJob?.cancel()
@@ -50,6 +54,9 @@ internal class JellyfinLibraryDelegate(
         cancelAllJobs()
         ctx.jellyfinSessionGen.incrementAndGet()
         ctx.jellyfinHomeStale = true
+        // Clear the flag now: the cancelled job may still be unwinding, and a reload that
+        // sees isLoadingHome would be skipped.
+        clearLoadingHomeIfCurrent(homeLoadGen.incrementAndGet())
     }
 
     fun resolveJellyfinViewName(item: JellyfinItem, st: MainUiState): String =
@@ -76,7 +83,8 @@ internal class JellyfinLibraryDelegate(
         if (!st.jellyfin.isConfigured || (effRules.restricted && effRules.lockReplays)) return
         if (!forceRefresh && st.jellyfin.isLoadingHome) return
         val loadGen = homeLoadGen.incrementAndGet()
-        jellyfinBrowseJob?.cancel()
+        jellyfinHomeJob?.cancel()
+        val browseGenAtStart = browseLoadGen.get()
         val sessionGen = ctx.jellyfinSessionGen.get()
         val client = ctx.getOrCreateJellyfinClient()
         ctx.ui.update { cur -> cur.copy(jellyfin = cur.jellyfin.copy(isLoadingHome = true, homeError = null)) }
@@ -137,7 +145,17 @@ internal class JellyfinLibraryDelegate(
                             ),
                         )
                     }
-                    ctx.ui.value.jellyfin.selectedViewId?.let(::selectJellyfinView)
+                    val current = ctx.ui.value.jellyfin
+                    val selectedViewId = current.selectedViewId
+                    val hasGroupGate = (postRules.restricted && postRules.groups.isNotEmpty()) ||
+                        !postHomeSt.activeProfile.allowedGroupsJson.isNullOrBlank()
+                    if (selectedViewId != null) {
+                        // A browse that started after this load is already current.
+                        if (browseLoadGen.get() == browseGenAtStart) selectJellyfinView(selectedViewId)
+                    } else if (hasGroupGate && postHomeSt.jellyfin.views.isEmpty() && current.searchQuery.isNotBlank()) {
+                        // A gated search cannot run until the allowed libraries are known.
+                        updateJellyfinSearchQuery(current.searchQuery)
+                    }
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
                     ctx.ui.update { cur ->
@@ -154,7 +172,11 @@ internal class JellyfinLibraryDelegate(
             }
         }
         job.invokeOnCompletion { clearLoadingHomeIfCurrent(loadGen) }
-        jellyfinBrowseJob = job
+        jellyfinHomeJob = job
+    }
+
+    private fun reloadHomeIfNeeded() {
+        if (ctx.ui.value.jellyfin.views.isEmpty() || ctx.jellyfinHomeStale) loadJellyfinHome(false)
     }
 
     fun selectJellyfinView(viewId: String?) {
@@ -180,7 +202,7 @@ internal class JellyfinLibraryDelegate(
                     ),
                 )
             }
-            if (st.jellyfin.views.isEmpty()) loadJellyfinHome(false)
+            reloadHomeIfNeeded()
             return
         }
         val targetView = st.jellyfin.views.firstOrNull { it.id == viewId }
@@ -225,6 +247,7 @@ internal class JellyfinLibraryDelegate(
                     ),
                 )
             }
+            reloadHomeIfNeeded()
             return
         }
         val targetParentId = st.jellyfin.selectedViewId ?: "*"
@@ -577,8 +600,16 @@ internal class JellyfinLibraryDelegate(
         return effRules.restricted || !state.activeProfile.allowedGroupsJson.isNullOrBlank()
     }
 
+    /** The season holding the viewer's resume episode, or else their next-up episode, for [seriesId]. */
+    private fun watchedJellyfinSeasonId(seriesId: String, state: MainUiState): String? =
+        (
+            state.jellyfin.resumeItems.filter { it.seriesId == seriesId }.maxByOrNull { it.lastPlayedEpochMs }
+                ?: state.jellyfin.nextUpItems.firstOrNull { it.seriesId == seriesId }
+            )?.seasonId
+
     fun openJellyfinDetail(item: JellyfinItem) {
         val st = ctx.ui.value
+        val watchedSeasonId = watchedJellyfinSeasonId(item.id, st)
         val resolvedViewName = resolveJellyfinViewName(item, st)
         val inheritedRating = ParentalGate.effectiveItemRating(item.officialRating, findResidentSeriesRating(item, st))
         if (!st.jellyfin.isConfigured) return
@@ -631,8 +662,8 @@ internal class JellyfinLibraryDelegate(
                             }
                             if (fullItem.type.equals("Series", ignoreCase = true)) {
                                 val seasons = client.fetchSeasonsAsync(cfg, fullItem.id, ctx.jellyfinDeviceName())
-                                val firstSeasonId = seasons.firstOrNull()?.id.orEmpty()
-                                val episodes = client.fetchEpisodesAsync(cfg, fullItem.id, firstSeasonId, ctx.jellyfinDeviceName()).map { ep ->
+                                val initialSeason = seasons.firstOrNull { it.id == watchedSeasonId } ?: seasons.firstOrNull()
+                                val episodes = client.fetchEpisodesAsync(cfg, fullItem.id, initialSeason?.id.orEmpty(), ctx.jellyfinDeviceName()).map { ep ->
                                     if (ep.libraryViewName.isBlank() && resolvedViewName.isNotBlank()) ep.copy(libraryViewName = resolvedViewName) else ep
                                 }
                                 Triple(fullItem, seasons, episodes)
@@ -680,7 +711,7 @@ internal class JellyfinLibraryDelegate(
                                             season.copy(libraryViewName = effSeasonView, officialRating = effSeasonRating)
                                         }
                                     },
-                                    selectedSeasonId = seasons.firstOrNull()?.id,
+                                    selectedSeasonId = (seasons.firstOrNull { it.id == watchedSeasonId } ?: seasons.firstOrNull())?.id,
                                     detailEpisodes = episodes.mapNotNull { ep ->
                                         val effEpView = ep.libraryViewName.ifBlank { fullViewName }
                                         val effEpRating = ParentalGate.effectiveItemRating(ep.officialRating, fullItem.officialRating)

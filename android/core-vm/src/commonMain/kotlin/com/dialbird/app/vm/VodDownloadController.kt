@@ -21,6 +21,7 @@ import com.dialbird.app.recording.forSource
 import com.dialbird.app.data.db.PlexDownloadRuleEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.plex.PlexClient
@@ -942,6 +943,10 @@ class VodDownloadController(
                         } else {
                             activeSmartTransferIds.remove(downloadId)
                             notifyActiveDownloads(null)
+                            // A rule turned off mid-transfer pauses its row while other rules continue.
+                            scope.launch {
+                                refreshDownloadsSnapshotForProfile(ui.value.activeProfile.id)
+                            }
                         }
                     },
                 )
@@ -1246,16 +1251,43 @@ class VodDownloadController(
                             existing.sourceId == "plex" && it.startsWith("/") && !it.startsWith("//") &&
                                 (it.startsWith("/library/") || it.startsWith("/photo/"))
                         }
-                        val token = if (thumb == null) null else cfg?.effectiveTokenForUser(
+                        val token = if (existing.sourceId != "plex") null else cfg?.effectiveTokenForUser(
                             userUuid = existing.plexUserUuid.takeIf(String::isNotBlank),
                             strict = cfg.hasTrackedHomeUsers || existing.plexUserUuid.isNotBlank(),
                         )?.takeIf(String::isNotBlank)
+                        // The stored URL names the route used at enqueue time, which may be gone.
+                        val routedUrl = if (existing.sourceId == "plex" && resolvedRequest == null && cfg != null && route != null) {
+                            withContext(ioDispatcher) {
+                                VodDownloadManager.rebasePlexUrlOntoBase(
+                                    StreamUrlResolver.resolveStreamRef(
+                                        existing.streamRef,
+                                        secretStore.getSecrets(existing.sourceId),
+                                        useBackupDns = true,
+                                    ),
+                                    route.first,
+                                )
+                            }
+                        } else ""
+                        if (routedUrl.isNotEmpty() && token == null) {
+                            toasts.showToast(strings.str(VmStringKey.PLEX_DOWNLOAD_TOKEN_MISSING))
+                            return@startDownloadJob
+                        }
+                        val effectiveReq = if (routedUrl.isNotEmpty() && token != null && route != null) {
+                            ResolvedPlaybackRequest(
+                                url = routedUrl,
+                                userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
+                                headers = mapOf("X-Plex-Token" to token),
+                                allowPrivateLan = route.second != PlexRouteTier.WAN ||
+                                    routedUrl.toParsedHttpUrlOrNull()?.host
+                                        ?.let(StreamUrlResolver::isPrivateLanHostString) == true,
+                            )
+                        } else resolvedRequest
                         val poster = if (token != null && route != null && thumb != null) {
                             PlexClient.buildImageUrl(route.first, thumb, token)
                         } else null
                         manager.resume(
                             cleanId,
-                            resolvedRequest,
+                            effectiveReq,
                             wifiOnly = effectiveWifiOnly,
                             maxStorageBytes = liveMaxBytes,
                             posterDownloadUrl = poster,
@@ -1365,26 +1397,28 @@ class VodDownloadController(
                 playback.closeSinglePlayer()
             }
         }
-        withContext(ioDispatcher) {
+        // One locked file must not keep the profile's other media on disk.
+        val allRemoved = withContext(ioDispatcher) {
             cancelAndJoinSmartSyncJob()
+            var removed = true
             val entries = db.vodDownloadDao().getForProfile(cleanProfileId)
             for (entry in entries) {
                 val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(entry.downloadId) }.getOrNull()
                 if (cleanId != null) {
                     activeSmartTransferIds.remove(cleanId)
                     cancelAndJoinActiveJob(entry.iptvTransfer()?.key ?: cleanId)
-                    if (!cancelEntryOrFallback(cleanId, entry, manager, transcoder)) {
-                        throw OfflineMediaRemovalFailed()
-                    }
+                    if (!cancelEntryOrFallback(cleanId, entry, manager, transcoder)) removed = false
                 } else {
                     db.vodDownloadDao().deleteById(entry.downloadId)
                 }
             }
+            removed
         }
         if (ui.value.activeProfile.id == cleanProfileId) {
             refreshDownloadsSnapshotForProfile(cleanProfileId)
         }
         notifyActiveDownloads(null)
+        if (!allRemoved) throw OfflineMediaRemovalFailed()
     }
 
     private fun scrubErrorDetail(raw: String?): String = strings.str(

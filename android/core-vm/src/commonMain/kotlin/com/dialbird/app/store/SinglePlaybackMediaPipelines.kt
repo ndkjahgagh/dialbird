@@ -481,7 +481,9 @@ internal class SinglePlaybackMediaPipelines(
     ) {
         if (!store.hostLifecycle.isHostForeground) return
         playback.singlePlayerBackupDnsIndex = backupDnsIndex
+        val itemId = target.episode?.id ?: target.item.id
         val req = iptvVodRequestAtDnsIndex(target.item, target.episode, backupDnsIndex) ?: run {
+            playback.stopStaleSlot0(itemId, isLive = false)
             store.uiStateHolder.update { cur ->
                 cur.copy(
                     singlePlayer = cur.singlePlayer.copy(
@@ -493,7 +495,6 @@ internal class SinglePlaybackMediaPipelines(
             }
             return
         }
-        val itemId = target.episode?.id ?: target.item.id
         val prevState = store.slotState0Internal()?.takeIf { resume && !it.isLive && it.channelId == itemId }
         val prevPos = if (prevState != null && store.playbackEngine.hasSlot(0)) {
             store.slot0HandleInternal().currentPositionMs()?.takeIf { it > 0L }
@@ -1003,9 +1004,11 @@ internal class SinglePlaybackMediaPipelines(
         plexDownloadResolveJobs.clear()
     }
 
+    /** [onSettled] runs exactly once, on any thread, when planning ends for any reason, including refusal. */
     fun enqueuePlexDownload(
         item: PlexMediaItem,
         mode: PlexDownloadMode = PlexDownloadMode.ORIGINAL,
+        onSettled: () -> Unit = {},
     ) {
         val st = store.uiStateHolder.value
         val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
@@ -1014,7 +1017,9 @@ internal class SinglePlaybackMediaPipelines(
             st.plex.homeSessionLocked ||
             !OfflineDownloadPolicy.allowsEnqueue(item.librarySectionTitle, preFlightRating, st)
         ) {
-            return store.selectSection(NavSection.SETTINGS)
+            store.selectSection(NavSection.SETTINGS)
+            onSettled()
+            return
         }
         val initialProfileId = st.activeProfile.id
         val initialServerMachineId = st.plex.serverMachineId.trim()
@@ -1116,6 +1121,7 @@ internal class SinglePlaybackMediaPipelines(
                 if (self != null) plexDownloadResolveJobs.remove(jobKey, self)
             }
         }
+        job.invokeOnCompletion { onSettled() }
         store.jobs.track(job)
         plexDownloadResolveJobs.replace(jobKey, job)?.cancel()
         if (store.jobs.isCleared()) {
@@ -1617,6 +1623,7 @@ internal class SinglePlaybackMediaPipelines(
             positionMs = reportTitleStartMs,
             durationMs = durationFallback,
             forceOffline = target.plan.isOffline,
+            owner = target.plan.owner,
         )
         store.plexController.startTimelineHeartbeat(
             item = target.item,
@@ -1630,6 +1637,7 @@ internal class SinglePlaybackMediaPipelines(
             },
             pausedProvider = { store.uiStateHolder.value.singlePlayer.isPaused },
             sessionIdentifier = target.plan.sessionIdentifier,
+            owner = target.plan.owner,
         )
     }
 
@@ -1658,6 +1666,7 @@ internal class SinglePlaybackMediaPipelines(
             positionMs = target.plan.partSpan?.titleTime(posMs) ?: posMs.coerceAtLeast(0L),
             durationMs = plexReportDuration(target, durMs),
             forceOffline = target.plan.isOffline,
+            owner = target.plan.owner,
         )
     }
 
@@ -1683,6 +1692,7 @@ internal class SinglePlaybackMediaPipelines(
             positionMs = plexTarget.plan.partSpan?.titleTime(finalPosMs) ?: finalPosMs,
             durationMs = plexReportDuration(plexTarget, durMs),
             forceOffline = plexTarget.plan.isOffline,
+            owner = plexTarget.plan.owner,
         )
     }
 

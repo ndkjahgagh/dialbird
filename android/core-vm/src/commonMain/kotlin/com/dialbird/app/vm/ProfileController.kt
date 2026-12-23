@@ -112,7 +112,26 @@ class ProfileController(
         val lockoutMessage: String? = null,
         /** True when success should clear the shared profile-PIN lockout counter (a profile hash was involved). */
         val resetsProfileLockout: Boolean = false,
+        /** True only when the admin or parent PIN itself matched. */
+        val resetsAdminLockout: Boolean = false,
     )
+
+    /**
+     * Failed-attempt state for one kind of profile PIN. Admin PIN failures count in both, so switching
+     * to another profile with a known PIN clears [PROFILE] but never forgives guesses at the admin PIN.
+     */
+    private enum class PinCounter(prefix: String) {
+        PROFILE("profile_pin"),
+        ADMIN("admin_pin"),
+        ;
+
+        val attempts = "${prefix}_attempts"
+        val retryWall = "${prefix}_retry"
+        val retryElapsed = "${prefix}_retry_elapsed"
+        val retryBoot = "${prefix}_retry_boot"
+        val lockoutLevel = "${prefix}_lockout_level"
+        val lockoutDurationMs = "${prefix}_lockout_duration_ms"
+    }
 
     /** PIN steps the UI must collect before [switchProfile] can succeed (D-19 two-step Kids exit). */
     data class ProfileSwitchPinSteps(
@@ -442,6 +461,7 @@ class ProfileController(
         // after every gate passed, so retrying step 2 cannot reset the lockout via a correct step-1 PIN.
         val pinAuthFailure: String? = pinVerifyMutex.withLock {
             var resetProfileLockout = false
+            var resetAdminLockout = false
             if (snap.leavingKids) {
                 val gateOutcome = withContext(defaultDispatcher) {
                     verifyKidsExitGate(
@@ -454,6 +474,7 @@ class ProfileController(
                     return@withLock gateOutcome.lockoutMessage ?: strings.str(VmStringKey.PROFILE_ERR_KIDS_EXIT_PIN)
                 }
                 resetProfileLockout = gateOutcome.resetsProfileLockout
+                resetAdminLockout = gateOutcome.resetsAdminLockout
             }
             if (snap.targetPinHash.isNotBlank()) {
                 // The Kids-exit gate (parent or admin PIN) already authorizes the admin (Default) profile itself.
@@ -472,16 +493,23 @@ class ProfileController(
                                 allowTargetPin = true,
                             )
                         } else {
-                            verifyTargetProfilePin(targetInput, snap.targetPinHash, resetOnSuccess = false)
+                            verifyTargetProfilePin(
+                                pinInput = targetInput,
+                                targetPinHash = snap.targetPinHash,
+                                isAdminPin = snap.target.id == UserProfileEntity.DEFAULT_ID && !snap.target.isKidsProfile,
+                                resetOnSuccess = false,
+                            )
                         }
                     }
                     if (!pinOutcome.ok) {
                         return@withLock pinOutcome.lockoutMessage ?: strings.str(VmStringKey.PROFILE_ERR_INCORRECT_PIN)
                     }
                     resetProfileLockout = true
+                    resetAdminLockout = resetAdminLockout || pinOutcome.resetsAdminLockout
                 }
             }
-            if (resetProfileLockout) resetProfilePinLockout()
+            if (resetProfileLockout) resetPinLockout(PinCounter.PROFILE)
+            if (resetAdminLockout) resetPinLockout(PinCounter.ADMIN)
             null
         }
         if (pinAuthFailure != null) {
@@ -839,7 +867,11 @@ class ProfileController(
             PinGate.KIDS_EXIT -> adminPinHashOf(ui.value.profiles).isNotBlank()
             PinGate.TARGET_PROFILE, PinGate.PROFILE_MANAGEMENT -> true
         }
-        val profileLock = if (profilePinAccepted) checkProfilePinLockoutSeconds() else null
+        val profileLock = when {
+            !profilePinAccepted -> null
+            gate == PinGate.KIDS_EXIT -> adminPinLockoutSeconds()
+            else -> checkPinLockoutSeconds(PinCounter.PROFILE)
+        }
         val parentalLock = if (parentalEnabled) parental.lockoutRemainingSeconds() else null
         combinedLockoutSeconds(
             profilePinAccepted = profilePinAccepted,
@@ -874,7 +906,11 @@ class ProfileController(
                 // A locked parent must never fall through to the admin comparator or vice versa.
                 val wait = maxOf(
                     if (parentEnabled) parental.lockoutRemainingSeconds() ?: 0 else 0,
-                    if (admin.isNotBlank() || target.isNotBlank()) checkProfilePinLockoutSeconds() ?: 0 else 0,
+                    when {
+                        admin.isNotBlank() -> adminPinLockoutSeconds() ?: 0
+                        target.isNotBlank() -> checkPinLockoutSeconds(PinCounter.PROFILE) ?: 0
+                        else -> 0
+                    },
                 )
                 if (wait > 0) return@withContext formatTryAgainSeconds(wait)
                 if (pin.isNullOrBlank()) {
@@ -983,15 +1019,28 @@ class ProfileController(
         return list
     }
 
-    private fun checkProfilePinLockoutSeconds(): Int? = synchronized(pinLockoutLock) {
+    /** The admin PIN is closed while either counter is locked out. */
+    private fun adminPinLockoutSeconds(): Int? = listOfNotNull(
+        checkPinLockoutSeconds(PinCounter.PROFILE),
+        checkPinLockoutSeconds(PinCounter.ADMIN),
+    ).maxOrNull()
+
+    private fun recordAdminPinFailure(): Int? = listOfNotNull(
+        recordPinFailure(PinCounter.PROFILE),
+        recordPinFailure(PinCounter.ADMIN),
+    ).maxOrNull()
+
+    private fun resetAllPinLockouts() = PinCounter.entries.forEach { resetPinLockout(it) }
+
+    private fun checkPinLockoutSeconds(counter: PinCounter): Int? = synchronized(pinLockoutLock) {
         val now = nowMs()
         val uptime = elapsedMs()
         val boot = bootCount()
-        val retryEnd = prefs.getLong(PREF_PIN_RETRY_ELAPSED, 0L)
-        val storedRetryBoot = prefs.getInt(PREF_PIN_RETRY_BOOT, -2)
-        val activeLockoutMs = prefs.getLong(PREF_PIN_LOCKOUT_DURATION_MS, LOCKOUT_DURATIONS_MS[0])
+        val retryEnd = prefs.getLong(counter.retryElapsed, 0L)
+        val storedRetryBoot = prefs.getInt(counter.retryBoot, -2)
+        val activeLockoutMs = prefs.getLong(counter.lockoutDurationMs, LOCKOUT_DURATIONS_MS[0])
             .coerceIn(LOCKOUT_DURATIONS_MS[0], MAX_LOCKOUT_MS)
-        val retryWall = prefs.getLong(PREF_PIN_RETRY_WALL, 0L)
+        val retryWall = prefs.getLong(counter.retryWall, 0L)
         val eval = ParentalLockoutPolicy.evaluateLockout(
             nowMs = now,
             uptimeMs = uptime,
@@ -1005,60 +1054,60 @@ class ProfileController(
             if (eval.shouldUpdateElapsedAnchor) {
                 val boundedEnd = (uptime.coerceAtLeast(0L) + eval.waitMs).coerceAtLeast(1L)
                 prefs.edit(commit = true) {
-                    putLong(PREF_PIN_RETRY_ELAPSED, boundedEnd)
-                    putInt(PREF_PIN_RETRY_BOOT, boot)
+                    putLong(counter.retryElapsed, boundedEnd)
+                    putInt(counter.retryBoot, boot)
                 }
             }
             ((eval.waitMs + 999L) / 1000L).toInt().coerceAtLeast(1)
         } else {
             if (eval.shouldClearExpired) {
                 prefs.edit(commit = true) {
-                    putLong(PREF_PIN_RETRY_ELAPSED, 0L)
-                    putLong(PREF_PIN_RETRY_WALL, 0L)
-                    putInt(PREF_PIN_RETRY_BOOT, boot)
+                    putLong(counter.retryElapsed, 0L)
+                    putLong(counter.retryWall, 0L)
+                    putInt(counter.retryBoot, boot)
                 }
             }
             null
         }
     }
 
-    private fun recordProfilePinFailure(): Int? = synchronized(pinLockoutLock) {
+    private fun recordPinFailure(counter: PinCounter): Int? = synchronized(pinLockoutLock) {
         val now = nowMs()
         val uptime = elapsedMs()
         val boot = bootCount()
-        val count = prefs.getInt(PREF_PIN_ATTEMPTS, 0) + 1
+        val count = prefs.getInt(counter.attempts, 0) + 1
         if (count >= MAX_FAILED_PIN_ATTEMPTS) {
-            val nextLevel = (prefs.getInt(PREF_PIN_LOCKOUT_LEVEL, 0) + 1).coerceAtMost(LOCKOUT_DURATIONS_MS.size)
+            val nextLevel = (prefs.getInt(counter.lockoutLevel, 0) + 1).coerceAtMost(LOCKOUT_DURATIONS_MS.size)
             val durationMs = LOCKOUT_DURATIONS_MS[nextLevel - 1]
             prefs.edit(commit = true) {
-                putInt(PREF_PIN_ATTEMPTS, 0)
-                putInt(PREF_PIN_LOCKOUT_LEVEL, nextLevel)
-                putLong(PREF_PIN_LOCKOUT_DURATION_MS, durationMs)
-                putLong(PREF_PIN_RETRY_WALL, now + durationMs)
-                putLong(PREF_PIN_RETRY_ELAPSED, uptime + durationMs)
-                putInt(PREF_PIN_RETRY_BOOT, boot)
+                putInt(counter.attempts, 0)
+                putInt(counter.lockoutLevel, nextLevel)
+                putLong(counter.lockoutDurationMs, durationMs)
+                putLong(counter.retryWall, now + durationMs)
+                putLong(counter.retryElapsed, uptime + durationMs)
+                putInt(counter.retryBoot, boot)
             }
             ((durationMs + 999L) / 1000L).toInt().coerceAtLeast(1)
         } else {
             prefs.edit(commit = true) {
-                putInt(PREF_PIN_ATTEMPTS, count)
-                putLong(PREF_PIN_RETRY_WALL, 0L)
-                putLong(PREF_PIN_RETRY_ELAPSED, 0L)
-                putInt(PREF_PIN_RETRY_BOOT, boot)
+                putInt(counter.attempts, count)
+                putLong(counter.retryWall, 0L)
+                putLong(counter.retryElapsed, 0L)
+                putInt(counter.retryBoot, boot)
             }
             null
         }
     }
 
-    private fun resetProfilePinLockout() = synchronized(pinLockoutLock) {
+    private fun resetPinLockout(counter: PinCounter) = synchronized(pinLockoutLock) {
         val boot = bootCount()
         prefs.edit(commit = true) {
-            putInt(PREF_PIN_ATTEMPTS, 0)
-            putInt(PREF_PIN_LOCKOUT_LEVEL, 0)
-            putLong(PREF_PIN_LOCKOUT_DURATION_MS, 0L)
-            putLong(PREF_PIN_RETRY_WALL, 0L)
-            putLong(PREF_PIN_RETRY_ELAPSED, 0L)
-            putInt(PREF_PIN_RETRY_BOOT, boot)
+            putInt(counter.attempts, 0)
+            putInt(counter.lockoutLevel, 0)
+            putLong(counter.lockoutDurationMs, 0L)
+            putLong(counter.retryWall, 0L)
+            putLong(counter.retryElapsed, 0L)
+            putInt(counter.retryBoot, boot)
         }
     }
 
@@ -1073,15 +1122,15 @@ class ProfileController(
         val parentalEnabled = parental.rules().enabled
         val hasAdmin = adminPinHash.isNotBlank()
         if (!parentalEnabled && !hasAdmin) return PinVerifyOutcome(ok = true)
-        val profileLockSecs = if (hasAdmin) checkProfilePinLockoutSeconds() else null
+        val profileLockSecs = if (hasAdmin) adminPinLockoutSeconds() else null
         val raw = pinInput?.trim().orEmpty()
         if (raw.isEmpty()) {
             return PinVerifyOutcome(ok = false, lockoutMessage = profileLockSecs?.let(::formatTryAgainSeconds))
         }
         // D-19: try the admin (Default) PIN first, so a correct admin PIN never counts as a parental failure.
         if (hasAdmin && profileLockSecs == null && verifyPinHash(raw, adminPinHash)) {
-            if (resetOnSuccess) resetProfilePinLockout()
-            return PinVerifyOutcome(ok = true, matchedAdmin = true, resetsProfileLockout = true)
+            if (resetOnSuccess) resetAllPinLockouts()
+            return PinVerifyOutcome(ok = true, matchedAdmin = true, resetsProfileLockout = true, resetsAdminLockout = true)
         }
         var parentalLockoutMsg: String? = null
         if (parentalEnabled) {
@@ -1092,15 +1141,20 @@ class ProfileController(
                 false
             }
             if (matchedParental) {
-                if (hasAdmin && resetOnSuccess) resetProfilePinLockout()
-                return PinVerifyOutcome(ok = true, matchedAdmin = false, resetsProfileLockout = hasAdmin)
+                if (hasAdmin && resetOnSuccess) resetAllPinLockouts()
+                return PinVerifyOutcome(
+                    ok = true,
+                    matchedAdmin = false,
+                    resetsProfileLockout = hasAdmin,
+                    resetsAdminLockout = hasAdmin,
+                )
             }
         }
         if (hasAdmin) {
             if (profileLockSecs != null) {
                 return PinVerifyOutcome(ok = false, lockoutMessage = formatTryAgainSeconds(profileLockSecs))
             }
-            val lockoutSecs = recordProfilePinFailure()
+            val lockoutSecs = recordAdminPinFailure()
             return PinVerifyOutcome(
                 ok = false,
                 lockoutMessage = lockoutSecs?.let(::formatTryAgainSeconds) ?: parentalLockoutMsg,
@@ -1112,19 +1166,23 @@ class ProfileController(
     private fun verifyTargetProfilePin(
         pinInput: String?,
         targetPinHash: String,
+        isAdminPin: Boolean,
         resetOnSuccess: Boolean = true,
     ): PinVerifyOutcome {
         if (targetPinHash.isBlank()) return PinVerifyOutcome(ok = true)
-        checkProfilePinLockoutSeconds()?.let { secs ->
+        val lockSecs = if (isAdminPin) adminPinLockoutSeconds() else checkPinLockoutSeconds(PinCounter.PROFILE)
+        lockSecs?.let { secs ->
             return PinVerifyOutcome(ok = false, lockoutMessage = formatTryAgainSeconds(secs))
         }
         val raw = pinInput?.trim().orEmpty()
         if (raw.isEmpty()) return PinVerifyOutcome(ok = false)
         return if (verifyPinHash(raw, targetPinHash)) {
-            if (resetOnSuccess) resetProfilePinLockout()
-            PinVerifyOutcome(ok = true, resetsProfileLockout = true)
+            if (resetOnSuccess) {
+                if (isAdminPin) resetAllPinLockouts() else resetPinLockout(PinCounter.PROFILE)
+            }
+            PinVerifyOutcome(ok = true, resetsProfileLockout = true, resetsAdminLockout = isAdminPin)
         } else {
-            val lockoutSecs = recordProfilePinFailure()
+            val lockoutSecs = if (isAdminPin) recordAdminPinFailure() else recordPinFailure(PinCounter.PROFILE)
             PinVerifyOutcome(ok = false, lockoutMessage = lockoutSecs?.let(::formatTryAgainSeconds))
         }
     }
@@ -1215,18 +1273,24 @@ class ProfileController(
         adminPinHash: String,
         allowTargetPin: Boolean,
     ): PinVerifyOutcome {
-        val profileHashes = buildList {
-            if (allowTargetPin && targetPinHash.isNotBlank()) add(targetPinHash)
-            if (adminPinHash.isNotBlank()) add(adminPinHash)
-        }.distinct()
-        val profileLockSecs = if (profileHashes.isNotEmpty()) checkProfilePinLockoutSeconds() else null
+        val acceptsAdmin = adminPinHash.isNotBlank()
+        val acceptsTarget = allowTargetPin && targetPinHash.isNotBlank() && targetPinHash != adminPinHash
+        val acceptsProfilePin = acceptsAdmin || acceptsTarget
+        val adminLockSecs = if (acceptsAdmin) adminPinLockoutSeconds() else null
+        // The target's own PIN stays usable while only guesses at the admin PIN are locked out.
+        val profileLockSecs = if (acceptsTarget) checkPinLockoutSeconds(PinCounter.PROFILE) else adminLockSecs
         val raw = pinInput?.trim().orEmpty()
         if (raw.isEmpty()) {
             return PinVerifyOutcome(ok = false, lockoutMessage = profileLockSecs?.let(::formatTryAgainSeconds))
         }
-        if (profileLockSecs == null && profileHashes.any { verifyPinHash(raw, it) }) {
-            resetProfilePinLockout()
+        if (acceptsTarget && profileLockSecs == null && verifyPinHash(raw, targetPinHash)) {
+            resetPinLockout(PinCounter.PROFILE)
             return PinVerifyOutcome(ok = true, resetsProfileLockout = true)
+        }
+        val testsAdmin = acceptsAdmin && adminLockSecs == null
+        if (testsAdmin && verifyPinHash(raw, adminPinHash)) {
+            resetAllPinLockouts()
+            return PinVerifyOutcome(ok = true, resetsProfileLockout = true, resetsAdminLockout = true)
         }
         var parentalLockoutMsg: String? = null
         if (parental.rules().enabled) {
@@ -1237,15 +1301,26 @@ class ProfileController(
                 false
             }
             if (matchedParental) {
-                if (profileHashes.isNotEmpty()) resetProfilePinLockout()
-                return PinVerifyOutcome(ok = true, resetsProfileLockout = profileHashes.isNotEmpty())
+                if (acceptsProfilePin) resetAllPinLockouts()
+                return PinVerifyOutcome(
+                    ok = true,
+                    resetsProfileLockout = acceptsProfilePin,
+                    resetsAdminLockout = acceptsProfilePin,
+                )
             }
         }
-        if (profileHashes.isNotEmpty()) {
+        if (acceptsProfilePin) {
             if (profileLockSecs != null) {
                 return PinVerifyOutcome(ok = false, lockoutMessage = formatTryAgainSeconds(profileLockSecs))
             }
-            val lockoutSecs = recordProfilePinFailure()
+            val profileFailureLock = recordPinFailure(PinCounter.PROFILE)
+            // A guess that was never compared with the admin PIN must not touch its active lockout.
+            val adminFailureLock = if (testsAdmin) recordPinFailure(PinCounter.ADMIN) else null
+            val lockoutSecs = if (acceptsTarget) {
+                profileFailureLock
+            } else {
+                listOfNotNull(profileFailureLock, adminFailureLock).maxOrNull()
+            }
             return PinVerifyOutcome(
                 ok = false,
                 lockoutMessage = lockoutSecs?.let(::formatTryAgainSeconds) ?: parentalLockoutMsg,
@@ -1469,12 +1544,6 @@ class ProfileController(
             val countryWidens = currentCountry != null && nextCountry != currentCountry
             return groupsWiden || countryWidens
         }
-        private const val PREF_PIN_ATTEMPTS = "profile_pin_attempts"
-        private const val PREF_PIN_RETRY_WALL = "profile_pin_retry"
-        private const val PREF_PIN_RETRY_ELAPSED = "profile_pin_retry_elapsed"
-        private const val PREF_PIN_RETRY_BOOT = "profile_pin_retry_boot"
-        private const val PREF_PIN_LOCKOUT_LEVEL = "profile_pin_lockout_level"
-        private const val PREF_PIN_LOCKOUT_DURATION_MS = "profile_pin_lockout_duration_ms"
         private const val MAX_FAILED_PIN_ATTEMPTS = 5
         private val LOCKOUT_DURATIONS_MS = longArrayOf(60_000L, 5 * 60_000L, 30 * 60_000L)
         private val MAX_LOCKOUT_MS = LOCKOUT_DURATIONS_MS.last()

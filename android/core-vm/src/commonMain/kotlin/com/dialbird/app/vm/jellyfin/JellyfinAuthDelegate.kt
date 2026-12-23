@@ -130,8 +130,6 @@ internal class JellyfinAuthDelegate(
                 if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
                 cur.copy(
                     jellyfin = cur.jellyfin.copy(
-                        serverUrl = canonicalUrl,
-                        serverName = serverInfo.serverName,
                         quickConnectCode = qcState.code,
                         quickConnectPolling = true,
                         authBusy = false,

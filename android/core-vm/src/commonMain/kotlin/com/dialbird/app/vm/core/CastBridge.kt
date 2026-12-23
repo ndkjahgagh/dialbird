@@ -18,6 +18,7 @@ import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.plex.PlexSessionOwner
 import com.dialbird.app.sports.GameFeedOption
 import com.dialbird.app.vm.JellyfinController
 import com.dialbird.app.vm.ToastController
@@ -158,6 +159,7 @@ interface CastStoreOps {
         positionMs: Long,
         durationMs: Long,
         forceOffline: Boolean = false,
+        owner: PlexSessionOwner?,
     )
 }
 

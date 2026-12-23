@@ -550,4 +550,52 @@ class Wave2DRemediationTest {
             mainExecutor.shutdownNow()
         }
     }
+
+    @Test
+    fun inFlightCatalogRefreshKeepsNewerDownloadRows() = runTest {
+        val worker = StandardTestDispatcher(testScheduler)
+        val store = DialbirdStore(
+            parentScope = backgroundScope,
+            dbProvider = { error("No database needed for an in-memory projection") },
+            playbackEngine = NoOpPlaybackEngine(),
+            defaultDispatcher = worker,
+            mainImmediate = worker,
+            autoStartStartupLoads = false,
+        )
+        val running = VodDownloadEntity(
+            downloadId = "dl-1",
+            sourceId = "src-1",
+            itemKind = "iptv_movie",
+            itemId = "movie-1",
+            title = "Movie",
+            streamRef = "https://example.com/movie.mp4",
+            localPath = "movie.mp4",
+            status = VodDownloadEntity.STATUS_DOWNLOADING,
+        )
+        try {
+            val catalog = store.catalogProjection
+            fun publishRows(rows: List<VodDownloadEntity>) {
+                catalog.rawVodDownloads = rows
+                catalog.hasLoadedVodDownloads = true
+                store.uiStateHolder.update { it.copy(vodDownloads = rows) }
+            }
+            publishRows(listOf(running))
+            for (rows in listOf(listOf(running.copy(status = VodDownloadEntity.STATUS_COMPLETED)), emptyList())) {
+                val refresh = async(start = CoroutineStart.UNDISPATCHED) {
+                    catalog.projectCatalogOffMain(sources = emptyList(), rawAllEnabled = emptyList())
+                }
+                assertFalse(refresh.isCompleted)
+                publishRows(rows)
+
+                assertTrue(refresh.await())
+                assertEquals(rows, store.uiState.value.vodDownloads)
+            }
+            // The last download is gone, so a later refresh must not bring it back either.
+            store.uiStateHolder.update { it.copy(vodDownloads = listOf(running)) }
+            assertTrue(catalog.projectCatalogOffMain(sources = emptyList(), rawAllEnabled = emptyList()))
+            assertTrue(store.uiState.value.vodDownloads.isEmpty())
+        } finally {
+            store.onCleared()
+        }
+    }
 }

@@ -63,6 +63,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertSame
@@ -431,6 +432,53 @@ class VodDownloadControllerRemediationTest {
     }
 
     @Test
+    fun deletingAProfileRemovesEveryDeletableFileBeforeReportingALockedOne(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-voddl-locked-").toFile()
+        val dlDir = tempDir.resolve("downloads").apply { mkdirs() }
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("test.db"))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            for ((index, id) in listOf("first", "locked", "last").withIndex()) {
+                val file = dlDir.resolve("$id.mp4")
+                // A non-empty directory cannot be deleted as a file on any platform.
+                if (id == "locked") file.resolve("held").mkdirs() else file.writeText("DATA")
+                db.vodDownloadDao().upsert(
+                    VodDownloadEntity(
+                        downloadId = id, profileId = "gone", sourceId = "src1", itemKind = "iptv_movie", itemId = id,
+                        title = id, streamRef = "https://example.invalid/$id.mp4", localPath = file.absolutePath,
+                        status = VodDownloadEntity.STATUS_COMPLETED, updatedAtEpochMs = 1_000L - index,
+                    ),
+                )
+            }
+            val controller = VodDownloadController(
+                parent = scope,
+                ui = FakeUi(MainUiState()),
+                dbProvider = { db },
+                secretStore = InMemorySecretStore(),
+                httpClient = IptvHttpClient(OkHttpClient()),
+                platform = object : VodDownloadPlatformHost {
+                    override fun downloadsDirPath(): String = dlDir.absolutePath
+                    override fun isWifiConnected(): Boolean = true
+                    override fun maxOfflineStorageBytes(): Long = 500L * 1024L * 1024L
+                },
+                toasts = ToastController(scope, mainImmediate = Dispatchers.Default),
+                playback = FakePlaybackHost(),
+                openOfflineFile = {},
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = Dispatchers.Default,
+            )
+            assertFailsWith<OfflineMediaRemovalFailed> { controller.deleteAllForProfile("gone") }
+            assertEquals(listOf("locked"), db.vodDownloadDao().getForProfile("gone").map { it.downloadId })
+            assertFalse(dlDir.resolve("last.mp4").exists())
+            controller.onCleared()
+        } finally {
+            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
+            runCatching { db.close() }
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun resumeWhileCancelledTransferIsFinishingCompletes() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -505,6 +553,108 @@ class VodDownloadControllerRemediationTest {
             finishCleanup.complete(Unit)
             finishStream.complete(Unit)
             scope.coroutineContext[Job]?.cancelAndJoin()
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resumedPlexOriginalUsesTheCurrentRouteEvenWhenTheOldOneIsNoLongerConfigured(): Unit = runBlocking {
+        resumePlexOriginalOverWan(configuredLan = listOf("http://192.168.1.10:32400"))
+        resumePlexOriginalOverWan(configuredLan = emptyList())
+    }
+
+    private suspend fun resumePlexOriginalOverWan(configuredLan: List<String>) {
+        data class Opened(val url: String, val headers: Map<String, String>, val allowPrivateLan: Boolean)
+        val wan = "https://plex.example.invalid:32400"
+        val dir = Files.createTempDirectory("dialbird-plex-route-").toFile()
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val opened = java.util.concurrent.CopyOnWriteArrayList<Opened>()
+            val manager = VodDownloadManager(
+                dao = db.vodDownloadDao(),
+                downloadsDir = dir.absolutePath.toPath(),
+                usableSpaceBytesProvider = { -1L },
+                streamOpener = { url, _, headers, allowPrivateLan ->
+                    opened += Opened(url, headers, allowPrivateLan)
+                    if ("/library/streams/" in url) {
+                        HttpBufferedResponse(okio.Buffer().writeUtf8("SUBS"), code = 200, finalUrl = url, contentLength = 4L)
+                    } else {
+                        HttpBufferedResponse(
+                            okio.Buffer().writeUtf8("5678"), code = 206, finalUrl = url, contentLength = 4L,
+                            contentRangeHeader = "bytes 4-7/8", etagHeader = "\"v1\"",
+                        )
+                    }
+                },
+            )
+            val target = manager.resolveSafeTargetPath("plex_resume", "Movie", "mkv")
+            java.io.File("$target.part").writeText("1234")
+            java.io.File("$target.ckpt").writeText("""{"etag":"\"v1\"","totalBytes":8}""")
+            val row = VodDownloadEntity(
+                downloadId = "plex_resume",
+                profileId = UserProfileEntity.DEFAULT_ID,
+                sourceId = "plex",
+                itemKind = "plex_movie",
+                itemId = "42",
+                title = "Movie",
+                streamRef = "http://192.168.1.10:32400/library/parts/1/2/My%20File.mkv?download=1",
+                localPath = target.toString(),
+                bytesDownloaded = 4L,
+                totalBytes = 8L,
+                status = VodDownloadEntity.STATUS_PAUSED,
+                subtitleSidecarsJson =
+                    """[{"streamId":7,"codec":"srt","url":"http://192.168.1.10:32400/library/streams/7?encoding=utf-8"}]""",
+                plexServerMachineId = "srv-1",
+                plexUserUuid = "user-b",
+            )
+            db.vodDownloadDao().upsert(row)
+            val config = PlexConfig(
+                enabled = true,
+                accountToken = "tok-account",
+                serverAccessToken = "tok-owner",
+                ownerUserUuid = "user-a",
+                homeUserTokens = mapOf("user-b" to "tok-user-b"),
+                serverMachineId = "srv-1",
+                lanBaseUrls = configuredLan,
+                wanBaseUrls = listOf(wan),
+            )
+            val controller = VodDownloadController(
+                parent = scope,
+                ui = FakeUi(
+                    MainUiState(
+                        enabledModules = EnabledAppModules(plex = true),
+                        plex = PlexUiState(isConfigured = true, serverMachineId = "srv-1", activeHomeUserUuid = "user-b"),
+                    ),
+                ),
+                dbProvider = { db },
+                secretStore = InMemorySecretStore(),
+                httpClient = IptvHttpClient(OkHttpClient()),
+                toasts = ToastController(scope, mainImmediate = Dispatchers.Default),
+                playback = FakePlaybackHost(),
+                openOfflineFile = {},
+                ioDispatcher = Dispatchers.IO,
+                mainImmediate = Dispatchers.Default,
+                managerOverride = manager,
+                plexConfigProvider = { config },
+                plexRouteProvider = { wan to PlexRouteTier.WAN },
+            )
+
+            controller.resumeVodDownload("plex_resume")
+            withTimeout(10_000) {
+                while (db.vodDownloadDao().getById("plex_resume")?.status != VodDownloadEntity.STATUS_COMPLETED) delay(10)
+            }
+
+            val media = opened.first()
+            assertEquals("$wan/library/parts/1/2/My%20File.mkv?download=1", media.url)
+            assertEquals("bytes=4-", media.headers["Range"])
+            assertEquals("tok-user-b", media.headers["X-Plex-Token"])
+            assertFalse(media.allowPrivateLan)
+            assertEquals("12345678", java.io.File(target.toString()).readText())
+            assertTrue(opened.drop(1).any { it.url.startsWith("$wan/library/streams/7") }, "subtitles must follow the route")
+            assertTrue(opened.none { "192.168.1.10" in it.url })
+        } finally {
+            withContext(NonCancellable) { scope.coroutineContext[Job]?.cancelAndJoin() }
             db.close()
             dir.deleteRecursively()
         }

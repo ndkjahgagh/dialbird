@@ -25,6 +25,7 @@ import com.dialbird.app.data.config.SmbDvrSecretStore
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.TmdbSecretStore
+import com.dialbird.app.data.config.UserSyncRepository
 import com.dialbird.app.data.config.UserSyncSecretStore
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
@@ -792,6 +793,44 @@ class DialbirdV340AuditRemediationCoreVmTest {
                 } while (true)
             }
             assertEquals(secondHistory, db.playbackProgressDao().getAll(secondProfile.id).single { it.itemKey == oldKey })
+        }
+    }
+
+    @Test
+    fun localProgressChangesWinOverARowSyncedFromADeviceWithAFasterClock() = runBlocking {
+        val future = System.currentTimeMillis() + 600_000L
+        fun row(id: String) = PlaybackProgressEntity(
+            itemKey = PlaybackProgressEntity.buildKey("iptv_vod", id), itemType = "iptv_vod", itemId = id, title = id,
+            positionMs = 30_000L, durationMs = 120_000L, updatedAtEpochMs = future,
+        )
+        val prefs = fullModulesPrefs()
+        withStore(
+            prefs = prefs,
+            seedDb = { db -> for (id in listOf("cleared", "finished", "resumed", "again")) db.playbackProgressDao().upsert(row(id)) },
+        ) { store, db, _ ->
+            val sync = UserSyncRepository(db, prefs, InMemorySecretStore())
+            val remote = withContext(Dispatchers.IO) { sync.exportLocalPayload("fast-clock") }
+            suspend fun settle() = withTimeout(10_000) { store.singlePlayback.awaitPendingWatchProgressWrites() }
+            fun save(id: String, positionMs: Long) =
+                store.singlePlayback.saveWatchProgressInternal("iptv_vod", id, id, null, positionMs, 120_000L)
+
+            store.clearWatchProgress(row("cleared").itemKey)
+            save("finished", 60_000L)
+            save("resumed", 60_000L)
+            store.clearWatchProgress(row("again").itemKey)
+            settle()
+            save("finished", 119_000L)
+            save("again", 45_000L)
+            settle()
+
+            withContext(Dispatchers.IO) {
+                val local = sync.exportLocalPayload("local")
+                sync.applyMergedPayload(UserSyncRepository.mergeSyncPayloads(local, remote), local, local.exportedAtEpochMs)
+                assertEquals(
+                    mapOf("resumed" to 60_000L, "again" to 45_000L),
+                    db.playbackProgressDao().getAll().associate { it.itemId to it.positionMs },
+                )
+            }
         }
     }
 
@@ -2465,6 +2504,80 @@ class DialbirdV340AuditRemediationCoreVmTest {
             store.addGameToMultiView(liveGame(3), feedIndex = 0)
             assertEquals(listOf("mv-ch-1", "mv-ch-2"), store.uiState.value.multiView.tileChannels.map { it.channelId })
             assertNotNull(store.toastState.value?.message)
+        }
+    }
+
+    @Test
+    fun jellyfinSeriesDetailOpensAtTheSeasonBeingWatched() = runBlocking {
+        val jfBase = "http://192.168.1.60:8096"
+        val secretStore = InMemorySecretStore().apply {
+            setJellyfinConfig(
+                JellyfinConfig(
+                    enabled = true,
+                    serverUrl = jfBase,
+                    serverName = "JellyfinHome",
+                    userId = "jf-user-1",
+                    username = "Viewer",
+                    accessToken = "jf-tok",
+                    deviceId = "jf-dev-1",
+                ),
+            )
+        }
+        val httpClient = IptvHttpClient(
+            IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = true).newBuilder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val seasonId = req.url.queryParameter("SeasonId").orEmpty()
+                    when (req.url.encodedPath) {
+                        "/Users/jf-user-1/Items/show-1" ->
+                            jsonResponse(req, 200, """{"Id":"show-1","Name":"Dark Harbor","Type":"Series"}""")
+                        "/Shows/show-1/Seasons" -> jsonResponse(
+                            req,
+                            200,
+                            """{"Items":[{"Id":"season-1","Name":"Season 1","Type":"Season"},{"Id":"season-4","Name":"Season 4","Type":"Season"}]}""",
+                        )
+                        "/Shows/show-1/Episodes" -> jsonResponse(
+                            req,
+                            200,
+                            """{"Items":[{"Id":"ep-of-$seasonId","Name":"Episode","Type":"Episode","SeriesId":"show-1","SeasonId":"$seasonId"}]}""",
+                        )
+                        else -> jsonResponse(req, 404, "{}")
+                    }
+                }
+                .build(),
+        )
+        val series = JellyfinItem(id = "show-1", name = "Dark Harbor", type = "Series", libraryViewName = "Shows")
+        val watched = JellyfinItem(
+            id = "s4e2", name = "Episode", type = "Episode", seriesId = "show-1", seasonId = "season-4", libraryViewName = "Shows",
+        )
+        withStore(secretStore = secretStore, httpClient = httpClient) { store, _, _ ->
+            suspend fun openWith(resume: List<JellyfinItem>, nextUp: List<JellyfinItem>): Pair<String?, List<String>> {
+                store.mutableUiState.update { cur ->
+                    cur.copy(
+                        jellyfin = cur.jellyfin.copy(
+                            enabled = true,
+                            isConfigured = true,
+                            serverUrl = jfBase,
+                            userId = "jf-user-1",
+                            resumeItems = resume,
+                            nextUpItems = nextUp,
+                        ),
+                    )
+                }
+                store.openJellyfinDetail(series)
+                val loaded = withTimeout(5_000) {
+                    store.uiState.first { !it.jellyfin.isLoadingDetail && it.jellyfin.detailEpisodes.isNotEmpty() }
+                }.jellyfin
+                return loaded.selectedSeasonId to loaded.detailEpisodes.map { it.id }
+            }
+
+            val earlier = watched.copy(id = "s1e3", seasonId = "season-1", lastPlayedEpochMs = 1_000L)
+            assertEquals(
+                "season-4" to listOf("ep-of-season-4"),
+                openWith(resume = listOf(earlier, watched.copy(lastPlayedEpochMs = 2_000L)), nextUp = emptyList()),
+            )
+            assertEquals("season-4" to listOf("ep-of-season-4"), openWith(resume = emptyList(), nextUp = listOf(watched)))
+            assertEquals("season-1" to listOf("ep-of-season-1"), openWith(resume = emptyList(), nextUp = emptyList()))
         }
     }
 }

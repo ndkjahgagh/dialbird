@@ -177,6 +177,9 @@ internal class PlexControllerContext(
         return if (model.isNotEmpty()) "Dialbird ($model)" else "Dialbird"
     }
 
+    fun serverMachineId(cfg: PlexConfig): String =
+        cfg.serverMachineId.trim().ifBlank { activeEndpoint?.machineIdentifier?.trim().orEmpty() }
+
     fun plexConfigToUiState(cfg: PlexConfig, prev: PlexUiState = PlexUiState()): PlexUiState =
         prev.copy(
             accountScope = PlexOwnership.account(cfg),

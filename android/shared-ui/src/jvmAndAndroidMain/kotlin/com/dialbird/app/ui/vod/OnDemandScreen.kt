@@ -150,8 +150,10 @@ fun OnDemandScreen(
             .distinctBy { it.downloadId }
     }
     val showWatchlistTab = !mods.isPlexOnly && (activeWatchlist.isNotEmpty() || state.unifiedContinueWatching.isNotEmpty())
-    var downloadsTabSelected by rememberSaveable { mutableStateOf(false) }
+    var userSelectedDownloads by rememberSaveable { mutableStateOf(false) }
     var watchlistTabSelected by rememberSaveable { mutableStateOf(false) }
+    // With no library source, Downloads is only a fallback. It must not be saved as the viewer's choice.
+    val downloadsTabSelected = !mods.isPlexOnly && (userSelectedDownloads || (totalSources == 0 && !watchlistTabSelected))
     LaunchedEffect(showWatchlistTab) {
         if (!showWatchlistTab && watchlistTabSelected) watchlistTabSelected = false
     }
@@ -173,7 +175,7 @@ fun OnDemandScreen(
     DisposableEffect(librarySearch, activeKey, canSearch) {
         if (librarySearch != null && canSearch) {
             librarySearch.open = {
-                downloadsTabSelected = false
+                userSelectedDownloads = false
                 watchlistTabSelected = false
                 librarySearch.pending = true
             }
@@ -190,12 +192,10 @@ fun OnDemandScreen(
     val focusRestore = rememberSaveableTvFocusRestoreScope()
     val totalTabs = if (mods.isPlexOnly) 1 else totalSources + 1 + (if (showWatchlistTab) 1 else 0)
     val headerTakesEntry = !mods.isPlexOnly
-    LaunchedEffect(mods.isPlexOnly, totalSources, downloadsTabSelected, watchlistTabSelected) {
+    LaunchedEffect(mods.isPlexOnly, userSelectedDownloads, watchlistTabSelected) {
         if (mods.isPlexOnly) {
-            if (downloadsTabSelected) downloadsTabSelected = false
+            if (userSelectedDownloads) userSelectedDownloads = false
             if (watchlistTabSelected) watchlistTabSelected = false
-        } else if (totalSources == 0 && !downloadsTabSelected && !watchlistTabSelected) {
-            downloadsTabSelected = true
         }
     }
     val headerFocusReturn = remember { RowFocusReturnTarget() }
@@ -356,7 +356,7 @@ fun OnDemandScreen(
                                     down = headerDownFocusRequester
                                 },
                                 onClick = {
-                                    downloadsTabSelected = false
+                                    userSelectedDownloads = false
                                     watchlistTabSelected = false
                                     viewModel.selectOnDemandSource("plex")
                                 },
@@ -382,7 +382,7 @@ fun OnDemandScreen(
                                     down = headerDownFocusRequester
                                 },
                                 onClick = {
-                                    downloadsTabSelected = false
+                                    userSelectedDownloads = false
                                     watchlistTabSelected = false
                                     viewModel.selectOnDemandSource("jellyfin")
                                 },
@@ -406,7 +406,7 @@ fun OnDemandScreen(
                                 down = headerDownFocusRequester
                             },
                             onClick = {
-                                downloadsTabSelected = false
+                                userSelectedDownloads = false
                                 watchlistTabSelected = false
                                 viewModel.selectOnDemandSource(src.id)
                             },
@@ -438,7 +438,7 @@ fun OnDemandScreen(
                             },
                             onClick = {
                                 watchlistTabSelected = false
-                                downloadsTabSelected = true
+                                userSelectedDownloads = true
                             },
                         )
                     }
@@ -460,7 +460,7 @@ fun OnDemandScreen(
                                     down = headerDownFocusRequester
                                 },
                                 onClick = {
-                                    downloadsTabSelected = false
+                                    userSelectedDownloads = false
                                     watchlistTabSelected = true
                                 },
                             )
@@ -593,7 +593,7 @@ fun OnDemandScreen(
                 entryFocusRequester = if (headerTakesEntry) bodyEntryRequester else (contentEntryFocusRequester ?: bodyEntryRequester),
                 upFocusRequester = if (headerTakesEntry) primarySourceFocus else refreshFocusRequester,
                 navigationFocusRequester = navigationFocusRequester,
-                onOpenDownloadsTab = if (headerTakesEntry) ({ downloadsTabSelected = true }) else null,
+                onOpenDownloadsTab = if (headerTakesEntry) ({ userSelectedDownloads = true }) else null,
             )
         } else if (activeKey == "jellyfin" && showJellyfin) {
             JellyfinLibraryBody(
@@ -708,10 +708,7 @@ fun OnDemandScreen(
         val jfCacheAccountKey = remember(state.activeProfile.id, state.jellyfin.serverUrl, state.jellyfin.username) {
             buildJellyfinCacheAccountKey(state.activeProfile.id, state.jellyfin.serverUrl, state.jellyfin.username)
         }
-        val jfItemKind = if (jfKind == VodKind.SERIES) "jellyfin_series" else "jellyfin_movie"
-        val jfInWatchlist = remember(detailItem.id, jfItemKind, state.vodWatchlist) {
-            viewModel.isInVodWatchlist(detailItem.id, jfItemKind, "jellyfin")
-        }
+        val jfInWatchlist = remember(detailItem, state.vodWatchlist) { viewModel.isInJellyfinWatchlist(detailItem) }
         val jfWatchlistPoster = remember(
             state.jellyfin.serverUrl,
             detailItem.id,
@@ -741,16 +738,7 @@ fun OnDemandScreen(
                 )
             },
             isInWatchlist = jfInWatchlist,
-            onToggleWatchlist = {
-                viewModel.toggleVodWatchlist(
-                    itemId = detailItem.id,
-                    itemKind = jfItemKind,
-                    sourceId = "jellyfin",
-                    title = jfTitle,
-                    posterUrl = jfWatchlistPoster,
-                    year = jfYear,
-                )
-            },
+            onToggleWatchlist = { viewModel.toggleJellyfinWatchlist(detailItem, jfWatchlistPoster) },
             onSelectSeason = viewModel::selectJellyfinSeason,
             onPlayItem = { targetItem, nextEp, queue, startOver ->
                 viewModel.dismissJellyfinDetail()

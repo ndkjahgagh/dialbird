@@ -219,7 +219,7 @@ internal fun LeagueStandingsTab(
                                     Text("#", color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(24.dp))
                                     Text(stringResource(Res.string.sports_standings_col_team), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                                     Text(stringResource(Res.string.sports_standings_col_wl), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(58.dp), textAlign = TextAlign.End)
-                                    Text(if (usePoints) "PTS" else stringResource(Res.string.sports_standings_col_pct), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(46.dp), textAlign = TextAlign.End)
+                                    Text(stringResource(if (usePoints) Res.string.sports_standings_col_pts else Res.string.sports_standings_col_pct), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(46.dp), textAlign = TextAlign.End)
                                     Text(stringResource(Res.string.sports_standings_col_gb), color = DialbirdTextSubtle, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(38.dp), textAlign = TextAlign.End)
                                 }
                                 Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))

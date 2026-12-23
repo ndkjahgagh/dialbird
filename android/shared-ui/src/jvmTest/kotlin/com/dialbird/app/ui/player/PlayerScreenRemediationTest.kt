@@ -12,9 +12,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isFocusable
 import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.onAllNodesWithText
@@ -22,6 +28,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import coil3.compose.LocalPlatformContext
@@ -29,10 +36,13 @@ import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.size.Size
 import com.dialbird.app.ActivePlaybackState
+import com.dialbird.app.ActiveSeriesEpisodeOption
 import com.dialbird.app.DialbirdStore
+import com.dialbird.app.JellyfinChapterInfo
 import com.dialbird.app.JellyfinTrickplayTileSpec
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
+import com.dialbird.app.StreamVariantOption
 import com.dialbird.app.data.config.CaptionStylePrefs
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.InMemoryPreferencesStore
@@ -83,16 +93,21 @@ import com.dialbird.app.vm.core.JvmStorePlatformHost
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodKind
 import com.dialbird.shared.ui.generated.resources.Res
+import com.dialbird.shared.ui.generated.resources.common_close
 import com.dialbird.shared.ui.generated.resources.common_global
 import com.dialbird.shared.ui.generated.resources.common_ms_plus_short
 import com.dialbird.shared.ui.generated.resources.common_pause
 import com.dialbird.shared.ui.generated.resources.common_play
 import com.dialbird.shared.ui.generated.resources.common_reset
 import com.dialbird.shared.ui.generated.resources.guide_column_channel
+import com.dialbird.shared.ui.generated.resources.player_chapters_button
+import com.dialbird.shared.ui.generated.resources.player_episodes_adjacent_title
+import com.dialbird.shared.ui.generated.resources.player_go_back_to
 import com.dialbird.shared.ui.generated.resources.player_mini_guide
 import com.dialbird.shared.ui.generated.resources.player_record
 import com.dialbird.shared.ui.generated.resources.player_skip_intro
 import com.dialbird.shared.ui.generated.resources.player_sleep_timer
+import com.dialbird.shared.ui.generated.resources.player_switch_stream_button
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -241,7 +256,11 @@ class PlayerScreenRemediationTest {
         override fun close() = closeBlock()
     }
 
-    private fun createStoreFixture(channelCount: Int = 2, onStopRecording: (String) -> Unit = {}): PlayerStoreFixture {
+    private fun createStoreFixture(
+        channelCount: Int = 2,
+        hasCatchup: Boolean = false,
+        onStopRecording: (String) -> Unit = {},
+    ): PlayerStoreFixture {
         val originalLocale = Locale.getDefault()
         Locale.setDefault(Locale.ENGLISH)
         val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-player-test-main") }
@@ -259,6 +278,8 @@ class PlayerScreenRemediationTest {
                 title = title,
                 bucket = title.substringBefore(' '),
                 visibility = "visible",
+                hasCatchup = hasCatchup,
+                catchupDays = if (hasCatchup) 3 else 0,
             )
         }
         runBlocking {
@@ -1305,6 +1326,180 @@ class PlayerScreenRemediationTest {
                 listOf(110_000L, 165_000L),
                 fixture.engine.seekTargets.toList(),
             )
+        }
+    }
+
+    private val twoVariants = listOf(
+        StreamVariantOption(variantId = "v-1", label = "Feed one", streamUrl = "https://example.invalid/v1.m3u8"),
+        StreamVariantOption(variantId = "v-2", label = "Feed two", streamUrl = "https://example.invalid/v2.m3u8"),
+    )
+    private val twoChapters = listOf(
+        JellyfinChapterInfo(index = 0, name = "Opening", startMs = 0L),
+        JellyfinChapterInfo(index = 1, name = "Finale", startMs = 60_000L),
+    )
+
+    private fun openCatchupChannel(fixture: PlayerStoreFixture) {
+        fixture.store.openChannelInSinglePlayer(fixture.channels.first())
+        runBlocking {
+            withTimeout(5_000L) {
+                fixture.store.uiState.first { it.singlePlayer.isSinglePlayerOpen && it.singlePlayer.isLiveStream }
+            }
+        }
+    }
+
+    private fun updateSinglePlayer(fixture: PlayerStoreFixture, transform: (ActivePlaybackState) -> ActivePlaybackState) {
+        fixture.store.uiStateAccess.update { it.copy(singlePlayer = transform(it.singlePlayer)) }
+    }
+
+    private fun ComposeUiTest.setTvPlayer(fixture: PlayerStoreFixture, parentRules: () -> ParentRules? = { null }) {
+        setContent {
+            val st by fixture.store.uiState.collectAsStateMultiplatform()
+            val bridge = remember { object : PlatformUiBridge {} }
+            CompositionLocalProvider(
+                LocalIsTvDevice provides true,
+                LocalDialbirdPlatformUi provides bridge,
+            ) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                    ProvidePlatformBackHost {
+                        Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                            PlayerScreen(
+                                viewModel = fixture.store,
+                                state = st.copy(isTvDevice = true, parent = parentRules() ?: st.parent),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        settlePlayer()
+    }
+
+    private fun ComposeUiTest.settlePlayer() {
+        waitForIdle()
+        mainClock.advanceTimeBy(300L)
+        waitForIdle()
+    }
+
+    private fun ComposeUiTest.osdPill(label: String): SemanticsNodeInteraction =
+        onNode(hasText(label) and isFocusable() and !hasAnyAncestor(isDialog()))
+
+    private fun ComposeUiTest.openFromOsdPill(label: String) {
+        osdPill(label).requestFocus()
+        waitForIdle()
+        osdPill(label).performKeyInput { pressKey(Key.Enter) }
+        settlePlayer()
+        assertEquals("Expected a dialog from the $label pill", 1, onAllNodes(isDialog()).fetchSemanticsNodes().size)
+    }
+
+    private fun ComposeUiTest.closeDialog() {
+        val closeLabel = runBlocking { getString(Res.string.common_close) }
+        val close = onNode(hasText(closeLabel) and isFocusable() and hasAnyAncestor(isDialog()))
+        close.requestFocus()
+        waitForIdle()
+        close.performKeyInput { pressKey(Key.Enter) }
+        settlePlayer()
+        assertTrue(onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty())
+    }
+
+    /** The dialog's data went away: the player must act as if the viewer had closed it. */
+    private fun ComposeUiTest.assertDialogReleasedPlayer(pauseLabel: String) {
+        settlePlayer()
+        assertTrue(onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty())
+        osdPill(pauseLabel).assertIsFocused()
+        mainClock.advanceTimeBy(7_500L)
+        settlePlayer()
+        assertTrue(
+            "Controls must auto-hide once the dialog is gone",
+            onAllNodesWithText(pauseLabel).fetchSemanticsNodes().isEmpty(),
+        )
+    }
+
+    @Test
+    fun streamVariantsDialogReleasesPlayerWhenOnlyOneVariantRemains() = runComposeUiTest {
+        createStoreFixture().use { fixture ->
+            openTestVodSession(fixture)
+            updateSinglePlayer(fixture) { it.copy(streamVariants = twoVariants) }
+            val pauseLabel = runBlocking { getString(Res.string.common_pause) }
+            setTvPlayer(fixture)
+            openFromOsdPill(runBlocking { getString(Res.string.player_switch_stream_button) })
+
+            updateSinglePlayer(fixture) { it.copy(streamVariants = twoVariants.take(1)) }
+            assertDialogReleasedPlayer(pauseLabel)
+
+            updateSinglePlayer(fixture) { it.copy(streamVariants = twoVariants) }
+            settlePlayer()
+            assertTrue("The dialog must not reopen by itself", onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty())
+        }
+    }
+
+    @Test
+    fun chaptersDialogReleasesPlayerWhenChaptersDisappear() = runComposeUiTest {
+        createStoreFixture().use { fixture ->
+            openTestVodSession(fixture)
+            updateSinglePlayer(fixture) { it.copy(jellyfinChapters = twoChapters) }
+            val pauseLabel = runBlocking { getString(Res.string.common_pause) }
+            setTvPlayer(fixture)
+            openFromOsdPill(runBlocking { getString(Res.string.player_chapters_button) })
+
+            updateSinglePlayer(fixture) { it.copy(jellyfinChapters = emptyList()) }
+            assertDialogReleasedPlayer(pauseLabel)
+        }
+    }
+
+    @Test
+    fun goBackDialogReleasesPlayerWhenReplaysBecomeLocked() = runComposeUiTest {
+        createStoreFixture(hasCatchup = true).use { fixture ->
+            openCatchupChannel(fixture)
+            val pauseLabel = runBlocking { getString(Res.string.common_pause) }
+            var rules by mutableStateOf<ParentRules?>(null)
+            setTvPlayer(fixture) { rules }
+            openFromOsdPill(runBlocking { getString(Res.string.player_go_back_to) })
+
+            rules = ParentRules(enabled = true, unlocked = false, lockReplays = true)
+            assertDialogReleasedPlayer(pauseLabel)
+        }
+    }
+
+    @Test
+    fun closingVodOsdDialogsReturnsTvFocusToTheirPill() = runComposeUiTest {
+        createStoreFixture().use { fixture ->
+            openTestVodSession(fixture)
+            // A paused player keeps its controls on screen for the whole test.
+            fixture.store.togglePauseSinglePlayer()
+            runBlocking { withTimeout(5_000L) { fixture.store.uiState.first { it.singlePlayer.isPaused } } }
+            updateSinglePlayer(fixture) {
+                it.copy(
+                    streamVariants = twoVariants,
+                    jellyfinChapters = twoChapters,
+                    adjacentEpisodes = listOf(
+                        ActiveSeriesEpisodeOption(episodeId = "ep-1", title = "Pilot", isCurrent = true),
+                        ActiveSeriesEpisodeOption(episodeId = "ep-2", title = "Second"),
+                    ),
+                )
+            }
+            setTvPlayer(fixture)
+            for (resource in listOf(
+                Res.string.player_episodes_adjacent_title,
+                Res.string.player_switch_stream_button,
+                Res.string.player_chapters_button,
+            )) {
+                val label = runBlocking { getString(resource) }
+                openFromOsdPill(label)
+                closeDialog()
+                osdPill(label).assertIsFocused()
+            }
+        }
+    }
+
+    @Test
+    fun closingGoBackDialogReturnsTvFocusToItsPill() = runComposeUiTest {
+        createStoreFixture(hasCatchup = true).use { fixture ->
+            openCatchupChannel(fixture)
+            setTvPlayer(fixture)
+            val label = runBlocking { getString(Res.string.player_go_back_to) }
+            openFromOsdPill(label)
+            closeDialog()
+            osdPill(label).assertIsFocused()
         }
     }
 }

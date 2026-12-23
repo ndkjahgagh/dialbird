@@ -163,7 +163,7 @@ fun SettingsScreen(
     val focusRestore = rememberTvFocusRestoreScope()
     val gridState = rememberLazyGridState()
     val jumpScope = rememberCoroutineScope()
-    val syncDrafts = remember(state.activeProfile.id, state.userSyncConfig) { UserSyncDrafts(state.userSyncConfig) }
+    val syncDrafts = rememberUserSyncDrafts(state.userSyncConfig, state.activeProfile.id)
 
     val cardAnchorRequesters = remember { SettingsCardId.entries.associateWith { FocusRequester() } }
     var lastMarkedCard by remember { mutableStateOf<SettingsCardId?>(null) }

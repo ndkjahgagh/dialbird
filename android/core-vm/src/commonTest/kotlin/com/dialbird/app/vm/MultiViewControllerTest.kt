@@ -98,6 +98,8 @@ class MultiViewControllerTest {
             rules: ParentRules,
             channelPrefs: Map<String, ChannelPrefEntity>,
         ) = allows && channel.channelId != blockedChannelId
+        val overLimit = mutableSetOf<String>()
+        override suspend fun allowsCurrentBroadcast(channel: ChannelEntity) = channel.channelId !in overLimit
         override fun resolveAuthoritativeChannel(channel: ChannelEntity) = channel
         override fun liveRequest(channel: ChannelEntity): ResolvedPlaybackRequest? {
             liveRequests += channel.channelId
@@ -1319,6 +1321,7 @@ class MultiViewControllerTest {
         val host = object : MultiViewHost {
             override fun isHostForeground() = true
             override fun allowsChannelWithPrefs(channel: ChannelEntity, rules: ParentRules, channelPrefs: Map<String, ChannelPrefEntity>) = true
+            override suspend fun allowsCurrentBroadcast(channel: ChannelEntity) = true
             override fun resolveAuthoritativeChannel(channel: ChannelEntity) = channel
             override fun liveRequest(channel: ChannelEntity) = ResolvedPlaybackRequest(url = channel.streamRef, userAgent = "DialbirdTest")
             override fun currentEngineConfig(channelId: String?) = PlayerEngineConfig()
@@ -1573,6 +1576,110 @@ class MultiViewControllerTest {
 
         e.c.clearTileZoomZeroRebuffer()
         assertEquals(listOf("2-split/1/2/true", "2x2/1/2/false"), e.tiles.caps)
+        e.parent.cancel()
+    }
+
+    private val restrictedRules = ParentRules(enabled = true, unlocked = false, maxRating = "TV-G")
+    private val ratingMessage = VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL.name
+
+    private fun Env.plays() = tiles.calls.filter { it.startsWith("play") }
+
+    @Test
+    fun overLimitProgrammeNeverStartsWhenTilesAreAssigned() = runTest(dispatcher) {
+        val e = env(mvState().copy(parent = restrictedRules))
+        e.host.playable = setOf("a", "b", "c")
+        e.host.overLimit += listOf("a", "c")
+        repeat(3) { e.tiles.slots[it] = FakeSlot(it, "") }
+        e.c.assignMultiViewChannels(chans.take(3))
+        advanceTimeBy(500)
+        runCurrent()
+        assertEquals(listOf("play1:b:https://x/b.ts"), e.plays())
+        assertEquals(mapOf(0 to ratingMessage, 2 to ratingMessage), e.ui.value.multiView.tileErrors)
+        e.parent.cancel()
+    }
+
+    @Test
+    fun overLimitProgrammeNeverStartsWhenAPresetIsLoaded() = runTest(dispatcher) {
+        val e = env(mvState().copy(parent = restrictedRules))
+        e.host.playable = setOf("a", "b")
+        e.host.overLimit += "b"
+        repeat(2) { e.tiles.slots[it] = FakeSlot(it, "") }
+        e.c.loadMultiViewPreset(
+            MultiViewPresetEntity(
+                id = "p1", name = "Sat", layoutMode = "2x2", channelIdsJson = "[\"a\",\"b\"]", createdAtEpochMs = 1L,
+            ),
+        )
+        advanceTimeBy(500)
+        runCurrent()
+        assertEquals(listOf("play0:a:https://x/a.ts"), e.plays())
+        assertEquals(mapOf(1 to ratingMessage), e.ui.value.multiView.tileErrors)
+        e.parent.cancel()
+    }
+
+    @Test
+    fun swapToOverLimitProgrammeKeepsThePlayingTile() = runTest(dispatcher) {
+        val e = env(mvState(tiles = chans.take(2)).copy(parent = restrictedRules))
+        e.host.playable = setOf("c", "d")
+        e.host.overLimit += "c"
+        repeat(2) { e.tiles.slots[it] = FakeSlot(it, chans[it].channelId) }
+        e.c.swapMultiViewTile(0, chans[2])
+        runCurrent()
+        assertTrue(e.tiles.calls.isEmpty())
+        assertEquals(listOf("a", "b"), e.ui.value.multiView.tileChannels.map { it.channelId })
+        assertEquals(ratingMessage, e.lastToast())
+        e.c.swapMultiViewTile(0, chans[3])
+        runCurrent()
+        assertEquals(listOf("play0:d:https://x/d.ts"), e.plays())
+        e.parent.cancel()
+    }
+
+    @Test
+    fun retryOfOverLimitProgrammeReleasesTheTileUntilItIsAllowed() = runTest(dispatcher) {
+        val e = env(mvState(tiles = chans.take(2)).copy(parent = restrictedRules))
+        e.host.playable = setOf("a", "b")
+        e.host.overLimit += "b"
+        repeat(2) { e.tiles.slots[it] = FakeSlot(it, chans[it].channelId) }
+        e.c.retryMultiViewTile(1)
+        runCurrent()
+        assertTrue(e.plays().isEmpty())
+        assertEquals(listOf(1), e.tiles.released)
+        assertEquals(ratingMessage, e.ui.value.multiView.tileErrors[1])
+        e.host.overLimit.clear()
+        e.c.retryMultiViewTile(1)
+        runCurrent()
+        assertEquals(listOf("play1:b:https://x/b.ts"), e.plays())
+        assertTrue(e.ui.value.multiView.tileErrors.isEmpty())
+        e.parent.cancel()
+    }
+
+    @Test
+    fun standbyShowingOverLimitProgrammeIsNotUsed() = runTest(dispatcher) {
+        for (blocked in listOf(false, true)) {
+            val e = recoveryEnv()
+            e.ui.update { it.copy(parent = restrictedRules) }
+            if (blocked) e.host.overLimit += "b"
+            // The first gateway error has no mirror to try, so it goes straight to the standby.
+            e.failSecondTile()
+            runCurrent()
+            if (blocked) {
+                assertTrue(e.plays().isEmpty())
+                assertEquals("a", e.ui.value.multiView.tileChannels[1].channelId)
+                assertEquals("offline", e.ui.value.multiView.tileErrors[1])
+            } else {
+                assertEquals(listOf("play1:b:https://x/b.ts"), e.plays())
+            }
+            e.parent.cancel()
+        }
+    }
+
+    @Test
+    fun programmeCrossingTheLimitStopsOnlyItsOwnTile() = runTest(dispatcher) {
+        val e = env(mvState(tiles = chans.take(3)).copy(parent = restrictedRules))
+        repeat(3) { e.tiles.slots[it] = FakeSlot(it, chans[it].channelId) }
+        e.c.blockTilesForBroadcast("a")
+        assertEquals(listOf(0), e.tiles.released)
+        assertEquals(mapOf(0 to ratingMessage), e.ui.value.multiView.tileErrors)
+        assertTrue(e.ui.value.multiView.audioPlayingTileIndex != 0)
         e.parent.cancel()
     }
 

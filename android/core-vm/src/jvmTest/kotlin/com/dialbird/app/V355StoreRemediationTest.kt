@@ -378,6 +378,84 @@ class V355StoreRemediationTest {
         }
     }
 
+    // ==================== Jellyfin Watchlist Identity ====================
+
+    private fun jellyfinEpisode(id: String, rating: String = "TV-G") = JellyfinItem(
+        id = id, name = "Episode $id", type = "Episode", seriesId = "show-1", seriesName = "Dark Harbor",
+        officialRating = rating, libraryViewName = "Shows",
+    )
+
+    private val jellyfinSeries = JellyfinItem(
+        id = "show-1", name = "Dark Harbor", type = "Series", officialRating = "TV-G", libraryViewName = "Shows",
+    )
+
+    private fun listedJellyfinIds(store: DialbirdStore): List<String> =
+        store.uiState.value.vodWatchlist.filter { !it.deleted }.map { it.itemId }
+
+    @Test
+    fun jellyfinEpisodesAndSeriesShareOneWatchlistEntry() = runIsolatedStoreTest { store, _, _, _, _, _ ->
+        assertTrue(store.toggleJellyfinWatchlist(jellyfinEpisode("ep-1"), posterUrl = ""))
+        assertEquals(listOf("show-1"), listedJellyfinIds(store))
+        for (item in listOf(jellyfinEpisode("ep-1"), jellyfinEpisode("ep-2"), jellyfinSeries)) {
+            assertTrue(store.isInJellyfinWatchlist(item), item.id)
+        }
+
+        assertFalse(store.toggleJellyfinWatchlist(jellyfinEpisode("ep-2"), posterUrl = ""))
+        assertTrue(listedJellyfinIds(store).isEmpty())
+        assertFalse(store.isInJellyfinWatchlist(jellyfinSeries))
+    }
+
+    @Test
+    fun jellyfinWatchlistEntrySavedUnderAnEpisodeIdCanStillBeRemoved() = runIsolatedStoreTest { store, _, _, _, _, _ ->
+        store.toggleVodWatchlist("ep-1", "jellyfin_series", "jellyfin", "Dark Harbor")
+        assertTrue(store.isInJellyfinWatchlist(jellyfinEpisode("ep-1")))
+
+        assertFalse(store.toggleJellyfinWatchlist(jellyfinEpisode("ep-1"), posterUrl = ""))
+        assertTrue(listedJellyfinIds(store).isEmpty())
+    }
+
+    @Test
+    fun jellyfinWatchlistChecksTheRatingOfTheEpisodeInHand() = runIsolatedStoreTest { store, _, _, _, _, _ ->
+        store.uiStateAccess.update {
+            it.copy(
+                activeProfile = UserProfileEntity(id = "kid-1", name = "Kid", isKidsProfile = true),
+                kidsSettingsUnlocked = true,
+            )
+        }
+        assertFalse(store.toggleJellyfinWatchlist(jellyfinEpisode("ep-1", rating = "TV-MA"), posterUrl = ""))
+        assertFalse(store.toggleJellyfinWatchlist(jellyfinEpisode("ep-1", rating = ""), posterUrl = ""))
+        assertTrue(listedJellyfinIds(store).isEmpty())
+
+        assertTrue(store.toggleJellyfinWatchlist(jellyfinEpisode("ep-1", rating = "TV-G"), posterUrl = ""))
+        assertEquals(listOf("show-1"), listedJellyfinIds(store))
+    }
+
+    @Test
+    fun jellyfinSeriesWatchlistEntryOpensFromALoadedEpisode() = runIsolatedStoreTest { store, _, _, _, _, _ ->
+        store.uiStateAccess.update {
+            it.copy(
+                modulesConfigured = true,
+                enabledModules = EnabledAppModules(iptvLive = true, jellyfin = true),
+                jellyfin = it.jellyfin.copy(
+                    enabled = true,
+                    isConfigured = true,
+                    serverUrl = "https://jf.example.invalid",
+                    nextUpItems = listOf(jellyfinEpisode("ep-7")),
+                ),
+            )
+        }
+        store.openWatchlistEntry(
+            VodWatchlistItem(
+                profileId = store.uiState.value.activeProfile.id, itemKey = "jellyfin:show-1", itemKind = "jellyfin_series",
+                itemId = "show-1", sourceId = "jellyfin", title = "Dark Harbor",
+            ),
+        )
+        val detail = assertNotNull(store.uiState.value.jellyfin.selectedDetailItem)
+        assertEquals("show-1", detail.id)
+        assertEquals("Series", detail.type)
+        assertEquals("", store.uiState.value.jellyfin.searchQuery)
+    }
+
     // ==================== P1-11 & P1-20: Backup Lock Release, Biometric Reset & 11 Settings ====================
 
     @Test

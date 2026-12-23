@@ -137,6 +137,7 @@ class MultiViewAndSyncRemediationTest {
             observedRules += rules
             return allows && channel.channelId != blockedChannelId
         }
+        override suspend fun allowsCurrentBroadcast(channel: ChannelEntity) = true
         override fun resolveAuthoritativeChannel(channel: ChannelEntity) = channel
         override fun liveRequest(channel: ChannelEntity): ResolvedPlaybackRequest? {
             liveRequests += channel.channelId

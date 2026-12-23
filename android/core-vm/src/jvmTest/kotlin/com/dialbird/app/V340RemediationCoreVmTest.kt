@@ -1753,6 +1753,7 @@ class V340RemediationCoreVmTest {
                 state = "stopped",
                 positionMs = 0L,
                 durationMs = 10_000L,
+                owner = null,
             )
 
             // Export encrypted v3.4 backup and restore after clearing state

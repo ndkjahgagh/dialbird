@@ -11,6 +11,7 @@ import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexOfflineOutboxSyncer
 import com.dialbird.app.plex.PlexPlaybackPlan
+import com.dialbird.app.plex.PlexSessionOwner
 import com.dialbird.app.vm.hasConfiguredBaseUrl
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -52,6 +53,7 @@ internal class PlexTimelineAndOutboxDelegate(
         durationMsProvider: () -> Long,
         pausedProvider: () -> Boolean,
         sessionIdentifier: String = PlatformCrypto.generateUuid(),
+        owner: PlexSessionOwner?,
     ) {
         heartbeatJob?.cancel()
         val sessionGen = ctx.plexSessionGen.get()
@@ -81,6 +83,7 @@ internal class PlexTimelineAndOutboxDelegate(
                         positionMs = posMs,
                         durationMs = durMs,
                         forceOffline = false,
+                        owner = owner,
                     )
                 }
             }
@@ -99,6 +102,7 @@ internal class PlexTimelineAndOutboxDelegate(
         positionMs: Long,
         durationMs: Long,
         forceOffline: Boolean = false,
+        owner: PlexSessionOwner?,
     ) {
         if (!ctx.isPlexModuleEnabled()) return
         val sessionGen = ctx.plexSessionGen.get()
@@ -111,8 +115,21 @@ internal class PlexTimelineAndOutboxDelegate(
                 positionMs = positionMs,
                 durationMs = durationMs,
                 forceOffline = forceOffline,
+                owner = owner,
             )
         }
+    }
+
+    /** Blank when the session's own user has no usable token; the report must then be queued, never sent as someone else. */
+    private fun reportToken(cfg: PlexConfig, owner: PlexSessionOwner?): String {
+        if (owner == null) return cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
+        val currentServerId = ctx.serverMachineId(cfg)
+        if (owner.serverMachineId.isNotBlank() && currentServerId.isNotBlank() && owner.serverMachineId != currentServerId) return ""
+        if (owner.homeUserUuid.isNotBlank()) return cfg.effectiveTokenForUser(owner.homeUserUuid, strict = true)
+        if (!cfg.hasTrackedHomeUsers) return cfg.effectiveTokenForUser(strict = false)
+        // The session predates Home user tracking, so it belongs to the account owner.
+        val accountOwner = cfg.ownerUserUuid.trim()
+        return if (accountOwner.isEmpty()) "" else cfg.effectiveTokenForUser(accountOwner, strict = true)
     }
 
     private suspend fun reportTimelineOrQueueInternal(
@@ -122,6 +139,7 @@ internal class PlexTimelineAndOutboxDelegate(
         positionMs: Long,
         durationMs: Long,
         forceOffline: Boolean,
+        owner: PlexSessionOwner?,
     ) {
         val safeDur = durationMs.coerceAtLeast(0L)
         val safePos = if (safeDur > 0L) positionMs.coerceIn(0L, safeDur) else positionMs.coerceAtLeast(0L)
@@ -165,10 +183,11 @@ internal class PlexTimelineAndOutboxDelegate(
                         positionMs = safePos,
                         durationMs = safeDur,
                         markedWatched = reachedThreshold,
+                        owner = owner,
                     )
                     return@withLock
                 }
-                val token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
+                val token = reportToken(cfg, owner)
                 if (token.isBlank()) {
                     if (transcodeToStopOnStopped != null) {
                     ctx.stopTranscodeSessionBestEffort(plexClient, transcodeToStopOnStopped)
@@ -179,6 +198,7 @@ internal class PlexTimelineAndOutboxDelegate(
                         positionMs = safePos,
                         durationMs = safeDur,
                         markedWatched = reachedThreshold,
+                        owner = owner,
                     )
                     return@withLock
                 }
@@ -211,6 +231,7 @@ internal class PlexTimelineAndOutboxDelegate(
                         positionMs = safePos,
                         durationMs = safeDur,
                         markedWatched = reachedThreshold,
+                        owner = owner,
                     )
                     return@withLock
                 }
@@ -264,6 +285,7 @@ internal class PlexTimelineAndOutboxDelegate(
                             positionMs = safePos,
                             durationMs = safeDur,
                             markedWatched = true,
+                            owner = owner,
                         )
                     }
                 }
@@ -328,16 +350,34 @@ internal class PlexTimelineAndOutboxDelegate(
         positionMs: Long,
         durationMs: Long,
         markedWatched: Boolean,
-        expectedProfileId: String? = null,
-        serverMachineIdOverride: String? = null,
-        userUuidOverride: String? = null,
+        owner: PlexSessionOwner?,
+    ) = queueOfflineProgressLocked(
+        cfg = cfg,
+        ratingKey = ratingKey,
+        positionMs = positionMs,
+        durationMs = durationMs,
+        markedWatched = markedWatched,
+        expectedProfileId = owner?.profileId,
+        serverMachineIdOverride = owner?.serverMachineId,
+        userUuidOverride = owner?.homeUserUuid,
+    )
+
+    private suspend fun queueOfflineProgressLocked(
+        cfg: PlexConfig,
+        ratingKey: String,
+        positionMs: Long,
+        durationMs: Long,
+        markedWatched: Boolean,
+        expectedProfileId: String?,
+        serverMachineIdOverride: String?,
+        userUuidOverride: String?,
     ) {
         val cleanKey = ratingKey.trim()
         if (cleanKey.isEmpty()) return
         val profileId = expectedProfileId?.trim()?.takeIf { it.isNotEmpty() } ?: ctx.ui.value.activeProfile.id
         val userUuid = userUuidOverride?.trim() ?: cfg.activeHomeUserUuid.trim()
         val machineId = serverMachineIdOverride?.trim()?.takeIf { it.isNotEmpty() }
-            ?: cfg.serverMachineId.trim().ifBlank { ctx.activeEndpoint?.machineIdentifier?.trim().orEmpty() }
+            ?: ctx.serverMachineId(cfg)
         val wallNowMs = ctx.clock()
         val revisionMs = when {
             lastOutboxWallClockMs == Long.MIN_VALUE -> {
@@ -466,7 +506,7 @@ internal class PlexTimelineAndOutboxDelegate(
                 stoppedSessions.add(plan.sessionIdentifier)
             }
             val baseUrl = resolvedBaseUrl
-            val token = if (capturedBase != null) plan.token else cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
+            val token = if (capturedBase != null) plan.token else reportToken(cfg, plan.owner)
             if (baseUrl == null || token.isBlank()) {
                 if (cfg.isConfigured) {
                     queueOfflineProgressLocked(
@@ -475,6 +515,7 @@ internal class PlexTimelineAndOutboxDelegate(
                         positionMs = safePos,
                         durationMs = dur,
                         markedWatched = reachedThreshold,
+                        owner = plan.owner,
                     )
                 }
                 return@withLock
@@ -518,6 +559,7 @@ internal class PlexTimelineAndOutboxDelegate(
                     positionMs = safePos,
                     durationMs = dur,
                     markedWatched = reachedThreshold,
+                    owner = plan.owner,
                 )
                 return@withLock
             }
@@ -548,6 +590,7 @@ internal class PlexTimelineAndOutboxDelegate(
                         positionMs = safePos,
                         durationMs = dur,
                         markedWatched = true,
+                        owner = plan.owner,
                     )
                 }
             }

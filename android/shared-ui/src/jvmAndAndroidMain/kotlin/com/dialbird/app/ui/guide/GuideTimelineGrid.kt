@@ -1108,6 +1108,8 @@ internal fun VirtualizedTimelineEpgView(
                 }.first { it }
             }
             delay(16L)
+            // A row change clears the request before this effect is cancelled by recomposition.
+            if (pendingEdgeRestore != pending) return@LaunchedEffect
             runCatching { edgeRestoreRequester.requestFocus() }
             pendingEdgeRestore = null
         }
@@ -1216,6 +1218,7 @@ internal fun VirtualizedTimelineEpgView(
                 if (rawH >= minRowH && rawH <= minRowH * 1.35f) rawH.dp else null
             } else null
             val navigateAboveTopRow: () -> Boolean = {
+                pendingEdgeRestore = null
                 val spotShown = showPinnedSpotlight || showScrollableSpotlight
                 if (spotShown && spotlightActionFocusRequester != null &&
                     runCatching { spotlightActionFocusRequester.requestFocus() }.getOrDefault(false)
@@ -1251,6 +1254,7 @@ internal fun VirtualizedTimelineEpgView(
                                 val target = computePageJumpTargetRow(baseIdx, -1, visibleFullRows, channels.size)
                                 spotlightState.focusedRowIndex = target
                                 channels.getOrNull(target)?.let { spotlightState.focusedChannelId = it.channelId }
+                                pendingEdgeRestore = null
                                 pendingRowFocusIdx = target
                                 true
                             }
@@ -1259,6 +1263,7 @@ internal fun VirtualizedTimelineEpgView(
                                 val target = computePageJumpTargetRow(baseIdx, 1, visibleFullRows, channels.size)
                                 spotlightState.focusedRowIndex = target
                                 channels.getOrNull(target)?.let { spotlightState.focusedChannelId = it.channelId }
+                                pendingEdgeRestore = null
                                 pendingRowFocusIdx = target
                                 true
                             }
@@ -1447,6 +1452,7 @@ internal fun VirtualizedTimelineEpgView(
                             if (target != null) {
                                 spotlightState.focusedRowIndex = target
                                 spotlightState.focusedChannelId = channels[target].channelId
+                                pendingEdgeRestore = null
                                 pendingRowFocusIdx = target
                                 true
                             } else {

@@ -2143,6 +2143,7 @@
     <string name="sports_standings_col_team">球队</string>
     <string name="sports_standings_col_wl">胜-负</string>
     <string name="sports_standings_col_pct">胜率</string>
+    <string name="sports_standings_col_pts">积分</string>
     <string name="sports_standings_col_gb">胜差</string>
     <string name="player_stats_engine_line">引擎：%1$s</string>
     <string name="player_stats_plex_route_line">Plex：%1$s · 路由：%2$s</string>

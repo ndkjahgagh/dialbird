@@ -5,6 +5,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -18,11 +21,13 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isFocusable
+import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -1135,6 +1140,206 @@ class OnDemandAndPlexRemediationTest {
             assertEquals(listOf(true), vodStartOverCalls)
         } finally {
             Locale.setDefault(prevLocale)
+        }
+    }
+
+    private fun seasonsFixture(): VodDetailInfo = VodDetailInfo(
+        item = VodCatalogItem(
+            id = "vod-ser-4",
+            sourceId = "src-1",
+            kind = VodKind.SERIES,
+            title = "Dark Harbor",
+            categoryId = "cat-1",
+            categoryName = "Drama",
+        ),
+        seasons = (1..4).associateWith { season ->
+            listOf(
+                VodEpisodeItem(
+                    id = "ep-s$season",
+                    seasonNumber = season,
+                    episodeNumber = 1,
+                    title = "Opening $season",
+                    durationSec = 2400,
+                ),
+            )
+        },
+    )
+
+    private fun episodeProgress(itemId: String, updatedAtEpochMs: Long): Pair<String, PlaybackProgressEntity> {
+        val key = PlaybackProgressEntity.buildKey("iptv_vod", itemId)
+        return key to PlaybackProgressEntity(
+            itemKey = key,
+            itemType = "iptv_vod",
+            itemId = itemId,
+            title = itemId,
+            positionMs = 120_000L,
+            durationMs = 2_400_000L,
+            updatedAtEpochMs = updatedAtEpochMs,
+        )
+    }
+
+    private fun assertInitialSeason(expectedSeason: Int, progress: Map<String, PlaybackProgressEntity>) = runComposeUiTest {
+        val prevLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.ENGLISH)
+            val host = RecordingArtworkHost()
+            val detail = seasonsFixture()
+            var progressByKey by mutableStateOf(progress)
+            val otherSeason = if (expectedSeason == 1) 2 else 1
+            val expectedLabel = runBlocking { getString(Res.string.vod_season_label, expectedSeason) }
+            val otherLabel = runBlocking { getString(Res.string.vod_season_label, otherSeason) }
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalInputModeManager provides keyboardInputModeManager,
+                    LocalPlatformArtworkHost provides host,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            IptvVodDetailDialog(
+                                detail = detail,
+                                imageLoader = host.defaultImageLoader(),
+                                isLoading = false,
+                                progressByKey = progressByKey,
+                                onPlayMovie = {},
+                                onPlayEpisode = { _, _, _, _ -> },
+                                onDismiss = {},
+                            )
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            mainClock.advanceTimeBy(300L)
+            waitForIdle()
+            onNode(hasText(expectedLabel) and isSelectable()).assertIsSelected().assertIsFocused()
+
+            // Playback progress that arrives later must not undo the viewer's own choice.
+            onNode(hasText(otherLabel) and isSelectable()).performClick()
+            waitForIdle()
+            progressByKey = progress + episodeProgress("ep-s3", updatedAtEpochMs = 99_000L)
+            waitForIdle()
+            onNode(hasText(otherLabel) and isSelectable()).assertIsSelected()
+        } finally {
+            Locale.setDefault(prevLocale)
+        }
+    }
+
+    @Test
+    fun iptvSeriesDetailOpensAtTheMostRecentlyWatchedSeason() = assertInitialSeason(
+        expectedSeason = 4,
+        progress = mapOf(episodeProgress("ep-s2", 1_000L), episodeProgress("ep-s4", 5_000L)),
+    )
+
+    @Test
+    fun iptvSeriesDetailOpensAtTheFirstSeasonWithoutProgress() =
+        assertInitialSeason(expectedSeason = 1, progress = emptyMap())
+
+    @Test
+    fun jellyfinPosterWithoutAYearShowsALocalizedKind() = withTestStore { _ ->
+        runComposeUiTest {
+            Locale.setDefault(Locale.FRENCH)
+            val movieLabel = runBlocking { getString(Res.string.watchlist_kind_movie) }
+            val seriesLabel = runBlocking { getString(Res.string.watchlist_kind_series) }
+            assertNotEquals("Movie", movieLabel)
+            assertNotEquals("Series", seriesLabel)
+            setContent {
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.FRENCH) {
+                        Row {
+                            for (type in listOf("Movie", "Series")) {
+                                JellyfinPosterCard(
+                                    item = JellyfinItem(id = "jf-$type", name = "Titre $type", type = type),
+                                    serverUrl = "https://jf.example.com",
+                                    cacheAccountKey = "account",
+                                    imageLoader = null,
+                                    retryGeneration = 0,
+                                    onClick = {},
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            onNodeWithText(movieLabel).assertExists()
+            onNodeWithText(seriesLabel).assertExists()
+            assertEquals(0, onAllNodesWithText("Movie").fetchSemanticsNodes().size)
+            assertEquals(0, onAllNodesWithText("Series").fetchSemanticsNodes().size)
+        }
+    }
+
+    private fun jellyfinOnlyState(configured: Boolean) = MainUiState(
+        modulesConfigured = true,
+        enabledModules = EnabledAppModules(
+            iptvLive = true,
+            sportsHub = false,
+            dvrRecordings = false,
+            iptvVod = false,
+            plex = false,
+            jellyfin = true,
+        ),
+        selectedOnDemandSourceKey = "jellyfin",
+        jellyfin = JellyfinUiState(
+            enabled = true,
+            isConfigured = configured,
+            serverUrl = "https://jf.example.com",
+            serverName = "Home Jellyfin",
+            username = "alex",
+            views = listOf(JellyfinLibraryView(id = "v-1", name = "Movies", collectionType = "movies")),
+        ),
+    )
+
+    @Test
+    fun onDemandDownloadsFallbackIsNotKeptAfterASourceIsAddedButAViewerChoiceIs() = withTestStore { store ->
+        runComposeUiTest {
+            val host = RecordingArtworkHost()
+            val downloads = hasText(runBlocking { getString(Res.string.vod_downloads_tab) }) and isSelectable()
+            val jellyfin = hasText("Home Jellyfin", substring = true) and isSelectable()
+            var state by mutableStateOf(jellyfinOnlyState(configured = false))
+            var onScreen by mutableStateOf(true)
+            setContent {
+                val holder = rememberSaveableStateHolder()
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalPlatformArtworkHost provides host,
+                    LocalDialbirdPlatformUi provides object : PlatformUiBridge {},
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                                if (onScreen) {
+                                    holder.SaveableStateProvider("on-demand") {
+                                        OnDemandScreen(state = state, viewModel = store, isPhoneCompact = false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            waitForIdle()
+            onNode(downloads).assertIsSelected()
+
+            onScreen = false
+            waitForIdle()
+            state = jellyfinOnlyState(configured = true)
+            onScreen = true
+            waitForIdle()
+            onNode(jellyfin).assertIsSelected()
+
+            onNode(downloads).performClick()
+            waitForIdle()
+            onNode(downloads).assertIsSelected()
+            onScreen = false
+            waitForIdle()
+            onScreen = true
+            waitForIdle()
+            onNode(downloads).assertIsSelected()
         }
     }
 

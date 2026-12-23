@@ -247,4 +247,43 @@ class V343ProfileFollowupTest {
         assertNull(remaining(10_000_000L, playing = true), "playback counts as activity")
         assertEquals(300_000L, remaining(1_000L, minutes = 5))
     }
+
+    // ---------------------------------------------------------------- admin PIN lockout
+
+    @Test
+    fun switchingProfilesDoesNotForgiveAdminPinGuesses() = withController { h ->
+        val c = h.controller
+        c.updateProfile(UserProfileEntity.DEFAULT_ID, pin = "1111")
+        val kidsA = c.createProfile(name = "Kids A", isKidsProfile = true)
+        val kidsB = c.createProfile(name = "Kids B", isKidsProfile = true, pin = "5678")
+        assertTrue(c.switchProfile(kidsA.id))
+
+        repeat(4) { assertFalse(c.verifyKidsExitPin("0000")) }
+        assertTrue(c.switchProfile(kidsB.id, pinInput = "5678", targetPinInput = "5678"))
+        assertEquals(kidsB.id, c.activeProfile.id)
+        assertEquals(0, h.prefs.getInt("profile_pin_attempts", -1), "the known PIN clears its own counter")
+
+        assertFalse(c.verifyKidsExitPin("0000"), "fifth wrong admin PIN")
+        assertEquals(1, h.prefs.getInt("admin_pin_lockout_level", 0))
+        assertNotNull(c.pinLockoutRemainingSeconds(ProfileController.PinGate.KIDS_EXIT))
+        assertFalse(c.verifyKidsExitPin("1111"), "locked out")
+        assertNull(
+            c.pinLockoutRemainingSeconds(ProfileController.PinGate.TARGET_PROFILE),
+            "guesses at the admin PIN do not lock other profiles",
+        )
+    }
+
+    @Test
+    fun leavingKidsModeWithTheAdminPinClearsBothCounters() = withController { h ->
+        val c = h.controller
+        c.updateProfile(UserProfileEntity.DEFAULT_ID, pin = "1111")
+        val kids = c.createProfile(name = "Kids", isKidsProfile = true)
+        assertTrue(c.switchProfile(kids.id))
+        repeat(4) { assertFalse(c.verifyKidsExitPin("0000")) }
+        assertEquals(4, h.prefs.getInt("admin_pin_attempts", 0))
+
+        assertTrue(c.switchProfile(UserProfileEntity.DEFAULT_ID, pinInput = "1111"))
+        assertEquals(0, h.prefs.getInt("admin_pin_attempts", -1))
+        assertEquals(0, h.prefs.getInt("profile_pin_attempts", -1))
+    }
 }

@@ -19,6 +19,7 @@ import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.app.vm.ProfileController
@@ -741,8 +742,19 @@ internal class ParentalSessionCoordinator(
                 }
                 val activeUser = st.jellyfin.userId.trim()
                 if (entryUser.isNotEmpty() && !entryUser.equals(activeUser, ignoreCase = true)) return
-                val jfItem = (st.jellyfin.resumeItems + st.jellyfin.nextUpItems + st.jellyfin.latestItems + st.jellyfin.browseItems)
-                    .firstOrNull { it.id == entry.itemId }
+                val residentItems = st.jellyfin.resumeItems + st.jellyfin.nextUpItems + st.jellyfin.latestItems + st.jellyfin.browseItems
+                // A series is saved from any of its episodes, so often only an episode of it is loaded.
+                val jfItem = residentItems.firstOrNull { it.id == entry.itemId }
+                    ?: residentItems.firstOrNull { it.type.equals("Episode", ignoreCase = true) && it.seriesId == entry.itemId }
+                        ?.let { episode ->
+                            JellyfinItem(
+                                id = episode.seriesId,
+                                name = episode.seriesName.ifBlank { entry.title },
+                                type = "Series",
+                                officialRating = store.singlePlayback.jellyfinParentalRating(episode, st),
+                                libraryViewName = store.resolveJellyfinViewName(episode, st),
+                            )
+                        }
                 if (jfItem != null) {
                     val viewName = store.resolveJellyfinViewName(jfItem, st)
                     if (!ParentalGate.allowsVodCategory(viewName, effRules, jfItem.officialRating) ||
@@ -970,7 +982,7 @@ internal class ParentalSessionCoordinator(
         channelsByFeedKey: Map<String, List<ChannelEntity>>? = store.catalogProjection.rawChannelsByFeedKey.takeIf { it.isNotEmpty() },
         channelsByNormTitle: Map<String, List<ChannelEntity>>? = store.catalogProjection.rawChannelsByNormTitle.takeIf { it.isNotEmpty() },
         activeProfile: UserProfileEntity = store.uiStateHolder.value.activeProfile,
-        vodDownloads: List<VodDownloadEntity> = store.catalogProjection.rawVodDownloads.ifEmpty { store.uiStateHolder.value.vodDownloads },
+        vodDownloads: List<VodDownloadEntity> = store.catalogProjection.currentRawDownloads(store.uiStateHolder.value),
         stateForOfflineCheck: MainUiState = store.uiStateHolder.value.copy(parent = parent, activeProfile = activeProfile),
     ): List<PlaybackProgressEntity> {
         val effRules = ParentalGate.effectiveRules(parent, activeProfile)

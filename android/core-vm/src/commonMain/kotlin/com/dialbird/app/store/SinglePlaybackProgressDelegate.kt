@@ -5,10 +5,12 @@ import com.dialbird.app.NavSection
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.player.PlaybackConstants
+import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.UxPersonalizationAndDiagnosticsController
 import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -170,9 +172,19 @@ internal class SinglePlaybackProgressDelegate(
     fun clearWatchProgress(itemKey: String, profileId: String = store.uiStateHolder.value.activeProfile.id) {
         if (itemKey.isBlank()) return
         launchTrackedWatchProgressJob {
-            store.db.playbackProgressDao().deleteByKey(itemKey, profileId)
-            store.userSync.recordProgressDeleted(profileId, itemKey)
+            deleteWatchProgressRow(itemKey, profileId)
         }
+    }
+
+    /** The row may carry a timestamp from a device whose clock is ahead, and the deletion must still win. */
+    private suspend fun deleteWatchProgressRow(itemKey: String, profileId: String) {
+        val previousUpdatedAtMs = store.db.runInWriteTransaction {
+            val dao = store.db.playbackProgressDao()
+            val existing = dao.getByKey(itemKey, profileId)
+            dao.deleteByKey(itemKey, profileId)
+            existing?.updatedAtEpochMs ?: 0L
+        }
+        store.userSync.recordProgressDeleted(profileId, itemKey, previousUpdatedAtMs)
     }
 
     fun canPromoteHomeResume(item: PlaybackProgressEntity): Boolean {
@@ -328,24 +340,29 @@ internal class SinglePlaybackProgressDelegate(
         val watchedThreshold = store.uiStateHolder.value.watchedThresholdPercent
         launchTrackedWatchProgressJob {
             if (isLastPart && hasReachedWatchedThreshold(safePos, safeDur, watchedThreshold)) {
-                store.db.playbackProgressDao().deleteByKey(key, profileId)
-                store.userSync.recordProgressDeleted(profileId, key)
+                deleteWatchProgressRow(key, profileId)
             } else if (safePartIdx > 0 || (safeDur > 0L && safePos >= 5_000L) || (safeDur == 0L && safePos >= 10_000L)) {
-                store.db.playbackProgressDao().upsert(
-                    PlaybackProgressEntity(
-                        profileId = profileId,
-                        itemKey = key,
-                        itemType = itemType,
-                        itemId = itemId,
-                        title = title,
-                        channelId = channelId,
-                        positionMs = safePos,
-                        durationMs = safeDur,
-                        updatedAtEpochMs = store.storePlatform.currentTimeMs(),
-                        partIndex = safePartIdx,
-                        partPositionMs = safePartPos,
-                    ),
-                )
+                store.db.runInWriteTransaction {
+                    val dao = store.db.playbackProgressDao()
+                    // Never step behind a synced row or deletion from a device whose clock is ahead.
+                    val lastChangeMs = dao.getByKey(key, profileId)?.updatedAtEpochMs
+                        ?: store.userSync.progressDeletedAtMs(profileId, key)
+                    dao.upsert(
+                        PlaybackProgressEntity(
+                            profileId = profileId,
+                            itemKey = key,
+                            itemType = itemType,
+                            itemId = itemId,
+                            title = title,
+                            channelId = channelId,
+                            positionMs = safePos,
+                            durationMs = safeDur,
+                            updatedAtEpochMs = maxOf(store.storePlatform.currentTimeMs(), lastChangeMs + 1L),
+                            partIndex = safePartIdx,
+                            partPositionMs = safePartPos,
+                        ),
+                    )
+                }
             }
         }
     }
@@ -367,16 +384,25 @@ internal class SinglePlaybackProgressDelegate(
         includeJellyfin: Boolean = true,
         profileIdOverride: String? = null,
     ) {
+        // Slot 0 may still hold the previous item, for example when this one could not be resolved.
+        if (!markCompleted && playback.slot0AwaitingOpen) return
+        val alreadyFinished = !markCompleted && playback.nonLiveFinished
         val ownerProfileId = profileIdOverride ?: playback.activePlaybackOwnerProfileId ?: store.uiStateHolder.value.activeProfile.id
         val offline = playback.activeOfflineDownload
         val slot = if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal() else null
-        val posMs = slot?.currentPositionMs()?.takeIf { it >= 0L } ?: 0L
+        val slotStatus = store.slotState0Internal()?.status
+        val soughtMs = playback.soughtAfterEndMs?.takeIf {
+            playback.activePlexSpan() == null &&
+                (slotStatus == SlotPlaybackStatus.ENDED || slotStatus == SlotPlaybackStatus.IDLE)
+        }
+        val posMs = soughtMs ?: slot?.currentPositionMs()?.takeIf { it >= 0L } ?: 0L
         val durMs = slot?.durationMs()?.takeIf { it > 0L } ?: 0L
         // M32: Refresh remembered non-live title position once playback has actually rendered a frame.
         if (posMs > 0L && store.slotState0Internal()?.firstFrameRendered == true) {
             playback.recordNonLivePosition(playback.playerTitlePosition(posMs))
         }
         if (offline != null && store.activeTarget == null) {
+            if (alreadyFinished) return
             val offlineKey = PlaybackProgressEntity.buildKey("offline_vod", offline.downloadId)
             if (markCompleted) {
                 clearWatchProgress(offlineKey, offline.profileId)
@@ -418,7 +444,7 @@ internal class SinglePlaybackProgressDelegate(
                 val key = PlaybackProgressEntity.buildKey("replay", target.replay.replayId)
                 if (markCompleted) {
                     clearWatchProgress(key, ownerProfileId)
-                } else {
+                } else if (!alreadyFinished) {
                     saveWatchProgressInternal("replay", target.replay.replayId, target.replay.title, null, posMs, durMs, profileId = ownerProfileId)
                 }
             }
@@ -427,7 +453,7 @@ internal class SinglePlaybackProgressDelegate(
                 val key = PlaybackProgressEntity.buildKey("catchup", itemId)
                 if (markCompleted) {
                     clearWatchProgress(key, ownerProfileId)
-                } else {
+                } else if (!alreadyFinished) {
                     val estDur = durMs.takeIf { it > 0L }
                         ?: ((target.program.endEpochSec - target.program.startEpochSec).coerceAtLeast(0L) * 1000L)
                     saveWatchProgressInternal("catchup", itemId, target.program.title, target.channel.channelId, posMs, estDur, profileId = ownerProfileId)
@@ -440,7 +466,7 @@ internal class SinglePlaybackProgressDelegate(
                 if (markCompleted) {
                     clearWatchProgress(key, ownerProfileId)
                     clearWatchProgress(legacyKey, ownerProfileId)
-                } else {
+                } else if (!alreadyFinished) {
                     saveWatchProgressInternal(
                         itemType = "iptv_vod",
                         itemId = itemId,

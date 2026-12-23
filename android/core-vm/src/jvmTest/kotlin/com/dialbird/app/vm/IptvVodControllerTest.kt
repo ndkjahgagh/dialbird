@@ -847,4 +847,76 @@ class IptvVodControllerTest {
         }
     }
 
+    @Test fun refreshKeepsTheSelectedCategoryWhileItStillExists() = runTest(dispatcher) {
+        var movieCategories = listOf("c1", "c2", "c3")
+        val itemRequests = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val mockOkHttp = IptvHttpClient.createGuardedClient(
+            upstreamDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("203.0.113.44"))
+            },
+        ).newBuilder()
+            .addInterceptor { chain ->
+                val url = chain.request().url
+                fun categories(ids: List<String>) =
+                    ids.joinToString(",", "[", "]") { """{"category_id":"$it","category_name":"Name $it","parent_id":0}""" }
+                val body = when (url.queryParameter("action")) {
+                    "get_vod_categories" -> categories(movieCategories)
+                    "get_series_categories" -> categories(listOf("s9", "c1"))
+                    "get_vod_streams" -> {
+                        itemRequests += url.queryParameter("category_id").orEmpty()
+                        """[{"stream_id":1,"name":"Movie","container_extension":"mp4","category_id":"c1"}]"""
+                    }
+                    else -> "[]"
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val xtreamSrc = PlaylistSourceEntity(
+            id = "s1",
+            name = "Xtream",
+            sourceType = SourceType.XTREAM.name,
+            classificationMode = "RAW_PROVIDER_SMART_FILTER",
+        ) to SourceSecrets(xtreamBaseUrl = "https://vod.example.invalid", xtreamUsername = "u", xtreamPassword = "p")
+        try {
+            val e = env(
+                sources = listOf(xtreamSrc),
+                httpClient = IptvHttpClient(mockOkHttp),
+                enabledModules = EnabledAppModules(iptvLive = true, iptvVod = true),
+            )
+            fun idle() = e.ui.value.iptvVod.let { it.categories.isNotEmpty() && !it.isLoadingCategories && !it.isLoadingItems }
+            fun refresh() {
+                e.vod.clearSourceCache("s1")
+                e.ui.update { it.copy(iptvVod = it.iptvVod.copy(isLoadingCategories = true)) }
+                e.vod.loadIptvVodCategoriesInternal(xtreamSrc.first, VodKind.MOVIE, forceRefresh = true)
+            }
+            e.vod.selectIptvVodSource("s1")
+            awaitUntil { idle() }
+            assertEquals("c1", e.ui.value.iptvVod.selectedCategoryId)
+
+            e.vod.selectIptvVodCategory("c3", "Name c3")
+            awaitUntil { idle() }
+            itemRequests.clear()
+            refresh()
+            awaitUntil { idle() }
+            assertEquals("c3", e.ui.value.iptvVod.selectedCategoryId)
+            assertEquals(listOf("c3"), itemRequests.distinct())
+
+            movieCategories = listOf("c1", "c2")
+            refresh()
+            awaitUntil { idle() }
+            assertEquals("a category the provider removed falls back to the first", "c1", e.ui.value.iptvVod.selectedCategoryId)
+
+            e.vod.selectIptvVodKind(VodKind.SERIES)
+            awaitUntil { idle() }
+            assertEquals("a new kind starts at its own first category", "s9", e.ui.value.iptvVod.selectedCategoryId)
+        } finally {
+            mockOkHttp.dispatcher.executorService.shutdownNow()
+        }
+    }
 }

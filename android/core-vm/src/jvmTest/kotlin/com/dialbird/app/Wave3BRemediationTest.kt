@@ -59,7 +59,9 @@ import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -425,6 +427,19 @@ class Wave3BRemediationTest {
             }
             assertEquals("owner-1", secretsUnverified.getPlexConfig().verifiedSingleUnprotectedOwnerUuid)
         }
+    }
+
+    @Test
+    fun networkChangeDropsResolvedAddressesWithPlexDisabled() = withTestStore { store, _ ->
+        store.uiStateAccess.update { it.copy(enabledModules = it.enabledModules.copy(plex = false)) }
+        // An IP literal resolves without network traffic, yet still goes through the cache.
+        val dns = IptvHttpClient.sharedBaseClient.dns
+        val first = dns.lookup("93.184.216.34")
+        assertSame(first, dns.lookup("93.184.216.34"))
+
+        store.onNetworkConnectivityChanged()
+
+        assertNotSame(first, dns.lookup("93.184.216.34"))
     }
 
     @Test

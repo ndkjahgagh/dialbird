@@ -2185,6 +2185,7 @@
     <string name="sports_standings_col_team">Team</string>
     <string name="sports_standings_col_wl">W-L</string>
     <string name="sports_standings_col_pct">PCT</string>
+    <string name="sports_standings_col_pts">PTS</string>
     <string name="sports_standings_col_gb">GB</string>
     <string name="player_stats_engine_line">Engine: %1$s</string>
     <string name="player_stats_plex_route_line">Plex: %1$s · Route: %2$s</string>

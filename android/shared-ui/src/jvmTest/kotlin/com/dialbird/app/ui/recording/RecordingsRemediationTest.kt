@@ -22,6 +22,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -39,6 +40,7 @@ import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
@@ -59,6 +61,7 @@ import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.AdBreakMarker
+import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.CommercialSkipMarkers
 import com.dialbird.app.recording.MultipartTimeline
 import com.dialbird.app.recording.Recording
@@ -1360,5 +1363,72 @@ class RecordingsRemediationTest {
         onNodeWithText("2 ad breaks").assertIsDisplayed()
         onNodeWithText("Delete permanently").assertIsDisplayed().performClick()
         assertTrue(deleteRequested)
+    }
+
+    private val ruleChannels = listOf(
+        ChannelEntity(channelId = "ch-a", sourceId = "src-1", streamRef = "https://example.invalid/a.ts", title = "Alpha One", visibility = "visible"),
+        ChannelEntity(channelId = "ch-b", sourceId = "src-1", streamRef = "https://example.invalid/b.ts", title = "Bravo Two", visibility = "visible"),
+    )
+
+    /** Picks "Bravo Two" in the rule dialog, republishes the channels as [refreshed], saves, and returns the saved channel. */
+    private fun savedRuleChannel(initialRule: AutoDvrRuleEntity?, refreshed: List<ChannelEntity>): String? {
+        var saved: String? = null
+        val originalLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.ENGLISH)
+            runComposeUiTest {
+                var channels by mutableStateOf(ruleChannels)
+                setContent {
+                    CompositionLocalProvider(LocalIsTvDevice provides false) {
+                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                            AddAutoDvrRuleDialog(
+                                channels = channels,
+                                defaultPrePad = 2,
+                                defaultPostPad = 30,
+                                initialRule = initialRule,
+                                onSave = { _, _, _, channelId, _, _ -> saved = channelId },
+                                onDismiss = {},
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+                if (initialRule == null) {
+                    onNodeWithText("Channel / Show").performScrollTo().performClick()
+                    onAllNodes(hasSetTextAction())[0].performTextInput("Evening News")
+                    waitForIdle()
+                }
+                onNodeWithText("Choose a channel").performScrollTo().performClick()
+                waitForIdle()
+                onNodeWithText("Bravo Two").performClick()
+                waitForIdle()
+                onNodeWithText("Channel: Bravo Two").assertExists()
+
+                channels = refreshed
+                waitForIdle()
+                val expectedTitle = refreshed.firstOrNull { it.channelId == "ch-b" }?.title ?: "Bravo Two"
+                onNodeWithText("Channel: $expectedTitle").assertExists()
+                onNodeWithText("Save Rule").performClick()
+                waitForIdle()
+            }
+        } finally {
+            Locale.setDefault(originalLocale)
+        }
+        return saved
+    }
+
+    @Test
+    fun ruleDialogKeepsThePickedChannelWhenChannelsRefresh() {
+        val renamed = ruleChannels.map { if (it.channelId == "ch-b") it.copy(title = "Bravo Two East") else it }
+        val existing = AutoDvrRuleEntity(
+            id = "rule-1",
+            label = "News",
+            ruleType = AutoDvrRuleTypes.CHANNEL_SHOW,
+            matchQuery = "Evening News",
+            channelId = "ch-a",
+        )
+        assertEquals("ch-b", savedRuleChannel(existing, renamed))
+        assertEquals("ch-b", savedRuleChannel(initialRule = null, refreshed = renamed))
+        assertEquals("ch-b", savedRuleChannel(existing, ruleChannels.take(1)))
     }
 }

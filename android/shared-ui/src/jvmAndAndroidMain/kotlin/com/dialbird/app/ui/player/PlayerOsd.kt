@@ -648,6 +648,10 @@ internal fun PlayerBottomOsdBar(
     osdAudioFocus: FocusRequester,
     osdCaptionsFocus: FocusRequester,
     osdOptionsFocus: FocusRequester,
+    osdGoBackFocus: FocusRequester,
+    osdEpisodesFocus: FocusRequester,
+    osdVariantsFocus: FocusRequester,
+    osdChaptersFocus: FocusRequester,
     onBumpOsdTimer: () -> Unit,
     onRememberFocusTarget: (FocusRequester) -> Unit,
     onSeekTo: (Long) -> Unit,
@@ -783,8 +787,10 @@ internal fun PlayerBottomOsdBar(
                     DialbirdActionPill(
                         label = stringResource(Res.string.player_go_back_to),
                         accentTint = playerControlAccent,
+                        focusRequester = osdGoBackFocus,
                     ) {
                         onBumpOsdTimer()
+                        onRememberFocusTarget(osdGoBackFocus)
                         onOpenGoBackTo()
                     }
                 }
@@ -918,8 +924,10 @@ internal fun PlayerBottomOsdBar(
                     DialbirdActionPill(
                         label = stringResource(Res.string.player_episodes_adjacent_title),
                         accentTint = playerControlAccent,
+                        focusRequester = osdEpisodesFocus,
                     ) {
                         onBumpOsdTimer()
+                        onRememberFocusTarget(osdEpisodesFocus)
                         onOpenEpisodeSwitcher()
                     }
                 }
@@ -928,8 +936,10 @@ internal fun PlayerBottomOsdBar(
                     DialbirdActionPill(
                         label = stringResource(Res.string.player_switch_stream_button),
                         accentTint = playerControlAccent,
+                        focusRequester = osdVariantsFocus,
                     ) {
                         onBumpOsdTimer()
+                        onRememberFocusTarget(osdVariantsFocus)
                         onOpenStreamVariants()
                     }
                 }
@@ -938,8 +948,10 @@ internal fun PlayerBottomOsdBar(
                     DialbirdActionPill(
                         label = stringResource(Res.string.player_chapters_button),
                         accentTint = playerControlAccent,
+                        focusRequester = osdChaptersFocus,
                     ) {
                         onBumpOsdTimer()
+                        onRememberFocusTarget(osdChaptersFocus)
                         onOpenChapters()
                     }
                 }

@@ -2062,6 +2062,7 @@ class DialbirdStore(
         plexController.raceEndpointsAsync(forceRefresh)
     }
     fun onNetworkConnectivityChanged() {
+        IptvHttpClient.clearDnsCaches()
         if (!uiStateHolder.value.enabledModules.plex) return
         plexController.onNetworkConnectivityChanged()
     }
@@ -2096,7 +2097,8 @@ class DialbirdStore(
     fun enqueuePlexDownload(
         item: PlexMediaItem,
         mode: PlexDownloadMode = PlexDownloadMode.ORIGINAL,
-    ) = singlePlayback.mediaPipelines.enqueuePlexDownload(item, mode)
+        onSettled: () -> Unit = {},
+    ) = singlePlayback.mediaPipelines.enqueuePlexDownload(item, mode, onSettled)
 
     @Throws(Exception::class)
     suspend fun upsertPlexSmartRule(rule: PlexDownloadRuleEntity) = vodDownloadController.upsertPlexSmartRule(rule)
@@ -2439,6 +2441,57 @@ class DialbirdStore(
             if (filtered.size == cur.vodWatchlist.size) cur else cur.copy(vodWatchlist = filtered)
         }
         return toggled
+    }
+
+    /** An episode is saved as its series, so all its episodes and the series page share one entry. */
+    private fun jellyfinWatchlistId(item: JellyfinItem): String =
+        if (item.type.equals("Episode", ignoreCase = true)) item.seriesId.trim().ifEmpty { item.id } else item.id
+
+    private fun jellyfinWatchlistKind(item: JellyfinItem): String =
+        if (item.type.equals("Series", ignoreCase = true) || item.type.equals("Episode", ignoreCase = true)) {
+            "jellyfin_series"
+        } else {
+            "jellyfin_movie"
+        }
+
+    fun isInJellyfinWatchlist(item: JellyfinItem): Boolean {
+        val kind = jellyfinWatchlistKind(item)
+        // Earlier versions saved the episode's own id. Those entries still count as listed.
+        return isInVodWatchlist(jellyfinWatchlistId(item), kind, "jellyfin") || isInVodWatchlist(item.id, kind, "jellyfin")
+    }
+
+    fun toggleJellyfinWatchlist(item: JellyfinItem, posterUrl: String): Boolean {
+        val st = uiStateHolder.value
+        val kind = jellyfinWatchlistKind(item)
+        val watchlistId = jellyfinWatchlistId(item)
+        if (watchlistId != item.id && isInVodWatchlist(item.id, kind, "jellyfin")) {
+            toggleVodWatchlist(item.id, kind, "jellyfin")
+            if (!isInVodWatchlist(watchlistId, kind, "jellyfin")) return false
+        }
+        val series = if (watchlistId == item.id) {
+            null
+        } else {
+            (sequenceOf(st.jellyfin.selectedDetailItem).filterNotNull() +
+                st.jellyfin.browseItems + st.jellyfin.latestItems + st.jellyfin.resumeItems + st.jellyfin.nextUpItems)
+                .firstOrNull { it.id == watchlistId }
+        }
+        // The series is often not loaded, so take the rating and library from the episode in hand.
+        val rating = series?.let { singlePlayback.jellyfinParentalRating(it, st) }.orEmpty()
+            .ifBlank { singlePlayback.jellyfinParentalRating(item, st) }
+        return toggleVodWatchlist(
+            VodWatchlistItem(
+                profileId = st.activeProfile.id.ifBlank { UserProfileEntity.DEFAULT_ID },
+                itemKey = buildVodWatchlistKey(watchlistId, kind, "jellyfin"),
+                itemKind = kind,
+                itemId = watchlistId,
+                sourceId = "jellyfin",
+                title = item.seriesName.ifBlank { item.name },
+                posterUrl = posterUrl,
+                year = (series ?: item).productionYear?.toString().orEmpty(),
+                contentRating = rating,
+                categoryName = resolveJellyfinViewName(item, st),
+            ),
+        )
     }
 
     private fun enrichWatchlistItem(item: VodWatchlistItem, st: MainUiState): VodWatchlistItem {

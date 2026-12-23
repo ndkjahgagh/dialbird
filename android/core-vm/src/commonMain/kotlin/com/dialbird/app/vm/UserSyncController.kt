@@ -708,9 +708,12 @@ class UserSyncController(
         runCatching { repository.recordSourceProgressRemoved(rows) }
     }
 
-    fun recordProgressDeleted(profileId: String, itemKey: String) {
-        runCatching { repository.recordProgressDeleted(profileId, itemKey) }
+    fun recordProgressDeleted(profileId: String, itemKey: String, previousUpdatedAtMs: Long = 0L) {
+        runCatching { repository.recordProgressDeleted(profileId, itemKey, previousUpdatedAtMs = previousUpdatedAtMs) }
     }
+
+    fun progressDeletedAtMs(profileId: String, itemKey: String): Long =
+        runCatching { repository.progressDeletedAtMs(profileId, itemKey) }.getOrDefault(0L)
 
     fun recordProfileChange(profileId: String, deleted: Boolean) {
         runCatching { repository.recordProfileChange(profileId, deleted) }
