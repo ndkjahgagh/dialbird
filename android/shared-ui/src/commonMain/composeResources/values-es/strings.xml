@@ -711,9 +711,7 @@
     <string name="settings_appearance_subtitle">Elige el idioma y el tema. Programa el modo claro y oscuro o usa el ajuste del sistema.</string>
     <string name="settings_language_subtitle">Elige el idioma de la aplicación o usa el del dispositivo.</string>
     <string name="settings_theme_mode">Modo de tema</string>
-    <string name="settings_light_mode_start">Inicio de modo claro (%1$s)</string>
     <string name="settings_light_mode_subtitle">Cambia a Claro OLED durante el día</string>
-    <string name="settings_oled_dark_start">Inicio de oscuro OLED (%1$s)</string>
     <string name="settings_oled_dark_subtitle">Cambia a Oscuro OLED negro puro por la noche y en ambientes oscuros</string>
     <string name="settings_step_minus_30m">-30m</string>
     <string name="settings_step_plus_30m">+30m</string>
@@ -810,7 +808,6 @@
     <string name="settings_show_offline_title">Mostrar señales sin conexión o con fallas</string>
     <string name="settings_show_offline_subtitle">Mantiene visibles las señales con fallas recientes en marcadores deportivos y en la guía de TV</string>
     <string name="settings_mv_cap_title">Límite de decodificadores de hardware en Multivista (Recomendado: %1$dx)</string>
-    <string name="settings_mv_cap_subtitle">Límite actual: mín(Conexiones=%1$d, Tope=%2$d) = %3$d paneles (%4$s)</string>
     <string name="settings_mv_unlocked">Desbloqueado</string>
     <string name="settings_mv_requires_two">Requiere 2+ conexiones</string>
     <string name="settings_mv_decoders_pill">%1$dx decodificadores</string>

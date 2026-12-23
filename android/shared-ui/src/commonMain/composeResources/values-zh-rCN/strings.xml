@@ -665,9 +665,7 @@
     <string name="settings_appearance_subtitle">选择显示语言和主题。设定浅色与深色模式的切换时间，或跟随系统。</string>
     <string name="settings_language_subtitle">选择应用语言，或使用设备语言。</string>
     <string name="settings_theme_mode">主题模式</string>
-    <string name="settings_light_mode_start">浅色模式开始时间 (%1$s)</string>
     <string name="settings_light_mode_subtitle">白天明亮环境下自动切换至 OLED 浅色</string>
-    <string name="settings_oled_dark_start">OLED 纯黑开始时间 (%1$s)</string>
     <string name="settings_oled_dark_subtitle">夜间及暗室观看时自动切换至真纯黑 OLED 暗色</string>
     <string name="settings_step_minus_30m">-30分</string>
     <string name="settings_step_plus_30m">+30分</string>
@@ -764,7 +762,6 @@
     <string name="settings_show_offline_title">显示离线 / 异常信号</string>
     <string name="settings_show_offline_subtitle">在体育比分卡片和电视指南换台中保留近期播放失败的信号</string>
     <string name="settings_mv_cap_title">多画面硬件解码器上限（推荐：%1$dx）</string>
-    <string name="settings_mv_cap_subtitle">当前配额：min(连接数=%1$d, 上限=%2$d) = %3$d 个画面 (%4$s)</string>
     <string name="settings_mv_unlocked">已解锁</string>
     <string name="settings_mv_requires_two">需要至少 2 个连接</string>
     <string name="settings_mv_decoders_pill">%1$dx 解码器</string>

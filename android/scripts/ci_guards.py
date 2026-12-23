@@ -391,6 +391,20 @@ def check_locale_xml_parity(res_root: pathlib.Path) -> str | None:
     return None
 
 
+def find_unused_shared_strings(android_root: pathlib.Path) -> list[str]:
+    """List shared-ui strings that no app source names. Case is ignored: shared code uses lowercased enum names."""
+    values = android_root / "shared-ui/src/commonMain/composeResources/values"
+    keys = [el.attrib["name"] for path in values.glob("*.xml") for el in ET.parse(path).getroot() if "name" in el.attrib]
+    named: set[str] = set()
+    for source_set in android_root.glob("*/src/*"):
+        if "test" in source_set.name.casefold():
+            continue
+        for path in source_set.rglob("*"):
+            if path.suffix in {".kt", ".java", ".xml"} and "composeResources" not in path.parts:
+                named.update(re.findall(r"\w+", path.read_text(encoding="utf-8").casefold()))
+    return sorted(key for key in keys if key.casefold() not in named)
+
+
 def cmd_static(root: pathlib.Path | None = None) -> int:
     root = root or pathlib.Path(".")
     gpl_files = []
@@ -429,6 +443,11 @@ def cmd_static(root: pathlib.Path | None = None) -> int:
         if locale_err:
             print(locale_err)
             return 1
+
+    unused_strings = find_unused_shared_strings(root / "android")
+    if unused_strings:
+        print(f"Shared strings no app source names: {unused_strings[:20]}")
+        return 1
 
     manifest_path = root / "android/app/src/main/AndroidManifest.xml"
     manifest_root = ET.parse(manifest_path).getroot()
