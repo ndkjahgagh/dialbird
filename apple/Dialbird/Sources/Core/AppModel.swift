@@ -62,6 +62,8 @@ final class AppModel {
     private(set) var subtitleCues: [TextCue] = []
     private(set) var providerHealthBySource: [String: ProviderHealth] = [:]
     private(set) var offlineStorageCapGb: Int = 0
+    /// The guide's chosen time window, kept while the player replaces the guide. Nil follows the current time.
+    var guideWindowStartSec: Int64?
     var companionStatus: CompanionStatusResponse?
     private(set) var companionPairingRevision: Int = 0
     /// Raw `/api/dvr/recordings` reply. Never render this directly: use `companionRecordings`.
@@ -1142,6 +1144,7 @@ final class AppModel {
                     // Never carry one profile's companion recordings into another profile.
                     self.lastCompanionProfileId = state.activeProfile.id
                     self.companionRecordingsRaw = []
+                    self.guideWindowStartSec = nil
                 }
                 if profileChanged ||
                     (state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays) ||

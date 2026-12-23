@@ -155,6 +155,63 @@ final class AppleAuditRemediationTests: XCTestCase {
         ))
     }
 
+    func testVerticalGuideMovesKeepTheTimeColumn() {
+        let geometry = GuideTimelineGeometry()
+        let start = geometry.windowStart(nowSec: 1_700_000_000, offsetSteps: 0)
+        func key(_ channel: String, _ offset: Int64) -> AppleGuideProgramFocusKey {
+            AppleGuideProgramFocusKey(channelId: channel, programStartEpochSec: start + offset)
+        }
+        func move(
+            _ to: AppleGuideProgramFocusKey, from: AppleGuideProgramFocusKey?, anchor: Int64?,
+            row: [EpgProgramEntity], windowStart: Int64? = nil
+        ) -> (anchorSec: Int64?, redirect: AppleGuideProgramFocusKey?) {
+            LiveGuideView.anchoredFocus(
+                to, previous: from, anchorSec: anchor.map { start + $0 }, programs: row,
+                windowStart: windowStart ?? start, geometry: geometry
+            )
+        }
+        let long = [makeProgram(id: 1, start: start - 3_600, end: start + 10_800, title: "Film")]
+        let short = (Int64(0)..<6).map { makeProgram(id: 10 + $0, start: start + $0 * 1_800, end: start + ($0 + 1) * 1_800, title: "Short") }
+
+        // Entering or moving sideways anchors to the middle of the part on screen.
+        XCTAssertEqual(move(key("long", -3_600), from: nil, anchor: nil, row: long).anchorSec, start + 5_400)
+        let sideways = move(key("short", 1_800), from: key("short", 0), anchor: 900, row: short)
+        XCTAssertEqual(sideways.anchorSec, start + 2_700)
+        XCTAssertNil(sideways.redirect)
+
+        // Through a long programme and out again returns to the same column, and the redirect itself settles.
+        let onLong = move(key("long", -3_600), from: key("short", 1_800), anchor: 2_700, row: long)
+        XCTAssertEqual(onLong.anchorSec, start + 2_700)
+        XCTAssertNil(onLong.redirect)
+        let offLong = move(key("short", 5_400), from: key("long", -3_600), anchor: 2_700, row: short)
+        XCTAssertEqual(offLong.redirect, key("short", 1_800))
+        let settled = move(key("short", 1_800), from: key("short", 5_400), anchor: 2_700, row: short)
+        XCTAssertEqual(settled.anchorSec, start + 2_700)
+        XCTAssertNil(settled.redirect)
+
+        // A gap or an unloaded row accepts where focus landed without losing the anchor.
+        let gap = move(key("gap", 3_600), from: key("short", 1_800), anchor: 2_700, row: [short[2]])
+        XCTAssertEqual(gap.anchorSec, start + 2_700)
+        XCTAssertNil(gap.redirect)
+        XCTAssertEqual(move(key("none", 0), from: key("short", 0), anchor: 2_700, row: []).anchorSec, start + 2_700)
+        let afterEmptyRow = AppleGuideProgramFocusKey(channelId: "none", programStartEpochSec: AppleGuideProgramFocusKey.emptyRow)
+        XCTAssertEqual(move(key("short", 0), from: afterEmptyRow, anchor: 2_700, row: short).redirect, key("short", 1_800))
+
+        // An overlapped airing has no button, so its time belongs to the one drawn over it.
+        let overlapped = [
+            makeProgram(id: 20, start: start, end: start + 3_600, title: "Match"),
+            makeProgram(id: 21, start: start + 1_800, end: start + 3_600, title: "Hidden"),
+            makeProgram(id: 22, start: start + 3_600, end: start + 7_200, title: "News"),
+        ]
+        XCTAssertEqual(move(key("over", 3_600), from: key("short", 1_800), anchor: 2_700, row: overlapped).redirect, key("over", 0))
+
+        // The Now window can roll past the anchor.
+        XCTAssertEqual(
+            move(key("short", 5_400), from: key("long", -3_600), anchor: 900, row: short, windowStart: start + 1_800).redirect,
+            key("short", 1_800)
+        )
+    }
+
     func testSearchPlaybackSwitchesAtTheAiringEnd() {
         func state(now: Int64, locked: Bool = false) -> AppleGuideProgramActionEligibility {
             AppleGuideProgramActionEligibility.evaluate(
