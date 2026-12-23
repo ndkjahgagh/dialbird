@@ -43,8 +43,10 @@ class V343DesktopPlayerHooksTest {
     private fun awaitFile(file: File) {
         val deadline = System.currentTimeMillis() + 5_000L
         while (!file.isFile && System.currentTimeMillis() < deadline) Thread.sleep(20)
-        // The async writer renames a fully written temp file into place; give it one more beat to settle.
-        Thread.sleep(50)
+        // The file exists after the first save. Later saves may still be queued on the shared writer thread, so
+        // wait for the queue; each call gives up after two seconds.
+        val writerQueue = VodTrackPreferenceStore(asyncPersist = true)
+        repeat(3) { writerQueue.flush() }
         assertTrue("expected ${file.name} to be persisted", file.isFile)
     }
 
