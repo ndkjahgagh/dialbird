@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased]
+## [3.6.6] - 2026-12-23 (`versionCode 366`)
 
 The local database moves to Room schema `v18`. Existing watch progress is kept, but 3.6.5 and earlier cannot open an upgraded database.
 
@@ -32,6 +32,7 @@ The local database moves to Room schema `v18`. Existing watch progress is kept, 
 - While parental controls are locked, Continue Watching and Android TV Watch Next hide catch-up programmes above the maximum rating. They return at the same position after unlocking.
 - Channels you add to Android TV Watch Next yourself stay there.
 - Resetting LAN DVR pairing on desktop also repairs a damaged companion certificate store or key file.
+- A Linux recording timer that cannot start is disabled instead of leaving a broken link behind.
 - Closing the last video on Linux no longer unloads the graphics driver, which could crash the app.
 
 ## [3.6.5] - 2026-12-22 (`versionCode 365`)
