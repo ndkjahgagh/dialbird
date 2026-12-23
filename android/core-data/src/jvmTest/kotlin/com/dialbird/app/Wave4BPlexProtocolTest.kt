@@ -10,6 +10,7 @@ import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.plex.PlexClient
+import com.dialbird.app.plex.PlexTranscodeRequest
 import com.dialbird.app.plex.PlexEndpointProbeResult
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaPart
@@ -69,15 +70,17 @@ class Wave4BPlexProtocolTest {
     fun directPlayHttpMkvCapabilitiesAndDecisionPreFlightFallbacks() = runTest {
         val directPlayDecisionUrl = URLDecoder.decode(
             PlexClient.buildTranscodeDecisionUrl(
-                baseUrl = "http://192.168.0.50:32400",
+                PlexTranscodeRequest(
+                    baseUrl = "http://192.168.0.50:32400",
+                    clientIdentifier = "cid-1",
+                    sessionIdentifier = "sess-dp-1",
+                    ratingKey = "42",
+                    directPlay = true,
+                    directStream = false,
+                    controlledTranscode = false,
+                    location = "lan",
+                ),
                 token = "tok-1",
-                clientIdentifier = "cid-1",
-                sessionIdentifier = "sess-dp-1",
-                ratingKey = "42",
-                directPlay = true,
-                directStream = false,
-                controlledTranscode = false,
-                location = "lan",
             ),
             "UTF-8",
         )
