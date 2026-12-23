@@ -1181,6 +1181,102 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveOpenDoesNotInheritTheLastPlaybackSpeed() throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        slot.setPlaybackSpeed(speed: 1.5)
+        slot.openResolvedStream(
+            resolved: AppleModelBuilders.shared.makePlaybackRequest(url: "", userAgent: "", headers: [:], allowPrivateLan: false),
+            config: livePlaybackConfig()
+        )
+        XCTAssertEqual(slot.currentSpeed, 1.0)
+    }
+
+    @MainActor
+    func testOneConnectionAccountClosesTheOldStreamBeforeOpeningTheNext() throws {
+        func deadline(_ limit: Int32, from previous: String?, closedAt: DispatchTime? = nil) -> DispatchTime? {
+            ApplePlayerSlotHandle.closeSettleDeadline(
+                quota: ProviderQuota(account: "a", limit: limit), previousAccount: previous, closedAt: closedAt
+            )
+        }
+        let before = DispatchTime.now()
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(deadline(1, from: "a")), before + .milliseconds(250))
+        XCTAssertEqual(deadline(1, from: "a", closedAt: before), before + .milliseconds(250))
+        XCTAssertNil(deadline(2, from: "a"))
+        XCTAssertNil(deadline(1, from: "b"))
+        XCTAssertNil(deadline(1, from: nil))
+        XCTAssertNil(ApplePlayerSlotHandle.closeSettleDeadline(quota: nil, previousAccount: "a", closedAt: nil))
+
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        let player = RecordingPlayer()
+        slot.avPlayer = player
+        for closesFirst in [false, true] {
+            player.replaceCurrentItem(with: AVPlayerItem(url: URL(fileURLWithPath: "/dev/null")))
+            slot.openResolvedStream(
+                resolved: ResolvedPlaybackRequest(
+                    url: "", userAgent: "", headers: [:], resolvePortalLink: nil,
+                    quota: ProviderQuota(account: "a", limit: 1), allowPrivateLan: false,
+                    resolvePortalLinkSuspend: nil, drmConfig: nil, preferredEngine: .auto
+                ),
+                config: livePlaybackConfig()
+            )
+            XCTAssertEqual(player.currentItem == nil, closesFirst)
+        }
+    }
+
+    @MainActor
+    func testFrozenVideoIsReportedOnlyWhileAPictureShouldBeMoving() throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        let renderView = AppleSlotRenderView(frame: window.bounds)
+        window.addSubview(renderView)
+        let config = livePlaybackConfig()
+        let generation = slot.currentOpenGeneration()
+        slot.currentConfig = config
+        slot.boundRenderView = renderView
+        engine.beginOrUpdateSlotOpening(slotId: 0, config: config, streamUrl: "https://cdn.example.invalid/live.ts")
+        engine.updateSlotFirstFrame(slotId: 0, streamUrl: "https://cdn.example.invalid/live.ts")
+        func resume() {
+            engine.updateSlotPlayWhenReady(slotId: 0, playWhenReady: true, isPlaying: true)
+            engine.updateSlotPlaybackStatus(slotId: 0, status: .ready, isPlaying: true, isBuffering: false, isConnecting: false)
+            slot.observeBufferState(generation: generation, playing: true, buffering: false, playbackStarted: true)
+        }
+        resume()
+        XCTAssertFalse(slot.canObserveVideo(), "Audio without a picture")
+        engine.updateSlotVideoFormat(
+            slotId: 0, width: 1920, height: 1080, fps: 50, fpsFloat: 50, displayAspectRatio: 16.0 / 9.0, hdrFormat: "SDR"
+        )
+        XCTAssertTrue(slot.canObserveVideo())
+
+        slot.beginSeek(generation: generation)
+        XCTAssertFalse(slot.canObserveVideo())
+        resume()
+        engine.updateSlotPlayWhenReady(slotId: 0, playWhenReady: false, isPlaying: false)
+        XCTAssertFalse(slot.canObserveVideo())
+        resume()
+        engine.setBackgroundAudioOnly(enabled: true)
+        XCTAssertFalse(slot.canObserveVideo())
+        engine.setBackgroundAudioOnly(enabled: false)
+        #if !os(tvOS)
+        slot.setPipActiveFlag(true)
+        XCTAssertFalse(slot.canObserveVideo())
+        slot.setPipActiveFlag(false)
+        #endif
+        renderView.removeFromSuperview()
+        XCTAssertFalse(slot.canObserveVideo())
+        window.addSubview(renderView)
+        XCTAssertTrue(slot.canObserveVideo())
+
+        engine.reportVideoStall(slotId: 0)
+        XCTAssertEqual(engine.slotState(slotId: 0)?.status, .error)
+    }
+
+    @MainActor
     func testLibmpvOpenHonorsPauseAndPlayIssuedBeforeTheHandleStarts() async throws {
         let engine = ApplePlaybackEngine()
         defer { engine.releaseSlot(slotId: 0) }
