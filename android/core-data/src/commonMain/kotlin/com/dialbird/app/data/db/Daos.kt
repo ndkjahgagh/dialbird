@@ -4,12 +4,11 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
-import androidx.room.RawQuery
-import androidx.room.RoomRawQuery
 import androidx.room.Transaction
 import com.dialbird.app.data.UnicodeTextUtils
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import kotlinx.coroutines.flow.Flow
+import okio.IOException
 
 object FtsQuerySanitizer {
     private val WHITESPACE_RE = Regex("""\s+""")
@@ -191,6 +190,13 @@ data class CatalogPageRow(
     val sourcePriority: Int,
     @androidx.room.Embedded val channel: ChannelEntity,
 )
+
+private const val CHANNEL_COLUMNS =
+    "channelId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, " +
+        "channelNumber, logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, " +
+        "fpsTier, heightPx, hasCatchup, catchupType, catchupDays, catchupSource, streamUserAgent, " +
+        "streamReferer, normBlob, paddedBlob, sortOrder, drmScheme, drmLicenseRef, tvgShiftMinutes, " +
+        "catchupCorrectionMinutes, streamHeadersRef, isAdult"
 
 @Dao
 interface ChannelDao {
@@ -414,21 +420,18 @@ interface ChannelDao {
     suspend fun countStagingForSource(sourceId: String): Int
 
     @Query(
-        "INSERT OR REPLACE INTO channels (" +
-            "channelId, sourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, " +
-            "visibility, channelNumber, logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, " +
-            "fpsTier, heightPx, hasCatchup, catchupType, catchupDays, catchupSource, streamUserAgent, " +
-            "streamReferer, normBlob, paddedBlob, sortOrder, drmScheme, drmLicenseRef, tvgShiftMinutes, " +
-            "catchupCorrectionMinutes, streamHeadersRef, isAdult" +
-            ") SELECT " +
-            "channelId, :liveSourceId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, " +
-            "visibility, channelNumber, logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, " +
-            "fpsTier, heightPx, hasCatchup, catchupType, catchupDays, catchupSource, streamUserAgent, " +
-            "streamReferer, normBlob, paddedBlob, sortOrder, drmScheme, drmLicenseRef, tvgShiftMinutes, " +
-            "catchupCorrectionMinutes, streamHeadersRef, isAdult " +
+        "INSERT OR REPLACE INTO channels (sourceId, visibility, $CHANNEL_COLUMNS) SELECT :liveSourceId, visibility, $CHANNEL_COLUMNS " +
             "FROM channels_staging WHERE sourceId = :stagingSourceId"
     )
     suspend fun copyStagingChannelsToLive(stagingSourceId: String, liveSourceId: String)
+
+    /** Deduplication across sources sets visible rows to standby later on. They are staged as they were read. */
+    @Query(
+        "INSERT INTO channels_staging (sourceId, visibility, $CHANNEL_COLUMNS) SELECT :stagingSourceId, " +
+            "CASE visibility WHEN 'standby' THEN 'visible' ELSE visibility END, $CHANNEL_COLUMNS " +
+            "FROM channels WHERE sourceId = :liveSourceId AND channelId IN (:ids)"
+    )
+    suspend fun stageStoredChannels(stagingSourceId: String, liveSourceId: String, ids: List<String>)
 
     @Transaction
     suspend fun commitStagingChannels(stagingSourceId: String, liveSourceId: String) {
@@ -496,6 +499,31 @@ data class ChannelSearchId(val rowId: Long, val channelId: String)
 data class GuideStamp(val rowCount: Int, val lastId: Long)
 
 data class StagedFeedBounds(val feedKey: Long, val minStart: Long, val maxEnd: Long)
+
+data class GuideSlot(val id: Long, val feedKey: Long, val startEpochSec: Long, val endEpochSec: Long)
+
+/** Live rows of one feed that its new body repeats: one bit for each row ID, and the time they span. */
+class UnchangedRows {
+    private val blocks = HashMap<Long, LongArray>()
+    var count = 0
+        private set
+    var minStart = Long.MAX_VALUE
+        private set
+    var maxEnd = Long.MIN_VALUE
+        private set
+
+    private fun word(id: Long) = (id shr 6).toInt() and 63
+
+    operator fun contains(id: Long): Boolean = blocks[id shr 12]?.let { it[word(id)] and (1L shl id.toInt()) != 0L } == true
+
+    fun add(id: Long, start: Long, end: Long) {
+        if (id !in this) count++
+        val block = blocks.getOrPut(id shr 12) { LongArray(64) }
+        block[word(id)] = block[word(id)] or (1L shl id.toInt())
+        minStart = minOf(minStart, start)
+        maxEnd = maxOf(maxEnd, end)
+    }
+}
 
 @Dao
 interface EpgProgramDao {
@@ -872,64 +900,51 @@ interface EpgProgramDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertStagingBatch(programs: List<EpgProgramStagingEntity>)
 
-    @RawQuery
-    suspend fun findPrograms(query: RoomRawQuery): List<EpgProgramEntity>
-
-    /** Stages [rows], keeping only a reference for each one the live guide already holds unchanged. */
-    suspend fun stageAgainstLive(liveSourceId: String, rows: List<EpgProgramStagingEntity>) {
-        // Three variables a row, below the 999 that older Android releases allow.
-        for (chunk in rows.chunked(300)) {
-            val query = RoomRawQuery(
-                "SELECT * FROM epg_programs INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec " +
-                    "WHERE (tvgIdLower, startEpochSec, endEpochSec) IN (VALUES " +
-                    List(chunk.size) { "(?,?,?)" }.joinToString(",") + ") AND sourceId = ?",
-            ) { statement ->
-                var index = 1
-                for (row in chunk) {
-                    statement.bindText(index++, row.tvgIdLower)
-                    statement.bindLong(index++, row.startEpochSec)
-                    statement.bindLong(index++, row.endEpochSec)
-                }
-                statement.bindText(index, liveSourceId)
-            }
-            val liveIds = findPrograms(query).associate {
-                it.toStaging(stagingSourceId = chunk[0].sourceId).copy(normBlob = "") to it.id
-            }
-            insertStagingBatch(
-                chunk.map { row ->
-                    val liveId = liveIds[row] ?: return@map row
-                    EpgProgramStagingEntity(
-                        sourceId = row.sourceId, tvgIdLower = row.tvgIdLower, startEpochSec = row.startEpochSec,
-                        endEpochSec = row.endEpochSec, title = "", feedKey = row.feedKey, liveId = liveId,
-                    )
-                },
-            )
-        }
-    }
-
     @Query("SELECT COUNT(*) AS rowCount, COALESCE(MAX(id), 0) AS lastId FROM epg_programs WHERE sourceId = :sourceId")
     suspend fun guideStamp(sourceId: String): GuideStamp
 
-    /** Upper bound of the live rows a commit adds or removes, leaving out feeds in [untouchedFeedKeys]. */
+    /** Staged rows, and the live rows from [minStart] on or expired, leaving out feeds in [untouchedFeedKeys]. */
     @Query("""
-        SELECT (SELECT COUNT(*) FROM epg_programs_staging WHERE sourceId = :stagingSourceId AND liveId = 0) + COUNT(*)
+        SELECT (SELECT COUNT(*) FROM epg_programs_staging WHERE sourceId = :stagingSourceId) + COUNT(*)
         FROM epg_programs WHERE sourceId = :liveSourceId AND feedKey NOT IN (:untouchedFeedKeys)
-          AND (endEpochSec <= :winStart OR
-              endEpochSec > (SELECT MIN(startEpochSec) FROM epg_programs_staging WHERE sourceId = :stagingSourceId))
-          AND id NOT IN (SELECT liveId FROM epg_programs_staging WHERE sourceId = :stagingSourceId)
+          AND (endEpochSec <= :winStart OR endEpochSec > MIN(:minStart, COALESCE(
+              (SELECT MIN(startEpochSec) FROM epg_programs_staging WHERE sourceId = :stagingSourceId), :minStart)))
     """)
-    suspend fun countStagedChanges(
+    suspend fun countRowsInCommit(
         stagingSourceId: String,
         liveSourceId: String,
+        minStart: Long,
         winStart: Long,
         untouchedFeedKeys: List<Long>,
     ): Int
 
     @Query("""
-        SELECT COUNT(*) FROM epg_programs_staging WHERE sourceId = :stagingSourceId AND liveId != 0
-          AND liveId NOT IN (SELECT id FROM epg_programs WHERE sourceId = :liveSourceId)
+        SELECT id, feedKey, startEpochSec, endEpochSec FROM epg_programs
+        WHERE sourceId = :sourceId AND (feedKey, startEpochSec, endEpochSec, id) > (:feedKey, :start, :end, :id)
+        ORDER BY feedKey, startEpochSec, endEpochSec, id LIMIT 5000
     """)
-    suspend fun countLostReferences(stagingSourceId: String, liveSourceId: String): Int
+    suspend fun guideSlotsAfter(sourceId: String, feedKey: Long, start: Long, end: Long, id: Long): List<GuideSlot>
+
+    @Query("DELETE FROM epg_programs WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
+
+    /** Removes the live rows that are not [unchanged] and that [replaced] accepts. */
+    private suspend fun removeReplaced(
+        liveSourceId: String,
+        unchanged: Map<Long, UnchangedRows>,
+        replaced: (GuideSlot) -> Boolean,
+    ) {
+        var last: GuideSlot? = GuideSlot(Long.MIN_VALUE, Long.MIN_VALUE, Long.MIN_VALUE, Long.MIN_VALUE)
+        var found = 0
+        while (last != null) {
+            val page = guideSlotsAfter(liveSourceId, last.feedKey, last.startEpochSec, last.endEpochSec, last.id)
+            val (kept, others) = page.partition { unchanged[it.feedKey]?.contains(it.id) == true }
+            found += kept.size
+            others.filter(replaced).map { it.id }.chunked(900).forEach { deleteByIds(it) }
+            last = page.lastOrNull()
+        }
+        if (found != unchanged.values.sumOf { it.count }) throw IOException("The guide changed during its refresh")
+    }
 
     @Query("DELETE FROM epg_programs WHERE sourceId = :sourceId")
     suspend fun deleteBySource(sourceId: String)
@@ -949,7 +964,7 @@ interface EpgProgramDao {
             ":liveSourceId, tvgIdLower, startEpochSec, endEpochSec, title, subtitle, description, " +
             "category, isLive, isNew, iconUrl, normBlob, isSpecificMatchup, feedKey, catchupId, " +
             "contentRating, isPreviouslyShown, isPremiere, originalAirDate " +
-            "FROM epg_programs_staging WHERE sourceId = :stagingSourceId AND liveId = 0"
+            "FROM epg_programs_staging WHERE sourceId = :stagingSourceId"
     )
     suspend fun copyStagingProgramsToLive(stagingSourceId: String, liveSourceId: String)
 
@@ -987,22 +1002,6 @@ interface EpgProgramDao {
         winEnd: Long,
         configuredKeys: List<Long>,
         deleteAllLegacy: Boolean,
-    )
-
-    @Query("""
-        DELETE FROM epg_programs
-        WHERE sourceId = :liveSourceId
-          AND feedKey = :feedKey
-          AND startEpochSec < :maxEnd
-          AND endEpochSec > :minStart
-          AND id NOT IN (SELECT liveId FROM epg_programs_staging WHERE sourceId = :stagingSourceId)
-    """)
-    suspend fun removeLiveProgramsInFeedHorizon(
-        stagingSourceId: String,
-        liveSourceId: String,
-        feedKey: Long,
-        minStart: Long,
-        maxEnd: Long,
     )
 
     @Query("""
@@ -1047,16 +1046,14 @@ interface EpgProgramDao {
     """)
     suspend fun findArchiveProgram(sourceId: String, feedKey: Long, tvgId: String, start: Long, end: Long): EpgProgramEntity?
 
-    @Query("""
-        DELETE FROM epg_programs WHERE sourceId = :liveSourceId
-          AND id NOT IN (SELECT liveId FROM epg_programs_staging WHERE sourceId = :stagingSourceId)
-    """)
-    suspend fun removeUnstagedPrograms(stagingSourceId: String, liveSourceId: String)
-
-    /** The staged rows become the whole guide of [liveSourceId]. */
+    /** The staged and [unchanged] rows become the whole guide of [liveSourceId]. */
     @Transaction
-    suspend fun commitStagingPrograms(stagingSourceId: String, liveSourceId: String) {
-        removeUnstagedPrograms(stagingSourceId, liveSourceId)
+    suspend fun commitStagingPrograms(
+        stagingSourceId: String,
+        liveSourceId: String,
+        unchanged: Map<Long, UnchangedRows> = emptyMap(),
+    ) {
+        removeReplaced(liveSourceId, unchanged) { true }
         copyStagingProgramsToLive(stagingSourceId, liveSourceId)
         deleteStagingBySource(stagingSourceId)
     }
@@ -1071,8 +1068,17 @@ interface EpgProgramDao {
         configuredKeys: List<Long>,
         partialRefresh: Boolean,
         refreshedBodyKeys: List<Long>,
+        unchanged: Map<Long, UnchangedRows> = emptyMap(),
     ): Int {
         require(configuredKeys.isNotEmpty())
+        // Inside the span a new body covers, it replaces that feed's rows, so cancelled programmes disappear.
+        val spans = getStagedFeedBounds(stagingSourceId, refreshedBodyKeys).associateBy { it.feedKey }
+        removeReplaced(liveSourceId, unchanged) { row ->
+            val staged = spans[row.feedKey]
+            val same = unchanged[row.feedKey]
+            row.startEpochSec < maxOf(staged?.maxEnd ?: Long.MIN_VALUE, same?.maxEnd ?: Long.MIN_VALUE) &&
+                row.endEpochSec > minOf(staged?.minStart ?: Long.MAX_VALUE, same?.minStart ?: Long.MAX_VALUE)
+        }
         removeExpiredUnconfiguredAndLegacyLivePrograms(
             liveSourceId = liveSourceId,
             winStart = winStart,
@@ -1080,10 +1086,6 @@ interface EpgProgramDao {
             configuredKeys = configuredKeys,
             deleteAllLegacy = !partialRefresh,
         )
-        // Inside the span a new body covers, it replaces that feed's rows, so cancelled programmes disappear.
-        for (bounds in getStagedFeedBounds(stagingSourceId, refreshedBodyKeys)) {
-            removeLiveProgramsInFeedHorizon(stagingSourceId, liveSourceId, bounds.feedKey, bounds.minStart, bounds.maxEnd)
-        }
         // Resolve overlaps between feeds in configured order, highest priority first.
         for ((idx, feedKey) in configuredKeys.withIndex()) {
             if (feedKey !in refreshedBodyKeys) continue

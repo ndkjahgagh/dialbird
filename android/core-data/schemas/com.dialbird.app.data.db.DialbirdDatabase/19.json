@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 19,
-    "identityHash": "9a016f5d4472729a9e8c0bc56b387f4e",
+    "identityHash": "eef782a958a0ea892fd8ac9d1f4d273a",
     "entities": [
       {
         "tableName": "playlist_sources",
@@ -870,7 +870,7 @@
       },
       {
         "tableName": "epg_programs_staging",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `sourceId` TEXT NOT NULL, `tvgIdLower` TEXT NOT NULL, `startEpochSec` INTEGER NOT NULL, `endEpochSec` INTEGER NOT NULL, `title` TEXT NOT NULL, `subtitle` TEXT NOT NULL, `description` TEXT NOT NULL, `category` TEXT NOT NULL, `isLive` INTEGER NOT NULL, `isNew` INTEGER NOT NULL, `iconUrl` TEXT NOT NULL, `normBlob` TEXT NOT NULL, `isSpecificMatchup` INTEGER NOT NULL, `feedKey` INTEGER NOT NULL DEFAULT 0, `catchupId` TEXT NOT NULL DEFAULT '', `contentRating` TEXT NOT NULL DEFAULT '', `isPreviouslyShown` INTEGER NOT NULL DEFAULT 0, `isPremiere` INTEGER NOT NULL DEFAULT 0, `originalAirDate` TEXT NOT NULL DEFAULT '', `liveId` INTEGER NOT NULL DEFAULT 0)",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `sourceId` TEXT NOT NULL, `tvgIdLower` TEXT NOT NULL, `startEpochSec` INTEGER NOT NULL, `endEpochSec` INTEGER NOT NULL, `title` TEXT NOT NULL, `subtitle` TEXT NOT NULL, `description` TEXT NOT NULL, `category` TEXT NOT NULL, `isLive` INTEGER NOT NULL, `isNew` INTEGER NOT NULL, `iconUrl` TEXT NOT NULL, `normBlob` TEXT NOT NULL, `isSpecificMatchup` INTEGER NOT NULL, `feedKey` INTEGER NOT NULL DEFAULT 0, `catchupId` TEXT NOT NULL DEFAULT '', `contentRating` TEXT NOT NULL DEFAULT '', `isPreviouslyShown` INTEGER NOT NULL DEFAULT 0, `isPremiere` INTEGER NOT NULL DEFAULT 0, `originalAirDate` TEXT NOT NULL DEFAULT '')",
         "fields": [
           {
             "fieldPath": "id",
@@ -997,13 +997,6 @@
             "affinity": "TEXT",
             "notNull": true,
             "defaultValue": "''"
-          },
-          {
-            "fieldPath": "liveId",
-            "columnName": "liveId",
-            "affinity": "INTEGER",
-            "notNull": true,
-            "defaultValue": "0"
           }
         ],
         "primaryKey": {
@@ -2467,7 +2460,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '9a016f5d4472729a9e8c0bc56b387f4e')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'eef782a958a0ea892fd8ac9d1f4d273a')"
     ]
   }
 }

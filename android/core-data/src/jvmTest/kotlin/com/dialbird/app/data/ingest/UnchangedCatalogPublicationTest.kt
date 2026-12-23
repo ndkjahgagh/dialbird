@@ -188,4 +188,79 @@ class UnchangedCatalogPublicationTest {
         commits { db.channelDao().deleteBySource(source.id) }
         assertEquals(1, db.channelDao().countForSource(source.id))
     }
+
+    @Test
+    fun aDifferenceAnywhereInALongLineupIsCommittedWhole() = withFixture {
+        sendsValidators = false
+        val names = (1..1_000).associateWithTo(LinkedHashMap()) { "Station $it" }
+        suspend fun refresh(): Map<String, String> {
+            playlist = "#EXTM3U\n" + names.entries.joinToString("") { entry(it.value, it.key) }
+            assertEquals(1, repo.syncAllEnabledSources().syncedSources)
+            val rows = db.channelDao().getBySource(source.id)
+            assertEquals(names.values.toList(), rows.sortedBy { it.sortOrder }.map { it.title })
+            val key = secrets.getSecrets(source.id)
+            assertTrue(rows.all { StreamFieldCipher.open(it.streamRef, key) == "https://cdn.example.com/${it.tvgId.removePrefix("ch")}.ts" })
+            assertEquals(0, db.channelDao().countStagingForSource("${source.id}__staging"))
+            return rows.associate { it.tvgId to it.channelId }
+        }
+        val ids = refresh()
+        assertEquals(ids, refresh())
+        names[700] = "Renamed"
+        assertEquals(ids - "ch700", refresh() - "ch700")
+        names[1_001] = "Added"
+        refresh()
+        names.remove(1_001)
+        refresh()
+        // Ends exactly where the first batch does.
+        names.keys.removeAll { it > 500 }
+        assertEquals(ids.filterKeys { it.removePrefix("ch").toInt() <= 500 }, refresh())
+        val before = revision()
+        refresh()
+        assertEquals(before, revision())
+    }
+
+    @Test
+    fun aRepeatedSmartLineupKeepsItsSelectedGroups() = withFixture {
+        sendsValidators = false
+        db.playlistSourceDao().upsert(source.copy(classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name))
+        fun station(name: String, group: String, id: Int) =
+            "#EXTINF:-1 tvg-id=\"s$id\" group-title=\"$group\",$name\nhttps://cdn.example.com/s$id.ts\n"
+        val body = station("XX: Kanal", "Unknown Market", 1) + station("US: ESPN HD", "US Sports", 2) + station("US: CNN HD", "US News", 3)
+        suspend fun refresh(text: String): Pair<List<String>, Int> {
+            playlist = "#EXTM3U\n$text"
+            assertEquals(1, repo.syncAllEnabledSources().syncedSources)
+            return db.channelDao().getBySource(source.id).map { "${it.title} ${it.visibility}" }.sorted() to
+                assertNotNull(db.playlistSourceDao().getById(source.id)).lastSyncChannelCount
+        }
+        for (groups in listOf(null, "[\"US Sports\",\"Unknown Market\"]")) {
+            db.playlistSourceDao().upsert(assertNotNull(db.playlistSourceDao().getById(source.id)).copy(includedGroupsJson = groups))
+            val first = refresh(body)
+            assertTrue(first.first.isNotEmpty())
+            assertEquals(first, refresh(body))
+            refresh(body + station("US: TNT HD", "US Sports", 4))
+            assertEquals(first, refresh(body))
+        }
+    }
+
+    @Test
+    fun aDuplicateSetAsideEarlierStillCountsForItsGroup() = withFixture {
+        sendsValidators = false
+        db.playlistSourceDao().upsert(
+            source.copy(classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name, includedGroupsJson = "[\"US| NFL TEAMS\",\"US Sports\"]"),
+        )
+        fun station(name: String, group: String, id: Int) =
+            "#EXTINF:-1 tvg-id=\"s$id\" group-title=\"$group\",$name\nhttps://cdn.example.com/s$id.ts\n"
+        playlist = "#EXTM3U\n" + station("US: NFL Network", "US| NFL TEAMS", 1) + station("US: Chicago Bears", "US| NFL TEAMS", 2) +
+            (3..600).joinToString("") { station("US: Sports Arena $it", "US Sports", it) }
+        suspend fun visibilities() = db.channelDao().getBySource(source.id).associate { it.tvgId to it.visibility }
+        repo.syncAllEnabledSources()
+        val first = visibilities()
+        assertEquals(listOf("visible", "hidden_pool"), listOf(first["s1"], first["s2"]))
+
+        val network = db.channelDao().getBySource(source.id).single { it.tvgId == "s1" }.channelId
+        db.channelDao().updateVisibilityPairs(listOf(network to "standby"))
+        playlist += station("US: Sports Arena 601", "US Sports", 601)
+        repo.syncAllEnabledSources()
+        assertEquals(first, visibilities() - "s601")
+    }
 }

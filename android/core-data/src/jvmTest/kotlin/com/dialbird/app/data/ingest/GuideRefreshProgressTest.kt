@@ -8,9 +8,10 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.UnchangedRows
 import com.dialbird.app.data.db.commitStagedGuide
+import com.dialbird.app.data.db.stageAgainstLive
 import com.dialbird.app.data.db.storedProgramsInWindow
-import com.dialbird.app.data.db.toStaging
 import java.net.InetAddress
 import java.time.Instant
 import java.time.ZoneOffset
@@ -198,12 +199,34 @@ class GuideRefreshProgressTest {
             sourceId = source.id, tvgIdLower = "news", title = title, startEpochSec = start, endEpochSec = start + 3_600, feedKey = 5L,
         )
         dao.insertBatch(listOf(row("Kept", now), row("Later", now + 3_600)))
-        dao.stageAgainstLive(source.id, listOf(row("Kept", now), row("New", now + 3_600)).map { it.toStaging("stage") })
+        val unchanged = UnchangedRows()
+        db.stageAgainstLive(source.id, "stage", listOf(row("Kept", now), row("New", now + 3_600)), unchanged, 5L)
+        assertEquals(1, unchanged.count)
         dao.pruneExpiredChunk(now + 3_601)
         assertFailsWith<java.io.IOException> {
-            db.commitStagedGuide("stage", source.id) { dao.commitStagingPrograms("stage", source.id) }
+            db.commitStagedGuide("stage", source.id, mapOf(5L to unchanged)) {
+                dao.commitStagingPrograms("stage", source.id, mapOf(5L to unchanged))
+            }
         }
         assertEquals(listOf("Later"), db.titles())
+    }
+
+    @Test
+    fun aLongGuideLosesOnlyTheListingsLeftOut() = withRepo("https://guide.example.com/a.xml") { db, _ ->
+        val dao = db.epgProgramDao()
+        val rows = List(12_000) {
+            EpgProgramEntity(sourceId = source.id, tvgIdLower = "ch${it % 40}", title = "Show $it", startEpochSec = now + it / 40, endEpochSec = now + it / 40 + 1, feedKey = -5L)
+        }
+        dao.insertBatch(rows)
+        val stored = db.rows()
+        val left = setOf(0, 4_999, 5_000, 11_999)
+        val unchanged = UnchangedRows()
+        db.stageAgainstLive(source.id, "stage", rows.filterIndexed { index, _ -> index !in left }, unchanged, -5L)
+        assertEquals(0, dao.countStagingForSource("stage"))
+        assertTrue(db.commitStagedGuide("stage", source.id, mapOf(-5L to unchanged)) {
+            dao.commitStagingPrograms("stage", source.id, mapOf(-5L to unchanged))
+        })
+        assertEquals(stored.filter { it.title.removePrefix("Show ").toInt() !in left }, db.rows())
     }
 
     @Test
@@ -239,6 +262,12 @@ class GuideRefreshProgressTest {
             feeds["/b.xml"] = b
             assertEquals(listOf("/a.xml 304", "/b.xml 200"), refresh())
             assertEquals(listOf("A now", "A one", "B two", "A late"), db.titles())
+
+            // A new listing in the higher feed replaces the one that the lower feed repeats unchanged.
+            a.body = guide(programme("A one", now, now + 3_600), programme("A two", now + 3_600, now + 7_200))
+            a.etag = "\"a4\""
+            assertEquals(listOf("/a.xml 200", "/b.xml 200"), refresh())
+            assertEquals(listOf("A now", "A one", "A two", "A late"), db.titles())
         }
 
     @Test
