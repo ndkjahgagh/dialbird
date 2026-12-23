@@ -99,8 +99,6 @@ class SmbLoopbackHttpProxy(
 
     internal fun idlePooledSessionCount(): Int = sessionPool.idleSessionCount()
 
-    internal fun evictExpiredPooledSessions(): Int = sessionPool.evictExpired()
-
     @OptIn(UnstableApi::class)
     suspend fun registerAnySmbUriOffMain(
         smbUri: String,

@@ -1,6 +1,7 @@
 package com.dialbird.app.data
 
 import com.dialbird.app.data.db.FtsQuerySanitizer
+import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.mapping.SportsReplayFilter
 import com.dialbird.app.data.mapping.TitleOptimizer
@@ -66,8 +67,25 @@ class UnicodeTextUtilsCommonTest {
     fun sportsReplayFilterHandlesUnicodeNamesAndCanonicalKeys() {
         assertTrue(SportsReplayFilter.isReplayItem("Boxing Replays", "Canelo Álvarez vs Edgar Berlanga (2024)"))
         assertFalse(SportsReplayFilter.isReplayItem("Sports", "Ford v Ferrari (2019)"))
-        val key = SportsReplayFilter.canonicalReplayKey("Bayern München vs Köln 2026-04-01 HD", "Soccer Replays")
-        assertTrue(key.contains("münchen") || key.contains("munchen"))
+        fun replay(id: String, title: String) = SportsReplayEntity(
+            replayId = id,
+            sourceId = "s1",
+            categoryName = "Soccer Replays",
+            title = title,
+            streamRef = "ref-$id",
+            addedEpochSec = 1_775_000_000L,
+        )
+        // Quality tags are ignored, but accented letters still tell two matches apart.
+        val kept = SportsReplayFilter.deduplicateReplays(
+            listOf(
+                replay("hd", "Bayern München vs Köln 2026-04-01 HD"),
+                replay("4k", "Bayern München vs Köln 2026-04-01 4K"),
+                replay("stripped", "Bayern M nchen vs K ln 2026-04-01 HD"),
+            ),
+            mapOf("s1" to 0),
+        ).map { it.replayId }
+        assertEquals(2, kept.size)
+        assertTrue("stripped" in kept)
     }
 
     @Test

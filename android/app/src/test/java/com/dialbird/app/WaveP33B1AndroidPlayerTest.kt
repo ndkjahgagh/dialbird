@@ -18,7 +18,6 @@ import com.dialbird.app.data.config.UrlRedactionContext
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.ingest.M3uStreamParser
 import com.dialbird.app.data.mapping.MappedChannelCandidate
-import com.dialbird.app.player.AndroidMpvPlaybackEngine
 import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.CuelessMkvExtractor
 import com.dialbird.app.player.DeviceCapabilitySnapshot
@@ -28,6 +27,7 @@ import com.dialbird.app.player.DialbirdMediaSourceFactory
 import com.dialbird.app.player.DialbirdRenderersFactory
 import com.dialbird.app.player.DrmScheme
 import com.dialbird.app.player.DualEngineRoutingPolicy
+import com.dialbird.app.player.MpvOptionsBuilder
 import com.dialbird.app.player.MpvStreamSecurity
 import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.player.PlaybackErrorCode
@@ -83,7 +83,7 @@ class WaveP33B1AndroidPlayerTest {
                 "Origin" to "https://site.example.invalid",
             ),
         )
-        val hlsOpts = AndroidMpvPlaybackEngine.buildMpvOptions(
+        val hlsOpts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = hlsReq,
             config = SlotPlaybackConfig(channelId = "ch_hls", isLive = true),
         )
@@ -97,7 +97,7 @@ class WaveP33B1AndroidPlayerTest {
             userAgent = "Dialbird/3.5",
             headers = mapOf("X-Plex-Token" to "secret-tok"),
         )
-        val mkvOpts = AndroidMpvPlaybackEngine.buildMpvOptions(
+        val mkvOpts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = mkvReq,
             config = SlotPlaybackConfig(channelId = "vod_mkv", isLive = false),
         )

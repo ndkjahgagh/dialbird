@@ -247,7 +247,13 @@ class FollowAlertBookingTest {
 
     @Test
     fun reloadForAnEarlierProfileDoesNotPublishItsFollows() = withEnv { env ->
-        UxPreferencesStore.upsertFollowedProgramme(env.prefs, FollowedProgrammeRule(id = "old", titleQuery = "Old Profile Show"))
+        UxPreferencesStore.toggleFollowedProgramme(
+            env.prefs,
+            "default",
+            titleQuery = "Old Profile Show",
+            channelId = null,
+            createRule = { FollowedProgrammeRule(id = "old", titleQuery = "Old Profile Show") },
+        )
         env.prefs.onSpeedHistoryRead = {
             env.ui.update { it.copy(activeProfile = it.activeProfile.copy(id = "second"), followedProgrammes = emptyList()) }
         }

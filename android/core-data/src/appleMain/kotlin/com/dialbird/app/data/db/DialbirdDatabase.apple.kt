@@ -28,10 +28,9 @@ private class AppleSqliteDriver(
         val connection = delegate.open(fileName)
         try {
             connection.prepare("PRAGMA busy_timeout = $APPLE_BUSY_TIMEOUT_MS").use { it.step() }
-            val effectiveMmap = if (fileName == ":memory:" || fileName.isBlank()) 0L else mmapSizeBytes
             for (sql in DialbirdDatabase.buildSqliteConnectionPragmas(
                 cacheSizeKb = cacheSizeKb,
-                mmapSizeBytes = effectiveMmap,
+                mmapSizeBytes = mmapSizeBytes,
                 busyTimeoutMs = 0,
             )) {
                 runCatching { connection.prepare(sql).use { it.step() } }
@@ -60,27 +59,6 @@ actual open class DialbirdDatabaseCompanionBase {
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
             .setQueryCoroutineContext(Dispatchers.IO)
             .addMigrations(*DialbirdDatabase.ALL_MIGRATIONS)
-            .addCallback(object : RoomDatabase.Callback() {
-                override fun onOpen(connection: SQLiteConnection) {
-                    super.onOpen(connection)
-                    DialbirdDatabase.applyPerformancePragmasAndScopedFtsTriggers(
-                        connection = connection,
-                        cacheSizeKb = cacheSizeKb,
-                    )
-                    connection.prepare("PRAGMA busy_timeout = $APPLE_BUSY_TIMEOUT_MS").use { it.step() }
-                }
-            })
-            .build()
-
-    fun buildAppleInMemoryDatabase(cacheSizeKb: Int = APPLE_DEFAULT_CACHE_SIZE_KB): DialbirdDatabase =
-        Room.inMemoryDatabaseBuilder<DialbirdDatabase>()
-            .setDriver(
-                AppleSqliteDriver(
-                    cacheSizeKb = cacheSizeKb,
-                    mmapSizeBytes = 0L,
-                ),
-            )
-            .setQueryCoroutineContext(Dispatchers.IO)
             .addCallback(object : RoomDatabase.Callback() {
                 override fun onOpen(connection: SQLiteConnection) {
                     super.onOpen(connection)

@@ -51,18 +51,17 @@ class GuideSearchPolicyTest {
     fun cancellationCannotPublishAnOldResponseEvenIfTheLoaderReturnsNormally() = runBlocking {
         var published = false
         val job = launch {
-            guideSearchHits { cancel(); listOf("stale") }
+            guideSearchOutcome { cancel(); listOf("stale") }
             published = true
         }
         job.join()
         assertFalse(published)
         val cancelled = launch {
-            guideSearchHits<String> { throw CancellationException() }
+            guideSearchOutcome<String> { throw CancellationException() }
             published = true
         }
         cancelled.join()
         assertFalse(published)
-        assertTrue(guideSearchHits<String> { error("source unavailable") }.isEmpty())
         val err = guideSearchOutcome<String> { error("timeout") }
         assertTrue(err is GuideSearchOutcome.Error)
         assertEquals("timeout", (err as GuideSearchOutcome.Error).message)

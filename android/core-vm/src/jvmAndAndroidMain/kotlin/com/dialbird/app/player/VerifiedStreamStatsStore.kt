@@ -6,8 +6,8 @@ import java.io.File
 
 /**
  * Bounded LRU persistence store (max 500 channels, < 25 KB JSON) recording actually decoded stream
- * resolution, frame rate, and HDR/Dolby Vision metadata per channel. Entries invalidate automatically
- * when a channel's title changes or exceed 30 days without playback.
+ * resolution, frame rate, and HDR/Dolby Vision metadata per channel. Entries expire after 30 days
+ * without playback. Each keeps the hash of the channel title it was measured under, so ranking can ignore a renamed channel.
  */
 class VerifiedStreamStatsStore(
     private val storageFile: File? = null,
@@ -63,25 +63,6 @@ class VerifiedStreamStatsStore(
             )
             persistLocked()
             return true
-        }
-    }
-
-    fun getVerified(
-        channelId: String,
-        channelTitle: String,
-        nowMs: Long = System.currentTimeMillis(),
-    ): VerifiedStreamStats? {
-        if (channelId.isBlank()) return null
-        ensureLoadedOffLock(nowMs)
-        val titleHash = channelTitle.hashCode()
-        synchronized(lock) {
-            val s = entries[channelId] ?: return null
-            if (s.titleHash != titleHash || nowMs - s.observedAtMs > MAX_AGE_MS) {
-                entries.remove(channelId)
-                persistLocked()
-                return null
-            }
-            return s
         }
     }
 

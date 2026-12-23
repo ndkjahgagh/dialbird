@@ -244,19 +244,25 @@ class UserSyncAndEpgRemediationTest {
 
         // 4) UxPreferencesStore clock-skew tombstone advancement & corrupt JSON preservation (P1-41, P2-29).
         val uxPrefs = InMemoryPreferencesStore()
-        UxPreferencesStore.upsertVodWatchlistItem(
-            uxPrefs,
-            VodWatchlistItem(itemKey = "m:1", itemKind = "movie", itemId = "1", title = "Future Peer", updatedAtEpochMs = 5_000_000L),
-            nowMs = 5_000_000L,
+        val futureItem = VodWatchlistItem(
+            itemKey = "m:1",
+            itemKind = "movie",
+            itemId = "1",
+            title = "Future Peer",
+            updatedAtEpochMs = 5_000_000L,
         )
-        UxPreferencesStore.removeVodWatchlistItem(uxPrefs, UserProfileEntity.DEFAULT_ID, "m:1", nowMs = 4_000_000L)
+        UxPreferencesStore.toggleVodWatchlistItem(uxPrefs, UserProfileEntity.DEFAULT_ID, futureItem, "m:1", nowMs = 5_000_000L)
+        UxPreferencesStore.toggleVodWatchlistItem(uxPrefs, UserProfileEntity.DEFAULT_ID, futureItem, "m:1", nowMs = 4_000_000L)
         val wlTombstone = UxPreferencesStore.readVodWatchlist(uxPrefs, includeDeleted = true).single()
         assertTrue(wlTombstone.deleted)
         assertEquals(5_000_001L, wlTombstone.updatedAtEpochMs)
 
-        UxPreferencesStore.upsertFollowedProgramme(
+        UxPreferencesStore.toggleFollowedProgramme(
             uxPrefs,
-            FollowedProgrammeRule(id = "r1", titleQuery = "News", updatedAtEpochMs = 8_000_000L),
+            UserProfileEntity.DEFAULT_ID,
+            titleQuery = "News",
+            channelId = null,
+            createRule = { FollowedProgrammeRule(id = "r1", titleQuery = "News", updatedAtEpochMs = 8_000_000L) },
             nowMs = 8_000_000L,
         )
         UxPreferencesStore.removeFollowedProgramme(uxPrefs, UserProfileEntity.DEFAULT_ID, "r1", nowMs = 7_000_000L)
@@ -264,11 +270,13 @@ class UserSyncAndEpgRemediationTest {
         assertTrue(fpTombstone.deleted)
         assertEquals(8_000_001L, fpTombstone.updatedAtEpochMs)
 
-        // Corrupt JSON is NOT overwritten by upsert.
+        // Corrupt JSON is NOT overwritten by a watchlist edit.
         uxPrefs.edit(commit = true) { putString(UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON, "{corrupt-watchlist") }
-        UxPreferencesStore.upsertVodWatchlistItem(
+        UxPreferencesStore.toggleVodWatchlistItem(
             uxPrefs,
+            UserProfileEntity.DEFAULT_ID,
             VodWatchlistItem(itemKey = "m:2", itemKind = "movie", itemId = "2", title = "New"),
+            effectiveKey = "m:2",
         )
         assertEquals("{corrupt-watchlist", uxPrefs.getString(UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON))
     }

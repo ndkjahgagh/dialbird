@@ -352,7 +352,7 @@ internal class EpgGuideCoordinator(
                         val updatedSp = if (cur.singlePlayer.isSinglePlayerOpen && cur.singlePlayer.isLiveStream) {
                             val chId = cur.singlePlayer.activeChannelId
                             val ch = enabledById[chId]
-                            val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(filteredSummaries[chId].orEmpty(), nowSec)
+                            val nowProg = EpgSelectionPolicy.selectCurrentAndNext(filteredSummaries[chId].orEmpty(), nowSec).first
                             val canStartOver = ch != null && ch.hasCatchup && nowProg != null &&
                                 StreamUrlResolver.isCatchupAvailable(ch, nowProg, nowSec) &&
                                 !(cur.effectiveParentRules.restricted && cur.effectiveParentRules.lockReplays)
@@ -361,7 +361,6 @@ internal class EpgGuideCoordinator(
                                 currentProgramTitle = nowProg?.title.orEmpty(),
                                 currentProgramStartSec = nowProg?.startEpochSec ?: 0L,
                                 currentProgramEndSec = nowProg?.endEpochSec ?: 0L,
-                                nextProgramTitle = nextProg?.title.orEmpty(),
                                 canStartOverCurrentProgram = canStartOver,
                             )
                         } else {

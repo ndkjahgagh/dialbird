@@ -310,12 +310,12 @@ class JellyfinControllerTest {
     }
 
     @Test fun cancelQuickConnect_resetsStateAndBumpsAttemptGen() = runTest(dispatcher) {
-        val e = env(configuredUi { it.copy(quickConnectCode = "123456", quickConnectPolling = true, authBusy = true, authError = "x") })
+        val e = env(configuredUi { it.copy(quickConnectCode = "123456", authBusy = true, authError = "x") })
         val before = e.c.jellyfinAuthAttemptGen.get()
         e.c.cancelJellyfinQuickConnect()
         val jf = e.ui.value.jellyfin
         assertEquals("", jf.quickConnectCode)
-        assertFalse(jf.quickConnectPolling); assertFalse(jf.authBusy); assertNull(jf.authError)
+        assertFalse(jf.authBusy); assertNull(jf.authError)
         assertEquals(before + 1, e.c.jellyfinAuthAttemptGen.get())
     }
 
@@ -528,7 +528,6 @@ class JellyfinControllerTest {
                 selectedViewId = "v1",
                 searchQuery = "abc",
                 browseItems = listOf(item()),
-                browseTotalCount = 1,
                 browseNextStartIndex = 1,
                 browseHasMore = true,
             )
@@ -536,7 +535,7 @@ class JellyfinControllerTest {
         e.c.selectJellyfinView(null)
         val jf = e.ui.value.jellyfin
         assertNull(jf.selectedViewId); assertEquals("", jf.searchQuery)
-        assertTrue(jf.browseItems.isEmpty()); assertEquals(0, jf.browseTotalCount)
+        assertTrue(jf.browseItems.isEmpty())
         assertEquals(0, jf.browseNextStartIndex); assertFalse(jf.browseHasMore)
         assertFalse(jf.isLoadingHome)
         assertEquals(0, e.clientsCreated())
@@ -1071,7 +1070,7 @@ class JellyfinControllerTest {
         approved = true
         authCode = 401
         e.c.startJellyfinQuickConnect(otherServer)
-        awaitCondition { e.ui.value.jellyfin.quickConnectPolling }
+        awaitCondition { e.ui.value.jellyfin.quickConnectCode == "123456" }
         advanceTimeBy(3_001)
         awaitCondition { e.ui.value.jellyfin.authError != null }
         assertNotNull(e.ui.value.jellyfin.authError)
@@ -1079,7 +1078,7 @@ class JellyfinControllerTest {
 
         authCode = 200
         e.c.startJellyfinQuickConnect(otherServer)
-        awaitCondition { e.ui.value.jellyfin.quickConnectPolling }
+        awaitCondition { e.ui.value.jellyfin.quickConnectCode == "123456" }
         advanceTimeBy(3_001)
         awaitCondition { e.ui.value.jellyfin.serverUrl == otherServer }
         assertEquals(otherServer, e.ui.value.jellyfin.serverUrl)
@@ -1108,32 +1107,30 @@ class JellyfinControllerTest {
         runCurrent()
         val jf = e.ui.value.jellyfin
         assertFalse(jf.authBusy)
-        assertFalse(jf.quickConnectPolling)
+        assertEquals("", jf.quickConnectCode)
         assertNull(jf.authError)
     }
 
     @Test fun restrictionDuringQuickConnectClearsTheCode() = runTest(dispatcher) {
         val e = mockEnv(initial = configuredUi()) { req, _ -> quickConnectResponse(req, "u2", "srv-b") }
         e.c.startJellyfinQuickConnect("http://192.168.1.30:8096")
-        awaitCondition { e.ui.value.jellyfin.quickConnectPolling }
-        assertTrue(e.ui.value.jellyfin.quickConnectPolling)
+        awaitCondition { e.ui.value.jellyfin.quickConnectCode == "123456" }
+        assertEquals("123456", e.ui.value.jellyfin.quickConnectCode)
         e.c.cancelAuthForRestriction()
         assertEquals("", e.ui.value.jellyfin.quickConnectCode)
-        assertFalse(e.ui.value.jellyfin.quickConnectPolling)
     }
 
     @Test fun failedPhoneSignInDuringQuickConnectClearsTheAbandonedCode() = runTest(dispatcher) {
         val e = mockEnv(initial = configuredUi()) { req, _ -> quickConnectResponse(req, "u2", "srv-b") }
         e.c.startJellyfinQuickConnect("http://192.168.1.30:8096")
-        awaitCondition { e.ui.value.jellyfin.quickConnectPolling }
-        assertTrue(e.ui.value.jellyfin.quickConnectPolling)
+        awaitCondition { e.ui.value.jellyfin.quickConnectCode == "123456" }
+        assertEquals("123456", e.ui.value.jellyfin.quickConnectCode)
         try {
             e.c.configureJellyfinFromLan("http://192.168.1.30:8096", "", "pw")
             fail("expected IllegalArgumentException")
         } catch (_: IllegalArgumentException) {
         }
         assertEquals("", e.ui.value.jellyfin.quickConnectCode)
-        assertFalse(e.ui.value.jellyfin.quickConnectPolling)
     }
 
     @Test fun signingInAsAnotherUserStopsTheOldSessionAsItsOwnUser() = runTest(dispatcher) {
@@ -1149,7 +1146,7 @@ class JellyfinControllerTest {
         e.playback.activeTarget = playing
         e.playback.position = 42_000L
         e.c.startJellyfinQuickConnect(configured.serverUrl)
-        awaitCondition { e.ui.value.jellyfin.quickConnectPolling }
+        awaitCondition { e.ui.value.jellyfin.quickConnectCode == "123456" }
         advanceTimeBy(3_001)
         awaitCondition { e.secrets.cfg.userId == "u2" && reports.isNotEmpty() }
         assertEquals("u2", e.secrets.cfg.userId)
@@ -1172,7 +1169,7 @@ class JellyfinControllerTest {
         e.playback.activeTarget = target("ps-kept")
         e.playback.position = 42_000L
         e.c.startJellyfinQuickConnect(configured.serverUrl)
-        awaitCondition { e.ui.value.jellyfin.quickConnectPolling }
+        awaitCondition { e.ui.value.jellyfin.quickConnectCode == "123456" }
         advanceTimeBy(3_001)
         awaitCondition { e.secrets.cfg.accessToken == "next-token" }
         assertEquals("next-token", e.secrets.cfg.accessToken)

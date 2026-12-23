@@ -87,21 +87,6 @@ object ParentalBiometricKey {
         runCatching { backend.deleteKey() }
     }
 
-    fun preparePromptCipher(
-        backend: BiometricKeyBackend = AndroidKeyStoreBiometricBackend,
-        onInvalidated: () -> Unit = {},
-    ): Cipher? {
-        return when (val decision = decidePromptCipher(backend)) {
-            is PromptCipherDecision.Ready -> decision.cipher
-            PromptCipherDecision.DisableBiometric -> {
-                runCatching { backend.deleteKey() }
-                onInvalidated()
-                null
-            }
-            PromptCipherDecision.TransientFailure -> null
-        }
-    }
-
     sealed class PromptCipherDecision {
         data class Ready(val cipher: Cipher) : PromptCipherDecision()
         /** Key missing or permanently invalidated: biometric unlock must be turned off. */
@@ -110,7 +95,14 @@ object ParentalBiometricKey {
         object TransientFailure : PromptCipherDecision()
     }
 
-    /** Pure decision step for [preparePromptCipher]; never calls [BiometricKeyBackend.ensureKeyCreated]. */
+    /** Decides how the unlock prompt proceeds and removes a missing or invalidated key, so biometric unlock stays off. */
+    fun resolvePromptCipher(backend: BiometricKeyBackend = AndroidKeyStoreBiometricBackend): PromptCipherDecision {
+        val decision = decidePromptCipher(backend)
+        if (decision is PromptCipherDecision.DisableBiometric) deleteKey(backend)
+        return decision
+    }
+
+    /** Decides how the unlock prompt proceeds; never calls [BiometricKeyBackend.ensureKeyCreated]. */
     fun decidePromptCipher(backend: BiometricKeyBackend): PromptCipherDecision {
         val exists = try {
             backend.keyExists()

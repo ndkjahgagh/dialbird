@@ -203,7 +203,7 @@ class DvrAndUxRemediationTest {
             val visRec = Recording(id = "r1", channelId = "c-vis", sourceId = "s1", channelTitle = "Visible", groupKey = "News", feedKey = "vis", title = "News", startMs = 1L, endMs = 2L)
             val hpRec = Recording(id = "r2", channelId = "c-hp", sourceId = "s1", channelTitle = "Hidden Pool", groupKey = "News", feedKey = "hp", title = "Hidden", startMs = 1L, endMs = 2L)
             val ifRec = Recording(id = "r3", channelId = "c-if", sourceId = "s1", channelTitle = "Import Fallback", groupKey = "News", feedKey = "if", title = "Fallback", startMs = 1L, endMs = 2L)
-            val filtered = policy.filterRecordings(listOf(visRec, hpRec, ifRec))
+            val filtered = listOf(visRec, hpRec, ifRec).filter { policy.allowsRecording(it) }
             assertEquals(listOf("r1"), filtered.map { it.id })
         } finally {
             runCatching { db.close() }

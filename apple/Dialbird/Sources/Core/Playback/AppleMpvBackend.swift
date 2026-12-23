@@ -7,8 +7,8 @@ import Libmpv
 import MPVKit
 #endif
 
-/// Serialized per-holder lifecycle coordinator ensuring in-flight `mpv_set_property`/`mpv_command`/render
-/// accesses and the `mpv_wait_event` loop fully drain BEFORE `mpv_render_context_free` and `mpv_terminate_destroy`.
+/// Serialized per-holder lifecycle coordinator ensuring in-flight `mpv_set_property`/`mpv_command`
+/// accesses and the `mpv_wait_event` loop fully drain BEFORE `mpv_terminate_destroy`.
 final class AppleMpvLifecycleCoordinator: @unchecked Sendable {
     enum State: Equatable {
         case idle
@@ -18,9 +18,7 @@ final class AppleMpvLifecycleCoordinator: @unchecked Sendable {
 
     struct AttachedResources {
         let handle: OpaquePointer
-        let renderContext: OpaquePointer?
         let wakeupHandle: (OpaquePointer) -> Void
-        let freeRenderContext: ((OpaquePointer) -> Void)?
         let destroyHandle: (OpaquePointer) -> Void
     }
 
@@ -80,9 +78,6 @@ final class AppleMpvLifecycleCoordinator: @unchecked Sendable {
                     self.condition.wait()
                 }
                 self.condition.unlock()
-                if let ctx = displaced.renderContext, let freeCtx = displaced.freeRenderContext {
-                    freeCtx(ctx)
-                }
                 displaced.destroyHandle(displaced.handle)
                 self.condition.lock()
                 self.state = .idle
@@ -180,26 +175,6 @@ final class AppleMpvLifecycleCoordinator: @unchecked Sendable {
         return body(handle)
     }
 
-    func withActiveRenderContext<T>(_ body: (OpaquePointer) -> T) -> T? {
-        condition.lock()
-        guard state == .active, let renderContext = currentResources?.renderContext else {
-            condition.unlock()
-            return nil
-        }
-        inFlightAccessCount += 1
-        condition.unlock()
-
-        defer {
-            condition.lock()
-            inFlightAccessCount -= 1
-            if inFlightAccessCount == 0 {
-                condition.broadcast()
-            }
-            condition.unlock()
-        }
-        return body(renderContext)
-    }
-
     func runEventLoop(
         generation expectedGen: UInt64,
         body: @escaping (_ handle: OpaquePointer, _ shouldContinue: @escaping () -> Bool) -> Void
@@ -271,9 +246,6 @@ final class AppleMpvLifecycleCoordinator: @unchecked Sendable {
                 }
                 self.condition.unlock()
 
-                if let ctx = resources.renderContext, let freeCtx = resources.freeRenderContext {
-                    freeCtx(ctx)
-                }
                 resources.destroyHandle(resources.handle)
 
                 self.condition.lock()
@@ -725,9 +697,7 @@ extension ApplePlayerSlotHandle {
         let lifecycleGeneration = coordinator.attach(
             resources: AppleMpvLifecycleCoordinator.AttachedResources(
                 handle: mpv,
-                renderContext: nil,
                 wakeupHandle: { handle in mpv_wakeup(handle) },
-                freeRenderContext: nil,
                 destroyHandle: { handle in
                     mpv_terminate_destroy(handle)
                     if let keptRenderViewBox {

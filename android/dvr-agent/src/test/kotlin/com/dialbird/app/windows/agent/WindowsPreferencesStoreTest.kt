@@ -81,7 +81,6 @@ class WindowsPreferencesStoreTest {
             assertTrue("lang" in observedChanges.first())
 
             // Simulate another process updating prefs.json.
-            storeB.reloadIfChanged()
             assertEquals(true, storeB.getBoolean("dark_mode", false))
             assertEquals(1440, storeB.getInt("window_w", 0))
             assertEquals(123456789L, storeB.getLong("last_sync", 0L))
@@ -95,8 +94,6 @@ class WindowsPreferencesStoreTest {
             assertEquals("pt", storeA.getString("lang", null))
 
             storeB.edit { putString("lang", "fr") }
-            val diff = storeA.reloadIfChanged()
-            assertTrue("lang" in diff)
             assertEquals("fr", storeA.getString("lang", null))
         } finally {
             tempDir.deleteRecursively()

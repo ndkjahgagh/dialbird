@@ -944,93 +944,77 @@ final class AppleTransportSafetyTests: XCTestCase {
         XCTAssertEqual(pool.pooledRouteCount, 0)
     }
 
-    func testM004ArtworkAndTrickplayValidateResolvedInitialUpstreamIPs() throws {
+    func testM004ArtworkAndTrickplayValidateResolvedInitialUpstreamIPs() async throws {
         // Direct upstream IP validation blocks loopback/metadata always and private LAN unless allowed.
-        XCTAssertNil(AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: "192.168.1.50", allowPrivateLan: false))
-        XCTAssertEqual(
-            AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: "192.168.1.50", allowPrivateLan: true),
-            ["192.168.1.50"]
-        )
-        XCTAssertNil(AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: "127.0.0.1", allowPrivateLan: true))
-        XCTAssertNil(AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: "169.254.169.254", allowPrivateLan: true))
+        func approvedIps(_ host: String, allowPrivateLan: Bool) -> [String]? {
+            guard case .approved(let ips) = AppleNetworkAddressPolicy.resolveUpstream(
+                host: host, allowPrivateLan: allowPrivateLan
+            ) else { return nil }
+            return ips
+        }
+        XCTAssertNil(approvedIps("192.168.1.50", allowPrivateLan: false))
+        XCTAssertEqual(approvedIps("192.168.1.50", allowPrivateLan: true), ["192.168.1.50"])
+        XCTAssertNil(approvedIps("127.0.0.1", allowPrivateLan: true))
+        XCTAssertNil(approvedIps("169.254.169.254", allowPrivateLan: true))
+
+        func fetchArtwork(_ url: URL, auth: Bool, _ resolver: UpstreamResolverSpy) async -> Data? {
+            await ApplePlexArtworkAuthStore.fetchArtworkData(
+                for: URLRequest(url: url),
+                attachMediaServerAuth: auth,
+                maxBytes: 1024,
+                resolveUpstream: { host, allowLan in resolver.resolve(host, allowLan) }
+            )
+        }
+        func fetchSheet(_ url: URL, allowPrivateLan: Bool, _ resolver: UpstreamResolverSpy) async -> Data? {
+            await TrickplaySpriteCache.fetchSheetData(
+                for: URLRequest(url: url),
+                allowPrivateLan: allowPrivateLan,
+                resolveUpstream: { host, allowLan in resolver.resolve(host, allowLan) }
+            )
+        }
 
         // Public DNS names resolving to private/loopback/metadata IPs must be rejected before URLSession runs.
         let publicArtworkUrl = try XCTUnwrap(URL(string: "https://evil-rebind.example.invalid/poster.jpg"))
-        var artworkCalls: [(String, Bool)] = []
-        XCTAssertFalse(ApplePlexArtworkAuthStore.allowsInitialArtworkRequest(
-            url: publicArtworkUrl,
-            attachMediaServerAuth: false
-        ) { host, allowLan in
-            artworkCalls.append((host, allowLan))
-            return nil
-        })
-        XCTAssertFalse(ApplePlexArtworkAuthStore.allowsInitialArtworkRequest(
-            url: publicArtworkUrl,
-            attachMediaServerAuth: true
-        ) { host, allowLan in
-            artworkCalls.append((host, allowLan))
-            return nil
-        })
-        XCTAssertEqual(artworkCalls.count, 2)
-        XCTAssertEqual(artworkCalls[0].0, "evil-rebind.example.invalid")
-        XCTAssertFalse(artworkCalls[0].1)
-        XCTAssertFalse(artworkCalls[1].1)
-
-        XCTAssertTrue(ApplePlexArtworkAuthStore.allowsInitialArtworkRequest(
-            url: publicArtworkUrl,
-            attachMediaServerAuth: false
-        ) { _, allowLan in
-            XCTAssertFalse(allowLan)
-            return ["203.0.113.10"]
-        })
+        for answer in ["192.168.1.50", "127.0.0.1", "169.254.169.254"] {
+            for auth in [false, true] {
+                let resolver = UpstreamResolverSpy(.approved([answer]))
+                let data = await fetchArtwork(publicArtworkUrl, auth: auth, resolver)
+                XCTAssertNil(data, answer)
+                XCTAssertEqual(resolver.calls, ["evil-rebind.example.invalid lan=false"])
+            }
+        }
 
         // Active Plex server origin permits private LAN when configured, while still blocking loopback/metadata.
         ApplePlexArtworkAuthStore.shared.update(baseUrl: "http://192.168.1.50:32400", token: "plex-fixture")
         defer { ApplePlexArtworkAuthStore.shared.clearAndPurgeCache() }
         let lanPlexThumb = try XCTUnwrap(URL(string: "http://192.168.1.50:32400/library/metadata/1/thumb"))
-        XCTAssertTrue(ApplePlexArtworkAuthStore.allowsInitialArtworkRequest(
-            url: lanPlexThumb,
-            attachMediaServerAuth: true
-        ) { host, allowLan in
-            XCTAssertTrue(allowLan)
-            return AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: host, allowPrivateLan: allowLan)
-        })
+        let lanResolver = UpstreamResolverSpy(.blocked)
+        let lanData = await fetchArtwork(lanPlexThumb, auth: true, lanResolver)
+        XCTAssertNil(lanData)
+        XCTAssertEqual(lanResolver.calls, ["192.168.1.50 lan=true"])
+
         let unconfiguredLanThumb = try XCTUnwrap(URL(string: "http://192.168.1.99:8096/Items/1/Images/Primary"))
-        XCTAssertFalse(ApplePlexArtworkAuthStore.allowsInitialArtworkRequest(
-            url: unconfiguredLanThumb,
-            attachMediaServerAuth: true
-        ) { host, allowLan in
-            XCTAssertFalse(allowLan)
-            return AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: host, allowPrivateLan: allowLan)
-        })
+        let unconfiguredResolver = UpstreamResolverSpy(.approved(["192.168.1.99"]))
+        let unconfiguredData = await fetchArtwork(unconfiguredLanThumb, auth: true, unconfiguredResolver)
+        XCTAssertNil(unconfiguredData)
+        XCTAssertEqual(unconfiguredResolver.calls, [])
 
         // Trickplay initial requests enforce resolved-IP validation with allowPrivateLan == false for public hosts.
         let trickplayPublicUrl = try XCTUnwrap(URL(string: "https://trickplay.example.invalid/tiles/0.jpg"))
-        XCTAssertFalse(TrickplaySpriteCache.allowsInitialTrickplayRequest(
-            url: trickplayPublicUrl,
-            allowPrivateLan: false
-        ) { host, allowLan in
-            XCTAssertEqual(host, "trickplay.example.invalid")
-            XCTAssertFalse(allowLan)
-            return nil
-        })
-        XCTAssertTrue(TrickplaySpriteCache.allowsInitialTrickplayRequest(
-            url: trickplayPublicUrl,
-            allowPrivateLan: false
-        ) { _, allowLan in
-            XCTAssertFalse(allowLan)
-            return ["203.0.113.20"]
-        })
+        let trickplayResolver = UpstreamResolverSpy(.approved(["192.168.1.50"]))
+        let trickplayData = await fetchSheet(trickplayPublicUrl, allowPrivateLan: false, trickplayResolver)
+        XCTAssertNil(trickplayData)
+        XCTAssertEqual(trickplayResolver.calls, ["trickplay.example.invalid lan=false"])
+
+        // Metadata hosts and URLs with embedded credentials never reach the resolver.
         let trickplayMetaUrl = try XCTUnwrap(URL(string: "http://169.254.169.254/latest/meta-data"))
-        XCTAssertFalse(TrickplaySpriteCache.allowsInitialTrickplayRequest(
-            url: trickplayMetaUrl,
-            allowPrivateLan: true
-        ))
         let trickplayCredUrl = try XCTUnwrap(URL(string: "https://user:pass@trickplay.example.invalid/tiles/0.jpg"))
-        XCTAssertFalse(TrickplaySpriteCache.allowsInitialTrickplayRequest(
-            url: trickplayCredUrl,
-            allowPrivateLan: false
-        ))
+        for (url, allowLan) in [(trickplayMetaUrl, true), (trickplayCredUrl, false)] {
+            let resolver = UpstreamResolverSpy(.approved(["203.0.113.20"]))
+            let data = await fetchSheet(url, allowPrivateLan: allowLan, resolver)
+            XCTAssertNil(data)
+            XCTAssertEqual(resolver.calls, [])
+        }
     }
 
     func testH06MpvProxyCoversExternalHttpWithoutBreakingFileOrLanRoutes() throws {
@@ -1328,6 +1312,29 @@ final class AppleTransportSafetyTests: XCTestCase {
         }
     }
 
+}
+
+private final class UpstreamResolverSpy: @unchecked Sendable {
+    private let lock = NSLock()
+    private let answer: AppleNetworkAddressPolicy.UpstreamResolution
+    private var recorded: [String] = []
+
+    init(_ answer: AppleNetworkAddressPolicy.UpstreamResolution) {
+        self.answer = answer
+    }
+
+    var calls: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    func resolve(_ host: String, _ allowPrivateLan: Bool) -> AppleNetworkAddressPolicy.UpstreamResolution {
+        lock.lock()
+        defer { lock.unlock() }
+        recorded.append("\(host) lan=\(allowPrivateLan)")
+        return answer
+    }
 }
 
 private final class AppleRangeOriginFixture: URLProtocol, @unchecked Sendable {

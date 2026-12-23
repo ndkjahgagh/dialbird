@@ -91,6 +91,7 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.jellyfin.MediaSegmentType
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackErrorCode
@@ -164,11 +165,6 @@ import com.dialbird.shared.ui.generated.resources.player_radio_station_badge
 import com.dialbird.shared.ui.generated.resources.player_record
 import com.dialbird.shared.ui.generated.resources.player_retry_now
 import com.dialbird.shared.ui.generated.resources.player_rotate
-import com.dialbird.shared.ui.generated.resources.player_segment_commercial
-import com.dialbird.shared.ui.generated.resources.player_segment_credits
-import com.dialbird.shared.ui.generated.resources.player_segment_intro
-import com.dialbird.shared.ui.generated.resources.player_segment_preview
-import com.dialbird.shared.ui.generated.resources.player_segment_recap
 import com.dialbird.shared.ui.generated.resources.player_sleep_badge
 import com.dialbird.shared.ui.generated.resources.player_sleep_pill_active
 import com.dialbird.shared.ui.generated.resources.player_sleep_timer_lower
@@ -1486,15 +1482,7 @@ internal fun PlayerAutoSkipBanner(
         modifier = modifier.focusProperties { canFocus = false },
     ) {
         segmentType?.let { segType ->
-            val segLabel = stringResource(
-                when (segType) {
-                    MediaSegmentType.OUTRO -> Res.string.player_segment_credits
-                    MediaSegmentType.RECAP -> Res.string.player_segment_recap
-                    MediaSegmentType.PREVIEW -> Res.string.player_segment_preview
-                    MediaSegmentType.COMMERCIAL -> Res.string.player_segment_commercial
-                    else -> Res.string.player_segment_intro
-                },
-            )
+            val segLabel = stringResource(DialbirdStringMappers.mediaSegmentTypeRes(segType))
             DialbirdMetadataTag(
                 text = stringResource(Res.string.player_auto_skip_label, segLabel),
                 tint = PlayerAccent,

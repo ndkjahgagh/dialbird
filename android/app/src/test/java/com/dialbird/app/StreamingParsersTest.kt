@@ -7,12 +7,12 @@ import com.dialbird.app.data.ingest.M3uStreamParser
 import com.dialbird.app.data.ingest.XmltvStreamParser
 import com.dialbird.app.data.ingest.XtreamClient
 import com.dialbird.app.data.mapping.SportsReplayFilter
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.zip.GZIPOutputStream
 
@@ -32,7 +32,7 @@ class StreamingParsersTest {
             playlistUrl = "https://provider.example.com/playlist.m3u?token=SECRET_TOK_99",
         )
         val redactionCtx = StreamUrlResolver.buildRedactionContext("src_m3u", secrets)
-        val parsed = M3uStreamParser.parse(ByteArrayInputStream(m3u.toByteArray(Charsets.UTF_8)), redactionCtx)
+        val parsed = M3uStreamParser.parse(Buffer().write(m3u.toByteArray(Charsets.UTF_8)), redactionCtx)
 
         assertEquals(
             listOf("https://epg.example.com/guide1.xml", "https://epg.example.com/guide2.xml.gz"),
@@ -58,7 +58,7 @@ class StreamingParsersTest {
         val authJson = """
             {"user_info":{"auth":1,"status":"Active","max_connections":"3","exp_date":"1893456000"},"server_info":{"timezone":"America/New_York"}}
         """.trimIndent()
-        val acc = XtreamClient.parseAccountInfo(ByteArrayInputStream(authJson.toByteArray()))
+        val acc = XtreamClient.parseAccountInfo(Buffer().write(authJson.toByteArray()))
         assertTrue(acc.active)
         assertEquals(3, acc.maxConnections)
         assertEquals(1893456000L, acc.expiryEpochSec)
@@ -67,7 +67,7 @@ class StreamingParsersTest {
         val expiredJson = """
             {"user_info":{"auth":1,"status":"Expired","max_connections":"1","exp_date":"1700000000"}}
         """.trimIndent()
-        assertFalse(XtreamClient.parseAccountInfo(ByteArrayInputStream(expiredJson.toByteArray())).active)
+        assertFalse(XtreamClient.parseAccountInfo(Buffer().write(expiredJson.toByteArray())).active)
 
         assertTrue(SportsReplayFilter.isSportsReplayCategory("NFL Game Replays"))
         assertTrue(SportsReplayFilter.isSportsReplayCategory("NBA Full Match Replays"))
@@ -81,7 +81,7 @@ class StreamingParsersTest {
         val liveJson = """
             [{"stream_id":9001,"num":206,"name":"ESPN 60FPS","category_id":"10","epg_channel_id":"ESPN.us","tv_archive":1,"tv_archive_duration":72,"stream_icon":"https://cdn.example/espn.png"}]
         """.trimIndent()
-        val live = XtreamClient.parseLiveStreams(ByteArrayInputStream(liveJson.toByteArray()), liveCats)
+        val live = XtreamClient.parseLiveStreams(Buffer().write(liveJson.toByteArray()), liveCats)
         assertEquals(1, live.size)
         assertEquals("xtream:live:9001.ts", live[0].streamRef)
         assertTrue(live[0].hasCatchup)
@@ -95,7 +95,7 @@ class StreamingParsersTest {
             [{"stream_id":500,"name":"Alabama vs Tennessee Full Game Replay","container_extension":"mp4","added":"1750000100"}]
         """.trimIndent()
         XtreamClient.parseReplayVodStreams(
-            stream = ByteArrayInputStream(replayJson.toByteArray()),
+            source = Buffer().write(replayJson.toByteArray()),
             sourceId = "src_xt",
             categoryName = "NCAAF Game Replays",
             out = outReplays,
@@ -105,7 +105,7 @@ class StreamingParsersTest {
         assertEquals("xtream:vod:500.mp4", outReplays[0].streamRef)
 
         XtreamClient.parseReplayVodStreams(
-            stream = ByteArrayInputStream(replayJson.toByteArray()),
+            source = Buffer().write(replayJson.toByteArray()),
             sourceId = "src_xt",
             categoryName = "VOD | Recent Movies",
             out = outReplays,
@@ -148,7 +148,7 @@ class StreamingParsersTest {
         val winEnd = 1_750_118_400L   // 2025-06-17T00:00:00Z
 
         val stats = XmltvStreamParser.parseAndStreamBatches(
-            rawStream = ByteArrayInputStream(gzBytes),
+            source = Buffer().write(gzBytes),
             sourceId = "src_m3u",
             activeTvgIdsLower = setOf("wfaa.us"),
             windowStartEpochSec = winStart,
@@ -196,7 +196,7 @@ class StreamingParsersTest {
         """.trimIndent()
         val ctx = StreamUrlResolver.buildRedactionContext("s1", SourceSecrets())
         val parsed = M3uStreamParser.parse(
-            ByteArrayInputStream(m3u.toByteArray(Charsets.UTF_8)),
+            Buffer().write(m3u.toByteArray(Charsets.UTF_8)),
             ctx,
             includeSportsReplayVod = true,
         )
@@ -213,10 +213,10 @@ class StreamingParsersTest {
 
         // Xtream auth requires user_info present & active
         assertFalse(
-            XtreamClient.parseAccountInfo(ByteArrayInputStream("""{"server_info":{"timezone":"UTC"}}""".toByteArray())).active
+            XtreamClient.parseAccountInfo(Buffer().write("""{"server_info":{"timezone":"UTC"}}""".toByteArray())).active
         )
         assertFalse(
-            XtreamClient.parseAccountInfo(ByteArrayInputStream("""{"user_info":{"auth":0,"status":"Active"}}""".toByteArray())).active
+            XtreamClient.parseAccountInfo(Buffer().write("""{"user_info":{"auth":0,"status":"Active"}}""".toByteArray())).active
         )
 
         // XMLTV calendar, TZ bounds, CDATA, zero-padded entities, invalid refs, and multi-lang lock
@@ -236,7 +236,7 @@ class StreamingParsersTest {
 </tv>"""
         val out = mutableListOf<EpgProgramEntity>()
         val stats = XmltvStreamParser.parseAndStreamBatches(
-            rawStream = ByteArrayInputStream(trickyXml.toByteArray(Charsets.UTF_8)),
+            source = Buffer().write(trickyXml.toByteArray(Charsets.UTF_8)),
             sourceId = "s_xml",
             activeTvgIdsLower = setOf("ch1"),
             windowStartEpochSec = 1_749_859_200L,

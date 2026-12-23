@@ -46,14 +46,6 @@ final class AppleLocalizationTests: XCTestCase {
         )
 
         // Also invoke bridge.pluralString directly on multi-arg plural keys to ensure no EXC_BAD_ACCESS.
-        let jfMsg = bridge.pluralString(forKey: "jellyfin_artwork_load_failed", count: 2, args: ["Jellyfin"])
-        XCTAssertNotEqual(jfMsg, "jellyfin_artwork_load_failed")
-        XCTAssertTrue(jfMsg.contains("Jellyfin"))
-        XCTAssertTrue(jfMsg.contains("2"))
-        let obMsg = bridge.pluralString(forKey: "onboarding_source_channels", count: 10, args: ["Example"])
-        XCTAssertNotEqual(obMsg, "onboarding_source_channels")
-        XCTAssertTrue(obMsg.contains("Example"))
-        XCTAssertTrue(obMsg.contains("10"))
         let mvMsg = bridge.pluralString(forKey: "multiview_save_current_layout", count: 4, args: ["2x2"])
         XCTAssertNotEqual(mvMsg, "multiview_save_current_layout")
         XCTAssertTrue(mvMsg.contains("2x2"))
@@ -96,10 +88,17 @@ final class AppleLocalizationTests: XCTestCase {
 
         let mgr = AppleVodDownloadManager(customDirectoryURL: tmpDir)
         XCTAssertEqual(mgr.downloadsDirPath(), tmpDir.path)
-        XCTAssertThrowsError(try mgr.resolveSafeTargetURL(fileName: "../outside.mp4"))
-        let safe = try mgr.resolveSafeTargetURL(fileName: "demo_movie.mp4")
-        XCTAssertTrue(safe.path.hasPrefix(tmpDir.standardizedFileURL.path))
-        XCTAssertFalse(mgr.deleteLocalFile(path: "/tmp/should_not_delete.mp4"))
+        let inside = tmpDir.appendingPathComponent("demo_movie.mp4", isDirectory: false)
+        let outside = tmpDir.deletingLastPathComponent()
+            .appendingPathComponent("dialbird_outside_\(UUID().uuidString).mp4", isDirectory: false)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        try Data([1]).write(to: inside)
+        try Data([1]).write(to: outside)
+        XCTAssertFalse(mgr.deleteLocalFile(path: outside.path))
+        XCTAssertFalse(mgr.deleteLocalFile(path: "\(tmpDir.path)/../\(outside.lastPathComponent)"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+        XCTAssertTrue(mgr.deleteLocalFile(path: inside.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inside.path))
 
         // Verify new Slavic & CJK CLDR plural categories
         XCTAssertEqual(AppleStringsBridge.cldrPluralCategory(for: 1, languageTag: "ru"), "one")
@@ -116,8 +115,9 @@ final class AppleLocalizationTests: XCTestCase {
         XCTAssertEqual(DialbirdLocales.normalizedTag("zh"), "zh-Hans")
         XCTAssertEqual(DialbirdLocales.normalizedTag("pt"), "pt-BR")
         XCTAssertEqual(DialbirdLocales.normalizedTag("es_MX"), "es")
-        XCTAssertEqual(DialbirdLocales.displayLabel(for: "", systemDefaultLabel: "System Default"), "System Default")
-        XCTAssertEqual(DialbirdLocales.displayLabel(for: "fr", systemDefaultLabel: "System Default"), "Français")
+        let localeOptions = DialbirdLocales.options(systemDefaultLabel: "System Default")
+        XCTAssertEqual(localeOptions.first { $0.tag.isEmpty }?.nativeName, "System Default")
+        XCTAssertEqual(localeOptions.first { $0.tag == "fr" }?.nativeName, "Français")
 
         let loctable: [String: [String: Any]] = [
             "en": [

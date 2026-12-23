@@ -33,7 +33,6 @@ import com.dialbird.app.data.ingest.DohProvider
 import com.dialbird.app.data.ingest.HttpBufferedResponse
 import com.dialbird.app.data.ingest.HttpRawResponse
 import com.dialbird.app.data.ingest.IptvHttpClient
-import com.dialbird.app.data.ingest.M3uMediaCue
 import com.dialbird.app.data.ingest.M3uStreamParser
 import com.dialbird.app.data.ingest.PublicDohPolicy
 import com.dialbird.app.data.ingest.PublicDohResolver
@@ -244,27 +243,33 @@ class Wave7ACoreDataUxAndPvrTest {
         assertNotNull(ext)
         assertEquals(120, ext.tvgShiftMinutes)
         assertEquals(-30, ext.catchupCorrectionMinutes)
-        assertEquals("Sports", ext.groupPrimary)
         assertEquals(listOf("Sports", "HD", "60fps"), ext.groupTags)
-        assertEquals("session=abc123", ext.streamCookie)
+        assertEquals("session=abc123", sports.streamHeaders["Cookie"])
 
-        // Multilingual classification checks
-        assertEquals(M3uMediaCue.SPORTS, M3uStreamParser.classifyMultilingualMediaCue("Deportes;HD", "Fútbol en Vivo"))
-        assertEquals(M3uMediaCue.VOD, M3uStreamParser.classifyMultilingualMediaCue("Películas 4K", "Estreno"))
-        assertEquals(M3uMediaCue.VOD, M3uStreamParser.classifyMultilingualMediaCue("Cinéma", "Le Film"))
-        assertEquals(M3uMediaCue.VOD, M3uStreamParser.classifyMultilingualMediaCue("Filmes", "Ação"))
-        assertEquals(M3uMediaCue.VOD, M3uStreamParser.classifyMultilingualMediaCue("Filme & Kino", "Tatort"))
-        assertEquals(M3uMediaCue.VOD, M3uStreamParser.classifyMultilingualMediaCue("أفلام عربية", "فيلم جديد"))
-        assertEquals(M3uMediaCue.VOD, M3uStreamParser.classifyMultilingualMediaCue("电影", "流浪地球"))
-        assertEquals(M3uMediaCue.SERIES, M3uStreamParser.classifyMultilingualMediaCue("مسلسلات", "الموسم 1 الحلقة 2"))
-        assertEquals(M3uMediaCue.SERIES, M3uStreamParser.classifyMultilingualMediaCue("电视剧", "第1季 第2集"))
-        assertEquals(M3uMediaCue.LIVE, M3uStreamParser.classifyMultilingualMediaCue("Bandeiras Ao Vivo", "Canal 1"))
-
-        assertEquals(1 to 2, M3uStreamParser.parseSeriesEpisodeHint("Mi Serie Temporada 1 Capitulo 2"))
-        assertEquals(2 to 4, M3uStreamParser.parseSeriesEpisodeHint("Ma Série Saison 2 Épisode 4"))
-        assertEquals(3 to 5, M3uStreamParser.parseSeriesEpisodeHint("Meine Serie Staffel 3 Folge 5"))
-        assertEquals(1 to 2, M3uStreamParser.parseSeriesEpisodeHint("الموسم 1 الحلقة 2"))
-        assertEquals(1 to 3, M3uStreamParser.parseSeriesEpisodeHint("星际迷航 第1季 第3集"))
+        // Multilingual series groups and season/episode markers, through the on-demand catalog
+        fun catalogOf(group: String, title: String) = M3uStreamParser.parseVodOnDemand(
+            "#EXTM3U\n#EXTINF:1800 group-title=\"$group\",$title\nhttps://cdn.example.com/v/item.mp4",
+            ctx,
+        )
+        for (group in listOf("Películas 4K", "Cinéma", "Filmes", "Filme & Kino", "أفلام عربية", "电影")) {
+            val catalog = catalogOf(group, "Title")
+            assertEquals(setOf(group), catalog.moviesByCategory.keys)
+            assertTrue(catalog.seriesByCategory.isEmpty(), group)
+        }
+        for (group in listOf("مسلسلات", "电视剧")) {
+            val catalog = catalogOf(group, "Title")
+            assertEquals(setOf(group), catalog.seriesByCategory.keys)
+            assertTrue(catalog.moviesByCategory.isEmpty(), group)
+        }
+        fun seasonAndEpisode(title: String): Pair<Int, Int> {
+            val episode = catalogOf("Mixed", title).seriesEpisodesById.values.single().values.single().single()
+            return episode.seasonNumber to episode.episodeNumber
+        }
+        assertEquals(1 to 2, seasonAndEpisode("Mi Serie Temporada 1 Capitulo 2"))
+        assertEquals(2 to 4, seasonAndEpisode("Ma Série Saison 2 Épisode 4"))
+        assertEquals(3 to 5, seasonAndEpisode("Meine Serie Staffel 3 Folge 5"))
+        assertEquals(1 to 2, seasonAndEpisode("الموسم 1 الحلقة 2"))
+        assertEquals(1 to 3, seasonAndEpisode("星际迷航 第1季 第3集"))
 
         // On-demand VOD parser groups multilingual series
         val vodCatalog = M3uStreamParser.parseVodOnDemand(m3u, ctx)
@@ -590,8 +595,9 @@ class Wave7ACoreDataUxAndPvrTest {
         assertEquals(75, savedUx.watchedThresholdPercent)
         assertEquals("quad9", savedUx.dohProvider)
 
-        UxPreferencesStore.upsertVodWatchlistItem(
+        UxPreferencesStore.toggleVodWatchlistItem(
             prefsA,
+            "default",
             VodWatchlistItem(
                 profileId = "default",
                 itemKey = "movie:550",
@@ -600,6 +606,7 @@ class Wave7ACoreDataUxAndPvrTest {
                 title = "Fight Club",
                 year = "1999",
             ),
+            effectiveKey = "movie:550",
             nowMs = 1_700_000_011_000L,
         )
         assertTrue(UxPreferencesStore.isInVodWatchlist(prefsA, "default", "movie:550"))
@@ -614,7 +621,14 @@ class Wave7ACoreDataUxAndPvrTest {
             notifyEnabled = true,
             autoRecord = true,
         )
-        UxPreferencesStore.upsertFollowedProgramme(prefsA, followRule, nowMs = 1_700_000_012_000L)
+        UxPreferencesStore.toggleFollowedProgramme(
+            prefsA,
+            "default",
+            followRule.titleQuery,
+            followRule.channelId,
+            createRule = { followRule },
+            nowMs = 1_700_000_012_000L,
+        )
         assertTrue(UxPreferencesStore.matchesFollowedProgramme(followRule, "Monday Night Football: Cowboys vs Eagles", "ch-espn"))
         assertFalse(UxPreferencesStore.matchesFollowedProgramme(followRule, "Monday Night Football", "ch-other"))
 
@@ -698,7 +712,8 @@ class Wave7ACoreDataUxAndPvrTest {
             assertEquals(1, UxPreferencesStore.readSpeedTestHistory(prefsB).size)
 
             // Test watchlist tombstone propagation
-            UxPreferencesStore.removeVodWatchlistItem(prefsA, "default", "movie:550", nowMs = 1_700_000_040_000L)
+            val saved = UxPreferencesStore.readVodWatchlist(prefsA, "default").single()
+            UxPreferencesStore.toggleVodWatchlistItem(prefsA, "default", saved, saved.itemKey, nowMs = 1_700_000_040_000L)
             assertTrue(repoA.syncNow(deviceId = "dev-a") is UserSyncResult.Success)
             assertTrue(repoB.syncNow(deviceId = "dev-b") is UserSyncResult.Success)
             assertFalse(UxPreferencesStore.isInVodWatchlist(prefsB, "default", "movie:550"))

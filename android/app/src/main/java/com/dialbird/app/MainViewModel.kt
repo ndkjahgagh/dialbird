@@ -444,7 +444,7 @@ class MainViewModel(
                     val mat = withContext(Dispatchers.IO) {
                         runSuspendCatching { cand.materialize() }.getOrNull()
                     } ?: continue
-                    val blocked = withContext(Dispatchers.IO) { ExternalPlayerLauncher.validateDestination(mat) }
+                    val blocked = ExternalPlayerLauncher.validateDestinationAsync(mat)
                     if (blocked == null) {
                         selectedRequest = mat
                         break
@@ -552,7 +552,7 @@ class MainViewModel(
                     val mat = withContext(Dispatchers.IO) {
                         runSuspendCatching { cand.materialize() }.getOrNull()
                     } ?: continue
-                    val blocked = withContext(Dispatchers.IO) { ExternalPlayerLauncher.validateDestination(mat) }
+                    val blocked = ExternalPlayerLauncher.validateDestinationAsync(mat)
                     if (blocked == null) {
                         req = mat
                         break

@@ -169,7 +169,6 @@ internal data class PlayerAudioSyncUiState(
     val channelOffsetMs: Int,
     val globalOffsetMs: Int,
     val hasChannelOverride: Boolean,
-    val effectiveAudioOffsetMs: Int,
 ) {
     /**
      * Value shown and stepped by the currently selected scope so resetting a channel override to 0ms
@@ -207,14 +206,12 @@ internal fun resolveAudioSyncUiState(
     val clampedGlobal = globalOffsetMs.coerceIn(-1000, 1000)
     val hasOverride = canUseChannel && clampedChannel != 0
     val effectiveScope = if (canUseChannel) selectedScope else PlayerAudioSyncScope.GLOBAL
-    val effectiveOffset = if (hasOverride) clampedChannel else clampedGlobal
     return PlayerAudioSyncUiState(
         canUseChannelScope = canUseChannel,
         scope = effectiveScope,
         channelOffsetMs = clampedChannel,
         globalOffsetMs = clampedGlobal,
         hasChannelOverride = hasOverride,
-        effectiveAudioOffsetMs = effectiveOffset,
     )
 }
 

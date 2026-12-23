@@ -85,8 +85,15 @@ class DispatcharrEditorValidationTest {
         assertEquals(2, DispatcharrEditorValidation.connectionsOverride(false, 2))
         assertEquals(1, DispatcharrEditorValidation.connectionsOverride(false, 0))
         assertNull(DispatcharrEditorValidation.connectionsOverride(true, 4))
-        assertEquals("Typed", DispatcharrEditorValidation.resolveProfile("$lan/output/m3u/Kids", " Typed "))
-        assertEquals("Kids", DispatcharrEditorValidation.resolveProfile("$lan/output/m3u/Kids", ""))
+        // The profile the user typed wins over one pasted in the URL.
+        assertEquals(
+            "Typed",
+            DispatcharrEditorValidation.buildSecrets("$lan/output/m3u/Kids", " Typed ", "", "", true, 2)?.dispatcharrProfile,
+        )
+        assertEquals(
+            "Kids",
+            DispatcharrEditorValidation.buildSecrets("$lan/output/m3u/Kids", "", "", "", true, 2)?.dispatcharrProfile,
+        )
     }
 
     @Test

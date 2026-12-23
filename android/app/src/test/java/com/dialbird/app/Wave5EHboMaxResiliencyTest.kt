@@ -13,6 +13,8 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.player.DialbirdCaptionLeadOffsetTextRenderer
+import com.dialbird.app.player.DialbirdMediaSourceFactory
 import com.dialbird.app.player.DrmPlaybackConfig
 import com.dialbird.app.player.DrmScheme
 import com.dialbird.app.player.IptvPlayerPool
@@ -271,7 +273,7 @@ class Wave5EHboMaxResiliencyTest {
     @Test
     fun adaptiveChunkAbandonmentTrackerCancelsStalledChunksAndResetsPerLoadTask() {
         var elapsedMs = 10_000L
-        val tracker = IptvPlayerPool.AdaptiveChunkAbandonmentTracker { elapsedMs }
+        val tracker = DialbirdMediaSourceFactory.DialbirdAdaptiveChunkAbandonmentTracker { elapsedMs }
 
         // First observation for taskId=101 records start time -> returns false.
         assertFalse(
@@ -434,7 +436,7 @@ class Wave5EHboMaxResiliencyTest {
         } as Renderer
 
         val offsetRef = AtomicLong(-250_000L) // -250ms lead
-        val wrapper = IptvPlayerPool.CaptionLeadOffsetTextRenderer(
+        val wrapper = DialbirdCaptionLeadOffsetTextRenderer(
             delegate = fakeDelegate,
             captionOffsetUsRef = offsetRef,
             slotIndex = 0,

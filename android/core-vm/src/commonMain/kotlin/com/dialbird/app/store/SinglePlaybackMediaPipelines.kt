@@ -1513,7 +1513,6 @@ internal class SinglePlaybackMediaPipelines(
                             isPlexPlayback = true,
                             activePlexPlayMethod = playMethodLabel,
                             activePlexRouteTier = plan.routeTier.name,
-                            activePlexAudioDecision = if (plan.isDirectPlay) "direct" else if (plan.isDirectStream) "direct_stream" else "transcode",
                             activePlexVideoDecision = videoDecisionLabel,
                             isOfflinePlayback = plan.isOffline,
                             activeMediaSegments = segments,

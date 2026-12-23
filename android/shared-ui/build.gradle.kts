@@ -73,9 +73,6 @@ kotlin {
             implementation(libs.androidx.window)
             implementation(libs.kotlinx.coroutines.android)
         }
-        jvmMain.dependencies {
-            implementation(libs.cmp.material)
-        }
         commonTest.dependencies {
             implementation(kotlin("test"))
         }

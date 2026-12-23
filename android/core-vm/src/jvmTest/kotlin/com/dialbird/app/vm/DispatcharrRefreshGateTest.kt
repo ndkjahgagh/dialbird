@@ -4,6 +4,7 @@ import com.dialbird.app.data.ingest.DispatcharrRecordingStatus
 import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -20,7 +21,7 @@ class DispatcharrRefreshGateTest {
         assertNull(gate.claim(false))
         assertEquals(false, gate.finish(current))
         assertNull(gate.finish(current, enabled = false))
-        assertTrue(gate.startOrQueue(true))
+        assertNotNull(gate.claim(true))
     }
 
     @Test
@@ -51,21 +52,21 @@ class DispatcharrRefreshGateTest {
     @Test
     fun overlappingMutationsTriggerOneFreshRead() {
         val gate = DispatcharrRefreshGate()
-        assertTrue(gate.startOrQueue(silent = true))
-        repeat(10) { assertFalse(gate.startOrQueue(silent = true)) }
+        assertNotNull(gate.claim(silent = true))
+        repeat(10) { assertNull(gate.claim(silent = true)) }
         assertEquals(true, gate.finish())
         assertNull(gate.finish())
-        assertTrue(gate.startOrQueue(silent = true))
+        assertNotNull(gate.claim(silent = true))
     }
 
     @Test
     fun manualRefreshIsNeverSilencedByBackgroundWork() {
         val gate = DispatcharrRefreshGate()
-        assertTrue(gate.startOrQueue(silent = true))
-        assertFalse(gate.startOrQueue(silent = false))
-        assertFalse(gate.startOrQueue(silent = true))
+        assertNotNull(gate.claim(silent = true))
+        assertNull(gate.claim(silent = false))
+        assertNull(gate.claim(silent = true))
         assertEquals(false, gate.finish())
-        assertFalse(gate.startOrQueue(silent = true))
+        assertNull(gate.claim(silent = true))
         assertEquals(true, gate.finish())
         assertNull(gate.finish())
     }

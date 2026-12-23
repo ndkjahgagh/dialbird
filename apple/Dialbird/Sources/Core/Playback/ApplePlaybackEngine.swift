@@ -33,7 +33,6 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
     private var _backgroundAudioOnly: Bool = false
     private var _captionOffsetMs: Int64 = 0
     private var _pictureAdjustments: PictureAdjustments = PictureAdjustments.companion.DEFAULT
-    private var perTitleSubtitleOffsetsMs: [String: Int64] = [:]
     private var _subUseMargins: Bool = false
     private var _audioSyncOffsetMs: Int32 = 0
     private var _loudnessMode: BroadcastLoudnessMode = .off
@@ -320,30 +319,6 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         #if canImport(Libmpv) || canImport(MPVKit)
         target?.setPictureAdjustments(norm)
         #endif
-    }
-
-    func setPerTitleSubtitleOffsetMs(_ offsetMs: Int64, titleScope: String?) {
-        let clamped = max(-10_000, min(10_000, offsetMs))
-        if let scope = titleScope?.trimmingCharacters(in: .whitespacesAndNewlines), !scope.isEmpty {
-            telemetryLock.lock()
-            if clamped == 0 {
-                perTitleSubtitleOffsetsMs.removeValue(forKey: scope)
-            } else {
-                perTitleSubtitleOffsetsMs[scope] = clamped
-            }
-            telemetryLock.unlock()
-        }
-        updateCaptionOffsetMs(offsetMs: clamped)
-    }
-
-    func effectiveSubtitleOffsetMs(forTitleScope scope: String?) -> Int64 {
-        let cleanScope = scope?.trimmingCharacters(in: .whitespacesAndNewlines)
-        telemetryLock.lock()
-        defer { telemetryLock.unlock() }
-        if let cleanScope, !cleanScope.isEmpty, let cached = perTitleSubtitleOffsetsMs[cleanScope] {
-            return cached
-        }
-        return _captionOffsetMs
     }
 
     func setSubUseMargins(_ enabled: Bool) {

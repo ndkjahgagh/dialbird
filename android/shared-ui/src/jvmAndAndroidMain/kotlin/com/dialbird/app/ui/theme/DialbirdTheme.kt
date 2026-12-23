@@ -208,7 +208,7 @@ private fun contrastFor(a: Color, b: Color): Float {
     return (high + 0.05f) / (low + 0.05f)
 }
 
-@Suppress("DEPRECATION", "UNUSED_PARAMETER")
+@Suppress("DEPRECATION")
 fun resolveDialbirdPalette(
     mode: AppThemeMode,
     systemDark: Boolean,
@@ -216,7 +216,6 @@ fun resolveDialbirdPalette(
     timeZone: TimeZone,
     lightStartMin: Int = 7 * 60,
     darkStartMin: Int = 20 * 60,
-    isTv: Boolean = false,
 ): DialbirdPalette {
     val dark = resolveIsDarkTheme(mode, systemDark, nowMs, timeZone, lightStartMin, darkStartMin)
     return if (dark) CinemaGlassDarkPalette else CinemaGlassLightPalette

@@ -535,7 +535,6 @@
     <string name="player_no_subtitles">No subtitle or CEA-608/708 tracks reported by this stream.</string>
     <string name="player_audio_track_fallback">Audio %1$d</string>
     <string name="player_subtitle_track_fallback">Subtitle %1$d</string>
-    <string name="player_external_chooser_title">Open Stream With</string>
     <string name="player_catchup_subtitle">%1$s · Catch-Up Replay</string>
     <string name="player_replay_subtitle">%1$s · Replay</string>
     <string name="player_rotate_multiwindow_toast">Rotate your device or resize the window to change the video orientation.</string>
@@ -709,10 +708,8 @@
     <string name="settings_light_mode_subtitle">Switch to OLED Light during bright daytime viewing</string>
     <string name="settings_oled_dark_start">OLED Dark Start (%1$s)</string>
     <string name="settings_oled_dark_subtitle">Switch to True-Black OLED Dark for evening and dark-room viewing</string>
-    <string name="settings_step_minus_1h">-1h</string>
     <string name="settings_step_minus_30m">-30m</string>
     <string name="settings_step_plus_30m">+30m</string>
-    <string name="settings_step_plus_1h">+1h</string>
     <string name="settings_dvr_title">Recordings &amp; DVR Storage</string>
     <string name="settings_dvr_awake_host">Keep this computer awake until recording starts. Scheduled recordings cannot wake it from sleep.</string>
     <string name="settings_companion_reset_title">LAN DVR Pairing</string>
@@ -838,7 +835,6 @@
     <string name="settings_backup_export_creds">Export with credentials</string>
     <string name="settings_backup_exported_full">Exported full backup including source URLs &amp; passwords.</string>
     <string name="settings_backup_open_file">Open .json file</string>
-    <string name="settings_backup_no_file_picker">No file picker available on this device. Paste JSON or use Phone QR setup.</string>
     <string name="settings_backup_json_label">Backup JSON</string>
     <string name="settings_backup_confirm_save_creds">Confirm Save Creds</string>
     <string name="settings_backup_save_file">Save .json file</string>
@@ -1373,7 +1369,6 @@
     <string name="recordings_ad_jump_min">+%1$dm Ad Jump</string>
     <string name="recordings_ad_jump_sec">+%1$ds Ad Jump</string>
     <string name="recordings_ad_skipped">Skipped commercial break</string>
-    <string name="recordings_badge_ad_breaks">%1$d Ad Breaks</string>
     <string name="recordings_badge_failover">Failover</string>
     <string name="recordings_badge_origin_device">From %1$s</string>
     <string name="recordings_detail_failover_recovered">Recovered automatically via backup feed (%1$d failover).</string>
@@ -1499,7 +1494,6 @@
     <string name="settings_sync_on_launch_title">Refresh Stale Sources on Startup</string>
     <string name="settings_sync_on_launch_subtitle">Automatically check for updated guide and playlist data when opening Dialbird after your refresh interval.</string>
     <string name="settings_startup_cache_title">Fast Startup Channel Cache</string>
-    <string name="settings_startup_cache_stats_sub">Cached %1$d channels · %2$d EPG guides (%3$d KB). Secret-free snapshot for instant startup.</string>
     <string name="settings_startup_cache_empty_sub">Stores a secret-free channel &amp; guide snapshot on-device for instant cold startup.</string>
     <string name="settings_startup_cache_disabled_sub">Disabled. Channels load directly from the database on each launch.</string>
     <string name="settings_startup_cache_parental_sub">Automatically paused while Parental Controls are enabled so locked channels never appear on launch.</string>
@@ -1584,19 +1578,16 @@
     <string name="sports_espn_ot">OT</string>
     <string name="sports_espn_quarter_prefix">Q</string>
     <string name="sports_espn_top">Top</string>
-    <string name="sports_sport_soccer">Soccer</string>
     <string name="tv_clone_confirm_sas">Check Code</string>
     <string name="tv_clone_hide_manual_fp">Hide Manual Fingerprint</string>
     <string name="tv_clone_host_placeholder">e.g. 192.168.1.50</string>
     <string name="tv_clone_manual_fp_toggle">Enter Fingerprint Manually</string>
     <string name="tv_clone_sas_code_label">Security Code: %1$s</string>
     <string name="tv_clone_sas_confirmed">Security Code Verified</string>
-    <string name="tv_clone_sas_verify_prompt">Type the Security Code shown on the sharing TV (at least the first %1$d characters). Your PIN is only sent if it matches.</string>
     <string name="tv_clone_share_creds_warning">Includes provider usernames, passwords, and tokens over encrypted local HTTPS.</string>
     <string name="tv_clone_verify_btn">Verify TV Security Code</string>
     <string name="tv_clone_verifying">Verifying…</string>
     <string name="tv_clone_sas_entry_label">Security Code from Sharing TV</string>
-    <string name="tv_clone_sas_err_short">Enter at least %1$d characters of the Security Code.</string>
     <string name="tv_clone_sas_err_mismatch">Security Code does not match. Check the code on the sharing TV and make sure you picked the right TV. Your PIN was not sent.</string>
     <string name="tv_clone_sas_required">Type and check the sharing TV's Security Code (or enter its fingerprint manually) before importing. Your PIN has not been sent.</string>
     <!-- Dialbird 2.6.0: Security, SMB3 NAS, DVR & Localization Hardening -->
@@ -1767,8 +1758,6 @@
     <string name="source_dispatcharr_xc_hint">Only needed when Dispatcharr requires a user account, for example for remote access. Enter both or neither.</string>
     <string name="source_dispatcharr_test">Test connection</string>
     <string name="source_dispatcharr_testing">Testing…</string>
-    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d tuners reported · %3$d channels</string>
-    <string name="source_dispatcharr_test_ok_no_tuners">Dispatcharr %1$s · %2$d channels</string>
     <string name="source_dispatcharr_find">Find on network</string>
     <string name="source_dispatcharr_finding">Searching…</string>
     <string name="source_dispatcharr_none_found">No Dispatcharr server found. Enter its address instead.</string>
@@ -2289,10 +2278,6 @@
         <item quantity="one">Up to %1$d recording can overlap on this device at once.</item>
         <item quantity="other">Up to %1$d recordings can overlap on this device at once.</item>
     </plurals>
-    <plurals name="player_catchup_diag_window_bounds_plural">
-        <item quantity="one">Window: %1$d day · Template: %2$s</item>
-        <item quantity="other">Window: %1$d days · Template: %2$s</item>
-    </plurals>
     <plurals name="recordings_badge_ad_breaks_plural">
         <item quantity="one">%1$d ad break</item>
         <item quantity="other">%1$d ad breaks</item>
@@ -2304,7 +2289,6 @@
     <string name="source_dispatcharr_test_ok_v2">Dispatcharr %1$s · %2$s · %3$s</string>
     <string name="source_dispatcharr_test_ok_no_tuners_v2">Dispatcharr %1$s · %2$s</string>
     <string name="common_ended">Ended</string>
-    <string name="browse_stop_preview">Stop preview</string>
     <string name="profile_color_sky">Sky Blue</string>
     <string name="profile_color_amber">Amber</string>
     <string name="profile_color_emerald">Emerald</string>

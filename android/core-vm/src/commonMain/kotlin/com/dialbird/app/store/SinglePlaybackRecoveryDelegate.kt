@@ -280,7 +280,7 @@ internal class SinglePlaybackRecoveryDelegate(
         store.jobs.cancel(HostLifecycleCoordinator.JOB_SUSTAINED_PLAY)
         val st = store.uiStateHolder.value
         val nowSec = store.storePlatform.currentTimeMs() / 1000L
-        val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(st.epgByChannelId[peer.channelId].orEmpty(), nowSec)
+        val nowProg = EpgSelectionPolicy.selectCurrentAndNext(st.epgByChannelId[peer.channelId].orEmpty(), nowSec).first
         val peerDisplayTitle = store.catalogProjection.resolveDisplayChannelTitle(peer, st)
         val canStartOver = peer.hasCatchup && nowProg != null &&
             StreamUrlResolver.isCatchupAvailable(peer, nowProg, nowSec) &&
@@ -299,7 +299,6 @@ internal class SinglePlaybackRecoveryDelegate(
                     currentProgramTitle = nowProg?.title.orEmpty(),
                     currentProgramStartSec = nowProg?.startEpochSec ?: 0L,
                     currentProgramEndSec = nowProg?.endEpochSec ?: 0L,
-                    nextProgramTitle = nextProg?.title.orEmpty(),
                     canStartOverCurrentProgram = canStartOver,
                     streamVariants = peerVariants,
                     activeStreamVariantId = activeVariantId,
@@ -548,11 +547,6 @@ internal class SinglePlaybackRecoveryDelegate(
             }
         }
     }
-
-    fun resolveCurrentPlaybackRequest(target: ActivePlaybackTarget?): Pair<ResolvedPlaybackRequest, String>? =
-        resolveCurrentPlaybackRequestCandidates(target)?.let { (candidates, label) ->
-            candidates.firstOrNull()?.let { it to label }
-        }
 
     private fun startTargetPlaybackAtDnsIndex(
         target: ActivePlaybackTarget?,

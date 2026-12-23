@@ -22,7 +22,6 @@ import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.channels
 import com.dialbird.shared.ui.generated.resources.common_syncing_clock
-import com.dialbird.shared.ui.generated.resources.dialbird_mark
 import com.dialbird.shared.ui.generated.resources.guide_outside_catchup_window
 import com.dialbird.shared.ui.generated.resources.nav_tv_guide
 import com.dialbird.shared.ui.generated.resources.plex_sans_bold
@@ -46,8 +45,7 @@ class ComposeUiSmokeTest {
 
     @Test
     fun allSevenLocalesResolveComposeResourcesCleanly() = runBlocking {
-        // Verify drawable & font accessors are generated cleanly in Res.
-        assertNotNull(Res.drawable.dialbird_mark)
+        // Verify font accessors are generated cleanly in Res.
         assertNotNull(Res.font.plex_sans_regular)
         assertNotNull(Res.font.plex_sans_medium)
         assertNotNull(Res.font.plex_sans_semibold)

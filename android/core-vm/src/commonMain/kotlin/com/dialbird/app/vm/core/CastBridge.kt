@@ -203,11 +203,6 @@ interface CastBridge {
         plexStopped: Boolean = false,
         plexPaused: Boolean = false,
     )
-    fun persistNonLiveIfActive(includeJellyfin: Boolean = true) {
-        if (activeCastTarget != null) {
-            persistNonLiveProgress(includeJellyfin = includeJellyfin)
-        }
-    }
     fun clearActiveCastState()
     fun castAccountForTarget(target: ActivePlaybackTarget?): String?
     fun onParentalRulesChanged(rules: ParentRules)

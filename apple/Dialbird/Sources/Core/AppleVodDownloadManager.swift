@@ -9,16 +9,6 @@ import DialbirdCore
 /// - On tvOS, stores downloads in `.cachesDirectory/Dialbird/Downloads` because tvOS reserves persistent
 ///   application support storage; exposes `isTvCacheOnly` so the UI surfaces a clear cache-eviction notice.
 final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @unchecked Sendable {
-    enum TransferError: Error, LocalizedError {
-        case invalidPath
-
-        var errorDescription: String? {
-            switch self {
-            case .invalidPath: return "Download path escaped downloads directory."
-            }
-        }
-    }
-
     #if os(tvOS)
     static let isTvCacheOnly: Bool = true
     #else
@@ -167,119 +157,7 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @uncheck
         return Int64(max(0, defaults.integer(forKey: "offline_max_storage_gb"))) * 1_073_741_824
     }
 
-    // MARK: - Plex Offline Downloads (Original, QSV Transcoded, Sidecars, Markers & Smart Next-N)
-
-    struct PlexOfflineMarkerDTO: Codable, Equatable {
-        var id: Int64
-        var type: String
-        var startTimeOffsetMs: Int64
-        var endTimeOffsetMs: Int64
-        var final: Bool
-    }
-
-    struct PlexOfflineSubtitleDTO: Codable, Equatable {
-        var streamId: Int64
-        var language: String
-        var languageCode: String
-        var displayTitle: String
-        var codec: String
-        var url: String
-        var isDefault: Bool
-        var isForced: Bool
-        var isHearingImpaired: Bool? = nil
-    }
-
-    static func plexDownloadFileName(downloadId: String, mode: PlexDownloadMode, containerExt: String) -> String {
-        let cleanId = downloadId
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "\\", with: "_")
-            .replacingOccurrences(of: "..", with: "_")
-        let cleanExt = containerExt.trimmingCharacters(in: CharacterSet(charactersIn: ". /\\")).lowercased()
-        let resolvedExt = (mode == .original && !cleanExt.isEmpty) ? cleanExt : "mp4"
-        return "\(cleanId)_\(mode.name.lowercased()).\(resolvedExt)"
-    }
-
-    func resolveSafePlexMarkersURL(downloadId: String) throws -> URL {
-        return try resolveSafeTargetURL(fileName: "\(downloadId)_markers.json")
-    }
-
-    @discardableResult
-    func savePlexMarkers(downloadId: String, markers: [PlexMarker]) throws -> URL {
-        ensureDirectoryExists()
-        let url = try resolveSafePlexMarkersURL(downloadId: downloadId)
-        let dtos = markers.map {
-            PlexOfflineMarkerDTO(
-                id: $0.id,
-                type: $0.type,
-                startTimeOffsetMs: $0.startTimeOffsetMs,
-                endTimeOffsetMs: $0.endTimeOffsetMs,
-                final: $0.final
-            )
-        }
-        let data = try JSONEncoder().encode(dtos)
-        try data.write(to: url, options: [.atomic])
-        return url
-    }
-
-    func loadPlexMarkers(downloadId: String) -> [PlexMarker] {
-        guard let url = try? resolveSafePlexMarkersURL(downloadId: downloadId),
-              let data = try? Data(contentsOf: url),
-              let dtos = try? JSONDecoder().decode([PlexOfflineMarkerDTO].self, from: data) else {
-            return []
-        }
-        return dtos.map {
-            PlexMarker(
-                id: $0.id,
-                type: $0.type,
-                startTimeOffsetMs: $0.startTimeOffsetMs,
-                endTimeOffsetMs: $0.endTimeOffsetMs,
-                final: $0.final
-            )
-        }
-    }
-
-    @discardableResult
-    func savePlexSubtitleSidecarsManifest(downloadId: String, sidecars: [PlexExternalSubtitle]) throws -> URL {
-        ensureDirectoryExists()
-        let url = try resolveSafeTargetURL(fileName: "\(downloadId)_sidecars.json")
-        let dtos = sidecars.map {
-            PlexOfflineSubtitleDTO(
-                streamId: $0.streamId,
-                language: $0.language,
-                languageCode: $0.languageCode,
-                displayTitle: $0.displayTitle,
-                codec: $0.codec,
-                url: $0.url,
-                isDefault: $0.isDefault,
-                isForced: $0.isForced,
-                isHearingImpaired: $0.isHearingImpaired
-            )
-        }
-        let data = try JSONEncoder().encode(dtos)
-        try data.write(to: url, options: [.atomic])
-        return url
-    }
-
-    func loadPlexSubtitleSidecarsManifest(downloadId: String) -> [PlexExternalSubtitle] {
-        guard let url = try? resolveSafeTargetURL(fileName: "\(downloadId)_sidecars.json"),
-              let data = try? Data(contentsOf: url),
-              let dtos = try? JSONDecoder().decode([PlexOfflineSubtitleDTO].self, from: data) else {
-            return []
-        }
-        return dtos.map {
-            PlexExternalSubtitle(
-                streamId: $0.streamId,
-                language: $0.language,
-                languageCode: $0.languageCode,
-                displayTitle: $0.displayTitle,
-                codec: $0.codec,
-                url: $0.url,
-                isDefault: $0.isDefault,
-                isForced: $0.isForced,
-                isHearingImpaired: $0.isHearingImpaired ?? false
-            )
-        }
-    }
+    // MARK: - Plex Offline Downloads
 
     /// Shared enqueue owns validation, server-scoped IDs, subtitles and marker persistence.
     func enqueuePlexDownload(
@@ -291,25 +169,6 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @uncheck
         container.store.enqueuePlexDownload(item: item, mode: mode, onSettled: {
             Task { @MainActor in onSettled() }
         })
-    }
-
-    // MARK: - Safe File Path Validation
-
-    func resolveSafeTargetURL(fileName: String) throws -> URL {
-        let sanitized = fileName
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "\\", with: "_")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !sanitized.isEmpty, sanitized != ".", sanitized != "..", !sanitized.contains("..") else {
-            throw TransferError.invalidPath
-        }
-        let root = downloadsDirectoryURL.standardizedFileURL
-        let candidate = root.appendingPathComponent(sanitized, isDirectory: false).standardizedFileURL
-        let rootPrefix = root.path.hasSuffix("/") ? root.path : "\(root.path)/"
-        guard candidate.path.hasPrefix(rootPrefix) else {
-            throw TransferError.invalidPath
-        }
-        return candidate
     }
 
     private func ensureDirectoryExists() {

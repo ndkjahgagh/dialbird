@@ -53,7 +53,7 @@ class AutoDvrTeamRebookTest {
     )
 
     private fun plan(existing: List<Recording>, heightA: Int, heightB: Int, startB: Long = kickoffSec) =
-        AutoDvrRuleEvaluator.findNewProgramsToSchedule(
+        AutoDvrRuleEvaluator.planNewProgramsToSchedule(
             rules = listOf(rule),
             upcomingPrograms = listOf(
                 airing("a", "NFL Football", subtitle = "Lions at Bears"),
@@ -62,7 +62,7 @@ class AutoDvrTeamRebookTest {
             channels = listOf(channel("a", heightA), channel("b", heightB)),
             existingRecordings = existing,
             nowSec = nowSec,
-        )
+        ).candidates
 
     @Test
     fun laterPassDoesNotBookTheSameGameOnAnotherChannelUnderAnotherTitle() {

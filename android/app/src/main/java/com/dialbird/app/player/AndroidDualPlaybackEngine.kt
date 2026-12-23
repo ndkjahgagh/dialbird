@@ -301,10 +301,6 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
         scope.cancel()
     }
 
-    fun activeBackendForSlot(slotId: Int): String = synchronized(stateLock) {
-        (activeSlotEngines[slotId] ?: DualEngineRoutingPolicy.EngineTarget.MEDIA3).backendName
-    }
-
     private fun engineFor(target: DualEngineRoutingPolicy.EngineTarget): PlaybackEngine =
         if (target == DualEngineRoutingPolicy.EngineTarget.LIBMPV) mpv else media3
 
@@ -449,26 +445,6 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
     override fun updatePictureAdjustments(slotId: Int, adjustments: com.dialbird.app.player.PictureAdjustments) {
         mpv.updatePictureAdjustments(slotId, adjustments)
     }
-
-    /** Binds [controller] to the underlying Media3 engine for ass-media subtitle overlay playback. */
-    fun bindMedia3AssOverlayController(controller: AssOverlayController?) {
-        (media3 as? AndroidMedia3PlaybackEngine)?.bindAssOverlayController(controller)
-    }
-
-    /** Toggles ExoPlayer scrubbing optimizations during scrubber drags when Media3 owns [slotId]. */
-    fun setScrubbingModeEnabled(slotId: Int, enabled: Boolean) {
-        if (activeTargetFor(slotId) == DualEngineRoutingPolicy.EngineTarget.MEDIA3) {
-            (media3 as? AndroidMedia3PlaybackEngine)?.setScrubbingModeEnabled(slotId, enabled)
-        }
-    }
-
-    /** Returns measured/applied local PCM gain in dB when Media3 is active on [slotId]. */
-    fun getAppliedLoudnessGainDb(slotId: Int): Float =
-        if (activeTargetFor(slotId) == DualEngineRoutingPolicy.EngineTarget.MEDIA3) {
-            (media3 as? AndroidMedia3PlaybackEngine)?.getAppliedLoudnessGainDb(slotId) ?: 0f
-        } else {
-            0f
-        }
 
     override fun applyLiveSettings(slotId: Int, config: PlayerEngineConfig, aspectMode: VideoAspectMode) {
         synchronized(stateLock) {

@@ -8,6 +8,7 @@ import com.dialbird.app.data.config.DialbirdBackupPayload
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ParentalControls
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
@@ -122,8 +123,9 @@ class WaveP33ACoreVmTest {
             val secrets = InMemorySecretStore().apply {
                 setExtraEpgUrl("guide", "https://guide.example.invalid/private.xml?token=guide-token")
             }
-            val (status, body) = createStore(db, scope, secrets = secrets).lanEditor.buildHandler().handleGetCatalog()
+            val (status, catalog, _) = createStore(db, scope, secrets = secrets).lanEditor.buildHandler().loadCatalogForStreaming()
             assertEquals(200, status)
+            val body = Json.encodeToString(requireNotNull(catalog))
             assertTrue(body.contains("Fixture channel"))
             assertTrue(body.contains("guide.example.invalid"))
             for (secret in listOf("streams.example.invalid", "sample-user", "sample-password", "stream-token", "private.xml", "guide-token")) {

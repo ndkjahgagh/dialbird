@@ -52,8 +52,6 @@ internal object MpvStreamSecurity {
         "file",
     )
 
-    val ALLOWED_PLAYBACK_SCHEMES: Set<String> = ALLOWED_REMOTE_PLAYBACK_SCHEMES
-
     private val HTTP_SCHEMES: Set<String> = setOf("http", "https")
     private val REDIRECT_CODES: Set<Int> = setOf(301, 302, 303, 307, 308)
 

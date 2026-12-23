@@ -216,14 +216,16 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
         XCTAssertTrue(ProfileController.Companion.shared.verifyPinHash(pin: "2468", encodedHash: pinHash))
         XCTAssertFalse(ProfileController.Companion.shared.verifyPinHash(pin: "0000", encodedHash: pinHash))
 
-        let kidsProfile = AppleModelBuilders.shared.makeUserProfile(
+        let kidsProfile = UserProfileEntity(
             id: "prof-kids",
             name: "Little Bird",
             avatarColor: "#F472B6",
             isKidsProfile: true,
             pinHash: "",
             allowedGroupsJson: "[\"Kids\"]",
-            countryFilterJson: "[\"US\"]"
+            countryFilterJson: "[\"US\"]",
+            createdAtEpochMs: 0,
+            plexHomeUserUuid: nil
         )
         let kidsChannel = ChannelEntity(
             channelId: "ch-kids",
@@ -593,7 +595,12 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
                 dispatcharrProfile: "",
                 dispatcharrApiUsername: "",
                 dispatcharrApiPassword: "",
-                dispatcharrApiToken: ""
+                dispatcharrApiToken: "",
+                exportHeaderName: "",
+                exportHeaderValue: "",
+                configuredMaxConnections: nil,
+                sharedConnectionAccount: "",
+                xtreamFallbackBaseUrls: []
             )
         ])
         defer { LanArtworkOriginPolicy.shared.clear() }

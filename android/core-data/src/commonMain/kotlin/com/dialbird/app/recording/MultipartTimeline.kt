@@ -87,15 +87,10 @@ class MultipartTimeline(initialPartCount: Int) {
         sum
     }
 
-    fun knownPrefixMs(partIndex: Int): Long = knownPrefixMsOrNull(partIndex) ?: 0L
-
     fun cumulativePositionMsOrNull(partIndex: Int, partPositionMs: Long): Long? {
         val prefix = knownPrefixMsOrNull(partIndex) ?: return null
         return prefix + partPositionMs.coerceAtLeast(0L)
     }
-
-    fun cumulativePositionMs(partIndex: Int, partPositionMs: Long): Long =
-        knownPrefixMs(partIndex) + partPositionMs.coerceAtLeast(0L)
 
     fun totalDurationMs(fallbackDurationMs: Long): Long = synchronized(lock) {
         var knownSum = 0L

@@ -15,12 +15,14 @@ import com.dialbird.app.data.mapping.CountryFilterConfig
 import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.mapping.TitleOptimizerConfig
+import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,7 +30,6 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.ByteArrayInputStream
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -87,7 +88,7 @@ class DispatcharrIngestTest {
     private fun parse(text: String = m3u, c: DispatcharrConfig = cfg, ctx: UrlRedactionContext = UrlRedactionContext("dsp-src")):
         Pair<DispatcharrIngest.Stats, List<MappedChannelCandidate>> {
         val out = ArrayList<MappedChannelCandidate>()
-        val stats = DispatcharrIngest.parsePlaylist(ByteArrayInputStream(text.toByteArray()), c, ctx, allowPrivateLan = true) { out.add(it) }
+        val stats = DispatcharrIngest.parsePlaylist(Buffer().write(text.toByteArray()), c, ctx, allowPrivateLan = true) { out.add(it) }
         return stats to out
     }
 
@@ -122,7 +123,7 @@ class DispatcharrIngestTest {
             #EXTINF:-1 tvg-id="1" tvg-logo="http://192.168.1.50:9191/api/channels/logos/9001/cache/" tvg-chno="1" group-title="Locals",Example One
             https://tv.example.com/proxy/ts/stream/$u1
         """.trimIndent()
-        DispatcharrIngest.parsePlaylist(ByteArrayInputStream(text.toByteArray()), publicCfg, UrlRedactionContext("x"), allowPrivateLan = false) { out.add(it) }
+        DispatcharrIngest.parsePlaylist(Buffer().write(text.toByteArray()), publicCfg, UrlRedactionContext("x"), allowPrivateLan = false) { out.add(it) }
         assertEquals(1, out.size)
         assertEquals("", out[0].logoUrl)
     }
@@ -215,7 +216,7 @@ class DispatcharrIngestTest {
         """.trimIndent()
         val kept = CopyOnWriteArrayList<String>()
         val stats = XmltvStreamParser.parseAndStreamBatches(
-            rawStream = ByteArrayInputStream(xml.toByteArray()),
+            source = Buffer().write(xml.toByteArray()),
             sourceId = source.id,
             activeTvgIdsLower = rows.map { it.tvgIdLower }.toSet(),
             windowStartEpochSec = now.epochSecond - 14 * 3600,
@@ -287,7 +288,7 @@ class DispatcharrIngestTest {
     @Test
     fun probeReportsVersionTunersChannelsAndGroups() {
         val fake = Fake(::okRoutes)
-        val res = DispatcharrClient(IptvHttpClient(fake.client)).probe("192.168.1.50:9191", "", "", "")
+        val res = runBlocking { DispatcharrClient(IptvHttpClient(fake.client)).probeAsync("192.168.1.50:9191", "", "", "") }
         assertTrue(res.error?.name ?: "", res.ok)
         assertEquals("0.34.1", res.version)
         assertEquals(101, res.tunerCount)
@@ -304,7 +305,7 @@ class DispatcharrIngestTest {
     @Test
     fun probeMapsErrors() {
         fun probeWith(profile: String = "", routes: (String) -> Pair<Int, String>) =
-            DispatcharrClient(IptvHttpClient(Fake(routes).client)).probe(base, profile, "", "")
+            runBlocking { DispatcharrClient(IptvHttpClient(Fake(routes).client)).probeAsync(base, profile, "", "") }
 
         assertEquals(DispatcharrProbeError.AUTH_REQUIRED, probeWith { p -> if (p.startsWith("/output")) 401 to "" else okRoutes(p) }.error)
         assertEquals(DispatcharrProbeError.FORBIDDEN, probeWith { p -> if (p.startsWith("/output")) 403 to "" else okRoutes(p) }.error)
@@ -315,7 +316,7 @@ class DispatcharrIngestTest {
         assertEquals(DispatcharrProbeError.EMPTY_PLAYLIST, probeWith { p -> if (p.startsWith("/output")) 200 to "#EXTM3U\n" else okRoutes(p) }.error)
         assertEquals(
             DispatcharrProbeError.INVALID_URL,
-            DispatcharrClient(IptvHttpClient(Fake(::okRoutes).client)).probe("ftp://x", "", "", "").error,
+            runBlocking { DispatcharrClient(IptvHttpClient(Fake(::okRoutes).client)).probeAsync("ftp://x", "", "", "") }.error,
         )
         // discover.json is best effort
         val noDiscover = probeWith { p -> if (p.endsWith("discover.json")) 500 to "" else okRoutes(p) }
@@ -333,7 +334,7 @@ class DispatcharrIngestTest {
                 else -> okRoutes(p)
             }
         }
-        val res = DispatcharrClient(IptvHttpClient(fake.client)).probe(base, "Kids", "exampleuser", "examplepass")
+        val res = runBlocking { DispatcharrClient(IptvHttpClient(fake.client)).probeAsync(base, "Kids", "exampleuser", "examplepass") }
         assertTrue(res.ok)
         assertEquals(1, res.channelCount)
         assertTrue(paths.contains("/get.php"))

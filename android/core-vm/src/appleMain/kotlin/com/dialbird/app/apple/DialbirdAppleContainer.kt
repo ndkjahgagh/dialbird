@@ -1,6 +1,5 @@
 package com.dialbird.app.apple
 
-import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.CatchupDiagnosticsState
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.EpgSearchResult
@@ -1940,11 +1939,6 @@ class DialbirdAppleContainer(
         }
     }
 
-    fun activePlexFallbackUrl(): String? =
-        (store.activeTarget as? ActivePlaybackTarget.PlexItemTarget)?.plan?.fallbackUrl?.takeIf { it.isNotBlank() }
-
-    fun currentPlexConfig(): PlexConfig = plexSecretStore.getPlexConfig()
-
     // Profiles & Kids Mode
     val activeProfile: UserProfileEntity get() = store.uiState.value.activeProfile
     val profiles: List<UserProfileEntity> get() = store.uiState.value.profiles
@@ -2039,31 +2033,6 @@ class DialbirdAppleContainer(
     fun enqueueIptvVodDownload(item: VodCatalogItem, episode: VodEpisodeItem? = null): String =
         store.enqueueIptvVodDownload(item, episode)
     fun enqueueJellyfinDownload(item: JellyfinItem) = store.enqueueJellyfinDownload(item)
-    fun enqueueVodDownload(
-        sourceId: String,
-        itemKind: String,
-        itemId: String,
-        title: String,
-        streamRef: String,
-        subtitle: String = "",
-        posterUrl: String = "",
-        seriesId: String? = null,
-        seasonNumber: Int = 0,
-        episodeNumber: Int = 0,
-        containerExt: String = "mp4",
-    ): String = store.enqueueVodDownload(
-        sourceId = sourceId,
-        itemKind = itemKind,
-        itemId = itemId,
-        title = title,
-        streamRef = streamRef,
-        subtitle = subtitle,
-        posterUrl = posterUrl,
-        seriesId = seriesId,
-        seasonNumber = seasonNumber,
-        episodeNumber = episodeNumber,
-        containerExt = containerExt,
-    )
     fun pauseVodDownload(downloadId: String) = store.pauseVodDownload(downloadId)
     fun resumeVodDownload(downloadId: String) = store.resumeVodDownload(downloadId)
     fun deleteVodDownload(downloadId: String) = store.deleteVodDownload(downloadId)
@@ -2077,9 +2046,6 @@ class DialbirdAppleContainer(
     fun setTmdbReadToken(token: String) = store.setTmdbReadToken(token)
     fun enrichVodMetadata(kind: VodKind, title: String, year: String = "") =
         store.enrichVodMetadata(kind, title, year)
-    @Throws(Exception::class)
-    suspend fun enrichVodMetadataNow(kind: VodKind, title: String, year: String = ""): VodMetadataCacheEntity? =
-        store.enrichVodMetadataNow(kind, title, year)
     fun filterVodByPerson(personName: String) = store.filterVodByPerson(personName)
     fun filteredIptvVodItems(): List<VodCatalogItem> = store.filteredIptvVodItems()
     fun filteredJellyfinBrowseItems(): List<JellyfinItem> = store.filteredJellyfinBrowseItems()
@@ -2095,7 +2061,6 @@ class DialbirdAppleContainer(
         passphrase: String? = null,
     ): Boolean = store.saveUserSyncConfig(config, passwordOrToken, passphrase)
     fun clearUserSyncConfig() = store.clearUserSyncConfig()
-    fun testUserSyncConnection() = store.testUserSyncConnection()
     @Throws(Exception::class)
     suspend fun testUserSyncConnectionNow(): Boolean = store.testUserSyncConnectionNow()
     fun syncNowWithUserRemote() = store.syncNowWithUserRemote()

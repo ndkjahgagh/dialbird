@@ -503,53 +503,6 @@ object UxPreferencesStore {
         return maxOf(now, last.coerceAtMost(Long.MAX_VALUE - 1) + 1)
     }
 
-    fun upsertVodWatchlistItem(
-        prefs: PreferencesStore,
-        item: VodWatchlistItem,
-        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
-        commit: Boolean = false,
-    ): List<VodWatchlistItem> = synchronized(lock) {
-        val decoded = tryDecodeVodWatchlistLocked(prefs) ?: return emptyList()
-        val scopedProfile = item.profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
-        val normalized = item.copy(
-            profileId = scopedProfile,
-            addedAtEpochMs = if (item.addedAtEpochMs > 0L) item.addedAtEpochMs else nowMs,
-            updatedAtEpochMs = nextWatchlistEdit(decoded, scopedProfile, item.canonicalWatchlistItem().itemKey, maxOf(item.updatedAtEpochMs, nowMs)),
-            deleted = false,
-        ).canonicalWatchlistItem()
-        val cur = decoded.filterNot { it.profileId == scopedProfile && it.itemKey == normalized.itemKey }
-        val updated = listOf(normalized) + cur
-        replaceVodWatchlistAllLocked(prefs, updated, commit = commit)
-        updated.filter { it.profileId == scopedProfile && !it.deleted }
-            .sortedByDescending { it.addedAtEpochMs }
-            .take(MAX_ACTIVE_WATCHLIST_ITEMS)
-    }
-
-    fun removeVodWatchlistItem(
-        prefs: PreferencesStore,
-        profileId: String,
-        itemKey: String,
-        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
-        commit: Boolean = false,
-    ): List<VodWatchlistItem> = synchronized(lock) {
-        val decoded = tryDecodeVodWatchlistLocked(prefs) ?: return emptyList()
-        val scopedProfile = profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
-        val existing = decoded.firstOrNull { it.profileId == scopedProfile && it.itemKey == itemKey }
-        // P1-41: Strictly advance updatedAtEpochMs past existing timestamp to prevent clock-skew deletion resurrection.
-        val deleteTs = maxOf((existing?.updatedAtEpochMs ?: 0L) + 1L, nowMs)
-        val tombstone = (existing ?: VodWatchlistItem(
-            profileId = scopedProfile,
-            itemKey = itemKey,
-            itemKind = "",
-            itemId = itemKey,
-            title = "",
-        )).copy(deleted = true, updatedAtEpochMs = deleteTs)
-        val updated = listOf(tombstone) + decoded.filterNot { it.profileId == scopedProfile && it.itemKey == itemKey }
-        replaceVodWatchlistAllLocked(prefs, updated, commit = commit)
-        updated.filter { it.profileId == scopedProfile && !it.deleted }
-            .sortedByDescending { it.addedAtEpochMs }
-    }
-
     fun toggleVodWatchlistItem(
         prefs: PreferencesStore,
         profileId: String,
@@ -674,30 +627,6 @@ object UxPreferencesStore {
         includeDeleted: Boolean = false,
     ): List<FollowedProgrammeRule> = synchronized(lock) {
         readFollowedProgrammesLocked(prefs, profileId, includeDeleted)
-    }
-
-    fun upsertFollowedProgramme(
-        prefs: PreferencesStore,
-        rule: FollowedProgrammeRule,
-        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
-        commit: Boolean = true,
-    ): List<FollowedProgrammeRule> = synchronized(lock) {
-        val decoded = tryDecodeFollowedProgrammesLocked(prefs) ?: return emptyList()
-        val scopedProfile = rule.profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
-        val normalized = rule.copy(
-            profileId = scopedProfile,
-            titleQuery = rule.titleQuery.trim(),
-            notifyBeforeMinutes = rule.notifyBeforeMinutes.coerceIn(0, 120),
-            createdAtEpochMs = if (rule.createdAtEpochMs > 0L) rule.createdAtEpochMs else nowMs,
-            updatedAtEpochMs = maxOf(rule.updatedAtEpochMs, nowMs),
-            deleted = false,
-        )
-        val cur = decoded.filterNot { it.profileId == scopedProfile && it.id == normalized.id }
-        val updated = listOf(normalized) + cur
-        replaceFollowedProgrammesAllLocked(prefs, updated, commit = commit)
-        updated.filter { it.profileId == scopedProfile && !it.deleted }
-            .sortedByDescending { it.createdAtEpochMs }
-            .take(MAX_ACTIVE_FOLLOWED_RULES)
     }
 
     fun removeFollowedProgramme(
@@ -836,14 +765,6 @@ object UxPreferencesStore {
             .take(maxEntries.coerceAtLeast(1))
         replaceSpeedTestHistoryLocked(prefs, updated, maxEntries)
         updated
-    }
-
-    fun replaceSpeedTestHistory(
-        prefs: PreferencesStore,
-        entries: List<SpeedTestHistoryEntry>,
-        maxEntries: Int = DEFAULT_MAX_SPEED_TEST_ENTRIES,
-    ) = synchronized(lock) {
-        replaceSpeedTestHistoryLocked(prefs, entries, maxEntries)
     }
 
     fun mergeSpeedTests(prefs: PreferencesStore, entries: List<SpeedTestHistoryEntry>, remoteClear: Long) = synchronized(lock) {

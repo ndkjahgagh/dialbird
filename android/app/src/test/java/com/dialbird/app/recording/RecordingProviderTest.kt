@@ -40,7 +40,7 @@ class RecordingProviderTest {
         assertSame(b, provider.source)
         assertEquals(ProviderQuota(b.id, 2), provider.quota)
         assertEquals("https://b.example.com/live/viewer-b/test-b/77.ts", provider.playbackRequest("DVR").url)
-        val mirrors = LiveCapture.buildOrderedDvrFailoverSpecs(
+        val mirrors = LiveCapture.buildOrderedDvrFailoverSpecsWithSource(
             primaryChannel = channel,
             primarySource = provider.source,
             primarySecrets = provider.secrets,
@@ -48,7 +48,7 @@ class RecordingProviderTest {
             peers = emptyList(),
             secretsForSource = provider::secretsFor,
             globalDefaultUserAgent = "DVR",
-        )
+        ).map { it.request }
         assertEquals("https://mirror-b.example.com/live/viewer-b/test-b/77.ts", mirrors.single().url)
     }
 

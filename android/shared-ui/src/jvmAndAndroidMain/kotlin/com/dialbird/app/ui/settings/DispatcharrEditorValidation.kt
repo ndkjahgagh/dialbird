@@ -76,13 +76,6 @@ object DispatcharrEditorValidation {
     /** A null override lets Dispatcharr manage capacity. Manual overrides are in 1..5. */
     fun connectionsOverride(auto: Boolean, selected: Int): Int? = if (auto) null else selected.coerceIn(1, 5)
 
-    /** The profile the user typed wins; otherwise one pasted in an `/output/m3u/<profile>` URL. */
-    fun resolveProfile(url: String, profile: String): String {
-        val typed = profile.trim()
-        if (typed.isNotEmpty()) return typed
-        return DispatcharrUrls.normalizeBaseUrl(url)?.profileFromPath.orEmpty()
-    }
-
     /**
      * Secrets for a DISPATCHARR source, or null when [validateError] fails. Every field that other source types
      * use is left blank (SyncRepository/StreamUrlResolver sanitize again anyway).

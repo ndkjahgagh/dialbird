@@ -29,12 +29,10 @@ EXPECTED_APPLE_LOCALES = {
     "ko", "nl", "pl", "pt-BR", "ru", "sv", "tr", "uk", "zh-Hans",
 }
 UNTRANSLATABLE_APPLE_KEYS = {
-    "app_name", "privacy_policy_url", "feedback_endpoint_url", "player_aspect_16_9", "player_aspect_4_3",
-    "source_mac_placeholder", "sports_league_nfl", "sports_league_nba", "sports_league_nhl",
-    "sports_league_mlb", "sports_league_mls", "sports_cfb_sec",
+    "privacy_policy_url", "player_aspect_16_9", "player_aspect_4_3", "source_mac_placeholder",
 }
 PROSE_KEYS_REQUIRING_TRANSLATION = {
-    "onboarding_welcome_body_1", "onboarding_welcome_body_2", "modules_at_least_one_required",
+    "onboarding_welcome_body_1", "modules_at_least_one_required",
     "plex_connected_toast", "plex_disconnected_toast", "plex_endpoint_unreachable",
     "plex_err_auth_failed", "plex_err_direct_stream_rejected", "plex_err_home_switch_failed",
     "plex_err_no_server_found", "plex_err_pin_expired", "plex_err_playback_failed",
@@ -50,6 +48,7 @@ SWIFT_LOC_KEY_RE = re.compile(
     r'|String\(localized:\s*"([a-z][a-z0-9_]+)"'
 )
 TOPSHELF_MAX_XCSTRINGS_BYTES = 65536
+SHARED_KOTLIN_MODULES = ("core-data", "core-model", "core-player-api", "core-vm")
 REQUIRED_APPLE_LICENSES = (
     "Apache-2.0.txt",
     "LGPL-2.1.txt",
@@ -320,6 +319,29 @@ def _verify_xcstrings_catalog(xc_path):
     return strings
 
 
+def find_unused_catalog_keys(apple_root, strings):
+    """List catalog keys named by neither the Apple app nor the Kotlin compiled into DialbirdCore.
+
+    Names are compared without case because shared code looks strings up by lowercased enum name.
+    Without the Kotlin tree the answer would be incomplete, so nothing is reported.
+    """
+    android_root = apple_root.parent / "android"
+    if not android_root.is_dir():
+        return []
+    sources = [
+        path for folder in ("Dialbird", "DialbirdTopShelf")
+        for pattern in ("*.swift", "*.plist")
+        for path in (apple_root / folder).rglob(pattern)
+    ]
+    for module in SHARED_KOTLIN_MODULES:
+        for source_set in ("commonMain", "nativeMain", "appleMain"):
+            sources.extend((android_root / module / "src" / source_set).rglob("*.kt"))
+    named = set()
+    for path in sources:
+        named.update(re.findall(r"[a-z0-9_]+", path.read_text(encoding="utf-8").lower()))
+    return sorted(key for key in strings if key.lower() not in named)
+
+
 def verify_static(apple_root):
     root = Path(apple_root)
     xc_path = root / "Dialbird/Resources/Localizable.xcstrings"
@@ -469,6 +491,12 @@ def verify_static(apple_root):
             not missing_vm_keys,
             f"Localizable.xcstrings is missing VmStringKey/VmPluralKey entries: {sorted(missing_vm_keys)}",
         )
+
+    unused_keys = find_unused_catalog_keys(root, strings)
+    require(
+        not unused_keys,
+        f"Localizable.xcstrings has keys that no Apple Swift or shared Kotlin source names: {unused_keys[:20]}",
+    )
 
     # H46: Validate PrivacyInfo.xcprivacy manifests for app, TopShelf extension, and DialbirdCore framework.
     if (apple_root / "Dialbird/Sources").is_dir() and (apple_root / "project.yml").is_file():

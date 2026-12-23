@@ -29,25 +29,12 @@ import okio.IOException
 import okio.buffer
 import okio.use
 
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-expect open class M3uStreamParserBase()
-
-enum class M3uMediaCue {
-    LIVE,
-    VOD,
-    SERIES,
-    SPORTS,
-}
-
 data class M3uEntryExtensions(
     val streamRef: String,
     val tvgShiftMinutes: Int = 0,
     val catchupCorrectionMinutes: Int = 0,
-    val groupPrimary: String = "",
     val groupTags: List<String> = emptyList(),
-    val streamCookie: String = "",
     val streamHeaders: Map<String, String> = emptyMap(),
-    val detectedMediaCue: M3uMediaCue = M3uMediaCue.LIVE,
     val declaredRadio: Boolean = false,
 )
 
@@ -74,7 +61,7 @@ data class M3uStreamStats(
     val entryExtensionsByStreamRef: Map<String, M3uEntryExtensions> = emptyMap(),
 )
 
-object M3uStreamParser : M3uStreamParserBase() {
+object M3uStreamParser {
     const val DEFAULT_MAX_ENTRIES = 150_000
     const val MAX_REPLAYS = 15_000
     const val DEFAULT_MAX_M3U_VOD_ITEMS = 10_000
@@ -108,18 +95,6 @@ object M3uStreamParser : M3uStreamParserBase() {
     private val CJK_EPISODE_ONLY_RE = Regex("""第\s*(\d{1,3})\s*[集話话]""")
     private val MULTILINGUAL_SERIES_CUE_RE = Regex(
         """(?:\b(?:series|séries|tv\s*shows?|telenovelas?|novelas|serien|staffel|temporada|saison|episod(?:e|es|io|ios)|cap[ií]tulos?|anime)\b|مسلسلات|مسلسل|电视剧|電視劇|剧集|劇集|ドラマ|アニメ|드라마|연속극)""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val MULTILINGUAL_VOD_CUE_RE = Regex(
-        """(?:\b(?:vod|movies?|films?|cinema|cin[eé]ma|pel[ií]culas?|cine|estrenos|filmes|lan[cç]amentos|filme|kino)\b|افلام|أفلام|سينما|电影|電影|映画|영화|劇場版)""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val MULTILINGUAL_SPORTS_CUE_RE = Regex(
-        """(?:\b(?:sports?|deportes?|esportes?|f[uú]tbol|futebol|fu[sß]ball|bundesliga|ppv|replays?|ufc|mma|boxing|nfl|nba|nhl|mlb|mls|f1|formula\s*1|tennis|golf|soccer|cricket|rugby|beinsports?)\b|رياضة|رياضه|بي\s*ان\s*سبورت|دوري|كأس|体育|體育|スポーツ|스포츠)""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val MULTILINGUAL_LIVE_CUE_RE = Regex(
-        """(?:\b(?:live(?:\s+tv)?|en\s+vivo|ao\s+vivo|en\s+direct|directo|channels?|canales|canais|cha[iî]nes|sender|fernsehen|nachrichten|24/7)\b|مباشر|بث\s+مباشر|قنوات|直播|频道|頻道|テレビ|ライブ|생방송|실시간)""",
         RegexOption.IGNORE_CASE,
     )
     private val SIMPLE_INLINE_NAME_RE = Regex("""^(https?://.+?)\s+#Name:\s*(.+)$""", RegexOption.IGNORE_CASE)
@@ -365,41 +340,6 @@ object M3uStreamParser : M3uStreamParserBase() {
             if (e != null) return EpisodeMatchInfo(1, e.coerceAtLeast(1), m.range.first)
         }
         return null
-    }
-
-    fun parseSeriesEpisodeHint(title: String): Pair<Int, Int>? =
-        findSeriesEpisodeMatch(SmartChannelMapper.normalizeDisplayText(title))?.let { it.season to it.episode }
-
-    fun classifyMultilingualMediaCue(
-        groupTitle: String,
-        title: String,
-        streamUrl: String = "",
-    ): M3uMediaCue {
-        val normGroup = SmartChannelMapper.normalizeDisplayText(groupTitle)
-        val normTitle = SmartChannelMapper.normalizeDisplayText(title)
-        val combined = "$normGroup $normTitle".trim()
-        val pathBeforeQuery = streamUrl.substringBefore('?')
-        if (pathBeforeQuery.contains("/series/", ignoreCase = true) ||
-            parseSeriesEpisodeHint(normTitle) != null ||
-            MULTILINGUAL_SERIES_CUE_RE.containsMatchIn(normGroup)
-        ) {
-            return M3uMediaCue.SERIES
-        }
-        if (SportsReplayFilter.isExplicitReplayCategory(normGroup) ||
-            MULTILINGUAL_SPORTS_CUE_RE.containsMatchIn(combined)
-        ) {
-            return M3uMediaCue.SPORTS
-        }
-        if (VOD_PATH_RE.containsMatchIn(pathBeforeQuery) ||
-            VOD_EXT_RE.containsMatchIn(pathBeforeQuery) ||
-            (MULTILINGUAL_VOD_CUE_RE.containsMatchIn(normGroup) && !MULTILINGUAL_LIVE_CUE_RE.containsMatchIn(normGroup))
-        ) {
-            return M3uMediaCue.VOD
-        }
-        if (MULTILINGUAL_LIVE_CUE_RE.containsMatchIn(combined)) {
-            return M3uMediaCue.LIVE
-        }
-        return M3uMediaCue.LIVE
     }
 
     fun parse(
@@ -888,24 +828,19 @@ object M3uStreamParser : M3uStreamParserBase() {
                     manifestType = rawDrmManifestType,
                 )
                 if (collectEntryExtensions && entryExtensionsByStreamRef != null) {
-                    val mediaCue = classifyMultilingualMediaCue(rawGrpFull, title, rawUrl)
                     if (declaredRadio || tvgShiftMinutes != 0 ||
                         catchupCorrectionMinutes != 0 ||
                         groupTags.size > 1 ||
                         cleanCookie.isNotEmpty() ||
-                        parsedPipe.extraHeaders.isNotEmpty() ||
-                        mediaCue != M3uMediaCue.LIVE
+                        parsedPipe.extraHeaders.isNotEmpty()
                     ) {
                         if (entryExtensionsByStreamRef.size < 25_000) {
                             entryExtensionsByStreamRef[tokenizedRef] = M3uEntryExtensions(
                                 streamRef = tokenizedRef,
                                 tvgShiftMinutes = tvgShiftMinutes,
                                 catchupCorrectionMinutes = catchupCorrectionMinutes,
-                                groupPrimary = rawGrp,
                                 groupTags = groupTags,
-                                streamCookie = cleanCookie,
                                 streamHeaders = parsedPipe.extraHeaders,
-                                detectedMediaCue = mediaCue,
                                 declaredRadio = declaredRadio,
                             )
                         }

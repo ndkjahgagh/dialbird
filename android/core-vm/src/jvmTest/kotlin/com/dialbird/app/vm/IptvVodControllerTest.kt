@@ -95,7 +95,6 @@ class IptvVodControllerTest {
         val ui: FakeUi,
         val playback: FakePlayback,
         val secrets: InMemorySecretStore,
-        val persisted: MutableList<Boolean>,
         val repos: MutableList<IptvVodRepository>,
         val vod: IptvVodController,
     )
@@ -128,7 +127,6 @@ class IptvVodControllerTest {
         )
         val secrets = InMemorySecretStore().apply { sources.forEach { (s, sec) -> setSecrets(s.id, sec) } }
         val playback = FakePlayback()
-        val persisted = mutableListOf<Boolean>()
         val repos = mutableListOf<IptvVodRepository>()
         val vod = IptvVodController(
             parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[Job]) + dispatcher),
@@ -136,11 +134,10 @@ class IptvVodControllerTest {
             playback = playback,
             secretStore = secrets,
             strings = FakeStrings,
-            persistEnabled = { persisted += it },
             repoFactory = { IptvVodRepository(httpClient ?: IptvHttpClient()).also { repos += it } },
             ioDispatcher = dispatcher,
         )
-        return Env(ui, playback, secrets, persisted, repos, vod)
+        return Env(ui, playback, secrets, repos, vod)
     }
 
 
@@ -158,69 +155,27 @@ class IptvVodControllerTest {
     private fun item(id: String = "i1", sourceId: String = "s1", categoryId: String = "c1", categoryName: String = "") =
         VodCatalogItem(id = id, sourceId = sourceId, kind = VodKind.MOVIE, title = id, categoryId = categoryId, categoryName = categoryName)
 
-    // ---- enabled toggle ----
+    // ---- VOD turned off ----
 
-    @Test fun disablingPersistsClearsStateClosesVodPlaybackAndLeavesVodSection() = runTest(dispatcher) {
-        val e = env(
-            iptvVod = IptvVodUiState(selectedSourceId = "s1", searchQuery = "x"),
-            activeSection = NavSection.VOD_LIBRARY,
-        )
+    @Test fun resetForDisabledDropsRepoAndClosesVodPlaybackAndCast() = runTest(dispatcher) {
+        val e = env()
         e.vod.getOrCreateIptvVodRepo()
+        e.playback.singleOpen = true
         e.playback.activeTarget = ActivePlaybackTarget.IptvVodItem(item())
-        e.vod.setIptvVodEnabled(false)
-        assertEquals(listOf(false), e.persisted)
+        e.vod.resetForDisabled()
         assertEquals(1, e.playback.closes)
         assertEquals(1, e.playback.castPredicates.size)
         assertTrue(e.playback.castPredicates[0](ActivePlaybackTarget.IptvVodItem(item())))
         assertFalse(e.playback.castPredicates[0](null))
         assertNull(e.vod.repo)
-        val st = e.ui.value
-        assertFalse(st.iptvVodEnabled)
-        assertEquals(IptvVodUiState(), st.iptvVod)
-        assertEquals(NavSection.TV_GUIDE, st.activeSection)
     }
 
-    @Test fun disablingWithNonVodTargetDoesNotClosePlayer() = runTest(dispatcher) {
+    @Test fun resetForDisabledWithNonVodTargetDoesNotClosePlayer() = runTest(dispatcher) {
         val e = env()
-        e.vod.setIptvVodEnabled(false)
+        e.playback.singleOpen = true
+        e.vod.resetForDisabled()
         assertEquals(0, e.playback.closes)
         assertEquals(1, e.playback.castPredicates.size)
-    }
-
-    @Test fun enablingPersistsAndKeepsStateAndSection() = runTest(dispatcher) {
-        val vodState = IptvVodUiState(selectedSourceId = "s1", searchQuery = "q")
-        val e = env(enabled = false, iptvVod = vodState, activeSection = NavSection.VOD_LIBRARY)
-        e.vod.setIptvVodEnabled(true)
-        assertEquals(listOf(true), e.persisted)
-        assertEquals(0, e.playback.closes)
-        assertTrue(e.playback.castPredicates.isEmpty())
-        assertTrue(e.ui.value.iptvVodEnabled)
-        assertEquals(vodState, e.ui.value.iptvVod)
-        assertEquals(NavSection.VOD_LIBRARY, e.ui.value.activeSection)
-    }
-
-    @Test fun disablingLastEnabledModuleRestoresIptvLiveViaEnsureValidSelection() = runTest(dispatcher) {
-        val e = env(
-            enabled = true,
-            activeSection = NavSection.VOD_LIBRARY,
-        )
-        e.ui.update {
-            it.copy(
-                enabledModules = EnabledAppModules(
-                    iptvLive = false,
-                    sportsHub = false,
-                    dvrRecordings = false,
-                    iptvVod = true,
-                    plex = false,
-                    jellyfin = false,
-                ),
-            )
-        }
-        e.vod.setIptvVodEnabled(false)
-        assertFalse(e.ui.value.iptvVodEnabled)
-        assertFalse(e.ui.value.enabledModules.iptvVod)
-        assertTrue(e.ui.value.enabledModules.iptvLive)
-        assertEquals(NavSection.TV_GUIDE, e.ui.value.activeSection)
     }
 
     // ---- source / kind / categories ----

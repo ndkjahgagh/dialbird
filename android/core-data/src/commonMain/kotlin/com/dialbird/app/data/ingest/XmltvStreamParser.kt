@@ -10,9 +10,6 @@ import okio.BufferedSource
 import okio.buffer
 import okio.use
 
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-expect open class XmltvStreamParserBase()
-
 data class XmltvParseStats(
     val programsKept: Int,
     val programsSkipped: Int,
@@ -38,14 +35,14 @@ data class XmltvFallbackTarget(
  * - Preserves `<![CDATA[...]]>` and comments, drops illegal XML 1.0 chars/numeric refs, and keeps bare `&` / `&&`
  * - Validates Gregorian calendar dates and timezone bounds via Howard Hinnant civil-day math
  */
-object XmltvStreamParser : XmltvStreamParserBase() {
+object XmltvStreamParser {
     internal const val MAX_DECOMPRESSED_BYTES = 2L * 1024L * 1024L * 1024L
     internal const val MAX_KEPT_PROGRAMMES_PER_FEED = 3_000_000
     private const val MAX_CATEGORY_CHARS = 128
     private val DATE_RE = Regex("""^(\d{12,14})(?:\s*([+-]\d{2}:?\d{2}|Z|UTC|GMT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|CET|CEST|BST))?$""", RegexOption.IGNORE_CASE)
     private val ONSCREEN_SE_RE = Regex("""\bS\s*(\d{1,3})\s*E\s*(\d{1,4})\b""", RegexOption.IGNORE_CASE)
     private val ONSCREEN_X_RE = Regex("""\b(\d{1,3})\s*[xX]\s*(\d{1,4})\b""")
-    private val PROGRAMME_TEXT_TAGS = setOf("title", "sub-title", "desc", "category", "episode-num", "date", "value")
+    private val PROGRAMME_TEXT_TAGS = setOf("title", "sub-title", "desc", "category", "episode-num", "value")
 
     fun programCatchupKey(sourceId: String, tvgIdLower: String, startEpochSec: Long): String =
         "$sourceId|${tvgIdLower.trim().lowercase()}|$startEpochSec"
@@ -220,7 +217,6 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         private var inRatingTag = false
         private var curRatingSystem = ""
         private val curRatingValue = StringBuilder()
-        private val curDate = StringBuilder()
         private var curCatchupId = ""
         private var curEpisodeTag = ""
         private var curEpisodeTagPriority = -1
@@ -402,7 +398,6 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     inStarRatingTag = false
                     curRatingSystem = ""
                     curRatingValue.setLength(0)
-                    curDate.setLength(0)
                     curCatchupId = StreamUrlResolver.sanitizeHeaderValue(attrCatchupId.orEmpty()).take(256)
                     curEpisodeTag = ""
                     curEpisodeTagPriority = -1
@@ -441,10 +436,6 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     "new" -> curIsNew = true
                     "previously-shown" -> curIsPreviouslyShown = true
                     "premiere" -> curIsPremiere = true
-                    "date" -> {
-                        curDate.setLength(0)
-                        activeField = curDate
-                    }
                     "star-rating" -> inStarRatingTag = true
                     "rating" -> {
                         inRatingTag = true
@@ -520,7 +511,6 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                             val cat = curCategory.toString().trimEnd()
                             val normBlob = SmartChannelMapper.normalizeSearchBlob("$title $sub $desc")
                             val isMatchup = IngestRegexes.MATCHUP_HINT_RE.containsMatchIn("$title $sub")
-                            val airDate = SmartChannelMapper.sanitizeMetadataField(curDate.toString()).take(16)
                             val template = EpgProgramEntity(
                                 sourceId = sourceId,
                                 tvgIdLower = curTargetTvgIds.firstOrNull().orEmpty(),
@@ -539,7 +529,6 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                                 contentRating = curContentRating,
                                 isPreviouslyShown = curIsPreviouslyShown,
                                 isPremiere = curIsPremiere,
-                                originalAirDate = airDate,
                             )
                             if (curTargetTvgIds.isNotEmpty()) {
                                 queueProgramme(template, curTargetTvgIds, curCatchupId)
@@ -569,7 +558,6 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     inStarRatingTag = false
                     curRatingSystem = ""
                     curRatingValue.setLength(0)
-                    curDate.setLength(0)
                     activeField = null
                     activeTag = ""
                     return
@@ -1216,5 +1204,5 @@ class PendingProgrammeBuffer(
 
     private fun weight(p: EpgProgramEntity): Int =
         p.title.length + p.subtitle.length + p.description.length + p.category.length +
-            p.iconUrl.length + p.normBlob.length + p.contentRating.length + p.originalAirDate.length
+            p.iconUrl.length + p.normBlob.length + p.contentRating.length
 }

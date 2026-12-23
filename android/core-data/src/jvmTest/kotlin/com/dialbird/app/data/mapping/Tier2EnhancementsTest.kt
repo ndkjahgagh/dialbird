@@ -55,12 +55,9 @@ class Tier2EnhancementsTest {
     }
 
     @Test
-    fun dummyEpgGeneratesBlocksAndParsesPpvTimes() {
+    fun dummyEpgGeneratesBlocks() {
         val blocks = DummyEpgGenerator.generateBlocks("s1", "ch.24x7", "Movie Loop", 0L, 10_800L, 3_600L)
         assertEquals(3, blocks.size)
-        assertEquals(22 to 0, DummyEpgGenerator.parsePpvLocalTime("UFC Main Card 22:00"))
-        assertEquals(20 to 30, DummyEpgGenerator.parsePpvLocalTime("Boxing Night 8:30 PM"))
-        assertNull(DummyEpgGenerator.parsePpvLocalTime("No time here"))
     }
 
     @Test

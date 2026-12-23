@@ -346,7 +346,8 @@ class UserSyncControllerTest {
             assertTrue("sync must enter WebDAV PUT", putEntered.await(5, TimeUnit.SECONDS))
 
             // User clears sync config while the upload is mid-flight.
-            controller.clearUserSyncConfigAsync()
+            withContext(mainDispatcher) { controller.clearUserSyncConfig() }
+            withTimeout(5_000) { ui.flow.first { !it.userSyncStatus.isConfigured } }
             putRelease.countDown()
 
             val result = syncDeferred.await()
@@ -469,7 +470,8 @@ class UserSyncControllerTest {
                     ),
                 ),
             )
-            controller.clearUserSyncConfigAsync()
+            withContext(mainDispatcher) { controller.clearUserSyncConfig() }
+            withContext(ioDispatcher) {} // Let any wrongly queued clear run before the rules change.
 
             // Cold-start locked profile placeholder must also block mutations.
             ui.update {
@@ -492,7 +494,8 @@ class UserSyncControllerTest {
                     ),
                 ),
             )
-            controller.clearUserSyncConfigAsync()
+            withContext(mainDispatcher) { controller.clearUserSyncConfig() }
+            withContext(ioDispatcher) {} // Let any wrongly queued clear run first.
 
             assertTrue("blocked callers must never touch secret store", recordingStore.callThreads.isEmpty())
         } finally {

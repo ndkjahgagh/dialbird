@@ -431,9 +431,6 @@ object SmbRecordingStorage : SmbRecordingStorageBase() {
         maxBytes: Int = 2 * 1024 * 1024,
     ): SmbTextReadResult = transport.readTextFileResult(config, relativePath, maxBytes)
 
-    fun readTextFile(config: SmbDvrConfig, relativePath: String, maxBytes: Int = 2 * 1024 * 1024): String? =
-        (readTextFileResult(config, relativePath, maxBytes) as? SmbTextReadResult.Found)?.text?.takeIf { it.isNotEmpty() }
-
     fun writeTextFileAtomic(config: SmbDvrConfig, relativePath: String, content: String): Boolean =
         transport.writeTextFileAtomic(config, relativePath, content)
 

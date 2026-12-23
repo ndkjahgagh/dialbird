@@ -126,7 +126,7 @@ class DispatcharrLanScopeTest {
             discoveredEpgUrls = listOf("http://other.example/e2.xml"),
         )
         assertEquals(listOf("$base/output/epg/Kids"), StreamUrlResolver.resolveAllEffectiveEpgUrls(source, secrets))
-        assertEquals("$base/output/epg/Kids", StreamUrlResolver.resolveEffectiveEpgUrl(source, secrets))
+        assertEquals("$base/output/epg/Kids", StreamUrlResolver.resolveEffectiveEpgUrlAtDnsIndex(source, secrets))
         val xc = secrets.copy(xtreamUsername = "exampleuser", xtreamPassword = "examplepass")
         assertEquals(
             listOf("$base/xmltv.php?username=exampleuser&password=examplepass"),

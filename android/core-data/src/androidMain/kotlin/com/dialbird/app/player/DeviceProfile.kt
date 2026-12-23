@@ -149,7 +149,4 @@ object DeviceProfile {
         val count = openFdCount()
         return count >= threshold
     }
-
-    val isLowRamHint: Boolean
-        get() = cachedTier == DeviceMemoryTier.LOW
 }

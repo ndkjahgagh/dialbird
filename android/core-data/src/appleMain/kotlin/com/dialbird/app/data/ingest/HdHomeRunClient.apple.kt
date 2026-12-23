@@ -37,9 +37,6 @@ import platform.posix.socket
 import platform.posix.socklen_t
 import platform.posix.socklen_tVar
 
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-actual open class HdHomeRunClientBase actual constructor()
-
 private const val MAX_HDHR_DISCOVERED_RESPONDERS = 64
 
 @OptIn(ExperimentalForeignApi::class)

@@ -211,7 +211,7 @@ class Wave5aHdrAutoDvrSmbTest {
             ),
         )
 
-        val candidates = AutoDvrRuleEvaluator.findNewProgramsToSchedule(
+        val candidates = AutoDvrRuleEvaluator.planNewProgramsToSchedule(
             rules = rules,
             upcomingPrograms = programs,
             channels = listOf(espn, lockedCh, news),
@@ -220,7 +220,7 @@ class Wave5aHdrAutoDvrSmbTest {
             maxPerRule = 5,
             matchedGames = matchedGames,
             parentAllows = { it.channelId != "ch_locked" },
-        )
+        ).candidates
 
         assertEquals(3, candidates.size)
         val titles = candidates.map { it.title }
@@ -234,7 +234,7 @@ class Wave5aHdrAutoDvrSmbTest {
         assertEquals(10, candidates.first { it.rule.id == "r_show" }.postPaddingMinutes)
 
         // Enforce maxPerRule cap strictly when a rule matches more candidates than allowed
-        val cappedCandidates = AutoDvrRuleEvaluator.findNewProgramsToSchedule(
+        val cappedCandidates = AutoDvrRuleEvaluator.planNewProgramsToSchedule(
             rules = rules,
             upcomingPrograms = programs,
             channels = listOf(espn, lockedCh, news),
@@ -243,7 +243,7 @@ class Wave5aHdrAutoDvrSmbTest {
             maxPerRule = 1,
             matchedGames = matchedGames,
             parentAllows = { it.channelId != "ch_locked" },
-        )
+        ).candidates
         assertEquals(1, cappedCandidates.count { it.rule.id == "r_team" })
         assertEquals(1, cappedCandidates.count { it.rule.id == "r_show" })
     }

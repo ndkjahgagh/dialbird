@@ -377,12 +377,7 @@ class ComposeResourceStrings(
     private val templateCache = ConcurrentHashMap<Pair<String, StringResource>, String>()
     private val pluralTemplateCache = ConcurrentHashMap<Triple<String, PluralStringResource, Int>, String>()
 
-    fun environmentForCurrentLocale(): Pair<String, ResourceEnvironment> {
-        val normalized = currentNormalizedTag()
-        return normalized to environmentForTag(normalized)
-    }
-
-    private fun currentNormalizedTag(): String {
+    internal fun currentNormalizedTag(): String {
         val rawTag = languageTagProvider().ifBlank { Locale.getDefault().toLanguageTag() }
         return DialbirdLocales.resolveSupportedLocale(rawTag).tag
     }
@@ -554,5 +549,3 @@ internal object ComposeTemplateFormatter {
         }
     }
 }
-
-typealias WindowsStrings = ComposeResourceStrings

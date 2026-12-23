@@ -12,10 +12,6 @@ struct AppleCompactNavLayout: Equatable {
     let primaryTabs: [AppleNavItem]
     let overflowItems: [AppleNavItem]
     let showMoreButton: Bool
-
-    var visibleSlotCount: Int {
-        primaryTabs.count + (showMoreButton ? 1 : 0)
-    }
 }
 
 enum AppleNavPolicy {

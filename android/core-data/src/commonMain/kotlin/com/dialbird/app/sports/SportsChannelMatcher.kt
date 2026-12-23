@@ -191,13 +191,6 @@ class SportsChannelMatcher(
         )
     }
 
-    fun attachFeedsToGame(
-        game: GameEventItem,
-        index: CatalogIndex,
-        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
-        loadPrograms: ((List<ChannelEntity>) -> Map<String, List<EpgProgramEntity>>)? = null,
-    ): GameEventItem = matchFeeds(game, index, nowMs, loadPrograms).applyTo(game)
-
     private class GameCandidatePlan(
         val league: String,
         val bcasts: Set<String>,

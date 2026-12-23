@@ -315,42 +315,6 @@ internal fun applyGuideReplayFilter(
     )
 }
 
-/**
- * Pure off-main-thread projection for TV Guide channel filtering, deduplication, and replay-window
- * EPG merging (UI-PB-P2-1). Preserved as a thin wrapper over [computeGuideBaseChannelProjection]
- * and [applyGuideReplayFilter].
- */
-internal fun computeGuideChannelProjection(
-    allChannels: List<ChannelEntity>,
-    selectedBucket: String?,
-    unhealthyChannelIds: Set<String>,
-    showUnhealthyFeeds: Boolean,
-    favoriteChannelIds: Set<String>,
-    showFavoritesOnly: Boolean,
-    showReplaysOnly: Boolean,
-    epgByChannelId: Map<String, List<EpgProgramEntity>>,
-    replayWindowProgramsByChannelId: Map<String, List<EpgProgramEntity>>,
-    nowEpochSec: Long,
-    isCatchupAvailable: (ChannelEntity, EpgProgramEntity, Long) -> Boolean = StreamUrlResolver::isCatchupAvailable,
-): GuideChannelProjection {
-    val base = computeGuideBaseChannelProjection(
-        allChannels = allChannels,
-        selectedBucket = selectedBucket,
-        unhealthyChannelIds = unhealthyChannelIds,
-        showUnhealthyFeeds = showUnhealthyFeeds,
-        favoriteChannelIds = favoriteChannelIds,
-        showFavoritesOnly = showFavoritesOnly,
-    )
-    return applyGuideReplayFilter(
-        base = base,
-        showReplaysOnly = showReplaysOnly,
-        epgByChannelId = epgByChannelId,
-        replayWindowProgramsByChannelId = replayWindowProgramsByChannelId,
-        nowEpochSec = nowEpochSec,
-        isCatchupAvailable = isCatchupAvailable,
-    )
-}
-
 @Composable
 internal fun GuideLoadingRows(
     rows: Int,

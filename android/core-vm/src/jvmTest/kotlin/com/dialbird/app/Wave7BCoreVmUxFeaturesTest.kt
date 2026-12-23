@@ -528,7 +528,7 @@ class Wave7BCoreVmUxFeaturesTest {
         val matches = store.uiState.value.upcomingFollowedMatches
         assertEquals(1, matches.size)
         assertEquals("SportsCenter Live", matches.first().programTitle)
-        assertTrue(matches.first().autoRecordScheduled)
+        assertEquals(listOf("SportsCenter Live"), scheduled.map { it.title })
 
         store.removeFollowedProgramme(rule!!.id)
         assertTrue(store.uiState.value.followedProgrammes.isEmpty())
@@ -631,7 +631,7 @@ class Wave7BCoreVmUxFeaturesTest {
             endEpochSec = nowSec - 3600L,
             title = "Earlier Match",
         )
-        val req = store.resolveCatchupWithSyntheticFallback(
+        val req = store.resolveCatchupWithSyntheticFallbackAtDnsIndex(
             channel = chNoCatchupFlag,
             program = pastProg,
             source = cuSrc,
@@ -644,7 +644,7 @@ class Wave7BCoreVmUxFeaturesTest {
         assertTrue(store.uiState.value.singlePlayer.isCatchupPlayback)
 
         // Per-VOD captionOffsetMs persistence (does not bleed across titles)
-        store.setIptvVodEnabled(true)
+        store.setEnabledAppModules(store.uiState.value.enabledModules.copy(iptvVod = true))
         val movieA = VodCatalogItem(
             id = "movA",
             sourceId = "src-cu",
@@ -828,7 +828,7 @@ class Wave7BCoreVmUxFeaturesTest {
         )
         secrets.setSecrets("src-vod", SourceSecrets(xtreamBaseUrl = "https://xt.example.com", xtreamUsername = "u", xtreamPassword = "p"))
         store.mutableUiState.update { it.copy(sources = listOf(vodSrc)) }
-        store.setIptvVodEnabled(true)
+        store.setEnabledAppModules(store.uiState.value.enabledModules.copy(iptvVod = true))
 
         val seriesItem = VodCatalogItem(
             id = "ser-1",
@@ -976,7 +976,7 @@ class Wave7BCoreVmUxFeaturesTest {
         runStoreTest(prefs = sharedPrefs) { store, _, engine, secrets, _ ->
             secrets.setSecrets("src-cap", SourceSecrets(xtreamBaseUrl = "https://xt.example.com", xtreamUsername = "u", xtreamPassword = "p"))
             store.mutableUiState.update { it.copy(sources = listOf(src)) }
-            store.setIptvVodEnabled(true)
+            store.setEnabledAppModules(store.uiState.value.enabledModules.copy(iptvVod = true))
             store.openIptvVodPlayback(movieA)
             store.setVodCaptionOffsetMs(1750L)
             assertEquals(1750L, store.uiState.value.captionStyle.offsetMs)
@@ -987,7 +987,7 @@ class Wave7BCoreVmUxFeaturesTest {
         runStoreTest(prefs = sharedPrefs) { store2, _, _, secrets2, _ ->
             secrets2.setSecrets("src-cap", SourceSecrets(xtreamBaseUrl = "https://xt.example.com", xtreamUsername = "u", xtreamPassword = "p"))
             store2.mutableUiState.update { it.copy(sources = listOf(src)) }
-            store2.setIptvVodEnabled(true)
+            store2.setEnabledAppModules(store2.uiState.value.enabledModules.copy(iptvVod = true))
 
             store2.openIptvVodPlayback(movieB)
             assertEquals(0L, store2.uiState.value.captionStyle.offsetMs)

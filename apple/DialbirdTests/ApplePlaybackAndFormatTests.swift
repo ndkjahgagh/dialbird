@@ -269,7 +269,12 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             dispatcharrProfile: "",
             dispatcharrApiUsername: "",
             dispatcharrApiPassword: "",
-            dispatcharrApiToken: ""
+            dispatcharrApiToken: "",
+            exportHeaderName: "",
+            exportHeaderValue: "",
+            configuredMaxConnections: nil,
+            sharedConnectionAccount: "",
+            xtreamFallbackBaseUrls: []
         )
         let ch = ChannelEntity(
             channelId: "ch-cu-1",
@@ -361,7 +366,6 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             gameId: nil,
             decodedWidth: 1920,
             decodedHeight: 1080,
-            decodedFps: 24,
             decodedFpsFloat: 24.0,
             displayAspectRatio: 16.0 / 9.0,
             aspectMode: .fit,
@@ -370,7 +374,6 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             currentProgramTitle: "",
             currentProgramStartSec: 0,
             currentProgramEndSec: 0,
-            nextProgramTitle: "",
             videoDecoderOverride: nil,
             isJellyfinPlayback: true,
             isJellyfinTranscoding: false,
@@ -378,7 +381,6 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             isPlexPlayback: false,
             activePlexPlayMethod: "",
             activePlexRouteTier: "",
-            activePlexAudioDecision: "",
             activePlexVideoDecision: "",
             hasNextEpisode: false,
             nextEpisodeTitle: "",
@@ -527,57 +529,6 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         )
     }
 
-    func testAppleVodDownloadManagerPlexFilenamesMarkersAndSidecars() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dialbird_plex_dl_test_\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let mgr = AppleVodDownloadManager(customDirectoryURL: tmpDir)
-        XCTAssertEqual(
-            AppleVodDownloadManager.plexDownloadFileName(downloadId: "plex:rk100", mode: .original, containerExt: "mkv"),
-            "plex:rk100_original.mkv"
-        )
-        XCTAssertEqual(
-            AppleVodDownloadManager.plexDownloadFileName(
-                downloadId: "../evil",
-                mode: PlexDownloadMode.companion.fromString(raw: "TRANSCODED_1080P_8M"),
-                containerExt: "mkv"
-            ),
-            "__evil_transcoded_1080p_8m.mp4"
-        )
-
-        let markers = [
-            PlexMarker(id: 1, type: "intro", startTimeOffsetMs: 5_000, endTimeOffsetMs: 42_000, final: false),
-            PlexMarker(id: 2, type: "commercial", startTimeOffsetMs: 600_000, endTimeOffsetMs: 630_000, final: false),
-            PlexMarker(id: 3, type: "credits", startTimeOffsetMs: 2_400_000, endTimeOffsetMs: 2_520_000, final: true),
-        ]
-        let markerUrl = try mgr.savePlexMarkers(downloadId: "plex_dl_1", markers: markers)
-        XCTAssertTrue(markerUrl.path.hasPrefix(tmpDir.standardizedFileURL.path))
-        let loadedMarkers = mgr.loadPlexMarkers(downloadId: "plex_dl_1")
-        XCTAssertEqual(loadedMarkers.count, 3)
-        XCTAssertEqual(loadedMarkers[0].type, "intro")
-        XCTAssertEqual(loadedMarkers[2].final, true)
-
-        let sidecars = [
-            PlexExternalSubtitle(
-                streamId: 99,
-                language: "English",
-                languageCode: "eng",
-                displayTitle: "English (SRT)",
-                codec: "srt",
-                url: "https://plex.example.com/sub.srt",
-                isDefault: true,
-                isForced: false,
-                isHearingImpaired: false
-            )
-        ]
-        _ = try mgr.savePlexSubtitleSidecarsManifest(downloadId: "plex_dl_1", sidecars: sidecars)
-        let loadedSidecars = mgr.loadPlexSubtitleSidecarsManifest(downloadId: "plex_dl_1")
-        XCTAssertEqual(loadedSidecars.count, 1)
-        XCTAssertEqual(loadedSidecars[0].streamId, 99)
-        XCTAssertEqual(loadedSidecars[0].displayTitle, "English (SRT)")
-    }
-
     func testAppleStreamSecuritySchemeAllowlist() throws {
         let allowed = [
             "http://192.168.1.50:8080/live/stream.ts",
@@ -592,7 +543,6 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             "srt://relay.example.com:9000?mode=caller"
         ]
         for raw in allowed {
-            XCTAssertTrue(AppleStreamSecurity.isAllowedPlaybackURLString(raw), "Expected allowed scheme for \(raw)")
             let url = try XCTUnwrap(URL(string: raw))
             XCTAssertTrue(AppleStreamSecurity.isAllowedPlaybackURL(url), "Expected allowed URL for \(raw)")
         }
@@ -609,12 +559,17 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             "edl://http://example.com/a.ts",
             "mf://*.png",
             "fd://0",
-            "data:text/plain;base64,SGVsbG8=",
-            "https://example.com/stream.ts\r\nX-Injected: 1",
-            "https://example.com/stream.ts\nEvil: true"
+            "data:text/plain;base64,SGVsbG8="
         ]
         for raw in blocked {
-            XCTAssertFalse(AppleStreamSecurity.isAllowedPlaybackURLString(raw), "Expected blocked URL for \(raw)")
+            let isAllowed = URL(string: raw).map { AppleStreamSecurity.isAllowedPlaybackURL($0) } ?? false
+            XCTAssertFalse(isAllowed, "Expected blocked URL for \(raw)")
+        }
+
+        // Foundation may percent-encode line breaks; an accepted URL must never carry them raw.
+        for raw in ["https://example.com/stream.ts\r\nX-Injected: 1", "https://example.com/stream.ts\nEvil: true"] {
+            guard let url = URL(string: raw), AppleStreamSecurity.isAllowedPlaybackURL(url) else { continue }
+            XCTAssertFalse(url.absoluteString.unicodeScalars.contains { $0.value == 0x0D || $0.value == 0x0A }, raw)
         }
     }
 
@@ -672,14 +627,14 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertEqual(crossOriginUpstreamReq.value(forHTTPHeaderField: "User-Agent"), "Dialbird/3.5.4")
 
         // Exercise URLSessionTaskDelegate redirect handler directly.
-        let delegate = AppleOriginBoundRedirectDelegate()
+        let delegate = AppleOriginBoundRedirectDelegate(
+            defaultPolicy: AppleOriginBoundRedirectDelegate.RedirectPolicyContext(
+                initialOrigin: initialOrigin,
+                customAuthHeaderNames: customAuthSet
+            )
+        )
         let task = URLSession.shared.dataTask(with: sameOriginReq)
         defer { task.cancel() }
-        delegate.registerTaskPolicy(
-            taskIdentifier: task.taskIdentifier,
-            initialOrigin: initialOrigin,
-            customAuthHeaderNames: customAuthSet
-        )
 
         let redirectResponse = try XCTUnwrap(
             HTTPURLResponse(url: initialUrl, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: nil)
@@ -749,7 +704,6 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
     func testAppleMpvLifecycleCoordinatorSerializedTeardownAndDrain() throws {
         let coordinator = AppleMpvLifecycleCoordinator(labelSuffix: "test.\(UUID().uuidString)")
         let fakeHandle = try XCTUnwrap(OpaquePointer(bitPattern: 0x1001))
-        let fakeRenderCtx = try XCTUnwrap(OpaquePointer(bitPattern: 0x2002))
 
         let eventsLock = NSLock()
         var events: [String] = []
@@ -767,14 +721,9 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         let gen = coordinator.attach(
             resources: AppleMpvLifecycleCoordinator.AttachedResources(
                 handle: fakeHandle,
-                renderContext: fakeRenderCtx,
                 wakeupHandle: { _ in
                     record("wakeup")
                     allowEventLoopExit.signal()
-                },
-                freeRenderContext: { ctx in
-                    XCTAssertEqual(ctx, fakeRenderCtx)
-                    record("free_render_context")
                 },
                 destroyHandle: { handle in
                     XCTAssertEqual(handle, fakeHandle)
@@ -796,19 +745,19 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         }
         XCTAssertEqual(eventLoopStarted.wait(timeout: .now() + 2.0), .success)
 
-        // Hold an in-flight render/property callback open while teardown begins.
-        let renderFinished = expectation(description: "In-flight render callback completes before teardown")
+        // Hold an in-flight property/command access open while teardown begins.
+        let accessFinished = expectation(description: "In-flight handle access completes before teardown")
         DispatchQueue.global(qos: .userInitiated).async {
-            let ran = coordinator.withActiveRenderContext { ctx -> Bool in
-                XCTAssertEqual(ctx, fakeRenderCtx)
-                record("render_callback_start")
+            let ran = coordinator.withActiveHandle { handle -> Bool in
+                XCTAssertEqual(handle, fakeHandle)
+                record("access_start")
                 inFlightStarted.signal()
                 _ = releaseInFlight.wait(timeout: .now() + 2.0)
-                record("render_callback_end")
+                record("access_end")
                 return true
             }
             XCTAssertEqual(ran, true)
-            renderFinished.fulfill()
+            accessFinished.fulfill()
         }
         XCTAssertEqual(inFlightStarted.wait(timeout: .now() + 2.0), .success)
 
@@ -826,12 +775,10 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertNotEqual(coordinator.currentState, .active)
         let postTeardownAccess = coordinator.withActiveHandle { _ in 123 }
         XCTAssertNil(postTeardownAccess)
-        let postTeardownRender = coordinator.withActiveRenderContext { _ in 456 }
-        XCTAssertNil(postTeardownRender)
 
-        // Unblock the in-flight render callback; teardown must now drain event loop -> free_render_context -> terminate_destroy.
+        // Unblock the in-flight access; teardown must now drain it and the event loop before terminate_destroy.
         releaseInFlight.signal()
-        wait(for: [renderFinished, teardownCompleted], timeout: 3.0)
+        wait(for: [accessFinished, teardownCompleted], timeout: 3.0)
         XCTAssertEqual(coordinator.currentState, .idle)
 
         // Second teardown must be an idempotent no-op (never double-frees).
@@ -841,19 +788,16 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         let snapshot = events
         eventsLock.unlock()
 
-        let renderEndIdx = try XCTUnwrap(snapshot.firstIndex(of: "render_callback_end"))
+        let accessEndIdx = try XCTUnwrap(snapshot.firstIndex(of: "access_end"))
         let loopExitIdx = try XCTUnwrap(snapshot.firstIndex(of: "event_loop_exit"))
-        let freeCtxIdx = try XCTUnwrap(snapshot.firstIndex(of: "free_render_context"))
         let destroyIdx = try XCTUnwrap(snapshot.firstIndex(of: "terminate_destroy"))
 
-        XCTAssertLessThan(renderEndIdx, freeCtxIdx)
-        XCTAssertLessThan(loopExitIdx, freeCtxIdx)
-        XCTAssertLessThan(freeCtxIdx, destroyIdx)
-        XCTAssertEqual(snapshot.filter { $0 == "free_render_context" }.count, 1)
+        XCTAssertLessThan(accessEndIdx, destroyIdx)
+        XCTAssertLessThan(loopExitIdx, destroyIdx)
         XCTAssertEqual(snapshot.filter { $0 == "terminate_destroy" }.count, 1)
     }
 
-    func testWave7MpvCacheSubUseMarginsPerTitleOffsetAndTsFmp4Parity() throws {
+    func testWave7MpvCacheSubUseMarginsCaptionOffsetAndTsFmp4Parity() throws {
         let cfg = PlayerEngineConfig(
             liveBufferProfile: .large,
             audioOutputMode: .auto,
@@ -877,7 +821,6 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             plexSubtitlePolicy: .clientSideNeverBurn
         )
         let tsUrl = try XCTUnwrap(URL(string: "https://cdn.example.com/live/channel1.ts?format=fmp4"))
-        XCTAssertTrue(AppleMpvOptionBuilder.isTsOrFmp4Stream(url: tsUrl))
         XCTAssertEqual(
             ApplePlayerSlotHandle.resolveBackendName(forUrlString: tsUrl.absoluteString, preference: .auto, hasLibmpv: true),
             "libmpv"
@@ -900,11 +843,12 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         let engine = ApplePlaybackEngine()
         engine.setSubUseMargins(true)
         XCTAssertTrue(engine.subUseMargins)
-        engine.setPerTitleSubtitleOffsetMs(1500, titleScope: "movie:a")
-        XCTAssertEqual(engine.effectiveSubtitleOffsetMs(forTitleScope: "movie:a"), 1500)
-        engine.setPerTitleSubtitleOffsetMs(0, titleScope: "movie:b")
-        XCTAssertEqual(engine.effectiveSubtitleOffsetMs(forTitleScope: "movie:a"), 1500)
-        XCTAssertEqual(engine.effectiveSubtitleOffsetMs(forTitleScope: "movie:b"), 0)
+        engine.updateCaptionOffsetMs(offsetMs: 1500)
+        XCTAssertEqual(engine.captionOffsetMs, 1500)
+        engine.updateCaptionOffsetMs(offsetMs: 99_000)
+        XCTAssertEqual(engine.captionOffsetMs, 10_000)
+        engine.updateCaptionOffsetMs(offsetMs: 0)
+        XCTAssertEqual(engine.captionOffsetMs, 0)
     }
 
     func testWave7StreamFormatClassifierAndPremiumFormatBadges() {
@@ -1460,9 +1404,7 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         _ = coordinator.attach(
             resources: AppleMpvLifecycleCoordinator.AttachedResources(
                 handle: fakeHandle,
-                renderContext: nil,
                 wakeupHandle: { _ in },
-                freeRenderContext: nil,
                 destroyHandle: { _ in }
             ),
             openGeneration: 1
@@ -1565,7 +1507,8 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             xtreamUsername: "viewer", xtreamPassword: "xc-fixture", portalUrl: "", portalMac: "",
             portalUser: "", portalPassword: "", hdhomerunHost: "", dispatcharrUrl: "https://tv.invalid",
             dispatcharrProfile: "", dispatcharrApiUsername: "scheduler", dispatcharrApiPassword: "api-fixture",
-            dispatcharrApiToken: "token-fixture"
+            dispatcharrApiToken: "token-fixture", exportHeaderName: "", exportHeaderValue: "",
+            configuredMaxConnections: nil, sharedConnectionAccount: "", xtreamFallbackBaseUrls: []
         )
         var login = DispatcharrLogin(fixture)
         login.trim()
@@ -1616,7 +1559,7 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             portalUser: "", portalPassword: "", hdhomerunHost: "", dispatcharrUrl: "https://tv.invalid/profile",
             dispatcharrProfile: "", dispatcharrApiUsername: "scheduler", dispatcharrApiPassword: "api-fixture",
             dispatcharrApiToken: "jwt-old", exportHeaderName: "", exportHeaderValue: "",
-            configuredMaxConnections: nil, sharedConnectionAccount: ""
+            configuredMaxConnections: nil, sharedConnectionAccount: "", xtreamFallbackBaseUrls: []
         )
 
         var unchanged = DispatcharrLogin(existing)

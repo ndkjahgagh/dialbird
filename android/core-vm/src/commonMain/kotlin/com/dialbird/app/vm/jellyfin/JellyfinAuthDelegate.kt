@@ -75,7 +75,6 @@ internal class JellyfinAuthDelegate(
             cur.copy(
                 jellyfin = cur.jellyfin.copy(
                     quickConnectCode = "",
-                    quickConnectPolling = false,
                     authBusy = false,
                     authError = null,
                 ),
@@ -110,7 +109,6 @@ internal class JellyfinAuthDelegate(
                     authBusy = true,
                     authError = null,
                     quickConnectCode = "",
-                    quickConnectPolling = false,
                 ),
             )
         }
@@ -168,7 +166,6 @@ internal class JellyfinAuthDelegate(
                 cur.copy(
                     jellyfin = cur.jellyfin.copy(
                         quickConnectCode = qcState.code,
-                        quickConnectPolling = true,
                         authBusy = false,
                         authError = null,
                     ),
@@ -217,7 +214,6 @@ internal class JellyfinAuthDelegate(
                                 if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
                                 cur.copy(
                                     jellyfin = cur.jellyfin.copy(
-                                        quickConnectPolling = false,
                                         authError = ctx.scrubErrorMessage(err.message, VmStringKey.ERR_SOURCE_SAVE_FAILED),
                                     ),
                                 )
@@ -232,7 +228,6 @@ internal class JellyfinAuthDelegate(
                             if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
                             cur.copy(
                                 jellyfin = cur.jellyfin.copy(
-                                    quickConnectPolling = false,
                                     authError = ctx.scrubErrorMessage(err.message, VmStringKey.JELLYFIN_ERR_AUTH_FAILED),
                                 ),
                             )
@@ -247,7 +242,6 @@ internal class JellyfinAuthDelegate(
                 if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
                 cur.copy(
                     jellyfin = cur.jellyfin.copy(
-                        quickConnectPolling = false,
                         quickConnectCode = "",
                         authError = ctx.str(VmStringKey.JELLYFIN_ERR_QUICK_CONNECT_EXPIRED),
                     ),
@@ -274,7 +268,6 @@ internal class JellyfinAuthDelegate(
                 authBusy = true,
                 authError = null,
                 quickConnectCode = "",
-                quickConnectPolling = false,
             ))
         }
         jellyfinPasswordAuthJob = ctx.scope.launch {

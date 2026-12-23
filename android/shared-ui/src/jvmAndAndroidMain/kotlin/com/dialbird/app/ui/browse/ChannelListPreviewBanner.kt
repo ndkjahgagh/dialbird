@@ -102,20 +102,15 @@ private data class PreviewSlotProjection(
     val slotChannelId: String?,
     val status: SlotPlaybackStatus,
     val firstFrameRendered: Boolean,
-    val renderedChannelId: String?,
 )
 
 private fun extractPreviewSlotProjection(slots: Map<Int, PlayerSlotState>): PreviewSlotProjection {
     val slot0 = slots[0]
-    val renderedChannelId = slot0?.channelId?.takeIf {
-        it.isNotBlank() && slot0.status != SlotPlaybackStatus.ERROR && slot0.firstFrameRendered
-    }
     return PreviewSlotProjection(
         hasSlot = slot0 != null,
         slotChannelId = slot0?.channelId?.takeIf { it.isNotBlank() },
         status = slot0?.status ?: SlotPlaybackStatus.IDLE,
         firstFrameRendered = slot0?.firstFrameRendered == true,
-        renderedChannelId = renderedChannelId,
     )
 }
 
@@ -401,7 +396,6 @@ fun ChannelListPreviewSection(
         }
     }
     val previewHasSlot = state.guidePreviewChannelId != null && slotProjection.hasSlot
-    val previewRenderedChannelId = slotProjection.renderedChannelId
 
     val shouldShowBanner = pinPermanently || previewHasSlot || state.guidePreviewChannelId != null || failedPreviewChannelId != null
     if (!shouldShowBanner) return
@@ -457,9 +451,7 @@ fun ChannelListPreviewSection(
         isFavorite = bannerChannel.channelId in state.favoriteChannelIds,
         guidePreviewChannelId = state.guidePreviewChannelId,
         previewHasSlot = previewHasSlot,
-        previewRenderedChannelId = previewRenderedChannelId,
         visualState = visualState,
-        autoPreviewEnabled = state.autoPreviewInGuide,
         nowSecState = nowSecState,
         activeTimeZone = activeTimeZone,
         use24HourTime = state.use24HourTime,
@@ -493,9 +485,7 @@ private fun ChannelListPreviewBanner(
     isFavorite: Boolean,
     guidePreviewChannelId: String?,
     previewHasSlot: Boolean,
-    previewRenderedChannelId: String?,
     visualState: GuidePreviewVisualState = GuidePreviewVisualState.IDLE,
-    autoPreviewEnabled: Boolean,
     nowSecState: State<Long>,
     activeTimeZone: TimeZone,
     use24HourTime: Boolean,

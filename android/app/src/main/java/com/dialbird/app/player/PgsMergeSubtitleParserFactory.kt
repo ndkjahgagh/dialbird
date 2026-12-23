@@ -1,10 +1,5 @@
 package com.dialbird.app.player
 
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
-import android.graphics.Paint
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
@@ -14,7 +9,6 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.extractor.text.CuesWithTiming
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleParser
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Wraps a Media3 [SubtitleParser.Factory] (defaulting to [DefaultSubtitleParserFactory]) to:
@@ -23,8 +17,9 @@ import java.util.concurrent.ConcurrentHashMap
  *    crashes in Media3's `MergingCuesResolver`, preserving `Cue.bitmap` across overlapping cues,
  *    and enforcing bounded cue-count and total bitmap pixel budgets to prevent OOM spikes on
  *    low-RAM Android TV devices.
- * 2. Provide HDR/Dolby Vision SDR-white luminance dimming (`dimBitmapForHdr` / `dimBitmapCuesForHdr`)
- *    so white Blu-ray PGS, DVD VobSub, and DVB bitmap subtitles don't sear at 1000+ nits on HDR/DV TVs.
+ * 2. Define the brightness scale ([computeBrightnessScale]) that the subtitle overlays apply at draw time on
+ *    HDR/Dolby Vision so white Blu-ray PGS, DVD VobSub, and DVB bitmap subtitles don't sear at 1000+ nits.
+ *    The parsed bitmaps themselves are never modified.
  */
 @UnstableApi
 class PgsMergeSubtitleParserFactory(
@@ -101,19 +96,11 @@ class PgsMergeSubtitleParserFactory(
          */
         const val MAX_MERGED_PIXELS: Long = 4_194_304L
 
-        /** Equivalent ARGB_8888 byte budget for [MAX_MERGED_PIXELS] (16 MiB). */
-        const val MAX_MERGED_BITMAP_BYTES: Long = MAX_MERGED_PIXELS * 4L
-
-        private val colorFilterCache = ConcurrentHashMap<Int, ColorMatrixColorFilter>()
-
         private val BITMAP_SUBTITLE_MIME_TYPES = setOf(
             MimeTypes.APPLICATION_PGS,
             MimeTypes.APPLICATION_VOBSUB,
             MimeTypes.APPLICATION_DVBSUBS,
         )
-
-        fun isPgsFormat(format: Format): Boolean =
-            MimeTypes.APPLICATION_PGS.equals(format.sampleMimeType, ignoreCase = true)
 
         fun isBitmapSubtitleFormat(format: Format): Boolean {
             val mime = format.sampleMimeType ?: return false
@@ -220,108 +207,10 @@ class PgsMergeSubtitleParserFactory(
             }
         }
 
-        /**
-         * Merges all [activeSets] overlapping at [atTimeUs] while strictly preserving [Cue.bitmap],
-         * deduplicating identical bitmap/text cues, and enforcing [maxCues] / [maxBitmapPixels]
-         * memory budgets (evicting oldest bitmap cues first when exceeded).
-         */
-        fun mergeOverlappingCues(
-            activeSets: List<CuesWithTiming>,
-            atTimeUs: Long,
-            maxCues: Int = MAX_MERGED_CUES,
-            maxBitmapPixels: Long = MAX_MERGED_PIXELS,
-            pixelCounter: (Cue) -> Long = ::estimateCueBitmapPixels,
-        ): List<Cue> {
-            if (activeSets.isEmpty()) return emptyList()
-            val merged = ArrayList<Cue>()
-            val seen = HashSet<Cue>()
-            for (set in activeSets) {
-                val start = set.startTimeUs
-                if (start == C.TIME_UNSET || atTimeUs < start) continue
-                val end = set.endTimeUs
-                if (end != C.TIME_UNSET && atTimeUs >= end) continue
-                for (cue in set.cues) {
-                    if (cue.bitmap == null && cue.text.isNullOrEmpty()) continue
-                    if (seen.add(cue)) {
-                        merged.add(cue)
-                    }
-                }
-            }
-            return enforceCueMemoryBudget(
-                cues = merged,
-                maxCues = maxCues,
-                maxBitmapPixels = maxBitmapPixels,
-                pixelCounter = pixelCounter,
-            )
-        }
-
         fun clampBrightnessPercent(brightnessPercent: Int): Int =
             brightnessPercent.coerceIn(MIN_BRIGHTNESS_PERCENT, MAX_BRIGHTNESS_PERCENT)
 
         fun computeBrightnessScale(brightnessPercent: Int): Float =
             clampBrightnessPercent(brightnessPercent) / 100f
-
-        /**
-         * Scales RGB luminance of a PGS bitmap by `brightnessPercent.coerceIn(30, 100) / 100f`
-         * using a [ColorMatrixColorFilter] without clipping alpha, keeping SDR-white subtitles
-         * comfortable during HDR10 / HDR10+ / Dolby Vision / HLG playback.
-         */
-        fun dimBitmapForHdr(bitmap: Bitmap, brightnessPercent: Int): Bitmap {
-            val clamped = clampBrightnessPercent(brightnessPercent)
-            if (clamped >= MAX_BRIGHTNESS_PERCENT || bitmap.width <= 0 || bitmap.height <= 0) {
-                return bitmap
-            }
-            val filter = colorFilterCache.computeIfAbsent(clamped) {
-                val scale = computeBrightnessScale(clamped)
-                ColorMatrixColorFilter(
-                    ColorMatrix(
-                        floatArrayOf(
-                            scale, 0f, 0f, 0f, 0f,
-                            0f, scale, 0f, 0f, 0f,
-                            0f, 0f, scale, 0f, 0f,
-                            0f, 0f, 0f, 1f, 0f,
-                        ),
-                    ),
-                )
-            }
-            val out = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(out)
-            val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
-                colorFilter = filter
-            }
-            canvas.drawBitmap(bitmap, 0f, 0f, paint)
-            return out
-        }
-
-        /**
-         * Applies [dimBitmapForHdr] to bitmap cues (PGS/VobSub) whenever [hdrFormat] is non-SDR
-         * and [brightnessPercent] is below 100%. Text-only cues are returned unmodified.
-         */
-        fun dimBitmapCuesForHdr(
-            cues: List<Cue>,
-            hdrFormat: String,
-            brightnessPercent: Int,
-        ): List<Cue> {
-            if (cues.isEmpty() || hdrFormat.equals("SDR", ignoreCase = true)) return cues
-            val clamped = clampBrightnessPercent(brightnessPercent)
-            if (clamped >= MAX_BRIGHTNESS_PERCENT) return cues
-            var modified = false
-            val out = ArrayList<Cue>(cues.size)
-            for (cue in cues) {
-                val bmp = cue.bitmap
-                if (bmp != null) {
-                    val dimmed = runCatching { dimBitmapForHdr(bmp, clamped) }.getOrDefault(bmp)
-                    if (dimmed !== bmp) {
-                        modified = true
-                        out.add(cue.buildUpon().setBitmap(dimmed).build())
-                    } else {
-                        out.add(cue)
-                    }
-                } else {
-                    out.add(cue)
-                }
-            }
-            return if (modified) out else cues
-        }
     }
 }

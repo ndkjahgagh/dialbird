@@ -72,25 +72,12 @@ object ReminderScheduler {
     internal const val UNIQUE_RESCHEDULE_WORK_NAME = "dialbird_reminder_reschedule"
     internal const val PREFS_NAME = "dialbird_prefs"
     internal const val PREF_REMINDER_OWNER_PREFIX = "reminder_owner_profile_"
-    internal const val PREF_EXACT_ALARM_DEGRADED = "reminder_exact_alarm_degraded"
     private const val MAX_LATE_WINDOW_SEC = 3600L
 
     fun canScheduleExactAlarms(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
         val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return false
         return alarmManager.canScheduleExactAlarms()
-    }
-
-    /**
-     * Returns true on Android 12+ (especially Android 14+ where SCHEDULE_EXACT_ALARM defaults to
-     * denied) when at least one reminder degraded to an inexact alarm and exact alarms remain
-     * unavailable, allowing settings UI to offer an optional system settings prompt.
-     */
-    fun needsExactAlarmPermissionPrompt(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
-        if (canScheduleExactAlarms(context)) return false
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getBoolean(PREF_EXACT_ALARM_DEGRADED, false)
     }
 
     internal fun recordReminderOwnerProfile(context: Context, reminderId: String, profileId: String) {
@@ -121,15 +108,6 @@ object ReminderScheduler {
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit { remove(PREF_REMINDER_OWNER_PREFIX + reminderId) }
-        }
-    }
-
-    private fun recordExactAlarmDegraded(context: Context, degraded: Boolean) {
-        runCatching {
-            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            if (prefs.getBoolean(PREF_EXACT_ALARM_DEGRADED, false) != degraded) {
-                prefs.edit { putBoolean(PREF_EXACT_ALARM_DEGRADED, degraded) }
-            }
         }
     }
 
@@ -172,7 +150,6 @@ object ReminderScheduler {
                     effectiveTriggerMs,
                     pendingIntent,
                 )
-                recordExactAlarmDegraded(context, false)
                 true
             } else {
                 alarmManager.setAndAllowWhileIdle(
@@ -180,7 +157,6 @@ object ReminderScheduler {
                     effectiveTriggerMs,
                     pendingIntent,
                 )
-                recordExactAlarmDegraded(context, true)
                 false
             }
         } catch (_: SecurityException) {
@@ -191,7 +167,6 @@ object ReminderScheduler {
                     pendingIntent,
                 )
             }
-            recordExactAlarmDegraded(context, true)
             false
         }
     }
@@ -226,9 +201,6 @@ object ReminderScheduler {
         runSuspendCatching { dao.pruneExpired(nowSec - MAX_LATE_WINDOW_SEC) }
         val upcoming = dao.getPending()
         val activeIds = upcoming.mapTo(HashSet()) { it.reminderId }
-        if (canScheduleExactAlarms(appContext)) {
-            recordExactAlarmDegraded(appContext, false)
-        }
         runCatching {
             val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val staleKeys = prefs.all.keys.filter { key ->

@@ -10,11 +10,8 @@ import okio.HashingSink
 import okio.blackholeSink
 import okio.use
 
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-expect open class DispatcharrIngestBase()
-
 /** Pure Dispatcharr playlist ingest helpers (no Android, no network). */
-object DispatcharrIngest : DispatcharrIngestBase() {
+object DispatcharrIngest {
     data class Stats(
         val parsedCount: Int,
         val skippedForeignOrigin: Int,

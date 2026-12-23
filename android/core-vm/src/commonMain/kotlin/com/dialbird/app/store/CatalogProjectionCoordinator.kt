@@ -243,31 +243,6 @@ internal class CatalogProjectionCoordinator(
         rawChannelsByTvgIdLower = byTvg
     }
 
-    /** Fail-closed, read-only Jaccard backup suggestions (excludes Dispatcharr and restricted channels). */
-    fun suggestBackupChannels(
-        channelId: String,
-        limit: Int = 5,
-    ): List<com.dialbird.app.data.mapping.BackupSuggestionEngine.BackupSuggestion> {
-        val st = store.uiStateHolder.value
-        if (st.isProfileSelectionRequired) return emptyList()
-        val target = rawEnabledChannelsById[channelId] ?: return emptyList()
-        if (!store.parentalSession.allowsChannelWithPrefs(target, st.parent, st.channelPrefs, st.activeProfile)) {
-            return emptyList()
-        }
-        val sourceTypeById = st.sources.associate { it.id to it.sourceType }
-        val candidates = st.visibleChannels.filter {
-            it.channelId != channelId &&
-                store.parentalSession.allowsChannelWithPrefs(it, st.parent, st.channelPrefs, st.activeProfile)
-        }
-        return com.dialbird.app.data.mapping.BackupSuggestionEngine.suggestBackups(
-            target = target,
-            candidates = candidates,
-            sourceTypeById = sourceTypeById,
-            minScore = 0.5,
-            limit = limit,
-        )
-    }
-
     fun visibleIndexFor(state: MainUiState): Map<String, Int> {
         val prevKey = cachedVisibleNavKey
         if (prevKey != null && prevKey.first === state.visibleChannels && prevKey.second === state.favoriteChannelIds) {

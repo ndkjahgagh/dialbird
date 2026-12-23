@@ -60,7 +60,6 @@ data class GuideHealthSummary(
     val hasPlaylistSyncError: Boolean = false,
     val shouldShowBanner: Boolean = false,
     val horizonFrozen: Boolean = false,
-    val frozenSourceNames: List<String> = emptyList(),
 )
 
 /**
@@ -283,7 +282,6 @@ object GuideHealthPolicy {
                 affectedSourceNames = frozenNames,
                 shouldShowBanner = true,
                 horizonFrozen = true,
-                frozenSourceNames = frozenNames,
             )
         }
 

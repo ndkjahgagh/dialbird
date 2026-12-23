@@ -28,24 +28,12 @@ import okio.use
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-expect open class XtreamClientBase()
-
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-expect open class XtreamClientCompanionBase()
-
 data class XtreamAccountInfo(
     val active: Boolean = true,
     val maxConnections: Int = 1,
     val expiryEpochSec: Long? = null,
     val serverTimezone: String = "",
     val allowedOutputFormats: List<String> = emptyList(),
-)
-
-data class XtreamFetchResult(
-    val accountInfo: XtreamAccountInfo,
-    val liveCandidates: List<MappedChannelCandidate>,
-    val sportsReplays: List<SportsReplayEntity>,
 )
 
 data class XtreamStreamingStats(
@@ -60,7 +48,7 @@ internal class UnsupportedLiveCategory : IOException("Xtream live category unava
 
 class XtreamClient(
     internal val httpClient: IptvHttpClient,
-) : XtreamClientBase() {
+) {
     /** Account metadata only. Uses the same endpoint, encoding and network policy as catalog sync. */
     suspend fun checkAccount(secrets: SourceSecrets, userAgent: String): XtreamAccountInfo {
         val base = StreamUrlResolver.resolveXtreamApiUrlAtDnsIndex(secrets, 0)
@@ -83,48 +71,6 @@ class XtreamClient(
             userAgent = userAgent,
             allowPrivateLan = allowLan,
         ).use { parseAccountInfo(it.source) }
-
-    suspend fun fetchXtreamSourceAsync(
-        sourceId: String,
-        secrets: SourceSecrets,
-        userAgent: String,
-        includeSportsReplayVod: Boolean,
-        useBackupDns: Boolean = false,
-    ): XtreamFetchResult {
-        val candidates = ArrayList<MappedChannelCandidate>(512)
-        val stats = fetchXtreamSourceStreamingAsync(
-            sourceId = sourceId,
-            secrets = secrets,
-            userAgent = userAgent,
-            includeSportsReplayVod = includeSportsReplayVod,
-            useBackupDns = useBackupDns,
-        ) { cand -> candidates.add(cand) }
-        return XtreamFetchResult(
-            accountInfo = stats.accountInfo,
-            liveCandidates = candidates,
-            sportsReplays = stats.sportsReplays,
-        )
-    }
-
-    suspend fun fetchXtreamSourceStreamingAsync(
-        sourceId: String,
-        secrets: SourceSecrets,
-        userAgent: String,
-        includeSportsReplayVod: Boolean,
-        useBackupDns: Boolean = false,
-        maxEntries: Int = M3uStreamParser.DEFAULT_MAX_ENTRIES,
-        onAuthenticated: suspend (XtreamAccountInfo) -> Unit = {},
-        onLiveCandidate: suspend (MappedChannelCandidate) -> Unit,
-    ): XtreamStreamingStats = fetchXtreamSourceStreamingAtDnsIndexAsync(
-        sourceId = sourceId,
-        secrets = secrets,
-        userAgent = userAgent,
-        includeSportsReplayVod = includeSportsReplayVod,
-        backupDnsIndex = if (useBackupDns) 1 else 0,
-        maxEntries = maxEntries,
-        onAuthenticated = onAuthenticated,
-        onLiveCandidate = onLiveCandidate,
-    )
 
     private suspend fun readLiveIndex(
         apiBase: String,
@@ -340,19 +286,6 @@ class XtreamClient(
     }
 
     /** Strictly on-demand VOD category listing — NEVER called during Live TV / EPG sync. */
-    suspend fun fetchVodCategoriesAsync(
-        secrets: SourceSecrets,
-        userAgent: String,
-        kind: VodKind,
-        useBackupDns: Boolean = false,
-    ): List<VodCategory> = fetchVodCategoriesAtDnsIndexAsync(
-        secrets = secrets,
-        userAgent = userAgent,
-        kind = kind,
-        backupDnsIndex = if (useBackupDns) 1 else 0,
-    )
-
-    /** Strictly on-demand VOD category listing — NEVER called during Live TV / EPG sync. */
     suspend fun fetchVodCategoriesAtDnsIndexAsync(
         secrets: SourceSecrets,
         userAgent: String,
@@ -373,27 +306,6 @@ class XtreamClient(
             parseCategoriesMap(resp.source).map { (id, name) -> VodCategory(id = id, name = name, kind = kind) }
         }
     }
-
-    /** Strictly on-demand per-category VOD / Series listing — NEVER called during Live TV / EPG sync. */
-    suspend fun fetchVodItemsByCategoryAsync(
-        sourceId: String,
-        secrets: SourceSecrets,
-        userAgent: String,
-        kind: VodKind,
-        categoryId: String,
-        categoryName: String,
-        maxItems: Int = DEFAULT_MAX_VOD_PER_CATEGORY,
-        useBackupDns: Boolean = false,
-    ): VodCategoryPageResult = fetchVodItemsByCategoryAtDnsIndexAsync(
-        sourceId = sourceId,
-        secrets = secrets,
-        userAgent = userAgent,
-        kind = kind,
-        categoryId = categoryId,
-        categoryName = categoryName,
-        maxItems = maxItems,
-        backupDnsIndex = if (useBackupDns) 1 else 0,
-    )
 
     /** Strictly on-demand per-category VOD / Series listing — NEVER called during Live TV / EPG sync. */
     suspend fun fetchVodItemsByCategoryAtDnsIndexAsync(
@@ -429,19 +341,6 @@ class XtreamClient(
     }
 
     /** Strictly on-demand movie metadata fetch. */
-    suspend fun fetchMovieInfoAsync(
-        item: VodCatalogItem,
-        secrets: SourceSecrets,
-        userAgent: String,
-        useBackupDns: Boolean = false,
-    ): VodDetailInfo = fetchMovieInfoAtDnsIndexAsync(
-        item = item,
-        secrets = secrets,
-        userAgent = userAgent,
-        backupDnsIndex = if (useBackupDns) 1 else 0,
-    )
-
-    /** Strictly on-demand movie metadata fetch. */
     suspend fun fetchMovieInfoAtDnsIndexAsync(
         item: VodCatalogItem,
         secrets: SourceSecrets,
@@ -465,19 +364,6 @@ class XtreamClient(
     }
 
     /** Strictly on-demand series seasons & episodes fetch. */
-    suspend fun fetchSeriesInfoAsync(
-        item: VodCatalogItem,
-        secrets: SourceSecrets,
-        userAgent: String,
-        useBackupDns: Boolean = false,
-    ): VodDetailInfo = fetchSeriesInfoAtDnsIndexAsync(
-        item = item,
-        secrets = secrets,
-        userAgent = userAgent,
-        backupDnsIndex = if (useBackupDns) 1 else 0,
-    )
-
-    /** Strictly on-demand series seasons & episodes fetch. */
     suspend fun fetchSeriesInfoAtDnsIndexAsync(
         item: VodCatalogItem,
         secrets: SourceSecrets,
@@ -499,25 +385,6 @@ class XtreamClient(
             parseSeriesInfo(resp.source, item, lanOrigin = lanPin)
         }
     }
-
-    /** Lazy single-channel short EPG fallback when bulk XMLTV has no programs for an Xtream stream. */
-    suspend fun fetchShortEpgAsync(
-        sourceId: String,
-        secrets: SourceSecrets,
-        streamId: String,
-        userAgent: String,
-        limit: Int = 8,
-        useBackupDns: Boolean = false,
-        serverTimezone: String = "",
-    ): List<EpgProgramEntity> = fetchShortEpgAtDnsIndexAsync(
-        sourceId = sourceId,
-        secrets = secrets,
-        streamId = streamId,
-        userAgent = userAgent,
-        limit = limit,
-        backupDnsIndex = if (useBackupDns) 1 else 0,
-        serverTimezone = serverTimezone,
-    )
 
     /** Lazy single-channel short EPG fallback when bulk XMLTV has no programs for an Xtream stream. */
     suspend fun fetchShortEpgAtDnsIndexAsync(
@@ -584,7 +451,7 @@ class XtreamClient(
         return emptyList()
     }
 
-    companion object : XtreamClientCompanionBase() {
+    companion object {
         const val DEFAULT_MAX_VOD_PER_CATEGORY = 2_500
         private const val MAX_JSON_SMALL_BYTES = 16L * 1024L * 1024L
         private const val MAX_JSON_STREAM_BYTES = 128L * 1024L * 1024L
@@ -1107,17 +974,6 @@ class XtreamClient(
         ): Pair<Int, Int> = parseLiveItemsCore(source, categoriesById, maxEntries, liveExtension, lanOrigin, expectedCategory, orderOffset) { cand, isRadio ->
             onItem(cand, isRadio)
         }
-
-        suspend fun parseLiveStreamsStreamingAsync(
-            source: BufferedSource,
-            categoriesById: Map<String, String>,
-            maxEntries: Int = M3uStreamParser.DEFAULT_MAX_ENTRIES,
-            liveExtension: String = "ts",
-            lanOrigin: LanArtworkOriginPolicy.Pin? = null,
-            onCandidate: suspend (MappedChannelCandidate) -> Unit,
-        ): Int = parseLiveItemsCore(source, categoriesById, maxEntries, liveExtension, lanOrigin) { cand, _ ->
-            onCandidate(cand)
-        }.first
 
         fun parseLiveStreamsStreaming(
             source: BufferedSource,

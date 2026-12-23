@@ -8,6 +8,7 @@ import com.dialbird.app.player.DrmPlaybackConfig
 import com.dialbird.app.player.DrmScheme
 import com.dialbird.app.player.DualEngineRoutingPolicy
 import com.dialbird.app.player.IptvPlayerPool
+import com.dialbird.app.player.MpvOptionsBuilder
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.player.PlaybackErrorCode
@@ -103,14 +104,14 @@ class V330AndroidFeaturesTest {
             url = "https://stream.example.com/live/ch1.ts",
             userAgent = "Dialbird/3.4",
         )
-        val defaultOpts = AndroidMpvPlaybackEngine.buildMpvOptions(req, SlotPlaybackConfig(channelId = "ch1"))
+        val defaultOpts = MpvOptionsBuilder.buildRuntimeMpvOptions(req, SlotPlaybackConfig(channelId = "ch1"))
         assertEquals("gpu", defaultOpts["vo"])
         assertEquals("mediacodec-copy", defaultOpts["hwdec"])
         assertEquals("0", defaultOpts["osd-level"])
         assertEquals("none", defaultOpts["sub-font-provider"])
         assertEquals("yes", defaultOpts["audio-fallback-to-null"])
 
-        val swOpts = AndroidMpvPlaybackEngine.buildMpvOptions(
+        val swOpts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             req,
             SlotPlaybackConfig(channelId = "ch1", videoDecoderOverride = VideoDecoderMode.SOFTWARE),
         )

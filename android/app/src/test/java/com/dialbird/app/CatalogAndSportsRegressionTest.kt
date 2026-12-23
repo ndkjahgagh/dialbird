@@ -32,7 +32,7 @@ class CatalogAndSportsRegressionTest {
             classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
             enabled = true,
         )
-        val channels = SmartChannelMapper.buildChannelEntitiesForSource(
+        val channels = mapCatalog(
             source = src,
             candidates = listOf(
                 MappedChannelCandidate(
@@ -91,7 +91,7 @@ class CatalogAndSportsRegressionTest {
         )
         val matcher = SportsChannelMatcher(listOf(heatConfig), emptyMap(), FeedHealthStore())
         assertEquals(channels, matcher.prefilterCandidateChannelsForGame(heatGame, idx))
-        val matched = matcher.attachFeedsToGame(heatGame, idx, nowSec * 1000L)
+        val matched = matcher.matchFeeds(heatGame, idx, nowSec * 1000L)
         assertTrue(matched.feeds.none { it.carriageConfidence in setOf("confirmed_xmltv", "live_event") })
         val heatEpg = listOf(epg.single().copy(
             title = heatGame.title, normBlob = SmartChannelMapper.normalizeSearchBlob(heatGame.title),
@@ -101,7 +101,7 @@ class CatalogAndSportsRegressionTest {
             epgBySourceAndTvgIdLower = mapOf((src.id to "marlins.us") to heatEpg),
             epgByTvgIdLower = mapOf("marlins.us" to heatEpg), replays = emptyList(),
         )
-        assertTrue(matcher.attachFeedsToGame(heatGame, control, nowSec * 1000L)
+        assertTrue(matcher.matchFeeds(heatGame, control, nowSec * 1000L)
             .feeds.any { it.carriageConfidence == "confirmed_xmltv" })
     }
 
@@ -114,7 +114,7 @@ class CatalogAndSportsRegressionTest {
             classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
             enabled = true,
         )
-        val entities = SmartChannelMapper.buildChannelEntitiesForSource(
+        val entities = mapCatalog(
             source = src,
             candidates = listOf(
                 MappedChannelCandidate("https://iptv.example.com/1", "nbcs.us", "NBC Sports", "NBC Sports Bay Area HD", "US| NBC SPORTS", 1, ""),
@@ -176,7 +176,7 @@ class CatalogAndSportsRegressionTest {
             com.dialbird.app.data.config.SourceSecrets(),
         )
         val stats = com.dialbird.app.data.ingest.M3uStreamParser.parseStreaming(
-            rawStream = m3u.byteInputStream(),
+            text = m3u,
             redactionCtx = ctx,
             includeSportsReplayVod = true,
             onCandidate = { liveCands.add(it) },
@@ -235,7 +235,7 @@ class CatalogAndSportsRegressionTest {
             replays = listOf(stale2024Replay),
         )
         val matched = SportsChannelMatcher(emptyList(), emptyMap(), FeedHealthStore())
-            .attachFeedsToGame(game2026, idx, game2026.startTs * 1000L)
+            .matchFeeds(game2026, idx, game2026.startTs * 1000L)
         assertEquals(null, matched.matchedReplay)
     }
 }

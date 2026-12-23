@@ -459,9 +459,6 @@ class VodMetadataEnricher(
             return cast to directors
         }
 
-        fun parseCredits(rawJson: String): Pair<List<String>, List<String>> =
-            parseCreditsOrNull(rawJson) ?: (emptyList<String>() to emptyList())
-
         private fun parseGenreIds(array: JsonArray?): List<String> =
             array?.mapNotNull { (it as? JsonPrimitive)?.intOrNull?.let(TMDB_GENRE_NAMES::get) }
                 ?.distinct()

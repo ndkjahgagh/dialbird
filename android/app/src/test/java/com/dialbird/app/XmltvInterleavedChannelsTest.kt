@@ -6,12 +6,12 @@ import com.dialbird.app.data.ingest.XmltvChannelAliasIndex
 import com.dialbird.app.data.ingest.XmltvParseStats
 import com.dialbird.app.data.ingest.XmltvStreamParser
 import com.dialbird.app.data.mapping.SmartChannelMapper
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.ByteArrayInputStream
 
 /**
  * XMLTV generators that interleave `<channel>` and `<programme>` blocks, or declare channels
@@ -34,7 +34,7 @@ class XmltvInterleavedChannelsTest {
         val xml = """<?xml version="1.0" encoding="UTF-8"?><tv>$body</tv>"""
         val out = mutableListOf<EpgProgramEntity>()
         val stats = XmltvStreamParser.parseAndStreamBatches(
-            rawStream = ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)),
+            source = Buffer().write(xml.toByteArray(Charsets.UTF_8)),
             sourceId = "src",
             activeTvgIdsLower = active,
             windowStartEpochSec = 0L,

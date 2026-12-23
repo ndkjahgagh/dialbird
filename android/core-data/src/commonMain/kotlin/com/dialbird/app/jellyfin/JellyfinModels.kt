@@ -205,8 +205,3 @@ enum class JellyfinNetworkRoute {
     REMOTE_WAN,
     AUTO,
 }
-
-data class JellyfinBitrateSplit(
-    val localMaxBitrateMbps: Int? = null,
-    val remoteMaxBitrateMbps: Int? = null,
-)

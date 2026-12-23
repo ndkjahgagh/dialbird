@@ -208,8 +208,8 @@ class Dialbird232PoliciesTest {
         val allPalettes = listOf(
             CinemaGlassLightPalette,
             CinemaGlassDarkPalette,
-            resolveDialbirdPalette(AppThemeMode.LIGHT, false, epochAt(12, 0, TimeZone.getTimeZone("UTC")), TimeZone.getTimeZone("UTC"), isTv = true),
-            resolveDialbirdPalette(AppThemeMode.DARK_OLED, true, epochAt(12, 0, TimeZone.getTimeZone("UTC")), TimeZone.getTimeZone("UTC"), isTv = true),
+            resolveDialbirdPalette(AppThemeMode.LIGHT, false, epochAt(12, 0, TimeZone.getTimeZone("UTC")), TimeZone.getTimeZone("UTC")),
+            resolveDialbirdPalette(AppThemeMode.DARK_OLED, true, epochAt(12, 0, TimeZone.getTimeZone("UTC")), TimeZone.getTimeZone("UTC")),
         )
         for (palette in allPalettes) {
             assertTrue("Primary text contrast", contrastRatio(palette.textPrimary, palette.card) >= 7.0f)
@@ -333,6 +333,10 @@ class Dialbird232PoliciesTest {
             nowMs = 1_000L,
         )
         assertEquals(com.dialbird.app.player.PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE, disp)
-        assertEquals(0, cb.recentHopCount(1_000L))
+        // A recorded hop would push this first single-player failover to the 1_500 ms step.
+        assertEquals(
+            com.dialbird.app.player.PlaybackEventDisposition.FAILOVER_NEXT_FEED_WITH_BACKOFF to 500L,
+            cb.classifyPlaybackEndingOrError(streamUrl = "https://example.com/live/2.ts", nowMs = 1_000L),
+        )
     }
 }

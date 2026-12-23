@@ -423,7 +423,7 @@
     <string name="source_dispatcharr_err_not_dispatcharr">此地址看起来不是 Dispatcharr 服务器。</string>
     <string name="err_sync_dispatcharr_url_invalid">Dispatcharr 服务器地址缺失或无效。请编辑该来源。</string>
     <string name="err_sync_dispatcharr_auth">Dispatcharr 拒绝访问。请检查 XC 用户名和密码或其网络访问设置。</string>
-    <string name="err_sync_dispatcharr_profile">未找到该 Dispatcharr 频道配置文件。请检查其名称。</string>
+    <string name="err_sync_dispatcharr_profile">未找到该 Dispatcharr 频道配置。请检查其名称。</string>
     <string name="err_backup_unsafe_dispatcharr_url">备份包含无效的 Dispatcharr 服务器地址。</string>
     <string name="source_dispatcharr_dvr_err_auth">服务器 DVR 身份验证失败。</string>
     <string name="source_dispatcharr_dvr_err_unreachable">无法连接到 Dispatcharr DVR API。</string>
@@ -454,12 +454,12 @@
     <string name="err_module_disabled">%1$s 模块已禁用</string>
     <string name="err_offline_dir_unavailable">离线下载目录不可用</string>
     <string name="err_offline_download_not_ready">离线下载尚未就绪</string>
-    <string name="err_offline_download_unavailable_profile">此配置文件无法使用该离线下载</string>
+    <string name="err_offline_download_unavailable_profile">此用户资料无法使用该离线下载</string>
     <string name="err_vod_downloads_parental">家长控制限制点播下载</string>
     <string name="err_vod_playback_parental">家长控制限制点播播放</string>
-    <string name="profile_err_incorrect_pin">配置文件 PIN 码不正确</string>
+    <string name="profile_err_incorrect_pin">用户资料 PIN 码不正确</string>
     <string name="profile_err_kids_exit_pin">退出儿童模式需要家长或管理员 PIN 码</string>
-    <string name="profile_err_unlock_manage">请先解锁儿童模式或家长控制以管理配置文件</string>
+    <string name="profile_err_unlock_manage">请先解锁儿童模式或家长控制以管理用户资料</string>
     <string name="vod_download_completed">已下载 %1$s</string>
     <string name="vod_download_failed">下载失败</string>
     <string name="plex_download_unlock">请解锁 Plex Home 后再下载</string>
@@ -471,8 +471,8 @@
     <string name="user_sync_reachable">可以连接同步服务器</string>
     <string name="user_sync_unreachable">无法连接同步服务器</string>
     <string name="user_sync_counts">已同步个人资料：%1$d。已同步收藏：%2$d。</string>
-    <string name="tmdb_key_saved">已保存 TMDB API 密钥</string>
-    <string name="tmdb_key_cleared">已清除 TMDB API 密钥</string>
+    <string name="tmdb_key_saved">已保存 TMDB 令牌</string>
+    <string name="tmdb_key_cleared">已清除 TMDB 令牌</string>
     <string name="sports_box_score_failed">技术统计加载失败</string>
     <string name="user_sync_smb_path_required">需要 SMB 同步路径</string>
     <string name="player_manual_archive_title">回看 · %1$s</string>
@@ -488,7 +488,7 @@
     <string name="err_playback_seek_unsupported">无法开始播放 — 服务器可能不支持此视频的跳转。请尝试重试或下载以离线播放。</string>
     <string name="recordings_outcome_partial">录制不完整</string>
     <string name="recordings_outcome_failed">录制失败</string>
-    <string name="recordings_detail_stopped_by_user">用户已停止。</string>
+    <string name="recordings_detail_stopped_by_user">已由用户停止。</string>
     <string name="vod_download_wifi">请连接 Wi-Fi 以下载。</string>
     <string name="vod_download_quota">离线存储已达上限。</string>
     <string name="vod_download_storage">可用空间不足，无法下载。</string>

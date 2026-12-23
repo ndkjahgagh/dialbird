@@ -462,7 +462,7 @@ class SelectivePlaylistSyncTest {
             else "[${row("2", 2)}]"
         }
         assertFailsWith<IOException> {
-            XtreamClient(provider.http).fetchXtreamSourceStreamingAsync(source.id, credentials, "", false) {
+            XtreamClient(provider.http).fetchXtreamSourceStreamingAtDnsIndexAsync(source.id, credentials, "", false) {
                 throw IOException("staging failed")
             }
         }
@@ -514,7 +514,7 @@ class SelectivePlaylistSyncTest {
         fun radio(id: Int) = """[{"stream_id":$id,"name":"Radio $id","category_id":"1","stream_type":"radio"}]"""
         val provider = Provider(names) { calls++; radio(1) }
         val imported = mutableListOf<String>()
-        val stats = XtreamClient(provider.http).fetchXtreamSourceStreamingAsync(source.id, credentials, "", false) {
+        val stats = XtreamClient(provider.http).fetchXtreamSourceStreamingAtDnsIndexAsync(source.id, credentials, "", false) {
             imported.add(it.title)
         }
         assertEquals(2, calls)

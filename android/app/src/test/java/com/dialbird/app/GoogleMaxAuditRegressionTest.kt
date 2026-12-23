@@ -38,6 +38,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Dns
 import okhttp3.Request
+import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -45,7 +46,6 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
-import java.io.ByteArrayInputStream
 import java.net.InetAddress
 import java.net.UnknownHostException
 import java.time.ZoneId
@@ -123,7 +123,7 @@ class GoogleMaxAuditRegressionTest {
             https://cdn.example.com/live/news.m3u8
         """.trimIndent()
         val parsed = M3uStreamParser.parse(
-            rawStream = ByteArrayInputStream(m3u.toByteArray()),
+            source = Buffer().write(m3u.toByteArray()),
             redactionCtx = UrlRedactionContext("src_pub"),
             allowPrivateLan = false,
         )

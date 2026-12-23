@@ -145,7 +145,7 @@ class WindowsPreferencesStore internal constructor(
     private var lastSeenInProcessGen: Long = -1L
 
     init {
-        reloadFromDisk(notifyOnChange = false)
+        synchronized(inProcessLock) { loadCurrentEntriesLocked() }
     }
 
     /**
@@ -373,8 +373,6 @@ class WindowsPreferencesStore internal constructor(
         listeners.remove(listener)
     }
 
-    fun reloadIfChanged(): Set<String> = reloadFromDisk(notifyOnChange = true)
-
     private fun currentFileStamp(): Pair<Long, Long> = try {
         val attrs = Files.readAttributes(prefsPath, BasicFileAttributes::class.java)
         attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS) to attrs.size()
@@ -393,24 +391,6 @@ class WindowsPreferencesStore internal constructor(
             lastSeenInProcessGen = inProcessGenerationFor(prefsPath).get()
             lastStatMonoNs = System.nanoTime()
         }
-    }
-
-    private fun reloadFromDisk(notifyOnChange: Boolean): Set<String> {
-        val changedKeys = synchronized(inProcessLock) {
-            val gen = inProcessGenerationFor(prefsPath).get()
-            val stamp = currentFileStamp()
-            lastStatMonoNs = System.nanoTime()
-            if (stamp == lastLoadedStamp && gen == lastSeenInProcessGen && (entries.isNotEmpty() || stamp.first < 0L)) {
-                return emptySet()
-            }
-            val previous = entries
-            loadCurrentEntriesLocked()
-            (previous.keys + entries.keys).filter { k -> previous[k] != entries[k] }.toSet()
-        }
-        if (notifyOnChange && changedKeys.isNotEmpty()) {
-            listeners.forEach { listener -> runCatching { listener(changedKeys) } }
-        }
-        return changedKeys
     }
 
     private fun refreshBeforeReadLocked() {

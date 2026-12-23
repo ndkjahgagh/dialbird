@@ -203,22 +203,5 @@ class GuideSummaryCache(private val channels: List<ChannelEntity>) {
             }
             return out
         }
-
-        fun resolveWinningSourceByChannelFromPrograms(
-            channels: List<ChannelEntity>,
-            programs: List<EpgProgramEntity>,
-            channelPrefs: Map<String, ChannelPrefEntity>,
-            sourcesById: Map<String, PlaylistSourceEntity>,
-        ): Map<String, String> {
-            if (channels.isEmpty() || programs.isEmpty()) return emptyMap()
-            val seen = HashSet<Pair<String, String>>()
-            val pairs = ArrayList<com.dialbird.app.data.db.TvgSourcePair>()
-            for (p in programs) {
-                if (seen.add(p.tvgIdLower to p.sourceId)) {
-                    pairs.add(com.dialbird.app.data.db.TvgSourcePair(p.tvgIdLower, p.sourceId))
-                }
-            }
-            return resolveWinningSourceByChannel(channels, pairs, channelPrefs, sourcesById)
-        }
     }
 }

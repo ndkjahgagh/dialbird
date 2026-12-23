@@ -89,10 +89,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     smbLoopbackRevokerOverride: ((String?) -> Unit)? = null,
 ) : PlaybackEngine {
 
-    enum class AudioPassthroughStage(val statsLabel: String) {
-        IEC_CARRIER_8CH_192K("IEC61937"),
-        RAW_DIRECT_FORMAT("Raw Bitstream"),
-        LPCM_7_1_FALLBACK("FFmpeg 7.1 LPCM"),
+    enum class AudioPassthroughStage {
+        IEC_CARRIER_8CH_192K,
+        RAW_DIRECT_FORMAT,
+        LPCM_7_1_FALLBACK,
         ;
 
         fun nextFallback(): AudioPassthroughStage? = when (this) {
@@ -501,7 +501,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         var audioGainPercent: Int = PlaybackConstants.MIN_AUDIO_GAIN_PERCENT,
         var loudnessMode: BroadcastLoudnessMode = BroadcastLoudnessMode.OFF,
         var pictureControls: PictureControls = PictureControls(),
-        var deinterlaceOverride: Boolean? = null,
         var streamInterlaced: Boolean = false,
         var volumeFactor: Float = 1f,
         var playbackSpeed: Float = 1f,
@@ -638,10 +637,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         }
     }
 
-    fun activeAudioPathLabel(slotId: Int): String = synchronized(stateLock) {
-        slotHolders[slotId]?.takeIf { !it.released && it.isPlaying }?.audioOutput?.label ?: "—"
-    }
-
     override fun acquireSlot(slotId: Int): PlayerSlotHandle = synchronized(stateLock) {
         val handle = handles.getOrPut(slotId) { AndroidMpvSlotHandle(slotId) }
         if (slotId !in _slots.value) {
@@ -753,10 +748,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         }
     }
 
-    fun getPictureControls(slotId: Int): PictureControls = synchronized(stateLock) {
-        slotHolders[slotId]?.takeUnless { it.released }?.pictureControls ?: globalPictureControls
-    }
-
     override fun updatePictureAdjustments(slotId: Int, adjustments: com.dialbird.app.player.PictureAdjustments) {
         val norm = adjustments.normalized()
         setPictureControls(
@@ -770,15 +761,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 sharpen = norm.sharpen,
             ),
         )
-    }
-
-    fun setDeinterlaceEnabled(slotId: Int, enabled: Boolean?) {
-        runOnMain {
-            val holder = synchronized(stateLock) { slotHolders[slotId] } ?: return@runOnMain
-            if (holder.isDisposedOrDestroying()) return@runOnMain
-            holder.deinterlaceOverride = enabled
-            applyVideoFiltersNativeAsync(holder)
-        }
     }
 
     override fun applyLiveSettings(slotId: Int, config: PlayerEngineConfig, aspectMode: VideoAspectMode) {
@@ -1165,8 +1147,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
     private fun applyVideoFiltersNativeAsync(holder: MpvSlotHolder) {
         if (holder.isDisposedOrDestroying()) return
-        val deinterlaceActive = holder.deinterlaceOverride ?: holder.streamInterlaced
-        val vf = buildVideoFilterString(deinterlaceActive)
+        val vf = buildVideoFilterString(holder.streamInterlaced)
         holder.nativeExecutor.submit {
             runCatching { holder.mpv.setPropertyString("vf", vf) }
         }
@@ -1300,8 +1281,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         // bwdif itself reports progressive output. Latch the input classification
         // until a new source gets its own MpvSlotHolder.
         val interlacedChanged = metrics.interlaced && !holder.streamInterlaced
-        if (interlacedChanged) holder.streamInterlaced = true
-        if (interlacedChanged && holder.deinterlaceOverride == null) {
+        if (interlacedChanged) {
+            holder.streamInterlaced = true
             applyVideoFiltersNativeAsync(holder)
         }
         val changed = metrics.width != holder.videoWidth ||
@@ -1723,9 +1704,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         if (holder.isDisposedOrDestroying()) return@runOnMain
                         if (value && !holder.streamInterlaced) {
                             holder.streamInterlaced = value
-                            if (holder.deinterlaceOverride == null) {
-                                applyVideoFiltersNativeAsync(holder)
-                            }
+                            applyVideoFiltersNativeAsync(holder)
                         }
                     }
                     "eof-reached" -> {
@@ -3780,8 +3759,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         fun hasPausedTransientFocusHolders(isSlotAlive: (Int) -> Boolean): Boolean =
             pausedByTransientAudioFocus.any(isSlotAlive)
 
-        fun isTransientPaused(slotId: Int): Boolean = slotId in pausedByTransientAudioFocus
-
         fun markTransientPaused(slotId: Int) {
             pausedByTransientAudioFocus.add(slotId)
         }
@@ -3995,26 +3972,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             }
         }
 
-        internal fun buildScopedFfmpegCookies(cookieHeaderValues: List<String>, streamUrl: String): String? =
-            MpvOptionsBuilder.buildScopedFfmpegCookies(cookieHeaderValues, streamUrl)
-
-        internal fun ffmpegCookieDomain(streamUrl: String): String? =
-            MpvOptionsBuilder.ffmpegCookieDomain(streamUrl)
-
-        internal fun protocolWhitelistLavfOption(protocols: List<String>): String =
-            MpvOptionsBuilder.protocolWhitelistLavfOption(protocols)
-
-        internal fun encodeMpvKeyValueListValue(value: String): String =
-            MpvOptionsBuilder.encodeMpvKeyValueListValue(value)
-
         fun sanitizeMpvOptionValue(raw: String): String =
             MpvOptionsBuilder.sanitizeMpvOptionValue(raw)
-
-        internal fun isBluetoothOutputDeviceType(type: Int): Boolean =
-            MpvOptionsBuilder.isBluetoothOutputDeviceType(type)
-
-        internal fun isBluetoothAudioOutputActive(context: Context): Boolean =
-            MpvOptionsBuilder.isBluetoothAudioOutputActive(context)
 
         fun probeDirectAudioCapabilities(
             context: Context,
@@ -4031,22 +3990,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             bluetoothAudioActive = bluetoothAudioActive,
             supportsIec192k8ch = supportsIec192k8ch,
             supportsRawDirectBitstream = supportsRawDirectBitstream,
-        )
-
-        internal fun resolveEffectiveStatsAudioStage(
-            configuredStage: AudioPassthroughStage,
-            audioCodec: String,
-            audioCodecFull: String,
-            passthroughCodecs: Set<PlexAudioPassthroughCodec>,
-            forceTrueHd: Boolean,
-            bluetoothAudioActive: Boolean,
-        ): AudioPassthroughStage = MpvOptionsBuilder.resolveEffectiveStatsAudioStage(
-            configuredStage = configuredStage,
-            audioCodec = audioCodec,
-            audioCodecFull = audioCodecFull,
-            passthroughCodecs = passthroughCodecs,
-            forceTrueHd = forceTrueHd,
-            bluetoothAudioActive = bluetoothAudioActive,
         )
 
         @JvmOverloads
@@ -4074,9 +4017,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             },
         ): Boolean = MpvOptionsBuilder.isMediaTekSoc(hardware, board, socManufacturer)
 
-        internal fun hasBrokenMediaTekVc1Decoder(decoderNames: Iterable<String>): Boolean =
-            MpvOptionsBuilder.hasBrokenMediaTekVc1Decoder(decoderNames)
-
         internal fun buildHwdecCodecs(
             supportsVvcHardware: Boolean = false,
             supportsVc1Hardware: Boolean = false,
@@ -4091,9 +4031,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
         private fun probeDeviceHwdecCodecs(context: Context): String =
             MpvOptionsBuilder.probeDeviceHwdecCodecs(context)
-
-        internal fun parseDolbyVisionProfile(vararg hints: String): Int =
-            MpvOptionsBuilder.parseDolbyVisionProfile(*hints)
 
         internal fun classifyMpvHdrInfo(
             colormatrix: String,
@@ -4163,24 +4100,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         fun rewritePlexDirectForMpv(url: String): Pair<String, String?> =
             MpvOptionsBuilder.rewritePlexDirectForMpv(url)
 
-        internal fun demuxerMaxBytesForProfile(profile: LiveBufferProfile, isLive: Boolean): String =
-            MpvOptionsBuilder.demuxerMaxBytesForProfile(profile, isLive)
-
-        internal fun demuxerMaxBytesForProfile(
-            profile: LiveBufferProfile,
-            isLive: Boolean,
-            memoryTier: DeviceMemoryTier,
-        ): String = MpvOptionsBuilder.demuxerMaxBytesForProfile(profile, isLive, memoryTier)
-
-        internal fun cacheSecsForProfile(profile: LiveBufferProfile, isLive: Boolean): Int =
-            MpvOptionsBuilder.cacheSecsForProfile(profile, isLive)
-
-        internal fun cacheSecsForProfile(
-            profile: LiveBufferProfile,
-            isLive: Boolean,
-            memoryTier: DeviceMemoryTier,
-        ): Int = MpvOptionsBuilder.cacheSecsForProfile(profile, isLive, memoryTier)
-
         internal data class LiveMpvConfigDelta(
             val videoDecoderChanged: Boolean,
             val doviModeChanged: Boolean,
@@ -4233,18 +4152,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             loudnessMode = loudnessMode,
             timeshiftCacheDir = timeshiftCacheDir,
             enableOpenSlesFallback = enableOpenSlesFallback,
-        )
-
-        fun buildMpvOptions(
-            request: ResolvedPlaybackRequest,
-            config: SlotPlaybackConfig,
-            audioAttemptStage: AudioPassthroughStage = AudioPassthroughStage.IEC_CARRIER_8CH_192K,
-            caBundlePath: String? = null,
-        ): LinkedHashMap<String, String> = MpvOptionsBuilder.buildMpvOptions(
-            request = request,
-            config = config,
-            audioAttemptStage = audioAttemptStage,
-            caBundlePath = caBundlePath,
         )
     }
 }

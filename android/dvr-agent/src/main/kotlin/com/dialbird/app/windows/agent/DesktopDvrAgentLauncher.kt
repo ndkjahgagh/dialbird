@@ -143,17 +143,8 @@ object DesktopDvrAgentLauncher {
         FAILED,
     }
 
-    /** Spawns `--daemon` unless one is already running; the daemon's own instance lock rejects duplicates. */
-    fun ensureDaemonRunning(
-        paths: WindowsPlatformPaths,
-        scheduler: DesktopDvrScheduler,
-        commandResolver: () -> Pair<String, List<String>>? = { resolveNativeAgentCommand(paths, scheduler) },
-        starter: (List<String>) -> Boolean = { cmd -> startDetached(cmd, File(paths.dvrLogsDir, "agent-daemon-launch.log"), paths) },
-    ): Boolean = startDaemonIfNeeded(paths, dvrEnabled = true, commandResolver, starter).let {
-        it == DaemonStartResult.ALREADY_RUNNING || it == DaemonStartResult.STARTED
-    }
-
     /**
+     * Spawns `--daemon` unless one is already running; the daemon's own instance lock rejects duplicates.
      * One start path for every install flavour, used by the GUI at launch and when DVR is re-enabled:
      * - MSIX: the StartupTask only runs at logon (and can be disabled in Settings > Startup apps), so after install,
      *   a daemon crash or a DVR off/on toggle nothing serves the LAN companion until the next logon. The GUI starts

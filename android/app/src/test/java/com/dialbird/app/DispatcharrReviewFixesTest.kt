@@ -25,6 +25,8 @@ import com.dialbird.app.ui.settings.DispatcharrEditorValidation
 import com.dialbird.shared.ui.generated.resources.Res
 import com.dialbird.shared.ui.generated.resources.source_dispatcharr_err_https_required
 import com.dialbird.shared.ui.generated.resources.source_dispatcharr_err_lan_blocked
+import kotlinx.coroutines.runBlocking
+import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -32,7 +34,6 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.ByteArrayInputStream
 import java.io.IOException
 
 /** Regression tests for the adversarial review of the Dispatcharr integration (sanitized fakes only). */
@@ -147,7 +148,7 @@ class DispatcharrReviewFixesTest {
             "http://tv.example.com/dispatcharr/live/exampleuser/examplepass1/42\n"
         val refs = ArrayList<String>()
         DispatcharrIngest.parsePlaylist(
-            ByteArrayInputStream(m3u.toByteArray()),
+            Buffer().write(m3u.toByteArray()),
             cfg,
             StreamUrlResolver.buildRedactionContext("dsp_src", SourceSecrets(dispatcharrUrl = cfg.baseUrl, xtreamUsername = "exampleuser", xtreamPassword = "examplepass1")),
             allowPrivateLan = false,
@@ -184,7 +185,7 @@ class DispatcharrReviewFixesTest {
             "http://192.168.1.50:9191/live/exampleuser/examplepass1/12\n"
         fun ids(cfg: DispatcharrConfig): List<String> {
             val out = ArrayList<String>()
-            DispatcharrIngest.parsePlaylist(ByteArrayInputStream(m3u.toByteArray()), cfg, UrlRedactionContext("dsp_src"), allowPrivateLan = true) {
+            DispatcharrIngest.parsePlaylist(Buffer().write(m3u.toByteArray()), cfg, UrlRedactionContext("dsp_src"), allowPrivateLan = true) {
                 out.add(it.tvgId)
             }
             return out
@@ -240,7 +241,7 @@ class DispatcharrReviewFixesTest {
                     .addInterceptor { _ -> error("Strict HTTPS guard must reject before any network request") }
                     .build(),
             )
-            val res = DispatcharrClient(noNetClient).probe("http://192.168.1.50:9191", "", "exampleuser", "examplepass1")
+            val res = runBlocking { DispatcharrClient(noNetClient).probeAsync("http://192.168.1.50:9191", "", "exampleuser", "examplepass1") }
             assertEquals(DispatcharrProbeError.HTTPS_REQUIRED, res.error)
         } finally {
             StreamUrlResolver.setStrictHttpsCredentialsEnabled(false)

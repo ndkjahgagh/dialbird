@@ -292,7 +292,7 @@ internal fun SavedPlayer(
             .distinctUntilChanged()
     }
     val prefs by prefsFlow.collectAsStateMultiplatform(initial = initialPrefs)
-    val playbackPalette = rememberVideoPalette(CinemaGlassDarkPalette)
+    val playbackPalette = rememberVideoPalette()
     val urisState by produceState<List<String>?>(
         initialValue = overrideUris,
         key1 = item.id,

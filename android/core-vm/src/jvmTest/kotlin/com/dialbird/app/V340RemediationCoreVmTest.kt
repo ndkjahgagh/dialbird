@@ -1674,8 +1674,9 @@ class V340RemediationCoreVmTest {
                 ),
                 updatedAtMs = 1_000L,
             )
-            UxPreferencesStore.upsertVodWatchlistItem(
+            UxPreferencesStore.toggleVodWatchlistItem(
                 prefs,
+                UserProfileEntity.DEFAULT_ID,
                 VodWatchlistItem(
                     profileId = UserProfileEntity.DEFAULT_ID,
                     itemKey = "plex:101",
@@ -1684,18 +1685,24 @@ class V340RemediationCoreVmTest {
                     sourceId = "plex",
                     title = "Watchlist Movie",
                 ),
+                effectiveKey = "plex:101",
                 nowMs = 1_000L,
             )
-            UxPreferencesStore.upsertFollowedProgramme(
+            UxPreferencesStore.toggleFollowedProgramme(
                 prefs,
-                FollowedProgrammeRule(
-                    id = "fp-1",
-                    profileId = UserProfileEntity.DEFAULT_ID,
-                    titleQuery = "Evening News",
-                    notifyBeforeMinutes = 15,
-                    notifyEnabled = true,
-                    autoRecord = false,
-                ),
+                UserProfileEntity.DEFAULT_ID,
+                titleQuery = "Evening News",
+                channelId = null,
+                createRule = {
+                    FollowedProgrammeRule(
+                        id = "fp-1",
+                        profileId = UserProfileEntity.DEFAULT_ID,
+                        titleQuery = "Evening News",
+                        notifyBeforeMinutes = 15,
+                        notifyEnabled = true,
+                        autoRecord = false,
+                    )
+                },
                 nowMs = 1_000L,
             )
             val createdStore = DialbirdStore(

@@ -6,7 +6,6 @@ import com.dialbird.app.data.config.BiometricKeyBackend
 import com.dialbird.app.data.config.ParentalBiometricKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -39,10 +38,12 @@ class BiometricParentalKeyDeviceTest {
             ParentalBiometricKey.decidePromptCipher(backend) ===
                 ParentalBiometricKey.PromptCipherDecision.DisableBiometric,
         )
+        assertEquals(0, created)
 
-        var invalidatedCallbacks = 0
-        assertNull(ParentalBiometricKey.preparePromptCipher(backend) { invalidatedCallbacks++ })
-        assertEquals(1, invalidatedCallbacks)
+        assertTrue(
+            ParentalBiometricKey.resolvePromptCipher(backend) ===
+                ParentalBiometricKey.PromptCipherDecision.DisableBiometric,
+        )
         assertEquals(1, deleted)
         assertEquals(0, created)
         assertFalse(exists)

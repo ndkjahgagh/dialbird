@@ -34,9 +34,6 @@ import okio.buffer
 import okio.use
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-expect open class StalkerPortalBase()
-
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class StalkerPortalCompanionBase()
 
 /** Calls use the provider-assigned device identity entered in the source editor. */
@@ -44,7 +41,7 @@ class StalkerPortal(
     private val secrets: SourceSecrets,
     private val agent: String,
     internal val httpClient: IptvHttpClient = IptvHttpClient(),
-) : StalkerPortalBase() {
+) {
     private val connectMutex = Mutex()
     private val endpointRef = atomic<ParsedHttpUrl?>(null)
     private val resolvedEndpointRef = atomic<ParsedHttpUrl?>(null)

@@ -331,7 +331,6 @@ final class AppleAuditRemediationTests: XCTestCase {
         )
         XCTAssertEqual(fullLayout.primaryTabs.count, 4)
         XCTAssertTrue(fullLayout.showMoreButton)
-        XCTAssertEqual(fullLayout.visibleSlotCount, 5)
         XCTAssertTrue(fullLayout.overflowItems.contains { $0.section == .settings })
         XCTAssertTrue(fullLayout.overflowItems.contains { $0.section == .recordings })
         XCTAssertTrue(fullLayout.overflowItems.contains { $0.section == .vodLibrary })
@@ -356,7 +355,6 @@ final class AppleAuditRemediationTests: XCTestCase {
         XCTAssertFalse(smallLayout.showMoreButton)
         XCTAssertTrue(smallLayout.overflowItems.isEmpty)
         XCTAssertEqual(smallLayout.primaryTabs.map(\.section), [.home, .vodLibrary, .settings])
-        XCTAssertLessThanOrEqual(smallLayout.visibleSlotCount, 5)
     }
 
     func testScheduledThemeTimezoneWraparoundEqualTimesAndBoundary() throws {

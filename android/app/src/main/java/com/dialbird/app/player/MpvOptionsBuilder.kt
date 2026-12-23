@@ -32,7 +32,6 @@ import java.util.Locale
 internal object MpvOptionsBuilder {
 
     internal const val DEFAULT_SUB_MARGIN_Y = 58
-    internal const val DEFAULT_HWDEC_CODECS = "h264,hevc,vp9,av1,mpeg2video"
     // Match Desktop (LibMpvPlaybackEngine) & Apple (AppleMpvOptionBuilder) to avoid FFmpeg's 5 MB / 5.0 s defaults.
     internal const val DEFAULT_DEMUXER_PROBESIZE = "1048576"
     internal const val DEFAULT_DEMUXER_ANALYZE_DURATION = "1.2"
@@ -377,43 +376,6 @@ internal object MpvOptionsBuilder {
     }
 
     /**
-     * Avoids reporting `IEC61937` in stats HUD when the active audio stream (e.g., AAC/Opus/PCM)
-     * is decoded locally as LPCM rather than passed through via `audio-spdif`.
-     */
-    internal fun resolveEffectiveStatsAudioStage(
-        configuredStage: AudioPassthroughStage,
-        audioCodec: String,
-        audioCodecFull: String,
-        passthroughCodecs: Set<PlexAudioPassthroughCodec>,
-        forceTrueHd: Boolean,
-        bluetoothAudioActive: Boolean,
-    ): AudioPassthroughStage {
-        if (bluetoothAudioActive || configuredStage == AudioPassthroughStage.LPCM_7_1_FALLBACK) {
-            return AudioPassthroughStage.LPCM_7_1_FALLBACK
-        }
-        val fullLower = audioCodecFull.lowercase(Locale.US)
-        if ("spdif" in fullLower) {
-            return configuredStage
-        }
-        val codecLower = audioCodec.trim().lowercase(Locale.US)
-        if (codecLower.isEmpty() && fullLower.isEmpty()) {
-            return configuredStage
-        }
-        val eligible = when {
-            codecLower == "ac3" -> PlexAudioPassthroughCodec.AC3 in passthroughCodecs
-            codecLower == "eac3" -> PlexAudioPassthroughCodec.EAC3 in passthroughCodecs ||
-                PlexAudioPassthroughCodec.EAC3_JOC in passthroughCodecs
-            codecLower == "dts" || codecLower == "dca" || codecLower == "dts-hd" ->
-                PlexAudioPassthroughCodec.DTS in passthroughCodecs ||
-                    PlexAudioPassthroughCodec.DTS_HD in passthroughCodecs
-            codecLower == "truehd" || codecLower == "mlp" ->
-                PlexAudioPassthroughCodec.TRUEHD in passthroughCodecs || forceTrueHd
-            else -> false
-        }
-        return if (eligible) configuredStage else AudioPassthroughStage.LPCM_7_1_FALLBACK
-    }
-
-    /**
      * Builds the `audio-spdif` codec list for `ao_audiotrack`.
      *
      * CRITICAL ordering rule: NEVER include `dts` alongside or before `dts-hd`, or libmpv/FFmpeg
@@ -503,12 +465,6 @@ internal object MpvOptionsBuilder {
                 board.lowercase(Locale.US).startsWith("mt")
             ) || "mediatek" in combined
     }
-
-    internal fun hasBrokenMediaTekVc1Decoder(decoderNames: Iterable<String>): Boolean =
-        decoderNames.any { raw ->
-            val n = raw.lowercase(Locale.US)
-            ("mtk" in n || "mediatek" in n) && ("vc1" in n || "wvc1" in n)
-        }
 
     internal fun buildHwdecCodecs(
         supportsVvcHardware: Boolean = false,
@@ -698,9 +654,6 @@ internal object MpvOptionsBuilder {
         else -> null
     }
 
-    internal fun demuxerMaxBytesForProfile(profile: LiveBufferProfile, isLive: Boolean): String =
-        demuxerMaxBytesForProfile(profile, isLive, DeviceMemoryTier.HIGH)
-
     internal fun demuxerMaxBytesForProfile(
         profile: LiveBufferProfile,
         isLive: Boolean,
@@ -727,9 +680,6 @@ internal object MpvOptionsBuilder {
             else -> "64MiB"
         }
     }
-
-    internal fun cacheSecsForProfile(profile: LiveBufferProfile, isLive: Boolean): Int =
-        cacheSecsForProfile(profile, isLive, DeviceMemoryTier.HIGH)
 
     internal fun cacheSecsForProfile(
         profile: LiveBufferProfile,
@@ -805,27 +755,6 @@ internal object MpvOptionsBuilder {
         pictureControls = pictureControls,
         loudnessMode = loudnessMode,
         timeshiftCacheDir = timeshiftCacheDir,
-    )
-
-    fun buildMpvOptions(
-        request: ResolvedPlaybackRequest,
-        config: SlotPlaybackConfig,
-        audioAttemptStage: AudioPassthroughStage = AudioPassthroughStage.IEC_CARRIER_8CH_192K,
-        caBundlePath: String? = null,
-    ): LinkedHashMap<String, String> = buildMpvOptionsInternal(
-        request = request,
-        config = config,
-        audioAttemptStage = audioAttemptStage,
-        caBundlePath = caBundlePath,
-        enableOpenSlesFallback = false,
-        bluetoothAudioActive = false,
-        memoryTier = DeviceMemoryTier.HIGH,
-        useGpuNext = false,
-        hwdecCodecs = DEFAULT_HWDEC_CODECS,
-        deinterlaceActive = false,
-        pictureControls = PictureControls(),
-        loudnessMode = config.loudnessMode,
-        timeshiftCacheDir = null,
     )
 
     private fun buildMpvOptionsInternal(

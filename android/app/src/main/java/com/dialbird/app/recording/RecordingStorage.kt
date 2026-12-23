@@ -74,11 +74,6 @@ object RecordingStorage {
         saveSafTreeUri(context, null)
     }
 
-    fun hasWritableSafTree(context: Context): Boolean {
-        val treeUri = readSafTreeUri(context) ?: return false
-        return isSafTreeWritable(context, treeUri)
-    }
-
     fun isSafTreeWritable(context: Context, treeUri: Uri): Boolean {
         val persisted = runCatching { context.contentResolver.persistedUriPermissions }.getOrNull().orEmpty()
         val hasGrant = persisted.any { it.uri == treeUri && it.isReadPermission && it.isWritePermission }
@@ -207,13 +202,6 @@ object RecordingStorage {
                 },
             )
         }.getOrNull()
-    }
-
-    fun isSafDocumentReadable(context: Context, uriString: String?): Boolean {
-        if (uriString.isNullOrBlank()) return false
-        val uri = runCatching { uriString.toUri() }.getOrNull() ?: return false
-        val size = safDocumentByteSize(context, uri) ?: return false
-        return size != 0L
     }
 
     private enum class SafProbeState { EXISTS, DEFINITELY_MISSING, INDETERMINATE }
@@ -474,18 +462,3 @@ private fun partFiles(dir: File): List<File> {
             if (index != null && file.isFile && file.length() >= RecordingStorage.MIN_VALID_TS_BYTES) index to file else null
         }.sortedBy { it.first }.map { it.second }
     }
-
-internal fun MultipartTimeline.prefillFromUris(uris: List<Uri>) {
-    prefillFromUriStrings(uris.map { it.toString() })
-}
-
-internal fun MultipartTimeline.syncFromTimeline(timeline: androidx.media3.common.Timeline) {
-    if (timeline.isEmpty) return
-    val window = androidx.media3.common.Timeline.Window()
-    val durations = List(timeline.windowCount) { idx ->
-        timeline.getWindow(idx, window)
-        val dur = window.durationMs
-        if (dur != androidx.media3.common.C.TIME_UNSET && dur > 0L) dur else -1L
-    }
-    syncFromPartDurations(durations)
-}

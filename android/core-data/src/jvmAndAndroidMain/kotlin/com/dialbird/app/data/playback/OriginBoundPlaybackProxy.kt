@@ -1361,13 +1361,6 @@ class OriginBoundPlaybackProxy internal constructor(
 
         fun defaultClient(): OkHttpClient = ProxyTrustStore.defaultClient()
 
-        /** Apply the same socket-zone policy to a standalone ClearKey license request. */
-        fun bindLicenseRequestOrigin(request: Request.Builder, allowPrivateLan: Boolean): Request.Builder =
-            request.tag(
-                ProxySsrfPolicy.PinnedOriginPolicy::class.java,
-                ProxySsrfPolicy.PinnedOriginPolicy(allowPrivateLan = allowPrivateLan, pinnedPrivateIps = emptySet()),
-            )
-
         internal fun isHlsPlaylistUriTag(trimmedLine: String): Boolean =
             ProxyManifestRewriter.isHlsPlaylistUriTag(trimmedLine)
 

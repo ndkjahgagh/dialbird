@@ -455,28 +455,6 @@ object SmartChannelMapper {
     private val BUCKET_ORDER_RANK: Map<String, Int> = BUCKET_ORDER.withIndex().associate { it.value to it.index }
     private val BUCKET_UK_CA_RE = Regex("""(?:^|[_/\s-])(?:UK|CA|CAN|CANADA|UK_CA)(?:$|[_/\s-])""")
 
-    /**
-     * Maps canonical smart-filter bucket names to stable localization resource keys while
-     * leaving custom user playlist group names unmapped (`null`) so UI renders them verbatim.
-     */
-    fun bucketResKey(canonicalBucket: String): String? = when (canonicalBucket.trim().lowercase()) {
-        "us sports", "sports" -> "sports"
-        "local tv", "us local tv", "local news" -> "local_news"
-        "regional tv" -> "regional_tv"
-        "live events" -> "live_events"
-        "us news", "news" -> "news"
-        "us movies", "movies" -> "movies"
-        "us entertainment", "entertainment" -> "entertainment"
-        "us kids", "kids" -> "kids"
-        "music" -> "music"
-        "us documentaries", "documentary", "documentaries" -> "documentary"
-        "lifestyle" -> "lifestyle"
-        "international" -> "international"
-        "other", "uncategorized" -> "other"
-        "live tv" -> "live_tv"
-        else -> null
-    }
-
     private val CANON_ALIAS_COMBINED_RE = Regex(
         """\b(?:FOX\s+SPORTS\s+1|FOX\s+SPORTS\s+2|FS\s+1|FS\s+2|ESPN\s+1|ESPN\s+2|ESPN\s+U|ESPN\s+NEWS|BIG\s+(?:TEN|10)(?:\s+NETWORK)?|CBS\s+SPORTS(?:\s+NETWORK)?|TURNER\s+CLASSIC\s+MOVIES|NATIONAL\s+GEOGRAPHIC|INVESTIGATION\s+DISCOVERY|LIFETIME\s+MOVIES?(?:\s+NETWORK)?|A\s*(?:&|AND)\s*E)\b""",
     )
@@ -510,13 +488,6 @@ object SmartChannelMapper {
         val hasSelectedMarkets: Boolean,
         val primaryCallSigns: Set<String>,
         val regionalCallSigns: Set<String>,
-        val primaryMetros: List<MetroRegionConfig>,
-        val regionalMetros: List<MetroRegionConfig>,
-        val allMetros: List<MetroRegionConfig>,
-        val primaryCityRegexes: List<Pair<MetroRegionConfig, List<Regex>>> = emptyList(),
-        val regionalCityRegexes: List<Pair<MetroRegionConfig, List<Regex>>> = emptyList(),
-        val primaryFlatCallSigns: Map<String, Set<String>> = emptyMap(),
-        val regionalFlatCallSigns: Map<String, Set<String>> = emptyMap(),
         val precompiledMetros: List<PrecompiledMetro> = emptyList(),
         val combinedCityRegex: Regex? = null,
         val metrosByCity: Map<String, List<PrecompiledMetro>> = emptyMap(),
@@ -581,9 +552,6 @@ object SmartChannelMapper {
             hasSelectedMarkets = configured,
             primaryCallSigns = primCs,
             regionalCallSigns = regCs,
-            primaryMetros = primMetros,
-            regionalMetros = regMetros,
-            allMetros = all,
             precompiledMetros = precompiled,
             combinedCityRegex = combinedCityRegex,
             metrosByCity = metrosByCityMut,
@@ -991,7 +959,7 @@ object SmartChannelMapper {
         tvgName: String,
         addedTs: Long = 0L,
         nowTs: Long = Clock.System.now().toEpochMilliseconds() / 1000L,
-        marketMatcher: CompiledMarketMatcher = CompiledMarketMatcher(false, emptySet(), emptySet(), emptyList(), emptyList(), emptyList()),
+        marketMatcher: CompiledMarketMatcher = CompiledMarketMatcher(false, emptySet(), emptySet()),
         refDate: LocalDate? = null,
     ): ClassificationOutcome {
         val grpClean = normalizeProviderText(groupTitle)
@@ -1265,25 +1233,6 @@ object SmartChannelMapper {
         return { candidate -> mapCandidateWithMatcher(source, mode, candidate, candidate.sortOrder, nowEpochSec, matcher, refDate) }
     }
 
-    fun mapCandidateToEntity(
-        source: PlaylistSourceEntity,
-        cand: MappedChannelCandidate,
-        nowEpochSec: Long = Clock.System.now().toEpochMilliseconds() / 1000L,
-        marketPrefs: UserMarketPrefs = UserMarketPrefs(),
-    ): ChannelEntity? {
-        val matcher = compileMarketMatcher(marketPrefs)
-        val refDate = Instant.fromEpochSeconds(nowEpochSec).toLocalDateTime(TimeZone.currentSystemDefault()).date
-        return mapCandidateWithMatcher(
-            source = source,
-            mode = ClassificationMode.fromString(source.classificationMode),
-            cand = cand,
-            idx = cand.sortOrder,
-            nowEpochSec = nowEpochSec,
-            marketMatcher = matcher,
-            refDate = refDate,
-        )
-    }
-
     private fun mapCandidateWithMatcher(
         source: PlaylistSourceEntity,
         mode: ClassificationMode,
@@ -1474,27 +1423,6 @@ object SmartChannelMapper {
             streamHeadersRef = StoredStreamHeaders.encode(cand.streamHeaders),
             isAdult = cand.isAdult,
         )
-    }
-
-    fun buildChannelEntitiesForSource(
-        source: PlaylistSourceEntity,
-        candidates: List<MappedChannelCandidate>,
-        nowEpochSec: Long = Clock.System.now().toEpochMilliseconds() / 1000L,
-        marketPrefs: UserMarketPrefs = UserMarketPrefs(),
-    ): List<ChannelEntity> {
-        val mode = ClassificationMode.fromString(source.classificationMode)
-        val marketMatcher = compileMarketMatcher(marketPrefs)
-        val refDate = Instant.fromEpochSeconds(nowEpochSec).toLocalDateTime(TimeZone.currentSystemDefault()).date
-        val seenIds = HashSet<String>(candidates.size)
-        val out = ArrayList<ChannelEntity>(candidates.size)
-
-        for ((idx, cand) in candidates.withIndex()) {
-            val entity = mapCandidateWithMatcher(source, mode, cand, idx, nowEpochSec, marketMatcher, refDate) ?: continue
-            if (seenIds.add(entity.channelId)) {
-                out.add(entity)
-            }
-        }
-        return out
     }
 
     /**

@@ -93,7 +93,7 @@ class SmartChannelMapperTest {
             ),
         )
 
-        val entities = SmartChannelMapper.buildChannelEntitiesForSource(
+        val entities = mapCatalog(
             source = src,
             candidates = candidates,
             nowEpochSec = 1_750_000_000L,
@@ -180,7 +180,7 @@ class SmartChannelMapperTest {
             ),
         )
 
-        val entities = SmartChannelMapper.buildChannelEntitiesForSource(
+        val entities = mapCatalog(
             source = src,
             candidates = candidates,
             nowEpochSec = 1_750_000_000L,
@@ -204,7 +204,7 @@ class SmartChannelMapperTest {
         assertEquals("Hidden US Affiliates", abcChicago.bucket)
 
         // Without selected markets, recognizable US local affiliates remain visible under US Local TV
-        val noMarketEntities = SmartChannelMapper.buildChannelEntitiesForSource(
+        val noMarketEntities = mapCatalog(
             source = src,
             candidates = listOf(candidates[2]),
             nowEpochSec = 1_750_000_000L,
@@ -238,7 +238,7 @@ class SmartChannelMapperTest {
         val xtSrc = rawXtreamSource(id = "src_xt", priority = 10)
         val sourcesById = mapOf(m3uSrc.id to m3uSrc, xtSrc.id to xtSrc)
 
-        val m3uList = SmartChannelMapper.buildChannelEntitiesForSource(
+        val m3uList = mapCatalog(
             m3uSrc,
             listOf(
                 MappedChannelCandidate(
@@ -253,7 +253,7 @@ class SmartChannelMapperTest {
             ),
             nowEpochSec = 1_750_000_000L,
         )
-        val xtList = SmartChannelMapper.buildChannelEntitiesForSource(
+        val xtList = mapCatalog(
             xtSrc,
             listOf(
                 MappedChannelCandidate(
@@ -355,7 +355,7 @@ class SmartChannelMapperTest {
                 logoUrl = "",
             ),
         )
-        val builtLa = SmartChannelMapper.buildChannelEntitiesForSource(rawSrc, cands, 1_750_000_000L, laAndDcPrefs)
+        val builtLa = mapCatalog(rawSrc, cands, 1_750_000_000L, laAndDcPrefs)
         assertEquals(3, builtLa.size)
         // "LA" / "DC" must NOT substring-match "ATLANTA", "DALLAS", or "BROADCAST"
         assertEquals("hidden_pool", builtLa[0].visibility)

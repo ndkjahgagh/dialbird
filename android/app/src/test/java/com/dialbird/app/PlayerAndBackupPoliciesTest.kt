@@ -13,8 +13,8 @@ import com.dialbird.app.data.db.GroupPrefEntity
 import com.dialbird.app.data.db.MyTeamEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.player.DialbirdStereoDownmixAudioProcessor
 import com.dialbird.app.player.FailoverCircuitBreaker
-import com.dialbird.app.player.IptvPlayerPool
 import com.dialbird.app.player.MultiViewBudgetPolicy
 import com.dialbird.app.player.PlaybackEventDisposition
 import androidx.media3.common.C
@@ -27,7 +27,6 @@ import org.junit.Test
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.TimeZone
 
 class PlayerAndBackupPoliciesTest {
 
@@ -336,10 +335,6 @@ class PlayerAndBackupPoliciesTest {
             xtreamUsername = "usr",
             xtreamPassword = "pwd",
         )
-        assertEquals(
-            TimeZone.getTimeZone("GMT+02:00").rawOffset,
-            StreamUrlResolver.resolveServerTimeZone("+02:00").rawOffset,
-        )
         val m3uXcCh = ChannelEntity(
             channelId = "cu1",
             sourceId = "s_cu",
@@ -506,7 +501,7 @@ class PlayerAndBackupPoliciesTest {
 
     @Test
     fun stereoDownmixProcessorNormalizesQuadAndCarriesSplitPartialFrames() {
-        val proc = IptvPlayerPool.StereoDownmixAudioProcessor()
+        val proc = DialbirdStereoDownmixAudioProcessor()
         proc.configure(AudioProcessor.AudioFormat(48_000, 4, C.ENCODING_PCM_16BIT))
         proc.flush()
 

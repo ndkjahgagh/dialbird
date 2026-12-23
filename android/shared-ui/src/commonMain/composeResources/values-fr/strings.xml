@@ -521,7 +521,6 @@
     <string name="player_no_subtitles">Aucune piste de sous-titres ou CEA-608/708 signalée par ce flux.</string>
     <string name="player_audio_track_fallback">Audio %1$d</string>
     <string name="player_subtitle_track_fallback">Sous-titres %1$d</string>
-    <string name="player_external_chooser_title">Ouvrir le flux avec</string>
     <string name="player_catchup_subtitle">%1$s · Rattrapage</string>
     <string name="player_replay_subtitle">%1$s · Rediffusion</string>
     <string name="player_rotate_multiwindow_toast">Pivotez votre appareil ou redimensionnez la fenêtre pour changer l'orientation vidéo.</string>
@@ -693,10 +692,8 @@
     <string name="settings_light_mode_subtitle">Passe en Clair OLED pour un visionnage en journée</string>
     <string name="settings_oled_dark_start">Début du mode sombre OLED (%1$s)</string>
     <string name="settings_oled_dark_subtitle">Passe en Sombre OLED noir pur pour le soir et les pièces sombres</string>
-    <string name="settings_step_minus_1h">-1h</string>
     <string name="settings_step_minus_30m">-30m</string>
     <string name="settings_step_plus_30m">+30m</string>
-    <string name="settings_step_plus_1h">+1h</string>
     <string name="settings_dvr_title">Enregistrements &amp; stockage DVR</string>
     <string name="settings_dvr_awake_host">Gardez cet ordinateur éveillé jusqu’au début de l’enregistrement. Les enregistrements programmés ne peuvent pas le sortir de veille.</string>
     <string name="settings_companion_reset_title">Appairage DVR LAN</string>
@@ -822,7 +819,6 @@
     <string name="settings_backup_export_creds">Exporter avec identifiants</string>
     <string name="settings_backup_exported_full">Sauvegarde complète exportée avec les URL et mots de passe des sources.</string>
     <string name="settings_backup_open_file">Ouvrir un fichier .json</string>
-    <string name="settings_backup_no_file_picker">Aucun sélecteur de fichiers disponible sur cet appareil. Collez le JSON ou utilisez la configuration QR.</string>
     <string name="settings_backup_json_label">JSON de sauvegarde</string>
     <string name="settings_backup_confirm_save_creds">Confirmer (identifiants)</string>
     <string name="settings_backup_save_file">Enregistrer en .json</string>
@@ -1359,7 +1355,6 @@
     <string name="recordings_ad_jump_min">+%1$dm saut pub</string>
     <string name="recordings_ad_jump_sec">+%1$ds saut pub</string>
     <string name="recordings_ad_skipped">Coupure publicitaire passée</string>
-    <string name="recordings_badge_ad_breaks">%1$d pubs</string>
     <string name="recordings_badge_failover">Basculement</string>
     <string name="recordings_badge_origin_device">Depuis %1$s</string>
     <string name="recordings_detail_failover_recovered">Repris automatiquement via un flux de secours (%1$d basculement).</string>
@@ -1485,7 +1480,6 @@
     <string name="settings_sync_on_launch_title">Actualiser les sources obsolètes au démarrage</string>
     <string name="settings_sync_on_launch_subtitle">Vérifie automatiquement les mises à jour du guide et des listes à l'ouverture de Dialbird après l'intervalle défini.</string>
     <string name="settings_startup_cache_title">Cache des chaînes pour démarrage rapide</string>
-    <string name="settings_startup_cache_stats_sub">En cache : %1$d chaînes · %2$d guides EPG (%3$d Ko). Instantané sans identifiants pour un démarrage instantané.</string>
     <string name="settings_startup_cache_empty_sub">Enregistre un instantané sans identifiants des chaînes et du guide sur l'appareil pour un démarrage instantané.</string>
     <string name="settings_startup_cache_disabled_sub">Désactivé. Les chaînes se chargent directement depuis la base de données à chaque lancement.</string>
     <string name="settings_startup_cache_parental_sub">Mis en pause automatiquement lorsque le contrôle parental est actif afin que les chaînes verrouillées n'apparaissent jamais au lancement.</string>
@@ -1570,19 +1564,16 @@
     <string name="sports_espn_ot">PR</string>
     <string name="sports_espn_quarter_prefix">QT</string>
     <string name="sports_espn_top">Haut</string>
-    <string name="sports_sport_soccer">Football</string>
     <string name="tv_clone_confirm_sas">Vérifier le code</string>
     <string name="tv_clone_hide_manual_fp">Masquer l'empreinte manuelle</string>
     <string name="tv_clone_host_placeholder">ex. 192.168.1.50</string>
     <string name="tv_clone_manual_fp_toggle">Saisir l'empreinte manuellement</string>
     <string name="tv_clone_sas_code_label">Code de sécurité : %1$s</string>
     <string name="tv_clone_sas_confirmed">Code de sécurité vérifié</string>
-    <string name="tv_clone_sas_verify_prompt">Saisissez le code de sécurité affiché sur la TV source (au moins les %1$d premiers caractères). Votre code PIN n'est envoyé que s'il correspond.</string>
     <string name="tv_clone_share_creds_warning">Inclut les identifiants, mots de passe et jetons du fournisseur via HTTPS local chiffré.</string>
     <string name="tv_clone_verify_btn">Vérifier le code de sécurité TV</string>
     <string name="tv_clone_verifying">Vérification…</string>
     <string name="tv_clone_sas_entry_label">Code de sécurité de la TV source</string>
-    <string name="tv_clone_sas_err_short">Saisissez au moins %1$d caractères du code de sécurité.</string>
     <string name="tv_clone_sas_err_mismatch">Le code de sécurité ne correspond pas. Vérifiez le code sur la TV source et assurez-vous d'avoir choisi la bonne TV. Votre code PIN n'a pas été envoyé.</string>
     <string name="tv_clone_sas_required">Saisissez et vérifiez le code de sécurité de la TV source (ou entrez son empreinte manuellement) avant d'importer. Votre code PIN n'a pas été envoyé.</string>
     <!-- Dialbird 2.6.0: Security, SMB3 NAS, DVR & Localization Hardening -->
@@ -1753,8 +1744,6 @@
     <string name="source_dispatcharr_xc_hint">Nécessaire uniquement si Dispatcharr exige un compte utilisateur, par exemple pour l'accès à distance. Saisissez les deux ou aucun.</string>
     <string name="source_dispatcharr_test">Tester la connexion</string>
     <string name="source_dispatcharr_testing">Test en cours…</string>
-    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d tuners signalés · %3$d chaînes</string>
-    <string name="source_dispatcharr_test_ok_no_tuners">Dispatcharr %1$s · %2$d chaînes</string>
     <string name="source_dispatcharr_find">Rechercher sur le réseau</string>
     <string name="source_dispatcharr_finding">Recherche…</string>
     <string name="source_dispatcharr_none_found">Aucun serveur Dispatcharr trouvé. Saisissez plutôt son adresse.</string>
@@ -2275,10 +2264,6 @@
         <item quantity="one">Jusqu'à %1$d enregistrement à la fois sur cet appareil.</item>
         <item quantity="other">Jusqu'à %1$d enregistrements peuvent se chevaucher simultanément sur cet appareil.</item>
     </plurals>
-    <plurals name="player_catchup_diag_window_bounds_plural">
-        <item quantity="one">Fenêtre : %1$d jour · Modèle : %2$s</item>
-        <item quantity="other">Fenêtre : %1$d jours · Modèle : %2$s</item>
-    </plurals>
     <plurals name="recordings_badge_ad_breaks_plural">
         <item quantity="one">%1$d pub</item>
         <item quantity="other">%1$d pubs</item>
@@ -2290,7 +2275,6 @@
     <string name="source_dispatcharr_test_ok_v2">Dispatcharr %1$s · %2$s · %3$s</string>
     <string name="source_dispatcharr_test_ok_no_tuners_v2">Dispatcharr %1$s · %2$s</string>
     <string name="common_ended">Terminé</string>
-    <string name="browse_stop_preview">Arrêter l'aperçu</string>
     <string name="profile_color_sky">Bleu ciel</string>
     <string name="profile_color_amber">Ambre</string>
     <string name="profile_color_emerald">Émeraude</string>

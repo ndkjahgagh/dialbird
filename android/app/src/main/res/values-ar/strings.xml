@@ -57,8 +57,8 @@
     <string name="player_decoder_hardware">الأجهزة</string>
     <string name="player_decoder_software">البرمجيات</string>
     <string name="player_buffering_stream">جارٍ التخزين المؤقت للبث…</string>
-    <string name="player_seek_minus_15s">-15 ث</string>
-    <string name="player_seek_plus_15s">+15 ث</string>
+    <string name="player_seek_minus_15s">⁦-15⁩ ث</string>
+    <string name="player_seek_plus_15s">⁦+15⁩ ث</string>
     <string name="player_ch_down">قناة -</string>
     <string name="player_ch_up">قناة +</string>
     <string name="player_recents">الأخيرة</string>
@@ -414,8 +414,8 @@
     <string name="jellyfin_err_connect_failed">تعذّر الاتصال بخادم Jellyfin</string>
     <string name="jellyfin_err_auth_failed">فشل تسجيل الدخول إلى Jellyfin</string>
     <string name="jellyfin_err_username_required">أدخل اسم مستخدم Jellyfin</string>
-    <string name="jellyfin_err_quick_connect_disabled">Quick Connect معطّل على هذا الخادم. استخدم اسم المستخدم وكلمة المرور.</string>
-    <string name="jellyfin_err_quick_connect_expired">انتهت صلاحية رمز Quick Connect. اطلب رمزًا جديدًا.</string>
+    <string name="jellyfin_err_quick_connect_disabled">الاتصال السريع معطّل على هذا الخادم. استخدم اسم المستخدم وكلمة المرور.</string>
+    <string name="jellyfin_err_quick_connect_expired">انتهت صلاحية رمز الاتصال السريع. اطلب رمزًا جديدًا.</string>
     <string name="jellyfin_err_load_failed">تعذّر تحميل مكتبة Jellyfin</string>
     <string name="jellyfin_err_playback_failed">تعذّر بدء تشغيل Jellyfin</string>
     <string name="vod_err_load_failed">تعذّر تحميل كتالوج VOD</string>
@@ -471,8 +471,8 @@
     <string name="user_sync_reachable">يمكن الاتصال بخادم المزامنة</string>
     <string name="user_sync_unreachable">تعذّر الاتصال بخادم المزامنة</string>
     <string name="user_sync_counts">الملفات الشخصية المتزامنة: %1$d. المفضلة المتزامنة: %2$d.</string>
-    <string name="tmdb_key_saved">تم حفظ مفتاح TMDB API</string>
-    <string name="tmdb_key_cleared">تم مسح مفتاح TMDB API</string>
+    <string name="tmdb_key_saved">تم حفظ رمز TMDB</string>
+    <string name="tmdb_key_cleared">تم مسح رمز TMDB</string>
     <string name="sports_box_score_failed">تعذر تحميل تفاصيل النتيجة</string>
     <string name="user_sync_smb_path_required">مسار مزامنة SMB مطلوب</string>
     <string name="player_manual_archive_title">الأرشيف · %1$s</string>
@@ -488,7 +488,7 @@
     <string name="err_playback_seek_unsupported">تعذر بدء التشغيل — قد لا يدعم الخادم التقديم/الترجيع لهذا الفيديو. جرّب إعادة المحاولة أو التنزيل للمشاهدة دون اتصال.</string>
     <string name="recordings_outcome_partial">تسجيل جزئي</string>
     <string name="recordings_outcome_failed">فشل التسجيل</string>
-    <string name="recordings_detail_stopped_by_user">أوقفه المستخدم.</string>
+    <string name="recordings_detail_stopped_by_user">تم الإيقاف بواسطة المستخدم.</string>
     <string name="vod_download_wifi">اتصل بشبكة Wi-Fi للتنزيل.</string>
     <string name="vod_download_quota">تم بلوغ حد التخزين دون اتصال.</string>
     <string name="vod_download_storage">لا توجد مساحة كافية للتنزيل.</string>

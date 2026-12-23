@@ -67,7 +67,7 @@
     <string name="player_audio_track_fallback">Áudio %1$d</string>
     <string name="player_subtitle_track_fallback">Legenda %1$d</string>
     <string name="player_external_chooser_title">Abrir stream com</string>
-    <string name="player_catchup_subtitle">%1$s · Replay Catch-up</string>
+    <string name="player_catchup_subtitle">%1$s · Replay sob demanda</string>
     <string name="player_replay_subtitle">%1$s · Reprise</string>
     <string name="player_rotate_multiwindow_toast">Gire o dispositivo ou redimensione a janela para mudar a orientação do vídeo.</string>
     <string name="multiview_default_preset_name">Multitela %1$d</string>
@@ -401,9 +401,9 @@
     <string name="err_limit_autodvr_rules">Limite máximo de %1$d regras de Auto-DVR atingido.</string>
     <string name="dvr_my_teams_none_enabled">Siga pelo menos um time em Meus times para gravar seus times automaticamente.</string>
     <string name="err_limit_extra_epg_sources">Limite máximo de %1$d fontes EPG extras atingido.</string>
-    <string name="err_limit_multiview_presets">Limite máximo de %1$d predefinições de Multi-View atingido.</string>
+    <string name="err_limit_multiview_presets">Limite máximo de %1$d predefinições de Multitela atingido.</string>
     <string name="cast_reject_dns_blocked">O destino do stream do Chromecast falhou na verificação de segurança de rede privada.</string>
-    <string name="err_backup_invalid_preset_id">ID de predefinição de Multi-View inválido no backup.</string>
+    <string name="err_backup_invalid_preset_id">ID de predefinição de Multitela inválido no backup.</string>
     <string name="err_backup_too_many_sources">O backup contém muitas fontes de playlist (máx. %1$d).</string>
     <string name="jellyfin_label">Jellyfin</string>
     <string name="jellyfin_not_connected">Jellyfin não conectado</string>
@@ -414,8 +414,8 @@
     <string name="jellyfin_err_connect_failed">Não foi possível conectar ao servidor Jellyfin</string>
     <string name="jellyfin_err_auth_failed">Falha ao entrar no Jellyfin</string>
     <string name="jellyfin_err_username_required">Informe seu usuário do Jellyfin</string>
-    <string name="jellyfin_err_quick_connect_disabled">Quick Connect está desativado neste servidor. Use usuário e senha.</string>
-    <string name="jellyfin_err_quick_connect_expired">Código Quick Connect expirado. Solicite um novo.</string>
+    <string name="jellyfin_err_quick_connect_disabled">A Conexão rápida está desativada neste servidor. Use usuário e senha.</string>
+    <string name="jellyfin_err_quick_connect_expired">Código de Conexão rápida expirado. Solicite um novo.</string>
     <string name="jellyfin_err_load_failed">Não foi possível carregar a biblioteca Jellyfin</string>
     <string name="jellyfin_err_playback_failed">Não foi possível iniciar a reprodução Jellyfin</string>
     <string name="vod_err_load_failed">Não foi possível carregar o catálogo VOD</string>
@@ -471,8 +471,8 @@
     <string name="user_sync_reachable">Servidor de sincronização acessível</string>
     <string name="user_sync_unreachable">Servidor de sincronização inacessível</string>
     <string name="user_sync_counts">Perfis sincronizados: %1$d. Favoritos sincronizados: %2$d.</string>
-    <string name="tmdb_key_saved">Chave da API do TMDB salva</string>
-    <string name="tmdb_key_cleared">Chave da API do TMDB removida</string>
+    <string name="tmdb_key_saved">Token do TMDB salvo</string>
+    <string name="tmdb_key_cleared">Token do TMDB removido</string>
     <string name="sports_box_score_failed">Falha ao carregar as estatísticas</string>
     <string name="user_sync_smb_path_required">O caminho de sincronização SMB é obrigatório</string>
     <string name="player_manual_archive_title">Arquivo · %1$s</string>

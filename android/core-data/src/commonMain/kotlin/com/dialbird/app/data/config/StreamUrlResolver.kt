@@ -793,7 +793,6 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         CatchupTemplateEngine.clearAllForTest()
     }
 
-    fun areConfiguredSecretsInitialized(): Boolean = configuredSecretsInitialized.value
     fun activeConfiguredSecrets(): Set<String> = activeConfiguredSecretsRef.value
     internal fun activeCompiledSecrets(): List<UrlSecurityPolicy.CompiledSecretMatcher> = activeCompiledSecretsRef.value
     fun httpsOnlyConfiguredSecrets(): Set<String> = httpsOnlyConfiguredSecretsRef.value
@@ -962,16 +961,10 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         return candidates
     }
 
-    fun resolveXtreamApiUrl(secrets: SourceSecrets, useBackupDns: Boolean = false): String =
-        resolveXtreamApiUrlAtDnsIndex(secrets, backupDnsIndex = if (useBackupDns) 1 else 0)
-
     fun resolveXtreamApiUrlAtDnsIndex(secrets: SourceSecrets, backupDnsIndex: Int = 0): String {
         val base = resolveEffectiveXtreamBaseAtDnsIndex(secrets, backupDnsIndex)
         return "$base/player_api.php"
     }
-
-    fun resolveEffectiveXtreamBase(secrets: SourceSecrets, useBackupDns: Boolean = false): String =
-        resolveEffectiveXtreamBaseAtDnsIndex(secrets, backupDnsIndex = if (useBackupDns) 1 else 0)
 
     fun resolveEffectiveXtreamBaseAtDnsIndex(secrets: SourceSecrets, backupDnsIndex: Int = 0): String {
         if (backupDnsIndex <= 0) {
@@ -980,12 +973,6 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         val candidates = resolveXtreamBaseCandidates(secrets)
         return candidates.getOrNull(backupDnsIndex) ?: normalizeXtreamBaseUrl(secrets.xtreamBaseUrl)
     }
-
-    fun resolveEffectiveEpgUrl(
-        source: PlaylistSourceEntity,
-        secrets: SourceSecrets,
-        useBackupDns: Boolean = false,
-    ): String = resolveEffectiveEpgUrlAtDnsIndex(source, secrets, backupDnsIndex = if (useBackupDns) 1 else 0)
 
     fun resolveEffectiveEpgUrlAtDnsIndex(
         source: PlaylistSourceEntity,
@@ -1171,20 +1158,6 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         allowPrivateLan = allowPrivateLan,
         expandTokens = ::expandTokens,
         isStrictHttpsCredentialsEnabled = ::isStrictHttpsCredentialsEnabled,
-    )
-
-    fun resolveSportsReplayPlayback(
-        replay: SportsReplayEntity,
-        source: PlaylistSourceEntity?,
-        secrets: SourceSecrets,
-        globalDefaultUserAgent: String = DEFAULT_USER_AGENT,
-        useBackupDns: Boolean = false,
-    ): ResolvedPlaybackRequest = resolveSportsReplayPlaybackAtDnsIndex(
-        replay = replay,
-        source = source,
-        secrets = secrets,
-        globalDefaultUserAgent = globalDefaultUserAgent,
-        backupDnsIndex = if (useBackupDns) 1 else 0,
     )
 
     fun resolveSportsReplayPlaybackAtDnsIndex(

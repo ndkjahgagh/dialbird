@@ -3,6 +3,8 @@ package com.dialbird.app
 import com.dialbird.app.data.db.StorageMaintenancePolicy.QuickCleanResult
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.vm.core.JvmSourceSyncPlatform
+import com.dialbird.app.vm.core.SourceSyncPlatform
 import com.dialbird.app.vm.core.StorePlatformHost
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -13,14 +15,9 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class StorageMaintenanceStoreTest {
     private class StoragePlatform : ControllableStorePlatformHost() {
-        val startupClears = AtomicInteger()
         val artworkClears = AtomicInteger()
         val playbackClears = AtomicInteger()
         val directoryWalks = AtomicInteger()
-
-        override fun clearStartupCatalogCache() {
-            startupClears.incrementAndGet()
-        }
 
         override fun clearArtworkCache() {
             artworkClears.incrementAndGet()
@@ -69,11 +66,17 @@ class StorageMaintenanceStoreTest {
     @Test
     fun quickCleanClearsEveryTemporaryCacheWhenNothingIsOpen() {
         val platform = StoragePlatform()
-        runIsolatedStoreTest(platform = platform) { store, _, _, _, _, _ ->
+        val startupClears = AtomicInteger()
+        val syncPlatform = object : SourceSyncPlatform by JvmSourceSyncPlatform() {
+            override fun clearStartupCache() {
+                startupClears.incrementAndGet()
+            }
+        }
+        runIsolatedStoreTest(platform = platform, sourceSyncPlatform = syncPlatform) { store, _, _, _, _, _ ->
             assertEquals(QuickCleanResult.CLEARED, store.quickCleanCaches())
             assertEquals(1, platform.artworkClears.get())
             assertEquals(1, platform.playbackClears.get())
-            assertTrue(awaitCondition { platform.startupClears.get() > 0 })
+            assertTrue(awaitCondition { startupClears.get() > 0 })
         }
     }
 

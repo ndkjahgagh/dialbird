@@ -59,10 +59,10 @@ import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.GuideSummaryCache
 import com.dialbird.app.sports.SportsChannelMatcher
 import com.dialbird.app.sports.TeamCompetitor
-import com.dialbird.app.ui.settings.hasMeaningfulFeedback
 import com.dialbird.app.ui.settings.hasMeaningfulRedactedFeedback
 import com.dialbird.app.ui.settings.redactFeedbackText
 import com.hierynomus.mssmb2.SMB2Dialect
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.FormBody
@@ -72,6 +72,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import com.dialbird.app.testing.DialbirdGlobalStateRule
+import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -82,7 +83,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -120,7 +120,6 @@ class Astra62AuditRegressionTest {
         assertFalse(SMB2Dialect.SMB_2_1 in strictCfg.supportedDialects)
 
         val err = SmbEncryptionRequiredException("Server negotiated SMB2_1 without encryption")
-        assertFalse(SmbRecordingStorage.isNonEncryptionFailure(err))
         assertEquals("ENCRYPTION_REQUIRED", SmbRecordingStorage.classifyTestErrorCode(err, allowFallback = false))
         assertEquals("ENCRYPTION_REQUIRED", SmbRecordingStorage.classifyTestErrorCode(err, allowFallback = true))
     }
@@ -225,7 +224,7 @@ class Astra62AuditRegressionTest {
             http = http,
         )
         try {
-            portal.connect()
+            runBlocking { portal.connectAsync() }
             fail("Expected IOException on 401 do_auth failure")
         } catch (_: IOException) {
             assertEquals(1, authCalls.get())
@@ -258,7 +257,7 @@ class Astra62AuditRegressionTest {
             http = http200AuthFail,
         )
         try {
-            portal2.connect()
+            runBlocking { portal2.connectAsync() }
             fail("Expected IOException on 200 Authorization failed. during get_profile")
         } catch (_: IOException) {
             assertEquals(1, profileCalls.get())
@@ -413,8 +412,8 @@ class Astra62AuditRegressionTest {
         assertFalse("my-super-secret-key" in redacted)
         assertFalse("anotherToken12345" in redacted)
         assertTrue(hasMeaningfulRedactedFeedback("Playback failed after channel switch"))
-        assertFalse(hasMeaningfulFeedback("Authorization: Bearer secretToken123"))
-        assertFalse(hasMeaningfulFeedback("Cookie: session_id=abc999; token=xyz888"))
+        assertFalse(hasMeaningfulRedactedFeedback(redactFeedbackText("Authorization: Bearer secretToken123")))
+        assertFalse(hasMeaningfulRedactedFeedback(redactFeedbackText("Cookie: session_id=abc999; token=xyz888")))
     }
 
     // #17, #19, #20, #43: Encrypted Extra EPG backup, compact JSON / default filtering, ID collisions, typed exceptions
@@ -512,7 +511,7 @@ class Astra62AuditRegressionTest {
         }
         val utf16Rows = mutableListOf<EpgProgramEntity>()
         XmltvStreamParser.parseAndStreamBatches(
-            rawStream = ByteArrayInputStream(utf16Out.toByteArray()),
+            source = Buffer().write(utf16Out.toByteArray()),
             sourceId = "s1",
             activeTvgIdsLower = setOf("espn"),
             windowStartEpochSec = nowSec - 3600,
@@ -523,7 +522,7 @@ class Astra62AuditRegressionTest {
         val latin1Xml = """<?xml version="1.0" encoding="ISO-8859-1"?><tv><programme channel="espn" start="$start" stop="$stop"><title>Café Night</title></programme></tv>"""
         val latin1Rows = mutableListOf<EpgProgramEntity>()
         XmltvStreamParser.parseAndStreamBatches(
-            rawStream = ByteArrayInputStream(latin1Xml.toByteArray(Charset.forName("ISO-8859-1"))),
+            source = Buffer().write(latin1Xml.toByteArray(Charset.forName("ISO-8859-1"))),
             sourceId = "s1",
             activeTvgIdsLower = setOf("espn"),
             windowStartEpochSec = nowSec - 3600,
@@ -694,7 +693,7 @@ class Astra62AuditRegressionTest {
         timeline.updatePartDuration(0, 120_000L)
         timeline.updatePartDuration(1, 180_000L)
 
-        assertEquals(150_000L, timeline.cumulativePositionMs(1, 30_000L))
+        assertEquals(150_000L, timeline.cumulativePositionMsOrNull(1, 30_000L))
         assertEquals(300_000L, timeline.totalDurationMs(0L))
         assertEquals(1 to 40_000L, timeline.resolvePartAndOffset(160_000L))
         // Relative +60s jump from 90s in Part 0 crosses smoothly into 30s of Part 1

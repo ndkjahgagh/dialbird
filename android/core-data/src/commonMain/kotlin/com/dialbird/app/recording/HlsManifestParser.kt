@@ -8,18 +8,11 @@ sealed interface HlsPlaylist {
     val baseUri: String
 }
 
-enum class HlsPlaylistType {
-    UNKNOWN,
-    EVENT,
-    VOD,
-}
-
 data class HlsEncryptionKey(
     val method: String,
     val uri: String? = null,
     val iv: String? = null,
     val keyFormat: String? = null,
-    val keyFormatVersions: String? = null,
 )
 
 data class HlsInitSegment(
@@ -36,21 +29,16 @@ data class HlsMediaRendition(
     val language: String? = null,
     val url: String? = null,
     val isDefault: Boolean = false,
-    val isAutoselect: Boolean = false,
     val isForced: Boolean = false,
 )
 
 data class HlsVariant(
     val url: String,
     val bandwidth: Long,
-    val averageBandwidth: Long? = null,
     val codecs: String? = null,
     val resolution: String? = null,
     val frameRate: Double? = null,
     val audioGroupId: String? = null,
-    val videoGroupId: String? = null,
-    val subtitlesGroupId: String? = null,
-    val closedCaptionsGroupId: String? = null,
     val isTrickPlay: Boolean = false,
 )
 
@@ -62,7 +50,6 @@ data class HlsMultivariantPlaylist(
     val subtitles: List<HlsMediaRendition> = emptyList(),
     val closedCaptions: List<HlsMediaRendition> = emptyList(),
     val sessionKeys: List<HlsEncryptionKey> = emptyList(),
-    val hasIndependentSegments: Boolean = false,
 ) : HlsPlaylist
 
 data class HlsSegment(
@@ -75,7 +62,6 @@ data class HlsSegment(
     val byteRangeOffset: Long = 0L,
     val byteRangeLength: Long = -1L,
     val hasGapTag: Boolean = false,
-    val programDateTime: String? = null,
 )
 
 data class HlsMediaPlaylist(
@@ -84,8 +70,6 @@ data class HlsMediaPlaylist(
     val mediaSequence: Long = 0L,
     val discontinuitySequence: Int = 0,
     val hasEndTag: Boolean = false,
-    val playlistType: HlsPlaylistType = HlsPlaylistType.UNKNOWN,
-    val hasIndependentSegments: Boolean = false,
     val protectionSchemes: String? = null,
     val segments: List<HlsSegment> = emptyList(),
 ) : HlsPlaylist
@@ -100,17 +84,14 @@ object HlsManifestParser {
     private const val TAG_TARGET_DURATION = "#EXT-X-TARGETDURATION:"
     private const val TAG_MEDIA_SEQUENCE = "#EXT-X-MEDIA-SEQUENCE:"
     private const val TAG_DISCONTINUITY_SEQUENCE = "#EXT-X-DISCONTINUITY-SEQUENCE:"
-    private const val TAG_PLAYLIST_TYPE = "#EXT-X-PLAYLIST-TYPE:"
     private const val TAG_DISCONTINUITY = "#EXT-X-DISCONTINUITY"
     private const val TAG_ENDLIST = "#EXT-X-ENDLIST"
     private const val TAG_GAP = "#EXT-X-GAP"
-    private const val TAG_INDEPENDENT_SEGMENTS = "#EXT-X-INDEPENDENT-SEGMENTS"
     private const val TAG_MAP = "#EXT-X-MAP:"
     private const val TAG_KEY = "#EXT-X-KEY:"
     private const val TAG_SESSION_KEY = "#EXT-X-SESSION-KEY:"
     private const val TAG_EXTINF = "#EXTINF:"
     private const val TAG_BYTERANGE = "#EXT-X-BYTERANGE:"
-    private const val TAG_PROGRAM_DATE_TIME = "#EXT-X-PROGRAM-DATE-TIME:"
     private const val TAG_STREAM_INF = "#EXT-X-STREAM-INF:"
     private const val TAG_I_FRAME_STREAM_INF = "#EXT-X-I-FRAME-STREAM-INF:"
     private const val TAG_MEDIA = "#EXT-X-MEDIA:"
@@ -186,7 +167,6 @@ object HlsManifestParser {
         val subtitles = ArrayList<HlsMediaRendition>()
         val closedCaptions = ArrayList<HlsMediaRendition>()
         val sessionKeys = ArrayList<HlsEncryptionKey>()
-        var hasIndependentSegments = false
         var pendingStreamAttrs: Map<String, String>? = null
 
         for (i in startIdx until lines.size) {
@@ -196,9 +176,6 @@ object HlsManifestParser {
             when {
                 line.startsWith(TAG_DEFINE) -> {
                     parseDefine(line.removePrefix(TAG_DEFINE), baseUri, variables)
-                }
-                line == TAG_INDEPENDENT_SEGMENTS -> {
-                    hasIndependentSegments = true
                 }
                 line.startsWith(TAG_SESSION_KEY) -> {
                     val attrs = parseAttributes(line.removePrefix(TAG_SESSION_KEY))
@@ -217,7 +194,6 @@ object HlsManifestParser {
                         language = attrs["LANGUAGE"],
                         url = uri,
                         isDefault = attrs["DEFAULT"].equals("YES", ignoreCase = true),
-                        isAutoselect = attrs["AUTOSELECT"].equals("YES", ignoreCase = true),
                         isForced = attrs["FORCED"].equals("YES", ignoreCase = true),
                     )
                     when (type) {
@@ -235,10 +211,8 @@ object HlsManifestParser {
                         HlsVariant(
                             url = resolveUri(baseUri, rawUri),
                             bandwidth = bw,
-                            averageBandwidth = attrs["AVERAGE-BANDWIDTH"]?.toLongOrNull(),
                             codecs = attrs["CODECS"],
                             resolution = attrs["RESOLUTION"],
-                            videoGroupId = attrs["VIDEO"],
                             isTrickPlay = true,
                         ),
                     )
@@ -258,14 +232,10 @@ object HlsManifestParser {
                             HlsVariant(
                                 url = resolveUri(baseUri, line),
                                 bandwidth = bw,
-                                averageBandwidth = attrs["AVERAGE-BANDWIDTH"]?.toLongOrNull(),
                                 codecs = attrs["CODECS"],
                                 resolution = attrs["RESOLUTION"],
                                 frameRate = attrs["FRAME-RATE"]?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 },
                                 audioGroupId = attrs["AUDIO"],
-                                videoGroupId = attrs["VIDEO"],
-                                subtitlesGroupId = attrs["SUBTITLES"],
-                                closedCaptionsGroupId = attrs["CLOSED-CAPTIONS"],
                                 isTrickPlay = false,
                             ),
                         )
@@ -282,7 +252,6 @@ object HlsManifestParser {
             subtitles = subtitles,
             closedCaptions = closedCaptions,
             sessionKeys = sessionKeys,
-            hasIndependentSegments = hasIndependentSegments,
         )
     }
 
@@ -296,8 +265,6 @@ object HlsManifestParser {
         var mediaSequence = 0L
         var discontinuitySequence = 0
         var hasEndTag = false
-        var playlistType = HlsPlaylistType.UNKNOWN
-        var hasIndependentSegments = false
         var protectionSchemes: String? = null
 
         var relativeDiscontinuitySeq = 0
@@ -315,7 +282,6 @@ object HlsManifestParser {
         var pendingTitle = ""
         var pendingByteRange: Pair<Long?, Long>? = null // (explicitOffset, length)
         var pendingGap = false
-        var pendingProgramDateTime: String? = null
 
         var lastSegmentUri: String? = null
         var lastSegmentByteRangeEnd = 0L
@@ -342,16 +308,6 @@ object HlsManifestParser {
                     discontinuitySequence = line.removePrefix(TAG_DISCONTINUITY_SEQUENCE).trim().toIntOrNull()
                         ?: throw HlsManifestParseException("Invalid #EXT-X-DISCONTINUITY-SEQUENCE: $line")
                 }
-                line.startsWith(TAG_PLAYLIST_TYPE) -> {
-                    playlistType = when (line.removePrefix(TAG_PLAYLIST_TYPE).trim().uppercase()) {
-                        "VOD" -> HlsPlaylistType.VOD
-                        "EVENT" -> HlsPlaylistType.EVENT
-                        else -> HlsPlaylistType.UNKNOWN
-                    }
-                }
-                line == TAG_INDEPENDENT_SEGMENTS -> {
-                    hasIndependentSegments = true
-                }
                 line == TAG_ENDLIST -> {
                     hasEndTag = true
                 }
@@ -360,9 +316,6 @@ object HlsManifestParser {
                 }
                 line == TAG_GAP -> {
                     pendingGap = true
-                }
-                line.startsWith(TAG_PROGRAM_DATE_TIME) -> {
-                    pendingProgramDateTime = line.removePrefix(TAG_PROGRAM_DATE_TIME).trim()
                 }
                 line.startsWith(TAG_KEY) -> {
                     val attrs = parseAttributes(line.removePrefix(TAG_KEY))
@@ -447,14 +400,12 @@ object HlsManifestParser {
                             byteRangeOffset = byteRangeOffset,
                             byteRangeLength = byteRangeLength,
                             hasGapTag = pendingGap,
-                            programDateTime = pendingProgramDateTime,
                         ),
                     )
                     pendingDurationUs = null
                     pendingTitle = ""
                     pendingByteRange = null
                     pendingGap = false
-                    pendingProgramDateTime = null
                 }
             }
         }
@@ -476,8 +427,6 @@ object HlsManifestParser {
             mediaSequence = mediaSequence,
             discontinuitySequence = discontinuitySequence,
             hasEndTag = hasEndTag,
-            playlistType = playlistType,
-            hasIndependentSegments = hasIndependentSegments,
             protectionSchemes = protectionSchemes,
             segments = segments,
         )
@@ -522,7 +471,6 @@ object HlsManifestParser {
             uri = uri,
             iv = attrs["IV"],
             keyFormat = attrs["KEYFORMAT"],
-            keyFormatVersions = attrs["KEYFORMATVERSIONS"],
         )
     }
 

@@ -16,17 +16,14 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.ingest.DispatcharrUrls
 import com.dialbird.app.data.ingest.HdHomeRunClient
 import com.dialbird.app.data.ingest.StalkerPortal
-import com.dialbird.app.data.config.TmdbConfig
 import com.dialbird.app.data.config.UserSyncBackend
 import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.db.PlaylistSourceEntity
-import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.mapping.ChannelGrouping
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.api.PlayerSlotState
-import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TextCue
 import com.dialbird.app.player.api.PlaybackEngine
@@ -122,9 +119,6 @@ object AppleStringsBridgeFactory {
     }
 }
 
-fun createAppleStrings(delegate: AppleStringsDelegate): Strings =
-    AppleStringsBridgeFactory.create(delegate)
-
 /**
  * Base class for Swift [PlayerSlotHandle] implementations that resolves portal/dynamic URLs inside
  * Kotlin coroutines before invoking the plain synchronous [openResolvedStream] callback.
@@ -194,15 +188,9 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
 
     fun slotState(slotId: Int): PlayerSlotState? = _slots.value[slotId]
 
-    fun putSlotState(slotId: Int, state: PlayerSlotState) {
-        _slots.update { cur -> cur + (slotId to state) }
-    }
-
     fun removeSlotState(slotId: Int) {
         _slots.update { cur -> cur - slotId }
     }
-
-    fun currentPrepGen(slotId: Int): Long = _slots.value[slotId]?.prepGen ?: 0L
 
     fun beginOrUpdateSlotOpening(
         slotId: Int,
@@ -404,10 +392,6 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         snapshotListeners().forEach { it.onExternalPlaybackCommand(slotId, wantPlay) }
     }
 
-    fun notifyExternalStopCommand(slotId: Int) {
-        snapshotListeners().forEach { it.onExternalStopCommand(slotId) }
-    }
-
     fun notifyStreamEnded(slotId: Int) {
         updateSlotPlaybackStatus(
             slotId = slotId,
@@ -417,23 +401,6 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
             isConnecting = false,
         )
         snapshotListeners().forEach { it.onStreamEnded(slotId) }
-    }
-
-    fun notifyStreamUnavailable(slotId: Int, errorCode: PlaybackErrorCode, message: String) {
-        _slots.update { cur ->
-            val prev = cur[slotId] ?: return@update cur
-            cur + (
-                slotId to prev.copy(
-                    status = SlotPlaybackStatus.ERROR,
-                    isPlaying = false,
-                    isBuffering = false,
-                    isConnecting = false,
-                    errorCode = errorCode,
-                    errorMessage = message,
-                )
-            )
-        }
-        snapshotListeners().forEach { it.onStreamUnavailable(slotId, errorCode, message) }
     }
 
     fun emitSlotError(
@@ -621,91 +588,6 @@ object AppleModelBuilders {
         dispatcharrApiUsername: String,
         dispatcharrApiPassword: String,
         dispatcharrApiToken: String,
-    ): SourceSecrets = makeSourceSecrets(
-        playlistUrl = playlistUrl,
-        epgUrl = epgUrl,
-        xtreamBaseUrl = xtreamBaseUrl,
-        xtreamBackupBaseUrl = xtreamBackupBaseUrl,
-        xtreamUsername = xtreamUsername,
-        xtreamPassword = xtreamPassword,
-        portalUrl = portalUrl,
-        portalMac = portalMac,
-        portalUser = portalUser,
-        portalPassword = portalPassword,
-        hdhomerunHost = hdhomerunHost,
-        dispatcharrUrl = dispatcharrUrl,
-        dispatcharrProfile = dispatcharrProfile,
-        dispatcharrApiUsername = dispatcharrApiUsername,
-        dispatcharrApiPassword = dispatcharrApiPassword,
-        dispatcharrApiToken = dispatcharrApiToken,
-        exportHeaderName = "",
-        exportHeaderValue = "",
-        configuredMaxConnections = null,
-        sharedConnectionAccount = "",
-    )
-
-    fun makeSourceSecrets(
-        playlistUrl: String,
-        epgUrl: String,
-        xtreamBaseUrl: String,
-        xtreamBackupBaseUrl: String,
-        xtreamUsername: String,
-        xtreamPassword: String,
-        portalUrl: String,
-        portalMac: String,
-        portalUser: String,
-        portalPassword: String,
-        hdhomerunHost: String,
-        dispatcharrUrl: String,
-        dispatcharrProfile: String,
-        dispatcharrApiUsername: String,
-        dispatcharrApiPassword: String,
-        dispatcharrApiToken: String,
-        exportHeaderName: String,
-        exportHeaderValue: String,
-        configuredMaxConnections: Int?,
-        sharedConnectionAccount: String,
-    ): SourceSecrets = makeSourceSecrets(
-        playlistUrl = playlistUrl,
-        epgUrl = epgUrl,
-        xtreamBaseUrl = xtreamBaseUrl,
-        xtreamBackupBaseUrl = xtreamBackupBaseUrl,
-        xtreamUsername = xtreamUsername,
-        xtreamPassword = xtreamPassword,
-        portalUrl = portalUrl,
-        portalMac = portalMac,
-        portalUser = portalUser,
-        portalPassword = portalPassword,
-        hdhomerunHost = hdhomerunHost,
-        dispatcharrUrl = dispatcharrUrl,
-        dispatcharrProfile = dispatcharrProfile,
-        dispatcharrApiUsername = dispatcharrApiUsername,
-        dispatcharrApiPassword = dispatcharrApiPassword,
-        dispatcharrApiToken = dispatcharrApiToken,
-        exportHeaderName = exportHeaderName,
-        exportHeaderValue = exportHeaderValue,
-        configuredMaxConnections = configuredMaxConnections,
-        sharedConnectionAccount = sharedConnectionAccount,
-        xtreamFallbackBaseUrls = emptyList(),
-    )
-
-    fun makeSourceSecrets(
-        playlistUrl: String,
-        epgUrl: String,
-        xtreamBaseUrl: String,
-        xtreamBackupBaseUrl: String,
-        xtreamUsername: String,
-        xtreamPassword: String,
-        portalUrl: String,
-        portalMac: String,
-        portalUser: String,
-        portalPassword: String,
-        hdhomerunHost: String,
-        dispatcharrUrl: String,
-        dispatcharrProfile: String,
-        dispatcharrApiUsername: String,
-        dispatcharrApiPassword: String,
-        dispatcharrApiToken: String,
         exportHeaderName: String,
         exportHeaderValue: String,
         configuredMaxConnections: Int?,
@@ -753,54 +635,6 @@ object AppleModelBuilders {
         password = password,
         domain = domain,
         allowUnencryptedSmb2Fallback = allowUnencryptedSmb2Fallback,
-    )
-
-    fun makeDiagnosticsSnapshot(
-        videoWidth: Int,
-        videoHeight: Int,
-        frameRate: Float,
-        videoMime: String,
-        videoCodec: String,
-        videoBitrateKbps: Int,
-        audioMime: String,
-        audioChannels: Int,
-        audioSampleRateHz: Int,
-        bufferedDurationMs: Long,
-        droppedFrames: Int,
-        decoderMode: String,
-        isLive: Boolean,
-        playbackSpeed: Float,
-        hdrFormat: String,
-    ): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot(
-        videoWidth = videoWidth,
-        videoHeight = videoHeight,
-        frameRate = frameRate,
-        videoMime = videoMime,
-        videoCodec = videoCodec,
-        videoBitrateKbps = videoBitrateKbps,
-        bitrateEstimated = false,
-        audioMime = audioMime,
-        audioChannels = audioChannels,
-        audioSampleRateHz = audioSampleRateHz,
-        bufferedDurationMs = bufferedDurationMs,
-        droppedFrames = droppedFrames,
-        decoderMode = decoderMode,
-        isLive = isLive,
-        playbackSpeed = playbackSpeed,
-        hdrFormat = hdrFormat,
-    )
-
-    fun copyRecordingWith(
-        item: Recording,
-        status: String,
-        detail: String,
-        smbRelativePath: String?,
-        smbTargetId: String?,
-    ): Recording = item.copy(
-        status = status,
-        detail = detail,
-        smbRelativePath = smbRelativePath,
-        smbTargetId = smbTargetId,
     )
 
     fun makeMediaTrackOption(
@@ -893,8 +727,6 @@ object AppleModelBuilders {
     fun makeChannelGroupingReset(primaryId: String): ChannelGrouping.Edit =
         ChannelGrouping.Edit.Reset(primaryId = primaryId)
 
-    fun makeTextCue(text: String): TextCue = TextCue(text = text)
-
     fun makeQrMatrix(width: Int, height: Int, bits: BooleanArray): QrMatrix =
         QrMatrix(width = width, height = height, bits = bits)
 
@@ -935,24 +767,6 @@ object AppleModelBuilders {
         externalSubtitles = emptyList(),
     )
 
-    fun makeUserProfile(
-        id: String = "",
-        name: String,
-        avatarColor: String = "#38BDF8",
-        isKidsProfile: Boolean = false,
-        pinHash: String = "",
-        allowedGroupsJson: String? = null,
-        countryFilterJson: String? = null,
-    ): UserProfileEntity = UserProfileEntity(
-        id = id,
-        name = name,
-        avatarColor = avatarColor,
-        isKidsProfile = isKidsProfile,
-        pinHash = pinHash,
-        allowedGroupsJson = allowedGroupsJson,
-        countryFilterJson = countryFilterJson,
-    )
-
     fun makeUserSyncConfig(
         enabled: Boolean,
         backend: UserSyncBackend,
@@ -971,14 +785,6 @@ object AppleModelBuilders {
         webDavAllowPrivateLanHttp = webDavAllowPrivateLanHttp,
         smbRelativePath = smbRelativePath,
         syncPassphrase = syncPassphrase,
-    )
-
-    fun makeTmdbConfig(
-        enabled: Boolean,
-        apiReadAccessToken: String = "",
-    ): TmdbConfig = TmdbConfig(
-        enabled = enabled,
-        apiReadAccessToken = apiReadAccessToken,
     )
 }
 
@@ -1000,7 +806,6 @@ object AppleResultFactories {
     fun smbTextReadError(): SmbTextReadResult = SmbTextReadResult.ReadError
 
     fun recordingRemoved(): RecordingRemoveResult = RecordingRemoveResult.Removed
-    fun recordingBlockedActive(): RecordingRemoveResult = RecordingRemoveResult.BlockedActive
     fun recordingNasMismatch(): RecordingRemoveResult = RecordingRemoveResult.NasTargetMismatch
     fun recordingStorageDeleteFailed(storage: String, reason: String): RecordingRemoveResult =
         RecordingRemoveResult.StorageDeleteFailed(storage = storage, reason = reason)

@@ -17,6 +17,7 @@ import com.dialbird.app.data.mapping.CountryChannelFilter
 import com.dialbird.app.data.mapping.CountryFilterConfig
 import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.data.mapping.SmartChannelMapper
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -24,7 +25,6 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.ByteArrayInputStream
 
 class Phase0aFeaturesTest {
 
@@ -158,7 +158,7 @@ class Phase0aFeaturesTest {
 
         val collected = mutableListOf<EpgProgramEntity>()
         val stats = XmltvStreamParser.parseAndStreamBatches(
-            rawStream = ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)),
+            source = Buffer().write(xml.toByteArray(Charsets.UTF_8)),
             sourceId = "src1",
             activeTvgIdsLower = targets.map { it.tvgIdLower }.toSet(),
             windowStartEpochSec = 0L,
@@ -197,7 +197,7 @@ class Phase0aFeaturesTest {
         )
         val collected = mutableListOf<EpgProgramEntity>()
         val stats = XmltvStreamParser.parseAndStreamBatches(
-            rawStream = ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)),
+            source = Buffer().write(xml.toByteArray(Charsets.UTF_8)),
             sourceId = "src_late",
             activeTvgIdsLower = setOf("dialbird-name:ch_late"),
             windowStartEpochSec = 0L,

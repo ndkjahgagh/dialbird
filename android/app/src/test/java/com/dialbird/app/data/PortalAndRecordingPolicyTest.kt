@@ -5,6 +5,7 @@ import com.dialbird.app.data.ingest.StalkerPortal
 import com.dialbird.app.data.mapping.SportsReplayFilter
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.StreamCapacity
+import kotlinx.coroutines.runBlocking
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -14,7 +15,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PortalAndRecordingPolicyTest {
-    @Test fun registeredPortalResolvesLiveAndReplayGrantsAndOnlyRequestsSportsCategories() {
+    @Test fun registeredPortalResolvesLiveAndReplayGrantsAndOnlyRequestsSportsCategories() = runBlocking<Unit> {
         val identities = SourceSecrets(portalUrl = "https://portal.example/stalker_portal/c/",
             portalMac = "00:1A:79:00:01:02", portalUser = "fixture", portalPassword = "fixture-secret")
         var sessions = 0
@@ -54,22 +55,20 @@ class PortalAndRecordingPolicyTest {
             Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(if (missing) 404 else 200)
                 .message("fixture").body("""{"js":$json}""".toResponseBody()).build()
         }.build()
-        fun connect() = StalkerPortal(identities, "Dialbird", http).connect()
+        suspend fun connect() = StalkerPortal(identities, "Dialbird", http).connectAsync()
         val portal = connect()
         var live = ""
-        kotlinx.coroutines.runBlocking {
-            portal.channelsAsync { channel, cmd -> assertEquals("Match.One", channel.tvgId); assertEquals("Sports", channel.rawGroup); live = cmd }
-        }
-        assertEquals("Final", portal.guide("s", mapOf("24" to "Match.One")).single().title)
-        val replay = portal.sportsReplays("s") { "protected/$it" }.single()
+        portal.channelsAsync { channel, cmd -> assertEquals("Match.One", channel.tvgId); assertEquals("Sports", channel.rawGroup); live = cmd }
+        assertEquals("Final", portal.guideAsync("s", mapOf("24" to "Match.One")).single().title)
+        val replay = portal.sportsReplaysAsync("s") { "protected/$it" }.single()
         assertEquals(listOf("9"), catalogRequests)
         assertEquals("protected/vod:1", replay.streamRef)
         assertEquals("Warriors vs Suns", replay.title)
-        val first = connect().tune(live)
-        val second = connect().tune(live)
+        val first = connect().tuneAsync(live)
+        val second = connect().tuneAsync(live)
         assertNotEquals(first.url, second.url)
         assertTrue(second.headers.isEmpty())
-        assertTrue(connect().tune(replay.streamRef.removePrefix("protected/"), replay = true).url.contains("/vod/"))
+        assertTrue(connect().tuneAsync(replay.streamRef.removePrefix("protected/"), replay = true).url.contains("/vod/"))
         assertTrue(runCatching { StalkerPortal.endpoints("http://portal.example/c/") }.isFailure)
         assertFalse(StalkerPortal.validMac("wrong"))
     }

@@ -1745,7 +1745,7 @@ class V340RemediationCoreDataTest {
             channelNumber = null,
             logoUrl = "",
         )
-        val mapped = SmartChannelMapper.buildChannelEntitiesForSource(rawSrc, listOf(emptyCsLocal), 1_750_000_000L, prefs)
+        val mapped = listOfNotNull(SmartChannelMapper.streamingMapper(rawSrc, 1_750_000_000L, prefs)(emptyCsLocal))
         assertTrue(mapped.none { it.bucket == "Local TV" || it.bucket == "Regional TV" })
 
         // B) VodMetadataEnricher persists 24h negative cache on 404/empty search

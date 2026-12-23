@@ -133,7 +133,7 @@ class V343EntryHeaderScopeTest {
         assertEquals(mapOf("Cookie" to "sid=vlc-cookie"), StoredStreamHeaders.decode(episode.streamHeadersRef))
 
         val repo = IptvVodRepository(httpClient = IptvHttpClient())
-        val moviePlayback = repo.resolvePlayback(
+        val moviePlayback = repo.resolvePlaybackAtDnsIndex(
             source = source,
             secrets = SourceSecrets(),
             item = big,
@@ -141,7 +141,7 @@ class V343EntryHeaderScopeTest {
         )
         assertEquals("sid=attr-cookie", moviePlayback.headers["Cookie"])
         assertEquals("https://site.example.invalid", moviePlayback.headers["Origin"])
-        val episodePlayback = repo.resolvePlayback(
+        val episodePlayback = repo.resolvePlaybackAtDnsIndex(
             source = source,
             secrets = SourceSecrets(),
             item = series,
@@ -149,7 +149,7 @@ class V343EntryHeaderScopeTest {
             globalDefaultUserAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
         )
         assertEquals("sid=vlc-cookie", episodePlayback.headers["Cookie"])
-        val plainPlayback = repo.resolvePlayback(
+        val plainPlayback = repo.resolvePlaybackAtDnsIndex(
             source = source,
             secrets = SourceSecrets(),
             item = plain,

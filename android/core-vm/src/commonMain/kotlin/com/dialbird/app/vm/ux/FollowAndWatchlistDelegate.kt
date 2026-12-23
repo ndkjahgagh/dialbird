@@ -501,13 +501,11 @@ internal class FollowAndWatchlistDelegate(
                     matches.add(
                         FollowedProgrammeMatch(
                             ruleId = rule.id,
-                            ruleTitleQuery = rule.titleQuery,
                             channelId = chId,
                             channelTitle = chTitle,
                             programTitle = prog.title,
                             startEpochSec = prog.startEpochSec,
                             endEpochSec = prog.endEpochSec,
-                            autoRecordScheduled = scheduledDvr,
                         ),
                     )
                 }

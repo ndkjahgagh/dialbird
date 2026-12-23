@@ -124,18 +124,6 @@ enum AppleStreamSecurity {
         return roots
     }
 
-    static func isAllowedPlaybackURLString(_ raw: String) -> Bool {
-        if raw.unicodeScalars.contains(where: { $0.value == 0x0D || $0.value == 0x0A || $0.value == 0x00 }) {
-            return false
-        }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let url = URL(string: trimmed) else {
-            return false
-        }
-        return isAllowedPlaybackURL(url)
-    }
-
     static func isAllowedPlaybackURL(_ url: URL) -> Bool {
         let raw = url.absoluteString
         guard !raw.unicodeScalars.contains(where: { $0.value == 0x0D || $0.value == 0x0A || $0.value == 0x00 }),
@@ -387,32 +375,17 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
     private static let rangeProbeDeadline: TimeInterval = 5
     private static let maxRedirects = 10
     private let lock = NSLock()
-    private var policyContexts: [Int: RedirectPolicyContext] = [:]
     private var policyHopStates: [Int: HopProgress] = [:]
     private var streamStates: [ObjectIdentifier: StreamTaskState] = [:]
     private var probeStates: [ObjectIdentifier: StreamTaskState] = [:]
     private var activeStreamsByRoute: [String: [ObjectIdentifier: StreamTaskState]] = [:]
     private var ordinaryProbeCache: [OrdinaryProbeKey: TimeInterval] = [:]
-    private var defaultPolicy: RedirectPolicyContext?
+    private let defaultPolicy: RedirectPolicyContext?
     fileprivate weak var ownerProxy: AppleOriginBoundAuthProxy?
 
     init(defaultPolicy: RedirectPolicyContext? = nil) {
         self.defaultPolicy = defaultPolicy
         super.init()
-    }
-
-    func registerTaskPolicy(
-        taskIdentifier: Int,
-        initialOrigin: AppleStreamSecurity.NormalizedOrigin?,
-        customAuthHeaderNames: Set<String> = []
-    ) {
-        lock.lock()
-        policyContexts[taskIdentifier] = RedirectPolicyContext(
-            initialOrigin: initialOrigin,
-            customAuthHeaderNames: customAuthHeaderNames
-        )
-        policyHopStates[taskIdentifier] = HopProgress()
-        lock.unlock()
     }
 
     fileprivate func trackStreamState(_ state: StreamTaskState) {
@@ -519,7 +492,7 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         let probeStreamState = probeStates[taskKey]
         let isProbe = (probeStreamState != nil)
         let streamState = isProbe ? probeStreamState : streamStates[taskKey]
-        let registered = streamState?.policy ?? (isProbe ? nil : (policyContexts[task.taskIdentifier] ?? defaultPolicy))
+        let registered = streamState?.policy ?? (isProbe ? nil : defaultPolicy)
         let priorHop: HopProgress
         if let streamState {
             priorHop = streamState.hopProgress
@@ -1170,7 +1143,6 @@ final class AppleOriginBoundRedirectDelegate: NSObject, URLSessionDataDelegate, 
         if let state {
             untrackStreamStateLocked(state)
         } else {
-            policyContexts.removeValue(forKey: task.taskIdentifier)
             policyHopStates.removeValue(forKey: task.taskIdentifier)
         }
         let cancelled = state?.cancelled ?? true

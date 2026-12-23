@@ -132,15 +132,6 @@ internal fun drainSmallRedirectBodyAndClose(
     }
 }
 
-sealed class ConditionalHttpResult {
-    data object NotModified : ConditionalHttpResult()
-    data class Modified(
-        val response: Response,
-        val etag: String,
-        val lastModified: String,
-    ) : ConditionalHttpResult()
-}
-
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 actual class IptvHttpClient private constructor(
     private val baseClientProvider: () -> OkHttpClient,
@@ -412,36 +403,6 @@ actual class IptvHttpClient private constructor(
         allowPrivateLan = allowPrivateLan,
     )
 
-    fun openStreamConditional(
-        url: String,
-        userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
-        headers: Map<String, String> = emptyMap(),
-        etag: String = "",
-        lastModified: String = "",
-        longGuideImport: Boolean = false,
-        allowPrivateLan: Boolean = false,
-    ): ConditionalHttpResult = executeStreamConditionalBlocking(
-        url = url,
-        userAgent = userAgent,
-        headers = headers,
-        etag = etag,
-        lastModified = lastModified,
-        longGuideImport = longGuideImport,
-        allowPrivateLan = allowPrivateLan,
-    )
-
-    fun fetchText(
-        url: String,
-        userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
-        headers: Map<String, String> = emptyMap(),
-        maxBytes: Int = 16 * 1024 * 1024,
-        allowPrivateLan: Boolean = false,
-    ): String {
-        openStream(url, userAgent, headers, allowPrivateLan = allowPrivateLan).use { resp ->
-            return readResponseTextBounded(resp, maxBytes)
-        }
-    }
-
     private fun readResponseTextBounded(resp: Response, maxBytes: Int): String {
         val body = resp.body
         val source = body.source()
@@ -507,51 +468,6 @@ actual class IptvHttpClient private constructor(
             throw IOException("HTTP $code")
         }
         return wrapUnregisterOnClose(resp, call, null, cancelHook)
-    }
-
-    private fun executeStreamConditionalBlocking(
-        url: String,
-        userAgent: String,
-        headers: Map<String, String>,
-        etag: String,
-        lastModified: String,
-        longGuideImport: Boolean,
-        allowPrivateLan: Boolean,
-    ): ConditionalHttpResult {
-        val req = buildRequest(url, userAgent, headers, etag = etag, lastModified = lastModified, allowPrivateLan = allowPrivateLan)
-        val call = client.newCall(req)
-        // The call remains open while parsing and Room stage batches. A large guide
-        // can make continuous progress beyond the interactive request deadline on a TV.
-        if (longGuideImport) call.timeout().timeout(20, TimeUnit.MINUTES)
-        val cancelHook = SyncCancelHandle { runCatching { call.cancel() } }
-        SyncRequests.register(call)
-        val resp = try {
-            call.execute()
-        } catch (t: Throwable) {
-            SyncRequests.unregister(call)
-            throw t
-        }
-        if (resp.code == 304) {
-            resp.close()
-            SyncRequests.unregister(call)
-            if (resp.request.header("If-None-Match").isNullOrBlank() && resp.request.header("If-Modified-Since").isNullOrBlank()) {
-                throw IOException("Unexpected 304 for an unconditional request")
-            }
-            return ConditionalHttpResult.NotModified
-        }
-        if (!resp.isSuccessful) {
-            val code = resp.code
-            resp.close()
-            SyncRequests.unregister(call)
-            throw IOException("HTTP $code")
-        }
-        val newEtag = resp.header("ETag").orEmpty().trim()
-        val newLastMod = resp.header("Last-Modified").orEmpty().trim()
-        return ConditionalHttpResult.Modified(
-            response = wrapUnregisterOnClose(resp, call, null, cancelHook),
-            etag = newEtag,
-            lastModified = newLastMod,
-        )
     }
 
     private fun wrapUnregisterOnClose(

@@ -1391,7 +1391,6 @@ class PlexJellyfinVodRemediationTest {
             playback = NoOpPlaybackHost(),
             secretStore = secrets,
             strings = KeyTokenStrings,
-            persistEnabled = {},
             repoFactory = { IptvVodRepository(IptvHttpClient(mockOkHttp)) },
             ioDispatcher = dispatcher,
         )

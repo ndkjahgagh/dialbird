@@ -281,13 +281,13 @@ class WaveP31B1RemediationTest {
             endEpochSec = nowSec + 4500L,
             title = "Brief News Hour",
         )
-        val picks = AutoDvrRuleEvaluator.findNewProgramsToSchedule(
+        val picks = AutoDvrRuleEvaluator.planNewProgramsToSchedule(
             rules = listOf(rule),
             upcomingPrograms = listOf(ep1, ep2),
             channels = listOf(ch),
             existingRecordings = emptyList(),
             nowSec = nowSec,
-        )
+        ).candidates
         assertEquals(2, picks.size)
 
         val existingEp1 = Recording(
@@ -302,13 +302,13 @@ class WaveP31B1RemediationTest {
             endMs = (nowSec + 4200L) * 1000L,
             status = Recording.SCHEDULED,
         )
-        val picksAfterExisting = AutoDvrRuleEvaluator.findNewProgramsToSchedule(
+        val picksAfterExisting = AutoDvrRuleEvaluator.planNewProgramsToSchedule(
             rules = listOf(rule),
             upcomingPrograms = listOf(ep1ShiftedSameTitle, ep2),
             channels = listOf(ch),
             existingRecordings = listOf(existingEp1),
             nowSec = nowSec,
-        )
+        ).candidates
         assertEquals(1, picksAfterExisting.size)
         assertEquals("Brief Sports Desk", picksAfterExisting.single().title)
     }
@@ -356,13 +356,13 @@ class WaveP31B1RemediationTest {
             endEpochSec = nowSec + 14_400L,
             title = "Houston Texans at Kansas City Chiefs",
         )
-        val picks = AutoDvrRuleEvaluator.findNewProgramsToSchedule(
+        val picks = AutoDvrRuleEvaluator.planNewProgramsToSchedule(
             rules = listOf(rule),
             upcomingPrograms = listOf(pSd, pHd),
             channels = listOf(chSd, chHd),
             existingRecordings = emptyList(),
             nowSec = nowSec,
-        )
+        ).candidates
         assertEquals(1, picks.size)
         assertEquals("ch_hd", picks.single().channel.channelId)
     }
@@ -421,13 +421,13 @@ class WaveP31B1RemediationTest {
                 endEpochSec = rec.endMs / 1000L,
                 title = "Houston Texans Live",
             )
-            val candidates = AutoDvrRuleEvaluator.findNewProgramsToSchedule(
+            val candidates = AutoDvrRuleEvaluator.planNewProgramsToSchedule(
                 rules = listOf(rule),
                 upcomingPrograms = listOf(prog),
                 channels = listOf(ch),
                 existingRecordings = allWithDismissed,
                 nowSec = nowMs / 1000L,
-            )
+            ).candidates
             assertTrue("Dismissed tombstone must suppress Auto-DVR re-schedule", candidates.isEmpty())
 
             // Manual re-schedule clears the slot tombstone cleanly
@@ -536,10 +536,9 @@ class WaveP31B1RemediationTest {
         assertEquals(2, third.size)
         assertEquals(4, requestedUrls.size)
 
-        // invalidateServerChannelCache clears cache
-        client.invalidateServerChannelCache(cfg.baseUrl)
-        client.fetchServerChannels(cfg, secrets)
-        assertEquals(6, requestedUrls.size)
+        // The forced refresh replaces the cached snapshot, so the next call is served without HTTP
+        assertEquals(third, client.fetchServerChannels(cfg, secrets))
+        assertEquals(4, requestedUrls.size)
     }
 
     // ==================== M71 & M72: Jellyfin scoped home ordering & library collection types ====================
@@ -728,14 +727,14 @@ class WaveP31B1RemediationTest {
                 epgByTvgIdLower = emptyMap(),
                 replays = listOf(replayTokyo, replayEastern),
             )
-            val matched = matcher.attachFeedsToGame(game = game, index = index)
+            val matched = matcher.matchFeeds(game = game, index = index)
             assertEquals("rep_edt", matched.matchedReplay?.replayId)
             val stale = replayEastern.copy(title = "NFL 2026-09-11 Houston Texans at Dallas Cowboys", addedEpochSec = 0)
             val staleIndex = SportsChannelMatcher.CatalogIndex(
                 channels = emptyList(), sourcesById = emptyMap(), epgBySourceAndTvgIdLower = emptyMap(),
                 epgByTvgIdLower = emptyMap(), replays = listOf(stale),
             )
-            assertNull(matcher.attachFeedsToGame(game, staleIndex).matchedReplay)
+            assertNull(matcher.matchFeeds(game, staleIndex).matchedReplay)
         } finally {
             JavaTimeZone.setDefault(prevTz)
         }

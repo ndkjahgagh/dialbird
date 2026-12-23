@@ -152,11 +152,6 @@ object TvHomeChannelPublisher {
         preserveExistingLiveCards = preserveExistingLiveCards,
     )
 
-    internal fun computeExpiredProviderIds(
-        expiryByProviderId: Map<String, Long>,
-        nowMs: Long = System.currentTimeMillis(),
-    ): Set<String> = TvHomeLiveExpiryPolicy.expiredIds(expiryByProviderId, nowMs)
-
     suspend fun pruneExpiredLivePrograms(
         context: Context,
         nowMs: Long = System.currentTimeMillis(),

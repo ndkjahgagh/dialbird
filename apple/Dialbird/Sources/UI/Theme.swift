@@ -529,31 +529,15 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
         return false
     }
 
-    /// M004: Validates initial-hop resolved upstream IPs off-main before sending artwork requests via `URLSession`,
-    /// rejecting public DNS names that resolve to private/loopback/metadata IPs when private LAN is not authorized.
-    static func allowsInitialArtworkRequest(
-        url: URL,
-        attachMediaServerAuth: Bool,
-        resolveUpstreamIPs: (String, Bool) -> [String]? = { host, allowPrivateLan in
-            AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: host, allowPrivateLan: allowPrivateLan)
-        }
-    ) -> Bool {
-        guard isSafeImageUrl(url, attachMediaServerAuth: attachMediaServerAuth),
-              let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !host.isEmpty else {
-            return false
-        }
-        let allowPrivateLan = allowPrivateLanForArtwork(url: url, attachMediaServerAuth: attachMediaServerAuth)
-        return resolveUpstreamIPs(host, allowPrivateLan) != nil
-    }
-
     /// M004: Single-resolution IP-pinned artwork fetch (no second unpinned DNS lookup).
     static func fetchArtworkData(
         for request: URLRequest,
         attachMediaServerAuth: Bool,
         maxBytes: Int,
         timeoutInterval: TimeInterval = 12,
-        provider: ApplePinnedHttpProvider = .shared
+        resolveUpstream: @escaping @Sendable (String, Bool) -> AppleNetworkAddressPolicy.UpstreamResolution = { host, allowLan in
+            AppleNetworkAddressPolicy.resolveUpstream(host: host, allowPrivateLan: allowLan)
+        }
     ) async -> Data? {
         guard let url = request.url,
               isSafeImageUrl(url, attachMediaServerAuth: attachMediaServerAuth) else {
@@ -565,7 +549,7 @@ final class ApplePlexArtworkAuthStore: @unchecked Sendable {
             allowPrivateLan: allowPrivateLan,
             maxBytes: maxBytes,
             timeoutInterval: timeoutInterval,
-            provider: provider
+            resolveUpstream: resolveUpstream
         )?.data
     }
 

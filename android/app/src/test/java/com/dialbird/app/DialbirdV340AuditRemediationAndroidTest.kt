@@ -254,7 +254,7 @@ class DialbirdV340AuditRemediationAndroidTest {
         assertFalse(targets[2].isSamePrimarySource)
         assertEquals("src-2", targets[2].source?.id)
 
-        val specs = LiveCapture.buildOrderedDvrFailoverSpecs(
+        val specs = LiveCapture.buildOrderedDvrFailoverSpecsWithSource(
             primaryChannel = chPrimary,
             primarySource = srcPrimary,
             primarySecrets = primarySecrets,
@@ -263,7 +263,7 @@ class DialbirdV340AuditRemediationAndroidTest {
             secretsForSource = { sid -> if (sid == "src-1") primarySecrets else peerSecrets },
             globalDefaultUserAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
             primaryDnsIndex = 1,
-        )
+        ).map { it.request }
         assertEquals(3, specs.size)
         assertTrue(specs[0].url.startsWith("https://primary.example.com:8443"))
         assertTrue(specs[1].url.startsWith("https://backup2.example.com:8443"))

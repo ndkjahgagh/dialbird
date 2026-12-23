@@ -7,7 +7,8 @@ import com.dialbird.app.data.config.LanTvCloneClient
 import com.dialbird.app.data.config.WebSourceSubmission
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.ui.extractBadgeCode
-import com.dialbird.app.ui.settings.hasMeaningfulFeedback
+import com.dialbird.app.ui.settings.hasMeaningfulRedactedFeedback
+import com.dialbird.app.ui.settings.redactFeedbackText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -85,17 +86,14 @@ class Dialbird255UiAuditTest {
     }
 
     @Test
-    fun captionStylePresetsSplitNegativeLeadAndPositiveDelayCleanly() {
-        // Negative offsets advance TextRenderer presentation time (lead > 0, overlay delay == 0).
-        assertEquals(1_500_000L, CaptionStylePresets.textRendererLeadUs(-1_500L))
+    fun captionOverlayDelayAppliesOnlyToPositiveOffsets() {
+        // Negative offsets never delay the overlay.
         assertEquals(0L, CaptionStylePresets.cueOverlayDelayMs(-1_500L))
 
-        // Positive offsets delay SubtitleCueOverlay (lead == 0, overlay delay > 0).
-        assertEquals(0L, CaptionStylePresets.textRendererLeadUs(750L))
+        // Positive offsets delay SubtitleCueOverlay.
         assertEquals(750L, CaptionStylePresets.cueOverlayDelayMs(750L))
 
-        // Zero offset produces zero lead and zero delay.
-        assertEquals(0L, CaptionStylePresets.textRendererLeadUs(0L))
+        // Zero offset produces zero delay.
         assertEquals(0L, CaptionStylePresets.cueOverlayDelayMs(0L))
     }
 
@@ -117,20 +115,19 @@ class Dialbird255UiAuditTest {
         assertNotEquals(sasA1, sasB)
         assertEquals("", LanTvCloneClient.formatVisualVerificationCode("short"))
 
-        val fp128 = LanTvCloneClient.formatFingerprintPrefix128(certALowerNoColons)
-        assertEquals("AABB CCDD EEFF 0011 2233 4455 6677 8899", fp128)
-        assertTrue(LanTvCloneClient.fingerprintMatchesPrefix(certA, fp128))
+        assertTrue(LanTvCloneClient.fingerprintMatchesPrefix(certA, "AABB CCDD EEFF 0011 2233 4455 6677 8899"))
+        assertTrue(LanTvCloneClient.fingerprintMatchesPrefix(certALowerNoColons, "AABB CCDD EEFF 0011 2233 4455 6677 8899"))
     }
 
     @Test
     fun feedbackValidationRejectsBlankAndUrlOnlyRedactedInput() {
-        assertFalse(hasMeaningfulFeedback(""))
-        assertFalse(hasMeaningfulFeedback("   "))
-        assertFalse(hasMeaningfulFeedback("ok"))
-        assertFalse(hasMeaningfulFeedback("https://my-private-iptv.example/playlist.m3u"))
-        assertFalse(hasMeaningfulFeedback("http://192.168.1.50:8080/live/user/pass/123.ts"))
-        assertTrue(hasMeaningfulFeedback("Guide crashes when switching back from Sports tab"))
-        assertTrue(hasMeaningfulFeedback("Stream stalled on https://provider.example/live.m3u8 after 2 minutes"))
+        assertFalse(hasMeaningfulRedactedFeedback(redactFeedbackText("")))
+        assertFalse(hasMeaningfulRedactedFeedback(redactFeedbackText("   ")))
+        assertFalse(hasMeaningfulRedactedFeedback(redactFeedbackText("ok")))
+        assertFalse(hasMeaningfulRedactedFeedback(redactFeedbackText("https://my-private-iptv.example/playlist.m3u")))
+        assertFalse(hasMeaningfulRedactedFeedback(redactFeedbackText("http://192.168.1.50:8080/live/user/pass/123.ts")))
+        assertTrue(hasMeaningfulRedactedFeedback(redactFeedbackText("Guide crashes when switching back from Sports tab")))
+        assertTrue(hasMeaningfulRedactedFeedback(redactFeedbackText("Stream stalled on https://provider.example/live.m3u8 after 2 minutes")))
     }
 
     @Test

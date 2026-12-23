@@ -651,8 +651,8 @@ class RecordingSmbAndSportsRemediationTest {
         assertEquals("CONFERENCE", SmbRecordingStorage.sanitizeAsciiFileComponent("CONFERENCE", 64, "rec"))
 
         // Authenticated SMB2 fallback enables signing; guest does not
-        assertTrue(SmbRecordingStorage.buildSmb2FallbackConfig(authenticated = true).isSigningRequired)
-        assertFalse(SmbRecordingStorage.buildSmb2FallbackConfig(authenticated = false).isSigningRequired)
+        assertTrue(SmbRecordingStorage.buildSmbConfig(encryptData = false, signingRequired = true).isSigningRequired)
+        assertFalse(SmbRecordingStorage.buildSmbConfig(encryptData = false, signingRequired = false).isSigningRequired)
 
         // Generic TCP reset MUST NOT trigger SMB2 fallback; explicit dialect/capability failure MAY
         assertFalse(SmbRecordingStorage.shouldAllowSmb2Fallback(SocketException("Connection reset"), allowFallback = true))

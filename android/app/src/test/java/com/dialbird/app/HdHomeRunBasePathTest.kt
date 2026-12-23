@@ -4,6 +4,7 @@ import com.dialbird.app.data.ingest.DispatcharrUrls
 import com.dialbird.app.data.ingest.HdHomeRunClient
 import com.dialbird.app.data.ingest.HdHomeRunDiscoverInfo
 import com.dialbird.app.data.ingest.HdHomeRunLineupEntry
+import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -69,11 +70,11 @@ class HdHomeRunBasePathTest {
                 }
             },
         )
-        val info = client.fetchDiscoverInfo("http://192.168.1.50:9191/hdhr/")
+        val info = runBlocking { client.fetchDiscoverInfoAsync("http://192.168.1.50:9191/hdhr/") }
         assertEquals("http://192.168.1.50:9191/hdhr/discover.json", seen.last())
         assertTrue(DispatcharrUrls.looksLikeDispatcharr(info.friendlyName))
 
-        val result = client.fetchLineup("192.168.1.50:9191/hdhr")
+        val result = runBlocking { client.fetchLineupAsync("192.168.1.50:9191/hdhr") }
         // LineupURL on a different LAN host is ignored in favour of {base}/lineup.json.
         assertEquals("http://192.168.1.50:9191/hdhr/lineup.json", seen.last())
         assertEquals(2, result.candidates.size)

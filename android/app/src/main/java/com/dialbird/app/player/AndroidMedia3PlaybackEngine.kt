@@ -126,13 +126,6 @@ class AndroidMedia3PlaybackEngine(
     private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
     override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
 
-    /** Per-slot local PCM gain/loudness feedback in dB applied by [BroadcastLoudnessAudioProcessor]. */
-    private val _audioGainFeedbackDb = MutableStateFlow<Map<Int, Float>>(emptyMap())
-    val audioGainFeedbackDb: StateFlow<Map<Int, Float>> = _audioGainFeedbackDb.asStateFlow()
-
-    /** Native Media3 cues for active Slot 0 preserving [Cue.bitmap] for PGS/VobSub/DVB rendering. */
-    val nativeSlot0Cues: StateFlow<List<Cue>> = pool.slot0NativeCues
-
     private val observer = object : IptvPlayerPool.SlotEventObserver {
         override fun onSlotUpdated(slotIndex: Int) {
             syncDirectPoolSlotIfNeeded(slotIndex)
@@ -159,7 +152,6 @@ class AndroidMedia3PlaybackEngine(
                 cachedDiagnostics.remove(slotIndex)
                 tracksDirty.remove(slotIndex)
             }
-            _audioGainFeedbackDb.update { it - slotIndex }
             _slots.update { it - slotIndex }
         }
     }
@@ -288,7 +280,6 @@ class AndroidMedia3PlaybackEngine(
             cachedDiagnostics.clear()
             tracksDirty.clear()
         }
-        _audioGainFeedbackDb.value = emptyMap()
         _slots.value = emptyMap()
         runOnMain { pool.releaseAll() }
     }
@@ -353,19 +344,6 @@ class AndroidMedia3PlaybackEngine(
 
     override fun updateBroadcastLoudnessMode(mode: BroadcastLoudnessMode) {
         pool.updateBroadcastLoudnessMode(mode)
-    }
-
-    /** Returns the latest measured/applied local PCM gain in dB from [BroadcastLoudnessAudioProcessor]. */
-    fun getAppliedLoudnessGainDb(slotId: Int): Float = pool.getAppliedLoudnessGainDb(slotId)
-
-    /** Binds the active [AssOverlayController] for libass / ass-media subtitle overlay lifecycle. */
-    fun bindAssOverlayController(controller: AssOverlayController?) {
-        pool.bindAssOverlayController(controller)
-    }
-
-    /** Enables or disables ExoPlayer scrubbing optimization during seek-bar drags on [slotId]. */
-    fun setScrubbingModeEnabled(slotId: Int, enabled: Boolean) {
-        runOnMain { pool.setScrubbingModeEnabled(slotId, enabled) }
     }
 
     internal fun deviceCapabilitySnapshotOrNull(): DeviceCapabilitySnapshot? =
@@ -458,7 +436,6 @@ class AndroidMedia3PlaybackEngine(
                 pool.releaseSlot(slotId)
             }
         }
-        _audioGainFeedbackDb.update { it - slotId }
         _slots.update { it - slotId }
     }
 
@@ -486,7 +463,6 @@ class AndroidMedia3PlaybackEngine(
                 staleIds.forEach { pool.releaseSlot(it) }
             }
         }
-        _audioGainFeedbackDb.value = emptyMap()
         _slots.value = emptyMap()
     }
 
@@ -529,8 +505,6 @@ class AndroidMedia3PlaybackEngine(
                 cachedDiagnostics[slotId] = captured
             }
         } ?: synchronized(stateLock) { cachedDiagnostics[slotId] }
-        val appliedGainDb = pool.getAppliedLoudnessGainDb(slotId)
-        _audioGainFeedbackDb.update { it + (slotId to appliedGainDb) }
         val prev = _slots.value[slotId]
         val shouldRefreshTracks = synchronized(stateLock) {
             val dirty = tracksDirty.remove(slotId)

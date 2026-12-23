@@ -93,13 +93,6 @@ internal suspend fun <T> guideSearchOutcome(search: suspend () -> List<T>): Guid
     return outcome
 }
 
-internal suspend fun <T> guideSearchHits(search: suspend () -> List<T>): List<T> =
-    when (val outcome = guideSearchOutcome(search)) {
-        is GuideSearchOutcome.Success -> outcome.items
-        is GuideSearchOutcome.Error -> emptyList()
-        GuideSearchOutcome.Loading -> emptyList()
-    }
-
 internal class GuideLibraryHit(
     val key: String,
     val title: String,

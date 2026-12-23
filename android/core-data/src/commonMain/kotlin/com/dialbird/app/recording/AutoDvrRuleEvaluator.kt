@@ -360,32 +360,6 @@ object AutoDvrRuleEvaluator {
         return if (eff.endEpochSec > nowSec + MIN_FUTURE_END_LEAD_SEC && eff.endEpochSec > eff.startEpochSec) eff else null
     }
 
-    fun findNewProgramsToSchedule(
-        rules: List<AutoDvrRuleEntity>,
-        upcomingPrograms: List<EpgProgramEntity>,
-        channels: List<ChannelEntity>,
-        existingRecordings: List<Recording>,
-        nowSec: Long,
-        maxPerRule: Int = 5,
-        matchedGames: List<GameEventItem> = emptyList(),
-        channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
-        parentAllows: (ChannelEntity) -> Boolean = { true },
-        teamAliasesByQuery: Map<String, List<String>> = emptyMap(),
-        parentAllowsProgram: (ChannelEntity, EpgProgramEntity) -> Boolean = { _, _ -> true },
-    ): List<AutoDvrProgramCandidate> = planNewProgramsToSchedule(
-        rules = rules,
-        upcomingPrograms = upcomingPrograms,
-        channels = channels,
-        existingRecordings = existingRecordings,
-        nowSec = nowSec,
-        maxPerRule = maxPerRule,
-        matchedGames = matchedGames,
-        channelPrefs = channelPrefs,
-        parentAllows = parentAllows,
-        teamAliasesByQuery = teamAliasesByQuery,
-        parentAllowsProgram = parentAllowsProgram,
-    ).candidates
-
     fun planNewProgramsToSchedule(
         rules: List<AutoDvrRuleEntity>,
         upcomingPrograms: List<EpgProgramEntity>,

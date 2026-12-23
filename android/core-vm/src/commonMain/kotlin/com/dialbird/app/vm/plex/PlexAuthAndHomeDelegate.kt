@@ -34,7 +34,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlin.time.Instant
 
 /** The playback getter must remain non-throwing across Swift. Mutations need to
  * distinguish an unavailable credential from a genuinely new connection. */
@@ -273,7 +272,6 @@ internal class PlexAuthAndHomeDelegate(
                     isSigningIn = true,
                     pinId = 0L,
                     pinCode = "",
-                    pinExpiresAtEpochSec = 0L,
                     pinExpiresAtText = "",
                     errorMessage = null,
                 ),
@@ -310,7 +308,6 @@ internal class PlexAuthAndHomeDelegate(
                 return@launch
             }
             if (ctx.plexAuthAttemptGen.get() != attemptGen || !ctx.isPlexModuleEnabled()) return@launch
-            val expiresEpochSec = parseIsoEpochSec(pin.expiresAt) ?: ((ctx.clock() / 1000L) + 900L)
             ctx.ui.update { cur ->
                 cur.copy(
                     plex = cur.plex.copy(
@@ -318,7 +315,6 @@ internal class PlexAuthAndHomeDelegate(
                         pinId = pin.id,
                         pinCode = pin.code,
                         pinLinkUrl = pin.linkUrl,
-                        pinExpiresAtEpochSec = expiresEpochSec,
                         pinExpiresAtText = pin.expiresAt,
                         errorMessage = null,
                     ),
@@ -522,7 +518,6 @@ internal class PlexAuthAndHomeDelegate(
                                     isSigningIn = false,
                                     pinId = 0L,
                                     pinCode = "",
-                                    pinExpiresAtEpochSec = 0L,
                                     pinExpiresAtText = "",
                                     homeUsers = users,
                                     homeUsersHydrated = users.isNotEmpty(),
@@ -549,7 +544,6 @@ internal class PlexAuthAndHomeDelegate(
                             isSigningIn = false,
                             pinId = 0L,
                             pinCode = "",
-                            pinExpiresAtEpochSec = 0L,
                             pinExpiresAtText = "",
                             errorMessage = ctx.str(VmStringKey.PLEX_ERR_PIN_EXPIRED),
                         ),
@@ -569,7 +563,6 @@ internal class PlexAuthAndHomeDelegate(
                     isSigningIn = false,
                     pinId = 0L,
                     pinCode = "",
-                    pinExpiresAtEpochSec = 0L,
                     pinExpiresAtText = "",
                     errorMessage = null,
                 ),
@@ -1740,14 +1733,6 @@ internal class PlexAuthAndHomeDelegate(
                 ctx.stopTranscodeSessionBestEffort(clientToClear, prevTranscode)
             }
             runCatching { clientToClear?.clearCache() }
-        }
-    }
-
-    companion object {
-        private fun parseIsoEpochSec(raw: String): Long? {
-            val clean = raw.trim()
-            if (clean.isEmpty()) return null
-            return runCatching { Instant.parse(clean).epochSeconds }.getOrNull()
         }
     }
 }

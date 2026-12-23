@@ -3,8 +3,6 @@ package com.dialbird.app.windows.agent
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.detectDesktopOs
 import com.dialbird.app.data.windows.WindowsPlatformPaths
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.Charset
@@ -86,32 +84,6 @@ interface DesktopDvrScheduler {
 
     fun deleteRecordingTask(recordingId: String): Boolean =
         deleteTask(recordingTaskName(recordingId))
-
-    /**
-     * Idempotently updates a scheduled recording's start trigger when padding or schedule window changes.
-     * If [previousStartEpochMs] matches [newStartEpochMs] and the OS task already exists, returns
-     * success without unnecessary OS scheduler churn.
-     */
-    fun updateRecordingWindow(
-        recordingId: String,
-        newStartEpochMs: Long,
-        previousStartEpochMs: Long? = null,
-        taskName: String = recordingTaskName(recordingId),
-        wakeToRun: Boolean = true,
-        allowLoopback: Boolean = false,
-    ): Result<String> {
-        val startChanged = previousStartEpochMs == null || previousStartEpochMs != newStartEpochMs
-        if (!startChanged && queryTaskExists(taskName)) {
-            return Result.success(taskName)
-        }
-        return scheduleRecordingTask(
-            recordingId = recordingId,
-            startEpochMs = newStartEpochMs,
-            taskName = taskName,
-            wakeToRun = wakeToRun,
-            allowLoopback = allowLoopback,
-        )
-    }
 
     /** Lists recording IDs currently registered in the OS scheduler (excluding logon recovery). */
     fun listScheduledRecordingIds(): Set<String> = emptySet()
@@ -311,71 +283,6 @@ interface DesktopDvrScheduler {
                 text.toByteArray(Charsets.UTF_8),
             )
         }
-    }
-
-    suspend fun scheduleRecordingTaskAsync(
-        recordingId: String,
-        startEpochMs: Long,
-        taskName: String = recordingTaskName(recordingId),
-        wakeToRun: Boolean = true,
-        allowLoopback: Boolean = false,
-    ): Result<String> = withContext(Dispatchers.IO) {
-        scheduleRecordingTask(
-            recordingId = recordingId,
-            startEpochMs = startEpochMs,
-            taskName = taskName,
-            wakeToRun = wakeToRun,
-            allowLoopback = allowLoopback,
-        )
-    }
-
-    suspend fun updateRecordingWindowAsync(
-        recordingId: String,
-        newStartEpochMs: Long,
-        previousStartEpochMs: Long? = null,
-        taskName: String = recordingTaskName(recordingId),
-        wakeToRun: Boolean = true,
-        allowLoopback: Boolean = false,
-    ): Result<String> = withContext(Dispatchers.IO) {
-        updateRecordingWindow(
-            recordingId = recordingId,
-            newStartEpochMs = newStartEpochMs,
-            previousStartEpochMs = previousStartEpochMs,
-            taskName = taskName,
-            wakeToRun = wakeToRun,
-            allowLoopback = allowLoopback,
-        )
-    }
-
-    suspend fun deleteRecordingTaskAsync(recordingId: String): Boolean = withContext(Dispatchers.IO) {
-        deleteRecordingTask(recordingId)
-    }
-
-    suspend fun reconcileRecordingTasksAsync(
-        desiredSchedules: Map<String, Long>,
-        wakeToRun: Boolean = true,
-        allowLoopback: Boolean = false,
-    ): SchedulerReconcileResult = withContext(Dispatchers.IO) {
-        reconcileRecordingTasks(
-            desiredSchedules = desiredSchedules,
-            activeRecordingIds = emptySet(),
-            wakeToRun = wakeToRun,
-            allowLoopback = allowLoopback,
-        )
-    }
-
-    suspend fun reconcileRecordingTasksAsync(
-        desiredSchedules: Map<String, Long>,
-        activeRecordingIds: Set<String>,
-        wakeToRun: Boolean = true,
-        allowLoopback: Boolean = false,
-    ): SchedulerReconcileResult = withContext(Dispatchers.IO) {
-        reconcileRecordingTasks(
-            desiredSchedules = desiredSchedules,
-            activeRecordingIds = activeRecordingIds,
-            wakeToRun = wakeToRun,
-            allowLoopback = allowLoopback,
-        )
     }
 }
 

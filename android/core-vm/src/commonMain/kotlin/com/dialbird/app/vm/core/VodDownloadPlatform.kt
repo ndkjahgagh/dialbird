@@ -29,10 +29,3 @@ interface VodDownloadPlatformHost {
 }
 
 private object NoOpVodDownloadPlatformHost : VodDownloadPlatformHost
-
-/** Default JVM/Desktop implementation storing offline downloads under [downloadsDir] when provided. */
-class JvmVodDownloadPlatformHost(
-    private val downloadsDir: String? = null,
-) : VodDownloadPlatformHost {
-    override fun downloadsDirPath(): String? = downloadsDir?.trim()?.takeIf { it.isNotEmpty() }
-}

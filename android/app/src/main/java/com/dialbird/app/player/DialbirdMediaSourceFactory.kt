@@ -848,7 +848,7 @@ internal object DialbirdMediaSourceFactory {
         }
     }
 
-    internal open class DialbirdAdaptiveChunkAbandonmentTracker(
+    internal class DialbirdAdaptiveChunkAbandonmentTracker(
         private val elapsedRealtimeMs: () -> Long,
     ) {
         private var trackedLoadTaskId: Long = Long.MIN_VALUE

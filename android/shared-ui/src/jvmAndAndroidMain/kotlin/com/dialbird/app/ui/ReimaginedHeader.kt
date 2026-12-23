@@ -442,7 +442,6 @@ private fun HeaderTab(
     requester: FocusRequester,
     entry: FocusRequester?,
     entryAttached: () -> Boolean = { true },
-    searchLibrary: (() -> Unit)? = null,
     compact: Boolean,
     modifier: Modifier = Modifier,
     activate: () -> Unit,

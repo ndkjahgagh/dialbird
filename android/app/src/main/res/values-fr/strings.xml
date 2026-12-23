@@ -401,9 +401,9 @@
     <string name="err_limit_autodvr_rules">Limite maximale de %1$d règles Auto-DVR atteinte.</string>
     <string name="dvr_my_teams_none_enabled">Suivez au moins une équipe dans Mes équipes pour enregistrer vos équipes automatiquement.</string>
     <string name="err_limit_extra_epg_sources">Limite maximale de %1$d sources EPG supplémentaires atteinte.</string>
-    <string name="err_limit_multiview_presets">Limite maximale de %1$d préréglages Multi-View atteinte.</string>
+    <string name="err_limit_multiview_presets">Limite maximale de %1$d préréglages Multi-vues atteinte.</string>
     <string name="cast_reject_dns_blocked">La destination du flux Chromecast a échoué au contrôle de sécurité réseau privé.</string>
-    <string name="err_backup_invalid_preset_id">Identifiant de préréglage Multi-View invalide dans la sauvegarde.</string>
+    <string name="err_backup_invalid_preset_id">Identifiant de préréglage Multi-vues invalide dans la sauvegarde.</string>
     <string name="err_backup_too_many_sources">La sauvegarde contient trop de sources de playlist (max %1$d).</string>
     <string name="jellyfin_label">Jellyfin</string>
     <string name="jellyfin_not_connected">Jellyfin n\'est pas connecté</string>
@@ -414,8 +414,8 @@
     <string name="jellyfin_err_connect_failed">Impossible de joindre le serveur Jellyfin</string>
     <string name="jellyfin_err_auth_failed">Échec de connexion à Jellyfin</string>
     <string name="jellyfin_err_username_required">Saisissez votre nom d\'utilisateur Jellyfin</string>
-    <string name="jellyfin_err_quick_connect_disabled">Quick Connect est désactivé sur ce serveur. Utilisez identifiant et mot de passe.</string>
-    <string name="jellyfin_err_quick_connect_expired">Le code Quick Connect a expiré. Demandez un nouveau code.</string>
+    <string name="jellyfin_err_quick_connect_disabled">La connexion rapide est désactivée sur ce serveur. Utilisez identifiant et mot de passe.</string>
+    <string name="jellyfin_err_quick_connect_expired">Le code de connexion rapide a expiré. Demandez un nouveau code.</string>
     <string name="jellyfin_err_load_failed">Impossible de charger la bibliothèque Jellyfin</string>
     <string name="jellyfin_err_playback_failed">Impossible de démarrer la lecture Jellyfin</string>
     <string name="vod_err_load_failed">Impossible de charger le catalogue VOD</string>
@@ -471,8 +471,8 @@
     <string name="user_sync_reachable">Serveur de synchronisation joignable</string>
     <string name="user_sync_unreachable">Serveur de synchronisation injoignable</string>
     <string name="user_sync_counts">Profils synchronisés : %1$d. Favoris synchronisés : %2$d.</string>
-    <string name="tmdb_key_saved">Clé API TMDB enregistrée</string>
-    <string name="tmdb_key_cleared">Clé API TMDB effacée</string>
+    <string name="tmdb_key_saved">Jeton TMDB enregistré</string>
+    <string name="tmdb_key_cleared">Jeton TMDB effacé</string>
     <string name="sports_box_score_failed">Échec du chargement de la feuille de match</string>
     <string name="user_sync_smb_path_required">Le chemin de synchronisation SMB est requis</string>
     <string name="player_manual_archive_title">Archive · %1$s</string>

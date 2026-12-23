@@ -222,6 +222,3 @@ internal actual fun platformResolveSingleByteCharsetTable(charsetName: String): 
         else -> null
     }
 }
-
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-actual open class XmltvStreamParserBase actual constructor()

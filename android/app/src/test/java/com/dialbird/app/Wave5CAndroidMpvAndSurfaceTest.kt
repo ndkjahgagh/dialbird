@@ -10,6 +10,7 @@ import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.DeviceMemoryTier
 import com.dialbird.app.player.LiveBufferProfile
+import com.dialbird.app.player.MpvOptionsBuilder
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.player.api.SlotPlaybackConfig
@@ -59,10 +60,10 @@ class Wave5CAndroidMpvAndSurfaceTest {
                 bluetoothAudioActive = true,
             ),
         )
-        assertTrue(AndroidMpvPlaybackEngine.isBluetoothOutputDeviceType(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP))
-        assertTrue(AndroidMpvPlaybackEngine.isBluetoothOutputDeviceType(AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
-        assertTrue(AndroidMpvPlaybackEngine.isBluetoothOutputDeviceType(AudioDeviceInfo.TYPE_HEARING_AID))
-        assertFalse(AndroidMpvPlaybackEngine.isBluetoothOutputDeviceType(AudioDeviceInfo.TYPE_HDMI))
+        assertTrue(MpvOptionsBuilder.isBluetoothOutputDeviceType(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP))
+        assertTrue(MpvOptionsBuilder.isBluetoothOutputDeviceType(AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertTrue(MpvOptionsBuilder.isBluetoothOutputDeviceType(AudioDeviceInfo.TYPE_HEARING_AID))
+        assertFalse(MpvOptionsBuilder.isBluetoothOutputDeviceType(AudioDeviceInfo.TYPE_HDMI))
 
         val cfg = SlotPlaybackConfig(
             channelId = "ch-bt",
@@ -189,13 +190,7 @@ class Wave5CAndroidMpvAndSurfaceTest {
         assertEquals("4", opts["gamma"])
         assertEquals("0.75", opts["sharpen"])
 
-        // Broken MediaTek VC-1 decoder detection forces VC-1 onto SW decode; VVC requires HW support.
-        assertTrue(
-            AndroidMpvPlaybackEngine.hasBrokenMediaTekVc1Decoder(listOf("c2.mtk.vc1.decoder", "c2.android.avc.decoder")),
-        )
-        assertFalse(
-            AndroidMpvPlaybackEngine.hasBrokenMediaTekVc1Decoder(listOf("c2.qti.vc1.decoder", "c2.android.avc.decoder")),
-        )
+        // A broken MediaTek VC-1 decoder keeps VC-1 on software decode; VVC requires hardware support.
         assertEquals(
             "h264,hevc,vp9,av1,mpeg2video",
             AndroidMpvPlaybackEngine.buildHwdecCodecs(
@@ -254,11 +249,11 @@ class Wave5CAndroidMpvAndSurfaceTest {
         assertEquals("no", forcedHdr10["target-colorspace-hint"])
 
         // DeviceProfile tier cache scaling
-        assertEquals("8MiB", AndroidMpvPlaybackEngine.demuxerMaxBytesForProfile(LiveBufferProfile.FAST_ZAP, true, DeviceMemoryTier.LOW))
-        assertEquals("24MiB", AndroidMpvPlaybackEngine.demuxerMaxBytesForProfile(LiveBufferProfile.NORMAL, true, DeviceMemoryTier.STANDARD))
-        assertEquals("64MiB", AndroidMpvPlaybackEngine.demuxerMaxBytesForProfile(LiveBufferProfile.NORMAL, false, DeviceMemoryTier.HIGH))
-        assertEquals(4, AndroidMpvPlaybackEngine.cacheSecsForProfile(LiveBufferProfile.FAST_ZAP, true, DeviceMemoryTier.LOW))
-        assertEquals(10, AndroidMpvPlaybackEngine.cacheSecsForProfile(LiveBufferProfile.NORMAL, true, DeviceMemoryTier.STANDARD))
+        assertEquals("8MiB", MpvOptionsBuilder.demuxerMaxBytesForProfile(LiveBufferProfile.FAST_ZAP, true, DeviceMemoryTier.LOW))
+        assertEquals("24MiB", MpvOptionsBuilder.demuxerMaxBytesForProfile(LiveBufferProfile.NORMAL, true, DeviceMemoryTier.STANDARD))
+        assertEquals("64MiB", MpvOptionsBuilder.demuxerMaxBytesForProfile(LiveBufferProfile.NORMAL, false, DeviceMemoryTier.HIGH))
+        assertEquals(4, MpvOptionsBuilder.cacheSecsForProfile(LiveBufferProfile.FAST_ZAP, true, DeviceMemoryTier.LOW))
+        assertEquals(10, MpvOptionsBuilder.cacheSecsForProfile(LiveBufferProfile.NORMAL, true, DeviceMemoryTier.STANDARD))
 
         // HDR / DV P5 / P10 / HDR10+ / Audio Object / IMAX classification
         val dvP5 = AndroidMpvPlaybackEngine.classifyMpvHdrInfo(
@@ -412,30 +407,6 @@ class Wave5CAndroidMpvAndSurfaceTest {
         AndroidMpvPlaybackEngine.notifyTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
         AndroidMpvPlaybackEngine.notifyTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
         AndroidMpvPlaybackEngine.notifyTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
-
-        // Stats HUD must report LPCM for AAC/Opus even when passthrough carrier stage is configured.
-        assertEquals(
-            AndroidMpvPlaybackEngine.AudioPassthroughStage.LPCM_7_1_FALLBACK,
-            AndroidMpvPlaybackEngine.resolveEffectiveStatsAudioStage(
-                configuredStage = AndroidMpvPlaybackEngine.AudioPassthroughStage.IEC_CARRIER_8CH_192K,
-                audioCodec = "aac",
-                audioCodecFull = "aac (Advanced Audio Coding)",
-                passthroughCodecs = setOf(PlexAudioPassthroughCodec.AC3, PlexAudioPassthroughCodec.EAC3),
-                forceTrueHd = false,
-                bluetoothAudioActive = false,
-            ),
-        )
-        assertEquals(
-            AndroidMpvPlaybackEngine.AudioPassthroughStage.IEC_CARRIER_8CH_192K,
-            AndroidMpvPlaybackEngine.resolveEffectiveStatsAudioStage(
-                configuredStage = AndroidMpvPlaybackEngine.AudioPassthroughStage.IEC_CARRIER_8CH_192K,
-                audioCodec = "eac3",
-                audioCodecFull = "spdif/eac3",
-                passthroughCodecs = setOf(PlexAudioPassthroughCodec.EAC3),
-                forceTrueHd = false,
-                bluetoothAudioActive = false,
-            ),
-        )
 
         val initial = SurfaceResizeSyncKey(1920, 1080, "FIT:1.7777778")
         assertFalse(shouldSyncSurfaceBoundsTransition(null, initial))

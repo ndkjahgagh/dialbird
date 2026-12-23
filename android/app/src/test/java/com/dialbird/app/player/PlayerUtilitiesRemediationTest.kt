@@ -19,7 +19,6 @@ import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.text.CuesWithTiming
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
-import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
@@ -591,17 +590,12 @@ class PlayerUtilitiesRemediationTest {
             bmpNew2 to 1_500_000L,
         )
 
-        val activeSets = listOf(
-            CuesWithTiming(listOf(bmpOld1, bmpOld2), 1_000_000L, 5_000_000L),
-            CuesWithTiming(listOf(textMid, bmpNew1, bmpNew2), 2_000_000L, 5_000_000L),
-        )
-        val merged = PgsMergeSubtitleParserFactory.mergeOverlappingCues(
-            activeSets = activeSets,
-            atTimeUs = 3_000_000L,
+        val bounded = PgsMergeSubtitleParserFactory.enforceCueMemoryBudget(
+            cues = listOf(bmpOld1, bmpOld2, textMid, bmpNew1, bmpNew2),
             pixelCounter = { cue -> pixelSizes[cue] ?: 0L },
         )
-        assertEquals(listOf(textMid, bmpNew1, bmpNew2), merged)
-        assertTrue(merged.sumOf { pixelSizes[it] ?: 0L } <= PgsMergeSubtitleParserFactory.MAX_MERGED_PIXELS)
+        assertEquals(listOf(textMid, bmpNew1, bmpNew2), bounded)
+        assertTrue(bounded.sumOf { pixelSizes[it] ?: 0L } <= PgsMergeSubtitleParserFactory.MAX_MERGED_PIXELS)
     }
 
     // -------------------------------------------------------------------------
@@ -903,16 +897,7 @@ class PlayerUtilitiesRemediationTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun mpvDecompositionPreservesOptionsSessionSnapshotAndZeroFrameGuard() {
-        val req = ResolvedPlaybackRequest(
-            url = "https://192-168-1-20.deadbeef.plex.direct:32400/video.mkv",
-            userAgent = "Dialbird/3.5.4",
-        )
-        val cfg = SlotPlaybackConfig(channelId = "ch_mpv", isLive = false)
-        assertEquals(
-            MpvOptionsBuilder.buildMpvOptions(req, cfg),
-            AndroidMpvPlaybackEngine.buildMpvOptions(req, cfg),
-        )
+    fun mpvDecompositionPreservesSessionSnapshotAndZeroFrameGuard() {
         assertEquals(
             MpvSurfaceCoordinator.resolveForegroundRestoreVo(false, true, "gpu-next"),
             AndroidMpvPlaybackEngine.resolveForegroundRestoreVo(false, true, "gpu-next"),

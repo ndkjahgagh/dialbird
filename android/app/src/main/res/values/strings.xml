@@ -479,8 +479,8 @@
     <string name="user_sync_reachable">Sync endpoint reachable</string>
     <string name="user_sync_unreachable">Sync endpoint unreachable</string>
     <string name="user_sync_counts">Profiles synced: %1$d. Favorites synced: %2$d.</string>
-    <string name="tmdb_key_saved">TMDB API key saved</string>
-    <string name="tmdb_key_cleared">TMDB API key cleared</string>
+    <string name="tmdb_key_saved">TMDB token saved</string>
+    <string name="tmdb_key_cleared">TMDB token cleared</string>
     <string name="sports_box_score_failed">Box score failed to load</string>
     <string name="user_sync_smb_path_required">SMB sync path is required</string>
     <string name="player_manual_archive_title">Archive · %1$s</string>

@@ -521,7 +521,6 @@
     <string name="player_no_subtitles">इस स्ट्रीम में कोई सबटाइटल या CEA-608/708 ट्रैक उपलब्ध नहीं है।</string>
     <string name="player_audio_track_fallback">ऑडियो %1$d</string>
     <string name="player_subtitle_track_fallback">सबटाइटल %1$d</string>
-    <string name="player_external_chooser_title">स्ट्रीम इसके साथ खोलें</string>
     <string name="player_catchup_subtitle">%1$s · कैच-अप रीप्ले</string>
     <string name="player_replay_subtitle">%1$s · रीप्ले</string>
     <string name="player_rotate_multiwindow_toast">वीडियो ओरिएंटेशन बदलने के लिए अपना डिवाइस घुमाएँ या विंडो का आकार बदलें।</string>
@@ -693,10 +692,8 @@
     <string name="settings_light_mode_subtitle">दिन में तेज़ रोशनी में देखने के लिए OLED लाइट पर स्विच करें</string>
     <string name="settings_oled_dark_start">OLED डार्क प्रारंभ (%1$s)</string>
     <string name="settings_oled_dark_subtitle">शाम और कम रोशनी में देखने के लिए ट्रू-ब्लैक OLED डार्क पर स्विच करें</string>
-    <string name="settings_step_minus_1h">-1 घंटा</string>
     <string name="settings_step_minus_30m">-30 मि.</string>
     <string name="settings_step_plus_30m">+30 मि.</string>
-    <string name="settings_step_plus_1h">+1 घंटा</string>
     <string name="settings_dvr_title">रिकॉर्डिंग और DVR स्टोरेज</string>
     <string name="settings_dvr_awake_host">रिकॉर्डिंग शुरू होने तक कंप्यूटर को स्लीप मोड में न जाने दें। शेड्यूल की गई रिकॉर्डिंग उसे जगा नहीं सकती।</string>
     <string name="settings_companion_reset_title">LAN DVR पेयरिंग</string>
@@ -822,7 +819,6 @@
     <string name="settings_backup_export_creds">क्रेडेंशियल सहित एक्सपोर्ट करें</string>
     <string name="settings_backup_exported_full">स्रोत URL और पासवर्ड सहित पूर्ण बैकअप एक्सपोर्ट किया गया।</string>
     <string name="settings_backup_open_file">.json फ़ाइल खोलें</string>
-    <string name="settings_backup_no_file_picker">इस डिवाइस पर कोई फ़ाइल चयनकर्ता उपलब्ध नहीं है। JSON पेस्ट करें या फ़ोन QR सेटअप का उपयोग करें।</string>
     <string name="settings_backup_json_label">बैकअप JSON</string>
     <string name="settings_backup_confirm_save_creds">क्रेडेंशियल सहेजने की पुष्टि करें</string>
     <string name="settings_backup_save_file">.json फ़ाइल सहेजें</string>
@@ -1359,7 +1355,6 @@
     <string name="recordings_ad_jump_min">+%1$d मि. विज्ञापन छोड़ें</string>
     <string name="recordings_ad_jump_sec">+%1$d से. विज्ञापन छोड़ें</string>
     <string name="recordings_ad_skipped">विज्ञापन ब्रेक छोड़ दिया गया</string>
-    <string name="recordings_badge_ad_breaks">%1$d विज्ञापन ब्रेक</string>
     <string name="recordings_badge_failover">फ़ेलओवर</string>
     <string name="recordings_badge_origin_device">%1$s से</string>
     <string name="recordings_detail_failover_recovered">बैकअप फ़ीड के माध्यम से स्वतः पुनर्प्राप्त (%1$d फ़ेलओवर)।</string>
@@ -1485,7 +1480,6 @@
     <string name="settings_sync_on_launch_title">स्टार्टअप पर पुराने स्रोत रिफ्रेश करें</string>
     <string name="settings_sync_on_launch_subtitle">रिफ्रेश अंतराल बीतने के बाद Dialbird खोलने पर अपडेटेड गाइड और प्लेलिस्ट डेटा अपने आप जांचें।</string>
     <string name="settings_startup_cache_title">तेज़ स्टार्टअप चैनल कैश</string>
-    <string name="settings_startup_cache_stats_sub">%1$d चैनल · %2$d EPG गाइड कैश (%3$d KB)। तुरंत स्टार्टअप के लिए बिना क्रेडेंशियल वाला स्नैपशॉट।</string>
     <string name="settings_startup_cache_empty_sub">तुरंत स्टार्टअप के लिए डिवाइस पर बिना क्रेडेंशियल वाला चैनल और गाइड स्नैपशॉट सहेजता है।</string>
     <string name="settings_startup_cache_disabled_sub">अक्षम। हर लॉन्च पर चैनल सीधे डेटाबेस से लोड होते हैं।</string>
     <string name="settings_startup_cache_parental_sub">अभिभावक नियंत्रण चालू होने पर अपने आप रुका रहता है ताकि लॉक किए गए चैनल लॉन्च पर कभी न दिखें।</string>
@@ -1570,19 +1564,16 @@
     <string name="sports_espn_ot">OT</string>
     <string name="sports_espn_quarter_prefix">Q</string>
     <string name="sports_espn_top">शीर्ष</string>
-    <string name="sports_sport_soccer">फ़ुटबॉल</string>
     <string name="tv_clone_confirm_sas">कोड जांचें</string>
     <string name="tv_clone_hide_manual_fp">मैनुअल फ़िंगरप्रिंट छिपाएँ</string>
     <string name="tv_clone_host_placeholder">उदा. 192.168.1.50</string>
     <string name="tv_clone_manual_fp_toggle">फ़िंगरप्रिंट मैन्युअल रूप से दर्ज करें</string>
     <string name="tv_clone_sas_code_label">सुरक्षा कोड: %1$s</string>
     <string name="tv_clone_sas_confirmed">सुरक्षा कोड सत्यापित</string>
-    <string name="tv_clone_sas_verify_prompt">साझा करने वाले TV पर दिखाया गया सुरक्षा कोड टाइप करें (कम से कम पहले %1$d अक्षर)। आपका PIN केवल मेल खाने पर ही भेजा जाता है।</string>
     <string name="tv_clone_share_creds_warning">एन्क्रिप्टेड स्थानीय HTTPS पर प्रदाता उपयोगकर्ता नाम, पासवर्ड और टोकन शामिल हैं।</string>
     <string name="tv_clone_verify_btn">TV सुरक्षा कोड सत्यापित करें</string>
     <string name="tv_clone_verifying">सत्यापित हो रहा है…</string>
     <string name="tv_clone_sas_entry_label">साझा करने वाले TV का सुरक्षा कोड</string>
-    <string name="tv_clone_sas_err_short">सुरक्षा कोड के कम से कम %1$d अक्षर दर्ज करें।</string>
     <string name="tv_clone_sas_err_mismatch">सुरक्षा कोड मेल नहीं खाता। साझा करने वाले TV पर कोड जांचें और सुनिश्चित करें कि आपने सही TV चुना है। आपका PIN नहीं भेजा गया।</string>
     <string name="tv_clone_sas_required">आयात करने से पहले साझा करने वाले TV का सुरक्षा कोड टाइप करके जांचें (या उसका फ़िंगरप्रिंट मैन्युअल रूप से दर्ज करें)। आपका PIN अभी तक नहीं भेजा गया है।</string>
     <!-- Dialbird 2.6.0: Security, SMB3 NAS, DVR & Localization Hardening -->
@@ -1753,8 +1744,6 @@
     <string name="source_dispatcharr_xc_hint">केवल तब ज़रूरी है जब Dispatcharr उपयोगकर्ता खाता माँगे, जैसे रिमोट एक्सेस के लिए। दोनों दर्ज करें या कोई नहीं।</string>
     <string name="source_dispatcharr_test">कनेक्शन जाँचें</string>
     <string name="source_dispatcharr_testing">जाँच हो रही है…</string>
-    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d ट्यूनर की जानकारी मिली · %3$d चैनल</string>
-    <string name="source_dispatcharr_test_ok_no_tuners">Dispatcharr %1$s · %2$d चैनल</string>
     <string name="source_dispatcharr_find">नेटवर्क पर खोजें</string>
     <string name="source_dispatcharr_finding">खोज रहे हैं…</string>
     <string name="source_dispatcharr_none_found">कोई Dispatcharr सर्वर नहीं मिला। इसके बजाय उसका पता दर्ज करें।</string>
@@ -2275,10 +2264,6 @@
         <item quantity="one">इस डिवाइस पर एक बार में अधिकतम %1$d रिकॉर्डिंग चल सकती है।</item>
         <item quantity="other">इस डिवाइस पर एक साथ अधिकतम %1$d रिकॉर्डिंग ओवरलैप हो सकती हैं।</item>
     </plurals>
-    <plurals name="player_catchup_diag_window_bounds_plural">
-        <item quantity="one">अवधि: %1$d दिन · टेम्पलेट: %2$s</item>
-        <item quantity="other">अवधि: %1$d दिन · टेम्पलेट: %2$s</item>
-    </plurals>
     <plurals name="recordings_badge_ad_breaks_plural">
         <item quantity="one">%1$d विज्ञापन ब्रेक</item>
         <item quantity="other">%1$d विज्ञापन ब्रेक</item>
@@ -2290,7 +2275,6 @@
     <string name="source_dispatcharr_test_ok_v2">Dispatcharr %1$s · %2$s · %3$s</string>
     <string name="source_dispatcharr_test_ok_no_tuners_v2">Dispatcharr %1$s · %2$s</string>
     <string name="common_ended">समाप्त</string>
-    <string name="browse_stop_preview">प्रीव्यू रोकें</string>
     <string name="profile_color_sky">आसमानी नीला</string>
     <string name="profile_color_amber">एम्बर</string>
     <string name="profile_color_emerald">पन्ना हरा</string>

@@ -54,10 +54,4 @@ enum DialbirdLocales {
         }
         return clean
     }
-
-    static func displayLabel(for tag: String, systemDefaultLabel: String) -> String {
-        let norm = normalizedTag(tag)
-        if norm.isEmpty { return systemDefaultLabel }
-        return supported.first(where: { $0.tag.caseInsensitiveCompare(norm) == .orderedSame })?.nativeName ?? norm
-    }
 }

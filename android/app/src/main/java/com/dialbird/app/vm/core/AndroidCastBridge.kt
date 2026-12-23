@@ -378,10 +378,10 @@ class AndroidCastBridge(
             is ActivePlaybackTarget.LiveChannel -> {
                 val ch = target.channel
                 val nowSec = System.currentTimeMillis() / 1000L
-                val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(
+                val nowProg = EpgSelectionPolicy.selectCurrentAndNext(
                     st.epgByChannelId[ch.channelId].orEmpty(),
                     nowSec,
-                )
+                ).first
                 val displayTitle = ops.resolveDisplayChannelTitle(ch, st)
                 val canStartOver = ch.hasCatchup && nowProg != null &&
                     StreamUrlResolver.isCatchupAvailable(ch, nowProg, nowSec) &&
@@ -414,7 +414,6 @@ class AndroidCastBridge(
                             currentProgramTitle = nowProg?.title.orEmpty(),
                             currentProgramStartSec = nowProg?.startEpochSec ?: 0L,
                             currentProgramEndSec = nowProg?.endEpochSec ?: 0L,
-                            nextProgramTitle = nextProg?.title.orEmpty(),
                         ),
                     )
                 }

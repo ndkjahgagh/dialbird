@@ -247,11 +247,6 @@ class FailoverCircuitBreaker(
         PlaybackEventDisposition.FAILOVER_NEXT_FEED_WITH_BACKOFF to backoffMs
     }
 
-    fun recentHopCount(nowMs: Long): Int = synchronized(lock) {
-        pruneOldHopsLocked(nowMs)
-        hopTimestampsMs.size
-    }
-
     private fun pruneOldHopsLocked(nowMs: Long) {
         while (hopTimestampsMs.isNotEmpty() && (nowMs - hopTimestampsMs.first()) > windowMs) {
             hopTimestampsMs.removeFirst()

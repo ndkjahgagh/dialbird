@@ -425,7 +425,7 @@ class WaveP32A1CoreVmTest {
 
             // M18: Trash the recording -> excluded from Unified Continue Watching & deep links.
             assertTrue(store.dvr.setLocalTrashed(prefs, "default", rec, trashed = true))
-            assertTrue(store.isRecordingTrashed(rec.id))
+            assertTrue(rec.id in store.uiState.value.trashedRecordingIds)
             val afterTrash = store.uiState.value.unifiedContinueWatching
             assertFalse(afterTrash.any { it.key == recProgress.itemKey })
 

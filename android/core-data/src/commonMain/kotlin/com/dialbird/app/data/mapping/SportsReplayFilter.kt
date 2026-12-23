@@ -205,18 +205,6 @@ object SportsReplayFilter {
 
     private fun joinKey(vararg parts: String): String = parts.filter { it.isNotEmpty() }.joinToString("|")
 
-    fun canonicalReplayKey(
-        title: String,
-        category: String = "",
-        addedEpochSec: Long = 0L,
-    ): String {
-        val normalized = SmartChannelMapper.normalizeProviderText(title)
-        val (titleDate, matchedRaw) = extractTitleDateToken(normalized)
-        val normTitle = normalizeTitleWithoutDate(normalized, matchedRaw)
-        val normCat = normalizeCategoryForKey(category)
-        return joinKey(normCat, normTitle, replayDateToken(titleDate, addedEpochSec))
-    }
-
     /**
      * Deduplicates identical sports replays across multiple sources using normalized category,
      * title, and date token so identical titles from different games/years do not collide,

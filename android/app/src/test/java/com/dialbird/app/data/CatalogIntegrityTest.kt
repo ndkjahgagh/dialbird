@@ -7,16 +7,18 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.StoredStreamIdentity
-import com.dialbird.app.data.ingest.ConditionalHttpResult
+import com.dialbird.app.data.ingest.ConditionalBufferedResult
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.M3uChannelStorage
 import com.dialbird.app.data.ingest.XtreamClient
 import com.dialbird.app.data.mapping.SportsReplayFilter
 import java.io.IOException
+import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -47,8 +49,8 @@ class CatalogIntegrityTest {
         }.build()
         val http = IptvHttpClient(mock)
         val url = "https://fixture.example/guide"
-        assertTrue(runCatching { http.openStreamConditional(url) }.exceptionOrNull() is IOException)
-        assertEquals(ConditionalHttpResult.NotModified, http.openStreamConditional(url, etag = "fixture-v1"))
+        assertTrue(runCatching { runBlocking { http.openStreamConditionalBufferedAsync(url) } }.exceptionOrNull() is IOException)
+        assertEquals(ConditionalBufferedResult.NotModified, runBlocking { http.openStreamConditionalBufferedAsync(url, etag = "fixture-v1") })
         assertEquals(listOf(null, "fixture-v1"), seenIfNoneMatch)
     }
 
@@ -88,9 +90,9 @@ class CatalogIntegrityTest {
 
     @Test fun completeXtreamCatalogIsDistinguishedFromCapAndMalformedReplayCategory() {
         val feed = """[{"stream_id":1,"name":"One"},{"stream_id":2,"name":"Two"}]"""
-        assertEquals(2, XtreamClient.parseLiveStreams(feed.byteInputStream(), emptyMap(), 2).size)
-        assertTrue(runCatching { XtreamClient.parseLiveStreams(feed.byteInputStream(), emptyMap(), 1) }.exceptionOrNull() is IOException)
-        assertTrue(runCatching { XtreamClient.parseCategoriesMap("{}".byteInputStream()) }.exceptionOrNull() is IOException)
+        assertEquals(2, XtreamClient.parseLiveStreams(Buffer().writeUtf8(feed), emptyMap(), 2).size)
+        assertTrue(runCatching { XtreamClient.parseLiveStreams(Buffer().writeUtf8(feed), emptyMap(), 1) }.exceptionOrNull() is IOException)
+        assertTrue(runCatching { XtreamClient.parseCategoriesMap(Buffer().writeUtf8("{}")) }.exceptionOrNull() is IOException)
         assertTrue(SportsReplayFilter.isSportsReplayCategory("MLB Replays - World Series"))
         assertFalse(SportsReplayFilter.isSportsReplayCategory("MLB Replays - TV Series"))
     }

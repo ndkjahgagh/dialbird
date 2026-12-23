@@ -756,8 +756,6 @@ class DialbirdStore(
 
     fun setSavedRecordingPlaying(playing: Boolean) = hostLifecycle.setSavedRecordingPlaying(playing)
 
-    fun isRecordingTrashed(recordingId: String): Boolean = recordingId in uiStateHolder.value.trashedRecordingIds
-
     fun tuneActiveReminderBanner() = reminders.tuneActiveReminderBanner()
 
     fun scheduleReminder(
@@ -1011,9 +1009,6 @@ class DialbirdStore(
         profile: UserProfileEntity = uiStateHolder.value.activeProfile,
     ): Boolean = parentalSession.allowsChannelWithPrefs(channel, rules, channelPrefs, profile)
 
-    fun isChannelAllowedByParental(channel: ChannelEntity): Boolean =
-        allowsChannelWithPrefs(channel, uiStateHolder.value.parent, uiStateHolder.value.channelPrefs, uiStateHolder.value.activeProfile)
-
     /** Whether a reminder for this channel may be shown to the active profile under the current rules. */
     fun isReminderChannelAllowed(channelId: String): Boolean = parentalSession.allowsChannelIdWithPrefs(channelId)
 
@@ -1110,11 +1105,6 @@ class DialbirdStore(
         catalogProjection.editChannelGrouping(profileId, edit)
     fun setChannelBackupChannelId(channelId: String, backupChannelId: String?) =
         catalogProjection.setChannelBackupChannelId(channelId, backupChannelId)
-    fun suggestBackupChannels(
-        channelId: String,
-        limit: Int = 5,
-    ): List<com.dialbird.app.data.mapping.BackupSuggestionEngine.BackupSuggestion> =
-        catalogProjection.suggestBackupChannels(channelId, limit)
     suspend fun previewFuzzyEpgRemap(
         sourceId: String? = null,
         minScore: Double = 0.7,
@@ -1508,15 +1498,8 @@ class DialbirdStore(
         rewindSec: Int = uiStateHolder.value.rewindOnResumeSec,
     ): Long = singlePlayback.applyRewindOnResume(resumePositionMs, rewindSec)
 
-    fun computeEffectiveResumePositionMs(
-        resumePositionMs: Long,
-        durationMs: Long = 0L,
-    ): Long = singlePlayback.computeEffectiveResumePositionMs(resumePositionMs, durationMs)
-
     fun getSavedWatchProgress(itemType: String, itemId: String): PlaybackProgressEntity? =
         singlePlayback.getSavedWatchProgress(itemType, itemId)
-    fun getSavedWatchProgressMs(itemType: String, itemId: String): Long =
-        singlePlayback.getSavedWatchProgressMs(itemType, itemId)
 
     fun saveRecordingWatchProgress(
         recording: Recording,
@@ -1597,8 +1580,6 @@ class DialbirdStore(
     fun resolveCurrentPlaybackRequestCandidates(
         target: ActivePlaybackTarget?,
     ): Pair<List<ResolvedPlaybackRequest>, String>? = singlePlayback.resolveCurrentPlaybackRequestCandidates(target)
-    fun resolveCurrentPlaybackRequest(target: ActivePlaybackTarget?): Pair<ResolvedPlaybackRequest, String>? =
-        singlePlayback.resolveCurrentPlaybackRequest(target)
 
     fun hasAcknowledgedExternalPlayerWarning(): Boolean =
         prefs.getBoolean(DialbirdStoreKeys.PREF_EXTERNAL_PLAYER_DISCLOSURE_ACK, false)
@@ -1616,18 +1597,6 @@ class DialbirdStore(
 
     fun isChannelOrSourceCatchupCapable(channel: ChannelEntity, state: MainUiState = uiStateHolder.value): Boolean =
         singlePlayback.isChannelOrSourceCatchupCapable(channel, state)
-
-    fun resolveCatchupWithSyntheticFallback(
-        channel: ChannelEntity,
-        program: EpgProgramEntity,
-        source: PlaylistSourceEntity?,
-        secrets: SourceSecrets,
-        nowEpochSec: Long = storePlatform.currentTimeMs() / 1000L,
-        useBackupDns: Boolean = false,
-        catchupOffsetMinutes: Int = 0,
-    ): ResolvedPlaybackRequest? = singlePlayback.resolveCatchupWithSyntheticFallback(
-        channel, program, source, secrets, nowEpochSec, useBackupDns, catchupOffsetMinutes,
-    )
 
     fun resolveCatchupWithSyntheticFallbackAtDnsIndex(
         channel: ChannelEntity,
@@ -1749,10 +1718,6 @@ class DialbirdStore(
     fun availableMultiViewLayoutPresets(
         budget: MultiViewBudget = uiStateHolder.value.multiViewBudget,
     ): List<MultiViewLayoutPreset> = multiView.availableLayoutPresets(budget)
-    fun effectiveMultiViewMaxTiles(
-        budget: MultiViewBudget = uiStateHolder.value.multiViewBudget,
-        layout: String = uiStateHolder.value.multiView.layout,
-    ): Int = budget.maxTilesForLayout(layout)
     fun setMultiViewLayoutPreset(preset: MultiViewLayoutPreset) = multiView.setMultiViewLayoutPreset(preset)
     fun focusAndZoomTileZeroRebuffer(tileIndex: Int, toggleZoom: Boolean = true) =
         multiView.focusAndZoomTileZeroRebuffer(tileIndex, toggleZoom)
@@ -1928,8 +1893,6 @@ class DialbirdStore(
     // ==================== ON-DEMAND: IPTV VOD, JELLYFIN & PLEX ====================
 
     fun jellyfinServerOrigin(): ParsedHttpUrl? = jellyfin.jellyfinServerOrigin()
-    fun setIptvVodEnabled(enabled: Boolean) =
-        settings.setEnabledAppModules(uiStateHolder.value.enabledModules.copy(iptvVod = enabled))
     fun selectOnDemandSource(sourceKey: String) = singlePlayback.mediaPipelines.selectOnDemandSource(sourceKey)
     fun ensureOnDemandTabLoaded() = singlePlayback.mediaPipelines.ensureOnDemandTabLoaded()
     fun selectIptvVodSource(sourceId: String) = vod.selectIptvVodSource(sourceId)
@@ -2018,16 +1981,6 @@ class DialbirdStore(
             return false
         }
         return plexController.switchHomeUser(userUuid, pin)
-    }
-
-    fun switchPlexHomeUserAsync(userUuid: String, pin: String? = null) {
-        val st = uiStateHolder.value
-        if (!st.enabledModules.plex) return
-        if (!st.allowsPlexHomeSwitchTo(userUuid)) {
-            showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
-            return
-        }
-        jobs.launchTracked(parentScope) { plexController.switchHomeUser(userUuid, pin) }
     }
 
     @Throws(Exception::class)
@@ -2333,13 +2286,8 @@ class DialbirdStore(
         item, streamUrl, authHeaders, allowPrivateLan, posterUrl, containerExt,
     )
     fun pauseVodDownload(downloadId: String) = vodDownloadController.pauseVodDownload(downloadId, userInitiated = true)
-
-    fun pauseVodDownloadForSystem(downloadId: String) = vodDownloadController.pauseVodDownload(downloadId, userInitiated = false)
     fun resumeVodDownload(downloadId: String) = vodDownloadController.resumeVodDownload(downloadId)
     fun deleteVodDownload(downloadId: String) = vodDownloadController.deleteVodDownload(downloadId)
-    fun pauseAllVodDownloadsForServiceTimeout() = vodDownloadController.pauseAllForServiceTimeout()
-
-    fun cancelSmartSyncDownloadsForServiceTimeout() = vodDownloadController.cancelSmartSyncForServiceTimeout()
     fun playOfflineDownload(downloadId: String) = vodDownloadController.playOfflineDownload(downloadId)
 
     fun setTmdbReadToken(token: String) = uxPersonalization.setTmdbReadToken(token)

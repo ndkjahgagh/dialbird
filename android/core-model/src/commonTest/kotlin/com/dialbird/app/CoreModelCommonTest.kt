@@ -109,7 +109,6 @@ class CoreModelCommonTest {
         assertNull(UserAgentPresets.matchingPreset("   "))
         assertEquals(120, LiveTimeshiftPolicy.clamp(500))
         assertTrue(PlayQualityPolicies.shouldFollowSystemCaptions(CaptionStylePrefs()))
-        assertEquals(500_000L, CaptionStylePresets.textRendererLeadUs(-500L))
         assertEquals(250L, CaptionStylePresets.cueOverlayDelayMs(250L))
 
         val encodedGroups = SourceGroupFilter.encodeAllowedGroups(listOf("Sports", "News", "sports"))

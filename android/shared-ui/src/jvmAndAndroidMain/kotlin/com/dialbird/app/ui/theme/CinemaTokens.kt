@@ -3,17 +3,9 @@ package com.dialbird.app.ui.theme
 import androidx.compose.ui.unit.dp
 
 /**
- * Shared layout, radius, focus, and motion tokens for Dialbird's unified Cinema Glass design system.
+ * Shared radius, focus, and motion tokens for Dialbird's unified Cinema Glass design system.
  */
 object CinemaTokens {
-    // Spacing scale (4dp base grid)
-    val SpaceBase = 4.dp
-    val SpaceXs = 8.dp
-    val SpaceSm = 12.dp
-    val SpaceMd = 16.dp
-    val SpaceLg = 24.dp
-    val SpaceXl = 32.dp
-
     // Corner radii
     val RadiusTag = 4.dp
     val RadiusBadge = 6.dp

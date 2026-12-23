@@ -41,12 +41,6 @@ import platform.posix.socket
 import platform.posix.socklen_t
 import platform.posix.socklen_tVar
 
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-actual open class JellyfinClientBase actual constructor()
-
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-actual open class JellyfinClientCompanionBase actual constructor()
-
 private const val MAX_DISCOVERED_SERVERS = 64
 
 private fun parseIpv4BytesOrNull(host: String): ByteArray? {

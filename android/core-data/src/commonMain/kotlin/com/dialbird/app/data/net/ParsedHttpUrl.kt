@@ -212,17 +212,8 @@ class ParsedHttpUrl private constructor(
             }
         }
 
-        fun setPathSegment(index: Int, segment: String): Builder = apply {
-            encodedPathSegments[index] = encodeOkHttpPathSegment(segment)
-        }
-
         fun setEncodedPathSegment(index: Int, encodedSegment: String): Builder = apply {
             encodedPathSegments[index] = encodedSegment
-        }
-
-        fun removePathSegment(index: Int): Builder = apply {
-            encodedPathSegments.removeAt(index)
-            if (encodedPathSegments.isEmpty()) encodedPathSegments.add("")
         }
 
         fun encodedPath(raw: String): Builder = apply {

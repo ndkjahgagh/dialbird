@@ -495,7 +495,7 @@ internal open class DialbirdAudioTrackBufferSizeProvider : DefaultAudioTrackBuff
 }
 
 @OptIn(UnstableApi::class)
-internal open class DialbirdStereoDownmixAudioProcessor : BaseAudioProcessor() {
+internal class DialbirdStereoDownmixAudioProcessor : BaseAudioProcessor() {
     private var inputChannels = 2
     private var pendingBytes = ByteArray(16)
     private var pendingLen = 0

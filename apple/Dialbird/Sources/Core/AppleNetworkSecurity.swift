@@ -605,28 +605,15 @@ enum AppleNetworkAddressPolicy {
         return sensitiveQueryTokens.contains(where: { query.contains($0) })
     }
 
-    /// Resolves `host` via `getaddrinfo` (or returns the literal IP if already canonical) and filters
-    /// addresses according to `allowPrivateLan`, rejecting loopback/metadata always and rejecting
-    /// private LAN IPs when `allowPrivateLan == false`.
-    static func resolveAndValidateUpstreamIPs(
-        host: String,
-        allowPrivateLan: Bool,
-        cache: AppleDnsCache = .shared
-    ) -> [String]? {
-        guard case .approved(let ips) = resolveUpstream(
-            host: host,
-            allowPrivateLan: allowPrivateLan,
-            cache: cache
-        ) else { return nil }
-        return ips
-    }
-
     enum UpstreamResolution {
         case approved([String])
         case blocked
         case dnsFailure
     }
 
+    /// Resolves `host` via `getaddrinfo` (or returns the literal IP if already canonical) and filters
+    /// addresses according to `allowPrivateLan`, rejecting loopback/metadata always and rejecting
+    /// private LAN IPs when `allowPrivateLan == false`.
     static func resolveUpstream(
         host rawHost: String,
         allowPrivateLan: Bool,
@@ -754,87 +741,18 @@ enum AppleNetworkAddressPolicy {
     }
 }
 
-/// Shared `URLSessionTaskDelegate` enforcing:
+/// Redirect decision shared by the pinned fetcher and the playback proxy, enforcing:
 /// - `http`/`https` scheme allowlist (blocks `file://`, `data:`, etc.)
 /// - HTTPS -> HTTP downgrade blocking
 /// - Loopback / cloud metadata SSRF blocking (including IPv4-mapped IPv6, NAT64, ISATAP, zone IDs, decimal/hex IPv4)
 /// - Multi-hop LAN zone isolation (`public -> LAN` and `LAN -> public -> LAN` blocked)
 /// - Multi-hop origin-scoped credential stripping (`Authorization`, `X-Plex-Token`, `X-Emby-Token`,
 ///   `Cookie`, and custom headers are stripped once a redirect leaves the initial origin and never re-attached).
-final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    static let shared = OriginScopedRedirectDelegate()
-
+enum OriginScopedRedirectDelegate {
     struct RedirectEvaluation {
         let request: URLRequest?
         let nextSameOrigin: Bool
         let nextLeftLanZone: Bool
-    }
-
-    private struct HopState {
-        let initialOrigin: AppleStreamSecurity.NormalizedOrigin?
-        let initialTargetIsLan: Bool
-        var stillSameOrigin: Bool
-        var leftLanZone: Bool
-        var redirectCount: Int
-    }
-
-    private let customAuthHeaderNames: Set<String>
-    private let allowRedirects: Bool
-    private let maxRedirects: Int
-    private let blockHttpsDowngrade: Bool
-    private let validateResolvedDns: Bool
-    private let explicitInitialTargetIsLan: Bool?
-    private let lock = NSLock()
-    private final class TaskState {
-        weak var task: URLSessionTask?
-        let state: HopState
-        init(_ task: URLSessionTask, state: HopState) {
-            self.task = task
-            self.state = state
-        }
-    }
-    private var hopStates: [ObjectIdentifier: TaskState] = [:]
-
-    init(
-        customAuthHeaderNames: Set<String> = [],
-        allowRedirects: Bool = true,
-        maxRedirects: Int = 10,
-        blockHttpsDowngrade: Bool = true,
-        validateResolvedDns: Bool = true,
-        explicitInitialTargetIsLan: Bool? = nil
-    ) {
-        self.customAuthHeaderNames = customAuthHeaderNames
-        self.allowRedirects = allowRedirects
-        self.maxRedirects = max(0, maxRedirects)
-        self.blockHttpsDowngrade = blockHttpsDowngrade
-        self.validateResolvedDns = validateResolvedDns
-        self.explicitInitialTargetIsLan = explicitInitialTargetIsLan
-        super.init()
-    }
-
-    static func makeEphemeralSession(
-        timeoutIntervalForRequest: TimeInterval = 12,
-        customAuthHeaderNames: Set<String> = [],
-        allowRedirects: Bool = true,
-        initialTargetIsLan: Bool? = nil
-    ) -> URLSession {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.urlCache = nil
-        cfg.httpCookieStorage = nil
-        cfg.httpShouldSetCookies = false
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.timeoutIntervalForRequest = timeoutIntervalForRequest
-        let delegate: OriginScopedRedirectDelegate
-        if customAuthHeaderNames.isEmpty && allowRedirects && initialTargetIsLan == nil {
-            delegate = OriginScopedRedirectDelegate.shared
-        } else {
-            delegate = OriginScopedRedirectDelegate(
-                customAuthHeaderNames: customAuthHeaderNames,
-                allowRedirects: allowRedirects,
-                explicitInitialTargetIsLan: initialTargetIsLan
-            )
-        }
-        return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
     }
 
     private static func lanPortKey(_ port: Int) -> Int {
@@ -932,93 +850,6 @@ final class OriginScopedRedirectDelegate: NSObject, URLSessionTaskDelegate, @unc
             nextSameOrigin: false,
             nextLeftLanZone: nextLeftLanZone
         )
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        guard allowRedirects else {
-            completionHandler(nil)
-            return
-        }
-
-        let taskKey = ObjectIdentifier(task)
-        lock.lock()
-        var state: HopState
-        if let existing = hopStates[taskKey], existing.task === task {
-            state = existing.state
-        } else {
-            let origUrl = task.originalRequest?.url
-            let origOrigin = origUrl.flatMap(AppleStreamSecurity.NormalizedOrigin.init(url:))
-            let origIsLan = explicitInitialTargetIsLan
-                ?? (origUrl?.host.map(AppleStreamSecurity.isPrivateOrLanHostOrTunnel) ?? false)
-            state = HopState(
-                initialOrigin: origOrigin,
-                initialTargetIsLan: origIsLan,
-                stillSameOrigin: true,
-                leftLanZone: false,
-                redirectCount: 0
-            )
-        }
-        state.redirectCount += 1
-        if state.redirectCount > maxRedirects {
-            hopStates.removeValue(forKey: taskKey)
-            lock.unlock()
-            completionHandler(nil)
-            return
-        }
-        let snapshot = state
-        lock.unlock()
-
-        let eval = Self.evaluateRedirect(
-            from: response.url ?? task.currentRequest?.url ?? task.originalRequest?.url,
-            initialOrigin: snapshot.initialOrigin,
-            initialTargetIsLan: snapshot.initialTargetIsLan,
-            stillSameOrigin: snapshot.stillSameOrigin,
-            leftLanZone: snapshot.leftLanZone,
-            newRequest: request,
-            customAuthHeaderNames: customAuthHeaderNames,
-            blockHttpsDowngrade: blockHttpsDowngrade
-        )
-
-        if validateResolvedDns,
-           let sanitized = eval.request,
-           let targetHost = sanitized.url?.host {
-            let allowPrivateForHop = snapshot.initialTargetIsLan && !eval.nextLeftLanZone
-            guard AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(
-                host: targetHost,
-                allowPrivateLan: allowPrivateForHop
-            ) != nil else {
-                lock.lock()
-                hopStates.removeValue(forKey: taskKey)
-                lock.unlock()
-                completionHandler(nil)
-                return
-            }
-        }
-
-        lock.lock()
-        if eval.request != nil {
-            state.stillSameOrigin = eval.nextSameOrigin
-            state.leftLanZone = eval.nextLeftLanZone
-            if hopStates.count > 128 { hopStates = hopStates.filter { $0.value.task != nil } }
-            hopStates[taskKey] = TaskState(task, state: state)
-        } else {
-            hopStates.removeValue(forKey: taskKey)
-        }
-        lock.unlock()
-
-        completionHandler(eval.request)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        lock.lock()
-        hopStates.removeValue(forKey: ObjectIdentifier(task))
-        lock.unlock()
     }
 }
 

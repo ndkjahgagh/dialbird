@@ -19,9 +19,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import okio.Buffer
 import okio.IOException
 
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-expect open class DispatcharrClientBase()
-
 internal expect fun platformClassifyDispatcharrNetworkError(e: Throwable): DispatcharrProbeError
 
 internal expect suspend fun discoverHdhrResponderHostsAsync(timeoutMs: Long): List<String>
@@ -31,7 +28,7 @@ internal expect suspend fun discoverHdhrResponderHostsAsync(timeoutMs: Long): Li
  * best-effort LAN discovery. Every request is tagged with an [IptvHttpClient.OriginZonePolicy] derived from
  * the configured Dispatcharr host (LAN-only for a private-LAN server, public-only otherwise).
  */
-class DispatcharrClient(internal val http: IptvHttpClient = IptvHttpClient()) : DispatcharrClientBase() {
+class DispatcharrClient(internal val http: IptvHttpClient = IptvHttpClient()) {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true; isLenient = true }
 
     /** Thrown when the version endpoint answers 2xx but not with Dispatcharr's version JSON. */

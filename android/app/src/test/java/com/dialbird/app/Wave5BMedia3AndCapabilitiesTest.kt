@@ -136,7 +136,7 @@ class Wave5BMedia3AndCapabilitiesTest {
     }
 
     @Test
-    fun mergeOverlappingCuesHandlesEmptyAndPreservesOrdering() {
+    fun normalizedBitmapCuesOverlapInMedia3ResolverInStartOrder() {
         val cueA = Cue.Builder().setText("Line A").build()
         val cueB = Cue.Builder().setText("Line B").build()
 
@@ -146,10 +146,18 @@ class Wave5BMedia3AndCapabilitiesTest {
         val set2 = PgsMergeSubtitleParserFactory.normalizeBitmapCuesWithTiming(
             CuesWithTiming(listOf(cueB), 2_000_000L, C.TIME_UNSET),
         )
-        val overlapping = PgsMergeSubtitleParserFactory.mergeOverlappingCues(
-            activeSets = listOf(set1, set2),
-            atTimeUs = 2_500_000L,
-        )
+        // Media3 merges overlapping sets itself, so feed it the normalized cues as playback does.
+        val resolverClass = Class.forName("androidx.media3.exoplayer.text.MergingCuesResolver")
+        val resolver = resolverClass.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+        val addCues = resolverClass
+            .getDeclaredMethod("addCues", CuesWithTiming::class.java, Long::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        addCues.invoke(resolver, set1, 1_000_000L)
+        addCues.invoke(resolver, set2, 2_000_000L)
+        val overlapping = resolverClass
+            .getDeclaredMethod("getCuesAtTimeUs", Long::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+            .invoke(resolver, 2_500_000L)
         assertEquals(listOf(cueA, cueB), overlapping)
 
         val clearMerged = PgsMergeSubtitleParserFactory.normalizeBitmapCuesWithTiming(

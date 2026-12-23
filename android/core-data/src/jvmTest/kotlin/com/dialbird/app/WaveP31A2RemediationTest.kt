@@ -31,8 +31,10 @@ import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import com.dialbird.app.sports.MetroRegionConfig
 import com.dialbird.app.sports.UserMarketPrefs
 import kotlinx.coroutines.runBlocking
+import kotlinx.datetime.FixedOffsetTimeZone
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.TimeZone
+import kotlinx.datetime.UtcOffset
 import okhttp3.Dns
 import okhttp3.Request
 import okio.Buffer
@@ -136,6 +138,10 @@ class WaveP31A2RemediationTest {
         assertEquals(
             TimeZone.currentSystemDefault(),
             CatchupTemplateEngine.resolveCatchupServerTimeZone("", fallbackToSystemDefault = true),
+        )
+        assertEquals(
+            FixedOffsetTimeZone(UtcOffset(hours = 2)),
+            CatchupTemplateEngine.resolveCatchupServerTimeZone("+02:00"),
         )
 
         val source = PlaylistSourceEntity(

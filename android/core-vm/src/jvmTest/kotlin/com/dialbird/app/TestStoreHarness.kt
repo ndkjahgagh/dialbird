@@ -266,6 +266,7 @@ internal fun runIsolatedStoreTest(
     vodDownloadPlatform: VodDownloadPlatformHost? = null,
     castBridgeFactory: (CastStoreOps) -> CastBridge = { CastBridge.NoOp },
     autoStartStartupLoads: Boolean = false,
+    sourceSyncPlatform: com.dialbird.app.vm.core.SourceSyncPlatform? = null,
     httpClient: IptvHttpClient? = null,
     runCustomSeedBootstrap: (suspend () -> CustomSeedBootstrapResult)? = null,
     initialCustomSeedPresent: Boolean = false,
@@ -319,6 +320,7 @@ internal fun runIsolatedStoreTest(
             defaultDispatcher = Dispatchers.Default,
             mainImmediate = mainDisp,
             autoStartStartupLoads = autoStartStartupLoads,
+            sourceSyncPlatform = sourceSyncPlatform,
             initialCustomSeedPresent = initialCustomSeedPresent,
             runCustomSeedBootstrap = runCustomSeedBootstrap,
         ).also { store = it }

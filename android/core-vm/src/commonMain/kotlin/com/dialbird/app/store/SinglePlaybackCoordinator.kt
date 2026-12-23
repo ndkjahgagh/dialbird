@@ -486,7 +486,6 @@ internal class SinglePlaybackCoordinator(
                         singlePlayer = cur.singlePlayer.copy(
                             decodedWidth = width,
                             decodedHeight = height,
-                            decodedFps = fps,
                             decodedFpsFloat = fpsFloat,
                             displayAspectRatio = displayAspectRatio,
                         ),
@@ -1028,24 +1027,6 @@ internal class SinglePlaybackCoordinator(
         return (nowEpochSec - effectiveEnd) <= maxDays * 86_400L
     }
 
-    fun resolveCatchupWithSyntheticFallback(
-        channel: ChannelEntity,
-        program: EpgProgramEntity,
-        source: PlaylistSourceEntity?,
-        secrets: SourceSecrets,
-        nowEpochSec: Long = store.storePlatform.currentTimeMs() / 1000L,
-        useBackupDns: Boolean = false,
-        catchupOffsetMinutes: Int = 0,
-    ): ResolvedPlaybackRequest? = resolveCatchupWithSyntheticFallbackAtDnsIndex(
-        channel = channel,
-        program = program,
-        source = source,
-        secrets = secrets,
-        nowEpochSec = nowEpochSec,
-        backupDnsIndex = if (useBackupDns) 1 else 0,
-        catchupOffsetMinutes = catchupOffsetMinutes,
-    )
-
     fun resolveCatchupWithSyntheticFallbackAtDnsIndex(
         channel: ChannelEntity,
         program: EpgProgramEntity,
@@ -1386,7 +1367,7 @@ internal class SinglePlaybackCoordinator(
             ?: (store.activeTarget as? ActivePlaybackTarget.LiveChannel)?.channel?.takeIf { it.channelId == activeId }
             ?: return
         val nowSec = store.storePlatform.currentTimeMs() / 1000L
-        val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(st.epgByChannelId[activeId].orEmpty(), nowSec)
+        val nowProg = EpgSelectionPolicy.selectCurrentAndNext(st.epgByChannelId[activeId].orEmpty(), nowSec).first
         val restoredTitle = store.catalogProjection.resolveDisplayChannelTitle(channel, st)
         val stillBuffering = store.slotState0Internal()?.status == SlotPlaybackStatus.BUFFERING
         store.uiStateHolder.update { cur ->
@@ -1400,7 +1381,6 @@ internal class SinglePlaybackCoordinator(
                     currentProgramTitle = nowProg?.title.orEmpty(),
                     currentProgramStartSec = nowProg?.startEpochSec ?: 0L,
                     currentProgramEndSec = nowProg?.endEpochSec ?: 0L,
-                    nextProgramTitle = nextProg?.title.orEmpty(),
                     isBuffering = stillBuffering,
                     errorMessage = null,
                     errorCode = PlaybackErrorCode.NONE,
@@ -1476,7 +1456,7 @@ internal class SinglePlaybackCoordinator(
 
         val nowSec = store.storePlatform.currentTimeMs() / 1000L
         val currentProgs = store.uiStateHolder.value.epgByChannelId[channel.channelId].orEmpty()
-        val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(currentProgs, nowSec)
+        val nowProg = EpgSelectionPolicy.selectCurrentAndNext(currentProgs, nowSec).first
         val effRulesForOpen = store.uiStateHolder.value.effectiveParentRules
         if (nowProg != null && !com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(nowProg.contentRating, effRulesForOpen)) {
             return refuseLiveTune()
@@ -1522,7 +1502,6 @@ internal class SinglePlaybackCoordinator(
                     currentProgramTitle = nowProg?.title.orEmpty(),
                     currentProgramStartSec = nowProg?.startEpochSec ?: 0L,
                     currentProgramEndSec = nowProg?.endEpochSec ?: 0L,
-                    nextProgramTitle = nextProg?.title.orEmpty(),
                     streamVariants = channelVariants,
                     activeStreamVariantId = activeVariantId,
                 ),
@@ -2137,19 +2116,11 @@ internal class SinglePlaybackCoordinator(
         rewindSec: Int = store.uiStateHolder.value.rewindOnResumeSec,
     ): Long = progress.applyRewindOnResume(resumePositionMs, rewindSec)
 
-    fun computeEffectiveResumePositionMs(
-        resumePositionMs: Long,
-        durationMs: Long = 0L,
-    ): Long = progress.computeEffectiveResumePositionMs(resumePositionMs, durationMs)
-
     fun resolveResumablePositionMs(itemKey: String): Long =
         progress.resolveResumablePositionMs(itemKey)
 
     fun getSavedWatchProgress(itemType: String, itemId: String): PlaybackProgressEntity? =
         progress.getSavedWatchProgress(itemType, itemId)
-
-    fun getSavedWatchProgressMs(itemType: String, itemId: String): Long =
-        progress.getSavedWatchProgressMs(itemType, itemId)
 
     fun saveRecordingWatchProgress(
         recording: Recording,
@@ -2287,7 +2258,7 @@ internal class SinglePlaybackCoordinator(
             if (shifted.any { it.startEpochSec <= nowSec && it.endEpochSec > nowSec && it !in allowed } &&
                 store.epgGuide.epgIndexGen.get() == expectedEpgGen && store.uiStateHolder.value.activeProfile.id == expectedProfileId
             ) enforceBroadcastBlock(channel.channelId)
-            val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(allowed, nowSec)
+            val nowProg = EpgSelectionPolicy.selectCurrentAndNext(allowed, nowSec).first
             store.uiStateHolder.update { cur ->
                 if (store.epgGuide.epgIndexGen.get() != expectedEpgGen ||
                     cur.activeProfile.id != expectedProfileId ||
@@ -2308,7 +2279,6 @@ internal class SinglePlaybackCoordinator(
                         currentProgramTitle = nowProg.title,
                         currentProgramStartSec = nowProg.startEpochSec,
                         currentProgramEndSec = nowProg.endEpochSec,
-                        nextProgramTitle = nextProg?.title.orEmpty(),
                         canStartOverCurrentProgram = canStartOver,
                     )
                 } else {
@@ -2585,7 +2555,7 @@ internal class SinglePlaybackCoordinator(
         pendingZapChannelId = target.channelId
         zapPreviewShown = true
         val nowSec = store.storePlatform.currentTimeMs() / 1000L
-        val (nowProg, nextProg) = EpgSelectionPolicy.selectCurrentAndNext(st.epgByChannelId[target.channelId].orEmpty(), nowSec)
+        val nowProg = EpgSelectionPolicy.selectCurrentAndNext(st.epgByChannelId[target.channelId].orEmpty(), nowSec).first
         val previewTitle = store.catalogProjection.resolveDisplayChannelTitle(target, st)
         store.uiStateHolder.update { cur ->
             if (!cur.singlePlayer.isSinglePlayerOpen || !cur.singlePlayer.isLiveStream) return@update cur
@@ -2596,7 +2566,6 @@ internal class SinglePlaybackCoordinator(
                     currentProgramTitle = nowProg?.title.orEmpty(),
                     currentProgramStartSec = nowProg?.startEpochSec ?: 0L,
                     currentProgramEndSec = nowProg?.endEpochSec ?: 0L,
-                    nextProgramTitle = nextProg?.title.orEmpty(),
                     isBuffering = true,
                     errorMessage = null,
                     errorCode = PlaybackErrorCode.NONE,
@@ -3525,9 +3494,6 @@ internal class SinglePlaybackCoordinator(
 
     fun resolveCurrentPlaybackRequestCandidates(target: ActivePlaybackTarget?): Pair<List<ResolvedPlaybackRequest>, String>? =
         recovery.resolveCurrentPlaybackRequestCandidates(target)
-
-    fun resolveCurrentPlaybackRequest(target: ActivePlaybackTarget?): Pair<ResolvedPlaybackRequest, String>? =
-        recovery.resolveCurrentPlaybackRequest(target)
 
     internal fun handleSlotStreamEnded(slotIndex: Int) =
         recovery.handleSlotStreamEnded(slotIndex)

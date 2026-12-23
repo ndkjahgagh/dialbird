@@ -365,19 +365,19 @@ class Wave5DActivityAfrCoilAndTvTest {
         // Inserting ch_4 evicts LRU key "ch_1" and clears stale savedKey/lastFocused!
         scope.rememberRequester("ch_4")
 
-        assertEquals(3, scope.cachedKeyCount)
         assertFalse(scope.containsKey("ch_1"))
+        for (kept in listOf("ch_2", "ch_3", "ch_4")) assertTrue(kept, scope.containsKey(kept))
         assertNull(savedKey.value)
         assertNull(scope.restoreTarget())
 
-        // Explicit evict & retainKeys clear marked target cleanly
+        // Explicit evict clears the marked target cleanly
         scope.mark("ch_3")
         assertNotNull(scope.restoreTarget())
         scope.evict("ch_3")
         assertNull(scope.restoreTarget())
 
         scope.mark("ch_2")
-        scope.retainKeys(setOf("ch_4"))
+        scope.evict("ch_2")
         assertFalse(scope.containsKey("ch_2"))
         assertNull(scope.restoreTarget())
     }

@@ -3,7 +3,6 @@ package com.dialbird.app.windows.agent
 import com.dialbird.app.DialbirdBuildConstants
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.windows.WindowsPlatformPaths
-import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonObject
@@ -82,7 +81,7 @@ class Wave6CDvrAgentHardeningTest {
 
 
     @Test
-    fun crossOsSchedulersHandleIdempotentUpdatesReconcileSanitizationAndBoundedTimeouts() = runBlocking {
+    fun crossOsSchedulersHandleIdempotentUpdatesReconcileSanitizationAndBoundedTimeouts() {
         val tempDir = Files.createTempDirectory("dialbird-wave6c-sched-").toFile()
         try {
             val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
@@ -132,10 +131,8 @@ class Wave6CDvrAgentHardeningTest {
             assertTrue(macScheduler.scheduleRecordingTask("rec_mac_1", start0).isSuccess)
             assertEquals(1, macCommands.count { it.getOrNull(1) == "bootstrap" })
 
-            // Padding-window update with unchanged start must be a no-op; shifted start must reload plist.
-            assertTrue(macScheduler.updateRecordingWindow("rec_mac_1", start0, previousStartEpochMs = start0).isSuccess)
-            assertEquals(1, macCommands.count { it.getOrNull(1) == "bootstrap" })
-            assertTrue(macScheduler.updateRecordingWindow("rec_mac_1", start0 + 180_000L, previousStartEpochMs = start0).isSuccess)
+            // A shifted start must reload the plist.
+            assertTrue(macScheduler.scheduleRecordingTask("rec_mac_1", start0 + 180_000L).isSuccess)
             assertEquals(2, macCommands.count { it.getOrNull(1) == "bootstrap" })
 
             // Register recovery + create orphan plist, then reconcile.
@@ -145,7 +142,7 @@ class Wave6CDvrAgentHardeningTest {
             val orphanPlist = File(macAgentsDir, "$orphanLabel.plist").apply { writeText("<plist/>") }
             loadedLabels.add(orphanLabel)
 
-            val macReconcile = macScheduler.reconcileRecordingTasksAsync(
+            val macReconcile = macScheduler.reconcileRecordingTasks(
                 desiredSchedules = mapOf("rec_mac_1" to start0 + 180_000L),
             )
             assertEquals(listOf("orphan_99"), macReconcile.removedTaskIds)
@@ -155,7 +152,7 @@ class Wave6CDvrAgentHardeningTest {
             assertTrue("Active scheduled plist must remain", File(macAgentsDir, "com.dialbird.dvr.$macScope.rec_mac_1.plist").isFile)
 
             // Idempotent delete of already-absent task returns true.
-            assertTrue(macScheduler.deleteRecordingTaskAsync("already_absent_id"))
+            assertTrue(macScheduler.deleteRecordingTask("already_absent_id"))
 
             val macFailedLoadScheduler = MacOsLaunchdScheduler(
                 paths = paths,
@@ -219,16 +216,18 @@ class Wave6CDvrAgentHardeningTest {
             assertEquals(setOf("rec_w1", "orphan_w2"), winScheduler.listScheduledRecordingIds())
             assertTrue(winScheduler.deleteRecordingTask("never_existed"))
 
+            val initialSchedules = mapOf("rec_w1" to start0, "orphan_w2" to start0)
+            assertEquals(listOf("rec_w1", "orphan_w2"), winScheduler.reconcileRecordingTasks(initialSchedules).updatedTaskIds)
+
             // Unchanged start + existing task -> skips /Create
             val createsBefore = winCommands.count { "/Create" in it }
-            assertTrue(winScheduler.updateRecordingWindow("rec_w1", start0, previousStartEpochMs = start0).isSuccess)
+            assertTrue(winScheduler.reconcileRecordingTasks(initialSchedules).updatedTaskIds.isEmpty())
             assertEquals(createsBefore, winCommands.count { "/Create" in it })
 
-            // Changed start -> calls /Create /F
-            assertTrue(winScheduler.updateRecordingWindow("rec_w1", start0 + 120_000L, previousStartEpochMs = start0).isSuccess)
-            assertEquals(createsBefore + 1, winCommands.count { "/Create" in it })
-
+            // Changed start -> calls /Create /F, and the recording that is no longer wanted loses its task
             val winReconcile = winScheduler.reconcileRecordingTasks(mapOf("rec_w1" to start0 + 120_000L))
+            assertEquals(createsBefore + 1, winCommands.count { "/Create" in it })
+            assertEquals(listOf("rec_w1"), winReconcile.updatedTaskIds)
             assertEquals(listOf("orphan_w2"), winReconcile.removedTaskIds)
             assertTrue("\\Dialbird\\DVR_LogonRecovery" in winTasks)
             assertTrue("\\Dialbird\\$winScope\\DVR_Test_keep" in winTasks)

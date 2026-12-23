@@ -1599,7 +1599,7 @@ class DialbirdV340AuditRemediationCoreVmTest {
     }
 
     // -------------------------------------------------------------------------
-    // D32: CustomSeedImporter.applyJsonIfNeededSuspend atomic commit & secretStore rollback
+    // D32: CustomSeedImporter.applyPayloadSuspend atomic commit & secretStore rollback
     // -------------------------------------------------------------------------
 
     @Test
@@ -1627,8 +1627,8 @@ class DialbirdV340AuditRemediationCoreVmTest {
                 }
             """.trimIndent()
             assertTrue(
-                CustomSeedImporter.applyJsonIfNeededSuspend(
-                    rawJson = seedV1,
+                CustomSeedImporter.applyPayloadSuspend(
+                    payload = requireNotNull(CustomSeedImporter.parseSeedJson(seedV1)),
                     prefs = prefs,
                     db = db,
                     secretStore = backingSecrets,
@@ -1661,9 +1661,10 @@ class DialbirdV340AuditRemediationCoreVmTest {
                   ]
                 }
             """.trimIndent()
+            val payloadV2 = requireNotNull(CustomSeedImporter.parseSeedJson(seedV2))
             val err = kotlin.runCatching {
-                CustomSeedImporter.applyJsonIfNeededSuspend(
-                    rawJson = seedV2,
+                CustomSeedImporter.applyPayloadSuspend(
+                    payload = payloadV2,
                     prefs = prefs,
                     db = db,
                     secretStore = failingStore,
@@ -1968,7 +1969,6 @@ class DialbirdV340AuditRemediationCoreVmTest {
         assertTrue(kidsState.allowsPlexHomeSwitchTo(" U-KID "))
         assertFalse(kidsState.allowsPlexHomeSwitchTo("u-owner"))
         assertFalse(kidsState.allowsPlexHomeSwitchTo(""))
-        assertFalse(kidsState.canSwitchPlexHomeUser)
         val kidsUnbound = kidsState.copy(activeProfile = kidsBound.copy(plexHomeUserUuid = null))
         assertFalse(kidsUnbound.allowsPlexHomeSwitchTo("u-owner"))
         // Parent PIN verified (Kids settings unlocked with the admin PIN) allows the switch.
@@ -1982,7 +1982,6 @@ class DialbirdV340AuditRemediationCoreVmTest {
         // Parental lock blocks even unbound profiles; unrestricted unbound profiles are unaffected.
         assertFalse(MainUiState(parent = ParentRules(enabled = true, unlocked = false)).allowsPlexHomeSwitchTo("u-owner"))
         assertTrue(MainUiState().allowsPlexHomeSwitchTo("u-owner"))
-        assertTrue(MainUiState().canSwitchPlexHomeUser)
 
         // Store entry rejects before any network call and leaves the stored session untouched.
         val requestedUrls = CopyOnWriteArrayList<String>()
@@ -2011,7 +2010,7 @@ class DialbirdV340AuditRemediationCoreVmTest {
         ) { store, _, _ ->
             store.mutableUiState.update { it.copy(activeProfile = kidsBound, profiles = listOf(kidsBound)) }
             assertFalse(store.switchPlexHomeUser("u-owner", null))
-            assertFalse(store.uiState.value.canSwitchPlexHomeUser)
+            assertFalse(store.uiState.value.allowsPlexHomeSwitchTo("u-owner"))
             val cfg = secretStore.getPlexConfig()
             assertEquals("u-kid", cfg.activeHomeUserUuid)
             assertFalse(cfg.homeUserTokens.containsKey("u-owner"))
@@ -2484,7 +2483,7 @@ class DialbirdV340AuditRemediationCoreVmTest {
                     multiView = cur.multiView.copy(layout = "TWO_SIDE_BY_SIDE"),
                 )
             }
-            assertEquals(2, store.effectiveMultiViewMaxTiles())
+            assertEquals(2, store.uiState.value.multiView.effectiveMaxTiles(store.uiState.value.multiViewBudget))
             assertEquals(
                 listOf(
                     MultiViewLayoutPreset.TWO_SIDE_BY_SIDE,

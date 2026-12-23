@@ -14,7 +14,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import android.provider.Settings
-import android.text.format.DateFormat
 import android.view.WindowManager
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
@@ -41,7 +40,6 @@ import com.dialbird.app.cast.CastMiniControllerBar
 import com.dialbird.app.cast.CastRemotePlayerOverlay
 import com.dialbird.app.cast.CastSessionUiState
 import com.dialbird.app.cast.DialbirdCastButton
-import com.dialbird.app.data.config.AndroidKeyStoreBiometricBackend
 import com.dialbird.app.data.config.ParentalBiometricKey
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.ingest.AndroidArtworkLoaders
@@ -78,8 +76,6 @@ class AndroidPlatformUiBridge(
     override val versionName: String = BuildConfig.VERSION_NAME
 
     override fun activeLocale(): Locale = DialbirdLocales.activeLocale(appContext)
-
-    override fun is24HourFormat(): Boolean = DateFormat.is24HourFormat(appContext)
 
     override fun copyToClipboard(label: String, text: String, sensitive: Boolean): Boolean {
         val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
@@ -230,11 +226,7 @@ class AndroidPlatformUiBridge(
         }
         act.lifecycleScope.launch {
             val decision = withContext(Dispatchers.IO) {
-                val d = ParentalBiometricKey.decidePromptCipher(AndroidKeyStoreBiometricBackend)
-                if (d is ParentalBiometricKey.PromptCipherDecision.DisableBiometric) {
-                    AndroidKeyStoreBiometricBackend.deleteKey()
-                }
-                d
+                ParentalBiometricKey.resolvePromptCipher()
             }
             if (act.isDestroyed || act.isFinishing) {
                 onFailure(unavailableMsg)
@@ -265,7 +257,7 @@ class AndroidPlatformUiBridge(
                                     val verified = withContext(Dispatchers.IO) {
                                         val ok = ParentalBiometricKey.verifyAuthenticatedCipher(cipher)
                                         if (!ok) {
-                                            AndroidKeyStoreBiometricBackend.deleteKey()
+                                            ParentalBiometricKey.deleteKey()
                                         }
                                         ok
                                     }

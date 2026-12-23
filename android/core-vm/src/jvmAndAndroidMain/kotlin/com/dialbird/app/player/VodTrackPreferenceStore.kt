@@ -1,6 +1,5 @@
 package com.dialbird.app.player
 
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -93,17 +92,9 @@ internal class BoundedLruMap<V>(private val maxEntries: Int) {
     fun toMap(): Map<String, V> = java.util.LinkedHashMap(map)
 }
 
-@Serializable
-data class VodCaptionOffsetEntry(
-    val scopeKey: String,
-    val captionOffsetMs: Int = 0,
-    val updatedAtMs: Long = 0L,
-)
-
 /**
  * Bounded LRU JSON store (max 500 entries, zero URLs/credentials) persisting user-selected
- * audio, subtitle track, and per-VOD caption delay preferences across VOD items, Jellyfin series,
- * and replays/catch-up.
+ * audio and subtitle track preferences across VOD items, Jellyfin series, and replays/catch-up.
  */
 class VodTrackPreferenceStore(
     private val storageFile: File? = null,
@@ -114,18 +105,10 @@ class VodTrackPreferenceStore(
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val lock = Any()
     private val entriesLoadLock = Any()
-    private val offsetsLoadLock = Any()
     private val entries = BoundedLruMap<VodTrackPreferenceEntry>(MAX_ENTRIES)
-    private val captionOffsets = BoundedLruMap<VodCaptionOffsetEntry>(MAX_ENTRIES)
 
     @Volatile
     private var loaded = false
-
-    @Volatile
-    private var offsetsLoaded = false
-
-    private val captionOffsetFile: File?
-        get() = storageFile?.let { File(it.parentFile, CAPTION_OFFSETS_FILE_NAME) }
 
     fun flush() {
         if (asyncPersist) AtomicJsonFileWriter.flush()
@@ -136,48 +119,6 @@ class VodTrackPreferenceStore(
         ensureLoadedOffLock(nowMs)
         synchronized(lock) {
             return entries[scopeKey]
-        }
-    }
-
-    fun getCaptionOffsetMs(scopeKey: String, nowMs: Long = System.currentTimeMillis()): Int {
-        if (scopeKey.isBlank()) return 0
-        ensureOffsetsLoadedOffLock(nowMs)
-        synchronized(lock) {
-            return captionOffsets[scopeKey]?.captionOffsetMs?.coerceIn(MIN_CAPTION_OFFSET_MS, MAX_CAPTION_OFFSET_MS) ?: 0
-        }
-    }
-
-    fun saveCaptionOffsetMs(
-        scopeKey: String,
-        offsetMs: Int,
-        nowMs: Long = System.currentTimeMillis(),
-    ) {
-        if (scopeKey.isBlank()) return
-        ensureOffsetsLoadedOffLock(nowMs)
-        val clamped = offsetMs.coerceIn(MIN_CAPTION_OFFSET_MS, MAX_CAPTION_OFFSET_MS)
-        synchronized(lock) {
-            if (clamped == 0) {
-                if (captionOffsets.remove(scopeKey) != null) {
-                    persistOffsetsLocked()
-                }
-            } else {
-                captionOffsets[scopeKey] = VodCaptionOffsetEntry(
-                    scopeKey = scopeKey,
-                    captionOffsetMs = clamped,
-                    updatedAtMs = nowMs,
-                )
-                persistOffsetsLocked()
-            }
-        }
-    }
-
-    fun clearCaptionOffsetMs(scopeKey: String) {
-        if (scopeKey.isBlank()) return
-        ensureOffsetsLoadedOffLock(System.currentTimeMillis())
-        synchronized(lock) {
-            if (captionOffsets.remove(scopeKey) != null) {
-                persistOffsetsLocked()
-            }
         }
     }
 
@@ -299,65 +240,9 @@ class VodTrackPreferenceStore(
         AtomicJsonFileWriter.write(f, encoded, async = asyncPersist)
     }
 
-    private fun ensureOffsetsLoadedOffLock(nowMs: Long) {
-        if (offsetsLoaded) return
-        val f = captionOffsetFile
-        if (f == null) {
-            offsetsLoaded = true
-            return
-        }
-        synchronized(offsetsLoadLock) {
-            if (offsetsLoaded) return
-            val decoded = if (f.isFile && f.length() in 1L..MAX_DISK_BYTES) {
-                runCatching {
-                    json.decodeFromString<List<VodCaptionOffsetEntry>>(f.readText(Charsets.UTF_8))
-                }.getOrNull()
-            } else {
-                null
-            }
-            synchronized(lock) {
-                if (!offsetsLoaded) {
-                    if (decoded != null) {
-                        val existing = captionOffsets.toMap()
-                        captionOffsets.clear()
-                        for (item in decoded) {
-                            if (item.scopeKey.isNotBlank() && (nowMs - item.updatedAtMs) <= MAX_AGE_MS) {
-                                captionOffsets[item.scopeKey] = item.copy(
-                                    captionOffsetMs = item.captionOffsetMs.coerceIn(MIN_CAPTION_OFFSET_MS, MAX_CAPTION_OFFSET_MS),
-                                )
-                            }
-                        }
-                        for ((k, v) in existing) {
-                            captionOffsets[k] = v
-                        }
-                    }
-                    offsetsLoaded = true
-                }
-            }
-        }
-    }
-
-    private fun persistOffsetsLocked() {
-        val f = captionOffsetFile ?: return
-        var encoded = runCatching { json.encodeToString(captionOffsets.values.toList()) }.getOrNull() ?: return
-        while (encoded.toByteArray(Charsets.UTF_8).size > MAX_DISK_BYTES && captionOffsets.isNotEmpty()) {
-            val dropCount = maxOf(1, captionOffsets.keys.size / 10)
-            repeat(dropCount) {
-                val eldestKey = captionOffsets.keys.firstOrNull() ?: return@repeat
-                captionOffsets.remove(eldestKey)
-            }
-            encoded = runCatching { json.encodeToString(captionOffsets.values.toList()) }.getOrNull() ?: return
-        }
-        if (encoded.toByteArray(Charsets.UTF_8).size > MAX_DISK_BYTES) return
-        AtomicJsonFileWriter.write(f, encoded, async = asyncPersist)
-    }
-
     companion object {
         const val FILE_NAME = "vod_track_prefs_v1.json"
-        const val CAPTION_OFFSETS_FILE_NAME = "vod_caption_offsets_v1.json"
         const val MAX_ENTRIES = 500
-        const val MIN_CAPTION_OFFSET_MS = -10_000
-        const val MAX_CAPTION_OFFSET_MS = 10_000
         private const val MAX_DISK_BYTES = 256L * 1024L
         private const val MAX_AGE_MS = 365L * 24L * 60L * 60L * 1000L
     }

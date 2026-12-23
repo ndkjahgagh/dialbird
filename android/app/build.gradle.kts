@@ -84,7 +84,8 @@ android {
                 storePassword = keystoreProps.getProperty("storePassword")
                 keyAlias = keystoreProps.getProperty("keyAlias")
                 keyPassword = keystoreProps.getProperty("keyPassword")
-                enableV1Signing = true
+                // Every supported Android version verifies v2/v3, so the v1 JAR signature would only add size.
+                enableV1Signing = false
                 enableV2Signing = true
                 enableV3Signing = true
             }

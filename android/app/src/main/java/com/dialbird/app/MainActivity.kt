@@ -382,7 +382,6 @@ class MainActivity : AppCompatActivity(), ExternalPlayerLauncher.ExternalPlayerR
                         timeZone = activeThemeTz,
                         lightStartMin = themeLightStartMin,
                         darkStartMin = themeDarkStartMin,
-                        isTv = isTvDevice,
                     )
                 }
             }

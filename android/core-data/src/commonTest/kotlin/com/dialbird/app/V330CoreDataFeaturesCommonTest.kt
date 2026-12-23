@@ -32,6 +32,7 @@ import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.MediaSegmentType
 import com.dialbird.app.player.DrmScheme
+import com.dialbird.app.sports.UserMarketPrefs
 import com.dialbird.app.vod.VodDownloadManager
 import com.dialbird.app.vod.VodKind
 import com.dialbird.app.vod.VodMetadataEnricher
@@ -165,9 +166,10 @@ class V330CoreDataFeaturesCommonTest {
         assertEquals("", plainCand.drmLicenseRef)
 
         val storage = M3uChannelStorage(emptyList(), secrets)
-        val ckEntity = storage.prepare(SmartChannelMapper.mapCandidateToEntity(source, ckCand)!!)
-        val wvEntity = storage.prepare(SmartChannelMapper.mapCandidateToEntity(source, wvCand)!!)
-        val plainEntity = storage.prepare(SmartChannelMapper.mapCandidateToEntity(source, plainCand)!!)
+        val mapper = SmartChannelMapper.streamingMapper(source, 1_750_000_000L, UserMarketPrefs())
+        val ckEntity = storage.prepare(mapper(ckCand)!!)
+        val wvEntity = storage.prepare(mapper(wvCand)!!)
+        val plainEntity = storage.prepare(mapper(plainCand)!!)
 
         assertTrue(ckEntity.drmLicenseRef.startsWith(StreamFieldCipher.PREFIX))
         assertTrue(wvEntity.drmLicenseRef.startsWith(StreamFieldCipher.PREFIX))

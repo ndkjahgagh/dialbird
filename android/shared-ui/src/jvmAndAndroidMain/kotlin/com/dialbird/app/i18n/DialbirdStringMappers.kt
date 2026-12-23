@@ -112,23 +112,6 @@ object DialbirdStringMappers {
         return stringResource(resId)
     }
 
-    /** Translates raw sport/league category keys (e.g., "college-baseball" -> "College Baseball") for UI badges (UI-P2-07). */
-    @Composable
-    fun localizedSportKeyLabel(sportOrLeagueKey: String): String {
-        val key = sportOrLeagueKey.trim().lowercase(Locale.US)
-        val resId = leagueLabelRes(key) ?: when (key) {
-            "football" -> Res.string.sports_sport_football
-            "basketball" -> Res.string.sports_sport_basketball
-            "baseball" -> Res.string.sports_sport_baseball
-            "hockey" -> Res.string.sports_sport_hockey
-            "soccer" -> Res.string.sports_sport_soccer
-            "combat" -> Res.string.sports_league_ufc
-            "racing", "motorsport" -> Res.string.sports_league_f1
-            else -> null
-        }
-        return if (resId != null) stringResource(resId) else sportOrLeagueKey.replace('-', ' ').replace('_', ' ').uppercase(Locale.ROOT)
-    }
-
     /**
      * Translates common ESPN English status fragments (`Halftime`, `End of`, `Final/OT`, `Q1`-`Q4`,
      * `Top`/`Bot`, `Delayed`, `Postponed`, `OT`) into the active locale while keeping numeric scores/clocks crisp (UI-P1-20).
@@ -361,9 +344,6 @@ object DialbirdStringMappers {
         MediaSegmentType.COMMERCIAL -> Res.string.player_segment_commercial
         MediaSegmentType.INTRO, MediaSegmentType.UNKNOWN -> Res.string.player_segment_intro
     }
-
-    @Composable
-    fun localizedMediaSegmentType(type: MediaSegmentType): String = stringResource(mediaSegmentTypeRes(type))
 }
 
 fun NavSection.titleRes(): StringResource = when (this) {

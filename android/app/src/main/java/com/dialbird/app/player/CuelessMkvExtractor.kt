@@ -63,10 +63,6 @@ internal object CuelessMkvSeekPolicy {
         internal fun size(): Int = pointsByTime.size
 
         @Synchronized
-        internal fun recordedTimeUsForOffset(byteOffset: Long): Long? =
-            pointsByTime.entries.firstOrNull { it.value == byteOffset }?.key
-
-        @Synchronized
         internal fun floorClusterFor(targetTimeUs: Long): SeekPointSample? {
             val entry = pointsByTime.floorEntry(targetTimeUs.coerceAtLeast(0L)) ?: return null
             return SeekPointSample(timeUs = entry.key, byteOffset = entry.value)

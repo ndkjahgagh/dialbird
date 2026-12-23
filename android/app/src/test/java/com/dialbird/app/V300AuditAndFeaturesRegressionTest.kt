@@ -34,6 +34,7 @@ import com.dialbird.app.sports.ScoreAlertMonitor
 import com.dialbird.app.sports.TeamCompetitor
 import com.dialbird.app.sports.TeamLeagueConfig
 import com.dialbird.app.tvhome.TvHomeChannelPublisher
+import com.dialbird.app.tvhome.TvHomeLiveExpiryPolicy
 import com.dialbird.app.ui.guide.buildTimelineCells
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
@@ -169,7 +170,6 @@ class V300AuditAndFeaturesRegressionTest {
             val (disp, _) = hopBreaker.classifyPlaybackEndingOrError(streamUrl = "http://example.com/hop$it.ts", nowMs = t++)
             assertEquals(com.dialbird.app.player.PlaybackEventDisposition.FAILOVER_NEXT_FEED_WITH_BACKOFF, disp)
         }
-        assertEquals(3, hopBreaker.recentHopCount(t))
         assertEquals(
             com.dialbird.app.player.PlaybackEventDisposition.CIRCUIT_OPEN_HOLD_CURRENT,
             hopBreaker.classifyPlaybackEndingOrError(streamUrl = liveUrl, nowMs = t++).first,
@@ -273,7 +273,9 @@ class V300AuditAndFeaturesRegressionTest {
         )
 
         // Parental restriction blocks every endpoint with HTTP 403
-        assertEquals(403, handler.handleGetCatalog().first)
+        val (lockedStatus, lockedCatalog, _) = handler.loadCatalogForStreaming()
+        assertEquals(403, lockedStatus)
+        assertNull(lockedCatalog)
         assertEquals(403, handler.handlePatchChannels("""{"patches":[]}""").first)
         assertEquals(403, handler.handlePatchGroups("""{"patches":[]}""").first)
         assertEquals(403, handler.handleEpgAction("""{"action":"sync"}""").first)
@@ -282,9 +284,9 @@ class V300AuditAndFeaturesRegressionTest {
 
         // The store integration test verifies catalog sanitization against seeded URLs.
         restricted = false
-        val (catStatus, catBody) = handler.handleGetCatalog()
+        val (catStatus, catalog, _) = handler.loadCatalogForStreaming()
         assertEquals(200, catStatus)
-        assertTrue(catBody.contains("ESPN HD"))
+        assertEquals("ESPN HD", catalog?.channels?.single()?.title)
 
         val (chStatus, _) = handler.handlePatchChannels(
             """{"patches":[{"channelId":"c1","customTitle":"ESPN 4K","hidden":true}]}"""
@@ -314,7 +316,7 @@ class V300AuditAndFeaturesRegressionTest {
             "game:boundary" to 5_000L,
             "game:active" to 5_001L,
         )
-        val expired = TvHomeChannelPublisher.computeExpiredProviderIds(expiries, nowMs = 5_000L)
+        val expired = TvHomeLiveExpiryPolicy.expiredIds(expiries, nowMs = 5_000L)
         assertEquals(setOf("game:expired1", "game:boundary"), expired)
 
         val parsedPlex = TvHomeChannelPublisher.parseDeepLinkParts(
@@ -348,10 +350,12 @@ class V300AuditAndFeaturesRegressionTest {
                 stat.copy(width = 7680, height = 4320, hdrFormat = "SDR")))
             assertTrue(statsFile.length() < 25 * 1024L)
 
-            // Valid match while title unchanged, then invalidation & removal on channel title rename
-            assertNotNull(store.getVerified("ch_4k", "ESPN 4K", nowMs = 10_000L))
-            assertNull(store.getVerified("ch_4k", "Renamed Channel", nowMs = 10_000L))
-            assertNull(store.getVerified("ch_4k", "ESPN 4K", nowMs = 10_000L))
+            // Entries keep the title they were measured under; the same reading after a rename replaces it.
+            assertEquals("ESPN 4K".hashCode(), store.snapshot(nowMs = 10_000L)["ch_4k"]?.titleHash)
+            assertFalse(store.record("ch_4k", "ESPN 4K", 3840, 2160, 60, "Dolby Vision", nowMs = 10_000L))
+            assertTrue(store.record("ch_4k", "Renamed Channel", 3840, 2160, 60, "Dolby Vision", nowMs = 10_000L))
+            assertEquals("Renamed Channel".hashCode(), store.snapshot(nowMs = 10_000L)["ch_4k"]?.titleHash)
+            assertNull(store.snapshot(nowMs = 10_001L + VerifiedStreamStatsStore.MAX_AGE_MS)["ch_4k"])
 
             // Bounded 500 LRU cap
             for (i in 1..520) {
@@ -387,6 +391,16 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals("ch_copy_4k", ranked.first().channelId)
         assertTrue(ranked.any { it.channelId == "ch_copy" })
         assertFalse(ranked.any { it.channelId == "cross_country" })
+
+        // A reading taken under the channel's current title lifts it; one from before a rename is ignored.
+        fun firstPeerWhenMeasuredAs(title: String) = SmartChannelMapper.selectFailoverPeers(
+            target = target,
+            candidates = listOf(copyHealthy, copy4kVerified),
+            sourcesById = mapOf("srcA" to srcA, "srcB" to srcB),
+            verifiedStats = mapOf("ch_copy" to VerifiedStreamStats(3840, 2160, 60, "HDR10", title.hashCode(), 10_000L)),
+        ).first().channelId
+        assertEquals("ch_copy", firstPeerWhenMeasuredAs(copyHealthy.title))
+        assertEquals("ch_copy_4k", firstPeerWhenMeasuredAs("Old Name"))
     }
 
     @Test
@@ -928,22 +942,22 @@ class V300AuditAndFeaturesRegressionTest {
             IptvHttpClient.clearJellyfinArtworkAuth()
         }
 
-        // safeArtworkFailureDetail / classifyArtworkFailure classify errors without leaking raw URLs/hostnames/tokens
+        // classifyArtworkFailure classifies errors without leaking raw URLs/hostnames/tokens
         assertEquals(
             "cross-origin-blocked",
-            com.dialbird.app.ui.vod.safeArtworkFailureDetail(IOException("Blocked redirected cross-origin Jellyfin artwork request")),
+            com.dialbird.app.ui.vod.classifyArtworkFailure(IOException("Blocked redirected cross-origin Jellyfin artwork request")),
         )
         assertEquals(
             "lan-zone-blocked",
-            com.dialbird.app.ui.vod.safeArtworkFailureDetail(IOException("Blocked public-origin request resolving to private LAN IP")),
+            com.dialbird.app.ui.vod.classifyArtworkFailure(IOException("Blocked public-origin request resolving to private LAN IP")),
         )
         assertEquals(
             "tls-error",
-            com.dialbird.app.ui.vod.safeArtworkFailureDetail(javax.net.ssl.SSLHandshakeException("cert failed for https://secret.host/?token=abc")),
+            com.dialbird.app.ui.vod.classifyArtworkFailure(javax.net.ssl.SSLHandshakeException("cert failed for https://secret.host/?token=abc")),
         )
         assertEquals(
             "dns-error",
-            com.dialbird.app.ui.vod.safeArtworkFailureDetail(UnknownHostException("secret.lan.host")),
+            com.dialbird.app.ui.vod.classifyArtworkFailure(UnknownHostException("secret.lan.host")),
         )
         assertEquals(
             "non-image (text/html)",
@@ -957,13 +971,11 @@ class V300AuditAndFeaturesRegressionTest {
             "http2-reset",
             com.dialbird.app.ui.vod.classifyArtworkFailure(StreamResetException(ErrorCode.CANCEL)),
         )
+        // The exact label also proves that no part of the URL leaks.
         assertEquals(
             "load-error",
             com.dialbird.app.ui.vod.classifyArtworkFailure(IOException("http://192.168.1.50:8096/secret?api_key=123")),
         )
-        val arbitrary = com.dialbird.app.ui.vod.safeArtworkFailureDetail(IOException("http://192.168.1.50:8096/secret?api_key=123"))
-        assertEquals("", arbitrary)
-        assertFalse(arbitrary.contains("192.168") || arbitrary.contains("api_key"))
     }
 
     @Test
@@ -1049,7 +1061,7 @@ class V300AuditAndFeaturesRegressionTest {
 
     @Test
     fun v301_verifiedStreamStats_persistsMoreThan200EntriesAndLazyLoads() {
-        // 3. VerifiedStreamStatsStore persists > 200 entries cleanly and lazy-loads in getVerified / snapshot
+        // 3. VerifiedStreamStatsStore persists > 200 entries cleanly and lazy-loads in snapshot
         val tmpStats = Files.createTempFile("vstats_v301", ".json").toFile()
         try {
             val writerStore = VerifiedStreamStatsStore(tmpStats)
@@ -1057,8 +1069,9 @@ class V300AuditAndFeaturesRegressionTest {
                 writerStore.record("ch_${"%016x".format(i)}", "Channel $i", 1920, 1080, 60, "SDR", nowMs = 1_000_000L + i)
             }
             val readerStore = VerifiedStreamStatsStore(tmpStats)
-            assertEquals(240, readerStore.snapshot(nowMs = 1_001_000L).size)
-            assertNotNull(readerStore.getVerified("ch_${"%016x".format(240)}", "Channel 240", nowMs = 1_001_000L))
+            val restored = readerStore.snapshot(nowMs = 1_001_000L)
+            assertEquals(240, restored.size)
+            assertEquals("Channel 240".hashCode(), restored["ch_${"%016x".format(240)}"]?.titleHash)
         } finally {
             tmpStats.delete()
         }
@@ -1159,7 +1172,7 @@ class V300AuditAndFeaturesRegressionTest {
 
     @Test
     fun v301_jellyfinHomeFeed_respectsAllowedLibrariesAndNeverStampsKidsOntoAdultItems() {
-        // 7b. JellyfinClient.fetchHomeFeed issues per-view ParentId queries whenever libraries are
+        // 7b. JellyfinClient.fetchHomeFeedAsync issues per-view ParentId queries whenever libraries are
         // filtered OR multi-view tagging is requested — NEVER querying excluded libraries and NEVER
         // mis-stamping "Kids" onto "Adult" items (P0-15).
         val jfRequests = mutableListOf<String>()
@@ -1207,11 +1220,13 @@ class V300AuditAndFeaturesRegressionTest {
             accessToken = "tok-1",
             deviceId = "dev-1",
         )
-        val restrictedHome = jfClient.fetchHomeFeed(
-            config = jfCfg,
-            allowedViewPredicate = { it.name != "Adult" },
-            tagMultiViewHomeItems = true,
-        )
+        val restrictedHome = runBlocking {
+            jfClient.fetchHomeFeedAsync(
+                config = jfCfg,
+                allowedViewPredicate = { it.name != "Adult" },
+                tagMultiViewHomeItems = true,
+            )
+        }
         assertEquals(listOf("Kids"), restrictedHome.views.map { it.name })
         assertTrue("Adult library must never be queried when excluded: $jfRequests", jfRequests.none { "ParentId=v-adult" in it })
         assertTrue("Allowed Kids library must be queried with ParentId=v-kids", jfRequests.any { "ParentId=v-kids" in it })
@@ -1220,22 +1235,26 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals(listOf("Kids"), restrictedHome.latestItems.map { it.libraryViewName })
 
         jfRequests.clear()
-        val unlockedMultiHome = jfClient.fetchHomeFeed(
-            config = jfCfg,
-            allowedViewPredicate = { true },
-            tagMultiViewHomeItems = false,
-        )
+        val unlockedMultiHome = runBlocking {
+            jfClient.fetchHomeFeedAsync(
+                config = jfCfg,
+                allowedViewPredicate = { true },
+                tagMultiViewHomeItems = false,
+            )
+        }
         assertEquals(listOf("Kids", "Adult"), unlockedMultiHome.views.map { it.name })
         assertEquals(listOf(""), unlockedMultiHome.resumeItems.map { it.libraryViewName })
         assertEquals(listOf(""), unlockedMultiHome.nextUpItems.map { it.libraryViewName })
         assertEquals(listOf(""), unlockedMultiHome.latestItems.map { it.libraryViewName })
 
         jfRequests.clear()
-        val taggedMultiHome = jfClient.fetchHomeFeed(
-            config = jfCfg,
-            allowedViewPredicate = { true },
-            tagMultiViewHomeItems = true,
-        )
+        val taggedMultiHome = runBlocking {
+            jfClient.fetchHomeFeedAsync(
+                config = jfCfg,
+                allowedViewPredicate = { true },
+                tagMultiViewHomeItems = true,
+            )
+        }
         // Each item MUST keep its true library tag; Adult items must NEVER be stamped as "Kids".
         assertEquals(mapOf("k-item" to "Kids", "a-item" to "Adult"), taggedMultiHome.resumeItems.associate { it.id to it.libraryViewName })
         assertEquals(mapOf("k-item" to "Kids", "a-item" to "Adult"), taggedMultiHome.nextUpItems.associate { it.id to it.libraryViewName })
@@ -1296,7 +1315,7 @@ class V300AuditAndFeaturesRegressionTest {
                 .build()
         }.build()
         val jfGet = JellyfinClient(getFakeHttp)
-        val info = jfGet.probeServer("http://192.168.1.50:8096")
+        val info = runBlocking { jfGet.probeServerAsync("http://192.168.1.50:8096") }
         assertEquals("Home JF", info.serverName)
         assertEquals(2, getCalls)
         assertNull(retryHeaders[0])
@@ -1309,7 +1328,7 @@ class V300AuditAndFeaturesRegressionTest {
             throw IOException("unexpected end of stream on http://192.168.1.50:8096/")
         }.build()
         val jfPost = JellyfinClient(postFakeHttp)
-        assertTrue(runCatching { jfPost.authenticateByName("http://192.168.1.50:8096", "u", "p", "dev", "TV") }.isFailure)
+        assertTrue(runCatching { runBlocking { jfPost.authenticateByNameAsync("http://192.168.1.50:8096", "u", "p", "dev", "TV") } }.isFailure)
         assertEquals(1, postCalls)
 
         // 3. Jellyfin artwork client retries GET once on EOFException with Connection: close
@@ -1531,7 +1550,7 @@ class V300AuditAndFeaturesRegressionTest {
             assertTrue(e.message.orEmpty().contains("cross-zone", ignoreCase = true))
         }
 
-        // 5. JellyfinClient.probeServerCanonical captures same-host canonical post-redirect origin/subpath,
+        // 5. JellyfinClient.probeServerCanonicalAsync captures same-host canonical post-redirect origin/subpath,
         // refuses cross-host hijack (P2-33), and refuses HTTPS->HTTP downgrade
         val canonicalHttp = IptvHttpClient.createGuardedClient(
             upstreamDns = fakeDns,
@@ -1573,16 +1592,16 @@ class V300AuditAndFeaturesRegressionTest {
             }
         }.build()
         val canonicalClient = JellyfinClient(canonicalHttp)
-        val (canonInfo, canonUrl) = canonicalClient.probeServerCanonical("http://jf.example.com:8096")
+        val (canonInfo, canonUrl) = runBlocking { canonicalClient.probeServerCanonicalAsync("http://jf.example.com:8096") }
         assertEquals("Canonical JF", canonInfo.serverName)
         assertEquals("https://jf.example.com:8443/jellyfin", canonUrl)
         // Cross-host redirect must NOT overwrite the persisted canonical base URL (P2-33)
-        val (_, crossHostUrl) = canonicalClient.probeServerCanonical("http://jf.example.com:8097")
+        val (_, crossHostUrl) = runBlocking { canonicalClient.probeServerCanonicalAsync("http://jf.example.com:8097") }
         assertEquals("http://jf.example.com:8097", crossHostUrl)
-        // Backward-compatible probeServer still returns JellyfinPublicSystemInfo
-        assertEquals("Canonical JF", canonicalClient.probeServer("http://jf.example.com:8096").serverName)
+        // probeServerAsync returns just the JellyfinPublicSystemInfo
+        assertEquals("Canonical JF", runBlocking { canonicalClient.probeServerAsync("http://jf.example.com:8096") }.serverName)
         // HTTPS input redirecting to cleartext HTTP must NOT persist the downgraded HTTP base URL
-        val (_, nonDowngradedUrl) = canonicalClient.probeServerCanonical("https://jf.example.com")
+        val (_, nonDowngradedUrl) = runBlocking { canonicalClient.probeServerCanonicalAsync("https://jf.example.com") }
         assertEquals("https://jf.example.com", nonDowngradedUrl)
     }
 }

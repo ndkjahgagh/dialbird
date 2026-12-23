@@ -62,7 +62,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.tukaani.xz.LZMA2Options
 import org.tukaani.xz.XZOutputStream
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
@@ -144,10 +143,10 @@ class V290OptimizationRegressionTest {
             xtreamPassword = "pw",
         )
 
-        val alpha = repo.getItems(source, secrets, VodKind.MOVIE, "10", "Action", page = 1, searchQuery = "alpha", globalDefaultUserAgent = "DialbirdTest")
-        val beta = repo.getItems(source, secrets, VodKind.MOVIE, "10", "Action", page = 1, searchQuery = "beta", globalDefaultUserAgent = "DialbirdTest")
-        val gamma = repo.getItems(source, secrets, VodKind.MOVIE, "10", "Action", page = 1, searchQuery = "GAMMA", globalDefaultUserAgent = "DialbirdTest")
-        val all = repo.getItems(source, secrets, VodKind.MOVIE, "10", "Action", page = 1, searchQuery = "", globalDefaultUserAgent = "DialbirdTest")
+        val alpha = repo.getItemsAsync(source, secrets, VodKind.MOVIE, "10", "Action", page = 1, searchQuery = "alpha", globalDefaultUserAgent = "DialbirdTest")
+        val beta = repo.getItemsAsync(source, secrets, VodKind.MOVIE, "10", "Action", page = 1, searchQuery = "beta", globalDefaultUserAgent = "DialbirdTest")
+        val gamma = repo.getItemsAsync(source, secrets, VodKind.MOVIE, "10", "Action", page = 1, searchQuery = "GAMMA", globalDefaultUserAgent = "DialbirdTest")
+        val all = repo.getItemsAsync(source, secrets, VodKind.MOVIE, "10", "Action", page = 1, searchQuery = "", globalDefaultUserAgent = "DialbirdTest")
 
         assertEquals(1, requestCount.get())
         assertEquals(listOf("Alpha Dawn (2024)"), alpha.items.map { it.title })
@@ -181,15 +180,15 @@ class V290OptimizationRegressionTest {
         )
         val secrets = SourceSecrets(playlistUrl = "https://cdn.example.com/vod.m3u")
 
-        val first = repo.getItems(source, secrets, VodKind.MOVIE, "*", "All", page = 1, searchQuery = "matrix", globalDefaultUserAgent = "DialbirdTest")
+        val first = repo.getItemsAsync(source, secrets, VodKind.MOVIE, "*", "All", page = 1, searchQuery = "matrix", globalDefaultUserAgent = "DialbirdTest")
         assertEquals(1, requestCount.get())
         assertEquals(listOf("The Matrix (1999)"), first.items.map { it.title })
 
-        val cached = repo.getItems(source, secrets, VodKind.MOVIE, "*", "All", page = 1, searchQuery = "airplane", globalDefaultUserAgent = "DialbirdTest", forceRefresh = false)
+        val cached = repo.getItemsAsync(source, secrets, VodKind.MOVIE, "*", "All", page = 1, searchQuery = "airplane", globalDefaultUserAgent = "DialbirdTest", forceRefresh = false)
         assertEquals(1, requestCount.get())
         assertEquals(listOf("Airplane! (1980)"), cached.items.map { it.title })
 
-        val refreshed = repo.getItems(source, secrets, VodKind.MOVIE, "*", "All", page = 1, searchQuery = "matrix", globalDefaultUserAgent = "DialbirdTest", forceRefresh = true)
+        val refreshed = repo.getItemsAsync(source, secrets, VodKind.MOVIE, "*", "All", page = 1, searchQuery = "matrix", globalDefaultUserAgent = "DialbirdTest", forceRefresh = true)
         assertEquals(2, requestCount.get())
         assertEquals(listOf("The Matrix (1999)"), refreshed.items.map { it.title })
     }
@@ -339,7 +338,7 @@ class V290OptimizationRegressionTest {
             deviceId = "dev1",
         )
 
-        val home = client.fetchHomeFeed(cfg)
+        val home = runBlocking { client.fetchHomeFeedAsync(cfg) }
         assertTrue(maxConcurrent.get() in 1..3)
         assertEquals(1, home.views.size)
         assertEquals(1, home.resumeItems.size)
@@ -347,12 +346,12 @@ class V290OptimizationRegressionTest {
         assertEquals(1, home.latestItems.size)
 
         // Pagination envelope tracks rawRowCount (60) even when 1 row was filtered/skipped (59 valid items)
-        val page1 = client.fetchLibraryItems(cfg, "v1", startIndex = 0, limit = 60)
+        val page1 = runBlocking { client.fetchLibraryItemsAsync(cfg, "v1", startIndex = 0, limit = 60) }
         assertEquals(60, page1.rawRowCount)
         assertEquals(59, page1.items.size)
         assertEquals(61, page1.totalRecordCount)
 
-        val page2 = client.fetchLibraryItems(cfg, "v1", startIndex = page1.rawRowCount, limit = 60)
+        val page2 = runBlocking { client.fetchLibraryItemsAsync(cfg, "v1", startIndex = page1.rawRowCount, limit = 60) }
         assertEquals(1, page2.rawRowCount)
         assertEquals("item-60", page2.items.single().id)
 
@@ -362,7 +361,7 @@ class V290OptimizationRegressionTest {
             supportsDolbyVisionDisplay = false,
             passthroughAudioCodecs = setOf("ac3", "eac3"),
         )
-        val plan = client.fetchPlaybackPlan(cfg, "m1", deviceCapabilities = caps, ffmpegAudioAvailable = false)
+        val plan = runBlocking { client.fetchPlaybackPlanAsync(cfg, "m1", deviceCapabilities = caps, ffmpegAudioAvailable = false) }
         val pbJson = Json.parseToJsonElement(capturedPlaybackInfoBody.get()).jsonObject
         val directProfiles = pbJson["DeviceProfile"]!!.jsonObject["DirectPlayProfiles"]!!.jsonArray
         val firstAudioCodec = directProfiles.first().jsonObject["AudioCodec"]!!.jsonPrimitive.content
@@ -375,18 +374,18 @@ class V290OptimizationRegressionTest {
         assertFalse(plan.transcodeHlsUrl!!.contains("api_key"))
 
         // Report payloads
-        client.reportPlaybackStart(cfg, plan, positionMs = 1_500L, isTranscoding = false)
+        runBlocking { client.reportPlaybackStartAsync(cfg, plan, positionMs = 1_500L, isTranscoding = false) }
         val startObj = Json.parseToJsonElement(capturedStartBody.get()).jsonObject
         assertEquals("DirectPlay", startObj["PlayMethod"]?.jsonPrimitive?.contentOrNull)
         assertEquals(true, startObj["CanSeek"]?.jsonPrimitive?.booleanOrNull)
         assertEquals(15_000_000L, startObj["PositionTicks"]?.jsonPrimitive?.longOrNull)
 
-        client.reportPlaybackProgress(cfg, plan, positionMs = 2_000L, isPaused = true, isTranscoding = true)
+        runBlocking { client.reportPlaybackProgressAsync(cfg, plan, positionMs = 2_000L, isPaused = true, isTranscoding = true) }
         val progObj = Json.parseToJsonElement(capturedProgressBody.get()).jsonObject
         assertEquals("Transcode", progObj["PlayMethod"]?.jsonPrimitive?.contentOrNull)
         assertEquals(true, progObj["IsPaused"]?.jsonPrimitive?.booleanOrNull)
 
-        client.reportPlaybackStopped(cfg, plan, positionMs = 3_000L, isTranscoding = false)
+        runBlocking { client.reportPlaybackStoppedAsync(cfg, plan, positionMs = 3_000L, isTranscoding = false) }
         val stopObj = Json.parseToJsonElement(capturedStoppedBody.get()).jsonObject
         assertEquals("ps-99", stopObj["PlaySessionId"]?.jsonPrimitive?.contentOrNull)
         assertNull(stopObj["IsPaused"])
@@ -410,7 +409,7 @@ class V290OptimizationRegressionTest {
         }
         val parsed = ArrayList<EpgProgramEntity>()
         val stats = XmltvStreamParser.parseAndStreamBatches(
-            rawStream = ByteArrayInputStream(baos.toByteArray()),
+            source = Buffer().write(baos.toByteArray()),
             sourceId = "src1",
             activeTvgIdsLower = setOf("espn.us"),
             windowStartEpochSec = 0L,
@@ -429,9 +428,9 @@ class V290OptimizationRegressionTest {
         val hlsOnly = """{"user_info":{"auth":1,"status":"Active","max_connections":"1","allowed_output_formats":["m3u8"]}}"""
         val emptyFormats = """{"user_info":{"auth":1,"status":"Active","max_connections":"1"}}"""
 
-        val info1 = XtreamClient.parseAccountInfo(ByteArrayInputStream(tsAndHls.toByteArray()))
-        val info2 = XtreamClient.parseAccountInfo(ByteArrayInputStream(hlsOnly.toByteArray()))
-        val info3 = XtreamClient.parseAccountInfo(ByteArrayInputStream(emptyFormats.toByteArray()))
+        val info1 = XtreamClient.parseAccountInfo(Buffer().write(tsAndHls.toByteArray()))
+        val info2 = XtreamClient.parseAccountInfo(Buffer().write(hlsOnly.toByteArray()))
+        val info3 = XtreamClient.parseAccountInfo(Buffer().write(emptyFormats.toByteArray()))
 
         assertEquals(listOf("m3u8", "ts"), info1.allowedOutputFormats)
         assertEquals("ts", XtreamClient.pickPreferredLiveExtension(info1.allowedOutputFormats))
@@ -462,7 +461,7 @@ class V290OptimizationRegressionTest {
               ]
             }
         """.trimIndent()
-        val programs = XtreamClient.parseShortEpg(ByteArrayInputStream(shortEpgJson.toByteArray()), "src1", "xtream:999")
+        val programs = XtreamClient.parseShortEpg(Buffer().write(shortEpgJson.toByteArray()), "src1", "xtream:999")
         assertEquals(2, programs.size)
         assertEquals("Premiere Match", programs[0].title)
         assertEquals("Live kickoff coverage", programs[0].description)

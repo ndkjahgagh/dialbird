@@ -772,18 +772,23 @@ class V343DvrSchedulerRecoveryTest {
 
     @Test
     fun daemonLauncherSpawnsOnlyWhenNoLiveDaemonOwnsThePidFile() = withPaths("dialbird-d21-") { paths, _ ->
-        val scheduler = WindowsTaskScheduler(paths, commandRunner = { Result.success("OK") })
         val started = ArrayList<List<String>>()
         val resolver = { "C:\\Dialbird\\dialbird-dvr-agent.exe" to listOf("--data-dir", paths.rootDir.absolutePath) }
 
         assertFalse(DesktopDvrAgentLauncher.isDaemonAlive(paths))
-        assertTrue(DesktopDvrAgentLauncher.ensureDaemonRunning(paths, scheduler, resolver) { started += it; true })
+        assertEquals(
+            DesktopDvrAgentLauncher.DaemonStartResult.STARTED,
+            DesktopDvrAgentLauncher.startDaemonIfNeeded(paths, dvrEnabled = true, commandResolver = resolver) { started += it; true },
+        )
         assertEquals("--daemon", started.single().last())
 
         // A live daemon (here: this test JVM) recorded its PID after taking the instance lock: no second spawn.
         DesktopDvrAgentLauncher.writeDaemonPid(paths)
         assertTrue(DesktopDvrAgentLauncher.isDaemonAlive(paths))
-        assertTrue(DesktopDvrAgentLauncher.ensureDaemonRunning(paths, scheduler, resolver) { started += it; true })
+        assertEquals(
+            DesktopDvrAgentLauncher.DaemonStartResult.ALREADY_RUNNING,
+            DesktopDvrAgentLauncher.startDaemonIfNeeded(paths, dvrEnabled = true, commandResolver = resolver) { started += it; true },
+        )
         assertEquals(1, started.size)
         DesktopDvrAgentLauncher.clearDaemonPid(paths)
         assertFalse(DesktopDvrAgentLauncher.daemonPidFile(paths).exists())
@@ -792,7 +797,10 @@ class V343DvrSchedulerRecoveryTest {
         DesktopDvrAgentLauncher.daemonPidFile(paths).apply { parentFile.mkdirs() }.writeText("999999999")
         assertFalse(DesktopDvrAgentLauncher.isDaemonAlive(paths))
         // No native agent available (dev run): nothing is spawned.
-        assertFalse(DesktopDvrAgentLauncher.ensureDaemonRunning(paths, scheduler, { null }) { started += it; true })
+        assertEquals(
+            DesktopDvrAgentLauncher.DaemonStartResult.UNAVAILABLE,
+            DesktopDvrAgentLauncher.startDaemonIfNeeded(paths, dvrEnabled = true, commandResolver = { null }) { started += it; true },
+        )
         assertEquals(1, started.size)
     }
 }

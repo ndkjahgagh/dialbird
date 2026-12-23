@@ -8,7 +8,6 @@ import com.dialbird.app.plex.PlexEndpointRacer
 import com.dialbird.app.vm.hasConfiguredBaseUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -111,76 +110,64 @@ internal class PlexEndpointRouter(
             ctx.activeEndpoint?.takeIf { cfg.hasConfiguredBaseUrl(it.baseUrl) }?.let { return it }
         }
 
-        withContext(ctx.mainImmediate) {
-            ctx.ui.update { cur -> cur.copy(plex = cur.plex.copy(isRacingEndpoint = true)) }
-        }
-        return try {
-            val effectiveSamplePath = sampleServerFilePath?.trim()?.takeIf { it.isNotEmpty() }
-                ?: ctx.ui.value.plex.detailItem?.primaryPart?.file?.takeIf { it.isNotBlank() }
-                ?: ctx.ui.value.plex.hubs.asSequence().flatMap { it.items.asSequence() }
-                    .firstOrNull { !it.primaryPart?.file.isNullOrBlank() }?.primaryPart?.file
-                ?: cfg.smbPathMappings.firstOrNull()?.serverPathPrefix?.trimEnd('/')?.takeIf { it.isNotEmpty() }?.let { "$it/probe" }
+        val effectiveSamplePath = sampleServerFilePath?.trim()?.takeIf { it.isNotEmpty() }
+            ?: ctx.ui.value.plex.detailItem?.primaryPart?.file?.takeIf { it.isNotBlank() }
+            ?: ctx.ui.value.plex.hubs.asSequence().flatMap { it.items.asSequence() }
+                .firstOrNull { !it.primaryPart?.file.isNullOrBlank() }?.primaryPart?.file
+            ?: cfg.smbPathMappings.firstOrNull()?.serverPathPrefix?.trimEnd('/')?.takeIf { it.isNotEmpty() }?.let { "$it/probe" }
 
-            val plexClient = ctx.getOrCreateClient()
-            val racer = PlexEndpointRacer(
-                plexClient = plexClient,
-                smbProbe = { host, share, rel -> ctx.platform.probeSmbShare(cfg, host, share, rel) },
-            )
-            val winner = coroutineScope {
-                val operation = async(ctx.ioDispatcher) {
-                    runSuspendCatching {
-                        racer.raceBestEndpoint(
-                            config = cfg,
-                            token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers || cfg.homeSessionLocked),
-                            sampleServerFilePath = effectiveSamplePath,
-                        )
-                    }.getOrNull()
-                }
-                ctx.activeProbe = operation
-                try {
-                    if (ctx.networkEpoch.get() != epoch || ctx.plexSessionGen.get() != sessionGen) operation.cancel()
-                    operation.await()
-                } catch (cancel: CancellationException) {
-                    if (!isActive) throw cancel
-                    null
-                } finally {
-                    ctx.activeProbe = null
-                }
-            }
-            if (!ctx.isPlexModuleEnabled() || ctx.plexSessionGen.get() != sessionGen) return null
-            withContext(ctx.mainImmediate) {
-                if (ctx.networkEpoch.get() != epoch || ctx.plexSessionGen.get() != sessionGen ||
-                    ctx.isPlexSessionLocked(cfg, ctx.ui.value) || !ctx.isPlexModuleEnabled()
-                ) {
-                    return@withContext
-                }
-                ctx.activeEndpoint = winner
-                lastSuccessfulProbeMs = if (winner != null) ctx.clock() else 0L
-                ctx.routeRevision.incrementAndGet()
-                if (winner != null) {
-                    ctx.syncPlexArtworkAuth(cfg, winner.baseUrl)
-                } else {
-                    ctx.platform.clearPlexArtworkAuth()
-                }
-                ctx.ui.update { cur ->
-                    cur.copy(
-                        plex = cur.plex.copy(
-                            isRacingEndpoint = false,
-                            activeRouteTier = winner?.tier,
-                            activeBaseUrl = winner?.baseUrl.orEmpty(),
-                            activeRouteLatencyMs = winner?.latencyMs ?: 0L,
-                        ),
+        val plexClient = ctx.getOrCreateClient()
+        val racer = PlexEndpointRacer(
+            plexClient = plexClient,
+            smbProbe = { host, share, rel -> ctx.platform.probeSmbShare(cfg, host, share, rel) },
+        )
+        val winner = coroutineScope {
+            val operation = async(ctx.ioDispatcher) {
+                runSuspendCatching {
+                    racer.raceBestEndpoint(
+                        config = cfg,
+                        token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers || cfg.homeSessionLocked),
+                        sampleServerFilePath = effectiveSamplePath,
                     )
-                }
+                }.getOrNull()
             }
-            winner.takeIf { ctx.networkEpoch.get() == epoch && ctx.plexSessionGen.get() == sessionGen }
-        } finally {
-            withContext(NonCancellable + ctx.mainImmediate) {
-                ctx.ui.update { cur ->
-                    if (!cur.plex.isRacingEndpoint) cur else cur.copy(plex = cur.plex.copy(isRacingEndpoint = false))
-                }
+            ctx.activeProbe = operation
+            try {
+                if (ctx.networkEpoch.get() != epoch || ctx.plexSessionGen.get() != sessionGen) operation.cancel()
+                operation.await()
+            } catch (cancel: CancellationException) {
+                if (!isActive) throw cancel
+                null
+            } finally {
+                ctx.activeProbe = null
             }
         }
+        if (!ctx.isPlexModuleEnabled() || ctx.plexSessionGen.get() != sessionGen) return null
+        withContext(ctx.mainImmediate) {
+            if (ctx.networkEpoch.get() != epoch || ctx.plexSessionGen.get() != sessionGen ||
+                ctx.isPlexSessionLocked(cfg, ctx.ui.value) || !ctx.isPlexModuleEnabled()
+            ) {
+                return@withContext
+            }
+            ctx.activeEndpoint = winner
+            lastSuccessfulProbeMs = if (winner != null) ctx.clock() else 0L
+            ctx.routeRevision.incrementAndGet()
+            if (winner != null) {
+                ctx.syncPlexArtworkAuth(cfg, winner.baseUrl)
+            } else {
+                ctx.platform.clearPlexArtworkAuth()
+            }
+            ctx.ui.update { cur ->
+                cur.copy(
+                    plex = cur.plex.copy(
+                        activeRouteTier = winner?.tier,
+                        activeBaseUrl = winner?.baseUrl.orEmpty(),
+                        activeRouteLatencyMs = winner?.latencyMs ?: 0L,
+                    ),
+                )
+            }
+        }
+        return winner.takeIf { ctx.networkEpoch.get() == epoch && ctx.plexSessionGen.get() == sessionGen }
     }
 
     suspend fun requireReachableEndpoint(): Pair<PlexConfig, PlexEndpointProbeResult>? {

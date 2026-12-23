@@ -18,22 +18,7 @@ data class LiveHandoffBookmark(
     val programEndEpochSec: Long,
     val resumePositionMs: Long,
     val savedAtEpochSec: Long,
-) {
-    fun behindSeconds(nowEpochSec: Long): Long {
-        val elapsedIntoShow = (nowEpochSec - programStartEpochSec).coerceAtLeast(0L)
-        val posSec = (resumePositionMs / 1_000L).coerceAtLeast(0L)
-        return (elapsedIntoShow - posSec).coerceAtLeast(0L)
-    }
-
-    fun formatBehindLabel(nowEpochSec: Long): String {
-        val behind = behindSeconds(nowEpochSec)
-        val mins = behind / 60L
-        val secs = behind % 60L
-        val mm = mins.toString().padStart(2, '0')
-        val ss = secs.toString().padStart(2, '0')
-        return "-$mm:$ss behind"
-    }
-}
+)
 
 object LiveHandoffPolicy {
     const val MIN_WATCHED_SEC = 120L

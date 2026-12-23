@@ -206,7 +206,7 @@ internal val PlayerBorderSubtle = CinemaGlassDarkPalette.overlayBorder
 internal val PlayerSheetBackdrop = CinemaGlassDarkPalette.overlayCard
 // The video overlay stays dark (Cinema Glass Dark) even when the surrounding library uses Light mode.
 @Composable
-internal fun rememberVideoPalette(base: DialbirdPalette): DialbirdPalette = CinemaGlassDarkPalette
+internal fun rememberVideoPalette(): DialbirdPalette = CinemaGlassDarkPalette
 
 internal val playerControlAccent: Color
     @Composable get() = CinemaGlassDarkPalette.accent
@@ -307,7 +307,7 @@ fun PlayerScreen(
     onRotatePlayback: () -> Unit = {},
     onVideoBoundsChange: (VideoBoundsPx?) -> Unit = {},
 ) {
-    val playbackPalette = rememberVideoPalette(CinemaGlassDarkPalette)
+    val playbackPalette = rememberVideoPalette()
     CompositionLocalProvider(
         LocalDialbirdColors provides playbackPalette,
         LocalVideoOverlaySurface provides true,

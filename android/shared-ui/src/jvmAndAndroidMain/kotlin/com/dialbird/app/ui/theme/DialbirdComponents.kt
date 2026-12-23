@@ -74,12 +74,10 @@ import java.util.TimeZone
 // Legacy aliases (DialbirdWhite -> textPrimary, DialbirdGold -> accent, ClubhouseFocus -> focusRing,
 // DialbirdRose -> error, DialbirdInk -> onAccent) remain available for incremental Wave 2 migration.
 val DialbirdObsidian: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.canvas
-val DialbirdSurfaceDrawer: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.drawer
 val DialbirdDrawerBlack: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.drawer
 val DialbirdCardSurface: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.card
 val DialbirdCardSurfaceFocused: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.cardFocused
 val DialbirdPillIdle: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.pillIdle
-val DialbirdTextPrimary: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.textPrimary
 val DialbirdWhite: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.textPrimary
 val DialbirdInk: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.onAccent
 val DialbirdTextMuted: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.textMuted
@@ -88,10 +86,8 @@ val DialbirdGold: Color @Composable @androidx.compose.runtime.ReadOnlyComposable
 val DialbirdAccentText: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.accentText
 val DialbirdLiveGreen: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.liveGreen
 val DialbirdRose: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.error
-val DialbirdWarning: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.warning
 val DialbirdBorderSubtle: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.borderSubtle
 val DialbirdCardDivider: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.cardDivider
-val DialbirdFieldOutline: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.fieldOutline
 val ClubhouseFocus: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.focusRing
 
 val TabularTextStyle = TextStyle(fontFeatureSettings = "tnum")
@@ -100,7 +96,6 @@ val DialbirdShapeTag = RoundedCornerShape(CinemaTokens.RadiusTag)
 val DialbirdShapeBadge = RoundedCornerShape(CinemaTokens.RadiusBadge)
 val DialbirdShapeGuideCell = RoundedCornerShape(CinemaTokens.RadiusGuideCell)
 val DialbirdShapeControl = RoundedCornerShape(CinemaTokens.RadiusControl)
-val DialbirdShapeCardOuter = RoundedCornerShape(CinemaTokens.RadiusCardOuter)
 val DialbirdShapeCard = RoundedCornerShape(CinemaTokens.RadiusCard)
 val DialbirdShapeDialog = RoundedCornerShape(CinemaTokens.RadiusDialog)
 
@@ -204,9 +199,6 @@ fun DialbirdShimmerBox(
     )
 }
 
-/** Legacy wordmark fallback aligned with Cinema Glass IBM Plex Sans display typography. */
-val DialbirdWordmarkFontFamily: FontFamily = FontFamily.SansSerif
-
 /** Shared display font family: IBM Plex Sans with system-script fallbacks for Arabic, Hindi, and CJK. */
 @Composable
 fun rememberDialbirdDisplayFontFamily(
@@ -288,17 +280,6 @@ val LocalTopNavigation = compositionLocalOf<FocusRequester?> { null }
 
 @Composable
 fun rememberActiveDialbirdLocale(): Locale = rememberDialbirdLocale()
-
-@Composable
-fun dialbirdTypographyForLocale(
-    locale: Locale = rememberActiveDialbirdLocale(),
-): Typography {
-    val useSystemFont = DialbirdLocales.needsSystemFont(locale)
-    val plexSans = if (useSystemFont) FontFamily.Default else rememberPlexSansFontFamily()
-    return remember(locale.toLanguageTag(), plexSans) {
-        buildDialbirdTypography(locale, plexSans)
-    }
-}
 
 @Composable
 fun DialbirdAppTheme(
@@ -409,10 +390,6 @@ fun rememberEpgNowBucketSecState(summaryEpochSec: Long = 0L): State<Long> {
     }
     return nowSecState
 }
-
-@Composable
-fun rememberEpgNowBucketSec(summaryEpochSec: Long = 0L): Long =
-    rememberEpgNowBucketSecState(summaryEpochSec).value
 
 internal fun resolveChannelLogoPlateColor(
     colors: DialbirdPalette,

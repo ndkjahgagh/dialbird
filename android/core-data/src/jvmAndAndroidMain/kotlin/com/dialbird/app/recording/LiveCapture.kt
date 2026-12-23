@@ -1795,28 +1795,6 @@ class LiveCapture(
             return specs
         }
 
-        fun buildOrderedDvrFailoverSpecs(
-            primaryChannel: ChannelEntity,
-            primarySource: PlaylistSourceEntity?,
-            primarySecrets: SourceSecrets,
-            primaryUrl: String,
-            peers: List<Pair<ChannelEntity, PlaylistSourceEntity>>,
-            secretsForSource: (String) -> SourceSecrets,
-            globalDefaultUserAgent: String,
-            allowLoopbackStreams: Boolean = false,
-            primaryDnsIndex: Int = 0,
-        ): List<ResolvedPlaybackRequest> = buildOrderedDvrFailoverSpecsWithSource(
-            primaryChannel = primaryChannel,
-            primarySource = primarySource,
-            primarySecrets = primarySecrets,
-            primaryUrl = primaryUrl,
-            peers = peers,
-            secretsForSource = secretsForSource,
-            globalDefaultUserAgent = globalDefaultUserAgent,
-            allowLoopbackStreams = allowLoopbackStreams,
-            primaryDnsIndex = primaryDnsIndex,
-        ).map { it.request }
-
         private val RETRYABLE_HTTP_CODES = setOf(408, 425, 429, 500, 502, 503, 504)
         private const val STREAM_BUFFER_BYTES = 64 * 1024
         private const val CHASE_FLUSH_BYTES = 128 * 1024

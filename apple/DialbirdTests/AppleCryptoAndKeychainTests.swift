@@ -245,94 +245,7 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
         XCTAssertFalse(redacted.contains(passphrase))
     }
 
-    func testApplePlexSecretStoreSerializationAndRedaction() throws {
-        final class InMemoryTestKeychain: NSObject, AppleKeychainStringStore {
-            private var storage: [String: String] = [:]
-            func readCredential(key: String) -> AppleCredentialRead {
-                AppleCredentialRead(value: storage[key], failed: false)
-            }
-            func updateCredential(key: String, value: String?) -> Bool {
-                setString(key: key, value: value)
-                return true
-            }
-            func getString(key: String) -> String? { storage[key] }
-            func setString(key: String, value: String?) {
-                if let value { storage[key] = value } else { storage.removeValue(forKey: key) }
-            }
-            func allKeys() -> [String] { Array(storage.keys) }
-            func consumeCorruptionFlag() -> Bool { false }
-        }
-
-        XCTAssertEqual(
-            ApplePlexSecretStore.accessibilityAttribute as String,
-            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String
-        )
-
-        let backing = InMemoryTestKeychain()
-        let secretStore = ApplePlexSecretStore(keychain: backing)
-        let mapping = PlexSmbPathMapping(
-            serverPathPrefix: "/data/media",
-            smbShare: "media",
-            smbSubdir: "Library",
-            id: "/data/media"
-        )
-        let cfg = PlexConfig(
-            enabled: true,
-            accountToken: "plex-acct-secret-123",
-            clientIdentifier: "dialbird-apple-test-id",
-            username: "plex_owner",
-            email: "owner@example.com",
-            serverName: "Home NAS",
-            serverMachineId: "machine-xyz",
-            serverAccessToken: "plex-server-secret-456",
-            ownerUserUuid: "uuid-owner",
-            activeHomeUserUuid: "uuid-kid",
-            activeHomeUserTitle: "Kid Profile",
-            homeUserTokens: ["uuid-owner": "owner-tok-111", "uuid-kid": "kid-tok-222"],
-            lanBaseUrls: ["https://192-168-0-10.hash.plex.direct:32400"],
-            tailscaleBaseUrls: ["http://100.64.0.10:32400"],
-            wanBaseUrls: ["https://plex.example.com:32400"],
-            preferredPlaybackMode: .forceDirectPlay,
-            remoteMaxBitrateKbps: 15_000,
-            transcodeMaxBitrateKbps: 8_000,
-            allowSmbDirectPath: true,
-            smbHostOverride: "192.168.0.10",
-            smbUsername: "nasuser",
-            smbPassword: "nas-super-secret-password",
-            smbDomain: "WORKGROUP",
-            smbAllowUnencryptedSmb2Fallback: true,
-            smbPathMappings: [mapping],
-            homeSessionLocked: false,
-            verifiedSingleUnprotectedOwnerUuid: ""
-        )
-
-        secretStore.setPlexConfig(config: cfg)
-        let restored = secretStore.getPlexConfig()
-        XCTAssertTrue(restored.isConfigured)
-        XCTAssertEqual(restored.accountToken, "plex-acct-secret-123")
-        XCTAssertEqual(restored.homeUserTokens["uuid-kid"], "kid-tok-222")
-        XCTAssertEqual(restored.smbUsername, "nasuser")
-        XCTAssertEqual(restored.smbPassword, "nas-super-secret-password")
-        XCTAssertEqual(restored.preferredPlaybackMode, .forceDirectPlay)
-        XCTAssertEqual(restored.smbPathMappings.first?.smbShare, "media")
-        XCTAssertEqual(restored.effectiveTokenForUser(userUuid: "uuid-kid", strict: false), "kid-tok-222")
-
-        // Redaction guard: string representations must never leak tokens or SMB passwords.
-        let desc = secretStore.description + " " + secretStore.debugDescription
-        XCTAssertFalse(desc.contains("plex-acct-secret-123"))
-        XCTAssertFalse(desc.contains("plex-server-secret-456"))
-        XCTAssertFalse(desc.contains("kid-tok-222"))
-        XCTAssertFalse(desc.contains("nas-super-secret-password"))
-
-        secretStore.clearPlexConfig()
-        let cleared = secretStore.getPlexConfig()
-        XCTAssertFalse(cleared.isConfigured)
-        XCTAssertEqual(cleared.accountToken, "")
-    }
-
-    func testPlexHomeSessionLockRoundTripAndArtworkEpochPurge() throws {
-        let base = ApplePlexSecretStore.emptyConfig()
-        XCTAssertFalse(base.homeSessionLocked)
+    func testLockedPlexHomeSessionFailsClosedAndArtworkEpochPurge() throws {
         let locked = PlexConfig(
             enabled: true,
             accountToken: "plex-acct",
@@ -362,18 +275,9 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             homeSessionLocked: true,
             verifiedSingleUnprotectedOwnerUuid: ""
         )
-        let encoded = try XCTUnwrap(ApplePlexSecretStore.encodePlexConfig(locked))
-        let decoded = try XCTUnwrap(ApplePlexSecretStore.decodePlexConfig(encoded))
-        XCTAssertTrue(decoded.homeSessionLocked)
-        XCTAssertEqual(decoded.effectiveTokenForUser(userUuid: nil, strict: true), "")
+        XCTAssertEqual(locked.effectiveTokenForUser(userUuid: nil, strict: true), "")
         // Locked Plex Home sessions fail closed even for the owner UUID until unlocked.
-        XCTAssertEqual(decoded.effectiveTokenForUser(userUuid: "owner-uuid", strict: true), "")
-
-        // Legacy serialized PlexConfig JSON without homeSessionLocked defaults safely to false.
-        let legacyEncoded = encoded.replacingOccurrences(of: "\"homeSessionLocked\":true,", with: "")
-            .replacingOccurrences(of: ",\"homeSessionLocked\":true", with: "")
-        let legacyDecoded = try XCTUnwrap(ApplePlexSecretStore.decodePlexConfig(legacyEncoded))
-        XCTAssertFalse(legacyDecoded.homeSessionLocked)
+        XCTAssertEqual(locked.effectiveTokenForUser(userUuid: "owner-uuid", strict: true), "")
 
         defer { ApplePlexArtworkAuthStore.shared.clearAndPurgeCache() }
         ApplePlexArtworkAuthStore.shared.clearAndPurgeCache()
@@ -389,7 +293,7 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
         XCTAssertNil(ApplePlexArtworkAuthStore.shared.tokenHeader(for: thumbUrl))
     }
 
-    func testKeychainErrorCompanionSchedulePayloadAndTrimPaddingPreservation() throws {
+    func testKeychainErrorAndCompanionSchedulePayload() throws {
         XCTAssertTrue(
             AppleKeychainError.unexpectedStatus(operation: "write", status: -25300)
                 .localizedDescription
@@ -448,22 +352,6 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
         XCTAssertEqual(decoded.groupKey, "grp1")
         XCTAssertEqual(decoded.feedKey, "feed1")
         XCTAssertEqual(decoded.contentRating, "TV-14")
-
-        // Untrimmed start boundary preserves existing pre-padding minutes.
-        let window = try XCTUnwrap(
-            AppleDvrBridge.computeCompanionTrimmedWindow(
-                existingStartMs: 500_000,
-                existingEndMs: 1_900_000,
-                existingPrePaddingMinutes: 5,
-                existingPostPaddingMinutes: 15,
-                existingStatus: Recording.Companion.shared.SCHEDULED,
-                trim: trim
-            )
-        )
-        XCTAssertEqual(window.startMs, 500_000)
-        XCTAssertEqual(window.endMs, 1_800_000)
-        XCTAssertEqual(window.prePaddingMinutes, 5)
-        XCTAssertEqual(window.postPaddingMinutes, 0)
     }
 
     func testAppleCryptoBridgeAesGcmWithAadRoundTripAndFailClosed() throws {
@@ -545,52 +433,7 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
         XCTAssertThrowsError(try cipher.open(value: v2Sealed, aad: emptyAad))
     }
 
-    func testApplePlexSecretStorePreservesCorruptJsonBlobAgainstSilentWipe() throws {
-        final class RecordingTestKeychain: NSObject, AppleKeychainStringStore {
-            var storage: [String: String] = [:]
-            var writeCount = 0
-            func readCredential(key: String) -> AppleCredentialRead {
-                AppleCredentialRead(value: storage[key], failed: false)
-            }
-            func updateCredential(key: String, value: String?) -> Bool {
-                setString(key: key, value: value)
-                return true
-            }
-            func getString(key: String) -> String? { storage[key] }
-            func setString(key: String, value: String?) {
-                writeCount += 1
-                if let value { storage[key] = value } else { storage.removeValue(forKey: key) }
-            }
-            func allKeys() -> [String] { Array(storage.keys) }
-            func consumeCorruptionFlag() -> Bool { false }
-        }
-
-        let backing = RecordingTestKeychain()
-        let corruptPayload = "{not-valid-json-plex-secret-token-xyz"
-        backing.storage[ApplePlexSecretStore.storageKey] = corruptPayload
-
-        let secretStore = ApplePlexSecretStore(keychain: backing)
-        let loaded = secretStore.getPlexConfig()
-        XCTAssertFalse(loaded.isConfigured)
-        XCTAssertTrue(secretStore.hasPreservedReadOrDecodeFailure)
-        let errMsg = try XCTUnwrap(secretStore.lastPlexKeychainError())
-        XCTAssertTrue(errMsg.contains("Corrupt Plex config JSON"))
-        XCTAssertFalse(errMsg.contains("plex-secret-token-xyz"), "Error diagnostics must not leak raw Keychain payload")
-        XCTAssertEqual(backing.storage[ApplePlexSecretStore.storageKey], corruptPayload)
-
-        // A subsequent unconfigured setPlexConfig must NOT silently wipe the preserved corrupt Keychain item.
-        secretStore.setPlexConfig(config: ApplePlexSecretStore.emptyConfig())
-        XCTAssertEqual(backing.writeCount, 0)
-        XCTAssertEqual(backing.storage[ApplePlexSecretStore.storageKey], corruptPayload)
-        XCTAssertTrue(secretStore.hasPreservedReadOrDecodeFailure)
-
-        // Explicit clearPlexConfig removes the item and resets failure state.
-        secretStore.clearPlexConfig()
-        XCTAssertNil(backing.storage[ApplePlexSecretStore.storageKey])
-        XCTAssertFalse(secretStore.hasPreservedReadOrDecodeFailure)
-        XCTAssertNil(secretStore.lastPlexKeychainError())
-
-        // Verify AppleKeychainStore.readStringResult distinguishes errSecItemNotFound from stored items.
+    func testKeychainReadResultDistinguishesMissingFromStoredItems() throws {
         let kc = AppleKeychainStore(service: "com.dialbird.test.readresult.\(UUID().uuidString)")
         let testKey = "read_result_key"
         defer { try? kc.deleteValue(forKey: testKey) }

@@ -27,7 +27,6 @@ import okio.Path.Companion.toOkioPath
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicLong
 
 /** Android Coil 3 [ImageLoader] factories and memory/disk cache management backed by [IptvHttpClient] OkHttp policies. */
 object AndroidArtworkLoaders {
@@ -36,7 +35,6 @@ object AndroidArtworkLoaders {
     private const val JELLYFIN_DISK_CACHE_SCOPED_PREFIX = "jellyfin_image_cache_v4_"
     private const val LEGACY_JELLYFIN_DISK_CACHE_DIR = "jellyfin_image_cache"
     private const val MAIN_DISK_CACHE_DIR = "image_cache"
-    private val jellyfinCacheGenCounter = AtomicLong(0L)
     @Volatile
     private var currentJellyfinUserScope: String = ""
     internal const val MIN_MAIN_COIL_RAM_BYTES = 4L * 1024L * 1024L
@@ -73,8 +71,6 @@ object AndroidArtworkLoaders {
     @Volatile
     private var jellyfinLoaderEntry: JellyfinLoaderEntry? = null
 
-    fun hasJellyfinImageLoader(): Boolean = jellyfinLoaderEntry != null
-
     fun trimJellyfinImageMemoryCache(@Suppress("UNUSED_PARAMETER") level: Int) {
         jellyfinLoaderEntry?.loader?.memoryCache?.let { cache ->
             runCatching { cache.trimToSize((cache.maxSize / 2L).coerceAtLeast(0L)) }
@@ -97,12 +93,6 @@ object AndroidArtworkLoaders {
 
     fun setJellyfinUserScope(userScope: String?) {
         currentJellyfinUserScope = userScope?.trim().orEmpty()
-    }
-
-    internal fun nextJellyfinCacheDir(cacheRoot: File): File {
-        val gen = jellyfinCacheGenCounter.incrementAndGet()
-        val stamp = System.nanoTime()
-        return File(cacheRoot, "${JELLYFIN_DISK_CACHE_GEN_PREFIX}${gen}_$stamp")
     }
 
     /**

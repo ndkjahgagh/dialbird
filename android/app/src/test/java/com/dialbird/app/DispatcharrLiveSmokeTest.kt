@@ -12,14 +12,15 @@ import com.dialbird.app.data.ingest.fromSecrets
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.XmltvStreamParser
 import com.dialbird.app.data.mapping.SmartChannelMapper
+import kotlinx.coroutines.runBlocking
 import okhttp3.Request
+import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
-import java.io.ByteArrayInputStream
 
 /**
  * Live smoke test against a real Dispatcharr server. Skipped unless DIALBIRD_DISPATCHARR_URL is set
@@ -82,11 +83,11 @@ class DispatcharrLiveSmokeTest {
         StreamUrlResolver.updateActiveConfiguredSecrets(listOf(secrets))
         val http = IptvHttpClient()
         val client = DispatcharrClient(http)
-        val probe = client.probe(rawUrl, profile, user, pass)
+        val probe = runBlocking { client.probeAsync(rawUrl, profile, user, pass) }
         assertTrue("probe failed: ${probe.error}", probe.ok)
 
         val cfg = DispatcharrConfig.fromSecrets(secrets)!!
-        val bytes = client.fetchPlaylistBytes(cfg)
+        val bytes = runBlocking { client.fetchPlaylistBytesAsync(cfg) }
         val expected = expectedEntries(String(bytes, Charsets.UTF_8))
         val lan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(com.dialbird.app.data.db.SourceType.DISPATCHARR, secrets)
 
@@ -99,7 +100,7 @@ class DispatcharrLiveSmokeTest {
         )
         val rows = ArrayList<com.dialbird.app.data.db.ChannelEntity>()
         val stats = DispatcharrIngest.parsePlaylist(
-            ByteArrayInputStream(bytes),
+            Buffer().write(bytes),
             cfg,
             UrlRedactionContext(source.id, xtreamUsername = user, xtreamPassword = pass),
             allowPrivateLan = lan,
@@ -129,7 +130,7 @@ class DispatcharrLiveSmokeTest {
         http.client.newCall(req).execute().use { resp ->
             assertTrue("EPG HTTP ${resp.code}", resp.isSuccessful)
             XmltvStreamParser.parseAndStreamBatches(
-                rawStream = resp.body!!.byteStream(),
+                source = resp.body!!.source(),
                 sourceId = source.id,
                 activeTvgIdsLower = active,
                 windowStartEpochSec = now - 14 * 3600,

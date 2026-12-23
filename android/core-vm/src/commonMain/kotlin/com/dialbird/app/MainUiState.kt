@@ -246,10 +246,7 @@ data class JellyfinTrickplayInfo(
     val tileHeight: Int,
     val thumbnailCount: Int,
     val intervalMs: Long,
-) {
-    val tilesPerSheet: Int
-        get() = (tileWidth.coerceAtLeast(1) * tileHeight.coerceAtLeast(1))
-}
+)
 
 data class JellyfinTrickplayTileSpec(
     val imageUrl: String,
@@ -262,7 +259,6 @@ data class JellyfinTrickplayTileSpec(
     val tileHeightPx: Int,
     val gridColumns: Int,
     val gridRows: Int,
-    val offsetInTileMs: Long,
     val sessionOnly: Boolean = false,
 )
 
@@ -292,13 +288,11 @@ enum class MultiViewLayoutPreset(val wireId: String, val maxTiles: Int) {
 
 data class FollowedProgrammeMatch(
     val ruleId: String,
-    val ruleTitleQuery: String,
     val channelId: String,
     val channelTitle: String,
     val programTitle: String,
     val startEpochSec: Long,
     val endEpochSec: Long,
-    val autoRecordScheduled: Boolean = false,
 )
 
 enum class ContinueWatchingSource {
@@ -417,7 +411,6 @@ data class ActivePlaybackState(
     val gameId: String? = null,
     val decodedWidth: Int = 0,
     val decodedHeight: Int = 0,
-    val decodedFps: Int = 0,
     val decodedFpsFloat: Float = 0f,
     val displayAspectRatio: Float = 16f / 9f,
     val aspectMode: VideoAspectMode = VideoAspectMode.FIT,
@@ -426,7 +419,6 @@ data class ActivePlaybackState(
     val currentProgramTitle: String = "",
     val currentProgramStartSec: Long = 0L,
     val currentProgramEndSec: Long = 0L,
-    val nextProgramTitle: String = "",
     val videoDecoderOverride: VideoDecoderMode? = null,
     val isJellyfinPlayback: Boolean = false,
     val isJellyfinTranscoding: Boolean = false,
@@ -434,7 +426,6 @@ data class ActivePlaybackState(
     val isPlexPlayback: Boolean = false,
     val activePlexPlayMethod: String = "",
     val activePlexRouteTier: String = "",
-    val activePlexAudioDecision: String = "",
     val activePlexVideoDecision: String = "",
     val hasNextEpisode: Boolean = false,
     val nextEpisodeTitle: String = "",
@@ -550,7 +541,6 @@ data class JellyfinUiState(
     val userId: String = "",
     val maxStreamingBitrateBps: Int = 0,
     val quickConnectCode: String = "",
-    val quickConnectPolling: Boolean = false,
     val authBusy: Boolean = false,
     val authError: String? = null,
     val isLoadingHome: Boolean = false,
@@ -562,7 +552,6 @@ data class JellyfinUiState(
     val nextUpItems: List<JellyfinItem> = emptyList(),
     val latestItems: List<JellyfinItem> = emptyList(),
     val browseItems: List<JellyfinItem> = emptyList(),
-    val browseTotalCount: Int = 0,
     val browseNextStartIndex: Int = 0,
     val browseHasMore: Boolean = false,
     val searchQuery: String = "",
@@ -578,7 +567,6 @@ data class PlexUiState(
     val pinId: Long = 0L,
     val pinCode: String = "",
     val pinLinkUrl: String = "https://plex.tv/link",
-    val pinExpiresAtEpochSec: Long = 0L,
     val pinExpiresAtText: String = "",
     val isConfigured: Boolean = false,
     val sessionRevision: Int = 0,
@@ -617,7 +605,6 @@ data class PlexUiState(
     val isLoadingHome: Boolean = false,
     val isLoadingItems: Boolean = false,
     val isLoadingDetail: Boolean = false,
-    val isRacingEndpoint: Boolean = false,
     val isBusy: Boolean = false,
     val errorMessage: String? = null,
     val accountScope: String? = null,
@@ -939,11 +926,6 @@ data class MainUiState(
         return !needsParentPin || isParentPinVerified
     }
 
-    /** UI flag: true when the Plex Home switcher may offer users other than the profile's bound one. */
-    val canSwitchPlexHomeUser: Boolean
-        get() = !isMutationRestricted &&
-            (!(activeProfile.isKidsProfile || !activeProfile.plexHomeUserUuid.isNullOrBlank()) || isParentPinVerified)
-
     val isPipAvailable: Boolean
         get() = supportsHandheldPip && !cast.isConnectingOrConnected
 
@@ -1087,7 +1069,6 @@ data class SecurityProfileUiState(
     val isProfileSelectionRequired: Boolean = false,
     val isProfilePickerVisible: Boolean = false,
     val isParentPinVerified: Boolean = false,
-    val canSwitchPlexHomeUser: Boolean = true,
 )
 
 data class SettingsUiState(
@@ -1248,7 +1229,6 @@ fun MainUiState.toSecurityProfileUiState(): SecurityProfileUiState = SecurityPro
     isProfileSelectionRequired = isProfileSelectionRequired,
     isProfilePickerVisible = isProfilePickerVisible,
     isParentPinVerified = isParentPinVerified,
-    canSwitchPlexHomeUser = canSwitchPlexHomeUser,
 )
 
 fun MainUiState.toSettingsUiState(): SettingsUiState = SettingsUiState(

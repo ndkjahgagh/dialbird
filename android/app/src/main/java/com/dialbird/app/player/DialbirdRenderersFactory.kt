@@ -789,7 +789,7 @@ internal object DialbirdRenderersFactory {
  * do not tear down video/audio playback.
  */
 @OptIn(UnstableApi::class)
-internal open class DialbirdCaptionLeadOffsetTextRenderer(
+internal class DialbirdCaptionLeadOffsetTextRenderer(
     private val delegate: Renderer,
     private val captionOffsetUsRef: AtomicLong,
     private val slotIndex: Int = 0,

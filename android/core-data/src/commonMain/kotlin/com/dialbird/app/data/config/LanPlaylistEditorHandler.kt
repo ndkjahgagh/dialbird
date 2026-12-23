@@ -213,17 +213,6 @@ class LanPlaylistEditorHandler internal constructor(
         }
     }
 
-    suspend fun handleGetCatalog(): Pair<Int, String> {
-        if (isParentalRestricted()) return 403 to errJson("Parental unlock required")
-        return runCatching {
-            val payload = loadCatalogSnapshot()
-            200 to json.encodeToString(payload)
-        }.getOrElse { err ->
-            if (err is CancellationException) throw err
-            500 to errJson("Failed to load catalog")
-        }
-    }
-
     suspend fun handlePatchChannels(rawBody: String): Pair<Int, String> {
         if (isParentalRestricted()) return 403 to errJson("Parental unlock required")
         val req = runCatching { json.decodeFromString<EditorChannelBatchRequest>(rawBody) }.getOrNull()

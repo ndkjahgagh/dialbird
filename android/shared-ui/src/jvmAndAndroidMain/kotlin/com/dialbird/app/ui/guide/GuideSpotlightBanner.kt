@@ -504,7 +504,6 @@ private fun GuidePreviewSlotHost(
     failedPreviewChannelId: String?,
     bannerChannel: ChannelEntity?,
     isPhoneCompact: Boolean,
-    onRetryPreview: ((ChannelEntity) -> Unit)?,
 ) {
     if (isPhoneCompact) return
     val canQuerySlot = previewAllowed && guidePreviewChannelId != null
@@ -942,7 +941,6 @@ internal fun GuideSpotlightBanner(
             failedPreviewChannelId = failedPreviewChannelId,
             bannerChannel = fCh,
             isPhoneCompact = isPhoneCompact,
-            onRetryPreview = onRetryPreview,
         )
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (isTv) 1.dp else 3.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {

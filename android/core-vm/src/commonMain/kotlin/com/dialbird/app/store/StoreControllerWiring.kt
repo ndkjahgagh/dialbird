@@ -2,7 +2,6 @@ package com.dialbird.app.store
 
 import com.dialbird.app.*
 import com.dialbird.app.data.config.CaptionStylePrefs
-import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.PlexPlaybackMode
@@ -334,7 +333,6 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
                             nextUpItems = emptyList(),
                             latestItems = emptyList(),
                             browseItems = emptyList(),
-                            browseTotalCount = 0,
                             searchQuery = "",
                             selectedDetailItem = null,
                             detailSeasons = emptyList(),
@@ -365,7 +363,6 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
                                 nextUpItems = emptyList(),
                                 latestItems = emptyList(),
                                 browseItems = emptyList(),
-                                browseTotalCount = 0,
                                 searchQuery = "",
                                 selectedDetailItem = null,
                                 detailSeasons = emptyList(),
@@ -754,15 +751,6 @@ internal fun DialbirdStore.createVod(): IptvVodController = IptvVodController(
     playback = playbackHost,
     secretStore = secretStore,
     strings = strings,
-    persistEnabled = { enabled ->
-        val updated = uiStateHolder.value.enabledModules.copy(iptvVod = enabled)
-        ModuleGatingPolicy.persistModules(
-            prefs,
-            updated,
-            configured = true,
-        )
-        userSync.recordModulesChanged(updated)
-    },
     repoFactory = { storePlatform.createVodRepository(httpClient) },
     ioDispatcher = ioDispatcher,
 )

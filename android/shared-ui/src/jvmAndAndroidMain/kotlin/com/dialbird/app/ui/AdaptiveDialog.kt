@@ -349,9 +349,6 @@ class TvFocusRestoreScope(
 
     private val keyedRequesters = LinkedHashMap<String, FocusRequester>(32, 0.75f, true)
 
-    val cachedKeyCount: Int
-        get() = keyedRequesters.size
-
     fun containsKey(key: String): Boolean = key in keyedRequesters
 
     fun record(requester: FocusRequester) {
@@ -379,18 +376,6 @@ class TvFocusRestoreScope(
         if (lastFocusedKey == key || (removed != null && lastFocused === removed)) {
             lastFocused = null
             lastFocusedKey = null
-        }
-    }
-
-    fun retainKeys(activeKeys: Set<String>) {
-        if (keyedRequesters.isEmpty()) return
-        val iter = keyedRequesters.entries.iterator()
-        while (iter.hasNext()) {
-            val entry = iter.next()
-            if (entry.key !in activeKeys) {
-                iter.remove()
-                onEntryEvicted(entry.key, entry.value)
-            }
         }
     }
 

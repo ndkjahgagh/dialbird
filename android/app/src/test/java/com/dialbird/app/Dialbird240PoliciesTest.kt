@@ -164,6 +164,27 @@ class Dialbird240PoliciesTest {
         )
     }
 
+    /** View-model messages come from the app catalogue and screens from the shared one, so both must use the same words. */
+    @Test
+    fun stringsPresentInBothCataloguesHaveTheSameTextInEveryLanguage() {
+        fun comparable(raw: String): String = raw
+            .replace("\\'", "'")
+            .replace('\u2019', '\'')
+            .replace("%%", "%")
+            .trim()
+
+        val differences = ArrayList<String>()
+        for (dirName in listOf("values", "values-es", "values-pt-rBR", "values-fr", "values-hi", "values-zh-rCN", "values-ar")) {
+            val app = parseStringsXml(File(locateAppResDir(), "$dirName/strings.xml")).translatableStrings
+            val shared = parseStringsXml(File(locateSharedComposeResDir(), "$dirName/strings.xml")).translatableStrings
+            val common = app.keys.intersect(shared.keys)
+            assertTrue("The catalogues no longer overlap in $dirName", common.isNotEmpty())
+            common.filter { comparable(app.getValue(it)) != comparable(shared.getValue(it)) }
+                .mapTo(differences) { "$dirName/$it" }
+        }
+        assertEquals("Strings that differ between the two catalogues", emptyList<String>(), differences)
+    }
+
     private fun verifyResourceTreeParity(
         resDir: File,
         minTranslatableStrings: Int,
@@ -491,14 +512,6 @@ class Dialbird240PoliciesTest {
 
     @Test
     fun p37SportsReplayFilterKeysByDateAndCategoryAndPrefersNewerAddedEpoch() {
-        val key2025 = SportsReplayFilter.canonicalReplayKey("Chiefs vs Bills 2025-11-20 1080p", "NFL Replays")
-        val key2026 = SportsReplayFilter.canonicalReplayKey("Chiefs vs Bills 2026-11-20 4K", "NFL Replays")
-        assertFalse("Different dates must yield distinct canonical keys", key2025 == key2026)
-
-        val keyFootball = SportsReplayFilter.canonicalReplayKey("Alabama vs Georgia", "NCAA Football Replays", addedEpochSec = 1_750_000_000L)
-        val keyBasketball = SportsReplayFilter.canonicalReplayKey("Alabama vs Georgia", "NCAA Basketball Replays", addedEpochSec = 1_750_000_000L)
-        assertFalse("Different categories must yield distinct canonical keys", keyFootball == keyBasketball)
-
         val replays = listOf(
             // Same game + same date across two sources: newer addedEpochSec (s2) must beat older higher-priority (s1)
             SportsReplayEntity("r_old_s1", "s1", "NFL Replays", "Chiefs vs Bills 2026-11-20 4K", "ref1", addedEpochSec = 1_763_600_000L),

@@ -498,7 +498,6 @@
     <string name="player_no_subtitles">此视频流未提供字幕或 CEA-608/708 轨道。</string>
     <string name="player_audio_track_fallback">音轨 %1$d</string>
     <string name="player_subtitle_track_fallback">字幕 %1$d</string>
-    <string name="player_external_chooser_title">选择播放器打开视频流</string>
     <string name="player_catchup_subtitle">%1$s · 回看重播</string>
     <string name="player_replay_subtitle">%1$s · 回放</string>
     <string name="player_rotate_multiwindow_toast">请旋转设备或调整窗口大小以更改视频方向。</string>
@@ -670,10 +669,8 @@
     <string name="settings_light_mode_subtitle">白天明亮环境下自动切换至 OLED 浅色</string>
     <string name="settings_oled_dark_start">OLED 纯黑开始时间 (%1$s)</string>
     <string name="settings_oled_dark_subtitle">夜间及暗室观看时自动切换至真纯黑 OLED 暗色</string>
-    <string name="settings_step_minus_1h">-1小时</string>
     <string name="settings_step_minus_30m">-30分</string>
     <string name="settings_step_plus_30m">+30分</string>
-    <string name="settings_step_plus_1h">+1小时</string>
     <string name="settings_dvr_title">录制与 DVR 存储</string>
     <string name="settings_dvr_awake_host">录制开始前，请保持电脑唤醒。定时录制无法从睡眠状态唤醒电脑。</string>
     <string name="settings_companion_reset_title">局域网 DVR 配对</string>
@@ -799,7 +796,6 @@
     <string name="settings_backup_export_creds">含凭据导出</string>
     <string name="settings_backup_exported_full">已导出包含播放源地址与密码的完整备份。</string>
     <string name="settings_backup_open_file">打开 .json 文件</string>
-    <string name="settings_backup_no_file_picker">此设备没有可用的文件选择器。请粘贴 JSON 或使用手机扫码配置。</string>
     <string name="settings_backup_json_label">备份 JSON</string>
     <string name="settings_backup_confirm_save_creds">确认保存凭据</string>
     <string name="settings_backup_save_file">保存 .json 文件</string>
@@ -1336,7 +1332,6 @@
     <string name="recordings_ad_jump_min">+%1$d分 跳过广告</string>
     <string name="recordings_ad_jump_sec">+%1$d秒 跳过广告</string>
     <string name="recordings_ad_skipped">已跳过广告时段</string>
-    <string name="recordings_badge_ad_breaks">%1$d 段广告</string>
     <string name="recordings_badge_failover">故障切换</string>
     <string name="recordings_badge_origin_device">来自 %1$s</string>
     <string name="recordings_detail_failover_recovered">已通过备用信号自动恢复（切换 %1$d 次）。</string>
@@ -1458,7 +1453,6 @@
     <string name="settings_sync_on_launch_title">启动时刷新过期来源</string>
     <string name="settings_sync_on_launch_subtitle">超过刷新间隔后打开 Dialbird 时，自动检查更新的节目指南和播放列表数据。</string>
     <string name="settings_startup_cache_title">快速启动频道缓存</string>
-    <string name="settings_startup_cache_stats_sub">已缓存 %1$d 个频道 · %2$d 个 EPG 指南（%3$d KB）。不含凭据的快照，可即时启动。</string>
     <string name="settings_startup_cache_empty_sub">在设备上保存不含凭据的频道与节目指南快照，实现即时冷启动。</string>
     <string name="settings_startup_cache_disabled_sub">已禁用。每次启动时直接从数据库加载频道。</string>
     <string name="settings_startup_cache_parental_sub">启用家长控制时自动暂停，确保锁定频道不会在启动时闪现。</string>
@@ -1543,19 +1537,16 @@
     <string name="sports_espn_ot">加时</string>
     <string name="sports_espn_quarter_prefix">第</string>
     <string name="sports_espn_top">上半局</string>
-    <string name="sports_sport_soccer">足球</string>
     <string name="tv_clone_confirm_sas">核对安全码</string>
     <string name="tv_clone_hide_manual_fp">隐藏手动指纹</string>
     <string name="tv_clone_host_placeholder">例如 192.168.1.50</string>
     <string name="tv_clone_manual_fp_toggle">手动输入指纹</string>
     <string name="tv_clone_sas_code_label">安全码：%1$s</string>
     <string name="tv_clone_sas_confirmed">安全码已验证</string>
-    <string name="tv_clone_sas_verify_prompt">请输入共享电视上显示的安全码（至少前 %1$d 个字符）。只有安全码一致时才会发送 PIN。</string>
     <string name="tv_clone_share_creds_warning">将通过加密局域网 HTTPS 传输提供商用户名、密码和令牌。</string>
     <string name="tv_clone_verify_btn">验证电视安全码</string>
     <string name="tv_clone_verifying">正在验证…</string>
     <string name="tv_clone_sas_entry_label">共享电视上的安全码</string>
-    <string name="tv_clone_sas_err_short">请至少输入安全码的 %1$d 个字符。</string>
     <string name="tv_clone_sas_err_mismatch">安全码不一致。请核对共享电视上的安全码，并确认选择了正确的电视。PIN 未发送。</string>
     <string name="tv_clone_sas_required">导入前请输入并核对共享电视的安全码（或手动输入其证书指纹）。PIN 尚未发送。</string>
     <!-- Dialbird 2.6.0: Security, SMB3 NAS, DVR & Localization Hardening -->
@@ -1725,8 +1716,6 @@
     <string name="source_dispatcharr_xc_hint">仅当 Dispatcharr 要求用户账户时（例如远程访问）才需要。请同时填写或都不填。</string>
     <string name="source_dispatcharr_test">测试连接</string>
     <string name="source_dispatcharr_testing">正在测试…</string>
-    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · 报告了 %2$d 个调谐器 · %3$d 个频道</string>
-    <string name="source_dispatcharr_test_ok_no_tuners">Dispatcharr %1$s · %2$d 个频道</string>
     <string name="source_dispatcharr_find">在网络中查找</string>
     <string name="source_dispatcharr_finding">正在搜索…</string>
     <string name="source_dispatcharr_none_found">未找到 Dispatcharr 服务器。请直接输入其地址。</string>
@@ -2238,9 +2227,6 @@
     <plurals name="recordings_err_device_limit_plural">
         <item quantity="other">此设备最多可同时重叠 %1$d 个录制任务。</item>
     </plurals>
-    <plurals name="player_catchup_diag_window_bounds_plural">
-        <item quantity="other">回看窗口：%1$d 天 · 模板：%2$s</item>
-    </plurals>
     <plurals name="recordings_badge_ad_breaks_plural">
         <item quantity="other">%1$d 段广告</item>
     </plurals>
@@ -2251,7 +2237,6 @@
     <string name="source_dispatcharr_test_ok_v2">Dispatcharr %1$s · %2$s · %3$s</string>
     <string name="source_dispatcharr_test_ok_no_tuners_v2">Dispatcharr %1$s · %2$s</string>
     <string name="common_ended">已结束</string>
-    <string name="browse_stop_preview">停止预览</string>
     <string name="profile_color_sky">天蓝色</string>
     <string name="profile_color_amber">琥珀色</string>
     <string name="profile_color_emerald">翡翠绿</string>

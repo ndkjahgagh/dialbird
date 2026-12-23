@@ -5,6 +5,7 @@ import androidx.media3.common.audio.AudioProcessor
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.player.DialbirdStereoDownmixAudioProcessor
 import com.dialbird.app.player.FailoverCircuitBreaker
 import com.dialbird.app.player.IptvPlayerPool
 import com.dialbird.app.player.MultiViewBudgetPolicy
@@ -221,7 +222,7 @@ class PlaybackRecoveryRegressionTest {
             8 to listOf("L", "R", "LR", "LR", "L", "R", "L", "R"),
         )
         for ((channels, expected) in outputs) {
-            val mixer = IptvPlayerPool.StereoDownmixAudioProcessor()
+            val mixer = DialbirdStereoDownmixAudioProcessor()
             mixer.configure(AudioProcessor.AudioFormat(48_000, channels, C.ENCODING_PCM_16BIT))
             mixer.flush()
             for (input in expected.indices) {
@@ -239,7 +240,7 @@ class PlaybackRecoveryRegressionTest {
 
     @Test fun stereoDownmixHasHeadroomForEverySupportedLayout() {
         for (channels in 3..8) {
-            val mixer = IptvPlayerPool.StereoDownmixAudioProcessor()
+            val mixer = DialbirdStereoDownmixAudioProcessor()
             mixer.configure(AudioProcessor.AudioFormat(48_000, channels, C.ENCODING_PCM_16BIT))
             mixer.flush()
             val samples = ByteBuffer.allocate(channels * 2).order(ByteOrder.LITTLE_ENDIAN)

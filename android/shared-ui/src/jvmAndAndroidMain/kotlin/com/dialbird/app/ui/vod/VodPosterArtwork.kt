@@ -173,9 +173,6 @@ fun classifyArtworkFailure(t: Throwable): String {
     return "load-error"
 }
 
-fun safeArtworkFailureDetail(t: Throwable): String =
-    classifyArtworkFailure(t).takeUnless { it == "load-error" }.orEmpty()
-
 private fun mapArtworkFailureToFeedbackReason(code: String): FeedbackEvents.ArtworkFailureReason = when {
     code == "HTTP 504 (offline)" -> FeedbackEvents.ArtworkFailureReason.HTTP_504_OFFLINE
     code == "HTTP 401" -> FeedbackEvents.ArtworkFailureReason.HTTP_401

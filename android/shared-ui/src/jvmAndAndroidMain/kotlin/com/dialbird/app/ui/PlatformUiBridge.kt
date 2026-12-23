@@ -12,10 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -209,7 +206,6 @@ interface PlatformUiBridge {
 
     val versionName: String get() = DialbirdBuildConstants.VERSION_NAME
     fun activeLocale(): Locale = Locale.getDefault()
-    fun is24HourFormat(): Boolean = false
     fun copyToClipboard(label: String, text: String, sensitive: Boolean = false): Boolean = false
     fun readClipboardText(): String = ""
     /**
@@ -432,16 +428,6 @@ fun rememberDialbirdLocale(appLanguageTag: String = ""): Locale {
             bridge.activeLocale()
         }
     }
-}
-
-@Composable
-fun rememberIs24HourFormat(): Boolean {
-    val bridge = LocalDialbirdPlatformUi.current
-    var is24Hour by remember(bridge) { mutableStateOf(bridge.is24HourFormat()) }
-    PlatformLifecycleObserver(
-        onResume = { is24Hour = bridge.is24HourFormat() },
-    )
-    return is24Hour
 }
 
 /** Triggers [onSecondaryClick] on mouse right-click (`PointerEventType.Press` + secondary button). */

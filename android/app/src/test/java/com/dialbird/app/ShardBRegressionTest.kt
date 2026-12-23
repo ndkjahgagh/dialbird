@@ -901,15 +901,20 @@ class ShardBRegressionTest {
     @Test
     fun l095_uxPreferencesStoreRoundTripsFollowAutoRecordRulesForDefaultProfile() {
         val prefs = InMemoryPreferencesStore()
-        UxPreferencesStore.upsertFollowedProgramme(
+        UxPreferencesStore.toggleFollowedProgramme(
             prefs = prefs,
-            rule = FollowedProgrammeRule(
-                id = "rule_1",
-                profileId = UserProfileEntity.DEFAULT_ID,
-                titleQuery = "F1 Grand Prix",
-                channelId = "ch_f1",
-                autoRecord = true,
-            ),
+            profileId = UserProfileEntity.DEFAULT_ID,
+            titleQuery = "F1 Grand Prix",
+            channelId = "ch_f1",
+            createRule = {
+                FollowedProgrammeRule(
+                    id = "rule_1",
+                    profileId = UserProfileEntity.DEFAULT_ID,
+                    titleQuery = "F1 Grand Prix",
+                    channelId = "ch_f1",
+                    autoRecord = true,
+                )
+            },
             nowMs = 1_700_000_000_000L,
         )
         val loaded = UxPreferencesStore.readFollowedProgrammes(prefs, profileId = UserProfileEntity.DEFAULT_ID)

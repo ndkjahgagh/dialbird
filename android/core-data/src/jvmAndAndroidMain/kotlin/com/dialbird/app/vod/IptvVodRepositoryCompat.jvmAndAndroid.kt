@@ -2,7 +2,6 @@ package com.dialbird.app.vod
 
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
-import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
 import kotlinx.coroutines.runBlocking
 import okio.buffer
@@ -32,19 +31,5 @@ actual open class IptvVodRepositoryBase actual constructor() {
     ): ResolvedPlaybackRequest = runBlocking {
         selfRepo.stalkerSessionAsync(sourceId, secrets, ua, forceReconnect = false)
             .tuneAsync(cmd, replay = true, seriesEpisode = seriesEp)
-    }
-
-    fun getItems(
-        source: PlaylistSourceEntity,
-        secrets: SourceSecrets,
-        kind: VodKind,
-        categoryId: String,
-        categoryName: String,
-        page: Int = 1,
-        searchQuery: String = "",
-        globalDefaultUserAgent: String,
-        forceRefresh: Boolean = false,
-    ): VodCategoryPageResult = runBlocking {
-        selfRepo.getItemsAsync(source, secrets, kind, categoryId, categoryName, page, searchQuery, globalDefaultUserAgent, forceRefresh)
     }
 }

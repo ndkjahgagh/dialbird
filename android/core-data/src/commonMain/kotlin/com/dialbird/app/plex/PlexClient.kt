@@ -1470,9 +1470,6 @@ class PlexClient(
             )
         }
 
-        fun parseResourcesResponse(rawJson: String): List<PlexResourceServer> =
-            parseResourceDirectory(rawJson).servers
-
         private class ResourceDirectory(
             val servers: List<PlexResourceServer> = emptyList(),
             val candidates: List<PlexResourceServer> = emptyList(),

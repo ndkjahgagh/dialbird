@@ -941,7 +941,7 @@ class V355StoreRemediationTest {
     }
 
     @Test
-    fun cvm04_storeSetIptvVodEnabledRoutesThroughModuleGatingPolicyAndEnsuresValidSelection() {
+    fun cvm04_disablingIptvVodPersistsModulesAndEnsuresValidSelection() {
         val prefs = InMemoryPreferencesStore()
         runIsolatedStoreTest(prefs = prefs) { store, _, _, _, _, _ ->
             store.uiStateAccess.update {
@@ -960,7 +960,7 @@ class V355StoreRemediationTest {
                 )
             }
 
-            store.setIptvVodEnabled(false)
+            store.setEnabledAppModules(store.uiState.value.enabledModules.copy(iptvVod = false))
 
             val st = store.uiState.value
             assertFalse(st.iptvVodEnabled)
@@ -968,10 +968,41 @@ class V355StoreRemediationTest {
             assertTrue(st.enabledModules.iptvLive)
             assertTrue(st.modulesConfigured)
             assertEquals(IptvVodUiState(), st.iptvVod)
+            assertEquals(NavSection.HOME, st.activeSection)
             val persisted = ModuleGatingPolicy.readPersistedModulesOrNull(prefs)
             assertNotNull(persisted)
             assertFalse(persisted.iptvVod)
             assertTrue(persisted.iptvLive)
+        }
+    }
+
+    @Test
+    fun enablingIptvVodPersistsModulesAndKeepsStateAndSection() {
+        val prefs = InMemoryPreferencesStore()
+        runIsolatedStoreTest(prefs = prefs) { store, _, _, _, _, _ ->
+            val vodState = IptvVodUiState(selectedSourceId = "src-vod", searchQuery = "q")
+            val source = PlaylistSourceEntity(
+                id = "src-vod", name = "VOD", sourceType = SourceType.M3U_PLAYLIST.name,
+                classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name, enabled = true,
+            )
+            store.uiStateAccess.update {
+                it.copy(
+                    enabledModules = EnabledAppModules(iptvLive = true, iptvVod = false),
+                    iptvVodEnabled = false,
+                    sources = listOf(source),
+                    iptvVod = vodState,
+                    activeSection = NavSection.VOD_LIBRARY,
+                )
+            }
+
+            store.setEnabledAppModules(store.uiState.value.enabledModules.copy(iptvVod = true))
+
+            val st = store.uiState.value
+            assertTrue(st.iptvVodEnabled)
+            assertTrue(st.enabledModules.iptvVod)
+            assertEquals(vodState, st.iptvVod)
+            assertEquals(NavSection.VOD_LIBRARY, st.activeSection)
+            assertEquals(true, ModuleGatingPolicy.readPersistedModulesOrNull(prefs)?.iptvVod)
         }
     }
 
@@ -983,7 +1014,6 @@ class V355StoreRemediationTest {
                 upcomingFollowedMatches = listOf(
                     FollowedProgrammeMatch(
                         ruleId = "r1",
-                        ruleTitleQuery = "News",
                         channelId = "ch-1",
                         channelTitle = "News HD",
                         programTitle = "Evening News",

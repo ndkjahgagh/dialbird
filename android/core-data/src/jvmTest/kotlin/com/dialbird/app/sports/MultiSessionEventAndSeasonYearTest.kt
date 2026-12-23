@@ -101,7 +101,7 @@ class MultiSessionEventAndSeasonYearTest {
             ),
         )
         return SportsChannelMatcher(myTeams = emptyList(), dmaDirectory = emptyMap())
-            .attachFeedsToGame(game, index).matchedReplay
+            .matchFeeds(game, index).matchedReplay
     }
 
     @Test

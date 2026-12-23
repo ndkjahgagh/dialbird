@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="vod_library_heading">Biblioteca</string>
-    <string name="guide_compact_layout">Guia compacto</string>
-    <string name="guide_show_spotlight">Mostrar prévia</string>
     <string name="library_minutes_left">Faltam %1$d min</string>
 </resources>

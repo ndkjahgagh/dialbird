@@ -8,6 +8,7 @@ import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.DrmPlaybackConfig
 import com.dialbird.app.player.DrmScheme
 import com.dialbird.app.player.DualEngineRoutingPolicy
+import com.dialbird.app.player.MpvOptionsBuilder
 import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.VideoDecoderMode
@@ -78,7 +79,7 @@ class V340Phase2MpvTest {
         )
 
         // Stage 1: IEC 61937 8ch 192kHz carrier
-        val stage1 = AndroidMpvPlaybackEngine.buildMpvOptions(
+        val stage1 = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = req,
             config = cfg,
             audioAttemptStage = AndroidMpvPlaybackEngine.AudioPassthroughStage.IEC_CARRIER_8CH_192K,
@@ -97,7 +98,7 @@ class V340Phase2MpvTest {
         assertEquals("no", stage1["ad-lavc-downmix"])
         assertEquals("no", stage1["demuxer-mkv-probe-start-time"])
         assertEquals("lavrresample:o=[surround_mix_level=1]", stage1["af-defaults"])
-        assertEquals("audiotrack", stage1["ao"])
+        assertEquals("audiotrack,opensles", stage1["ao"])
         assertEquals("ac3,eac3,dts-hd,truehd", stage1["audio-spdif"])
         assertEquals("7.1,5.1,stereo", stage1["audio-channels"])
         assertEquals("192000", stage1["audio-samplerate"])
@@ -107,7 +108,7 @@ class V340Phase2MpvTest {
         assertEquals("https://plex.example.com/", stage1["referrer"])
 
         // Stage 2: Raw direct bitstream format
-        val stage2 = AndroidMpvPlaybackEngine.buildMpvOptions(
+        val stage2 = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = req,
             config = cfg,
             audioAttemptStage = AndroidMpvPlaybackEngine.AudioPassthroughStage.RAW_DIRECT_FORMAT,
@@ -117,7 +118,7 @@ class V340Phase2MpvTest {
         assertEquals("0", stage2["audio-samplerate"])
 
         // Stage 3: FFmpeg 9.0.1 7.1 LPCM fallback
-        val stage3 = AndroidMpvPlaybackEngine.buildMpvOptions(
+        val stage3 = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = req,
             config = cfg,
             audioAttemptStage = AndroidMpvPlaybackEngine.AudioPassthroughStage.LPCM_7_1_FALLBACK,
@@ -138,7 +139,7 @@ class V340Phase2MpvTest {
         assertNull(AndroidMpvPlaybackEngine.AudioPassthroughStage.LPCM_7_1_FALLBACK.nextFallback())
 
         // SOFTWARE_PCM forces Stage 3 immediately even when Stage 1 is passed
-        val pcmOpts = AndroidMpvPlaybackEngine.buildMpvOptions(
+        val pcmOpts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = req,
             config = cfg.copy(engineConfig = cfg.engineConfig.copy(audioOutputMode = AudioOutputMode.SOFTWARE_PCM)),
             audioAttemptStage = AndroidMpvPlaybackEngine.AudioPassthroughStage.IEC_CARRIER_8CH_192K,
@@ -147,7 +148,7 @@ class V340Phase2MpvTest {
         assertEquals("s24", pcmOpts["audio-format"])
 
         // FORCE_HDR10 disables DV passthrough hint & sets tone-mapping/vf
-        val hdr10Opts = AndroidMpvPlaybackEngine.buildMpvOptions(
+        val hdr10Opts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = req,
             config = cfg.copy(
                 videoDecoderOverride = VideoDecoderMode.SOFTWARE,
@@ -167,7 +168,7 @@ class V340Phase2MpvTest {
         assertEquals("https://192.168.0.50:32400/library/parts/1/file.mkv?X-Plex-Token=abc", rewrittenUrl)
         assertEquals("192-168-0-50.abc123.plex.direct", verifyHost)
 
-        val mpvOpts = AndroidMpvPlaybackEngine.buildMpvOptions(
+        val mpvOpts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = ResolvedPlaybackRequest(url = plexDirectUrl, userAgent = "Dialbird/3.4"),
             config = SlotPlaybackConfig(channelId = "plex_1", isLive = false),
         )
@@ -178,7 +179,7 @@ class V340Phase2MpvTest {
         assertEquals(nonPlexUrl, unchangedUrl)
         assertNull(unchangedHost)
 
-        val nonPlexOpts = AndroidMpvPlaybackEngine.buildMpvOptions(
+        val nonPlexOpts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = ResolvedPlaybackRequest(url = nonPlexUrl, userAgent = "Dialbird/3.4"),
             config = SlotPlaybackConfig(channelId = "ch_1", isLive = false),
         )

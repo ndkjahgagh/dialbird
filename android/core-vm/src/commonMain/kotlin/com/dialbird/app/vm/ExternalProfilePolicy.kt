@@ -91,12 +91,6 @@ class ExternalProfilePolicy private constructor(
         return allowsChannel(ch)
     }
 
-    suspend fun filterRecordings(recordings: List<Recording>): List<Recording> {
-        if (recordings.isEmpty() || profile == null) return emptyList()
-        catalogSnapshot()
-        return recordings.filter { allowsRecording(it) }
-    }
-
     suspend fun allowsRecording(rec: Recording): Boolean {
         val current = profile ?: return false
         if (rules.restricted && rules.blockAdult && (

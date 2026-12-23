@@ -103,7 +103,7 @@ class Tier1EnhancementsTest {
     }
 
     @Test
-    fun liveHandoffPolicyFormatsAndExpiresProperly() {
+    fun liveHandoffPolicyRecordsAndExpiresProperly() {
         assertFalse(LiveHandoffPolicy.shouldRecord(false, 200, 1000, 4600, 2000))
         assertFalse(LiveHandoffPolicy.shouldRecord(true, 60, 1000, 4600, 2000))
         assertFalse(LiveHandoffPolicy.shouldRecord(true, 200, 1000, 4600, 4580))
@@ -119,7 +119,6 @@ class Tier1EnhancementsTest {
             resumePositionMs = 600_000L, // 10 min in
             savedAtEpochSec = 2_000L,
         )
-        assertEquals("-06:40 behind", bm.formatBehindLabel(2_000L))
         assertTrue(LiveHandoffPolicy.isFresh(bm, 2_000L + 3600L))
         assertFalse(LiveHandoffPolicy.isFresh(bm, 2_000L + 25 * 3600L))
 

@@ -108,7 +108,6 @@ class ProfileController(
 
     private data class PinVerifyOutcome(
         val ok: Boolean,
-        val matchedAdmin: Boolean = false,
         val lockoutMessage: String? = null,
         /** True when success should clear the shared profile-PIN lockout counter (a profile hash was involved). */
         val resetsProfileLockout: Boolean = false,
@@ -303,7 +302,6 @@ class ProfileController(
                 nextUpItems = emptyList(),
                 latestItems = emptyList(),
                 browseItems = emptyList(),
-                browseTotalCount = 0,
                 browseNextStartIndex = 0,
                 browseHasMore = false,
                 searchQuery = "",
@@ -1130,7 +1128,7 @@ class ProfileController(
         // D-19: try the admin (Default) PIN first, so a correct admin PIN never counts as a parental failure.
         if (hasAdmin && profileLockSecs == null && verifyPinHash(raw, adminPinHash)) {
             if (resetOnSuccess) resetAllPinLockouts()
-            return PinVerifyOutcome(ok = true, matchedAdmin = true, resetsProfileLockout = true, resetsAdminLockout = true)
+            return PinVerifyOutcome(ok = true, resetsProfileLockout = true, resetsAdminLockout = true)
         }
         var parentalLockoutMsg: String? = null
         if (parentalEnabled) {
@@ -1144,7 +1142,6 @@ class ProfileController(
                 if (hasAdmin && resetOnSuccess) resetAllPinLockouts()
                 return PinVerifyOutcome(
                     ok = true,
-                    matchedAdmin = false,
                     resetsProfileLockout = hasAdmin,
                     resetsAdminLockout = hasAdmin,
                 )

@@ -196,7 +196,6 @@ internal class JellyfinLibraryDelegate(
                         homeError = null,
                         searchQuery = "",
                         browseItems = emptyList(),
-                        browseTotalCount = 0,
                         browseNextStartIndex = 0,
                         browseHasMore = false,
                     ),
@@ -240,7 +239,6 @@ internal class JellyfinLibraryDelegate(
                 cur.copy(
                     jellyfin = cur.jellyfin.copy(
                         browseItems = emptyList(),
-                        browseTotalCount = 0,
                         browseNextStartIndex = 0,
                         browseHasMore = false,
                         isLoadingItems = false,
@@ -261,7 +259,6 @@ internal class JellyfinLibraryDelegate(
                     cur.copy(
                         jellyfin = cur.jellyfin.copy(
                             browseItems = emptyList(),
-                            browseTotalCount = 0,
                             browseNextStartIndex = 0,
                             browseHasMore = false,
                             isLoadingItems = false,
@@ -554,7 +551,6 @@ internal class JellyfinLibraryDelegate(
                         cur.copy(
                             jellyfin = cur.jellyfin.copy(
                                 browseItems = merged,
-                                browseTotalCount = finalPage.totalRecordCount,
                                 browseNextStartIndex = cursorStart,
                                 browseHasMore = hasMore,
                                 isLoadingItems = false,

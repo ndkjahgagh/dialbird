@@ -11,6 +11,7 @@ import com.dialbird.app.sports.FeedHealthStore
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.GameScorecardPolicy
 import com.dialbird.app.sports.MyTeamConfig
+import com.dialbird.app.sports.PrimaryActionKind
 import com.dialbird.app.sports.SportsChannelMatcher
 import com.dialbird.app.sports.SportsConfigLoader
 import com.dialbird.app.sports.TeamCompetitor
@@ -55,7 +56,7 @@ class SportsChannelMatcherTest {
         val nowSec = 1_750_000_000L
         val nowMs = nowSec * 1000L
 
-        val channels = SmartChannelMapper.buildChannelEntitiesForSource(
+        val channels = mapCatalog(
             source = src,
             candidates = listOf(
                 MappedChannelCandidate(
@@ -140,17 +141,17 @@ class SportsChannelMatcherTest {
 
         val health = FeedHealthStore()
         val matcher = SportsChannelMatcher(listOf(alabamaTeam()), emptyMap(), health)
-        val matched = matcher.attachFeedsToGame(liveGame, idx, nowMs)
+        val matched = matcher.matchFeeds(liveGame, idx, nowMs)
 
         assertTrue(matched.feeds.any { it.channelId == wfaa.channelId && it.badge.startsWith("Verified EPG") })
         assertTrue(matched.feeds.any { it.channelId == wbma.channelId && it.carriageConfidence == "inferred_home_dma" })
 
         val otherOpponent = epg.first().copy(title = "Alabama vs LSU", normBlob = "alabama lsu")
-        val unrelated = matcher.attachFeedsToGame(liveGame, idx, nowMs) { mapOf(wfaa.channelId to listOf(otherOpponent)) }
+        val unrelated = matcher.matchFeeds(liveGame, idx, nowMs) { mapOf(wfaa.channelId to listOf(otherOpponent)) }
         assertTrue(unrelated.feeds.none { it.channelId == wfaa.channelId && it.carriageConfidence == "confirmed_xmltv" })
 
         health.recordFailure(wbma.channelId, wbma.title, hardDead = true, nowMs = nowMs)
-        val rematch = matcher.attachFeedsToGame(liveGame, idx, nowMs)
+        val rematch = matcher.matchFeeds(liveGame, idx, nowMs)
         val bestIdx = selectHealthyFeedIndex(rematch.feeds, health.unhealthyChannelIds(nowMs))
         assertEquals(wfaa.channelId, rematch.feeds[bestIdx].channelId)
 
@@ -198,9 +199,9 @@ class SportsChannelMatcherTest {
             isLive = false,
             isCompleted = true,
         )
-        val completedMatched = matcher.attachFeedsToGame(doneGame, pastIdx, nowMs)
+        val completedMatched = matcher.matchFeeds(doneGame, pastIdx, nowMs).applyTo(doneGame)
         assertEquals("rep_01", completedMatched.matchedReplay?.replayId)
-        assertEquals("Watch replay", GameScorecardPolicy.resolvePrimaryActionLabel(completedMatched, null, allFeedsOffline = false))
+        assertEquals(PrimaryActionKind.WATCH_REPLAY, GameScorecardPolicy.resolvePrimaryActionKind(completedMatched, null, allFeedsOffline = false))
 
         // If only a 30-day-old series replay exists, it is rejected cleanly
         val staleOnlyIdx = SportsChannelMatcher.CatalogIndex(
@@ -210,7 +211,7 @@ class SportsChannelMatcherTest {
             epgByTvgIdLower = emptyMap(),
             replays = listOf(oldSeriesReplay),
         )
-        assertNull(matcher.attachFeedsToGame(doneGame, staleOnlyIdx, nowMs).matchedReplay)
+        assertNull(matcher.matchFeeds(doneGame, staleOnlyIdx, nowMs).matchedReplay)
 
         // FeedHealthStore reconciliation clears outdated snapshot entries when channel title changes
         health.reconcileCatalogTitles(
@@ -251,7 +252,7 @@ class SportsChannelMatcherTest {
         }
         val jan2Sec = jan2Cal.timeInMillis / 1000L
         val src = testSource()
-        val espn = SmartChannelMapper.buildChannelEntitiesForSource(
+        val espn = mapCatalog(
             src,
             listOf(
                 MappedChannelCandidate(
@@ -315,7 +316,7 @@ class SportsChannelMatcherTest {
             broadcastNetworks = listOf("ESPN"),
             myTeamKeys = listOf("alabama"),
         )
-        val matched = SportsChannelMatcher(listOf(alabamaTeam()), emptyMap(), FeedHealthStore()).attachFeedsToGame(game, idx, jan2Sec * 1000L)
+        val matched = SportsChannelMatcher(listOf(alabamaTeam()), emptyMap(), FeedHealthStore()).matchFeeds(game, idx, jan2Sec * 1000L)
         assertEquals("r_jan2", matched.matchedReplay?.replayId)
         assertTrue(matched.feeds.any { it.channelId == espn.channelId })
     }

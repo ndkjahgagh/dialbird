@@ -55,15 +55,6 @@ internal class SinglePlaybackProgressDelegate(
         rewindSec = rewindSec,
     )
 
-    fun computeEffectiveResumePositionMs(
-        resumePositionMs: Long,
-        durationMs: Long = 0L,
-    ): Long {
-        if (resumePositionMs <= 0L || resumePositionMs == PlaybackConstants.TIME_UNSET) return 0L
-        if (durationMs > 0L && hasReachedWatchedThreshold(resumePositionMs, durationMs)) return 0L
-        return applyRewindOnResume(resumePositionMs)
-    }
-
     fun resolveResumablePositionMs(itemKey: String): Long {
         val saved = store.uiStateHolder.value.progressByKey[itemKey]
             ?: store.catalogProjection.allProgressByKey[itemKey]
@@ -87,12 +78,6 @@ internal class SinglePlaybackProgressDelegate(
         } else {
             saved
         }
-    }
-
-    fun getSavedWatchProgressMs(itemType: String, itemId: String): Long {
-        val key = PlaybackProgressEntity.buildKey(itemType, itemId)
-        val pos = resolveResumablePositionMs(key)
-        return if (pos == PlaybackConstants.TIME_UNSET) 0L else pos
     }
 
     fun saveRecordingWatchProgress(

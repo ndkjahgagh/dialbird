@@ -186,9 +186,6 @@ object DispatcharrChannelMatcher {
     @Volatile
     private var lastCachedIndex: CachedIndex? = null
 
-    fun buildIndex(sourceId: String, serverChannels: List<DispatcharrServerChannel>): Index =
-        Index(sourceId, serverChannels)
-
     fun resolveServerChannelId(
         channel: ChannelEntity,
         serverChannels: List<DispatcharrServerChannel>,
@@ -355,17 +352,6 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
 
     private val channelCacheLock = kotlinx.atomicfu.locks.SynchronizedObject()
     private val serverChannelCache = LinkedHashMap<String, CachedServerChannels>(8)
-
-    fun invalidateServerChannelCache(baseUrl: String? = null) {
-        kotlinx.atomicfu.locks.synchronized(channelCacheLock) {
-            if (baseUrl == null) {
-                serverChannelCache.clear()
-            } else {
-                val prefix = baseUrl.trim().trimEnd('/')
-                serverChannelCache.keys.removeAll { it == prefix || it.startsWith("$prefix/") }
-            }
-        }
-    }
 
     suspend fun fetchServerChannels(
         cfg: DispatcharrConfig,

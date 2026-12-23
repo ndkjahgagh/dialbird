@@ -16,7 +16,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.ui.settings.FeedbackDialog
-import com.dialbird.app.ui.settings.hasMeaningfulFeedback
+import com.dialbird.app.ui.settings.hasMeaningfulRedactedFeedback
 import com.dialbird.app.ui.settings.redactFeedbackText
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -77,8 +77,8 @@ class FeedbackDialogDeviceTest {
         for (secret in listOf("tok987654", "mykey123", "sid=abc123", "alice", "hunter2", "aa:bb:cc:dd:ee:ff", "11-22-33-44-55-66", "fd00::1234", "nas.local")) {
             assertFalse("Expected secret '$secret' to be redacted in: $redacted", redacted.contains(secret, ignoreCase = true))
         }
-        assertTrue(hasMeaningfulFeedback(sample))
-        assertFalse(hasMeaningfulFeedback("https://tv.example.com/live?token=secret"))
+        assertTrue(hasMeaningfulRedactedFeedback(redactFeedbackText(sample)))
+        assertFalse(hasMeaningfulRedactedFeedback(redactFeedbackText("https://tv.example.com/live?token=secret")))
 
         // Exercise other audited regexes on Android's ICU engine.
         assertTrue(SmbRecordingStorage.sanitizeAsciiFileComponent("Game:Live*4K", 32, "rec").isNotBlank())

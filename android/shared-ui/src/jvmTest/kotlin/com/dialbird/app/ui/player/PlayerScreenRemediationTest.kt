@@ -403,7 +403,6 @@ class PlayerScreenRemediationTest {
         fixture.store.setEnabledAppModules(
             EnabledAppModules(iptvLive = true, dvrRecordings = true, iptvVod = true),
         )
-        fixture.store.setIptvVodEnabled(true)
         fixture.store.openIptvVodPlayback(
             VodCatalogItem(
                 id = "vod-1",
@@ -1179,7 +1178,6 @@ class PlayerScreenRemediationTest {
             tileHeightPx = 360,
             gridColumns = 10,
             gridRows = 10,
-            offsetInTileMs = 0L,
             sessionOnly = false,
         )
         val (jfW, jfH) = computeTrickplayDecodeBoundsPx(
@@ -1201,7 +1199,6 @@ class PlayerScreenRemediationTest {
             tileHeightPx = 90,
             gridColumns = 1,
             gridRows = 1,
-            offsetInTileMs = 0L,
             sessionOnly = true,
         )
         var reqProfileA: ImageRequest? = null

@@ -2465,28 +2465,14 @@ final class TrickplaySpriteCache: @unchecked Sendable {
         return true
     }
 
-    /// M004: Validates initial-hop resolved upstream IPs off-main before issuing trickplay `URLSession` requests.
-    static func allowsInitialTrickplayRequest(
-        url: URL,
-        allowPrivateLan: Bool,
-        resolveUpstreamIPs: (String, Bool) -> [String]? = { host, allowLan in
-            AppleNetworkAddressPolicy.resolveAndValidateUpstreamIPs(host: host, allowPrivateLan: allowLan)
-        }
-    ) -> Bool {
-        guard isSafeTrickplayUrl(url, allowPrivateLan: allowPrivateLan),
-              let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !host.isEmpty else {
-            return false
-        }
-        return resolveUpstreamIPs(host, allowPrivateLan) != nil
-    }
-
     /// M004: Single-resolution IP-pinned trickplay fetch (no second unpinned DNS lookup).
     static func fetchSheetData(
         for request: URLRequest,
         allowPrivateLan: Bool,
         timeoutInterval: TimeInterval = 8,
-        provider: ApplePinnedHttpProvider = .shared
+        resolveUpstream: @escaping @Sendable (String, Bool) -> AppleNetworkAddressPolicy.UpstreamResolution = { host, allowLan in
+            AppleNetworkAddressPolicy.resolveUpstream(host: host, allowPrivateLan: allowLan)
+        }
     ) async -> Data? {
         guard let url = request.url,
               isSafeTrickplayUrl(url, allowPrivateLan: allowPrivateLan) else {
@@ -2497,7 +2483,7 @@ final class TrickplaySpriteCache: @unchecked Sendable {
             allowPrivateLan: allowPrivateLan,
             maxBytes: maxAllowedBytes(),
             timeoutInterval: timeoutInterval,
-            provider: provider
+            resolveUpstream: resolveUpstream
         )?.data
     }
 }

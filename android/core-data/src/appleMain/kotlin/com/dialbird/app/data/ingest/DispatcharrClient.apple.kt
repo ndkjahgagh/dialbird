@@ -25,6 +25,3 @@ internal actual fun platformClassifyDispatcharrNetworkError(e: Throwable): Dispa
 
 internal actual suspend fun discoverHdhrResponderHostsAsync(timeoutMs: Long): List<String> =
     HdHomeRunClient().discoverLanTunersAsync(timeoutMs).map { it.host }
-
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-actual open class DispatcharrClientBase actual constructor()

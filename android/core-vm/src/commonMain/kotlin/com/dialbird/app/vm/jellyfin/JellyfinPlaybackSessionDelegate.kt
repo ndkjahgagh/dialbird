@@ -163,7 +163,6 @@ internal class JellyfinPlaybackSessionDelegate(
             tileHeightPx = trickplay.height,
             gridColumns = cols,
             gridRows = rows,
-            offsetInTileMs = positionMs.coerceAtLeast(0L) % interval,
         )
     }
 

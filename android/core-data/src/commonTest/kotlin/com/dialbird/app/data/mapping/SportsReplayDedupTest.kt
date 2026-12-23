@@ -3,7 +3,6 @@ package com.dialbird.app.data.mapping
 import com.dialbird.app.data.db.SportsReplayEntity
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertNotEquals
 
 class SportsReplayDedupTest {
     private val january = 1_705_276_800L // 2024-01-15
@@ -25,10 +24,6 @@ class SportsReplayDedupTest {
     fun gamesOfTheSameYearStaySeparateWhenTheirUploadDaysDiffer() {
         val title = "Lakers vs Celtics (2024)"
         assertEquals(setOf("jan", "dec"), kept(replay("jan", title, january), replay("dec", title, december)))
-        assertNotEquals(
-            SportsReplayFilter.canonicalReplayKey(title, "NBA Replays", january),
-            SportsReplayFilter.canonicalReplayKey(title, "NBA Replays", december),
-        )
     }
 
     @Test

@@ -6,7 +6,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -18,21 +17,6 @@ import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
-
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-actual open class HdHomeRunClientBase actual constructor() {
-    private val selfClient: HdHomeRunClient get() = this as HdHomeRunClient
-
-    fun fetchDiscoverInfo(
-        rawBase: String,
-        userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
-    ): HdHomeRunDiscoverInfo = runBlocking { selfClient.fetchDiscoverInfoAsync(rawBase, userAgent) }
-
-    fun fetchLineup(
-        rawBase: String,
-        userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
-    ): HdHomeRunLineupResult = runBlocking { selfClient.fetchLineupAsync(rawBase, userAgent) }
-}
 
 internal actual suspend fun platformDiscoverHdHomeRunIps(
     queryPacket: ByteArray,

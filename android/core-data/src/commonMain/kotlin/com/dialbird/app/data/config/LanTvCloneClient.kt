@@ -171,12 +171,6 @@ object LanTvCloneClient : LanTvCloneClientBase() {
     fun isPinReleaseAllowed(pinnedFingerprint: String): Boolean =
         normalizeFingerprintHex(pinnedFingerprint).length >= MIN_FINGERPRINT_HEX_CHARS
 
-    fun formatFingerprintPrefix128(certSha256ColonHex: String): String {
-        val norm = normalizeFingerprintHex(certSha256ColonHex)
-        if (norm.length < MIN_FINGERPRINT_HEX_CHARS) return norm
-        return norm.substring(0, MIN_FINGERPRINT_HEX_CHARS).chunked(4).joinToString(" ")
-    }
-
     fun parseDiscoveryReply(payload: String, senderIp: String): DiscoveredCloneTv? {
         if (!payload.startsWith(DISCOVERY_REPLY_PREFIX)) return null
         val parts = payload.removePrefix(DISCOVERY_REPLY_PREFIX).split('|', limit = 3)

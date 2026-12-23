@@ -174,12 +174,6 @@ class EspnClient(
         backoffByBucket[bucketKey]?.blockedUntilMs
     }
 
-    fun clearRateLimitBackoff() {
-        synchronized(cacheLock) {
-            backoffByBucket.clear()
-        }
-    }
-
     private class HttpStatusException(val statusCode: Int) : IOException("HTTP $statusCode")
 
     private suspend fun fetchTextWithRateLimitBackoff(

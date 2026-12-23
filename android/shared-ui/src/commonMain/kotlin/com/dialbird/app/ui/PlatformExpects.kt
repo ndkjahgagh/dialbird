@@ -99,12 +99,6 @@ expect fun rememberPlatformSaveTextDocumentLauncher(
 ): (suggestedFileName: String, content: String) -> Unit
 
 @Composable
-expect fun rememberPlatformOpenTextDocumentLauncher(
-    maxBytes: Int,
-    onResult: (String?) -> Unit,
-): (mimeTypes: Array<String>) -> Unit
-
-@Composable
 expect fun rememberPlatformOpenTextDocumentResultLauncher(
     maxBytes: Int,
     onResult: (DocumentOpenResult) -> Unit,

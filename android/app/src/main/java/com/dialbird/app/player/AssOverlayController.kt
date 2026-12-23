@@ -393,17 +393,6 @@ class AssOverlayController {
         return loadAssTrack(text.toByteArray(Charsets.UTF_8))
     }
 
-    /** Feeds an incremental MKV/streaming ASS dialogue chunk into the currently loaded track. */
-    fun appendDialogueChunk(startTimeMs: Long, durationMs: Long, data: ByteArray): Boolean = synchronized(lock) {
-        val track = assTrack ?: return false
-        if (released || data.isEmpty()) return false
-        runCatching {
-            track.readChunk(startTimeMs, durationMs, data, 0, data.size)
-            hasDrawnFrame = false
-            true
-        }.getOrDefault(false)
-    }
-
     /**
      * Renders the active ASS/SSA track at [timeMs] onto the attached translucent [SurfaceView].
      * Returns `true` if a frame was rendered or preserved cleanly, or `false` if unavailable.

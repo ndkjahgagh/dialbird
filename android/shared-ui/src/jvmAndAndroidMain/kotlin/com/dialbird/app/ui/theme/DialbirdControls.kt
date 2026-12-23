@@ -24,14 +24,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -862,63 +859,6 @@ fun DialbirdFavoritePill(
             tint = glyphTint,
             size = 18.dp,
         )
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-fun ExternalPlayerWarningContent(
-    onCancel: () -> Unit,
-    onContinue: () -> Unit,
-) {
-    val activeLocale = rememberActiveDialbirdLocale()
-    val bodyLineHeight = if (activeLocale.language.lowercase(Locale.ROOT) in TALL_SCRIPT_LANGS) 22.sp else 19.sp
-    val cancelFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
-        delay(24L)
-        runCatching { cancelFocus.requestFocus() }
-    }
-    CompositionLocalProvider(LocalVideoOverlaySurface provides false) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(DialbirdShapeDialog)
-                .background(DialbirdCardSurface)
-                .border(CinemaTokens.BorderWidthHairline, DialbirdBorderSubtle.copy(alpha = 0.78f), DialbirdShapeDialog)
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text(
-                stringResource(Res.string.guide_ext_warning_title),
-                color = DialbirdWhite,
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.semantics { heading() },
-            )
-            Spacer(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
-            Column(
-                modifier = Modifier
-                    .weight(1f, fill = false)
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-            ) {
-                Text(
-                    text = stringResource(Res.string.guide_ext_warning_body),
-                    color = DialbirdTextMuted,
-                    fontSize = 13.sp,
-                    lineHeight = bodyLineHeight,
-                )
-            }
-            Spacer(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                DialbirdActionPill(stringResource(Res.string.common_cancel), selected = false, focusRequester = cancelFocus, onClick = onCancel)
-                DialbirdActionPill(stringResource(Res.string.common_continue), selected = true, accentTint = DialbirdGold, onClick = onContinue)
-            }
-        }
     }
 }
 

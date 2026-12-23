@@ -305,9 +305,6 @@ class VodDownloadService : Service() {
             }
         }
 
-        internal fun shouldBlockStartAfterTimeout(intentGeneration: Long): Boolean =
-            synchronized(stateLock) { timedOut && intentGeneration <= timedOutGeneration }
-
         fun startOrUpdate(context: Context, activeCount: Int, activeTitle: String?) {
             if (activeCount <= 0) {
                 stop(context)

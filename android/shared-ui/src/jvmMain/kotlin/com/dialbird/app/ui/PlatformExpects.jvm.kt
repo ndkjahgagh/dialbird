@@ -532,17 +532,6 @@ actual fun rememberPlatformSaveTextDocumentLauncher(
 }
 
 @Composable
-actual fun rememberPlatformOpenTextDocumentLauncher(
-    maxBytes: Int,
-    onResult: (String?) -> Unit,
-): (mimeTypes: Array<String>) -> Unit {
-    val latestOnResult by rememberUpdatedState(onResult)
-    return rememberPlatformOpenTextDocumentResultLauncher(maxBytes) { result ->
-        latestOnResult(result.content)
-    }
-}
-
-@Composable
 actual fun rememberPlatformOpenTextDocumentResultLauncher(
     maxBytes: Int,
     onResult: (DocumentOpenResult) -> Unit,

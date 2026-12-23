@@ -348,7 +348,7 @@ class DialbirdV359AndroidPerfTest {
         assertEquals("1048576", liveOpts["demuxer-lavf-probesize"])
         assertEquals("1.2", liveOpts["demuxer-lavf-analyzeduration"])
 
-        val vodOpts = MpvOptionsBuilder.buildMpvOptions(
+        val vodOpts = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = liveReq.copy(url = "https://origin.example.invalid/movie.mkv"),
             config = SlotPlaybackConfig(channelId = "vod-1", isLive = false),
         )

@@ -59,6 +59,23 @@ class ApplePlexCredentialsTest {
     }
 
     @Test
+    fun credentialsRoundTripAndItemsWithoutALockStateLoadUnlocked() {
+        val keychain = Keychain()
+        val saved = original.copy(
+            homeUserTokens = mapOf("owner" to "owner-token", "kid" to "kid-token"),
+            smbUsername = "nas-user",
+            smbPassword = "nas-secret",
+            homeSessionLocked = true,
+        )
+        AppleSecretStore(keychain).setPlexConfig(saved)
+        assertEquals(saved, AppleSecretStore(keychain).getPlexConfig())
+        keychain.stored = """{"enabled":true,"accountToken":"legacy"}"""
+        val legacy = AppleSecretStore(keychain).getPlexConfig()
+        assertEquals("legacy", legacy.accountToken)
+        assertFalse(legacy.homeSessionLocked)
+    }
+
+    @Test
     fun unavailableAndMalformedItemsArePreservedUntilAReadSucceeds() {
         val keychain = Keychain()
         AppleSecretStore(keychain).setPlexConfig(original)

@@ -165,7 +165,7 @@ class WaveP21ARemediationTest {
         val gate = java.util.concurrent.CountDownLatch(1)
         val writer = java.util.concurrent.FutureTask {
             gate.await()
-            UxPreferencesStore.upsertVodWatchlistItem(prefs, addition, nowMs = 10L)
+            UxPreferencesStore.toggleVodWatchlistItem(prefs, "kept", addition, addition.itemKey, nowMs = 10L)
         }
         Thread(writer).start()
         gate.countDown()

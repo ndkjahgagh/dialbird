@@ -2,10 +2,10 @@ package com.dialbird.app
 
 import com.dialbird.app.data.config.BiometricKeyBackend
 import com.dialbird.app.data.config.ParentalBiometricKey
+import com.dialbird.app.data.config.ParentalBiometricKey.PromptCipherDecision
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.KeyStoreException
@@ -18,6 +18,7 @@ class BiometricParentalKeyFailClosedTest {
         var exists: Boolean,
         val existsError: Exception? = null,
         val initError: Exception? = null,
+        val deleteError: Exception? = null,
     ) : BiometricKeyBackend {
         var created = 0
         var deleted = 0
@@ -38,6 +39,7 @@ class BiometricParentalKeyFailClosedTest {
         override fun deleteKey() {
             calls += "delete"
             deleted++
+            deleteError?.let { throw it }
             exists = false
         }
 
@@ -52,11 +54,8 @@ class BiometricParentalKeyFailClosedTest {
     @Test
     fun missingKeyDisablesBiometricInsteadOfSilentlyCreatingOne() {
         val backend = FakeBackend(exists = false)
-        var invalidated = 0
-        val cipher = ParentalBiometricKey.preparePromptCipher(backend) { invalidated++ }
-        assertNull(cipher)
+        assertSame(PromptCipherDecision.DisableBiometric, ParentalBiometricKey.resolvePromptCipher(backend))
         assertEquals("Prompt flow must never create a key", 0, backend.created)
-        assertEquals(1, invalidated)
         assertEquals(1, backend.deleted)
         assertFalse(backend.exists)
     }
@@ -64,22 +63,19 @@ class BiometricParentalKeyFailClosedTest {
     @Test
     fun existingKeyYieldsCipherWithoutCreatingOrInvalidating() {
         val backend = FakeBackend(exists = true)
-        var invalidated = 0
-        val cipher = ParentalBiometricKey.preparePromptCipher(backend) { invalidated++ }
-        assertNotNull(cipher)
+        val decision = ParentalBiometricKey.resolvePromptCipher(backend)
+        assertTrue(decision is PromptCipherDecision.Ready)
         assertEquals(0, backend.created)
-        assertEquals(0, invalidated)
+        assertEquals(0, backend.deleted)
         assertEquals(listOf("exists", "init"), backend.calls)
     }
 
     @Test
     fun transientKeystoreErrorsFallBackToPinWithoutDisabling() {
         val lookupFails = FakeBackend(exists = true, existsError = KeyStoreException("busy"))
-        var invalidated = 0
-        assertNull(ParentalBiometricKey.preparePromptCipher(lookupFails) { invalidated++ })
+        assertSame(PromptCipherDecision.TransientFailure, ParentalBiometricKey.resolvePromptCipher(lookupFails))
         val initFails = FakeBackend(exists = true, initError = IllegalStateException("boom"))
-        assertNull(ParentalBiometricKey.preparePromptCipher(initFails) { invalidated++ })
-        assertEquals(0, invalidated)
+        assertSame(PromptCipherDecision.TransientFailure, ParentalBiometricKey.resolvePromptCipher(initFails))
         assertEquals(0, lookupFails.created + initFails.created)
         assertEquals(0, lookupFails.deleted + initFails.deleted)
     }
@@ -87,11 +83,15 @@ class BiometricParentalKeyFailClosedTest {
     @Test
     fun decisionIsDisableWhenKeyMissing() {
         val backend = FakeBackend(exists = false)
-        assertTrue(
-            ParentalBiometricKey.decidePromptCipher(backend) ===
-                ParentalBiometricKey.PromptCipherDecision.DisableBiometric,
-        )
+        assertSame(PromptCipherDecision.DisableBiometric, ParentalBiometricKey.decidePromptCipher(backend))
         assertEquals(listOf("exists"), backend.calls)
+    }
+
+    @Test
+    fun failedKeyRemovalStillDisablesBiometric() {
+        val backend = FakeBackend(exists = false, deleteError = KeyStoreException("busy"))
+        assertSame(PromptCipherDecision.DisableBiometric, ParentalBiometricKey.resolvePromptCipher(backend))
+        assertEquals(1, backend.deleted)
     }
 
     @Test
@@ -100,7 +100,7 @@ class BiometricParentalKeyFailClosedTest {
         assertTrue(ParentalBiometricKey.enrollOrResetKey(backend))
         assertEquals(listOf("delete", "exists", "create", "exists", "init"), backend.calls)
         assertEquals(1, backend.created)
-        assertNotNull(ParentalBiometricKey.preparePromptCipher(backend))
+        assertTrue(ParentalBiometricKey.resolvePromptCipher(backend) is PromptCipherDecision.Ready)
         assertEquals(1, backend.created)
     }
 
@@ -112,9 +112,8 @@ class BiometricParentalKeyFailClosedTest {
         assertFalse(ParentalBiometricKey.verifyAuthenticatedCipher(uninitialized))
 
         val backend = FakeBackend(exists = true)
-        val validCipher = ParentalBiometricKey.preparePromptCipher(backend)
-        assertNotNull(validCipher)
-        assertTrue(ParentalBiometricKey.verifyAuthenticatedCipher(validCipher))
+        val ready = ParentalBiometricKey.resolvePromptCipher(backend) as PromptCipherDecision.Ready
+        assertTrue(ParentalBiometricKey.verifyAuthenticatedCipher(ready.cipher))
     }
 
     @Test

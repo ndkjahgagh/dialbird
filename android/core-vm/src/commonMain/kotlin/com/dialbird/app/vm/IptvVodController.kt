@@ -3,7 +3,6 @@ package com.dialbird.app.vm
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.IptvVodUiState
 import com.dialbird.app.MainUiState
-import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.runSuspendCatching
@@ -33,11 +32,11 @@ import kotlinx.coroutines.withContext
 import kotlin.concurrent.Volatile
 
 /**
- * IPTV provider VOD catalogue (Xtream, Stalker, M3U): the lazy repository instance, the enabled
- * toggle, source/kind/category selection, search, paging and the detail sheet. Cross-provider
+ * IPTV provider VOD catalogue (Xtream, Stalker, M3U): the lazy repository instance,
+ * source/kind/category selection, search, paging and the detail sheet. Cross-provider
  * On Demand orchestration (selectOnDemandSource, ensureOnDemandTabLoaded, refreshActiveOnDemand)
  * and starting playback stay in MainViewModel. Moved verbatim from MainViewModel; the IO
- * dispatcher, the repository factory and the enabled-pref write are injectable with production
+ * dispatcher and the repository factory are injectable with production
  * defaults equal to what the VM used.
  */
 class IptvVodController(
@@ -46,8 +45,6 @@ class IptvVodController(
     private val playback: PlaybackHost,
     private val secretStore: SourceSecretProvider,
     private val strings: Strings,
-    /** prefs.edit().putBoolean("iptv_vod_enabled", enabled).apply() */
-    private val persistEnabled: (Boolean) -> Unit,
     /** IptvVodRepository(getApplication(), httpClient) */
     private val repoFactory: () -> IptvVodRepository,
     private val ioDispatcher: CoroutineDispatcher = vmIoDispatcher,
@@ -145,7 +142,7 @@ class IptvVodController(
         iptvVodRepoInstance?.clearAll()
     }
 
-    /** Backup restore with VOD disabled (verbatim from importBackupJson). */
+    /** Runs when VOD is turned off in settings, a backup restore or sync: stops its work, playback and casting. */
     fun resetForDisabled() {
         cancelJobsForRestriction()
         iptvVodRepoInstance?.clearAll()
@@ -165,37 +162,6 @@ class IptvVodController(
     fun getOrCreateIptvVodRepo(): IptvVodRepository {
         return iptvVodRepoInstance ?: synchronized(repoLock) {
             iptvVodRepoInstance ?: repoFactory().also { iptvVodRepoInstance = it }
-        }
-    }
-
-    fun setIptvVodEnabled(enabled: Boolean) {
-        if (ControllerAccessPolicy.isMutationBlocked(ui.value)) return
-        persistEnabled(enabled)
-        if (!enabled) {
-            iptvVodLoadJob?.cancel()
-            iptvVodLoadJob = null
-            iptvVodDetailJob?.cancel()
-            iptvVodDetailJob = null
-            iptvVodRepoInstance?.clearAll()
-            iptvVodRepoInstance = null
-            if (playback.activeTarget is ActivePlaybackTarget.IptvVodItem) {
-                playback.closeSinglePlayer()
-            }
-            playback.stopCastPlaybackIfMatches { it is ActivePlaybackTarget.IptvVodItem }
-        }
-        ui.update { cur ->
-            val nextModules = cur.enabledModules.copy(iptvVod = enabled).ensureValidSelection()
-            val updated = cur.copy(
-                iptvVodEnabled = nextModules.iptvVod,
-                enabledModules = nextModules,
-                iptvVod = if (nextModules.iptvVod) cur.iptvVod else IptvVodUiState(),
-            )
-            val nextSection = if (updated.activeSection == NavSection.VOD_LIBRARY && !updated.showOnDemandTab) {
-                if (updated.enabledModules.iptvLive) NavSection.TV_GUIDE else NavSection.HOME
-            } else {
-                updated.activeSection
-            }
-            updated.copy(activeSection = nextSection)
         }
     }
 

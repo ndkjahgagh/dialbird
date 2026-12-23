@@ -368,22 +368,6 @@ class IptvVodRepository(
         return detail
     }
 
-    fun resolvePlayback(
-        source: PlaylistSourceEntity,
-        secrets: SourceSecrets,
-        item: VodCatalogItem,
-        episode: VodEpisodeItem? = null,
-        globalDefaultUserAgent: String,
-        useBackupDns: Boolean = false,
-    ): ResolvedPlaybackRequest = resolvePlaybackAtDnsIndex(
-        source = source,
-        secrets = secrets,
-        item = item,
-        episode = episode,
-        globalDefaultUserAgent = globalDefaultUserAgent,
-        backupDnsIndex = if (useBackupDns) 1 else 0,
-    )
-
     fun resolvePlaybackAtDnsIndex(
         source: PlaylistSourceEntity,
         secrets: SourceSecrets,

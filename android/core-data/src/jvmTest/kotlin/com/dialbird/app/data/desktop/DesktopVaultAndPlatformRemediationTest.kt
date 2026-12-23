@@ -5,7 +5,7 @@ import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.PlatformTlsKeyStoreRegistry
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.loadOrCreateTlsIdentity
-import com.dialbird.app.data.ingest.BoundedInputStream
+import com.dialbird.app.data.ingest.BoundedBufferedSource
 import com.dialbird.app.data.ingest.CredentialTransportException
 import com.dialbird.app.data.ingest.DispatcharrConfig
 import com.dialbird.app.data.ingest.DispatcharrUrls
@@ -16,7 +16,8 @@ import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsTlsKeyStore
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
-import java.io.ByteArrayInputStream
+import okio.Buffer
+import okio.buffer
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -34,7 +35,7 @@ import kotlin.test.assertTrue
 
 /**
  * Remediation regressions covering P0-12, P1-49, P1-51, P1-53, P2-19, P2-36, and P2-38
- * across IptvHttpClient, BoundedInputStream, DesktopCredentialStore, DesktopPlatformPaths,
+ * across IptvHttpClient, BoundedBufferedSource, DesktopCredentialStore, DesktopPlatformPaths,
  * WindowsPlatformPaths, PairingTls, FileLocalDocumentOpener, and DispatcharrUrlsCompat.
  */
 class DesktopVaultAndPlatformRemediationTest {
@@ -89,9 +90,9 @@ class DesktopVaultAndPlatformRemediationTest {
     }
 
     @Test
-    fun boundedInputStreamEnforcesMaxBytesDuringSkip() {
-        val bounded = BoundedInputStream(ByteArrayInputStream(ByteArray(1024)), maxBytes = 100L)
-        assertEquals(60L, bounded.skip(60L))
+    fun boundedBufferedSourceEnforcesMaxBytesDuringSkip() {
+        val bounded = BoundedBufferedSource(Buffer().write(ByteArray(1024)), maxBytes = 100L).buffer()
+        bounded.skip(60L)
         assertFailsWith<IOException> {
             bounded.skip(100L)
         }

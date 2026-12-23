@@ -842,18 +842,6 @@ final class AppModel {
         store.refreshGuideHealth()
     }
 
-    func channelGroupingChoice(primary: ChannelEntity, peer: ChannelEntity) -> AppleChannelGroupingChoice? {
-        let grouping = uiState.channelGrouping
-        let eligible = ChannelGrouping.Companion.shared.eligibleSources(sources: uiState.sources)
-        guard grouping.choice(primary: primary, peer: peer, sources: eligible) != nil else {
-            return nil
-        }
-        if !primary.canonicalKey.isEmpty && primary.canonicalKey == peer.canonicalKey {
-            return .split(primaryId: primary.channelId, peerId: peer.channelId)
-        }
-        return .merge(primaryId: primary.channelId, peerId: peer.channelId)
-    }
-
     func applyChannelGroupingChoice(_ choice: AppleChannelGroupingChoice) {
         switch choice {
         case let .merge(primaryId, peerId):

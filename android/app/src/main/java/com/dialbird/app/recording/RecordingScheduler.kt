@@ -711,40 +711,6 @@ object RecordingScheduler {
         }
     }
 
-    suspend fun trimScheduledWindow(
-        context: Context,
-        id: String,
-        newStartMs: Long,
-        newEndMs: Long,
-        newPrePad: Int,
-        newPostPad: Int,
-    ): Boolean = withContext(Dispatchers.IO) {
-        if (newEndMs <= newStartMs) return@withContext false
-        val dao = DialbirdDatabase.getInstance(context).recordingDao()
-        val updated = dao.updateScheduledWindow(
-            id = id,
-            startMs = newStartMs,
-            endMs = newEndMs,
-            prePad = DvrPaddingPolicy.clampPre(newPrePad),
-            postPad = DvrPaddingPolicy.clampPost(newPostPad),
-        )
-        if (updated != 1) return@withContext false
-        val rec = dao.find(id) ?: return@withContext false
-        if (rec.status == Recording.SCHEDULED) {
-            if (!isDvrModuleEnabled(context)) {
-                cancelAlarmForRecording(context, rec.id)
-                return@withContext true
-            }
-            val now = System.currentTimeMillis()
-            if (rec.startMs > now) {
-                if (hasExactAccess(context)) rearm(context, rec)
-            } else if (rec.endMs > now) {
-                startDue(context, rec.id)
-            }
-        }
-        true
-    }
-
     suspend fun remove(
         context: Context,
         item: Recording,

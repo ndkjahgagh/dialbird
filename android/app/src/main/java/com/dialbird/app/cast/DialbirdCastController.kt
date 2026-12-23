@@ -12,7 +12,6 @@ import androidx.mediarouter.app.MediaRouteChooserDialogFragment
 import androidx.mediarouter.app.MediaRouteControllerDialog
 import androidx.mediarouter.app.MediaRouteControllerDialogFragment
 import androidx.mediarouter.media.MediaRouteSelector
-import androidx.mediarouter.media.MediaRouter
 import com.dialbird.app.ui.PlayQualityPolicies
 import com.google.android.gms.cast.Cast
 import com.google.android.gms.cast.CastMediaControlIntent
@@ -38,7 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Manages the Google Cast SDK lifecycle strictly on handheld phones/tablets with working GMS.
- * Never initializes [CastContext] or [MediaRouter] on Android TV / Google TV / Fire TV devices.
+ * Never initializes [CastContext] or `MediaRouter` on Android TV / Google TV / Fire TV devices.
  */
 class DialbirdCastController(
     private val appContext: Context,
@@ -63,7 +62,6 @@ class DialbirdCastController(
     @Volatile private var lastInitFailureElapsedMs: Long = Long.MIN_VALUE
     @Volatile private var released = false
     private var castContext: CastContext? = null
-    private var mediaRouter: MediaRouter? = null
     private var routeSelector: MediaRouteSelector? = null
     private var activeSession: CastSession? = null
     private var observedClient: RemoteMediaClient? = null
@@ -375,12 +373,6 @@ class DialbirdCastController(
         }
     }
 
-    private val routerCallback = object : MediaRouter.Callback() {
-        override fun onRouteAdded(router: MediaRouter, route: MediaRouter.RouteInfo) = refreshRoutes()
-        override fun onRouteRemoved(router: MediaRouter, route: MediaRouter.RouteInfo) = refreshRoutes()
-        override fun onRouteChanged(router: MediaRouter, route: MediaRouter.RouteInfo) = refreshRoutes()
-    }
-
     private val pendingOnInitialized = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
 
     /**
@@ -389,7 +381,7 @@ class DialbirdCastController(
      */
     fun checkSupportWithoutInit(isTvDevice: Boolean): Boolean {
         if (released || isTvDevice) {
-            _state.update { it.copy(isSupported = false, hasRoutes = false) }
+            _state.update { it.copy(isSupported = false) }
             return false
         }
         val hasGms = runCatching {
@@ -448,12 +440,8 @@ class DialbirdCastController(
                         )
                         .build()
                     routeSelector = selector
-                    val router = MediaRouter.getInstance(appContext)
-                    mediaRouter = router
-                    router.addCallback(selector, routerCallback)
                     ctx.sessionManager.addSessionManagerListener(sessionManagerListener, CastSession::class.java)
                     _state.update { it.copy(isSupported = true) }
-                    refreshRoutes()
                     val connectedSession = ctx.sessionManager.currentCastSession?.takeIf { it.isConnected }
                     if (connectedSession != null) {
                         attachSession(connectedSession, isResume = true)
@@ -468,13 +456,13 @@ class DialbirdCastController(
                     lastInitFailureElapsedMs = monotonicElapsedMs()
                     initInFlight.set(false)
                     pendingOnInitialized.clear()
-                    _state.update { it.copy(isSupported = false, hasRoutes = false) }
+                    _state.update { it.copy(isSupported = false) }
                 }
         }.onFailure {
             lastInitFailureElapsedMs = monotonicElapsedMs()
             initInFlight.set(false)
             pendingOnInitialized.clear()
-            _state.update { it.copy(isSupported = false, hasRoutes = false) }
+            _state.update { it.copy(isSupported = false) }
         }
     }
 
@@ -488,18 +476,6 @@ class DialbirdCastController(
         val client = observedClient ?: return false
         val playerState = client.mediaStatus?.playerState ?: MediaStatus.PLAYER_STATE_IDLE
         return client.hasMediaSession() && playerState != MediaStatus.PLAYER_STATE_IDLE
-    }
-
-    private fun refreshRoutes() {
-        val router = mediaRouter ?: return
-        val selector = routeSelector ?: return
-        val available = runCatching {
-            router.isRouteAvailable(
-                selector,
-                MediaRouter.AVAILABILITY_FLAG_IGNORE_DEFAULT_ROUTE,
-            )
-        }.getOrDefault(false)
-        _state.update { it.copy(hasRoutes = available) }
     }
 
     private fun attachSession(session: CastSession, isResume: Boolean) {
@@ -863,10 +839,6 @@ class DialbirdCastController(
                 ctx.sessionManager.removeSessionManagerListener(sessionManagerListener, CastSession::class.java)
             }
         }
-        mediaRouter?.let { router ->
-            runCatching { router.removeCallback(routerCallback) }
-        }
-        mediaRouter = null
         castContext = null
         routeSelector = null
     }

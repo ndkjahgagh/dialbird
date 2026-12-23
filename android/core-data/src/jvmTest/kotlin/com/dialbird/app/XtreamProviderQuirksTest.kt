@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.XtreamClient
+import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.vod.VodKind
 import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
@@ -88,15 +89,16 @@ class XtreamProviderQuirksTest {
             xtreamUsername = "sample",
             xtreamPassword = "fake",
         )
-        val result = client.fetchXtreamSourceAsync(
+        val candidates = mutableListOf<MappedChannelCandidate>()
+        client.fetchXtreamSourceStreamingAtDnsIndexAsync(
             sourceId = "src_test",
             secrets = secrets,
             userAgent = "Dialbird/3.5.8",
             includeSportsReplayVod = false,
-        )
+        ) { candidates.add(it) }
         assertEquals(2, liveCalls.get())
-        assertEquals(2, result.liveCandidates.size)
-        assertTrue(result.liveCandidates.any { it.title == "Live TV HD" && it.streamRef == "xtream:live:202.ts" })
+        assertEquals(2, candidates.size)
+        assertTrue(candidates.any { it.title == "Live TV HD" && it.streamRef == "xtream:live:202.ts" })
     }
 
     @Test

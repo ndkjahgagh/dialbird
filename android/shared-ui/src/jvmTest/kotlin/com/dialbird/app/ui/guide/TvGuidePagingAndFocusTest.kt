@@ -798,8 +798,8 @@ class TvGuidePagingAndFocusTest {
         // Unrelated updates (loading spinners, latency probes, source sync timestamps) MUST NOT drop clicks.
         val benignUpdate = snapshot.copy(
             sources = listOf(source.copy(lastSyncEpochSec = 999_999L, lastSyncError = "transient")),
-            plex = snapshot.plex.copy(isLoadingHome = true, isRacingEndpoint = true, activeRouteLatencyMs = 42L),
-            jellyfin = snapshot.jellyfin.copy(isLoadingItems = true, browseTotalCount = 120),
+            plex = snapshot.plex.copy(isLoadingHome = true, activeRouteLatencyMs = 42L),
+            jellyfin = snapshot.jellyfin.copy(isLoadingItems = true, browseNextStartIndex = 120),
             iptvVod = snapshot.iptvVod.copy(isLoadingItems = true, currentPage = 2),
         )
         assertTrue(canOpenGuideLibraryHit(snapshot, benignUpdate, plexHit))
@@ -915,13 +915,17 @@ class TvGuidePagingAndFocusTest {
         )
 
         // Projection deduplicates duplicate channelIds, filters unhealthy feeds, and merges catch-up programs.
-        val projection = computeGuideChannelProjection(
+        val base = computeGuideBaseChannelProjection(
             allChannels = listOf(chCatchup, chCatchup, chLiveOnly, chOffline),
             selectedBucket = null,
             unhealthyChannelIds = setOf("ch-3"),
             showUnhealthyFeeds = false,
             favoriteChannelIds = setOf("ch-1", "ch-3"),
             showFavoritesOnly = false,
+        )
+        assertEquals(listOf("ch-1", "ch-2"), base.displayedChannels.map { it.channelId })
+        val projection = applyGuideReplayFilter(
+            base = base,
             showReplaysOnly = true,
             epgByChannelId = mapOf("ch-1" to listOf(epgRecent)),
             replayWindowProgramsByChannelId = mapOf("ch-1" to listOf(olderReplay)),

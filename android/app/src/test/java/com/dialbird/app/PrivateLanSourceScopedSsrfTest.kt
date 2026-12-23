@@ -3,6 +3,7 @@ package com.dialbird.app
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.LanArtworkOriginPolicy
+import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -40,7 +41,7 @@ class PrivateLanSourceScopedSsrfTest {
         val lanTag = captured.get()!!.tag(IptvHttpClient.OriginZonePolicy::class.java)
         assertEquals(true, lanTag?.allowPrivateLan)
 
-        assertEquals("ok", http.fetchText("https://site.api.espn.example/scoreboard"))
+        assertEquals("ok", runBlocking { http.fetchTextAsync("https://site.api.espn.example/scoreboard") })
         assertEquals(false, captured.get()!!.tag(IptvHttpClient.OriginZonePolicy::class.java)?.allowPrivateLan)
     }
 

@@ -326,8 +326,9 @@ class AppRuntimeComponentsRemediationTest {
         val cacheRoot = tempFolder.newFolder("coil-cache")
         val legacyV1Dir = File(cacheRoot, "jellyfin_image_cache").apply { mkdirs() }
         val legacyV2Dir = File(cacheRoot, "jellyfin_image_cache_v2").apply { mkdirs() }
-        val oldGenDir = AndroidArtworkLoaders.nextJellyfinCacheDir(cacheRoot).apply { mkdirs() }
-        val activeGenDir = AndroidArtworkLoaders.nextJellyfinCacheDir(cacheRoot).apply { mkdirs() }
+        // Older releases left per-launch "v3_g" directories behind; they must still be purged.
+        val oldGenDir = File(cacheRoot, "jellyfin_image_cache_v3_g1_100").apply { mkdirs() }
+        val activeGenDir = File(cacheRoot, "jellyfin_image_cache_v3_g2_200").apply { mkdirs() }
         val unrelatedDir = File(cacheRoot, "coil_default_cache").apply { mkdirs() }
 
         val retired = AndroidArtworkLoaders.collectRetiredJellyfinCacheDirs(
@@ -345,9 +346,8 @@ class AppRuntimeComponentsRemediationTest {
     @Test
     fun storageUseCountsEveryArtworkCacheDirectoryAndNothingElse() {
         val cacheRoot = tempFolder.newFolder("artwork-names")
-        val generation = AndroidArtworkLoaders.nextJellyfinCacheDir(cacheRoot)
         val stable = AndroidArtworkLoaders.stableJellyfinCacheDir(cacheRoot, "https://jellyfin.example.invalid".toHttpUrl(), "user")
-        for (name in listOf("image_cache", "jellyfin_image_cache_v2", generation.name, stable.name)) {
+        for (name in listOf("image_cache", "jellyfin_image_cache_v2", "jellyfin_image_cache_v3_g1_100", stable.name)) {
             assertTrue(name, AndroidArtworkLoaders.isArtworkCacheDirName(name))
         }
         for (name in listOf("media3_vod_cache", "dialbird_timeshift", "startup_catalog.json")) {

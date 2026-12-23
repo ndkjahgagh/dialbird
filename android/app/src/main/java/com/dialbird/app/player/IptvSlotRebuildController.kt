@@ -640,7 +640,6 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
             if (slots[slotIndex] !== managed) return
             val nativeCues = cueGroup.cues
             if (slotIndex == 0) {
-                _slot0NativeCues.value = nativeCues
                 NativeSubtitleCueBridge.updateSlot0Cues(
                     pool = this@ext_attachSlotListeners,
                     cues = nativeCues,

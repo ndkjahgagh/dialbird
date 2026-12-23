@@ -66,7 +66,35 @@ final class AppleSmbAndDvrTests: XCTestCase {
         XCTAssertNil(ApplePlexSmbPathHelper.extractPlexDirectIpv4(fromHost: "999-1-1-1.abc.plex.direct"))
         XCTAssertNil(ApplePlexSmbPathHelper.extractPlexDirectIpv4(fromHost: "192-168-0-10.example.com"))
 
-        var plexCfg = ApplePlexSecretStore.emptyConfig()
+        var plexCfg = PlexConfig(
+            enabled: false,
+            accountToken: "",
+            clientIdentifier: "",
+            username: "",
+            email: "",
+            serverName: "",
+            serverMachineId: "",
+            serverAccessToken: "",
+            ownerUserUuid: "",
+            activeHomeUserUuid: "",
+            activeHomeUserTitle: "",
+            homeUserTokens: [:],
+            lanBaseUrls: [],
+            tailscaleBaseUrls: [],
+            wanBaseUrls: [],
+            preferredPlaybackMode: .auto,
+            remoteMaxBitrateKbps: 20_000,
+            transcodeMaxBitrateKbps: 12_000,
+            allowSmbDirectPath: true,
+            smbHostOverride: "",
+            smbUsername: "",
+            smbPassword: "",
+            smbDomain: "",
+            smbAllowUnencryptedSmb2Fallback: false,
+            smbPathMappings: [],
+            homeSessionLocked: false,
+            verifiedSingleUnprotectedOwnerUuid: ""
+        )
         XCTAssertEqual(
             ApplePlexSmbPathHelper.resolveLanHost(
                 plexConfig: plexCfg,
@@ -112,77 +140,6 @@ final class AppleSmbAndDvrTests: XCTestCase {
         XCTAssertEqual(
             ApplePlexSmbPathHelper.resolveLanHost(plexConfig: plexCfg, activeBaseUrl: "https://198.51.100.20:32400"),
             "10.0.0.15"
-        )
-    }
-
-    func testAppleDvrBridgeComputeCompanionTrimmedWindow() throws {
-        let postTrim = ScheduledWindowTrim(
-            recordingId: "rec-prev",
-            startMs: 1_000_000,
-            endMs: 4_000_000,
-            prePaddingMinutes: 2,
-            postPaddingMinutes: 0,
-            trimStart: false,
-            trimEnd: true
-        )
-        let postResult = AppleDvrBridge.computeCompanionTrimmedWindow(
-            existingStartMs: 1_000_000,
-            existingEndMs: 4_900_000,
-            existingStatus: Recording.Companion.shared.SCHEDULED,
-            trim: postTrim
-        )
-        XCTAssertEqual(postResult?.startMs, 1_000_000)
-        XCTAssertEqual(postResult?.endMs, 4_000_000)
-        XCTAssertEqual(postResult?.prePaddingMinutes, 2)
-        XCTAssertEqual(postResult?.postPaddingMinutes, 0)
-
-        let preTrim = ScheduledWindowTrim(
-            recordingId: "rec-next",
-            startMs: 5_000_000,
-            endMs: 8_000_000,
-            prePaddingMinutes: 0,
-            postPaddingMinutes: 5,
-            trimStart: true,
-            trimEnd: false
-        )
-        let preResult = AppleDvrBridge.computeCompanionTrimmedWindow(
-            existingStartMs: 4_700_000,
-            existingEndMs: 8_000_000,
-            existingStatus: Recording.Companion.shared.SCHEDULED,
-            trim: preTrim
-        )
-        XCTAssertEqual(preResult?.startMs, 5_000_000)
-        XCTAssertEqual(preResult?.endMs, 8_000_000)
-        XCTAssertEqual(preResult?.prePaddingMinutes, 0)
-        XCTAssertEqual(preResult?.postPaddingMinutes, 5)
-
-        // Active recordings must never be trimmed or cancelled.
-        XCTAssertNil(
-            AppleDvrBridge.computeCompanionTrimmedWindow(
-                existingStartMs: 1_000_000,
-                existingEndMs: 4_900_000,
-                existingStatus: Recording.Companion.shared.ACTIVE,
-                trim: postTrim
-            )
-        )
-
-        // Degenerate zero-length or unchanged trim windows must be ignored rather than deleting.
-        let degenerateTrim = ScheduledWindowTrim(
-            recordingId: "rec-prev",
-            startMs: 1_000_000,
-            endMs: 1_000_000,
-            prePaddingMinutes: 0,
-            postPaddingMinutes: 0,
-            trimStart: false,
-            trimEnd: true
-        )
-        XCTAssertNil(
-            AppleDvrBridge.computeCompanionTrimmedWindow(
-                existingStartMs: 1_000_000,
-                existingEndMs: 4_900_000,
-                existingStatus: Recording.Companion.shared.SCHEDULED,
-                trim: degenerateTrim
-            )
         )
     }
 

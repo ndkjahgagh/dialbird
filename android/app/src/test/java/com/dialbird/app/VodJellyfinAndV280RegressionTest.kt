@@ -13,7 +13,6 @@ import com.dialbird.app.data.config.RemoteKeyBindings
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.UrlRedactionContext
-import com.dialbird.app.data.ingest.AndroidArtworkLoaders
 import com.dialbird.app.data.ingest.M3uStreamParser
 import com.dialbird.app.data.ingest.XtreamClient
 import com.dialbird.app.jellyfin.JellyfinClient
@@ -23,6 +22,7 @@ import com.dialbird.app.testing.DialbirdGlobalStateRule
 import com.dialbird.app.vod.VodKind
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -31,7 +31,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
-import java.io.ByteArrayInputStream
 
 class VodJellyfinAndV280RegressionTest {
 
@@ -46,7 +45,6 @@ class VodJellyfinAndV280RegressionTest {
         assertFalse(ui.showOnDemandTab)
         assertTrue(ui.multiViewSmartScaling)
         assertFalse(JellyfinConfig().isConfigured)
-        assertFalse(AndroidArtworkLoaders.hasJellyfinImageLoader())
     }
 
     @Test
@@ -85,7 +83,7 @@ class VodJellyfinAndV280RegressionTest {
             ]
         """.trimIndent()
         val vodRes = XtreamClient.parseVodStreams(
-            stream = ByteArrayInputStream(vodJson.toByteArray()),
+            source = Buffer().write(vodJson.toByteArray()),
             sourceId = "src1",
             categoryId = "10",
             categoryName = "Sci-Fi",
@@ -104,7 +102,7 @@ class VodJellyfinAndV280RegressionTest {
             ]
         """.trimIndent()
         val seriesRes = XtreamClient.parseSeriesList(
-            stream = ByteArrayInputStream(seriesJson.toByteArray()),
+            source = Buffer().write(seriesJson.toByteArray()),
             sourceId = "src1",
             categoryId = "20",
             categoryName = "Drama",
@@ -125,7 +123,7 @@ class VodJellyfinAndV280RegressionTest {
               }
             }
         """.trimIndent()
-        val detail = XtreamClient.parseSeriesInfo(ByteArrayInputStream(seriesInfoJson.toByteArray()), seriesRes.items[0])
+        val detail = XtreamClient.parseSeriesInfo(Buffer().write(seriesInfoJson.toByteArray()), seriesRes.items[0])
         assertEquals("Rebellion begins.", detail.plot)
         assertEquals(2, detail.seasons[1]?.size)
         assertEquals("xtream:series:8001.mp4", detail.seasons[1]?.get(0)?.streamRef)
@@ -149,12 +147,12 @@ class VodJellyfinAndV280RegressionTest {
         val ctx = UrlRedactionContext(sourceId = "m3u1", xtreamUsername = "u", xtreamPassword = "p")
 
         // Live sync parser still returns ONLY the live channel
-        val liveOnly = M3uStreamParser.parse(ByteArrayInputStream(m3u.toByteArray()), ctx, includeSportsReplayVod = false)
+        val liveOnly = M3uStreamParser.parse(Buffer().write(m3u.toByteArray()), ctx, includeSportsReplayVod = false)
         assertEquals(1, liveOnly.candidates.size)
         assertEquals("CNN HD", liveOnly.candidates[0].title)
 
         // On-demand VOD parser captures the movie and collapses both episodes under 1 Series
-        val vodCatalog = M3uStreamParser.parseVodOnDemand(ByteArrayInputStream(m3u.toByteArray()), ctx)
+        val vodCatalog = M3uStreamParser.parseVodOnDemand(Buffer().write(m3u.toByteArray()), ctx)
         assertEquals(3, vodCatalog.totalItemCount)
         assertEquals(1, vodCatalog.movieCategories.size)
         assertEquals(1, vodCatalog.moviesByCategory["Action Movies"]?.size)

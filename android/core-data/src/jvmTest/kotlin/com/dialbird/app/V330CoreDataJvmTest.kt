@@ -356,9 +356,10 @@ class V330CoreDataJvmTest {
             db.favoriteDao().upsert(FavoriteChannelEntity(channelId = "ch-sync-1", addedEpochSec = 10L, sortOrder = 0))
             db.channelPrefDao().upsert(ChannelPrefEntity(channelId = "ch-sync-1", preferredEngine = "COMPATIBILITY", audioGainPercent = 150))
 
+            assertTrue(webDavStore.isEmpty())
             val res1 = repo.syncNow(deviceId = "dev-a")
             assertTrue(res1 is UserSyncResult.Success)
-            assertFalse(res1.hadRemoteSnapshot)
+            assertEquals("dev-a", res1.mergedPayload.deviceId)
 
             val storedEnvelope = webDavStore["https://dav.example.com/dialbird/${UserSyncRepository.DEFAULT_WEBDAV_SYNC_FILE}"]
             assertNotNull(storedEnvelope)
@@ -377,7 +378,7 @@ class V330CoreDataJvmTest {
                 )
                 val res2 = repo2.syncNow(deviceId = "dev-b")
                 assertTrue(res2 is UserSyncResult.Success)
-                assertTrue(res2.hadRemoteSnapshot)
+                assertEquals(listOf("ch-sync-1"), res2.mergedPayload.favorites.map { it.channelId })
                 assertEquals(listOf("ch-sync-1"), db2.favoriteDao().getAllIds())
                 val cp2 = db2.channelPrefDao().getById("ch-sync-1")
                 assertEquals("COMPATIBILITY", cp2?.preferredEngine)

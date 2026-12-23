@@ -1045,7 +1045,7 @@ class V343ProfileSecurityTest {
                         items = listOf(VodCatalogItem("m1", "src1", VodKind.MOVIE, "Action Film", "c1", "Action")),
                     ),
                     upcomingFollowedMatches = listOf(
-                        FollowedProgrammeMatch("r1", "Show", "ch1", "Ch 1", "Show Ep 1", 100L, 200L),
+                        FollowedProgrammeMatch("r1", "ch1", "Ch 1", "Show Ep 1", 100L, 200L),
                     ),
                     activeReminderBanner = ReminderBannerState(
                         reminder = ReminderEntity(
@@ -1089,13 +1089,18 @@ class V343ProfileSecurityTest {
                 putString("vod_watchlist_${kid.id}", "legacy")
                 putString("followed_programmes_${kid.id}", "legacy")
             }
-            UxPreferencesStore.upsertVodWatchlistItem(
+            UxPreferencesStore.toggleVodWatchlistItem(
                 prefs,
+                kid.id,
                 VodWatchlistItem(profileId = kid.id, itemKey = "movie:1", itemKind = "MOVIE", itemId = "1", title = "Kid Movie"),
+                effectiveKey = "movie:1",
             )
-            UxPreferencesStore.upsertFollowedProgramme(
+            UxPreferencesStore.toggleFollowedProgramme(
                 prefs,
-                FollowedProgrammeRule(id = "fp-kid", profileId = kid.id, titleQuery = "Cartoon"),
+                kid.id,
+                titleQuery = "Cartoon",
+                channelId = null,
+                createRule = { FollowedProgrammeRule(id = "fp-kid", profileId = kid.id, titleQuery = "Cartoon") },
             )
             assertTrue(controller.deleteProfile(kid.id))
             assertNull(prefs.getString(ProfileController.lastChannelPrefKey(kid.id), null))

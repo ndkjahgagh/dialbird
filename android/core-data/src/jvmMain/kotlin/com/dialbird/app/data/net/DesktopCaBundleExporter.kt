@@ -159,36 +159,6 @@ object DesktopCaBundleExporter {
     private val defaultLinuxCaCertsProvider: () -> List<X509Certificate> = ::loadDefaultLinuxCaCerts
 
     /**
-     * Loads and validates OS-managed CA root certificates for [os] (excluding non-CA leaf certs,
-     * expired/not-yet-valid certs, and macOS explicitly denied/untrusted Keychain entries).
-     * Shared by [exportCaBundlePem] and [ProxyTrustStore] so OkHttp trusts validated OS CAs on
-     * Linux and macOS as well as Windows.
-     */
-    internal fun loadValidatedOsCertificates(
-        os: DesktopOs = detectDesktopOs(),
-    ): List<X509Certificate> = loadValidatedOsCertificatesWithProviders(
-        os = os,
-        windowsRootCertsProvider = ::loadWindowsRootCerts,
-        macKeychainCertsProvider = defaultMacKeychainCertsProvider,
-        linuxCaCertsProvider = defaultLinuxCaCertsProvider,
-    )
-
-    internal fun loadValidatedOsCertificatesWithProviders(
-        os: DesktopOs,
-        windowsRootCertsProvider: () -> List<X509Certificate>,
-        macKeychainCertsProvider: () -> List<X509Certificate>,
-        linuxCaCertsProvider: () -> List<X509Certificate>,
-        now: Date = Date(),
-    ): List<X509Certificate> {
-        val raw = when (os) {
-            DesktopOs.WINDOWS -> windowsRootCertsProvider()
-            DesktopOs.MACOS -> macKeychainCertsProvider()
-            DesktopOs.LINUX -> linuxCaCertsProvider()
-        }
-        return filterAndDeduplicateCaCertificates(raw, now = now)
-    }
-
-    /**
      * Loads and merges JVM trust-store roots with OS-managed CA certificates for [os], strictly
      * enforcing X.509 CA constraints (`basicConstraints >= 0`), validity dates (`checkValidity`),
      * and macOS Keychain Deny / Never Trust exclusions across BOTH JVM `cacerts` and OS roots.

@@ -19,9 +19,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import okio.IOException
 
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-expect open class HdHomeRunClientBase()
-
 internal expect suspend fun platformDiscoverHdHomeRunIps(
     queryPacket: ByteArray,
     port: Int,
@@ -35,7 +32,7 @@ internal expect suspend fun platformDiscoverHdHomeRunIps(
 class HdHomeRunClient internal constructor(
     private val httpClient: IptvHttpClient,
     private val customJsonGet: (suspend (url: String, userAgent: String) -> String)?,
-) : HdHomeRunClientBase() {
+) {
     constructor(httpClient: IptvHttpClient = IptvHttpClient()) : this(httpClient, null)
 
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }

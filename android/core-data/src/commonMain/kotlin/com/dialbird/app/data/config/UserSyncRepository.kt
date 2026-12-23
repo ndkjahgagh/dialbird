@@ -332,17 +332,6 @@ class UserSyncRepository(
         }
     }
 
-    fun recordGroupPrefDeleted(groupKey: String, timestampMs: Long = nowMs()) {
-        updateTombstones { cur ->
-            val known = maxOf(cur.groupPrefUpdatedAt[groupKey] ?: 0L, cur.groupPrefTombstones[groupKey] ?: 0L)
-            val ts = maxOf(timestampMs.coerceAtLeast(1L), known + 1L)
-            cur.copy(
-                groupPrefTombstones = cur.groupPrefTombstones + (groupKey to ts),
-                groupPrefUpdatedAt = cur.groupPrefUpdatedAt - groupKey,
-            )
-        }
-    }
-
     fun recordGroupPrefsUpdated(groupKeys: Collection<String>, timestampMs: Long = nowMs()) {
         if (groupKeys.isEmpty()) return
         val baseTs = timestampMs.coerceAtLeast(1L)
@@ -1334,7 +1323,7 @@ class UserSyncRepository(
                         // from seeing this result. An older prompt can never approve the new file.
                         val id = ++reviewSequence
                         pendingReview = ProfileReview(id, digest, local, merged.profiles.toList())
-                        return UserSyncResult.ParentalConfirmationRequired(changes, merged, envelope != null, timestamp, id)
+                        return UserSyncResult.ParentalConfirmationRequired(changes, merged, timestamp, id)
                     }
                     val approvalStillValid: (Map<String, UserProfileEntity>) -> Boolean = { current ->
                         approvedReview?.local == current && isApprovalCurrent()
@@ -1360,7 +1349,6 @@ class UserSyncRepository(
                         var lockedFailure: Throwable? = null
                         var mergedResult: UserSyncPayload? = null
                         var pendingConfirmation: UserSyncResult.ParentalConfirmationRequired? = null
-                        var hadRemote = false
                         // M03: serialize cross-device SMB user sync read-merge-write under an exclusive NAS lock.
                         val lockedOk = SmbRecordingStorage.withProcessShareLock(
                             lockKey = shareLockKey,
@@ -1383,7 +1371,6 @@ class UserSyncRepository(
                                             keySession = sessionDec
                                             syncPayloadJson.decodeFromString<UserSyncPayload>(sessionDec.plaintextJson)
                                         }
-                                        hadRemote = remotePayload != null
                                         val merged = if (remotePayload != null) {
                                             mergeSyncPayloads(localPayload, remotePayload).copy(
                                                 exportedAtEpochMs = timestamp,
@@ -1437,7 +1424,6 @@ class UserSyncRepository(
                         }
                         return@withLock UserSyncResult.Success(
                             mergedPayload = finalMerged,
-                            hadRemoteSnapshot = hadRemote,
                             syncedAtEpochMs = timestamp,
                         )
                     }
@@ -1513,7 +1499,6 @@ class UserSyncRepository(
                     }
                     return@withLock UserSyncResult.Success(
                         mergedPayload = merged,
-                        hadRemoteSnapshot = remotePayload != null,
                         syncedAtEpochMs = timestamp,
                     )
                 }

@@ -746,7 +746,7 @@ class V340CodexAuditCoreDataTest {
         val primaryCh = ChannelEntity(channelId = "c1", sourceId = "xt1", streamRef = "xtream:live:10.ts", title = "Ch")
         val peerCh = ChannelEntity(channelId = "c2", sourceId = "xt2", streamRef = "xtream:live:20.ts", title = "Ch Peer")
 
-        val specs = LiveCapture.buildOrderedDvrFailoverSpecs(
+        val specs = LiveCapture.buildOrderedDvrFailoverSpecsWithSource(
             primaryChannel = primaryCh,
             primarySource = primarySrc,
             primarySecrets = secretsMap.getValue("xt1"),
@@ -754,7 +754,7 @@ class V340CodexAuditCoreDataTest {
             peers = listOf(peerCh to peerSrc),
             secretsForSource = { secretsMap.getValue(it) },
             globalDefaultUserAgent = "Dialbird",
-        )
+        ).map { it.request }
         assertEquals(
             listOf("p2.example.com", "p3.example.com", "peer1.example.com", "peer2.example.com"),
             specs.map { okhttp3.HttpUrl.run { it.url.substringAfter("://").substringBefore("/") } },
@@ -1216,8 +1216,8 @@ class V340CodexAuditCoreDataTest {
                 }
             }
             assertFailsWith<IllegalStateException> {
-                CustomSeedImporter.applyJsonIfNeededSuspend(
-                    rawJson = seedJson,
+                CustomSeedImporter.applyPayloadSuspend(
+                    payload = requireNotNull(CustomSeedImporter.parseSeedJson(seedJson)),
                     prefs = prefs,
                     db = db,
                     secretStore = failingVaultStore,
@@ -1233,8 +1233,8 @@ class V340CodexAuditCoreDataTest {
                 override fun edit(commit: Boolean, block: PreferencesEditor.() -> Unit): Boolean = false
             }
             assertFailsWith<IllegalStateException> {
-                CustomSeedImporter.applyJsonIfNeededSuspend(
-                    rawJson = seedJson,
+                CustomSeedImporter.applyPayloadSuspend(
+                    payload = requireNotNull(CustomSeedImporter.parseSeedJson(seedJson)),
                     prefs = failingPrefs,
                     db = db,
                     secretStore = backingSecrets,

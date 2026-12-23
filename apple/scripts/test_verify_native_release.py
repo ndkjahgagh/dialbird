@@ -412,6 +412,22 @@ class AppleNativeReleaseTest(unittest.TestCase):
             verify_static(fixture)
         (fixture / "Dialbird/Sources/Sample.swift").write_text('let x = loc("nav_tv_guide")\n', encoding="utf-8")
 
+        # Reject catalog keys that neither Swift nor the shared Kotlin names; enum names count in any case.
+        catalog_path = fixture / "Dialbird/Resources/Localizable.xcstrings"
+        original_catalog = catalog_path.read_text(encoding="utf-8")
+        catalog = json.loads(original_catalog)
+        catalog["strings"]["sync_finished"] = catalog["strings"]["nav_tv_guide"]
+        catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+        verify_static(fixture)
+        shared_dir = fixture.parent / "android/core-vm/src/commonMain/kotlin"
+        shared_dir.mkdir(parents=True)
+        (shared_dir / "Keys.kt").write_text("enum class Keys { OTHER_KEY }\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "no Apple Swift or shared Kotlin source names.*sync_finished"):
+            verify_static(fixture)
+        (shared_dir / "Keys.kt").write_text("enum class Keys { SYNC_FINISHED }\n", encoding="utf-8")
+        verify_static(fixture)
+        catalog_path.write_text(original_catalog, encoding="utf-8")
+
         # Reject TopShelf Swift key absent from TopShelf.xcstrings
         (fixture / "DialbirdTopShelf/Sources/TopShelfSample.swift").write_text(
             'let y = Self.localized("nav_tv_guide")\n',

@@ -201,16 +201,13 @@ fun redactFeedbackText(raw: String, matchers: List<CompiledSecretMatcher>): Stri
 fun redactFeedbackText(raw: String): String =
     redactFeedbackText(raw, compileActiveSecretMatchers())
 
+/**
+ * UI-P1-18: Reject messages that are empty or collapse solely to "[redacted]" tokens after PII stripping.
+ */
 fun hasMeaningfulRedactedFeedback(clean: String): Boolean {
     val unredacted = clean.replace("[redacted]", "").filter { it.isLetterOrDigit() }
     return unredacted.length >= 5
 }
-
-/**
- * UI-P1-18: Reject messages that are empty or collapse solely to "[redacted]" tokens after PII stripping.
- */
-fun hasMeaningfulFeedback(raw: String): Boolean =
-    hasMeaningfulRedactedFeedback(redactFeedbackText(raw))
 
 internal data class FeedbackSubmissionSnapshot(
     val message: String,

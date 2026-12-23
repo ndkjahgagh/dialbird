@@ -1164,8 +1164,8 @@ class V340GoGreenCoreDataTest {
             """.trimIndent()
 
             var cacheClearedCount = 0
-            val applied = CustomSeedImporter.applyJsonIfNeeded(
-                rawJson = rawSeedJson,
+            val applied = CustomSeedImporter.applyPayloadSuspend(
+                payload = requireNotNull(CustomSeedImporter.parseSeedJson(rawSeedJson)),
                 prefs = prefs,
                 db = db,
                 secretStore = secretStore,
@@ -1199,8 +1199,8 @@ class V340GoGreenCoreDataTest {
                     ),
                 ),
             )
-            val reapplied = CustomSeedImporter.applyJsonIfNeeded(
-                rawJson = rawSeedJson,
+            val reapplied = CustomSeedImporter.applyPayloadSuspend(
+                payload = requireNotNull(CustomSeedImporter.parseSeedJson(rawSeedJson)),
                 prefs = prefs,
                 db = db,
                 secretStore = secretStore,

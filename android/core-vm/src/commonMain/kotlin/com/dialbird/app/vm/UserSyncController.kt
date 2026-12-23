@@ -236,22 +236,6 @@ class UserSyncController(
         }
     }
 
-    suspend fun clearUserSyncConfigAsync() {
-        if (ControllerAccessPolicy.isMutationBlocked(ui.value)) {
-            withContext(mainImmediate) {
-                toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
-            }
-            return
-        }
-        activeSyncJob?.cancel()
-        activeTestJob?.cancel()
-        testGen.incrementAndGet()
-        val myGen = configGen.incrementAndGet()
-        withContext(ioDispatcher) {
-            clearUserSyncConfigLocked(myGen)
-        }
-    }
-
     private suspend fun clearUserSyncConfigLocked(myGen: Long) {
         try {
             configMutex.withLock {

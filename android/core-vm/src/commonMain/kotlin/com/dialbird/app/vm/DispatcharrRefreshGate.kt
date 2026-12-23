@@ -18,8 +18,6 @@ internal class DispatcharrRefreshGate {
 
     fun isCurrent(token: Long) = synchronized(lock) { token == generation }
 
-    fun startOrQueue(silent: Boolean): Boolean = claim(silent) != null
-
     /** A manual refresh takes precedence over any silent requests in the same batch. */
     fun claim(silent: Boolean): Long? = synchronized(lock) {
         if (running) {

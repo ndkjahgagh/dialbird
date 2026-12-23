@@ -10,7 +10,6 @@ import com.dialbird.app.R
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.i18n.AppLocaleContext
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -114,14 +113,13 @@ object ExternalPlayerLauncher {
 
     /**
      * Coroutine-safe sender-side transport & DNS destination verification executed off the Main
-     * thread on [dispatcher] (defaulting to [Dispatchers.IO]). Pass `dnsPreValidated = true` into
+     * thread on [Dispatchers.IO]. Pass `dnsPreValidated = true` into
      * [launchExternalPlayer] once this returns `null`.
      */
     suspend fun validateDestinationAsync(
         request: ResolvedPlaybackRequest,
         dnsLookup: (String) -> Array<InetAddress> = InetAddress::getAllByName,
-        dispatcher: CoroutineDispatcher = Dispatchers.IO,
-    ): Result? = withContext(dispatcher) {
+    ): Result? = withContext(Dispatchers.IO) {
         validateDestination(request = request, dnsLookup = dnsLookup)
     }
 

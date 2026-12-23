@@ -36,7 +36,6 @@ import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.LivePlaybackSpeedControl
-import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.RenderersFactory
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.audio.AudioCapabilitiesReceiver
@@ -67,9 +66,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -137,15 +133,6 @@ class IptvPlayerPool(
     }
 
     internal class InMemoryPlaybackCookieJar : DialbirdMediaSourceFactory.DialbirdInMemoryPlaybackCookieJar()
-    internal class CaptionLeadOffsetTextRenderer(
-        delegate: Renderer,
-        captionOffsetUsRef: AtomicLong,
-        slotIndex: Int = 0,
-        streamGenProvider: () -> Long = { 0L },
-        warnLogger: (String, Throwable) -> Unit = { msg, err ->
-            runCatching { android.util.Log.w("IptvPlayerPool", msg, err) }
-        },
-    ) : DialbirdCaptionLeadOffsetTextRenderer(delegate, captionOffsetUsRef, slotIndex, streamGenProvider, warnLogger)
 
     class DynamicLivePlaybackSpeedControl private constructor(
         private val delegate: DialbirdMediaSourceFactory.DialbirdDynamicLivePlaybackSpeedControl,
@@ -168,17 +155,11 @@ class IptvPlayerPool(
             delegate.updateProgressiveTsFastCatchup(enabled)
     }
 
-    internal class AdaptiveChunkAbandonmentTracker(
-        elapsedRealtimeMs: () -> Long,
-    ) : DialbirdMediaSourceFactory.DialbirdAdaptiveChunkAbandonmentTracker(elapsedRealtimeMs)
-
     internal class FailFastLoadErrorHandlingPolicy(
         maxRetryCount: Int,
         retryDelayMs: Long,
         useJitteredBackoff: Boolean = false,
     ) : DialbirdMediaSourceFactory.DialbirdFailFastLoadErrorHandlingPolicy(maxRetryCount, retryDelayMs, useJitteredBackoff)
-
-    internal class StereoDownmixAudioProcessor : DialbirdStereoDownmixAudioProcessor()
 
     private val playbackCookieJar = InMemoryPlaybackCookieJar()
 
@@ -455,8 +436,6 @@ class IptvPlayerPool(
     internal val slots = ConcurrentHashMap<Int, ManagedSlot>()
     private val multiViewAvcBudget = MultiViewAvcBudget()
     internal var focusedAudioSlot = 0
-    internal val _slot0NativeCues = MutableStateFlow<List<Cue>>(emptyList())
-    val slot0NativeCues: StateFlow<List<Cue>> = _slot0NativeCues.asStateFlow()
     @Volatile
     var isBackgroundAudioOnly: Boolean = false
         set(value) {
@@ -619,7 +598,6 @@ class IptvPlayerPool(
         slot.bitrateEstimator.reset()
         releaseLoudnessEnhancer(slot)
         if (slot.slotIndex == 0) {
-            _slot0NativeCues.value = emptyList()
             NativeSubtitleCueBridge.clearIfOwner(this)
             if (slot.assHandler != null) {
                 boundAssOverlayController?.clear()
@@ -774,7 +752,6 @@ class IptvPlayerPool(
         }
         boundAssOverlayController?.bindAssHandler(null)
         boundAssOverlayController = null
-        _slot0NativeCues.value = emptyList()
         NativeSubtitleCueBridge.clearIfOwner(this)
         slotBitstreamForceFailed.clear()
         slotTunnelingFailed.clear()
@@ -913,14 +890,6 @@ class IptvPlayerPool(
         if (Looper.myLooper() == Looper.getMainLooper()) dispatch.run() else mainHandler.post(dispatch)
     }
 
-    fun setScrubbingModeEnabled(slotIndex: Int, enabled: Boolean) {
-        val slot = slots[slotIndex] ?: return
-        if (slot.released) return
-        runCatching {
-            slot.player.setScrubbingModeEnabled(enabled && !slot.isLiveStream)
-        }
-    }
-
     fun seekCoalesced(slotIndex: Int, positionMs: Long) {
         val slot = slots[slotIndex] ?: return
         if (slot.released) return
@@ -960,21 +929,6 @@ class IptvPlayerPool(
                 mainHandler.postDelayed(runSeek, plan.delayMs)
             }
         }
-    }
-
-    fun getAppliedLoudnessGainDb(slotIndex: Int): Float {
-        val slot = slots[slotIndex] ?: return 0f
-        val proc = slot.loudnessProcessor
-        if (proc != null && proc.isConfiguredAndReady()) {
-            return proc.measuredAppliedGainDb
-        }
-        val userGainDb = BroadcastLoudnessDsp.gainPercentToDb(slot.audioGainPercent)
-        val modeGainDb = if (broadcastLoudnessModeRef.get() != BroadcastLoudnessMode.OFF) {
-            BroadcastLoudnessDsp.linearToDb(BroadcastLoudnessDsp.paramsFor(broadcastLoudnessModeRef.get()).makeupLinear)
-        } else {
-            0f
-        }
-        return userGainDb + modeGainDb
     }
 
     fun getSlot(slotIndex: Int): ManagedSlot? = slots[slotIndex]

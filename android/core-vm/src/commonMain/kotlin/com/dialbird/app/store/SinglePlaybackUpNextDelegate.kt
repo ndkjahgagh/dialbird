@@ -263,7 +263,6 @@ internal class SinglePlaybackUpNextDelegate(
             tileHeightPx = 90,
             gridColumns = 1,
             gridRows = 1,
-            offsetInTileMs = 0,
             sessionOnly = true,
         )
     }

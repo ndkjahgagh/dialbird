@@ -159,56 +159,6 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         )
     }
 
-    static func computeCompanionTrimmedWindow(
-        existingStartMs: Int64,
-        existingEndMs: Int64,
-        existingPrePaddingMinutes: Int32,
-        existingPostPaddingMinutes: Int32,
-        existingStatus: String,
-        trim: ScheduledWindowTrim
-    ) -> (startMs: Int64, endMs: Int64, prePaddingMinutes: Int32, postPaddingMinutes: Int32)? {
-        guard existingStatus == Recording.Companion.shared.SCHEDULED else {
-            return nil
-        }
-        let effStart = trim.trimStart ? max(existingStartMs, trim.startMs) : existingStartMs
-        let effEnd = trim.trimEnd ? min(existingEndMs, trim.endMs) : existingEndMs
-        guard effEnd > effStart else {
-            return nil
-        }
-        let effPre = trim.trimStart
-            ? DvrPaddingPolicy.shared.clampPre(m: min(existingPrePaddingMinutes, trim.prePaddingMinutes))
-            : DvrPaddingPolicy.shared.clampPre(m: existingPrePaddingMinutes)
-        let effPost = trim.trimEnd
-            ? DvrPaddingPolicy.shared.clampPost(m: min(existingPostPaddingMinutes, trim.postPaddingMinutes))
-            : DvrPaddingPolicy.shared.clampPost(m: existingPostPaddingMinutes)
-        guard effStart != existingStartMs || effEnd != existingEndMs
-            || effPre != existingPrePaddingMinutes || effPost != existingPostPaddingMinutes else {
-            return nil
-        }
-        return (
-            startMs: effStart,
-            endMs: effEnd,
-            prePaddingMinutes: effPre,
-            postPaddingMinutes: effPost
-        )
-    }
-
-    static func computeCompanionTrimmedWindow(
-        existingStartMs: Int64,
-        existingEndMs: Int64,
-        existingStatus: String,
-        trim: ScheduledWindowTrim
-    ) -> (startMs: Int64, endMs: Int64, prePaddingMinutes: Int32, postPaddingMinutes: Int32)? {
-        computeCompanionTrimmedWindow(
-            existingStartMs: existingStartMs,
-            existingEndMs: existingEndMs,
-            existingPrePaddingMinutes: trim.prePaddingMinutes,
-            existingPostPaddingMinutes: trim.postPaddingMinutes,
-            existingStatus: existingStatus,
-            trim: trim
-        )
-    }
-
     func stopRecording(recordingId: String) {
         guard companion.currentServer != nil, let safeId = Self.sanitizedRecordingId(recordingId) else { return }
         Task.detached { [weak self] in

@@ -1,8 +1,8 @@
 package com.dialbird.app
 
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
-import com.dialbird.app.player.AndroidMpvPlaybackEngine
 import com.dialbird.app.player.IptvPlayerPool
+import com.dialbird.app.player.MpvOptionsBuilder
 import com.dialbird.app.player.MpvStreamSecurity
 import com.dialbird.app.player.PlaylistCookieMergeInterceptor
 import com.dialbird.app.player.PlaylistCookieSeed
@@ -38,7 +38,7 @@ class V343AndroidParityFollowupTest {
                 "Referer" to "https://ref.example.invalid/",
             ),
         )
-        val opts = AndroidMpvPlaybackEngine.buildMpvOptions(request, SlotPlaybackConfig(channelId = "ch1", isLive = true))
+        val opts = MpvOptionsBuilder.buildRuntimeMpvOptions(request, SlotPlaybackConfig(channelId = "ch1", isLive = true))
 
         val headerFields = opts["http-header-fields"].orEmpty()
         assertFalse(headerFields, headerFields.contains("cookie", ignoreCase = true))
@@ -58,7 +58,7 @@ class V343AndroidParityFollowupTest {
         assertEquals(mapOf("cookies" to cookies), parseMpvKeyValueList(opts.getValue("stream-lavf-o")))
 
         // plex.direct: the cookie is scoped to the IP literal + port libmpv actually connects to, next to verifyhost.
-        val plex = AndroidMpvPlaybackEngine.buildMpvOptions(
+        val plex = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request.copy(url = "https://192-168-1-50.abc123.plex.direct:32400/library/parts/1/file.mkv", headers = mapOf("Cookie" to "a=1")),
             SlotPlaybackConfig(channelId = "plex_1", isLive = false),
         )
@@ -75,7 +75,7 @@ class V343AndroidParityFollowupTest {
         assertNull(plex["http-header-fields"])
 
         // No cookie: the options stay as before.
-        val plain = AndroidMpvPlaybackEngine.buildMpvOptions(
+        val plain = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request.copy(headers = mapOf("Origin" to "https://site.example.invalid")),
             SlotPlaybackConfig(channelId = "ch1", isLive = true),
         )
@@ -85,13 +85,13 @@ class V343AndroidParityFollowupTest {
             parseMpvKeyValueList(plain.getValue("demuxer-lavf-o")),
         )
         assertNull(plain["stream-lavf-o"])
-        assertNull(AndroidMpvPlaybackEngine.buildScopedFfmpegCookies(listOf("sid=1"), "rtsp://cam.example.invalid/live"))
-        assertNull(AndroidMpvPlaybackEngine.buildScopedFfmpegCookies(listOf("; =x; bad name=1"), "https://live.example.invalid/"))
+        assertNull(MpvOptionsBuilder.buildScopedFfmpegCookies(listOf("sid=1"), "rtsp://cam.example.invalid/live"))
+        assertNull(MpvOptionsBuilder.buildScopedFfmpegCookies(listOf("; =x; bad name=1"), "https://live.example.invalid/"))
     }
 
     @Test
     fun scopedCookieDomainMatchesFfmpegHostStringForPortsAndIpv6() {
-        fun line(url: String) = AndroidMpvPlaybackEngine.buildScopedFfmpegCookies(listOf("sid=1"), url)!!
+        fun line(url: String) = MpvOptionsBuilder.buildScopedFfmpegCookies(listOf("sid=1"), url)!!
 
         assertEquals("sid=1; path=/; domain=h.example.invalid", line("http://h.example.invalid/live.m3u8"))
         assertEquals("sid=1; path=/; domain=h.example.invalid:8080", line("http://h.example.invalid:8080/live.m3u8"))
@@ -116,7 +116,7 @@ class V343AndroidParityFollowupTest {
         assertFalse(ffmpegSendsCookie(line("http://h.example.invalid:8080/a"), "http://h.example.invalid:9090/a"))
         assertFalse(ffmpegSendsCookie(line("http://h.example.invalid:8080/a"), "http://h.example.invalid/a"))
         assertFalse(ffmpegSendsCookie(line("http://h.example.invalid/a"), "http://cdn.example.invalid/a"))
-        assertNull(AndroidMpvPlaybackEngine.ffmpegCookieDomain("http://h.example.invalid:/a"))
+        assertNull(MpvOptionsBuilder.ffmpegCookieDomain("http://h.example.invalid:/a"))
     }
 
     // ---------------------------------------------------------------- AND-PARITY-2 (Media3 / OkHttp cookie jar)

@@ -34,18 +34,6 @@ struct AppleMpvOptionProfile: Equatable {
 }
 
 enum AppleMpvOptionBuilder {
-    static func isTsOrFmp4Stream(url: URL) -> Bool {
-        let ext = url.pathExtension.lowercased()
-        if ext == "ts" || ext == "m2ts" || ext == "mts" || ext == "m4s" {
-            return true
-        }
-        let lower = url.absoluteString.lowercased()
-        return lower.contains(".ts?") || lower.hasSuffix(".ts") ||
-            lower.contains("fmp4") || lower.contains("mpegts") ||
-            lower.contains("format=ts") || lower.contains("output=ts") ||
-            lower.contains("output=mpegts") || lower.contains(".m4s")
-    }
-
     static func audioChannelsOption(engineConfig: PlayerEngineConfig, isHdmiOutput: Bool) -> String {
         if engineConfig.stereoDownmix {
             return "stereo"

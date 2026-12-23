@@ -613,7 +613,6 @@
     <string name="player_no_subtitles">لا توجد مسارات ترجمة أو CEA-608/708 متوفرة في هذا البث.</string>
     <string name="player_audio_track_fallback">الصوت %1$d</string>
     <string name="player_subtitle_track_fallback">الترجمة %1$d</string>
-    <string name="player_external_chooser_title">فتح البث باستخدام</string>
     <string name="player_catchup_subtitle">%1$s · إعادة البث الفائت</string>
     <string name="player_replay_subtitle">%1$s · إعادة</string>
     <string name="player_rotate_multiwindow_toast">قم بتدوير جهازك أو تغيير حجم النافذة لتغيير اتجاه الفيديو.</string>
@@ -785,10 +784,8 @@
     <string name="settings_light_mode_subtitle">التبديل إلى فاتح OLED أثناء المشاهدة النهارية الساطعة</string>
     <string name="settings_oled_dark_start">بداية داكن OLED (%1$s)</string>
     <string name="settings_oled_dark_subtitle">التبديل إلى داكن OLED بالأسود الحقيقي للمشاهدة المسائية وفي الغرف المظلمة</string>
-    <string name="settings_step_minus_1h">⁦-1⁩ س</string>
     <string name="settings_step_minus_30m">⁦-30⁩ د</string>
     <string name="settings_step_plus_30m">⁦+30⁩ د</string>
-    <string name="settings_step_plus_1h">⁦+1⁩ س</string>
     <string name="settings_dvr_title">التسجيلات وتخزين DVR</string>
     <string name="settings_dvr_awake_host">أبقِ هذا الكمبيوتر قيد التشغيل حتى يبدأ التسجيل. لا تستطيع التسجيلات المجدولة إيقاظه من وضع السكون.</string>
     <string name="settings_companion_reset_title">إقران مسجل الشبكة المحلية</string>
@@ -914,7 +911,6 @@
     <string name="settings_backup_export_creds">تصدير مع بيانات الاعتماد</string>
     <string name="settings_backup_exported_full">تم تصدير النسخة الاحتياطية الكاملة شاملة روابط المصادر وكلمات المرور.</string>
     <string name="settings_backup_open_file">فتح ملف .json</string>
-    <string name="settings_backup_no_file_picker">لا يتوفر منتقي ملفات على هذا الجهاز. الصق JSON أو استخدم الإعداد عبر QR من الهاتف.</string>
     <string name="settings_backup_json_label">ملف JSON للنسخة الاحتياطية</string>
     <string name="settings_backup_confirm_save_creds">تأكيد حفظ الاعتماد</string>
     <string name="settings_backup_save_file">حفظ ملف .json</string>
@@ -1451,7 +1447,6 @@
     <string name="recordings_ad_jump_min">⁦+%1$d⁩ د تخطي إعلان</string>
     <string name="recordings_ad_jump_sec">⁦+%1$d⁩ ث تخطي إعلان</string>
     <string name="recordings_ad_skipped">تم تخطي الفاصل الإعلاني</string>
-    <string name="recordings_badge_ad_breaks">%1$d فواصل إعلانية</string>
     <string name="recordings_badge_failover">بث احتياطي</string>
     <string name="recordings_badge_origin_device">من %1$s</string>
     <string name="recordings_detail_failover_recovered">تمت الاستعادة تلقائيًا عبر بث احتياطي (%1$d تبديل).</string>
@@ -1593,7 +1588,6 @@
     <string name="settings_sync_on_launch_title">تحديث المصادر القديمة عند البدء</string>
     <string name="settings_sync_on_launch_subtitle">التحقق تلقائيًا من تحديثات الدليل وقوائم التشغيل عند فتح Dialbird بعد انتهاء فترة التحديث.</string>
     <string name="settings_startup_cache_title">ذاكرة القنوات المؤقتة للبدء السريع</string>
-    <string name="settings_startup_cache_stats_sub">مخزّن مؤقتًا: %1$d قناة · %2$d دليل EPG (%3$d كيلوبايت). لقطة خالية من بيانات الدخول لبدء فوري.</string>
     <string name="settings_startup_cache_empty_sub">يحفظ لقطة للقنوات والدليل بدون بيانات دخول على الجهاز لبدء تشغيل فوري.</string>
     <string name="settings_startup_cache_disabled_sub">معطّل. يتم تحميل القنوات مباشرة من قاعدة البيانات عند كل تشغيل.</string>
     <string name="settings_startup_cache_parental_sub">يتوقف تلقائيًا أثناء تفعيل الرقابة الأبوية حتى لا تظهر القنوات المقفلة أبدًا عند البدء.</string>
@@ -1678,19 +1672,16 @@
     <string name="sports_espn_ot">إضافي</string>
     <string name="sports_espn_quarter_prefix">الربع</string>
     <string name="sports_espn_top">أعلى</string>
-    <string name="sports_sport_soccer">كرة القدم</string>
     <string name="tv_clone_confirm_sas">تحقّق من الرمز</string>
     <string name="tv_clone_hide_manual_fp">إخفاء البصمة اليدوية</string>
     <string name="tv_clone_host_placeholder">مثال: ⁦192.168.1.50⁩</string>
     <string name="tv_clone_manual_fp_toggle">إدخال البصمة يدويًا</string>
     <string name="tv_clone_sas_code_label">رمز الأمان: %1$s</string>
     <string name="tv_clone_sas_confirmed">تم التحقق من رمز الأمان</string>
-    <string name="tv_clone_sas_verify_prompt">اكتب رمز الأمان المعروض على التلفاز المشارِك (أول %1$d أحرف على الأقل). لن يُرسَل رمز PIN إلا إذا تطابق.</string>
     <string name="tv_clone_share_creds_warning">يشمل أسماء المستخدمين وكلمات المرور والرموز عبر HTTPS محلي مشفر.</string>
     <string name="tv_clone_verify_btn">التحقق من رمز أمان التلفاز</string>
     <string name="tv_clone_verifying">جارٍ التحقق…</string>
     <string name="tv_clone_sas_entry_label">رمز الأمان من التلفاز المشارِك</string>
-    <string name="tv_clone_sas_err_short">أدخل %1$d أحرف على الأقل من رمز الأمان.</string>
     <string name="tv_clone_sas_err_mismatch">رمز الأمان غير مطابق. تحقّق من الرمز على التلفاز المشارِك وتأكد من اختيار التلفاز الصحيح. لم يُرسَل رمز PIN.</string>
     <string name="tv_clone_sas_required">اكتب رمز الأمان الخاص بالتلفاز المشارِك وتحقّق منه (أو أدخل بصمته يدويًا) قبل الاستيراد. لم يُرسَل رمز PIN بعد.</string>
     <!-- Dialbird 2.6.0: Security, SMB3 NAS, DVR & Localization Hardening -->
@@ -1865,8 +1856,6 @@
     <string name="source_dispatcharr_xc_hint">مطلوب فقط عندما يطلب Dispatcharr حساب مستخدم، مثلًا للوصول عن بُعد. أدخل الاثنين معًا أو لا شيء.</string>
     <string name="source_dispatcharr_test">اختبار الاتصال</string>
     <string name="source_dispatcharr_testing">جارٍ الاختبار…</string>
-    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · عدد الموالفات المبلغ عنه %2$d · %3$d قنوات</string>
-    <string name="source_dispatcharr_test_ok_no_tuners">Dispatcharr %1$s · %2$d قنوات</string>
     <string name="source_dispatcharr_find">البحث في الشبكة</string>
     <string name="source_dispatcharr_finding">جارٍ البحث…</string>
     <string name="source_dispatcharr_none_found">لم يتم العثور على خادم Dispatcharr. أدخل عنوانه بدلًا من ذلك.</string>
@@ -2423,14 +2412,6 @@
         <item quantity="many">يمكن تداخل ما يصل إلى %1$d تسجيلًا في الوقت نفسه على هذا الجهاز.</item>
         <item quantity="other">يمكن تداخل ما يصل إلى %1$d تسجيل في الوقت نفسه على هذا الجهاز.</item>
     </plurals>
-    <plurals name="player_catchup_diag_window_bounds_plural">
-        <item quantity="zero">النافذة: %1$d يوم · القالب: %2$s</item>
-        <item quantity="one">النافذة: يوم واحد (%1$d) · القالب: %2$s</item>
-        <item quantity="two">النافذة: يومان (%1$d) · القالب: %2$s</item>
-        <item quantity="few">النافذة: %1$d أيام · القالب: %2$s</item>
-        <item quantity="many">النافذة: %1$d يومًا · القالب: %2$s</item>
-        <item quantity="other">النافذة: %1$d يوم · القالب: %2$s</item>
-    </plurals>
     <plurals name="recordings_badge_ad_breaks_plural">
         <item quantity="zero">%1$d فاصل إعلاني</item>
         <item quantity="one">فاصل إعلاني واحد (%1$d)</item>
@@ -2446,7 +2427,6 @@
     <string name="source_dispatcharr_test_ok_v2">Dispatcharr %1$s · %2$s · %3$s</string>
     <string name="source_dispatcharr_test_ok_no_tuners_v2">Dispatcharr %1$s · %2$s</string>
     <string name="common_ended">انتهى</string>
-    <string name="browse_stop_preview">إيقاف المعاينة</string>
     <string name="profile_color_sky">أزرق سماوي</string>
     <string name="profile_color_amber">كهرماني</string>
     <string name="profile_color_emerald">زمردي</string>

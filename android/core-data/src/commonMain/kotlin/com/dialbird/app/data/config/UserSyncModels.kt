@@ -234,14 +234,12 @@ data class SyncParentalRelaxation(
 sealed class UserSyncResult {
     data class Success(
         val mergedPayload: UserSyncPayload,
-        val hadRemoteSnapshot: Boolean,
         val syncedAtEpochMs: Long,
     ) : UserSyncResult()
 
     data class ParentalConfirmationRequired(
         val relaxations: List<SyncParentalRelaxation>,
         val mergedPayload: UserSyncPayload,
-        val hadRemoteSnapshot: Boolean,
         val syncedAtEpochMs: Long,
         val reviewId: Long,
     ) : UserSyncResult()

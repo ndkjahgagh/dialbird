@@ -274,16 +274,19 @@ class CoreModelSecurityAndPolicyRemediationTest {
         )
         assertEquals(PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE, f2)
         // Channel 2 still fails over (not tripped by channel 1)
-        val (other, _) = breaker.classifyPlaybackEndingOrError(
+        val (other, otherBackoffMs) = breaker.classifyPlaybackEndingOrError(
             streamUrl = "https://cdn.example/play?channel_id=2&token=ccc",
             nowMs = 3_000L,
         )
         assertEquals(PlaybackEventDisposition.FAILOVER_NEXT_FEED_WITH_BACKOFF, other)
-        assertEquals(2, breaker.recentHopCount(3_000L))
+        assertEquals(1_500L, otherBackoffMs, "second hop in the window uses the second backoff step")
 
         // Full reset clears hopTimestampsMs too
         breaker.resetChannelFailures(null)
-        assertEquals(0, breaker.recentHopCount(3_000L))
+        assertEquals(
+            PlaybackEventDisposition.FAILOVER_NEXT_FEED_WITH_BACKOFF to 500L,
+            breaker.classifyPlaybackEndingOrError(streamUrl = "https://cdn.example/play?channel_id=3", nowMs = 3_000L),
+        )
 
         // codecRetryAlreadyAttempted = true must immediately give up even when maxCodecExhaustedAttempts == 2
         val (codecGiveUp, _) = breaker.classifyPlaybackEndingOrError(

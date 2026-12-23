@@ -242,9 +242,6 @@ actual open class SmbRecordingStorageBase actual constructor() {
         return builder.build()
     }
 
-    internal fun buildSmb2FallbackConfig(authenticated: Boolean): SmbConfig =
-        buildSmbConfig(encryptData = false, signingRequired = authenticated)
-
     internal fun shouldAllowSmb2Fallback(error: Throwable, allowFallback: Boolean): Boolean =
         allowFallback && error is SmbNegotiatedWithoutEncryptionException
 
@@ -253,32 +250,6 @@ actual open class SmbRecordingStorageBase actual constructor() {
         signingRequired: Boolean = false,
         restrictToSmb3: Boolean = encryptData,
     ): SMBClient = SMBClient(buildSmbConfigInternal(encryptData, signingRequired, restrictToSmb3))
-
-    fun isNonEncryptionFailure(error: Throwable): Boolean {
-        val chain = generateSequence<Throwable>(error) { it.cause }.take(8).toList()
-        if (chain.any { it is SmbEncryptionRequiredException }) return false
-        for (t in chain) {
-            if (t is ConnectException || t is SocketTimeoutException ||
-                t is NoRouteToHostException || t is UnknownHostException
-            ) {
-                return true
-            }
-            if (t is SMBApiException) {
-                val status = t.status
-                val code = t.statusCode
-                if (status == NtStatus.STATUS_LOGON_FAILURE ||
-                    status == NtStatus.STATUS_ACCOUNT_DISABLED ||
-                    status == NtStatus.STATUS_BAD_NETWORK_NAME ||
-                    status == NtStatus.STATUS_ACCESS_DENIED ||
-                    code == 0xC000006AL ||
-                    code == 0xC0000234L
-                ) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
 
     private fun connectAndAuthenticate(config: SmbDvrConfig): SmbSessionHandle {
         val cleanShare = SmbRecordingStorage.sanitizeShareName(config.share)

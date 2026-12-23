@@ -129,8 +129,7 @@ class ComposeResourceStringsTest {
                 assertEquals("en", resolved.language)
                 assertFalse("Unsupported RTL locale $tag must not flip English UI RTL", DialbirdLocales.isRtlLocale(resolved))
                 assertFalse(DialbirdLocales.isRtlLocale(osLocale))
-                val (currentTag, _) = ComposeResourceStrings { "" }.environmentForCurrentLocale()
-                assertEquals("en", currentTag)
+                assertEquals("en", ComposeResourceStrings { "" }.currentNormalizedTag())
             }
 
             Locale.setDefault(Locale.US)
@@ -513,16 +512,6 @@ class ComposeResourceStringsTest {
         val arLimitThree = arStrings.str(VmStringKey.RECORDINGS_ERR_DEVICE_LIMIT, 3)
         assertNotEquals("Arabic 1 vs 2 forms must differ", arLimitOne, arLimitTwo)
         assertNotEquals("Arabic 2 vs 3 forms must differ", arLimitTwo, arLimitThree)
-
-        // Verify UiText.Plural forwards quantity when args is empty (UI-SH-P2-09).
-        val originalDefault = Locale.getDefault()
-        try {
-            Locale.setDefault(Locale.US)
-            assertEquals("1 channel", UiText.Plural(Res.plurals.channels, 1).resolve())
-            assertEquals("5 channels", UiText.Plural(Res.plurals.channels, 5).resolve())
-        } finally {
-            Locale.setDefault(originalDefault)
-        }
 
         // Verify ComposeSyncMessageResolver template caching & new unit/plural resources resolve across all 7 locales.
         for (tag in DialbirdLocales.SUPPORTED.map { it.tag }) {

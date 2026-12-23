@@ -37,12 +37,6 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okio.IOException
 
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-expect open class JellyfinClientBase()
-
-@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-expect open class JellyfinClientCompanionBase()
-
 internal expect suspend fun discoverJellyfinServersUdpAsync(
     timeoutMs: Long,
     port: Int,
@@ -55,7 +49,7 @@ internal expect suspend fun discoverJellyfinServersUdpAsync(
  */
 class JellyfinClient(
     internal val httpClient: IptvHttpClient = IptvHttpClient(),
-) : JellyfinClientBase() {
+) {
     private data class CachedJellyfinItem(
         val item: JellyfinItem,
         val cachedAtMs: Long,
@@ -793,7 +787,7 @@ class JellyfinClient(
         throw lastError ?: IOException("Jellyfin request failed")
     }
 
-    companion object : JellyfinClientCompanionBase() {
+    companion object {
         const val CLIENT_VERSION = DialbirdBuildConstants.VERSION_NAME
         const val DISCOVERY_PORT = 7359
         const val DISCOVERY_MESSAGE = "who is JellyfinServer?"
@@ -949,18 +943,6 @@ class JellyfinClient(
             if (serverUrl.isBlank() || itemId.isBlank()) return ""
             val cleanBase = serverUrl.trim().trimEnd('/')
             return "$cleanBase/Items/${urlEncodeFormUtf8(itemId)}/Download"
-        }
-
-        fun buildStaticDirectStreamUrl(
-            serverUrl: String,
-            itemId: String,
-            mediaSourceId: String = "",
-        ): String {
-            if (serverUrl.isBlank() || itemId.isBlank()) return ""
-            val cleanBase = serverUrl.trim().trimEnd('/')
-            val encId = urlEncodeFormUtf8(itemId)
-            val msPart = if (mediaSourceId.isNotBlank()) "&mediaSourceId=${urlEncodeFormUtf8(mediaSourceId)}" else ""
-            return "$cleanBase/Videos/$encId/stream?Static=true$msPart"
         }
 
         fun isItemDownloadUrl(url: String): Boolean {

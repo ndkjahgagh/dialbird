@@ -77,12 +77,6 @@ object CaptionStylePresets {
     const val MIN_OFFSET_MS: Long = -10_000L
     const val MAX_OFFSET_MS: Long = 10_000L
 
-    /** Computes the positive lead in microseconds applied to ExoPlayer's TextRenderer for negative offsets. */
-    fun textRendererLeadUs(offsetMs: Long): Long {
-        val clamped = offsetMs.coerceIn(MIN_OFFSET_MS, MAX_OFFSET_MS)
-        return if (clamped < 0L) -clamped * 1_000L else 0L
-    }
-
     /** Computes the positive display delay in milliseconds applied to SubtitleCueOverlay for positive offsets. */
     fun cueOverlayDelayMs(offsetMs: Long): Long {
         val clamped = offsetMs.coerceIn(MIN_OFFSET_MS, MAX_OFFSET_MS)

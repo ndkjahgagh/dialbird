@@ -557,7 +557,6 @@ object GameScorecardPolicy {
         "live_event",
         "verified_event",
     )
-    private val LIVE_PREFIX_RE = Regex("""^\s*LIVE\s*[·•-]?\s*""", RegexOption.IGNORE_CASE)
 
     fun isVerifiedLiveBroadcast(feed: GameFeedOption?): Boolean {
         if (feed == null) return false
@@ -615,20 +614,6 @@ object GameScorecardPolicy {
         return PrimaryActionKind.NONE
     }
 
-    fun resolvePrimaryActionLabel(
-        game: GameEventItem,
-        topFeed: GameFeedOption?,
-        allFeedsOffline: Boolean = false,
-    ): String = when (resolvePrimaryActionKind(game, topFeed, allFeedsOffline)) {
-        PrimaryActionKind.WATCH_LIVE -> "Watch live"
-        PrimaryActionKind.WATCH_REPLAY -> "Watch replay"
-        PrimaryActionKind.TUNE_PREGAME -> "Open channel"
-        PrimaryActionKind.VIEW_BROADCASTS -> "Broadcasts"
-        PrimaryActionKind.SET_REMINDER -> "Set reminder"
-        PrimaryActionKind.REMOVE_REMINDER -> "Remove reminder"
-        PrimaryActionKind.NONE -> "No broadcast available"
-    }
-
     fun formatScheduledStartTime(
         startTs: Long,
         includeDate: Boolean = false,
@@ -643,35 +628,6 @@ object GameScorecardPolicy {
         if (!includeDate) return timeStr
         val dateStr = formatDisplayDate(epochMs, "EEEMMMd", "EEE, MMM d", timeZoneId, localeTag)
         return "$dateStr · $timeStr"
-    }
-
-    fun formatTopStatus(
-        game: GameEventItem,
-        includeDateForScheduled: Boolean = false,
-        timeZoneId: String = platformCurrentTimeZoneId(),
-        use24Hour: Boolean = false,
-        localeTag: String = platformDefaultLocaleTag(),
-    ): String = when (classifyGameStatus(game)) {
-        GameStatusCategory.POSTPONED -> "Postponed"
-        GameStatusCategory.CANCELED -> "Canceled"
-        GameStatusCategory.LIVE -> {
-            val cleaned = game.statusDetail
-                .replace("•", "·")
-                .replace(LIVE_PREFIX_RE, "")
-                .trim()
-            if (cleaned.isNotEmpty()) "LIVE · $cleaned" else "LIVE"
-        }
-        GameStatusCategory.FINAL -> {
-            val det = game.statusDetail.replace("•", "·").trim()
-            if (det.startsWith("Final", ignoreCase = true)) det else "Final"
-        }
-        GameStatusCategory.SCHEDULED -> {
-            if (game.startTs > 0L) {
-                formatScheduledStartTime(game.startTs, includeDateForScheduled, timeZoneId, use24Hour, localeTag)
-            } else {
-                game.statusDetail.replace("•", "·").ifBlank { "Scheduled" }
-            }
-        }
     }
 
     fun formatPrimaryNetwork(game: GameEventItem, topFeed: GameFeedOption? = null): String {

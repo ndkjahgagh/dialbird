@@ -150,7 +150,7 @@ class Batch1BTransportAndEpgTest {
         assertEquals(GuideHealthStatus.GUIDE_STALE, frozenSummary.status)
         assertTrue(frozenSummary.horizonFrozen)
         assertTrue(frozenSummary.shouldShowBanner)
-        assertEquals(listOf("Provider"), frozenSummary.frozenSourceNames)
+        assertEquals(listOf("Provider"), frozenSummary.affectedSourceNames)
 
         // Sync with strictly higher horizon clears frozen flag
         store.recordGuideResult(

@@ -16,7 +16,6 @@ enum class CastErrorReason {
 
 data class CastSessionUiState(
     val isSupported: Boolean = false,
-    val hasRoutes: Boolean = false,
     val connectionState: CastConnectionState = CastConnectionState.DISCONNECTED,
     val deviceName: String = "",
     val activeTitle: String = "",

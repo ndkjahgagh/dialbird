@@ -156,13 +156,13 @@ class DvrAndTimeshiftRegressionTest {
             title = "Sugar Bowl",
         )
 
-        val planned = AutoDvrRuleEvaluator.findNewProgramsToSchedule(
+        val planned = AutoDvrRuleEvaluator.planNewProgramsToSchedule(
             rules = listOf(rule),
             upcomingPrograms = listOf(game1, game2),
             channels = listOf(channel),
             existingRecordings = emptyList(),
             nowSec = nowSec,
-        )
+        ).candidates
         assertEquals(2, planned.size)
         assertEquals("Rose Bowl", planned[0].title)
         assertEquals(0, planned[0].postPaddingMinutes) // trimmed so game2 isn't overlapped

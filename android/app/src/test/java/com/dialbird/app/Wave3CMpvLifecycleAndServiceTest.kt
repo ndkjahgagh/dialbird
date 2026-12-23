@@ -165,7 +165,7 @@ class Wave3CMpvLifecycleAndServiceTest {
     }
 
     // -------------------------------------------------------------------------
-    // 2. Hardened buildMpvOptions, URL scheme allowlist, cross-origin redirects, TLS logs
+    // 2. Hardened buildRuntimeMpvOptions, URL scheme allowlist, cross-origin redirects, TLS logs
     // -------------------------------------------------------------------------
 
     @Test

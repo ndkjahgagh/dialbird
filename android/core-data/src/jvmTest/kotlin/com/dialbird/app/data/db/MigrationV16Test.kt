@@ -127,13 +127,13 @@ class MigrationV16Test {
         assertEquals("TV-14", first.contentRating)
         assertTrue(first.isPremiere)
         assertFalse(first.isPreviouslyShown)
-        assertEquals("20261218", first.originalAirDate)
+        assertEquals("", first.originalAirDate, "the reserved column stays empty")
 
         val second = parsed.first { it.title == "Old Episode" }
         assertEquals("PG-13", second.contentRating)
         assertFalse(second.isPremiere)
         assertTrue(second.isPreviouslyShown)
-        assertEquals("2021", second.originalAirDate)
+        assertEquals("", second.originalAirDate)
     }
 
     @Test

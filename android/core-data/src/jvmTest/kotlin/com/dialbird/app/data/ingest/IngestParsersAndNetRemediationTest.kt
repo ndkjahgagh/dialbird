@@ -595,17 +595,14 @@ class IngestParsersAndNetRemediationTest {
 
         // P2-22: Pre-indexed DispatcharrChannelMatcher resolves deterministically.
         val uuid = "11111111-2222-3333-4444-555555555555"
-        val idx = DispatcharrChannelMatcher.buildIndex(
-            "src_dsp",
-            listOf(DispatcharrServerChannel(id = 77, uuid = uuid, channelNumber = "7", name = "Seven")),
-        )
+        val serverChannels = listOf(DispatcharrServerChannel(id = 77, uuid = uuid, channelNumber = "7", name = "Seven"))
         val chEntity = ChannelEntity(
             channelId = SmartChannelMapper.makeDeterministicChannelId("src_dsp", "dsp:$uuid"),
             sourceId = "src_dsp",
             streamRef = "https://dispatcharr.example/proxy/ts/stream/$uuid",
             title = "Seven",
         )
-        assertEquals(77, idx.resolve(chEntity))
+        assertEquals(77, DispatcharrChannelMatcher.resolveServerChannelId(chEntity, serverChannels))
 
         // P1-47: Distinct Dispatcharr servers are NOT redundant failover hops; same Dispatcharr server IS.
         val types = mapOf("dsp1" to SourceType.DISPATCHARR.name, "dsp2" to SourceType.DISPATCHARR.name)

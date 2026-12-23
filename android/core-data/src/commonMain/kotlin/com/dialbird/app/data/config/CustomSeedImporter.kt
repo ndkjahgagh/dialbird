@@ -8,9 +8,7 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.SyncRepository
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -181,56 +179,6 @@ object CustomSeedImporter {
             }
         }
         return out
-    }
-
-    fun applyJsonIfNeeded(
-        rawJson: String,
-        prefs: PreferencesStore,
-        db: DialbirdDatabase,
-        secretStore: SourceSecretProvider,
-        clearStartupCache: () -> Unit = {},
-    ): Boolean {
-        val payload = parseSeedJson(rawJson) ?: return false
-        return applyPayload(
-            payload = payload,
-            prefs = prefs,
-            db = db,
-            secretStore = secretStore,
-            clearStartupCache = clearStartupCache,
-        )
-    }
-
-    suspend fun applyJsonIfNeededSuspend(
-        rawJson: String,
-        prefs: PreferencesStore,
-        db: DialbirdDatabase,
-        secretStore: SourceSecretProvider,
-        clearStartupCache: () -> Unit = {},
-    ): Boolean {
-        val payload = parseSeedJson(rawJson) ?: return false
-        return applyPayloadSuspend(
-            payload = payload,
-            prefs = prefs,
-            db = db,
-            secretStore = secretStore,
-            clearStartupCache = clearStartupCache,
-        )
-    }
-
-    fun applyPayload(
-        payload: CustomSeedPayload,
-        prefs: PreferencesStore,
-        db: DialbirdDatabase,
-        secretStore: SourceSecretProvider,
-        clearStartupCache: () -> Unit = {},
-    ): Boolean = runBlocking(Dispatchers.Default) {
-        applyPayloadSuspend(
-            payload = payload,
-            prefs = prefs,
-            db = db,
-            secretStore = secretStore,
-            clearStartupCache = clearStartupCache,
-        )
     }
 
     suspend fun applyPayloadSuspend(

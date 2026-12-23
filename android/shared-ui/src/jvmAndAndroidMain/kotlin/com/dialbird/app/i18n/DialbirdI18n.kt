@@ -1,12 +1,5 @@
 package com.dialbird.app.i18n
 
-import androidx.compose.runtime.Composable
-import org.jetbrains.compose.resources.PluralStringResource
-import org.jetbrains.compose.resources.StringResource
-import org.jetbrains.compose.resources.getPluralString
-import org.jetbrains.compose.resources.getString
-import org.jetbrains.compose.resources.pluralStringResource
-import org.jetbrains.compose.resources.stringResource
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -83,83 +76,6 @@ object DialbirdLocales {
     fun needsSystemFont(locale: Locale): Boolean {
         val lang = locale.language.lowercase(Locale.ROOT)
         return lang in SYSTEM_FONT_LANGS
-    }
-}
-
-sealed interface UiText {
-    data class Res(
-        val id: StringResource,
-        val args: List<Any> = emptyList(),
-    ) : UiText {
-        companion object {
-            fun of(id: StringResource, vararg args: Any): Res = Res(id, args.toList())
-        }
-    }
-
-    data class Plural(
-        val id: PluralStringResource,
-        val quantity: Int,
-        val args: List<Any> = emptyList(),
-    ) : UiText {
-        companion object {
-            fun of(id: PluralStringResource, quantity: Int, vararg args: Any): Plural =
-                Plural(id, quantity, args.toList())
-        }
-    }
-
-    data class Raw(val value: String) : UiText
-
-    suspend fun resolve(): String = when (this) {
-        is Raw -> value
-        is Res -> {
-            if (args.isEmpty()) {
-                getString(id)
-            } else {
-                val resolved = Array<Any>(args.size) { i ->
-                    val arg = args[i]
-                    if (arg is UiText) arg.resolve() else arg
-                }
-                getString(id, *resolved)
-            }
-        }
-        is Plural -> {
-            if (args.isEmpty()) {
-                getPluralString(id, quantity, quantity)
-            } else {
-                val resolved = Array<Any>(args.size) { i ->
-                    val arg = args[i]
-                    if (arg is UiText) arg.resolve() else arg
-                }
-                getPluralString(id, quantity, *resolved)
-            }
-        }
-    }
-
-    @Composable
-    fun asString(): String = when (this) {
-        is Raw -> value
-        is Res -> {
-            if (args.isEmpty()) {
-                stringResource(id)
-            } else {
-                val resolved = Array<Any>(args.size) { i ->
-                    val arg = args[i]
-                    if (arg is UiText) arg.asString() else arg
-                }
-                stringResource(id, *resolved)
-            }
-        }
-        is Plural -> {
-            if (args.isEmpty()) {
-                pluralStringResource(id, quantity, quantity)
-            } else {
-                val resolved = Array<Any>(args.size) { i ->
-                    val arg = args[i]
-                    if (arg is UiText) arg.asString() else arg
-                }
-                pluralStringResource(id, quantity, *resolved)
-            }
-        }
     }
 }
 
@@ -248,13 +164,6 @@ object LocaleFormatters {
         val fallback = if (use24Hour) "HH:mm z" else "h:mm a z"
         return formatterFor(skeleton, fallback, locale, zoneId).format(Instant.ofEpochMilli(epochMillis))
     }
-
-    fun formatClockLabel(
-        epochMillis: Long = System.currentTimeMillis(),
-        zoneId: ZoneId = ZoneId.systemDefault(),
-        use24Hour: Boolean = false,
-        locale: Locale = Locale.getDefault(),
-    ): String = formatTime(epochMillis, zoneId, use24Hour, locale)
 
     fun formatDuration(
         durationMs: Long,

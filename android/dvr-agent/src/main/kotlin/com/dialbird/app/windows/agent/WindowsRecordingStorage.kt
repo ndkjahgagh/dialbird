@@ -95,13 +95,6 @@ object WindowsRecordingStorage {
         }
     }
 
-    internal fun clearCachedLocalMediaBytesForTest() {
-        synchronized(terminalBytesCacheLock) {
-            terminalBytesCache.clear()
-            terminalPartCountCache.clear()
-        }
-    }
-
     fun lockFileForRecording(paths: WindowsPlatformPaths, recordingId: String): File {
         require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
         val locksDir = File(paths.dvrLogsDir, "locks").apply { mkdirs() }
