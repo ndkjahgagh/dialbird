@@ -1197,16 +1197,18 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
     func testOneConnectionAccountClosesTheOldStreamBeforeOpeningTheNext() throws {
         func deadline(_ limit: Int32, from previous: String?, closedAt: DispatchTime? = nil) -> DispatchTime? {
             ApplePlayerSlotHandle.closeSettleDeadline(
-                quota: ProviderQuota(account: "a", limit: limit), previousAccount: previous, closedAt: closedAt
+                quota: ProviderQuota(account: "a", limit: limit), openAccount: previous, closedAt: closedAt
             )
         }
         let before = DispatchTime.now()
         XCTAssertGreaterThanOrEqual(try XCTUnwrap(deadline(1, from: "a")), before + .milliseconds(250))
-        XCTAssertEqual(deadline(1, from: "a", closedAt: before), before + .milliseconds(250))
+        XCTAssertEqual(deadline(1, from: nil, closedAt: before), before + .milliseconds(250))
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(deadline(1, from: "a", closedAt: before - .seconds(5))), before + .milliseconds(250))
         XCTAssertNil(deadline(2, from: "a"))
+        XCTAssertNil(deadline(2, from: nil, closedAt: before))
         XCTAssertNil(deadline(1, from: "b"))
         XCTAssertNil(deadline(1, from: nil))
-        XCTAssertNil(ApplePlayerSlotHandle.closeSettleDeadline(quota: nil, previousAccount: "a", closedAt: nil))
+        XCTAssertNil(ApplePlayerSlotHandle.closeSettleDeadline(quota: nil, openAccount: "a", closedAt: before))
 
         let engine = ApplePlaybackEngine()
         defer { engine.releaseSlot(slotId: 0) }
@@ -1225,6 +1227,32 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
             )
             XCTAssertEqual(player.currentItem == nil, closesFirst)
         }
+
+        engine.releaseSlot(slotId: 0)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(engine.takeCloseTime(account: "a")), before)
+        XCTAssertNil(engine.takeCloseTime(account: "a"))
+    }
+
+    @MainActor
+    func testLastFileTimesStayReadableAfterMpvUnloadsTheFile() throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        slot.backend = .mpv
+        XCTAssertNil(slot.currentPositionMs())
+        let generation = slot.currentOpenGeneration()
+        slot.rememberMpvTime("time-pos", 2_400_000, generation: generation)
+        slot.rememberMpvTime("duration", 7_200_000, generation: generation)
+        XCTAssertEqual(slot.currentPositionMs()?.int64Value, 2_400_000)
+        XCTAssertEqual(slot.durationMs()?.int64Value, 7_200_000)
+
+        slot.seekTo(positionMs: 7_199_000)
+        XCTAssertEqual(slot.currentPositionMs()?.int64Value, 7_199_000)
+
+        slot.openGeneration &+= 1
+        slot.rememberMpvTime("time-pos", 1_000, generation: generation)
+        XCTAssertNil(slot.currentPositionMs())
+        XCTAssertNil(slot.durationMs())
     }
 
     @MainActor

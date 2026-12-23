@@ -19,6 +19,8 @@ import MPVKit
 final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
     let handlesLock = NSLock()
     var handles: [Int32: ApplePlayerSlotHandle] = [:]
+    /// When the last stream of each provider account was closed. Released slots do not live long enough to know.
+    private var closeTimes: [String: DispatchTime] = [:]
     private var surfaceRefs: [Int32: AppleVideoSurfaceView] = [:]
     private var slotRenderViews: [Int32: AppleSlotRenderView] = [:]
     private var surfaceLock = NSLock()
@@ -202,6 +204,18 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase, @unchecked Sendable {
         handles[slotId] = created
         handlesLock.unlock()
         return created
+    }
+
+    func recordClose(account: String) {
+        handlesLock.lock()
+        closeTimes[account] = .now()
+        handlesLock.unlock()
+    }
+
+    func takeCloseTime(account: String) -> DispatchTime? {
+        handlesLock.lock()
+        defer { handlesLock.unlock() }
+        return closeTimes.removeValue(forKey: account)
     }
 
     override func releaseSlot(slotId: Int32) {
@@ -563,10 +577,12 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         didSet {
             bufferPhase = .starting
             rebufferCount = 0
+            lastMpvTimes.removeAll()
         }
     }
-    private var quotaAccount: String?
-    private var quotaClosedAt: DispatchTime?
+    /// mpv unloads a file before it reports the end, so its last times stay readable until the next open.
+    private var lastMpvTimes: [String: Int64] = [:]
+    private var openAccount: String?
     private var stallTimer: DispatchSourceTimer?
     private var stallKey: String?
     var activeProxyRouteId: String?
@@ -739,6 +755,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let providerFallback = engine?.plexActiveTargetFallbackProvider?()?.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackCandidate = (providerFallback?.isEmpty == false) ? providerFallback : headerFallback
 
+        let closedAt = (resolved.quota?.account).flatMap { engine?.takeCloseTime(account: $0) }
+
         stateLock.lock()
         openGeneration &+= 1
         if openGeneration == 0 { openGeneration = 1 }
@@ -757,10 +775,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         currentAudioDelayMs = Int64(config.engineConfig.audioSyncOffsetMs)
         currentSpeed = 1.0
         let settleUntil = Self.closeSettleDeadline(
-            quota: resolved.quota, previousAccount: quotaAccount, closedAt: quotaClosedAt
+            quota: resolved.quota, openAccount: openAccount, closedAt: closedAt
         )
-        quotaAccount = resolved.quota?.account
-        quotaClosedAt = nil
+        openAccount = resolved.quota?.account
         activeSmbFallbackUrl = ApplePlexSmbPlaybackPlanner.isSmbUrl(resolved.url) ? fallbackCandidate : nil
         smbFallbackAttempted = false
         // H31: Respect the engine's focused audio slot at Multi-View open instead of muting all tiles.
@@ -840,10 +857,11 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
 
     /// An account that allows one connection can refuse the next stream until the provider sees the last one close.
     static func closeSettleDeadline(
-        quota: ProviderQuota?, previousAccount: String?, closedAt: DispatchTime?
+        quota: ProviderQuota?, openAccount: String?, closedAt: DispatchTime?
     ) -> DispatchTime? {
-        guard let quota, quota.limit == 1, quota.account == previousAccount else { return nil }
-        return (closedAt ?? .now()) + .milliseconds(250)
+        guard let quota, quota.limit == 1,
+              let closing = quota.account == openAccount ? DispatchTime.now() : closedAt else { return nil }
+        return closing + .milliseconds(250)
     }
 
     /// Closes the connection but keeps the players for the next open.
@@ -871,9 +889,19 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         let detector = AppleModelBuilders.shared.makeVideoStallDetector()
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(200))
-        timer.setEventHandler { [weak self] in self?.sampleVideoOutput(detector) }
+        timer.setEventHandler { [weak self] in
+            self?.sampleFileTimes()
+            self?.sampleVideoOutput(detector)
+        }
         timer.resume()
         stallTimer = timer
+    }
+
+    private func sampleFileTimes() {
+        mpvSessionQueue.async { [weak self] in
+            _ = self?.currentPositionMs()
+            _ = self?.durationMs()
+        }
     }
 
     /// The detector is only used on the main queue. mpv is read on its session queue because it can block.
@@ -892,8 +920,12 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             detector.reset()
             stallKey = key
         }
+        let isFile = config?.isLive == false
         mpvSessionQueue.async { [weak self] in
-            let token = self?.videoProgressToken(generation: generation)
+            let nearEnd = isFile && VideoFrameStallDetector.companion.isNearEnd(
+                positionMs: self?.currentPositionMs(), durationMs: self?.durationMs()
+            )
+            let token = nearEnd ? nil : self?.videoProgressToken(generation: generation)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isCurrentGeneration(generation) else { return }
                 let nowMs = Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
@@ -1352,6 +1384,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             let time = CMTime(seconds: sec, preferredTimescale: 1000)
             seekAvPlayer(to: time, generation: generation)
         case .mpv:
+            // A seek past the end finishes the file before a new time can be read.
+            rememberMpvTime("time-pos", Int64(sec * 1000.0), generation: generation)
             #if canImport(Libmpv) || canImport(MPVKit)
             lifecycle?.withActiveHandle { mpv in
                 let secStr = String(format: "%.3f", sec)
@@ -1385,13 +1419,15 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     func teardown(syncMain: Bool = false) {
         stateLock.lock()
         openGeneration &+= 1
-        if quotaClosedAt == nil { quotaClosedAt = .now() }
+        let closedAccount = openAccount
+        openAccount = nil
         stallTimer?.cancel()
         stallTimer = nil
         let loopbackToRevoke = activeSmbLoopbackUrl
         activeSmbLoopbackUrl = nil
         activeSmbFallbackUrl = nil
         stateLock.unlock()
+        if let closedAccount { engine?.recordClose(account: closedAccount) }
         AppleSmbClient.shared.revokeStreamingLoopbackUrl(loopbackToRevoke)
         uninstallRemoteCommands(syncMain: syncMain)
         teardownBackends(syncMain: syncMain)
@@ -1731,18 +1767,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             guard sec.isFinite && sec >= 0 else { return nil }
             return KotlinLong(value: Int64(sec * 1000.0))
         case .mpv:
-            #if canImport(Libmpv) || canImport(MPVKit)
-            guard let lifecycle, lifecycle.acceptedGenerationMatches(gen) else { return nil }
-            return lifecycle.withActiveHandle { mpv -> KotlinLong? in
-                var sec: Double = 0
-                if mpv_get_property(mpv, "time-pos", MPV_FORMAT_DOUBLE, &sec) >= 0, sec.isFinite {
-                    return KotlinLong(value: Int64(sec * 1000.0))
-                }
-                return nil
-            } ?? nil
-            #else
-            return nil
-            #endif
+            return mpvTime("time-pos", lifecycle: lifecycle, generation: gen).map { KotlinLong(value: $0) }
         case .none:
             return nil
         }
@@ -1762,23 +1787,34 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
             guard sec.isFinite && sec > 0 else { return nil }
             return KotlinLong(value: Int64(sec * 1000.0))
         case .mpv:
-            #if canImport(Libmpv) || canImport(MPVKit)
-            guard let lifecycle, lifecycle.acceptedGenerationMatches(gen) else { return nil }
-            return lifecycle.withActiveHandle { mpv -> KotlinLong? in
-                var sec: Double = 0
-                if mpv_get_property(mpv, "duration", MPV_FORMAT_DOUBLE, &sec) >= 0, sec.isFinite && sec > 0 {
-                    return KotlinLong(value: Int64(sec * 1000.0))
-                }
-                return nil
-            } ?? nil
-            #else
-            return nil
-            #endif
+            guard let ms = mpvTime("duration", lifecycle: lifecycle, generation: gen), ms > 0 else { return nil }
+            return KotlinLong(value: ms)
         case .none:
             return nil
         }
     }
 
+    private func mpvTime(_ property: String, lifecycle: AppleMpvLifecycleCoordinator?, generation: UInt64) -> Int64? {
+        #if canImport(Libmpv) || canImport(MPVKit)
+        if let lifecycle, lifecycle.acceptedGenerationMatches(generation) {
+            let current = lifecycle.withActiveHandle { mpv -> Int64? in
+                var sec: Double = 0
+                guard mpv_get_property(mpv, property, MPV_FORMAT_DOUBLE, &sec) >= 0, sec.isFinite else { return nil }
+                return Int64(sec * 1000.0)
+            } ?? nil
+            if let current { rememberMpvTime(property, current, generation: generation) }
+        }
+        #endif
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return openGeneration == generation ? lastMpvTimes[property] : nil
+    }
+
+    func rememberMpvTime(_ property: String, _ milliseconds: Int64, generation: UInt64) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if openGeneration == generation { lastMpvTimes[property] = milliseconds }
+    }
 
     override func bufferedPositionMs() -> Int64 {
         stateLock.lock()
