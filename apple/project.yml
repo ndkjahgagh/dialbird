@@ -35,6 +35,8 @@ targets:
     sources:
       - path: Dialbird/Sources
       - path: Dialbird/Resources
+      - path: ../android/shared-ui/src/commonMain/composeResources/files/dialbird-demo.mp4
+        buildPhase: resources
     settings:
       base:
         PRODUCT_NAME: Dialbird
@@ -61,6 +63,8 @@ targets:
     sources:
       - path: Dialbird/Sources
       - path: Dialbird/Resources
+      - path: ../android/shared-ui/src/commonMain/composeResources/files/dialbird-demo.mp4
+        buildPhase: resources
     settings:
       base:
         PRODUCT_NAME: Dialbird
