@@ -5,6 +5,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnySibling
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
@@ -21,6 +22,8 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.ProvidePlatformBackHost
+import com.dialbird.app.ui.rememberTvFocusRestoreScope
+import com.dialbird.app.ui.settings.cards.PlaybackSettingsCard
 import com.dialbird.app.ui.settings.cards.UdpxyRelaySection
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
@@ -128,6 +131,24 @@ class SourceFilterAndRelayUiTest {
         onNode(hasSetTextAction() or hasText(label(Res.string.settings_udpxy_label))).assertIsNotEnabled()
         onNodeWithText(label(Res.string.common_save)).assertIsNotEnabled()
         onNodeWithText(label(Res.string.common_clear)).assertIsNotEnabled()
+    }
+
+    @Test
+    fun displayModePauseOfZeroIsShownAsAutomatic() = runComposeUiTest {
+        withTestDialbirdStore(channels = emptyList()) { store, _ ->
+            show {
+                PlaybackSettingsCard(
+                    state = store.uiState.value,
+                    viewModel = store,
+                    focusRestore = rememberTvFocusRestoreScope(),
+                    onMarkFocus = { _, _ -> },
+                    onOpenRemoteKeys = {},
+                    onOpenCaptionStyle = {},
+                )
+            }
+            val threeSeconds = hasText(runBlocking { getString(Res.string.common_seconds_short, 3) })
+            onNode(hasText(label(Res.string.common_auto)) and hasAnySibling(threeSeconds)).assertExists()
+        }
     }
 
     @Test

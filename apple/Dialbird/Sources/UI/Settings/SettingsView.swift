@@ -899,7 +899,7 @@ struct SettingsView: View {
                                         model.setAfrSwitchDelayMs(ms)
                                     } label: {
                                         DialbirdPill(
-                                            title: model.loc("common_seconds_short", Int64(ms / 1000)),
+                                            title: ms == 0 ? model.loc("common_auto") : model.loc("common_seconds_short", Int64(ms / 1000)),
                                             isSelected: Int(st.afrSwitchDelayMs) == ms
                                         )
                                     }

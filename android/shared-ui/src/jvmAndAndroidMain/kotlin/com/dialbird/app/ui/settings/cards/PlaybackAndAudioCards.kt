@@ -162,7 +162,8 @@ internal fun PlaybackSettingsCard(
             subtitle = stringResource(Res.string.settings_afr_delay_subtitle),
         ) {
             SETTINGS_AFR_DELAY_OPTIONS_MS.forEach { ms ->
-                DialbirdActionPill(stringResource(Res.string.common_seconds_short, ms / 1000), selected = state.afrSwitchDelayMs == ms, accentTint = DialbirdGold, selectable = true) {
+                val label = if (ms == 0) stringResource(Res.string.common_auto) else stringResource(Res.string.common_seconds_short, ms / 1000)
+                DialbirdActionPill(label, selected = state.afrSwitchDelayMs == ms, accentTint = DialbirdGold, selectable = true) {
                     viewModel.setAfrSwitchDelayMs(ms)
                 }
             }
