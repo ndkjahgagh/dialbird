@@ -6,6 +6,50 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [3.7.0] - 2026-12-23 (`versionCode 370`)
+
+The local database moves to Room schema `v19`. Existing data is kept, but 3.6.6 and earlier cannot open an upgraded database. Each M3U playlist is downloaded in full once after the update.
+
+### Added
+
+- Jellyfin progress made offline or while the server is unreachable is sent when the connection returns.
+- A Plex file that no player can open is converted by the server once, automatically.
+- Catch-up works with providers that only answer the `timeshift.php` address form, including downloads.
+- Guides may use any time zone name. Unknown names count as UTC.
+- The Apple TV guide stays in the same time column when you move up and down, and keeps its time window while you watch a channel.
+- VoiceOver names icon-only buttons on Apple devices and can adjust the playback bar.
+
+### Changed
+
+- A guide refresh writes only the programmes that changed, and an unchanged guide or line-up no longer reloads the app's lists. The database stays smaller.
+- Guides with several feeds, and extra guides, are downloaded again only when the server says they changed.
+- Channel lookups, the guide's rows and channel list filters are prepared off the main thread.
+- A live channel that shows nothing within about 30 seconds stops with an error you can retry.
+- When a provider refuses a stream because the account is in use, Dialbird retries once and then skips other addresses on that account.
+- On accounts with one connection, desktop and Apple devices close the old stream before opening the next.
+- Android remembers for a few hours that a channel needs the compatibility player.
+- Live rewind in the compatibility player on Android stays in memory and no longer writes to storage.
+- Automatic frame rate switching holds playback until the display is ready, for up to 2 seconds.
+- Start Over in a programme's details begins at the start instead of the saved position.
+- Desktop packages include language data only for the app's own languages. On a system set to another language, dates and language names appear in English.
+
+### Fixed
+
+- A film or episode cut off by a lost connection keeps its position instead of being marked as watched, also while casting.
+- Retry limits are reset only after 8 seconds of steady playback, so a failing stream no longer reopens endlessly.
+- A picture that freezes while sound continues is noticed again after an earlier recovery on desktop, and is detected on Apple devices.
+- Live channels on Apple devices no longer inherit the speed of the last film.
+- Saved audio and subtitle choices are applied to tracks that appear late.
+- One damaged programme no longer discards a whole guide.
+- A playlist reply with less than half the usual channels is held until a second refresh confirms it.
+- Favourites follow Xtream and portal channels when the provider changes their IDs and the match is unambiguous.
+- Playlists with more than 150,000 entries can be used by choosing groups. Without a choice, the first 150,000 channels are imported with a warning.
+- Portal and Dispatcharr refreshes share one sign-in with playback and recordings.
+- Long downloads that keep making progress no longer stop after 64 reconnects.
+- A slow Plex server is no longer mistaken for an unreachable one, and paused casts from Plex and Jellyfin stay connected.
+- Jellyfin start and stop reports are sent in order, and Jellyfin is told the picture size and bit depth the device can decode.
+- Provider logins inside stream addresses are hidden in every log.
+
 ## [3.6.6] - 2026-12-23 (`versionCode 366`)
 
 The local database moves to Room schema `v18`. Existing watch progress is kept, but 3.6.5 and earlier cannot open an upgraded database.
