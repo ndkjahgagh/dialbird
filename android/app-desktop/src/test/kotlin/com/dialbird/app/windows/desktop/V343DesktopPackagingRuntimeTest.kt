@@ -3,6 +3,7 @@ package com.dialbird.app.windows.desktop
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.net.DesktopSystemTrust
 import com.dialbird.app.data.net.PlatformTrust
+import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.vm.core.LocaleHost
 import com.dialbird.app.data.net.DesktopCaBundleExporter
 import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
@@ -102,6 +103,11 @@ class V343DesktopPackagingRuntimeTest {
         assertEquals("app-desktop/build.gradle.kts and build-msix.ps1 jlink module lists must be identical", msix, gradle)
         for (required in listOf("jdk.crypto.mscapi", "jdk.accessibility", "jdk.crypto.ec", "java.naming", "java.security.jgss")) {
             assertTrue("jlink runtime must include $required", required in msix)
+        }
+        val shippedLanguages = DialbirdLocales.SUPPORTED.map { it.tag.substringBefore('-') }.toSet()
+        for (script in listOf("android/app-desktop/build.gradle.kts", "windows/scripts/build-msix.ps1")) {
+            val locales = Regex("--include-locales=([a-z,]+)").find(repoFile(script).readText())?.groupValues?.get(1)
+            assertEquals("$script must keep locale data for every app language", shippedLanguages, locales?.split(',')?.toSet())
         }
         val script = repoFile("windows/scripts/build-msix.ps1").readText()
         assertTrue(script.contains("assistive_technologies=com.sun.java.accessibility.AccessBridge"))
