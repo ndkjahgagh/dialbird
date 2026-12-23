@@ -550,7 +550,7 @@ internal class SettingsCoordinator(
 
     fun reprojectForDisplaySettings() {
         val st = store.uiStateHolder.value
-        val raw = store.catalogProjection.latestRawEnabledChannels.get().ifEmpty { st.allEnabledChannels }
+        val raw = store.catalogProjection.catalogIndex.channels.ifEmpty { st.allEnabledChannels }
         store.jobs.launchTracked(store.parentScope) {
             store.catalogProjection.projectCatalogOffMain(
                 sources = st.sources,

@@ -102,10 +102,7 @@ class DvrControllerTest {
             channelPrefs: Map<String, ChannelPrefEntity>,
             profile: UserProfileEntity,
         ) = allows && channel.channelId !in blockedIds
-        override fun rawEnabledChannelsById(): Map<String, ChannelEntity> = raw
-        override fun enabledChannelsById(): Map<String, ChannelEntity> = emptyMap()
-        override fun rawChannelsByFeedKey(): Map<String, List<ChannelEntity>> = emptyMap()
-        override fun rawChannelsByNormTitle(): Map<String, List<ChannelEntity>> = emptyMap()
+        override fun catalogIndex() = com.dialbird.app.store.CatalogIndex(raw.values.toList())
     }
 
     private class FakePlatform : DvrPlatform {

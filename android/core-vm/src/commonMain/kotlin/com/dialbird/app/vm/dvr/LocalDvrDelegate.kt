@@ -374,22 +374,19 @@ internal class LocalDvrDelegate(
     fun canAccessRecording(item: Recording): Boolean {
         val state = ctx.ui.value
         val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
-        val byId = ctx.host.rawEnabledChannelsById().ifEmpty {
-            ctx.host.enabledChannelsById().ifEmpty { state.allEnabledChannels.associateBy { it.channelId } }
-        }
-        val useRawSecondary = ctx.host.rawEnabledChannelsById().isNotEmpty() && byId === ctx.host.rawEnabledChannelsById()
+        val raw = ctx.host.catalogIndex().ifEmpty(state.allEnabledChannels)
         if (!ParentalGate.allowsRecording(
                 recording = item,
-                channelsById = byId,
+                channelsById = raw.byId,
                 rules = effRules,
                 channelPrefs = state.channelPrefs,
-                channelsByFeedKey = if (useRawSecondary) ctx.host.rawChannelsByFeedKey() else null,
-                channelsByNormTitle = if (useRawSecondary) ctx.host.rawChannelsByNormTitle() else null,
+                channelsByFeedKey = raw.byFeedKey,
+                channelsByNormTitle = if (effRules.restricted) raw.byNormTitle else null,
             )
         ) {
             return false
         }
-        val ch = byId[item.channelId]
+        val ch = raw.byId[item.channelId]
         if (ch != null) {
             val customGroup = state.channelPrefs[ch.channelId]?.customGroup
             val srcType = state.sources.firstOrNull { it.id == ch.sourceId }?.sourceType

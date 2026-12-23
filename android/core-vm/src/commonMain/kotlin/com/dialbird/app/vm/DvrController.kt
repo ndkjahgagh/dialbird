@@ -15,6 +15,7 @@ import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.ingest.DispatcharrDvrClient
 import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import com.dialbird.app.recording.Recording
+import com.dialbird.app.store.CatalogIndex
 import com.dialbird.app.vm.core.DomainController
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.SmbDvrSecretStore
@@ -50,11 +51,8 @@ interface DvrHost {
         channelPrefs: Map<String, ChannelPrefEntity>,
         profile: UserProfileEntity,
     ): Boolean
-    /** The VM's @Volatile catalogue indexes, returned as the same instances (identity is compared). */
-    fun rawEnabledChannelsById(): Map<String, ChannelEntity>
-    fun enabledChannelsById(): Map<String, ChannelEntity>
-    fun rawChannelsByFeedKey(): Map<String, List<ChannelEntity>>
-    fun rawChannelsByNormTitle(): Map<String, List<ChannelEntity>>
+    /** The loaded catalogue, including channels that parental rules block. */
+    fun catalogIndex(): CatalogIndex
     /** M18: Called after a recording is moved into or restored from per-profile local trash. */
     fun onLocalTrashChanged() = Unit
 }

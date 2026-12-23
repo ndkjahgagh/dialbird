@@ -320,18 +320,14 @@ internal class DeepLinkCoordinator(
                     return false
                 }
                 pendingDeepLink = null
-                val rawById = store.catalogProjection.rawEnabledChannelsById
-                val byId = rawById.ifEmpty {
-                    store.catalogProjection.enabledChannelsById.ifEmpty { st.allEnabledChannels.associateBy { it.channelId } }
-                }
-                val useRawSecondary = rawById.isNotEmpty() && byId === rawById
+                val raw = store.catalogProjection.catalogIndex.ifEmpty(st.allEnabledChannels)
                 val allowed = ParentalGate.allowsRecording(
                     recording = rec,
-                    channelsById = byId,
+                    channelsById = raw.byId,
                     rules = effectiveRules,
                     channelPrefs = st.channelPrefs,
-                    channelsByFeedKey = if (useRawSecondary) store.catalogProjection.rawChannelsByFeedKey else null,
-                    channelsByNormTitle = if (useRawSecondary) store.catalogProjection.rawChannelsByNormTitle else null,
+                    channelsByFeedKey = raw.byFeedKey,
+                    channelsByNormTitle = if (effectiveRules.restricted) raw.byNormTitle else null,
                 )
                 if (!allowed) {
                     store.selectSection(NavSection.SETTINGS)

@@ -455,7 +455,7 @@ internal class NetworkAndChannelDiagnosticsDelegate(
         if (cleanId.isEmpty()) return null
         val boundedDuration = durationSec.coerceIn(1, 30)
         val intervalMs = sampleIntervalMs.coerceIn(1L, 5_000L)
-        val channel = ctx.ui.value.allEnabledChannels.firstOrNull { it.channelId == cleanId }
+        val channel = ctx.host.enabledChannel(cleanId, ctx.ui.value)
         val displayTitle = channel?.let { ctx.host.resolveDisplayChannelTitle(it, ctx.ui.value) }
             ?: ctx.ui.value.singlePlayer.title.ifBlank { cleanId }
 

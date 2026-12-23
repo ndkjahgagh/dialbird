@@ -2,6 +2,7 @@ package com.dialbird.app
 
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.PreferencesEditor
 import com.dialbird.app.data.config.PreferencesStore
@@ -11,12 +12,16 @@ import com.dialbird.app.data.config.StartupCatalogSnapshot
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.mapping.ChannelGrouping
+import com.dialbird.app.recording.Recording
 import com.dialbird.app.sports.UserMarketPrefs
+import com.dialbird.app.store.CatalogIndex
 import com.dialbird.app.store.EpgGuideCoordinator
 import com.dialbird.app.store.SinglePlaybackCoordinator
 import com.dialbird.app.store.StoreBootstrapCoordinator
@@ -55,6 +60,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -518,7 +524,7 @@ class WaveV359CoreVmPerfTest {
             val ch3 = testChannel("c3")
             val ch4 = testChannel("c4")
             val all = listOf(ch1, ch2, ch3, ch4)
-            store.catalogProjection.rawEnabledChannelsById = all.associateBy { it.channelId }
+            store.catalogProjection.catalogIndex = CatalogIndex(all)
             store.catalogProjection.enabledChannelsById = all.associateBy { it.channelId }
             store.mutableUiState.update {
                 it.copy(
@@ -580,13 +586,11 @@ class WaveV359CoreVmPerfTest {
             val ch1 = testChannel("c1", sourceId = "s-dsp", title = "Live One", canonicalKey = "canon:one")
             val ch2 = testChannel("c2", sourceId = "s-dsp", title = "Live One Backup", canonicalKey = "canon:one")
             val ch3 = testChannel("c3", sourceId = "s-dsp", title = "Live Three", canonicalKey = "canon:three")
-            val mapById = mapOf("c1" to ch1, "c2" to ch2, "c3" to ch3)
 
-            // Intentionally leave allEnabledChannels EMPTY while populating rawEnabledChannelsById
+            // Intentionally leave allEnabledChannels EMPTY while populating the catalogue index
             // to prove lookups succeed via the O(1) map (not a linear allEnabledChannels scan).
-            store.catalogProjection.rawEnabledChannelsById = mapById
+            store.catalogProjection.catalogIndex = CatalogIndex(listOf(ch1, ch2, ch3))
             store.catalogProjection.enabledChannelsById = emptyMap()
-            store.catalogProjection.rawChannelsByFeedKey = mapOf("canon:one" to listOf(ch1, ch2))
             store.mutableUiState.update {
                 it.copy(
                     sources = listOf(src),
@@ -610,5 +614,136 @@ class WaveV359CoreVmPerfTest {
             store.recallLastChannel()
             assertEquals("c3", store.uiState.value.singlePlayer.activeChannelId)
         }
+    }
+
+    // ==================== Catalogue index ====================
+
+    private suspend fun DialbirdStore.publishCatalog(channels: List<ChannelEntity>) {
+        catalogProjection.catalogIndex = CatalogIndex(channels)
+        assertTrue(catalogProjection.projectCatalogOffMain(listOf(testSource()), channels))
+    }
+
+    @Test
+    fun publishedPositionsAlwaysBelongToTheirList() = runDeterministicStoreTest { store, _, _, _ ->
+        val catalog = store.catalogProjection
+        store.publishCatalog((1..6).map { testChannel("a$it") })
+        val first = store.uiState.value.visibleChannels
+        val positions = catalog.visiblePositions(first)
+        assertEquals(first.withIndex().associate { it.value.channelId to it.index }, positions)
+
+        store.mutableUiState.update { it.copy(favoriteChannelIds = setOf("a3")) }
+        assertEquals(listOf("a3"), catalog.favoriteNavigationChannelsFor(store.uiState.value).map { it.channelId })
+        assertSame(positions, catalog.visiblePositions(store.uiState.value.visibleChannels))
+
+        val before = store.uiState.value
+        store.publishCatalog((4..9).map { testChannel("a$it") })
+        val second = store.uiState.value.visibleChannels
+        assertEquals(second.withIndex().associate { it.value.channelId to it.index }, catalog.visiblePositions(second))
+        // A reader that still holds the previous list keeps getting that list's channels.
+        assertEquals(positions, catalog.visiblePositions(first))
+        assertEquals("a1", catalog.visibleChannel("a1", before)?.channelId)
+        assertNull(catalog.visibleChannel("a1", store.uiState.value))
+    }
+
+    @Test
+    fun indexedLookupsNeverReturnBlockedOrHiddenChannels() = runDeterministicStoreTest { store, _, _, _ ->
+        val all = listOf(testChannel("open"), testChannel("blocked", bucket = "Late"), testChannel("tucked", bucket = "Hidden"))
+        store.mutableUiState.update {
+            it.copy(
+                parent = ParentRules(enabled = true, groups = setOf("Late")),
+                hiddenGroups = setOf("Hidden"),
+            )
+        }
+        store.publishCatalog(all)
+        val state = store.uiState.value
+        val catalog = store.catalogProjection
+        assertEquals(setOf("open", "blocked", "tucked"), catalog.catalogIndex.byId.keys)
+        assertNull(catalog.enabledChannel("blocked", state))
+        assertNull(catalog.enabledChannel("blocked", state.copy(allEnabledChannels = all)))
+        assertNotNull(catalog.enabledChannel("tucked", state))
+        assertNull(catalog.visibleChannel("blocked", state))
+        assertNull(catalog.visibleChannel("tucked", state))
+        assertNotNull(catalog.visibleChannel("open", state))
+    }
+
+    @Test
+    fun zapSkipsUnhealthyFeedsButKeepsThePlayingOne() = runDeterministicStoreTest { store, _, _, platform ->
+        store.publishCatalog((1..6).map { testChannel("c$it") })
+        for (active in 1..6) for (delta in listOf(1, -1, 2)) {
+            store.closeSinglePlayer()
+            store.mutableUiState.update { it.copy(showUnhealthyFeeds = true, unhealthyChannelIds = emptySet()) }
+            store.openChannelInSinglePlayer(store.uiState.value.visibleChannels.first { it.channelId == "c$active" })
+            store.mutableUiState.update { it.copy(showUnhealthyFeeds = false, unhealthyChannelIds = setOf("c2", "c3", "c6")) }
+            val shown = store.getActiveChannelNavigationList().map { it.channelId }
+            assertTrue("c$active" in shown)
+            platform.elapsedMs += 5_000L
+            store.zapChannel(delta)
+            val expected = shown[(shown.indexOf("c$active") + delta).mod(shown.size)]
+            assertEquals("from c$active by $delta", expected, store.uiState.value.singlePlayer.activeChannelId)
+        }
+    }
+
+    @Test
+    fun boundedLiveRankingMatchesAFullSort() = runDeterministicStoreTest { store, _, _, platform ->
+        val random = kotlin.random.Random(7)
+        val now = platform.currentTimeMs() / 1000L
+        val channels = (0 until 400).map {
+            testChannel("c$it", title = listOf("news", "News", "NEWS Extra", "news b")[random.nextInt(4)])
+                .copy(heightPx = listOf(0, 720, 1080)[random.nextInt(3)])
+        }
+        fun program(id: String) = EpgProgramEntity(
+            sourceId = "s1", tvgIdLower = id, startEpochSec = now - 60L, endEpochSec = now + 600L, title = "On $id",
+        )
+        val state = store.uiState.value.copy(
+            visibleChannels = channels,
+            epgByChannelId = channels.filterIndexed { i, _ -> i % 2 == 0 }.associate { it.channelId to listOf(program(it.channelId)) },
+        )
+        val guideHits = channels.take(3).map { EpgSearchResult(channel = it, program = program(it.channelId)) }
+        val order = compareBy<ChannelEntity>({ -it.heightPx }, { it.title.lowercase() }, { it.channelId })
+        for (limit in listOf(1, 3, 4, 40, 150)) {
+            val hits = store.epgGuide.collectLiveNowMatches(
+                state, "news", limit, precomputedEpg = guideHits, precomputedChannelIds = channels.mapTo(HashSet()) { it.channelId },
+            )
+            val expected = channels.take(3).sortedWith(order) + channels.drop(3).sortedWith(order)
+            assertEquals(expected.take(limit).map { it.channelId }, hits.map { it.channel.channelId })
+            hits.forEach { hit ->
+                val expectedProgram = if (hit.matchKind == LiveSearchMatchKind.EPG_LIVE) program(hit.channel.channelId)
+                else state.epgByChannelId[hit.channel.channelId]?.single()
+                assertEquals(expectedProgram, hit.program)
+            }
+        }
+    }
+
+    @Test
+    fun titleLookupIsBuiltOnceAndOnlyForRestrictedProfiles() = runDeterministicStoreTest { store, _, _, _ ->
+        var scans = 0
+        val rows = listOf(testChannel("kid", title = "Cartoons"), testChannel("late", title = "Late Show", bucket = "Late"))
+        val raw = CatalogIndex(object : AbstractList<ChannelEntity>() {
+            override val size get() = rows.size
+            override fun get(index: Int) = rows[index]
+            override fun iterator(): Iterator<ChannelEntity> = rows.iterator().also { scans++ }
+        })
+        val built = scans
+        val profile = store.uiState.value.activeProfile.id
+        fun shared(id: String, title: String) = Recording(
+            id = id, title = id, channelId = "nas_$id", channelTitle = title, sourceId = Recording.NAS_SHARED_SOURCE_ID,
+            groupKey = "Shared", feedKey = "", startMs = 1L, endMs = 2L,
+        )
+        val recordings = listOf(shared("r1", "Cartoons"), shared("r2", "Late Show"), shared("r3", "Unknown"))
+        val items = recordings.map {
+            PlaybackProgressEntity(
+                itemKey = "$profile:${it.id}", itemId = it.id, itemType = "recording", title = it.title,
+                positionMs = 1L, durationMs = 10L, updatedAtEpochMs = 1L, profileId = profile,
+            )
+        }
+        fun kept(rules: ParentRules) = store.parentalSession
+            .filterContinueWatchingForParent(items, rules, recordings, raw = raw).map { it.itemId }
+
+        assertEquals(listOf("r1", "r2", "r3"), kept(ParentRules()))
+        assertEquals(built, scans)
+        val restricted = ParentRules(enabled = true, groups = setOf("Late"))
+        assertEquals(listOf("r1"), kept(restricted))
+        assertEquals(listOf("r1"), kept(restricted))
+        assertEquals(built + 1, scans)
     }
 }

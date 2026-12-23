@@ -45,7 +45,6 @@ import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.ToastAction
 import com.dialbird.app.vm.core.VmAtomicLong
-import com.dialbird.app.vm.core.VmAtomicReference
 import com.dialbird.app.vm.core.SuspendStartupCatalogReader
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.audioOutputLabel
@@ -80,37 +79,14 @@ import kotlin.concurrent.Volatile
 internal class CatalogProjectionCoordinator(
     private val store: DialbirdStore,
 ) {
-    val latestRawEnabledChannels = VmAtomicReference<List<ChannelEntity>>(emptyList())
+    /** The loaded catalogue before profile and parental rules. */
+    @Volatile
+    var catalogIndex: CatalogIndex = CatalogIndex.EMPTY
+
+    val rawEnabledChannelsById: Map<String, ChannelEntity> get() = catalogIndex.byId
 
     @Volatile
-    var rawEnabledChannelsById: Map<String, ChannelEntity> = emptyMap()
-
-    @Volatile
-    var rawChannelsByFeedKey: Map<String, List<ChannelEntity>> = emptyMap()
-
-    @Volatile
-    private var rawChannelsForNormTitle: List<ChannelEntity> = emptyList()
-
-    @Volatile
-    private var rawChannelsByNormTitleCache: Pair<List<ChannelEntity>, Map<String, List<ChannelEntity>>>? = null
-
-    /** A3 lazy normTitle index: avoids normalizing 50k+ channel titles on every catalog reload until queried. */
-    val rawChannelsByNormTitle: Map<String, List<ChannelEntity>>
-        get() {
-            val snapshot = rawChannelsForNormTitle
-            rawChannelsByNormTitleCache?.takeIf { it.first === snapshot }?.let { return it.second }
-            if (snapshot.isEmpty()) return emptyMap()
-            val byTitle = HashMap<String, MutableList<ChannelEntity>>()
-            for (ch in snapshot) {
-                val nt = ParentalGate.normalizeTitleForMatch(ch.title)
-                if (nt.isNotEmpty()) byTitle.getOrPut(nt) { ArrayList(2) }.add(ch)
-            }
-            if (rawChannelsForNormTitle === snapshot) rawChannelsByNormTitleCache = snapshot to byTitle
-            return byTitle
-        }
-
-    @Volatile
-    var rawChannelsByTvgIdLower: Map<String, List<ChannelEntity>> = emptyMap()
+    private var visibleIndex = VisibleIndex(emptyList())
 
     @Volatile
     var enabledChannelsById: Map<String, ChannelEntity> = emptyMap()
@@ -224,44 +200,31 @@ internal class CatalogProjectionCoordinator(
     internal val channelGroupingMutex = Mutex()
     private var dbObserverJobs: List<Job> = emptyList()
 
-    private var cachedVisibleNavKey: Pair<List<ChannelEntity>, Set<String>>? = null
-    private var cachedVisibleIndexById: Map<String, Int> = emptyMap()
-    private var cachedFavoriteNavChannels: List<ChannelEntity> = emptyList()
+    @Volatile
+    private var cachedFavoriteNav: Triple<List<ChannelEntity>, Set<String>, List<ChannelEntity>>? = null
 
-    fun updateRawEnabledIndexes(channels: List<ChannelEntity>) {
-        rawEnabledChannelsById = channels.associateBy { it.channelId }
-        val byFeed = HashMap<String, MutableList<ChannelEntity>>()
-        val byTvg = HashMap<String, MutableList<ChannelEntity>>()
-        for (ch in channels) {
-            val fk = ch.canonicalKey.trim()
-            if (fk.isNotEmpty()) byFeed.getOrPut(fk) { ArrayList(2) }.add(ch)
-            if (ch.tvgIdLower.isNotEmpty()) byTvg.getOrPut(ch.tvgIdLower) { ArrayList(2) }.add(ch)
-        }
-        rawChannelsByFeedKey = byFeed
-        rawChannelsForNormTitle = channels
-        rawChannelsByNormTitleCache = null
-        rawChannelsByTvgIdLower = byTvg
+    /** Each channel's position in [channels], ready made when that list is the published one. */
+    fun visiblePositions(channels: List<ChannelEntity>): Map<String, Int> =
+        visibleIndex.let { if (it.channels === channels) it.positions else channelPositions(channels) }
+
+    /** A channel in the shown list, so never one from a hidden group. */
+    fun visibleChannel(channelId: String, state: MainUiState): ChannelEntity? {
+        val index = visibleIndex
+        if (index.channels !== state.visibleChannels) return state.visibleChannels.firstOrNull { it.channelId == channelId }
+        return index.positions[channelId]?.let(index.channels::get)
     }
 
-    fun visibleIndexFor(state: MainUiState): Map<String, Int> {
-        val prevKey = cachedVisibleNavKey
-        if (prevKey != null && prevKey.first === state.visibleChannels && prevKey.second === state.favoriteChannelIds) {
-            return cachedVisibleIndexById
-        }
-        val idxMap = HashMap<String, Int>(state.visibleChannels.size)
-        for (i in state.visibleChannels.indices) {
-            idxMap[state.visibleChannels[i].channelId] = i
-        }
-        val favList = ChannelDirectoryPolicy.resolveFavoriteChannels(state.visibleChannels, state.favoriteChannelIds)
-        cachedVisibleIndexById = idxMap
-        cachedFavoriteNavChannels = favList
-        cachedVisibleNavKey = state.visibleChannels to state.favoriteChannelIds
-        return idxMap
-    }
+    /** A channel the profile's rules allow. The state is searched only while no catalogue has loaded. */
+    fun enabledChannel(channelId: String, state: MainUiState): ChannelEntity? = enabledChannelsById[channelId]
+        ?: if (catalogIndex.channels.isEmpty()) state.allEnabledChannels.firstOrNull { it.channelId == channelId } else null
 
     fun favoriteNavigationChannelsFor(state: MainUiState): List<ChannelEntity> {
-        visibleIndexFor(state)
-        return cachedFavoriteNavChannels
+        cachedFavoriteNav?.let { (channels, ids, favorites) ->
+            if (channels === state.visibleChannels && ids === state.favoriteChannelIds) return favorites
+        }
+        return ChannelDirectoryPolicy.resolveFavoriteChannels(state.visibleChannels, state.favoriteChannelIds).also {
+            cachedFavoriteNav = Triple(state.visibleChannels, state.favoriteChannelIds, it)
+        }
     }
 
     fun launchStartupCatalogCacheLoad() {
@@ -302,21 +265,23 @@ internal class CatalogProjectionCoordinator(
             }
             return
         }
-        if (cacheEnabled && snap != null && catalogProjectionGen.get() == 0L && latestRawEnabledChannels.get().isEmpty()) {
+        if (cacheEnabled && snap != null && catalogProjectionGen.get() == 0L && catalogIndex.channels.isEmpty()) {
                 val cachedSources = StartupCatalogCache.toSourceEntities(snap)
                     .map { it.withDispatcharrConnectionPolicy(store.secretStore::getSecrets) }
                 val cachedChannels = StartupCatalogCache.toChannelEntities(snap, parentRules, activeProfile = activeProf)
                 val cachedEpg = StartupCatalogCache.toEpgSummaryMap(snap)
                 val cachedById = cachedChannels.associateBy { it.channelId }
+                val cachedVisible = VisibleIndex(cachedChannels)
                 withContext(store.mainImmediate) {
                     var appliedStartupCache = false
                     store.uiStateHolder.update { cur ->
                         if (catalogProjectionGen.get() == 0L &&
-                            latestRawEnabledChannels.get().isEmpty() &&
+                            catalogIndex.channels.isEmpty() &&
                             cur.activeProfile == activeProf &&
                             !cur.effectiveParentRules.enabled
                         ) {
                             enabledChannelsById = cachedById
+                            visibleIndex = cachedVisible
                             appliedStartupCache = true
                             val baseNext = cur.copy(
                                 hasLoadedCatalog = true,
@@ -416,13 +381,13 @@ internal class CatalogProjectionCoordinator(
         // AND-4: the locked placeholder's empty favorites must not wipe the launcher row; re-synced after the switch.
         if (store.uiStateHolder.value.isProfileSelectionRequired) return
         val snap = store.uiStateHolder.value
-        val rawChannels = latestRawEnabledChannels.get().ifEmpty { snap.allEnabledChannels }
+        val rawChannels = catalogIndex.channels.ifEmpty { snap.allEnabledChannels }
         if (!snap.hasLoadedCatalog || (rawChannels.isEmpty() && snap.sources.any { it.enabled })) return
         store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_TV_HOME_SYNC, store.ioDispatcher) {
             delay(500L)
             val st = store.uiStateHolder.value
             if (st.isProfileSelectionRequired) return@launchKeyed
-            val latestRaw = latestRawEnabledChannels.get().ifEmpty { st.allEnabledChannels }
+            val latestRaw = catalogIndex.channels.ifEmpty { st.allEnabledChannels }
             if (!st.hasLoadedCatalog || (latestRaw.isEmpty() && st.sources.any { it.enabled })) return@launchKeyed
             val byId = enabledChannelsById
             val orderedFavs = st.favoriteOrderIds.mapNotNull { byId[it] }
@@ -463,9 +428,8 @@ internal class CatalogProjectionCoordinator(
             delay(400L)
             val st = store.uiStateHolder.value
             if (st.isProfileSelectionRequired) return@launchKeyed
-            val rawChannels = latestRawEnabledChannels.get().ifEmpty { st.allEnabledChannels }
+            val raw = catalogIndex.takeIf { it.channels.isNotEmpty() }
             if (!st.hasLoadedCatalog || !hasLoadedRecordings || !hasLoadedReplays) return@launchKeyed
-            val useRawIndexes = latestRawEnabledChannels.get().isNotEmpty() && rawEnabledChannelsById.isNotEmpty()
             val trashed = st.trashedRecordingIds
             val visibleProgress = if (trashed.isEmpty()) progressItems else progressItems.filterNot {
                 (it.itemType.equals("recording", ignoreCase = true) || it.itemType.equals("dvr", ignoreCase = true)) &&
@@ -475,12 +439,12 @@ internal class CatalogProjectionCoordinator(
             store.tvHomeHook.publishWatchNext(
                 progressItems = visibleProgress,
                 recordings = visibleRecordings,
-                allEnabledChannels = rawChannels,
+                allEnabledChannels = raw?.channels ?: st.allEnabledChannels,
                 liveReplayIds = st.sportsReplays.map { it.replayId }.toSet(),
                 channelPrefs = st.channelPrefs,
-                channelsByIdOverride = if (useRawIndexes) rawEnabledChannelsById else null,
-                channelsByFeedKey = if (useRawIndexes) rawChannelsByFeedKey else null,
-                channelsByNormTitle = if (useRawIndexes) rawChannelsByNormTitle else null,
+                channelsByIdOverride = raw?.byId,
+                channelsByFeedKey = raw?.byFeedKey,
+                channelsByNormTitle = raw?.byNormTitle,
             )
             lastWatchNextPublishElapsedMs = store.storePlatform.elapsedRealtimeMs()
             pendingWatchNextDeferred = false
@@ -508,7 +472,7 @@ internal class CatalogProjectionCoordinator(
             val uiSnap = store.uiStateHolder.value
             val alreadyPublishedSame = !force &&
                 catalogProjectionGen.get() > 0L &&
-                latestRawEnabledChannels.get().isNotEmpty() &&
+                catalogIndex.channels.isNotEmpty() &&
                 lastObservedCatalogRev == catalogRev &&
                 lastObservedSourceKeys == curSourceKeys &&
                 lastObservedGroupPrefs == groupPrefsList &&
@@ -518,8 +482,7 @@ internal class CatalogProjectionCoordinator(
             if (alreadyPublishedSame) return@withLock
             val rawAllEnabled = withContext(store.ioDispatcher) {
                 store.db.readChannelCatalog(rawEnabledChannelsById).also {
-                    latestRawEnabledChannels.set(it)
-                    updateRawEnabledIndexes(it)
+                    catalogIndex = CatalogIndex(it)
                 }
             }
             val groupMap = groupPrefsList.associateBy { it.groupKey }
@@ -577,6 +540,7 @@ internal class CatalogProjectionCoordinator(
         val effContinueWatching = allProgressRows
         val effVodDownloads = currentRawDownloads(snap)
         val enabled = effSources.filter { it.enabled }
+        val loadedIndex = catalogIndex
 
         val computed = withContext(store.defaultDispatcher) {
             val profilePredicate = if (hasProfileFilter) {
@@ -617,23 +581,14 @@ internal class CatalogProjectionCoordinator(
                 activeProfile = effProfile,
                 parentAlreadyFiltered = true,
             )
-            val useRawIndexes = rawAllEnabled === latestRawEnabledChannels.get() &&
-                rawEnabledChannelsById.size == rawAllEnabled.size &&
-                rawEnabledChannelsById.isNotEmpty()
-            val allowedById = if (allowed === rawAllEnabled && useRawIndexes) {
-                rawEnabledChannelsById
-            } else {
-                allowed.associateBy { it.channelId }
-            }
+            val raw = if (loadedIndex.channels === rawAllEnabled) loadedIndex else CatalogIndex(rawAllEnabled)
+            val allowedById = if (allowed === rawAllEnabled) raw.byId else allowed.associateBy { it.channelId }
             val filteredCw = store.parentalSession.filterContinueWatchingForParent(
                 items = effContinueWatching,
                 parent = snap.parent,
                 recordings = effRecordings,
-                allEnabledChannels = rawAllEnabled,
+                raw = raw,
                 channelPrefs = effChannelPrefs,
-                channelsByIdOverride = if (useRawIndexes) rawEnabledChannelsById else null,
-                channelsByFeedKey = if (useRawIndexes) rawChannelsByFeedKey else null,
-                channelsByNormTitle = if (useRawIndexes) rawChannelsByNormTitle else null,
                 activeProfile = effProfile,
                 vodDownloads = effVodDownloads,
                 stateForOfflineCheck = snap,
@@ -676,7 +631,7 @@ internal class CatalogProjectionCoordinator(
                     .filter { ChannelGrouping.isManualKey(it.canonicalKey) }.groupBy { it.canonicalKey },
                 allowed = allowed,
                 allowedById = allowedById,
-                visible = visibleFiltered,
+                visible = VisibleIndex(visibleFiltered),
                 buckets = orderedBuckets,
                 continueWatching = filteredCw.take(30),
                 progressByKey = progressMap,
@@ -696,6 +651,7 @@ internal class CatalogProjectionCoordinator(
                 return@update cur
             }
             enabledChannelsById = computed.allowedById
+            visibleIndex = computed.visible
             manualFeedGroups = computed.manualGroups
             published = true
             val next = cur.copy(
@@ -708,7 +664,7 @@ internal class CatalogProjectionCoordinator(
                 channelGrouping = computed.grouping,
                 channelGroupingProfileId = effProfile.id,
                 allEnabledChannels = computed.allowed,
-                visibleChannels = computed.visible,
+                visibleChannels = computed.visible.channels,
                 ftsSearchChannelIds = null,
                 epgSearchResults = emptyList(),
                 liveNowSearchResults = emptyList(),
@@ -737,6 +693,8 @@ internal class CatalogProjectionCoordinator(
             }
         }
         if (!published) return false
+        // The first tune looks up feeds by title, so prepare that lookup before it is needed.
+        store.jobs.launchTracked(store.parentScope, store.defaultDispatcher) { loadedIndex.byNormTitle }
         // A nonempty previous result may still omit a newly visible group.
         store.uiStateHolder.value.directorySearchQuery.takeIf { it.isNotBlank() }?.let {
             store.epgGuide.setDirectorySearchQuery(it)
@@ -744,7 +702,7 @@ internal class CatalogProjectionCoordinator(
         store.diagnostics.retainSources(enabled.mapTo(mutableSetOf()) { it.id })
         store.sports.invalidateMatchCache()
         if (!store.uiStateHolder.value.isSyncing) {
-            store.sync.publishSyncStatusText(store.sync.computeIdleSyncStatusText(effSources, computed.visible.size))
+            store.sync.publishSyncStatusText(store.sync.computeIdleSyncStatusText(effSources, computed.visible.channels.size))
         }
         store.multiView.enforceMultiViewBudgetOnActiveSlots(computed.budget)
         store.rehydratePendingCastTargetIfNeededInternal()
@@ -762,7 +720,7 @@ internal class CatalogProjectionCoordinator(
             maybeRestoreProcessDeathState(computed.allowed)
             val deepLinkConsumed = store.deepLinks.maybeExecutePendingDeepLink()
             if (!deepLinkConsumed && store.deepLinks.pendingDeepLink == null) {
-                store.deepLinks.maybeAutoResumeLastChannel(computed.visible)
+                store.deepLinks.maybeAutoResumeLastChannel(computed.visible.channels)
             }
         }
         return true
@@ -773,7 +731,7 @@ internal class CatalogProjectionCoordinator(
         val manualGroups: Map<String, List<ChannelEntity>>,
         val allowed: List<ChannelEntity>,
         val allowedById: Map<String, ChannelEntity>,
-        val visible: List<ChannelEntity>,
+        val visible: VisibleIndex,
         val buckets: List<String>,
         val continueWatching: List<PlaybackProgressEntity>,
         val progressByKey: Map<String, PlaybackProgressEntity>,
@@ -823,7 +781,6 @@ internal class CatalogProjectionCoordinator(
             items = items.filter { it.profileId == state.activeProfile.id },
             parent = state.parent,
             recordings = state.recordings,
-            allEnabledChannels = latestRawEnabledChannels.get().ifEmpty { state.allEnabledChannels },
             channelPrefs = state.channelPrefs,
             activeProfile = state.activeProfile,
             vodDownloads = state.vodDownloads,
@@ -880,13 +837,11 @@ internal class CatalogProjectionCoordinator(
                 val snap = store.uiStateHolder.value
                 val progress = allProgressRows
                 val projection = withContext(store.defaultDispatcher) {
-                    val rawChannels = latestRawEnabledChannels.get().ifEmpty { snap.allEnabledChannels }
                     val recs = store.parentalSession.filterRecordingsForState(all, snap)
                     val cw = store.parentalSession.filterContinueWatchingForParent(
                         items = progress,
                         parent = snap.parent,
                         recordings = recs,
-                        allEnabledChannels = rawChannels,
                         channelPrefs = snap.channelPrefs,
                         activeProfile = snap.activeProfile,
                         vodDownloads = currentRawDownloads(snap),
@@ -925,12 +880,10 @@ internal class CatalogProjectionCoordinator(
                 allProgressRows = items
                 val snap = store.uiStateHolder.value
                 val (filteredCw, progressMap, unifiedCw) = withContext(store.defaultDispatcher) {
-                    val rawChannels = latestRawEnabledChannels.get().ifEmpty { snap.allEnabledChannels }
                     val cw = store.parentalSession.filterContinueWatchingForParent(
                         items = items,
                         parent = snap.parent,
                         recordings = snap.recordings,
-                        allEnabledChannels = rawChannels,
                         channelPrefs = snap.channelPrefs,
                         activeProfile = snap.activeProfile,
                         vodDownloads = currentRawDownloads(snap),
@@ -1061,12 +1014,11 @@ internal class CatalogProjectionCoordinator(
                 val rawAllEnabled = if (sourcesCatalogChanged) {
                     withContext(store.ioDispatcher) {
                         store.db.readChannelCatalog(rawEnabledChannelsById).also {
-                            latestRawEnabledChannels.set(it)
-                            updateRawEnabledIndexes(it)
+                            catalogIndex = CatalogIndex(it)
                         }
                     }
                 } else {
-                    latestRawEnabledChannels.get()
+                    catalogIndex.channels
                 }
                 val groupMap = groupPrefsList.associateBy { it.groupKey }
                 val hiddenSet = groupPrefsList.filter { it.hidden }.map { it.groupKey }.toSet()
@@ -1167,12 +1119,10 @@ internal class CatalogProjectionCoordinator(
                 val progress = allProgressRows
                 val projection = withContext(store.defaultDispatcher) {
                     val dls = downloads.filter { store.parentalSession.canAccessOfflineDownload(it, snap) }
-                    val rawChannels = latestRawEnabledChannels.get().ifEmpty { snap.allEnabledChannels }
                     val cw = store.parentalSession.filterContinueWatchingForParent(
                         items = progress,
                         parent = snap.parent,
                         recordings = snap.recordings,
-                        allEnabledChannels = rawChannels,
                         channelPrefs = snap.channelPrefs,
                         activeProfile = snap.activeProfile,
                         vodDownloads = downloads,
@@ -1356,12 +1306,10 @@ internal class CatalogProjectionCoordinator(
                     val projection = withContext(store.defaultDispatcher) {
                         val dls = rawDls.filter { store.parentalSession.canAccessOfflineDownload(it, snap) }
                         val wl = store.parentalSession.filterVodWatchlistForState(watchlistForProfile, snap)
-                        val rawChannels = latestRawEnabledChannels.get().ifEmpty { snap.allEnabledChannels }
                         val cw = store.parentalSession.filterContinueWatchingForParent(
                             items = progress,
                             parent = snap.parent,
                             recordings = snap.recordings,
-                            allEnabledChannels = rawChannels,
                             channelPrefs = snap.channelPrefs,
                             activeProfile = snap.activeProfile,
                             vodDownloads = rawDls,
@@ -1488,14 +1436,12 @@ internal class CatalogProjectionCoordinator(
         val snap = store.uiStateHolder.value
         if (snap.activeProfile.id != cleanPid) return
         val (filteredDls, filteredWl, filteredCw, progressMap, unifiedCw) = withContext(store.defaultDispatcher) {
-            val rawChannels = latestRawEnabledChannels.get().ifEmpty { snap.allEnabledChannels }
             val dls = typedDownloads.filter { store.parentalSession.canAccessOfflineDownload(it, snap) }
             val wl = store.parentalSession.filterVodWatchlistForState(watchlistForProfile, snap)
             val cw = store.parentalSession.filterContinueWatchingForParent(
                 items = typedProgress,
                 parent = snap.parent,
                 recordings = snap.recordings,
-                allEnabledChannels = rawChannels,
                 channelPrefs = snap.channelPrefs,
                 activeProfile = snap.activeProfile,
                 vodDownloads = typedDownloads,
@@ -1823,10 +1769,7 @@ internal class CatalogProjectionCoordinator(
         state: MainUiState = store.uiStateHolder.value,
     ): String {
         state.channelPrefs[channel.channelId]?.customTitle?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
-        val visibleIdx = visibleIndexFor(state)[channel.channelId]
-        if (visibleIdx != null) {
-            state.visibleChannels.getOrNull(visibleIdx)?.title?.takeIf { it.isNotBlank() }?.let { return it }
-        }
+        visibleChannel(channel.channelId, state)?.title?.takeIf { it.isNotBlank() }?.let { return it }
         return if (state.titleOptimizerEnabled && !SmartChannelMapper.isDispatcharrRow(channel)) {
             TitleOptimizer.cleanSingle(
                 rawTitle = channel.title,
@@ -1903,7 +1846,7 @@ internal class CatalogProjectionCoordinator(
                 val state = store.uiStateHolder.value
                 if (state.activeProfile.id != profileId || state.channelGroupingProfileId != profileId ||
                     state.isMutationRestricted || state.isProfileSelectionRequired ||
-                    !state.enabledModules.iptvLive || latestRawEnabledChannels.get().isEmpty()
+                    !state.enabledModules.iptvLive || catalogIndex.channels.isEmpty()
                 ) return@withLock
                 val changed = state.channelGrouping.edited(
                     edit,
@@ -1931,7 +1874,7 @@ internal class CatalogProjectionCoordinator(
                 }
                 projectCatalogOffMain(
                     sources = current.sources,
-                    rawAllEnabled = latestRawEnabledChannels.get(),
+                    rawAllEnabled = catalogIndex.channels,
                     rebuildEpgAndSports = true,
                 )
             }

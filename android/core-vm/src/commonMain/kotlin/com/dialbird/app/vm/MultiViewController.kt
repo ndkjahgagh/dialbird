@@ -60,6 +60,9 @@ import kotlin.concurrent.Volatile
 
 /** What the multi-view controller needs from the parts of MainViewModel that stay there. */
 interface MultiViewHost {
+    /** The profile's channel with this id, or null when it is unknown or blocked. */
+    fun enabledChannel(channelId: String, state: MainUiState): ChannelEntity? =
+        state.allEnabledChannels.firstOrNull { it.channelId == channelId }
     fun providerPenalty(sourceId: String): Int = 0
     fun isHostForeground(): Boolean
     fun allowsChannelWithPrefs(
@@ -560,7 +563,7 @@ class MultiViewController(
         clearedPeerId: String? = null,
         refusedPeerIds: Set<String> = emptySet(),
     ): Boolean {
-        val failed = state.allEnabledChannels.firstOrNull { it.channelId == previous.channelId } ?: return false
+        val failed = host.enabledChannel(previous.channelId, state) ?: return false
         val index = slot.slotIndex
         val accounts = state.multiViewBudget.accountBySource
         val currentAccount = accounts[failed.sourceId] ?: return false
@@ -703,9 +706,8 @@ class MultiViewController(
             return
         }
         val enabledSourcesById = st.sources.filter { it.enabled }.associateBy { it.id }
-        val enabledById = st.allEnabledChannels.associateBy { it.channelId }
         val surviving = curMv.tileChannels.mapNotNull { old ->
-            enabledById[old.channelId]?.takeIf { it.sourceId in enabledSourcesById }
+            host.enabledChannel(old.channelId, st)?.takeIf { it.sourceId in enabledSourcesById }
         }
         val audibleId = curMv.tileChannels.getOrNull(curMv.audioPlayingTileIndex)?.channelId
         val retained = MultiViewBudgetPolicy.fitSelectionToLayout(surviving, surviving.indexOfFirst { it.channelId == audibleId }, layoutCap)
@@ -1749,25 +1751,10 @@ class MultiViewController(
             }
         }.distinctBy { it.gameId }
         if (liveCandidates.isEmpty()) return emptyList()
-        val wantedFeedIds = HashSet<String>()
-        for (game in liveCandidates) {
-            for (feed in game.feeds) {
-                if (feed.channelId !in state.unhealthyChannelIds) wantedFeedIds.add(feed.channelId)
-            }
-        }
-        if (wantedFeedIds.isEmpty()) return emptyList()
-        val enabledById = HashMap<String, ChannelEntity>(wantedFeedIds.size)
-        for (ch in state.allEnabledChannels) {
-            if (ch.channelId in wantedFeedIds && ch.channelId !in enabledById) {
-                enabledById[ch.channelId] = ch
-                if (enabledById.size == wantedFeedIds.size) break
-            }
-        }
-        if (enabledById.isEmpty()) return emptyList()
         val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
         return liveCandidates.filter { game ->
             game.feeds.any { feed ->
-                val ch = enabledById[feed.channelId] ?: return@any false
+                val ch = host.enabledChannel(feed.channelId, state) ?: return@any false
                 feed.channelId !in state.unhealthyChannelIds && allows(ch)
             }
         }
@@ -1783,7 +1770,6 @@ class MultiViewController(
         if (!budget.isMultiViewSupported) return false
         val cap = maxTilesForEffectiveLayout(budget, state.multiView.layout)
         if (slotIndex !in 0 until cap) return false
-        val enabledById = state.allEnabledChannels.associateBy { it.channelId }
         val orderedFeeds = buildList {
             game.feeds.getOrNull(feedIndex)?.let(::add)
             for (f in game.feeds) {
@@ -1791,11 +1777,11 @@ class MultiViewController(
             }
         }
         val channel = orderedFeeds.firstNotNullOfOrNull { feed ->
-            val ch = enabledById[feed.channelId] ?: return@firstNotNullOfOrNull null
+            val ch = host.enabledChannel(feed.channelId, state) ?: return@firstNotNullOfOrNull null
             if (feed.channelId in state.unhealthyChannelIds) return@firstNotNullOfOrNull null
             ch.takeIf { host.allowsChannelWithPrefs(it, state.effectiveParentRules, state.channelPrefs) }
         } ?: game.primaryChannelId?.let { pId ->
-            enabledById[pId]?.takeIf {
+            host.enabledChannel(pId, state)?.takeIf {
                 pId !in state.unhealthyChannelIds && host.allowsChannelWithPrefs(it, state.effectiveParentRules, state.channelPrefs)
             }
         } ?: return false
