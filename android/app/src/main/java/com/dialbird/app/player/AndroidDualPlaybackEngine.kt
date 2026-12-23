@@ -838,7 +838,7 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
 }
 
 /**
- * Defers constructing [AndroidMpvPlaybackEngine] (and its CA-bundle / timeshift warmup coroutines)
+ * Defers constructing [AndroidMpvPlaybackEngine] (and its CA-bundle warmup coroutine)
  * until a slot actually routes or falls back to libmpv. Safe for lifecycle teardown:
  * [detachIfInitialized] never instantiates the underlying engine if it was never used.
  */
