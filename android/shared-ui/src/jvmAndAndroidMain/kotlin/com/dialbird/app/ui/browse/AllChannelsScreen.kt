@@ -51,6 +51,7 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.player.VerifiedStreamStatsFormatter
+import com.dialbird.app.store.channelPositions
 import com.dialbird.app.ui.LocalDesktopDirectorySearch
 import com.dialbird.app.ui.LocalIsVoiceSearchAvailable
 import com.dialbird.app.ui.LocalLaunchVoiceSearch
@@ -87,6 +88,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
 import java.util.TimeZone
+
+/** Channels for one filter [key], with each channel's position in that same list. A null key means not filtered yet. */
+private class DirectoryResult(val channels: List<ChannelEntity>, val positions: Map<String, Int>, val key: DirectoryFilterKey?)
 
 private fun DirectoryFilterKey.filteredChannels(): List<ChannelEntity> = filterDirectoryChannels(
     baseChannels = baseChannels,
@@ -161,38 +165,30 @@ fun AllChannelsScreen(
     }
     val noFilterNeeded = filterKey.query.isBlank() && !filterKey.favoritesOnly &&
         (filterKey.showUnhealthyFeeds || filterKey.unhealthyChannelIds.isEmpty())
-    // Seed small directories once. Replacing the state also releases the previous result and its key.
+    fun unfiltered() = DirectoryResult(filterKey.baseChannels, viewModel.visiblePositions(filterKey.baseChannels), filterKey)
     var filterState by remember(state.activeProfile.id) {
-        mutableStateOf<Pair<List<ChannelEntity>, DirectoryFilterKey?>>(
-            when {
-                noFilterNeeded -> filterKey.baseChannels to filterKey
-                filterKey.baseChannels.size <= 5_000 -> filterKey.filteredChannels() to filterKey
-                else -> emptyList<ChannelEntity>() to null
-            },
-        )
+        mutableStateOf(if (noFilterNeeded) unfiltered() else DirectoryResult(emptyList(), emptyMap(), null))
     }
     LaunchedEffect(state.activeProfile.id, filterKey) {
-        if (filterState.second == filterKey) return@LaunchedEffect
-        val result = if (noFilterNeeded) {
-            filterKey.baseChannels
-        } else {
-            if (filterKey.query.isNotBlank()) delay(90L)
-            withContext(Dispatchers.Default) { filterKey.filteredChannels() }
+        if (filterState.key == filterKey) return@LaunchedEffect
+        if (noFilterNeeded) {
+            filterState = unfiltered()
+            return@LaunchedEffect
         }
-        filterState = result to filterKey
+        // Wait for a pause in typing, but not when the screen opens with a search already entered.
+        if (filterState.key != null && filterKey.query.isNotBlank()) delay(90L)
+        filterState = withContext(Dispatchers.Default) {
+            val channels = filterKey.filteredChannels()
+            DirectoryResult(channels, channelPositions(channels), filterKey)
+        }
     }
-    val filtered = filterState.first
-    val isFilteringInFlight = filterState.second != filterKey
+    val filtered = filterState.channels
+    val isFilteringInFlight = filterState.key != filterKey
 
     val listState = rememberLazyGridState()
     val nowSecState = rememberEpgNowBucketSecState(state.epgSummaryEpochSec)
-    val targetChannelId = remember(state.lastReturnedChannelId, filtered) {
-        state.lastReturnedChannelId?.takeIf { id -> filtered.any { it.channelId == id } }
-            ?: filtered.firstOrNull()?.channelId
-    }
-    val targetListIndex = remember(targetChannelId, filtered) {
-        if (targetChannelId != null) filtered.indexOfFirst { it.channelId == targetChannelId } else -1
-    }
+    val targetChannelId = state.lastReturnedChannelId?.takeIf { it in filterState.positions } ?: filtered.firstOrNull()?.channelId
+    val targetListIndex = targetChannelId?.let(filterState.positions::get) ?: -1
     val targetFocusRequester = remember { FocusRequester() }
     val filterPillFocusRequester = remember { FocusRequester() }
     val allPreviewController = remember { ChannelListPreviewController() }

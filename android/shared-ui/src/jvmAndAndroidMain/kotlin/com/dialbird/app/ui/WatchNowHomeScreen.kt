@@ -49,6 +49,7 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.config.VodWatchlistItem
@@ -146,6 +147,7 @@ internal object HomeVodAccessPolicy {
         showIptv: Boolean,
         showPlex: Boolean,
         showJellyfin: Boolean,
+        visibleChannel: (String) -> ChannelEntity? = { id -> state.visibleChannels.firstOrNull { it.channelId == id } },
         canPromote: (PlaybackProgressEntity) -> Boolean,
     ): List<PlaybackProgressEntity> {
         val effRules = state.effectiveParentRules
@@ -154,9 +156,6 @@ internal object HomeVodAccessPolicy {
         val restrictedOrScoped = effRules.restricted ||
             state.activeProfile.isKidsProfile ||
             !state.activeProfile.allowedGroupsJson.isNullOrBlank()
-        val channelsById by lazy(LazyThreadSafetyMode.NONE) {
-            state.visibleChannels.associateBy { it.channelId }
-        }
         return state.continueWatching.asSequence()
             .filter { item ->
                 if (item.itemType.equals("live", ignoreCase = true) || item.positionMs <= 0L) return@filter false
@@ -183,7 +182,7 @@ internal object HomeVodAccessPolicy {
                 }
                 val chId = item.channelId?.trim().orEmpty()
                 if (chId.isNotEmpty()) {
-                    val ch = channelsById[chId]
+                    val ch = visibleChannel(chId)
                     if (ch != null) {
                         if (!ParentalGate.allowsChannel(ch, effRules) ||
                             !ProfileController.allowsChannel(ch, state.activeProfile)
@@ -290,6 +289,7 @@ fun WatchNowHomeScreen(
             showIptv = showIptv,
             showPlex = showPlex,
             showJellyfin = showJellyfin,
+            visibleChannel = { viewModel.visibleChannel(it, state) },
             canPromote = viewModel::canPromoteHomeResume,
         )
     }

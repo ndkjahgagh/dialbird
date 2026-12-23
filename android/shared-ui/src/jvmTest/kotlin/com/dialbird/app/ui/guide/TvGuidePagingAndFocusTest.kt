@@ -924,6 +924,7 @@ class TvGuidePagingAndFocusTest {
             showFavoritesOnly = false,
         )
         assertEquals(listOf("ch-1", "ch-2"), base.displayedChannels.map { it.channelId })
+        assertEquals(mapOf("ch-1" to 0, "ch-2" to 1), base.rowIndexById)
         val projection = applyGuideReplayFilter(
             base = base,
             showReplaysOnly = true,
@@ -934,6 +935,13 @@ class TvGuidePagingAndFocusTest {
         assertEquals(1, projection.offlineCount)
         assertEquals(listOf("ch-1"), projection.favoriteChannels.map { it.channelId })
         assertEquals(listOf("ch-1"), projection.displayedChannels.map { it.channelId })
+        assertEquals(mapOf("ch-1" to 0), projection.rowIndexById)
+        // Filtering moves rows, and an unfiltered guide reuses the positions it was given.
+        val sports = listOf(chLiveOnly, chCatchup, chOffline)
+        val positions = mapOf("ch-2" to 0, "ch-1" to 1, "ch-3" to 2)
+        fun rows(bucket: String?) = computeGuideBaseChannelProjection(sports, bucket, emptySet(), true, emptySet(), false, positions).rowIndexById
+        assertEquals(mapOf("ch-1" to 0, "ch-3" to 1), rows("Sports"))
+        assertTrue(rows(null) === positions)
         assertEquals(
             listOf("Yesterday Replay", "Recent Summary Replay"),
             projection.replayFilterResult?.programsByChannelId?.get("ch-1")?.map { it.title },

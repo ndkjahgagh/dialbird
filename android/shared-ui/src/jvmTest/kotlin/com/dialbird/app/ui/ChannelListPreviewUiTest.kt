@@ -19,6 +19,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isFocusable
+import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -136,6 +137,9 @@ class ChannelListPreviewUiTest {
                     }
                 }
             }
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodes(hasText("Alpha Sports") and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
+            }
             onNode(hasText("Alpha Sports") and hasClickAction()).assertIsDisplayed()
             val before = runOnIdle { lookups.get() }
             assertTrue(before > 0)
@@ -148,6 +152,36 @@ class ChannelListPreviewUiTest {
                 onAllNodes(hasText("Bravo News") and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
             }
             onNode(hasText("Alpha Sports") and hasClickAction()).assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun allChannelsRestoresFocusToTheReturnedChannelInAFilteredList() = runComposeUiTest {
+        val channels = (1..40).map {
+            ChannelEntity(channelId = "ch-$it", sourceId = "src-ui", streamRef = "https://example.invalid/$it.ts", title = "Station $it.", visibility = "visible")
+        }
+        val favorites = channels.map { it.channelId }.filterIndexed { i, _ -> i % 2 == 1 }
+        withChannelListUiEnv(channels, favorites = favorites, isTvDevice = true) { store, _ ->
+            val state = store.uiState.value.copy(
+                visibleChannels = channels,
+                favoriteChannelIds = favorites.toSet(),
+                directoryFavoritesOnly = true,
+                lastReturnedChannelId = "ch-30",
+                pendingDirectoryFocusRestore = true,
+                returnToDirectoryFocusSeq = 1,
+            )
+            setContent {
+                val bridge = remember { object : PlatformUiBridge {} }
+                CompositionLocalProvider(LocalIsTvDevice provides true, LocalDialbirdPlatformUi provides bridge) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.requiredSize(1000.dp, 720.dp)) { AllChannelsScreen(state = state, viewModel = store) }
+                    }
+                }
+            }
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodes(hasText("Station 30.") and isFocused()).fetchSemanticsNodes().isNotEmpty()
+            }
+            onNode(hasText("Station 29.") and hasClickAction()).assertDoesNotExist()
         }
     }
 
