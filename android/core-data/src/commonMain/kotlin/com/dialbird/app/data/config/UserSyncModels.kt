@@ -45,6 +45,8 @@ data class SyncedWatchProgress(
     val partIndex: Int = 0,
     val partPositionMs: Long = 0L,
     val deleted: Boolean = false,
+    /** Blank from devices that do not store it. */
+    val contentRating: String = "",
 )
 
 @Serializable

@@ -30,6 +30,7 @@ internal class UnifiedContinueWatchingProjector(
         val replaysLocked = state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays
         for (p in state.continueWatching) {
             if (p.durationMs > 0L && hasReachedWatchedThreshold(p.positionMs, p.durationMs, threshold)) continue
+            if (!ParentalGate.allowsEpgProgramRating(p.contentRating, state.effectiveParentRules)) continue
             var matchedRecording: Recording? = null
             val src = when (p.itemType.lowercase()) {
                 "iptv_vod", "vod" -> {

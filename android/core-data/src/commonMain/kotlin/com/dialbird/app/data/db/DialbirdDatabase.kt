@@ -47,7 +47,7 @@ expect open class DialbirdDatabaseCompanionBase()
         PlexOfflineProgressOutboxEntity::class,
         PlexDownloadRuleEntity::class,
     ],
-    version = 17,
+    version = 18,
     exportSchema = true,
 )
 @ConstructedBy(DialbirdDatabaseConstructor::class)
@@ -420,6 +420,13 @@ abstract class DialbirdDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_17_18 = object : Migration(17, 18) {
+            override fun migrate(connection: SQLiteConnection) {
+                // Rating of the watched item, so the maximum rating also covers Continue Watching.
+                connection.execSQL("ALTER TABLE `playback_progress` ADD COLUMN `contentRating` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             RECORDING_MIGRATION,
             SOURCE_CAPABILITIES,
@@ -437,6 +444,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
             MIGRATION_14_15,
             MIGRATION_15_16,
             MIGRATION_16_17,
+            MIGRATION_17_18,
         )
 
         internal val CHANNELS_FTS_TRIGGER_NAMES = listOf(

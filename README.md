@@ -152,7 +152,7 @@ Choose groups before importing and clear a saved selection even when the provide
   - **Stalker Portal** (HTTPS portal URL + MAC authentication, live channels, EPG & VOD).
   - **HDHomeRun OTA network tuner**: LAN UDP discovery, `/discover.json` and `/lineup.json`, automatic DRM channel skip, private-LAN enforcement, and custom `host[:port][/path]` bases.
   - **Dispatcharr**: single source of truth for channel numbers, names, groups, logos, order, guide mapping, stream failover, and connection budget (`TunerCount`). See [docs/DISPATCHARR.md](docs/DISPATCHARR.md).
-  - **Playlist and guide sync.** Dialbird uses HTTP conditional requests, selective channel imports and scheduled refreshes every 2–24 hours. Room schema `v17` uses `channels_staging` and `epg_programs_staging` for atomic catalog updates.
+  - **Playlist and guide sync.** Dialbird uses HTTP conditional requests, selective channel imports and scheduled refreshes every 2–24 hours. Room schema `v18` uses `channels_staging` and `epg_programs_staging` for atomic catalog updates.
   - **Handheld-Only Google Chromecast:** casts from Android phones and tablets to Google Default Media Receiver with Xtream `.ts` → `.m3u8` adaptation, hardware volume routing, and 1-connection quota handoff (never initialized on TVs).
   - **Privacy & Security First:** Credentials encrypted on-device (Android Keystore AES-256, Windows DPAPI, Apple/macOS Keychain, plus `StreamFieldCipher`). Strict per-source private-LAN / SSRF / DNS-rebinding origin fencing (`OriginZonePolicy`). Zero ads, zero analytics SDKs, zero tracking.
 - **Unified 7 Languages & Full Arabic RTL**
@@ -223,7 +223,7 @@ Configure the same provider and account on each device. Dialbird can now match s
 
 ## Build & Release Output
 
-Dialbird `v3.6.5` builds as `com.dialbird.app` with `versionCode = 365`, `minSdk = 29`, `targetSdk = 36`, and Room schema `v17` (Windows Desktop MSIX `3.6.5.0`, Linux/macOS Desktop `3.6.5`, Apple `3.6.5` / `365`).
+Dialbird `v3.6.5` builds as `com.dialbird.app` with `versionCode = 365`, `minSdk = 29`, `targetSdk = 36`, and Room schema `v18` (Windows Desktop MSIX `3.6.5.0`, Linux/macOS Desktop `3.6.5`, Apple `3.6.5` / `365`).
 
 - **Toolchain:** Checked-in Gradle wrapper (`9.9.4`, JDK 17), Python 3, Android SDK 37.2 + build-tools + cmdline-tools, and NDK `30.0.16248370`.
 - **Android Local Build:** [`android/build-local.ps1`](android/build-local.ps1) builds, tests, lints, R8-minifies, and verifies signed APKs/AAB locally on Windows.

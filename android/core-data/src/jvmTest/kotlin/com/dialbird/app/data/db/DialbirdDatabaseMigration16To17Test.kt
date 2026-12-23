@@ -79,7 +79,7 @@ class DialbirdDatabaseMigration16To17Test {
 
     @Test
     fun migrationDropsOnlyTheUnusedChannelIndexesAndKeepsTheRows() = withMigratedDatabase { db ->
-        assertEquals(listOf("17"), texts(db, "PRAGMA user_version"))
+        assertEquals(listOf("18"), texts(db, "PRAGMA user_version"))
         assertEquals(keptIndexes, channelIndexes(db))
 
         val channel = assertNotNull(db.channelDao().getById("ch1"))

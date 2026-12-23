@@ -1531,6 +1531,14 @@ interface PlaybackProgressDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(entities: List<PlaybackProgressEntity>)
 
+    /** Catch-up saved before ratings were stored, or while the guide had none. */
+    @Query("SELECT * FROM playback_progress WHERE itemType = 'catchup' AND contentRating = ''")
+    fun observeUnratedCatchup(): Flow<List<PlaybackProgressEntity>>
+
+    /** Leaves the position and its timestamp alone, so the row keeps its place and still loses to newer edits. */
+    @Query("UPDATE playback_progress SET contentRating = :contentRating WHERE itemKey = :itemKey AND contentRating = ''")
+    suspend fun fillContentRating(itemKey: String, contentRating: String)
+
     @Query("SELECT * FROM playback_progress WHERE channelId IS NOT NULL")
     suspend fun getAllWithChannelId(): List<PlaybackProgressEntity>
 

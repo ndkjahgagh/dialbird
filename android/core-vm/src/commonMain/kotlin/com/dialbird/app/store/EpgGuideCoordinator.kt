@@ -739,6 +739,25 @@ internal class EpgGuideCoordinator(
         )
     }
 
+    /**
+     * Strictest guide rating of what a saved catch-up position covers, before restricted rows are hidden. A manual
+     * archive can run through several programmes. Blank when the guide has no rating for that time.
+     */
+    suspend fun savedCatchupRating(
+        channel: ChannelEntity,
+        providerStartSec: Long,
+        durationSec: Long,
+    ): String = withContext(store.ioDispatcher) {
+        // A recording padded by a few minutes must not take the next programme's rating.
+        val endSec = providerStartSec + (durationSec - 300L).coerceAtLeast(60L)
+        val rows = resolveWindow(
+            listOf(channel), providerStartSec - 86_400L, endSec + 86_400L, ratingCheck = true,
+        )[channel.channelId].orEmpty()
+        com.dialbird.app.data.config.ParentalGate.strictestRating(
+            rows.filter { it.providerStartEpochSec() < endSec && it.providerEndEpochSec() > providerStartSec }.map { it.contentRating },
+        )
+    }
+
     suspend fun queryChannelPrograms(
         channels: List<ChannelEntity>,
         windowStartSec: Long,

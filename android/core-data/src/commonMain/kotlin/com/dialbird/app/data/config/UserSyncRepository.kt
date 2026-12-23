@@ -481,6 +481,7 @@ class UserSyncRepository(
                 partIndex = p.partIndex,
                 partPositionMs = p.partPositionMs,
                 deleted = false,
+                contentRating = p.contentRating,
             )
         }.toMutableList()
         val activeProgKeys = progress.mapTo(HashSet()) { scopedKey(it.profileId, it.itemKey) }
@@ -689,6 +690,7 @@ class UserSyncRepository(
                         partIndex = w.partIndex,
                         partPositionMs = w.partPositionMs,
                         profileId = w.profileId,
+                        contentRating = w.contentRating,
                     ),
                 )
             }
@@ -929,6 +931,10 @@ class UserSyncRepository(
                 if ((newerThanSnap || newerThanMerged) && (deletedAt == null || curProg.updatedAtEpochMs >= deletedAt)) {
                     mergedProgMap[key] = curProg
                     nextProgTombstones.remove(scoped)
+                }
+                // A rating found while the sync was running does not change the row's timestamp.
+                mergedProgMap[key]?.takeIf { it.contentRating.isBlank() && curProg.contentRating.isNotBlank() }?.let {
+                    mergedProgMap[key] = it.copy(contentRating = curProg.contentRating)
                 }
             }
             for ((scoped, delTs) in latestTombstonesBeforeTx.progressTombstones) {
@@ -1920,8 +1926,17 @@ class UserSyncRepository(
                 remote = aligned.watchProgress.filterNot { it.itemType == "dispatcharr_dvr" || it.itemKey.startsWith("dispatcharr_dvr:") },
                 keyOf = { it.profileId to it.itemKey },
                 timestampOf = { it.updatedAtEpochMs },
-                tieBreak = { a, b -> if (a.deleted != b.deleted) (if (a.deleted) a else b) else if (a.positionMs >= b.positionMs) a else b },
+                tieBreak = { a, b ->
+                    if (a.deleted != b.deleted) (if (a.deleted) a else b)
+                    // A rating can be added without a newer timestamp, so both devices must settle on the same one.
+                    else if (a.positionMs == b.positionMs) (if (a.contentRating >= b.contentRating) a else b)
+                    else if (a.positionMs > b.positionMs) a else b
+                },
             )
+            // A device that does not store ratings can still send the newest position.
+            val knownRatings = (aligned.watchProgress.asSequence() + local.watchProgress.asSequence())
+                .filter { !it.deleted && it.contentRating.isNotBlank() }
+                .associate { (it.profileId to it.itemKey) to it.contentRating }
             // A newer edit from a legacy peer cannot express a change to the chain.
             // Preserve it in the published payload too, so fresh devices receive it.
             val knownSlots = (local.channelPrefs.asSequence() + aligned.channelPrefs.asSequence())
@@ -2014,6 +2029,9 @@ class UserSyncRepository(
                 favorites = mergedFavorites,
                 watchProgress = mergedProgress.filter {
                     it.deleted || it.updatedAtEpochMs >= mergedAtMs - 30L * 86_400_000L
+                }.map {
+                    if (it.deleted || it.contentRating.isNotBlank()) it
+                    else it.copy(contentRating = knownRatings[it.profileId to it.itemKey].orEmpty())
                 },
                 channelPrefs = mergedChannelPrefs,
                 groupPrefs = mergedGroupPrefs,

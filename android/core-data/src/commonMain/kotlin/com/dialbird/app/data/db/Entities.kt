@@ -591,6 +591,8 @@ data class PlaybackProgressEntity(
     @ColumnInfo(defaultValue = "0") val partIndex: Int = 0,
     @ColumnInfo(defaultValue = "0") val partPositionMs: Long = 0L,
     @ColumnInfo(defaultValue = "'default'") val profileId: String = UserProfileEntity.DEFAULT_ID,
+    /** Rating of what was played, blank when unknown. An item flagged as adult stores [com.dialbird.app.data.config.ParentalGate.ADULT_RATING]. */
+    @ColumnInfo(defaultValue = "''") val contentRating: String = "",
 ) {
     companion object {
         fun buildKey(itemType: String, itemId: String): String = "$itemType:$itemId"

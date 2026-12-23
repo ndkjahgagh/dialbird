@@ -1204,6 +1204,16 @@ internal class CatalogProjectionCoordinator(
             }
         }
         observed += store.jobs.launchTracked(store.parentScope) {
+            combine(
+                store.db.playbackProgressDao().observeUnratedCatchup().distinctUntilChanged(),
+                SyncRepository.epgRevision,
+                // Offsets, guide overrides and channels can load after the saved rows.
+                store.uiStateHolder.raw.map { Triple(it.sources, it.channelPrefs, it.catalogRevision) }.distinctUntilChanged(),
+            ) { rows, epgRevision, (sources, channelPrefs, _) ->
+                rows to Triple(epgRevision, sources, channelPrefs)
+            }.collectLatest { (rows, guide) -> saveMissingCatchupRatings(rows, guide) }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
             store.uiState.map { Triple(it.iptvVod.items, it.vodDownloads, it.effectiveParentRules.restricted) }
                 .distinctUntilChanged { a, b -> a.first === b.first && a.second === b.second && a.third == b.third }
                 .collectLatest { saveMissingAdultFlags() }
@@ -1409,6 +1419,36 @@ internal class CatalogProjectionCoordinator(
                             ?.takeIf { it.status == VodDownloadEntity.STATUS_COMPLETED } ?: continue
                         dao.upsert(current.copy(markersJson = OfflineDownloadMetadataCodec.withAdultFlag(current.markersJson)))
                     }
+                }
+            }
+        }
+    }
+
+    // Rows that the guide state in unratedCatchupGuide has no rating for. Used only by the observer.
+    private val unratedCatchupKeys = HashSet<String>()
+    private var unratedCatchupGuide: Any? = null
+
+    /** Looks up saved catch-up in the unfiltered guide while it still has the programme, so a relock can hide it. */
+    private suspend fun saveMissingCatchupRatings(rows: List<PlaybackProgressEntity>, guide: Any) {
+        if (guide != unratedCatchupGuide) {
+            unratedCatchupKeys.clear()
+            unratedCatchupGuide = guide
+        }
+        val ratings = LinkedHashMap<String, String>()
+        for (row in rows) {
+            if (row.itemKey in unratedCatchupKeys || row.itemKey in ratings) continue
+            val channel = rawEnabledChannelsById[row.channelId ?: continue] ?: continue
+            val startSec = row.itemId.substringAfterLast(':', "").toLongOrNull() ?: continue
+            val rating = runSuspendCatching {
+                store.epgGuide.savedCatchupRating(channel, startSec, row.durationMs / 1_000L)
+            }.getOrNull() ?: continue
+            if (rating.isEmpty()) unratedCatchupKeys.add(row.itemKey) else ratings[row.itemKey] = rating
+        }
+        if (ratings.isEmpty()) return
+        runSuspendCatching {
+            withContext(store.ioDispatcher) {
+                store.db.runInWriteTransaction {
+                    for ((key, rating) in ratings) store.db.playbackProgressDao().fillContentRating(key, rating)
                 }
             }
         }

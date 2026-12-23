@@ -431,6 +431,8 @@ object ParentalGate {
                 in REPLAY_LIKE_TYPES -> {
                     if (excludeIptvVod && typeLower == "iptv_vod") return@filter false
                     if (rules.restricted && rules.lockReplays) return@filter false
+                    // Blank means unknown and follows the same policy as opening the programme.
+                    if (!allowsEpgProgramRating(item.contentRating, rules)) return@filter false
                     if (pruneMissingTargets && (typeLower == "replay" || typeLower == "vod") &&
                         liveReplayIds != null && item.itemId !in liveReplayIds
                     ) {
@@ -439,7 +441,7 @@ object ParentalGate {
                     val chId = item.channelId?.takeIf { it.isNotBlank() }
                     if (typeLower == "iptv_vod") {
                         if (rules.restricted) {
-                            // PlaybackProgressEntity does not carry an item contentRating; fail closed under any rating ceiling.
+                            // Rows can predate the stored rating or miss a later catalogue change; fail closed under any rating ceiling.
                             if (rules.hasRatingCeiling) return@filter false
                             if ((rules.blockAdult || rules.groups.isNotEmpty()) && (chId == null || !allowsVodCategory(chId, rules))) {
                                 return@filter false

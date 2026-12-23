@@ -101,6 +101,19 @@ class PlaybackRatingAndResumeTest {
     }
 
     @Test
+    fun savedProgressCarriesTheRatingAndTheAdultFlag() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        seedVod(store, engine, secrets)
+        for ((item, expected) in listOf(movie("a").copy(rating = "R") to "R", movie("b").copy(isAdult = true) to "ADULT")) {
+            openMovie(store, engine, item)
+            engine.slotPositions[0] = 600_000L
+            engine.slotDurations[0] = 3_600_000L
+            store.closeSinglePlayer()
+            assertTrue(awaitCondition { progress(db, item.id)?.positionMs == 600_000L })
+            assertEquals(expected, progress(db, item.id)?.contentRating)
+        }
+    }
+
+    @Test
     fun finishedItemIsNotSavedAgainWhenThePlayerCloses() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
         seedVod(store, engine, secrets)
         openMovie(store, engine, movie("a"))

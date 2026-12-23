@@ -7,6 +7,7 @@ import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.ActivePlaybackTarget
+import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.recording.Recording
@@ -280,7 +281,8 @@ internal class SinglePlaybackProgressDelegate(
                             startEpochSec = targetStartSec,
                             endEpochSec = endSec,
                             title = item.title.ifBlank { ch.title },
-                            contentRating = rating,
+                            // The guide may have dropped the programme since it was saved.
+                            contentRating = ParentalGate.strictestRating(listOf(rating, item.contentRating)),
                         )
                         if (isEligible(syntheticProg)) {
                             playback.openCatchupProgram(
@@ -334,6 +336,7 @@ internal class SinglePlaybackProgressDelegate(
         val safePartIdx = partIndex.coerceAtLeast(0)
         val safePartPos = partPositionMs.coerceAtLeast(0L)
         val watchedThreshold = store.uiStateHolder.value.watchedThresholdPercent
+        val rating = ratingInPlayback(key)
         launchTrackedWatchProgressJob {
             if (isLastPart && hasReachedWatchedThreshold(safePos, safeDur, watchedThreshold)) {
                 deleteWatchProgressRow(key, profileId)
@@ -341,7 +344,8 @@ internal class SinglePlaybackProgressDelegate(
                 store.db.runInWriteTransaction {
                     val dao = store.db.playbackProgressDao()
                     // Never step behind a synced row or deletion from a device whose clock is ahead.
-                    val lastChangeMs = dao.getByKey(key, profileId)?.updatedAtEpochMs
+                    val existing = dao.getByKey(key, profileId)
+                    val lastChangeMs = existing?.updatedAtEpochMs
                         ?: store.userSync.progressDeletedAtMs(profileId, key)
                     dao.upsert(
                         PlaybackProgressEntity(
@@ -356,11 +360,29 @@ internal class SinglePlaybackProgressDelegate(
                             updatedAtEpochMs = maxOf(store.storePlatform.currentTimeMs(), lastChangeMs + 1L),
                             partIndex = safePartIdx,
                             partPositionMs = safePartPos,
+                            contentRating = rating.ifBlank { existing?.contentRating.orEmpty() },
                         ),
                     )
                 }
             }
         }
+    }
+
+    /** Rating of the local or cast item that [itemKey] belongs to. Blank when it is unknown or no longer playing. */
+    private fun ratingInPlayback(itemKey: String): String {
+        for (target in listOf(store.activeTarget, store.castBridge.activeCastTarget)) {
+            when (target) {
+                is ActivePlaybackTarget.CatchupProgram ->
+                    if (catchupProgressKey(target.channel.channelId, target.program) == itemKey) return target.program.contentRating.trim()
+                is ActivePlaybackTarget.IptvVodItem ->
+                    if (PlaybackProgressEntity.buildKey("iptv_vod", target.episode?.id ?: target.item.id) == itemKey) {
+                        val rating = playback.iptvVodParentalRating(target.item, store.uiStateHolder.value)
+                        return ParentalGate.strictestRating(listOf(rating, ParentalGate.ADULT_RATING.takeIf { target.item.isAdult }))
+                    }
+                else -> Unit
+            }
+        }
+        return ""
     }
 
     fun persistActiveNonLiveProgress(includeJellyfin: Boolean = true) {

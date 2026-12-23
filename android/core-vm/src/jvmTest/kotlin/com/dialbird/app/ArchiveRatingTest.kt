@@ -179,6 +179,69 @@ class ArchiveRatingTest {
         assertTrue(store.uiState.value.singlePlayer.isSinglePlayerOpen)
     }
 
+    private fun savedKey(startSec: Long) = PlaybackProgressEntity.buildKey("catchup", "c1:$startSec")
+
+    private suspend fun assertContinueWatching(store: DialbirdStore, vararg startSecs: Long) {
+        val expected = startSecs.map(::savedKey).toSet()
+        val shown = {
+            val st = store.uiState.value
+            listOf(
+                st.continueWatching.map { it.itemKey }.toSet(),
+                st.unifiedContinueWatching.map { it.key }.toSet(),
+                st.progressByKey.keys.toSet(),
+            )
+        }
+        awaitCondition { shown().all { it == expected } }
+        assertEquals(List(3) { expected }, shown())
+    }
+
+    @Test
+    fun playedCatchupLeavesContinueWatchingWhileLockedAndReturnsAtItsPosition() = runIsolatedStoreTest { store, db, engine, _, secrets, platform ->
+        val nowSec = seed(store, db, engine, secrets, platform)
+        store.catalogProjection.observeDatabase()
+        // Not in the guide, so only playback knows this rating.
+        val filmStart = nowSec - 40_000L
+        val quizStart = nowSec - 14_400L
+        db.playbackProgressDao().upsert(resumable(quizStart).copy(contentRating = "TV-PG"))
+        store.openCatchupProgram(channel, programme(filmStart, "Old Film", "TV-MA"))
+        assertTrue(awaitCondition { engine.openCalls.size == 1 && !store.singlePlayback.slot0AwaitingOpen })
+        engine.slotPositions[0] = 600_000L
+        engine.slotDurations[0] = 3_600_000L
+        store.closeSinglePlayer()
+        assertTrue(awaitCondition { db.playbackProgressDao().getByKey(savedKey(filmStart))?.contentRating == "TV-MA" })
+        assertContinueWatching(store, filmStart, quizStart)
+
+        lock(store)
+        assertContinueWatching(store, quizStart)
+
+        assertNull(store.submitParentPin("2468", create = false))
+        assertContinueWatching(store, filmStart, quizStart)
+        assertEquals(600_000L, store.uiState.value.progressByKey[savedKey(filmStart)]?.positionMs)
+    }
+
+    @Test
+    fun catchupSavedWithoutARatingTakesItFromTheGuideOrStaysVisible() = runIsolatedStoreTest { store, db, engine, _, secrets, platform ->
+        val nowSec = seed(store, db, engine, secrets, platform)
+        store.catalogProjection.observeDatabase()
+        val filmStart = nowSec - 7_200L
+        val quizStart = nowSec - 14_400L
+        val unknownStart = nowSec - 40_000L
+        val dao = db.playbackProgressDao()
+        dao.upsertAll(listOf(resumable(filmStart), resumable(quizStart), resumable(unknownStart)))
+        assertTrue(
+            awaitCondition {
+                dao.getByKey(savedKey(filmStart))?.contentRating == "TV-MA" && dao.getByKey(savedKey(quizStart))?.contentRating == "TV-PG"
+            },
+        )
+        assertEquals(resumable(filmStart).copy(contentRating = "TV-MA"), dao.getByKey(savedKey(filmStart)))
+        assertEquals("", dao.getByKey(savedKey(unknownStart))?.contentRating)
+
+        lock(store)
+        assertContinueWatching(store, quizStart, unknownStart)
+        assertNull(store.submitParentPin("2468", create = false))
+        assertContinueWatching(store, filmStart, quizStart, unknownStart)
+    }
+
     private val adultMovie = VodCatalogItem(
         id = "movie-1",
         sourceId = "s1",

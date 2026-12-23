@@ -685,4 +685,31 @@ class DialbirdMigrationTest {
             }
         }
     }
+
+    @Test
+    fun migrate17To18KeepsWatchProgressAndLeavesItsRatingBlank() {
+        val dbName = "dialbird_migration_v17_v18_test.db"
+        helper.createDatabase(dbName, 17).use { db ->
+            db.execSQL(
+                "INSERT INTO playback_progress (itemKey, itemType, itemId, title, channelId, positionMs, durationMs, updatedAtEpochMs, profileId) " +
+                    "VALUES ('catchup:ch1:1000', 'catchup', 'ch1:1000', 'Saved', 'ch1', 600000, 3600000, 5, 'kids')",
+            )
+        }
+
+        helper.runMigrationsAndValidate(
+            dbName,
+            18,
+            true,
+            DialbirdDatabase.MIGRATION_17_18,
+        ).use { dbV18 ->
+            dbV18.query("SELECT title, positionMs, updatedAtEpochMs, profileId, contentRating FROM playback_progress").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("Saved", c.getString(0))
+                assertEquals(600_000L, c.getLong(1))
+                assertEquals(5L, c.getLong(2))
+                assertEquals("kids", c.getString(3))
+                assertEquals("", c.getString(4))
+            }
+        }
+    }
 }
