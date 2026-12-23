@@ -1,5 +1,6 @@
 package com.dialbird.app.recording
 
+import com.dialbird.app.vod.VodDownloadService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -16,6 +17,7 @@ import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -330,6 +332,95 @@ class RecordingServiceRemediationTest {
         fake.isHeld = false
         lock.releaseAfter { events.add("finalize") }
         assertEquals(listOf("acquire:2", "finalize"), events)
+    }
+
+    private class FakeWifiLock(private val events: MutableList<String>) : TransferWifiLock.Handle {
+        override var isHeld = false
+        override fun acquire() {
+            isHeld = true
+            events.add("wifi_acquire")
+        }
+        override fun release() {
+            isHeld = false
+            events.add("wifi_release")
+        }
+    }
+
+    @Test
+    fun recordingWakeLock_holdsWifiUntilFinalizationEndsEvenWhenItThrows() = runBlocking {
+        val events = ArrayList<String>()
+        val lock = RecordingWakeLock(wifi = TransferWifiLock { FakeWifiLock(events) }) { FakeWakeLock(events) }
+        lock.acquire(1L)
+        lock.acquire(2L)
+        val failure = runCatching {
+            lock.releaseAfter {
+                events.add("nas_finalize")
+                throw IOException("share gone")
+            }
+        }.exceptionOrNull()
+        assertTrue(failure is IOException)
+        assertEquals(
+            listOf("acquire:1", "wifi_acquire", "acquire:2", "nas_finalize", "release", "wifi_release"),
+            events,
+        )
+    }
+
+    @Test
+    fun recordingWakeLock_releasesWifiAfterTheWakeLockExpiredOrWasDenied() = runBlocking {
+        val events = ArrayList<String>()
+        val expired = FakeWakeLock(events)
+        val lock = RecordingWakeLock(wifi = TransferWifiLock { FakeWifiLock(events) }) { expired }
+        lock.acquire(1L)
+        expired.isHeld = false
+        lock.releaseAfter { events.add("finalize") }
+        assertEquals(listOf("acquire:1", "wifi_acquire", "finalize", "wifi_release"), events)
+
+        events.clear()
+        val denied = RecordingWakeLock(wifi = TransferWifiLock { FakeWifiLock(events) }) { throw SecurityException("denied") }
+        denied.acquire(1L)
+        denied.releaseAfter { events.add("finalize") }
+        assertEquals(listOf("wifi_acquire", "finalize", "wifi_release"), events)
+    }
+
+    @Test
+    fun transferWifiLock_failureNeverReachesTheTransferAndIsRetried() {
+        val events = ArrayList<String>()
+        var attempts = 0
+        val lock = TransferWifiLock { if (attempts++ == 0) throw SecurityException("denied") else FakeWifiLock(events) }
+        lock.acquire()
+        lock.release()
+        assertTrue(events.isEmpty())
+        lock.acquire()
+        lock.acquire()
+        lock.release()
+        lock.release()
+        assertEquals(2, attempts)
+        assertEquals(listOf("wifi_acquire", "wifi_release"), events)
+    }
+
+    @Test
+    fun vodDownloadService_releasesWifiOnStopTimeoutAndDestroy() {
+        val endings = listOf<(VodDownloadService) -> Unit>(
+            { it.stopForegroundAndSelf(1) },
+            { it.onTimeout(1, 0) },
+            { service ->
+                // The android.jar stub of Service.onDestroy always throws; anything else is a real failure.
+                val stub = assertThrows(RuntimeException::class.java) { service.onDestroy() }
+                assertTrue(stub.toString(), stub.message.orEmpty().startsWith("Method onDestroy in android.app.Service not mocked"))
+            },
+        )
+        try {
+            for (end in endings) {
+                val events = ArrayList<String>()
+                val service = VodDownloadService().apply { wifiLock = TransferWifiLock { FakeWifiLock(events) } }
+                service.acquireTransferLocks()
+                assertEquals(listOf("wifi_acquire"), events)
+                end(service)
+                assertEquals(listOf("wifi_acquire", "wifi_release"), events)
+            }
+        } finally {
+            VodDownloadService.setRunningForTest(false)
+        }
     }
 
     @Test

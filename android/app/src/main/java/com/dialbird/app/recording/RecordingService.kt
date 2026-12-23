@@ -296,7 +296,9 @@ class RecordingService : Service() {
         private val activeQuotaRef = AtomicReference<ProviderQuota?>(null)
         private var smbConfigSnapshot = com.dialbird.app.data.config.SmbDvrConfig()
         private var smbTargetIdSnapshot: String? = null
-        private val wake = RecordingWakeLock {
+        private val wake = RecordingWakeLock(
+            wifi = TransferWifiLock.forContext("Dialbird:Recording") { this@RecordingService },
+        ) {
             getSystemService(PowerManager::class.java)
                 ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Dialbird:Recording")
                 ?.let { lock ->

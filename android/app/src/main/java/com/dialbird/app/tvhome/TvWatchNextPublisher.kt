@@ -5,6 +5,7 @@ import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import androidx.core.net.toUri
 import androidx.tvprovider.media.tv.TvContractCompat
 import androidx.tvprovider.media.tv.WatchNextProgram
 import com.dialbird.app.data.config.CredentialStore
@@ -305,8 +306,29 @@ internal object TvWatchNextPublisher {
                     appContext,
                     TvHomeDismissalStore.PREF_WATCH_NEXT_DISMISSED_MAP,
                 )
+                // Judged before the unchanged-content shortcut below: a rule change alone must still
+                // remove a card the user added for a channel that is now blocked.
+                ensureActive()
+                val existingRows = queryWatchNextRows(resolver)
+                val userAdded = planUserAddedRows(existingRows) { row ->
+                    isUserAddedRowAllowed(
+                        row = row,
+                        iptvLiveEnabled = iptvLiveEnabled,
+                        activeProfile = activeProfile,
+                        rules = rules,
+                        channelsById = byIdForProfile,
+                        channelPrefs = channelPrefs,
+                        sourceTypes = sourceTypes,
+                    )
+                }
+                var allSucceeded = true
+                for (rowId in userAdded.deleteRowIds) {
+                    if (!TvHomeChannelPublisher.safeProviderDelete(resolver, TvContractCompat.buildWatchNextProgramUri(rowId))) {
+                        allSucceeded = false
+                    }
+                }
                 val eligible = selectEligibleWatchNextItems(
-                    items = parentSafe,
+                    items = parentSafe.filter { resolveWatchNextTargetKey(it) !in userAdded.keptTargets },
                     iptvLiveEnabled = iptvLiveEnabled,
                     sportsEnabled = sportsEnabled,
                     dvrEnabled = dvrEnabled,
@@ -358,15 +380,17 @@ internal object TvWatchNextPublisher {
                 }
 
                 val contentHash = TvHomeChannelPublisher.hashDesiredContent(desired)
-                if (contentHash == lastWatchNextHash) return@runSuspendCatching
+                if (contentHash == lastWatchNextHash) {
+                    if (!allSucceeded) lastWatchNextHash = ""
+                    return@runSuspendCatching
+                }
 
                 ensureActive()
-                val existing = queryWatchNextPrograms(resolver)
+                val existing = groupByProviderId(existingRows.filterNot(::isUserAddedRow))
                 val watchNextIdUpdates = LinkedHashMap<String, String>()
                 existing.forEach { (providerId, rowIds) ->
                     rowIds.firstOrNull()?.let { rowId -> watchNextIdUpdates[rowId.toString()] = providerId }
                 }
-                var allSucceeded = true
                 for ((providerId, rowIds) in existing) {
                     ensureActive()
                     if (providerId !in desired && !(plexEnabled && providerId.startsWith(TvHomeChannelPublisher.PLEX_WATCH_NEXT_PREFIX))) {
@@ -810,21 +834,104 @@ internal object TvWatchNextPublisher {
         }
     }
 
-    private fun queryWatchNextPrograms(resolver: ContentResolver): Map<String, List<Long>> {
-        val result = LinkedHashMap<String, MutableList<Long>>()
+    internal data class WatchNextRow(
+        val rowId: Long,
+        val providerId: String,
+        val watchNextType: Int?,
+        val target: TvHomeChannelPublisher.DeepLinkTarget?,
+    )
+
+    internal data class UserAddedPlan(
+        val deleteRowIds: List<Long>,
+        /** Kept cards, in the form [resolveWatchNextTargetKey] uses, so no second card is published for them. */
+        val keptTargets: Set<String>,
+    )
+
+    /**
+     * The launcher adds a preview card to Watch Next as a WATCHLIST row that copies the preview
+     * program's provider id. This app only writes CONTINUE and NEXT rows and never gives one of them
+     * a preview id, so either sign identifies a card the user added. The stored program id map cannot
+     * tell the two apart because it also records rows that were added by hand.
+     */
+    internal fun isUserAddedRow(row: WatchNextRow): Boolean =
+        row.watchNextType == TvContractCompat.WatchNextPrograms.WATCH_NEXT_TYPE_WATCHLIST ||
+            row.providerId.startsWith("ch:") ||
+            row.providerId.startsWith("game:")
+
+    internal fun planUserAddedRows(
+        rows: List<WatchNextRow>,
+        isAllowed: (WatchNextRow) -> Boolean,
+    ): UserAddedPlan {
+        val deletes = ArrayList<Long>()
+        val seen = HashSet<String>()
+        val keptTargets = HashSet<String>()
+        for (row in rows) {
+            if (!isUserAddedRow(row)) continue
+            val target = userAddedChannelId(row)?.let { "channel:$it" }
+                ?: row.target?.let(TvDeepLinkParser::resolveProviderIdFromDeepLinkTarget)
+            val identity = row.providerId.ifBlank { target ?: "row:${row.rowId}" }
+            if (!isAllowed(row) || !seen.add(identity)) {
+                deletes.add(row.rowId)
+            } else if (target != null) {
+                keptTargets.add(target)
+            }
+        }
+        return UserAddedPlan(deletes, keptTargets)
+    }
+
+    /** Same fail-closed rule as [filterWatchNextForProfile], for a card that has no progress row behind it. */
+    internal fun isUserAddedRowAllowed(
+        row: WatchNextRow,
+        iptvLiveEnabled: Boolean,
+        activeProfile: UserProfileEntity?,
+        rules: ParentRules,
+        channelsById: Map<String, ChannelEntity>,
+        channelPrefs: Map<String, ChannelPrefEntity>,
+        sourceTypes: Map<String, String>,
+    ): Boolean {
+        if (!iptvLiveEnabled || activeProfile == null) return false
+        val channel = userAddedChannelId(row)?.let { channelsById[it] }
+        if (channel == null) {
+            return !rules.restricted &&
+                !activeProfile.isKidsProfile &&
+                activeProfile.allowedGroupsJson.isNullOrBlank()
+        }
+        val customGroup = channelPrefs[channel.channelId]?.customGroup
+        return ParentalGate.allowsChannel(channel, rules, customGroup) &&
+            ProfileController.allowsChannel(channel, activeProfile, customGroup, sourceTypes[channel.sourceId])
+    }
+
+    private fun userAddedChannelId(row: WatchNextRow): String? =
+        (row.target as? TvHomeChannelPublisher.DeepLinkTarget.Channel)?.channelId
+            ?: row.providerId.takeIf { it.startsWith("ch:") }?.removePrefix("ch:")?.takeIf { it.isNotBlank() }
+
+    private fun groupByProviderId(rows: List<WatchNextRow>): Map<String, List<Long>> =
+        rows.filter { it.providerId.isNotBlank() }.groupBy({ it.providerId }, { it.rowId })
+
+    private fun queryWatchNextPrograms(resolver: ContentResolver): Map<String, List<Long>> =
+        groupByProviderId(queryWatchNextRows(resolver))
+
+    private fun queryWatchNextRows(resolver: ContentResolver): List<WatchNextRow> {
+        val result = ArrayList<WatchNextRow>()
         val projection = arrayOf(
             TvContractCompat.WatchNextPrograms._ID,
             TvContractCompat.WatchNextPrograms.COLUMN_INTERNAL_PROVIDER_ID,
+            TvContractCompat.WatchNextPrograms.COLUMN_WATCH_NEXT_TYPE,
+            TvContractCompat.WatchNextPrograms.COLUMN_INTENT_URI,
         )
         runCatching {
             resolver.query(TvContractCompat.WatchNextPrograms.CONTENT_URI, projection, null, null, null)?.use { cursor ->
                 while (cursor.moveToNext()) {
                     if (cursor.isNull(0)) continue
-                    val rowId = cursor.getLong(0)
-                    val providerId = if (cursor.isNull(1)) "" else cursor.getString(1).orEmpty()
-                    if (providerId.isNotBlank()) {
-                        result.getOrPut(providerId) { ArrayList(1) }.add(rowId)
-                    }
+                    val intentUri = if (cursor.isNull(3)) "" else cursor.getString(3).orEmpty()
+                    result.add(
+                        WatchNextRow(
+                            rowId = cursor.getLong(0),
+                            providerId = if (cursor.isNull(1)) "" else cursor.getString(1).orEmpty(),
+                            watchNextType = if (cursor.isNull(2)) null else cursor.getInt(2),
+                            target = intentUri.takeIf { it.isNotBlank() }?.let { TvDeepLinkParser.parseDeepLink(it.toUri()) },
+                        ),
+                    )
                 }
             }
         }

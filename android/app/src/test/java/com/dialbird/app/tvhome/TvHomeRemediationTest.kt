@@ -270,6 +270,94 @@ class TvHomeRemediationTest {
         assertEquals(listOf("catchup:ok"), adultRestricted.map { it.itemKey })
     }
 
+    private fun watchNextRow(id: Long, providerId: String, type: Int?, channelId: String? = null) =
+        TvWatchNextPublisher.WatchNextRow(
+            rowId = id,
+            providerId = providerId,
+            watchNextType = type,
+            target = channelId?.let(TvHomeChannelPublisher.DeepLinkTarget::Channel),
+        )
+
+    @Test
+    fun watchNextKeepsUserAddedCardsAndStillTreatsItsOwnRowsAsReplaceable() {
+        val watchlist = TvContractCompat.WatchNextPrograms.WATCH_NEXT_TYPE_WATCHLIST
+        val continueType = TvContractCompat.WatchNextPrograms.WATCH_NEXT_TYPE_CONTINUE
+        val rows = listOf(
+            watchNextRow(1L, "ch:news", watchlist, "news"),
+            watchNextRow(2L, "game:match", watchlist, "sport"),
+            // A launcher that leaves the type or the provider id out.
+            watchNextRow(3L, "ch:films", null),
+            watchNextRow(4L, "", watchlist, "music"),
+            // The same card added twice.
+            watchNextRow(5L, "ch:news", watchlist, "news"),
+            // Rows this app wrote, now or in an older version.
+            watchNextRow(6L, "catchup:old", continueType),
+            watchNextRow(7L, "channel:news", continueType, "news"),
+            watchNextRow(8L, "plex:srv:1", TvContractCompat.WatchNextPrograms.WATCH_NEXT_TYPE_NEXT),
+        )
+        assertEquals(
+            listOf(1L, 2L, 3L, 4L, 5L),
+            rows.filter(TvWatchNextPublisher::isUserAddedRow).map { it.rowId },
+        )
+
+        val plan = TvWatchNextPublisher.planUserAddedRows(rows) { true }
+        assertEquals(listOf(5L), plan.deleteRowIds)
+        assertEquals(setOf("channel:news", "channel:sport", "channel:films", "channel:music"), plan.keptTargets)
+        val ownCardForKeptChannel =
+            PlaybackProgressEntity("channel:news", "channel", "news", "News", "news", 30_000L, 120_000L, 1_000L)
+        assertTrue(TvWatchNextPublisher.resolveWatchNextTargetKey(ownCardForKeptChannel) in plan.keptTargets)
+
+        val blocked = TvWatchNextPublisher.planUserAddedRows(rows) { false }
+        assertEquals(listOf(1L, 2L, 3L, 4L, 5L), blocked.deleteRowIds)
+        assertTrue(blocked.keptTargets.isEmpty())
+    }
+
+    @Test
+    fun watchNextRemovesUserAddedCardsThatAreNowBlocked() {
+        val watchlist = TvContractCompat.WatchNextPrograms.WATCH_NEXT_TYPE_WATCHLIST
+        fun channel(id: String, group: String) = ChannelEntity(
+            channelId = id,
+            sourceId = "s1",
+            streamRef = "https://cdn.example/$id.ts",
+            title = id,
+            bucket = group,
+        )
+        val channels = listOf(channel("cartoons", "Kids"), channel("late", "Late Night")).associateBy { it.channelId }
+        val adult = UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default", isKidsProfile = false)
+        val kids = UserProfileEntity(id = "k", name = "Kids", isKidsProfile = true, allowedGroupsJson = """["Kids"]""")
+        val open = ParentRules(enabled = false)
+        val locked = ParentRules(enabled = true, unlocked = false, groups = setOf("Late Night"))
+        fun allowed(
+            channelId: String,
+            rules: ParentRules,
+            profile: UserProfileEntity? = adult,
+            liveTv: Boolean = true,
+            providerId: String = "ch:$channelId",
+        ) = TvWatchNextPublisher.isUserAddedRowAllowed(
+            row = watchNextRow(1L, providerId, watchlist, channelId),
+            iptvLiveEnabled = liveTv,
+            activeProfile = profile,
+            rules = rules,
+            channelsById = channels,
+            channelPrefs = emptyMap(),
+            sourceTypes = mapOf("s1" to "M3U_PLAYLIST"),
+        )
+
+        assertTrue(allowed("late", open))
+        assertFalse(allowed("late", locked))
+        // A live game card is judged by the channel it opens.
+        assertFalse(allowed("late", locked, providerId = "game:match"))
+        assertTrue(allowed("cartoons", locked))
+        assertTrue(allowed("cartoons", open, kids))
+        assertFalse(allowed("late", open, kids))
+        // Unknown channels stay for an unrestricted profile and fail closed otherwise.
+        assertTrue(allowed("gone", open))
+        assertFalse(allowed("gone", locked))
+        assertFalse(allowed("gone", open, kids))
+        assertFalse(allowed("cartoons", open, profile = null))
+        assertFalse(allowed("cartoons", open, liveTv = false))
+    }
+
     @Test
     fun offlineVodModuleGatingAndDeepLinkParsingAndPlexDedupDeterminismAndPosterDowngradePin() {
         // APP-P1-13: offline_vod Watch Next gated on enabled modules

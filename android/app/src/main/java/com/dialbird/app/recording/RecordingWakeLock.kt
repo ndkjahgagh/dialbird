@@ -1,10 +1,14 @@
 package com.dialbird.app.recording
 
 /**
- * Keeps the CPU awake for one recording. The lock can only be released through [releaseAfter],
- * so finalization and persistence always complete before the device may sleep.
+ * Keeps the CPU awake, and [wifi] out of power save, for one recording. The locks can only be
+ * released through [releaseAfter], so finalization and persistence always complete before the
+ * device may sleep.
  */
-internal class RecordingWakeLock(private val create: () -> Handle?) {
+internal class RecordingWakeLock(
+    private val wifi: TransferWifiLock? = null,
+    private val create: () -> Handle?,
+) {
     interface Handle {
         val isHeld: Boolean
         fun acquire(timeoutMs: Long)
@@ -21,6 +25,7 @@ internal class RecordingWakeLock(private val create: () -> Handle?) {
         } else {
             handle = runCatching { create()?.also { it.acquire(timeoutMs) } }.getOrNull()
         }
+        wifi?.acquire()
     }
 
     suspend fun releaseAfter(finish: suspend () -> Unit) {
@@ -28,6 +33,8 @@ internal class RecordingWakeLock(private val create: () -> Handle?) {
             finish()
         } finally {
             runCatching { handle?.takeIf { it.isHeld }?.release() }
+            // Wi-Fi locks have no timeout: release even when the wake lock already expired.
+            wifi?.release()
         }
     }
 }

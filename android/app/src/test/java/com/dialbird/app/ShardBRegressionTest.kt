@@ -654,16 +654,28 @@ class ShardBRegressionTest {
                 isAccessible = true
             }
             val ss = checkNotNull(ssField.get(proxy) as? ServerSocket)
+            val acceptThread = checkNotNull(
+                SmbLoopbackHttpProxy::class.java.getDeclaredField("acceptThread").apply {
+                    isAccessible = true
+                }.get(proxy) as? Thread,
+            )
             ss.close()
 
-            val deadline = System.currentTimeMillis() + 2_000L
-            while (proxy.portOrZero() != 0 && System.currentTimeMillis() < deadline) {
-                Thread.sleep(10L)
-            }
+            // The port is given up before the thread ends, so its exit is the event to wait for.
+            acceptThread.join(30_000L)
+            assertFalse("accept thread must end once its socket is closed", acceptThread.isAlive)
             assertEquals("accept() IOException must reset boundPort to 0", 0, proxy.portOrZero())
 
-            // Next registerTarget must rebind cleanly and serve HTTP Range requests.
-            val url2 = checkNotNull(proxy.registerTarget(cfg, "show\\ep2.ts"))
+            // Next registerTarget must rebind cleanly and serve HTTP Range requests. Occupy the old
+            // port meanwhile, because the OS may otherwise hand the same one out again.
+            val portHolder = runCatching {
+                ServerSocket(port1, 1, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+            }.getOrNull()
+            val url2 = try {
+                checkNotNull(proxy.registerTarget(cfg, "show\\ep2.ts"))
+            } finally {
+                portHolder?.close()
+            }
             val port2 = proxy.portOrZero()
             assertTrue(port2 > 0)
             assertNotEquals(port1, port2)
@@ -677,6 +689,44 @@ class ShardBRegressionTest {
             assertEquals(206, conn.responseCode)
             val body = conn.inputStream.use { it.readBytes() }
             assertArrayEquals(payload.copyOfRange(100, 164), body)
+        } finally {
+            proxy.close()
+        }
+    }
+
+    @Test
+    fun smbLoopbackHttpProxyGivesUpItsPortWhenTheSocketClosesBeforeTheAcceptThreadRuns() {
+        val pending = ArrayList<Thread>()
+        val proxy = SmbLoopbackHttpProxy(
+            sessionOpener = { _, _ -> error("no session expected") },
+            startAcceptThread = { pending.add(it) },
+        )
+        try {
+            val cfg = SmbDvrConfig(enabled = true, host = "192.168.1.60", share = "dvr")
+            checkNotNull(proxy.registerTarget(cfg, "show\\ep1.ts"))
+            assertTrue(proxy.portOrZero() > 0)
+            val ssField = SmbLoopbackHttpProxy::class.java.getDeclaredField("serverSocket").apply {
+                isAccessible = true
+            }
+            (ssField.get(proxy) as ServerSocket).close()
+
+            val lateThread = pending.single()
+            lateThread.start()
+            lateThread.join(30_000L)
+            assertFalse(lateThread.isAlive)
+            assertEquals(0, proxy.portOrZero())
+
+            // A thread that ends late must not take the port of the socket that replaced its own.
+            checkNotNull(proxy.registerTarget(cfg, "show\\ep2.ts"))
+            (ssField.get(proxy) as ServerSocket).close()
+            checkNotNull(proxy.registerTarget(cfg, "show\\ep3.ts"))
+            val currentPort = proxy.portOrZero()
+            assertTrue(currentPort > 0)
+            assertEquals(3, pending.size)
+            pending[1].start()
+            pending[1].join(30_000L)
+            assertFalse(pending[1].isAlive)
+            assertEquals(currentPort, proxy.portOrZero())
         } finally {
             proxy.close()
         }

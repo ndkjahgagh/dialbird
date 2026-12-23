@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import com.dialbird.app.MainActivity
 import com.dialbird.app.R
 import com.dialbird.app.i18n.AppLocaleContext
+import com.dialbird.app.recording.TransferWifiLock
 
 import java.util.concurrent.CopyOnWriteArraySet
 
@@ -32,6 +33,7 @@ class VodDownloadService : Service() {
     private var lastStartId: Int = 0
     private val wakeLockLock = Any()
     private var wakeLock: PowerManager.WakeLock? = null
+    internal var wifiLock = TransferWifiLock.forContext("Dialbird:VodDownload") { this }
     internal var lastStoppedStartIdForTest: Int? = null
         private set
     internal var lastTimeoutFgsTypeForTest: Int? = null
@@ -126,8 +128,9 @@ class VodDownloadService : Service() {
             return START_NOT_STICKY
         }
         // M170: Hold a bounded non-reference-counted PARTIAL_WAKE_LOCK while active downloads run
-        // so the CPU does not suspend mid-transfer when the screen turns off.
-        acquireWakeLock()
+        // so the CPU does not suspend mid-transfer when the screen turns off, with a Wi-Fi lock so
+        // the radio does not drop into power save.
+        acquireTransferLocks()
         return START_NOT_STICKY
     }
 
@@ -154,7 +157,7 @@ class VodDownloadService : Service() {
     }
 
     override fun onDestroy() {
-        releaseWakeLock()
+        releaseTransferLocks()
         synchronized(stateLock) {
             isRunning = false
             pendingStartCount = 0
@@ -165,7 +168,7 @@ class VodDownloadService : Service() {
     }
 
     internal fun stopForegroundAndSelf(startId: Int) {
-        releaseWakeLock()
+        releaseTransferLocks()
         synchronized(stateLock) {
             if (pendingStartCount == 0 || timedOut) {
                 pendingStartCount = 0
@@ -180,7 +183,7 @@ class VodDownloadService : Service() {
         }
     }
 
-    private fun acquireWakeLock() {
+    internal fun acquireTransferLocks() {
         synchronized(wakeLockLock) {
             runCatching {
                 val wl = wakeLock ?: getSystemService(PowerManager::class.java)
@@ -189,10 +192,11 @@ class VodDownloadService : Service() {
                     ?.also { wakeLock = it }
                 wl?.acquire(WAKE_LOCK_TIMEOUT_MS)
             }
+            wifiLock.acquire()
         }
     }
 
-    private fun releaseWakeLock() {
+    private fun releaseTransferLocks() {
         synchronized(wakeLockLock) {
             runCatching {
                 val wl = wakeLock
@@ -200,6 +204,7 @@ class VodDownloadService : Service() {
                     wl.release()
                 }
             }
+            wifiLock.release()
         }
     }
 

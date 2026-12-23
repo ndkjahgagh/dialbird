@@ -35,6 +35,7 @@ class SmbLoopbackHttpProxy(
     private val maxRegisteredRoutes: Int = DEFAULT_MAX_REGISTERED_ROUTES,
     private val sessionOpener: (SmbDvrConfig, String) -> SmbReadSession = ::openDefaultSmbReadSession,
     sessionIdleTtlMs: Long = SmbSessionPool.DEFAULT_IDLE_TTL_MS,
+    private val startAcceptThread: (Thread) -> Unit = Thread::start,
 ) : Closeable {
 
     init {
@@ -192,23 +193,32 @@ class SmbLoopbackHttpProxy(
             boundPort = ss.localPort
             val t = Thread({ acceptLoop(ss) }, "dialbird-smb-proxy-accept").apply { isDaemon = true }
             acceptThread = t
-            t.start()
+            startAcceptThread(t)
             return boundPort
         }
     }
 
     private fun acceptLoop(ss: ServerSocket) {
+        try {
+            acceptClients(ss)
+        } finally {
+            // The socket can also be found closed before accept() is reached, for example when this
+            // thread is scheduled late, so every exit has to give up the port, not only a failed accept().
+            synchronized(lock) {
+                runCatching { ss.close() }
+                if (serverSocket === ss) {
+                    serverSocket = null
+                    boundPort = 0
+                }
+            }
+        }
+    }
+
+    private fun acceptClients(ss: ServerSocket) {
         while (!closed.get() && !ss.isClosed) {
             val client = try {
                 ss.accept()
             } catch (_: IOException) {
-                synchronized(lock) {
-                    runCatching { ss.close() }
-                    if (serverSocket === ss) {
-                        serverSocket = null
-                        boundPort = 0
-                    }
-                }
                 break
             }
             activeSockets.add(client)
