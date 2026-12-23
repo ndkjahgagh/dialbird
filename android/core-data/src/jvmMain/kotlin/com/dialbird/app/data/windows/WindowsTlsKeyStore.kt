@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.PlatformTlsKeyStore
 import com.dialbird.app.data.config.PlatformTlsKeyStoreRegistry
 import com.dialbird.app.data.config.StoredTlsKeyMaterial
 import com.dialbird.app.data.desktop.DamagedVaultException
+import com.dialbird.app.data.desktop.DamagedVaultKeyException
 import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.desktop.DesktopEncryptedVaultCodec
 import com.dialbird.app.data.desktop.DesktopOs
@@ -15,6 +16,7 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
+import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.SecureRandom
 import java.util.Base64
@@ -284,20 +286,26 @@ class WindowsTlsKeyStore internal constructor(
                 description = "Dialbird LAN Companion Clients",
             )
         }
-        if (unreadable) replaceLostVault(pairedClientsFile, write) else write()
+        if (unreadable || (clearClients && damagedKeyFile(pairedClientsFile) != null)) {
+            replaceLostVault(pairedClientsFile, write)
+        } else {
+            write()
+        }
         updatePairedClientsCacheLocked(nextClients)
         secret
     }
 
     /**
      * Replaces a TLS key vault that can no longer be decrypted with an empty one, so that the next [loadOrCreate] makes
-     * a new identity. The old file is kept beside it. Returns false when the vault is missing or readable. Throws, with
+     * a new identity. The old file is kept beside it, and so is its key file when that is what is damaged. Returns false
+     * when the vault is missing or readable and its key is not damaged. Throws, with
      * the vault left in place, when the new one cannot be written or the key may only be temporarily out of reach.
      */
     fun replaceUnreadableTlsKeyVault(): Boolean = WindowsDpapi.withLockedFile(tlsKeysFile) {
         try {
             readKeyVaultLocked()
-            return@withLockedFile false
+            // Without a vault nothing is lost, but a damaged key would still keep a new one from being written.
+            if (damagedKeyFile(tlsKeysFile) == null) return@withLockedFile false
         } catch (e: RuntimeException) {
             if (!isVaultLost(tlsKeysFile, KEYS_ENTROPY, e) { readKeyVaultLocked() }) throw e
         }
@@ -320,7 +328,7 @@ class WindowsTlsKeyStore internal constructor(
         fun isUnreadable(e: RuntimeException) =
             e !is CancellationException && (e is IllegalStateException || e is SerializationException)
         // Not a question of keys, and on Linux without a Secret Service the key store never becomes available.
-        if (failure is DamagedVaultException) return true
+        if (failure is DamagedVaultException || failure is DamagedVaultKeyException) return true
         if (!isUnreadable(failure) || !isKeyStoreWorking(file, entropy)) return false
         // The key store may have come back only after the first read.
         return try {
@@ -347,14 +355,36 @@ class WindowsTlsKeyStore internal constructor(
         return true
     }
 
-    /** Moves [file] aside and runs [write] to create its replacement. Puts the original back if that fails. */
+    /** The local key file of the vault [file], when that is where its key is kept and it cannot be read. */
+    private fun damagedKeyFile(file: File): File? {
+        if (usesDpapi) return null
+        return try {
+            keyProviderFor(file).readExistingKey()?.fill(0)
+            null
+        } catch (e: DamagedVaultKeyException) {
+            e.keyFile
+        }
+    }
+
+    /**
+     * Moves [file], and its key file when that is damaged, aside and runs [write] to create the replacement.
+     * Puts the originals back if that fails.
+     */
     private fun replaceLostVault(file: File, write: () -> Unit) {
-        val setAside = File(file.parentFile ?: File("."), ".${file.name}.unreadable.${System.currentTimeMillis()}")
-        Files.move(file.toPath(), setAside.toPath())
+        val suffix = ".unreadable.${System.currentTimeMillis()}"
+        val moved = ArrayList<Pair<File, File>>(2)
         try {
+            for (original in listOfNotNull(file.takeIf { it.exists() }, damagedKeyFile(file))) {
+                val setAside = File(original.parentFile ?: File("."), ".${original.name.removePrefix(".")}$suffix")
+                Files.move(original.toPath(), setAside.toPath())
+                moved.add(original to setAside)
+            }
             write()
         } catch (t: Throwable) {
-            runCatching { Files.move(setAside.toPath(), file.toPath()) }.onFailure { t.addSuppressed(it) }
+            for ((original, setAside) in moved.asReversed()) {
+                runCatching { Files.move(setAside.toPath(), original.toPath(), StandardCopyOption.REPLACE_EXISTING) }
+                    .onFailure { t.addSuppressed(it) }
+            }
             throw t
         }
     }

@@ -432,7 +432,7 @@ class DesktopCredentialStore internal constructor(
             if (!keyFile.exists()) return null
             val decoded = runCatching { Base64.getDecoder().decode(keyFile.readText(Charsets.UTF_8).trim()) }.getOrNull()
             if (decoded != null && decoded.size == 32) return decoded
-            throw IllegalStateException("Desktop AES vault key file is corrupted: $keyFile")
+            throw DamagedVaultKeyException(keyFile)
         }
 
         override fun createKeyOnFirstUse(): ByteArray {

@@ -10,6 +10,10 @@ import java.util.Base64
 /** The vault file itself is damaged. This is found before any key is used, so no key can ever open it. */
 internal class DamagedVaultException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
 
+/** The local file that holds a vault's key is damaged, so whatever it encrypted is lost. */
+internal class DamagedVaultKeyException(val keyFile: File) :
+    IllegalStateException("Desktop AES vault key file is corrupted: $keyFile")
+
 /**
  * Shared v1 DPAPI / v2 AES-256-GCM encrypted vault codec used by [DesktopCredentialStore],
  * [com.dialbird.app.data.windows.WindowsTlsKeyStore], and sealed non-Windows parental stores

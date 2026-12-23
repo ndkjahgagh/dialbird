@@ -160,6 +160,79 @@ class WindowsTlsKeyStoreFailClosedTest {
         }
     }
 
+    /** Linux without a Secret Service, where each vault's key is in a local file. */
+    private fun localKeyStore(dir: File) = WindowsTlsKeyStore(
+        tlsKeysFile = File(dir, "tls-keys.vault.json"),
+        pairedClientsFile = File(dir, "clients.vault.json"),
+        os = DesktopOs.LINUX,
+        keyProviderFactory = { file ->
+            DesktopCredentialStore.CachingAesVaultKeyProvider(
+                DesktopCredentialStore.LinuxSecretToolKeyProvider(
+                    fallbackKeyFile = keyFileOf(file),
+                    commandRunner = object : DesktopCredentialStore.VaultCommandRunner {
+                        override fun run(cmd: List<String>, stdinText: String?) =
+                            DesktopCredentialStore.VaultCommandResult(127, "", "")
+                    },
+                ),
+            )
+        },
+    )
+
+    private fun keyFileOf(vault: File) = File(vault.parentFile, ".${vault.name}.key")
+
+    @Test
+    fun confirmedResetReplacesADamagedKeyFile() {
+        for (vaultFile in listOf("intact", "damaged", "missing")) {
+            val dir = Files.createTempDirectory("tls-reset-keyfile").toFile()
+            try {
+                val old = localKeyStore(dir)
+                val oldSecret = old.getOrCreateCompanionPairingSecret()
+                old.upsertPairedClient(PairedCompanionClient("tv", "TV", null, "tok", 1L))
+                old.save("companion", material)
+                for (vault in listOf(old.pairedClientsFile, old.tlsKeysFile)) {
+                    keyFileOf(vault).writeText("not a key")
+                    if (vaultFile == "damaged") vault.writeText("damaged")
+                    if (vaultFile == "missing") vault.delete()
+                }
+
+                val s = localKeyStore(dir)
+                assertNull(s.companionPairingSecretOrNull(), vaultFile)
+                val secret = s.rotateCompanionPairingSecret(clearClients = true)
+                assertTrue(secret != oldSecret, vaultFile)
+                assertTrue(s.replaceUnreadableTlsKeyVault(), vaultFile)
+                val fresh = StoredTlsKeyMaterial(byteArrayOf(9), listOf(byteArrayOf(8)))
+                assertEquals(fresh, s.loadOrCreate("companion") { fresh }, vaultFile)
+
+                val restarted = localKeyStore(dir)
+                assertEquals(secret, restarted.companionPairingSecretOrNull(), vaultFile)
+                assertEquals(emptyList(), restarted.listPairedClients(), vaultFile)
+                assertEquals(fresh, restarted.load("companion"), vaultFile)
+                assertFalse(restarted.replaceUnreadableTlsKeyVault(), vaultFile)
+                assertEquals(2, setAsideFiles(dir).count { it.readText() == "not a key" }, vaultFile)
+                assertEquals(if (vaultFile == "missing") 2 else 4, setAsideFiles(dir).size, vaultFile)
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun aDamagedKeyFileIsNotReplacedByARotationThatKeepsClients() {
+        val dir = Files.createTempDirectory("tls-rotate-keyfile").toFile()
+        try {
+            val old = localKeyStore(dir)
+            old.getOrCreateCompanionPairingSecret()
+            val before = old.pairedClientsFile.readBytes()
+            keyFileOf(old.pairedClientsFile).writeText("not a key")
+            assertFailsWith<IllegalStateException> { localKeyStore(dir).rotateCompanionPairingSecret(clearClients = false) }
+            assertContentEquals(before, old.pairedClientsFile.readBytes())
+            assertEquals("not a key", keyFileOf(old.pairedClientsFile).readText())
+            assertTrue(setAsideFiles(dir).isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     private val material = StoredTlsKeyMaterial(byteArrayOf(1, 2, 3), listOf(byteArrayOf(4, 5)))
 
     private fun tlsVault(dir: File, key: ByteArray = PlatformCrypto.randomBytes(32)): ByteArray {
