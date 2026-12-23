@@ -8,6 +8,7 @@ import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.desktop.detectDesktopOs
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.player.AudioOutput
 import com.dialbird.app.player.BroadcastLoudnessMode
@@ -3089,7 +3090,7 @@ class LibMpvPlaybackEngine(
             MpvRenderPipeline.resolveEffectiveAspectMpvOptions(initializedInWidMode, aspectMode)
 
         fun rewritePlexDirectForMpv(url: String): Pair<String, String?> =
-            MpvSlotSecurity.rewritePlexDirectForMpv(url)
+            LanHostAddressPolicy.rewritePlexDirectForMpv(url)
 
         fun isPlexSmbUri(uriString: String?): Boolean =
             MpvSlotSecurity.isPlexSmbUri(uriString)

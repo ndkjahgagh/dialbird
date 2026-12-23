@@ -28,6 +28,7 @@ import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.ingest.CredentialTransportException
 import com.dialbird.app.data.playback.OriginBoundPlaybackProxy.ProxyFailureKind
 import com.dialbird.app.data.ingest.SyncRequests
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
@@ -4108,7 +4109,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         }
 
         fun rewritePlexDirectForMpv(url: String): Pair<String, String?> =
-            MpvOptionsBuilder.rewritePlexDirectForMpv(url)
+            LanHostAddressPolicy.rewritePlexDirectForMpv(url)
 
         internal data class LiveMpvConfigDelta(
             val videoDecoderChanged: Boolean,

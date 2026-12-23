@@ -270,7 +270,10 @@ enum TopShelfImageUrlValidator {
         (UInt32(a) << 24) | (UInt32(b) << 16) | (UInt32(c) << 8) | UInt32(d)
     }
 
-    private static func extractEmbeddedIpv4(fromIpv6Bytes bytes: [UInt8]) -> UInt32? {
+    /// Extracts an embedded IPv4 address from IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible,
+    /// IPv4-translated (`::ffff:0:0:0/96`), NAT64 (`64:ff9b::/96` & `64:ff9b:1::/48`),
+    /// 6to4 (`2002::/16`), Teredo (`2001:0000::/32`), or ISATAP (`*::0:5efe:a.b.c.d`) IPv6 addresses.
+    static func extractEmbeddedIpv4(fromIpv6Bytes bytes: [UInt8]) -> UInt32? {
         guard bytes.count == 16 else { return nil }
         // ::ffff:a.b.c.d (IPv4-mapped)
         if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {

@@ -365,53 +365,6 @@ enum AppleNetworkAddressPolicy {
         )
     }
 
-    /// Extracts an embedded IPv4 address from IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible,
-    /// IPv4-translated (`::ffff:0:0:0/96`), NAT64 (`64:ff9b::/96` & `64:ff9b:1::/48`),
-    /// 6to4 (`2002::/16`), Teredo (`2001:0000::/32`), or ISATAP (`*::0:5efe:a.b.c.d`) IPv6 addresses.
-    static func extractEmbeddedIpv4(fromIpv6Bytes bytes: [UInt8]) -> UInt32? {
-        guard bytes.count == 16 else { return nil }
-        // ::ffff:a.b.c.d (IPv4-mapped)
-        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
-            return packIpv4(bytes[12], bytes[13], bytes[14], bytes[15])
-        }
-        // ::ffff:0:a.b.c.d (IPv4-translated RFC 2765)
-        if bytes[0..<8].allSatisfy({ $0 == 0 }) && bytes[8] == 0xFF && bytes[9] == 0xFF && bytes[10] == 0 && bytes[11] == 0 {
-            return packIpv4(bytes[12], bytes[13], bytes[14], bytes[15])
-        }
-        // ::a.b.c.d (deprecated IPv4-compatible, excluding :: and ::1)
-        if bytes[0..<12].allSatisfy({ $0 == 0 }) {
-            let tail = packIpv4(bytes[12], bytes[13], bytes[14], bytes[15])
-            if tail > 1 { return tail }
-        }
-        // 64:ff9b::/96 (NAT64 well-known prefix RFC 6052)
-        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B &&
-            bytes[4..<12].allSatisfy({ $0 == 0 }) {
-            return packIpv4(bytes[12], bytes[13], bytes[14], bytes[15])
-        }
-        // 64:ff9b:1::/48 (NAT64 local-use prefix RFC 8215)
-        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B &&
-            bytes[4] == 0x00 && bytes[5] == 0x01 {
-            return packIpv4(bytes[12], bytes[13], bytes[14], bytes[15])
-        }
-        // 2002::/16 (6to4)
-        if bytes[0] == 0x20 && bytes[1] == 0x02 {
-            return packIpv4(bytes[2], bytes[3], bytes[4], bytes[5])
-        }
-        // 2001:0000::/32 (Teredo: last 4 bytes XOR 0xFF)
-        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00 {
-            return packIpv4(bytes[12] ^ 0xFF, bytes[13] ^ 0xFF, bytes[14] ^ 0xFF, bytes[15] ^ 0xFF)
-        }
-        // ISATAP (RFC 5214): interface identifier 0000:5efe / 0200:5efe / 0300:5efe
-        if (bytes[8] & 0xFC) == 0 && bytes[9] == 0x00 && bytes[10] == 0x5E && bytes[11] == 0xFE {
-            return packIpv4(bytes[12], bytes[13], bytes[14], bytes[15])
-        }
-        return nil
-    }
-
-    private static func packIpv4(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> UInt32 {
-        (UInt32(a) << 24) | (UInt32(b) << 16) | (UInt32(c) << 8) | UInt32(d)
-    }
-
     static func isLoopbackOrMetadataHost(_ rawHost: String) -> Bool {
         let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !hasControlOrInjectionChars(trimmed) else { return true }
@@ -444,7 +397,7 @@ enum AppleNetworkAddressPolicy {
         }
 
         if let bytes = parseIpv6Bytes(unbracketed) {
-            if let embedded = extractEmbeddedIpv4(fromIpv6Bytes: bytes),
+            if let embedded = TopShelfImageUrlValidator.extractEmbeddedIpv4(fromIpv6Bytes: bytes),
                classifyIpv4(embedded).isLoopbackOrMetadata {
                 return true
             }
@@ -482,7 +435,7 @@ enum AppleNetworkAddressPolicy {
             return classifyIpv4(ip4).isPrivateOrLan
         }
         if let bytes = parseIpv6Bytes(unbracketed) {
-            if let embedded = extractEmbeddedIpv4(fromIpv6Bytes: bytes) {
+            if let embedded = TopShelfImageUrlValidator.extractEmbeddedIpv4(fromIpv6Bytes: bytes) {
                 return classifyIpv4(embedded).isPrivateOrLan
             }
             let isUla = (bytes[0] & 0xFE) == 0xFC
@@ -535,7 +488,7 @@ enum AppleNetworkAddressPolicy {
             let bare = stripIpv6Zone(clean)
             guard !clean.contains("%"), let bytes = parseIpv6Bytes(bare) else { return nil }
             // Inspect embedded IPv4 (::ffff:, NAT64, 6to4, Teredo, ISATAP) BEFORE generic ULA/link-local check.
-            if let embedded = extractEmbeddedIpv4(fromIpv6Bytes: bytes) {
+            if let embedded = TopShelfImageUrlValidator.extractEmbeddedIpv4(fromIpv6Bytes: bytes) {
                 return isAllowedLanIpv4(embedded, allowLoopback: allowLoopback) ? "[\(bare)]" : nil
             }
             let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
