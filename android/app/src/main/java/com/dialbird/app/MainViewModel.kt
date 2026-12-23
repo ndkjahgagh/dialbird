@@ -268,10 +268,10 @@ class MainViewModel(
         registerPlexConnectivityCallback()
     }
 
-    private fun scheduleDebouncedPlexConnectivityRefresh() {
+    private fun scheduleDebouncedConnectivityRefresh() {
         val next = viewModelScope.launch {
             delay(PLEX_CONNECTIVITY_DEBOUNCE_MS)
-            if (networkCallbacksActive.get() && uiState.value.enabledModules.plex) {
+            if (networkCallbacksActive.get()) {
                 store.onNetworkConnectivityChanged()
             }
         }
@@ -287,10 +287,7 @@ class MainViewModel(
                 store.onConnectivityRestored()
                 val decision = networkTracker.onAvailable(network.networkHandle)
                 if (decision == NetworkTransitionDecision.REFRESH_PLEX) {
-                    val currentState = runCatching { uiState.value }.getOrNull() ?: return
-                    if (currentState.enabledModules.plex) {
-                        scheduleDebouncedPlexConnectivityRefresh()
-                    }
+                    scheduleDebouncedConnectivityRefresh()
                 }
             }
 
@@ -309,10 +306,7 @@ class MainViewModel(
                 )
                 when (decision) {
                     NetworkTransitionDecision.REFRESH_PLEX -> {
-                        val currentState = runCatching { uiState.value }.getOrNull() ?: return
-                        if (currentState.enabledModules.plex) {
-                            scheduleDebouncedPlexConnectivityRefresh()
-                        }
+                        scheduleDebouncedConnectivityRefresh()
                     }
                     NetworkTransitionDecision.CANCEL_PENDING -> {
                         plexConnectivityDebounceJob.getAndSet(null)?.cancel()
@@ -328,10 +322,7 @@ class MainViewModel(
                         plexConnectivityDebounceJob.getAndSet(null)?.cancel()
                     }
                     NetworkTransitionDecision.REFRESH_PLEX -> {
-                        val currentState = runCatching { uiState.value }.getOrNull() ?: return
-                        if (currentState.enabledModules.plex) {
-                            scheduleDebouncedPlexConnectivityRefresh()
-                        }
+                        scheduleDebouncedConnectivityRefresh()
                     }
                     NetworkTransitionDecision.IGNORE -> Unit
                 }

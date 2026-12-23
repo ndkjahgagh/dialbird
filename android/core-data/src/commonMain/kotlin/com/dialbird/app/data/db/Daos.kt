@@ -1676,12 +1676,28 @@ interface PlexOfflineProgressOutboxDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: PlexOfflineProgressOutboxEntity)
 
+    /** Returns the revision it stored. */
     @Transaction
-    suspend fun queueNewProgress(entity: PlexOfflineProgressOutboxEntity): Boolean {
+    suspend fun queueNewProgress(entity: PlexOfflineProgressOutboxEntity): Long {
         val prior = getByKey(entity.profileId, entity.plexUserUuid, entity.serverMachineId, entity.ratingKey)
         val next = maxOf(entity.updatedAtEpochMs, (prior?.updatedAtEpochMs ?: 0L) + 1L)
-        return upsertIfNewer(entity.copy(updatedAtEpochMs = next))
+        upsertIfNewer(entity.copy(updatedAtEpochMs = next))
+        return next
     }
+
+    /** Newer progress reached the server, so positions up to that revision are obsolete. Watched marks still have to be sent. */
+    @Query(
+        "UPDATE plex_offline_progress_outbox SET syncedAtEpochMs = :syncedAtEpochMs, lastError = '' " +
+            "WHERE plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
+            "AND updatedAtEpochMs <= :upToEpochMs AND syncedAtEpochMs IS NULL AND markedWatched = 0"
+    )
+    suspend fun retireProgress(
+        plexUserUuid: String,
+        serverMachineId: String,
+        ratingKey: String,
+        upToEpochMs: Long,
+        syncedAtEpochMs: Long,
+    )
 
     @Transaction
     suspend fun upsertIfNewer(entity: PlexOfflineProgressOutboxEntity): Boolean {
