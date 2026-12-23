@@ -64,6 +64,13 @@ class IptvVodRepository(
 
     private val m3uCatalogCache = BoundedLruCache<M3uCacheKey, M3uVodCatalog>(3, MAX_M3U_CATALOG_CACHE_ENTRIES)
     private val m3uInFlightLocks = HashMap<String, RefCountedMutex>()
+    private var clearAllCount = 0L
+    private val clearSourceCounts = HashMap<String, Long>()
+
+    // Both counts only grow, so an equal sum means that neither clear happened in between.
+    private fun cacheGenerationLocked(sourceId: String): Long = clearAllCount + (clearSourceCounts[sourceId] ?: 0L)
+
+    private fun cacheGeneration(sourceId: String): Long = synchronized(lock) { cacheGenerationLocked(sourceId) }
 
     internal suspend fun stalkerSessionAsync(
         sourceId: String,
@@ -83,6 +90,7 @@ class IptvVodRepository(
 
     fun clearAll() {
         synchronized(lock) {
+            clearAllCount++
             categoriesCache.clear()
             itemsCache.clear()
             detailCache.clear()
@@ -93,6 +101,7 @@ class IptvVodRepository(
 
     fun clearSource(sourceId: String) {
         synchronized(lock) {
+            clearSourceCounts[sourceId] = (clearSourceCounts[sourceId] ?: 0L) + 1L
             val prefix = "$sourceId|"
             categoriesCache.keys.removeAll { it.startsWith(prefix) }
             itemsCache.keys.removeAll { it.startsWith(prefix) }
@@ -173,6 +182,7 @@ class IptvVodRepository(
                 return if (sType == SourceType.STALKER) cached.map { it.copy(kind = kind) } else cached
             }
         }
+        val generation = cacheGeneration(source.id)
         val result: List<VodCategory> = when (sType) {
             SourceType.XTREAM -> {
                 tryWithXtreamBackup(secrets) { dnsIndex ->
@@ -185,7 +195,9 @@ class IptvVodRepository(
             }
             SourceType.M3U_PLAYLIST, SourceType.HDHOMERUN, SourceType.DISPATCHARR -> emptyList()
         }
-        synchronized(lock) { categoriesCache[cacheKey] = result }
+        synchronized(lock) {
+            if (cacheGenerationLocked(source.id) == generation) categoriesCache[cacheKey] = result
+        }
         return result
     }
 
@@ -216,6 +228,7 @@ class IptvVodRepository(
     ): VodCategoryPageResult {
         val cleanQuery = searchQuery.trim()
         val ua = effectiveUserAgent(source, globalDefaultUserAgent)
+        val generation = cacheGeneration(source.id)
         return when (SourceType.fromString(source.sourceType)) {
             SourceType.XTREAM -> {
                 val rawCacheKey = "${source.id}|${kind.name}|$categoryId"
@@ -234,7 +247,9 @@ class IptvVodRepository(
                         backupDnsIndex = dnsIndex,
                     )
                 }.also { fetched ->
-                    synchronized(lock) { itemsCache[rawCacheKey] = fetched }
+                    synchronized(lock) {
+                        if (cacheGenerationLocked(source.id) == generation) itemsCache[rawCacheKey] = fetched
+                    }
                 }
                 if (cleanQuery.isEmpty()) {
                     raw
@@ -261,6 +276,7 @@ class IptvVodRepository(
                     rowsBefore = previous?.rowsConsumed,
                 )
                 synchronized(lock) {
+                    if (cacheGenerationLocked(source.id) != generation) return@synchronized raw
                     // A pinned first row is not a repeated page. Compare the full ID
                     // sequence against the bounded cache, including A/B/A cycles.
                     val prefix = "${source.id}|STALKER|$categoryId|"
@@ -326,6 +342,7 @@ class IptvVodRepository(
         if (!forceRefresh) {
             synchronized(lock) { detailCache[cacheKey] }?.let { return it }
         }
+        val generation = cacheGeneration(source.id)
         val detail = when (sType) {
             SourceType.XTREAM -> {
                 tryWithXtreamBackup(secrets) { dnsIndex ->
@@ -345,7 +362,9 @@ class IptvVodRepository(
             }
             SourceType.M3U_PLAYLIST, SourceType.HDHOMERUN, SourceType.DISPATCHARR -> VodDetailInfo(item = item)
         }
-        synchronized(lock) { detailCache[cacheKey] = detail }
+        synchronized(lock) {
+            if (cacheGenerationLocked(source.id) == generation) detailCache[cacheKey] = detail
+        }
         return detail
     }
 
@@ -475,6 +494,7 @@ class IptvVodRepository(
                     m3uCatalogCache[cacheKey]?.let { return@withM3uSourceLock it }
                 }
             }
+            val generation = cacheGeneration(source.id)
             val redactionCtx = StreamUrlResolver.buildRedactionContext(source.id, secrets)
             val allowPrivateLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, secrets)
             val lanOrigin = if (allowPrivateLan) XtreamClient.lanPinForUrl(playlistUrl) else null
@@ -510,6 +530,7 @@ class IptvVodRepository(
             }
             val parsed = sealM3uVodCatalog(parsedRaw, secrets.streamStorageKey.trim())
             synchronized(lock) {
+                if (cacheGenerationLocked(source.id) != generation) return@synchronized
                 if (forceRefresh || m3uCatalogCache.keys.any { it.sourceId == source.id && it != cacheKey }) {
                     val prefix = "${source.id}|"
                     categoriesCache.keys.removeAll { it.startsWith(prefix) }

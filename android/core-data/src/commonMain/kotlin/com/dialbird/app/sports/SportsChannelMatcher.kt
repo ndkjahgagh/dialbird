@@ -38,35 +38,63 @@ class SportsChannelMatcher(
 
     class CatalogIndex(
         val channels: List<ChannelEntity>,
-        val sourcesById: Map<String, PlaylistSourceEntity>,
+        /** Replaceable: sync metadata changes without affecting any of the channel lookups below. */
+        @Volatile var sourcesById: Map<String, PlaylistSourceEntity>,
         val epgBySourceAndTvgIdLower: Map<Pair<String, String>, List<EpgProgramEntity>>,
         val epgByTvgIdLower: Map<String, List<EpgProgramEntity>>,
         @Volatile var replays: List<SportsReplayEntity> = emptyList(),
         val queryProgramsOnDemand: Boolean = false,
     ) {
-        val byCallSign: Map<String, List<ChannelEntity>>
-        val visibleByNetwork: Map<String, List<ChannelEntity>>
-        val channelsByWord: Map<String, List<ChannelEntity>>
-        val ukCaEpgChannels: List<ChannelEntity>
         val candidatesByCanonKey: Map<String, List<ChannelEntity>>
         val candidatesBySecNetKey: Map<String, List<ChannelEntity>>
         val candidatesByCopyKey: Map<String, List<ChannelEntity>>
 
-        /** Hidden sports-matching bucket for Dispatcharr rows (their visible bucket is the server's group-title). */
-        private val matchBucketById: Map<String, String>
+        private class SportsLookups(
+            /** Hidden sports-matching bucket for Dispatcharr rows (their visible bucket is the server's group-title). */
+            val matchBucketById: Map<String, String>,
+            val byCallSign: Map<String, List<ChannelEntity>>,
+            val visibleByNetwork: Map<String, List<ChannelEntity>>,
+            val channelsByWord: Map<String, List<ChannelEntity>>,
+            val ukCaEpgChannels: List<ChannelEntity>,
+        )
+
+        // Only game matching reads these. Failover needs the index even when the Sports module is off.
+        private val sportsLookups by lazy { buildSportsLookups() }
+        val byCallSign: Map<String, List<ChannelEntity>> get() = sportsLookups.byCallSign
+        val visibleByNetwork: Map<String, List<ChannelEntity>> get() = sportsLookups.visibleByNetwork
+        val channelsByWord: Map<String, List<ChannelEntity>> get() = sportsLookups.channelsByWord
+        val ukCaEpgChannels: List<ChannelEntity> get() = sportsLookups.ukCaEpgChannels
 
         /** Bucket used for sports-matching tiers: the semantic class for Dispatcharr rows, else the row's own bucket. */
-        fun matchBucket(ch: ChannelEntity): String = matchBucketById[ch.channelId] ?: ch.bucket
+        fun matchBucket(ch: ChannelEntity): String = sportsLookups.matchBucketById[ch.channelId] ?: ch.bucket
 
         init {
+            val canonTmp = HashMap<String, MutableList<ChannelEntity>>()
+            val secNetTmp = HashMap<String, MutableList<ChannelEntity>>()
+            val copyTmp = HashMap<String, MutableList<ChannelEntity>>()
+            for (ch in channels) {
+                if (ch.canonicalKey.isNotEmpty()) {
+                    canonTmp.getOrPut(ch.canonicalKey) { mutableListOf() }.add(ch)
+                }
+                if (ch.secondaryNetworkKey.isNotEmpty()) {
+                    secNetTmp.getOrPut(ch.secondaryNetworkKey) { mutableListOf() }.add(ch)
+                }
+                val copyKey = SmartChannelMapper.normalizeCopyFallbackKey(ch.title)
+                if (copyKey.isNotEmpty()) {
+                    copyTmp.getOrPut(copyKey) { mutableListOf() }.add(ch)
+                }
+            }
+            candidatesByCanonKey = canonTmp
+            candidatesBySecNetKey = secNetTmp
+            candidatesByCopyKey = copyTmp
+        }
+
+        private fun buildSportsLookups(): SportsLookups {
             val mbTmp = HashMap<String, String>()
             val csTmp = HashMap<String, MutableList<ChannelEntity>>()
             val netTmp = HashMap<String, MutableList<ChannelEntity>>()
             val wordTmp = HashMap<String, MutableList<ChannelEntity>>()
             val ukCaList = mutableListOf<ChannelEntity>()
-            val canonTmp = HashMap<String, MutableList<ChannelEntity>>()
-            val secNetTmp = HashMap<String, MutableList<ChannelEntity>>()
-            val copyTmp = HashMap<String, MutableList<ChannelEntity>>()
 
             for (ch in channels) {
                 if (SmartChannelMapper.isDispatcharrRow(ch)) {
@@ -101,25 +129,14 @@ class SportsChannelMatcher(
                         epgByTvgIdLower.containsKey(ch.tvgIdLower)
                     if (queryProgramsOnDemand || hasEpg) ukCaList.add(ch)
                 }
-                if (ch.canonicalKey.isNotEmpty()) {
-                    canonTmp.getOrPut(ch.canonicalKey) { mutableListOf() }.add(ch)
-                }
-                if (ch.secondaryNetworkKey.isNotEmpty()) {
-                    secNetTmp.getOrPut(ch.secondaryNetworkKey) { mutableListOf() }.add(ch)
-                }
-                val copyKey = SmartChannelMapper.normalizeCopyFallbackKey(ch.title)
-                if (copyKey.isNotEmpty()) {
-                    copyTmp.getOrPut(copyKey) { mutableListOf() }.add(ch)
-                }
             }
-            matchBucketById = mbTmp
-            byCallSign = csTmp
-            visibleByNetwork = netTmp
-            channelsByWord = wordTmp
-            ukCaEpgChannels = ukCaList
-            candidatesByCanonKey = canonTmp
-            candidatesBySecNetKey = secNetTmp
-            candidatesByCopyKey = copyTmp
+            return SportsLookups(
+                matchBucketById = mbTmp,
+                byCallSign = csTmp,
+                visibleByNetwork = netTmp,
+                channelsByWord = wordTmp,
+                ukCaEpgChannels = ukCaList,
+            )
         }
 
         fun getPrograms(ch: ChannelEntity): List<EpgProgramEntity> {

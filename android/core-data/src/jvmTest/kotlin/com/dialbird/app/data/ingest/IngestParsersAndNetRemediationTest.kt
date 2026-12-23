@@ -388,6 +388,36 @@ class IngestParsersAndNetRemediationTest {
     }
 
     @Test
+    fun shortEpgWallClockTimesUseTheServerZoneUnlessTheRowNamesItsOwn() {
+        fun startOf(fields: String, zone: String): Long = XtreamClient.parseShortEpg(
+            source = Buffer().writeUtf8("""{"epg_listings":[{"title":"Evening Show",$fields}]}"""),
+            sourceId = "src_xc",
+            fallbackTvgIdLower = "one",
+            serverTimezone = zone,
+        ).single().startEpochSec
+
+        fun utc(text: String): Long = java.time.Instant.parse(text).epochSecond
+
+        val summer = """"start":"2026-07-01 20:00:00","end":"2026-07-01 21:00:00""""
+        assertEquals(utc("2026-07-01T18:00:00Z"), startOf(summer, "Europe/Berlin"))
+        assertEquals(utc("2026-07-01T20:00:00Z"), startOf(summer, ""))
+        assertEquals(utc("2026-07-01T20:00:00Z"), startOf(summer, "Not/AZone"))
+        assertEquals(
+            utc("2026-01-01T19:00:00Z"),
+            startOf(""""start":"2026-01-01 20:00:00","end":"2026-01-01 21:00:00"""", "Europe/Berlin"),
+        )
+        assertEquals(
+            utc("2026-07-02T00:00:00Z"),
+            startOf(""""start":"2026-07-01T20:00:00-04:00","end":"2026-07-01T21:00:00-04:00"""", "Europe/Berlin"),
+        )
+        val stamp = utc("2026-07-01T15:00:00Z")
+        assertEquals(
+            stamp,
+            startOf("""$summer,"start_timestamp":"$stamp","stop_timestamp":"${stamp + 3_600L}"""", "Europe/Berlin"),
+        )
+    }
+
+    @Test
     fun hdHomeRunPinsStreamHostRejectsUserinfoAndValidatesDiscoveryCrc32() {
         val client = HdHomeRunClient()
         val info = HdHomeRunDiscoverInfo(friendlyName = "HDHR", deviceId = "12345678", tunerCount = 2)

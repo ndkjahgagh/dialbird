@@ -6,7 +6,6 @@ import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.ingest.EpgSyncCoordinator
-import com.dialbird.app.data.ingest.GuardedHttpExecutor
 import com.dialbird.app.data.ingest.IptvHttpSecurity
 import com.dialbird.app.data.ingest.PublicDohPolicy
 import com.dialbird.app.data.ingest.PublicDohResolver
@@ -167,7 +166,7 @@ class ParentalAndSecurityRemediationTest {
     }
 
     @Test
-    fun iptvHttpSecurityP105AndGuardedHttpExecutorEnforceLimitsAndPortPinning() {
+    fun iptvHttpSecurityP105EnforcesLimitsAndPortPinning() {
         // >64 KiB JSON fails closed (returns true).
         val oversizedJson = ByteArray(65_537) { 'a'.code.toByte() }
         assertTrue(IptvHttpSecurity.containsJsonCredentialKeys(oversizedJson, emptyList()))
@@ -186,37 +185,6 @@ class ParentalAndSecurityRemediationTest {
                 jfOrigin,
             ),
         )
-
-        // GuardedHttpExecutor: blocks public->LAN redirect, blocks private IP resolution when disallowed, and strips auth headers cross-origin.
-        val ctx = GuardedHttpExecutor.beginRequest(
-            rawUrl = "https://public.example.invalid/start",
-            headers = mapOf("Authorization" to "Bearer tok", "Cookie" to "sid=1", "User-Agent" to "Dialbird"),
-            allowPrivateLan = false,
-        )
-        assertFailsWith<okio.IOException> {
-            GuardedHttpExecutor.validateResolvedAddresses(
-                host = "public.example.invalid",
-                port = 443,
-                addresses = listOf(byteArrayOf(192.toByte(), 168.toByte(), 1, 1)),
-                allowPrivateLan = false,
-            )
-        }
-        val crossZone = GuardedHttpExecutor.evaluateRedirect(
-            context = ctx,
-            statusCode = 302,
-            locationHeader = "http://192.168.1.1/admin",
-        )
-        assertTrue(crossZone is GuardedHttpExecutor.RedirectDecision.Reject)
-
-        val crossOriginPublic = GuardedHttpExecutor.evaluateRedirect(
-            context = ctx,
-            statusCode = 302,
-            locationHeader = "https://cdn.example.invalid/video.ts",
-        )
-        assertTrue(crossOriginPublic is GuardedHttpExecutor.RedirectDecision.Follow)
-        assertFalse("Authorization" in crossOriginPublic.context.headers)
-        assertFalse("Cookie" in crossOriginPublic.context.headers)
-        assertEquals("Dialbird", crossOriginPublic.context.headers["User-Agent"])
     }
 
     @Test

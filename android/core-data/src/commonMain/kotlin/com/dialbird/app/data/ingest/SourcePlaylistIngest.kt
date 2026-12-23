@@ -51,6 +51,8 @@ internal class PlaylistIngestContext(
     private val pruneCandidates: MutableSet<String>? = null,
     val preferenceIds: Set<String> = emptySet(),
     val protectedIds: Set<String> = emptySet(),
+    /** Runs inside the commit transaction, before stored channel rows are replaced. */
+    val onCatalogCommit: () -> Unit = {},
 ) {
     var remapped = ChannelIdRemapper.Effects()
     var unresolvedIds = emptySet<String>()
@@ -245,6 +247,7 @@ internal class SourcePlaylistIngest(
                     } else {
                         emptyMap()
                     }
+                    ctx.onCatalogCommit()
                     db.channelDao().commitStagingChannels(stagingId, source.id)
                     db.playlistSourceDao().saveProvisionalCounts(source.id, ctx.rawCount, vis)
                     ctx.remapped = remapChannelIdsLocked(xtreamRemap)
@@ -366,6 +369,7 @@ internal class SourcePlaylistIngest(
                     secured.streamStorageKey,
                     stalkerKeyRotated,
                 )
+                ctx.onCatalogCommit()
                 db.channelDao().commitStagingChannels(stagingId, source.id)
                 db.playlistSourceDao().saveProvisionalCounts(source.id, ctx.rawCount, visibleCount)
             }
@@ -562,6 +566,7 @@ internal class SourcePlaylistIngest(
                         storedSecrets.streamStorageKey,
                         keyRotated,
                     )
+                    ctx.onCatalogCommit()
                     db.channelDao().commitStagingChannels(stagingId, source.id)
                     ctx.remapped = remapChannelIdsLocked(storage.filteredRemaps(db, ctx.allowedGroupKeys.isNotEmpty() || ctx.filterDsl != null, ctx.preferenceIds))
                     db.playlistSourceDao().saveProvisionalCounts(source.id, ctx.rawCount, visible)
@@ -779,6 +784,7 @@ internal class SourcePlaylistIngest(
                     } else {
                         emptyMap()
                     }
+                    ctx.onCatalogCommit()
                     db.channelDao().commitStagingChannels(stagingId, source.id)
                     db.playlistSourceDao().saveProvisionalCounts(source.id, ctx.rawCount, vis)
                     ctx.remapped = remapChannelIdsLocked(dspRemap)
@@ -862,6 +868,7 @@ internal class SourcePlaylistIngest(
                 } else {
                     emptyMap()
                 }
+                ctx.onCatalogCommit()
                 db.channelDao().commitStagingChannels(stagingId, source.id)
                 db.playlistSourceDao().saveProvisionalCounts(source.id, ctx.rawCount, vis)
                 ctx.remapped = remapChannelIdsLocked(hdhrRemap)

@@ -287,7 +287,12 @@ function toggleSecret(id, btn) {
 function setExpiryPreset(days, months) {
   var d = new Date();
   d.setHours(12, 0, 0, 0);
-  if (months) d.setMonth(d.getMonth() + months);
+  if (months) {
+    var startDay = d.getDate();
+    d.setDate(1);
+    d.setMonth(d.getMonth() + months);
+    d.setDate(Math.min(startDay, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate()));
+  }
   if (days) d.setDate(d.getDate() + days);
   var y = Math.min(2100, Math.max(2000, d.getFullYear()));
   var m = String(d.getMonth() + 1).padStart(2, '0');

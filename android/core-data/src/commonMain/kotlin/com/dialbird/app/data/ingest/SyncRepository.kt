@@ -275,7 +275,7 @@ class SyncRepository(
             suspend fun reconcilePass1Locked() {
                 if (pendingMetaUpdates.isEmpty()) return
                 db.runInWriteTransaction {
-                    deduplicateLocked()
+                    deduplicateLocked(publish = false)
                     for ((srcId, metaInfo) in pendingMetaUpdates) {
                         val updatedSrc = metaInfo.updatedSource
                         val pass1VisCount = db.channelDao().countVisibleForSource(srcId)
@@ -295,6 +295,7 @@ class SyncRepository(
                         )
                     }
                 }
+                publishCatalogChangesLocked()
             }
 
             try {
@@ -914,7 +915,8 @@ class SyncRepository(
                 return SingleSourceOutcome(playlistError = plRes.playlistError, warning = null)
             }
 
-            deduplicateLocked()
+            deduplicateLocked(publish = false)
+            publishCatalogChangesLocked()
             db.playlistSourceDao().updateSyncMeta(
                 id = source.id,
                 epochSec = plRes.updatedSource.lastSyncEpochSec,
@@ -1164,7 +1166,8 @@ class SyncRepository(
         }
     }
 
-    private suspend fun deduplicateLocked() {
+    /** With [publish] false, the caller follows up with [publishCatalogChangesLocked] once its transaction commits. */
+    private suspend fun deduplicateLocked(publish: Boolean = true) {
         val sources = db.playlistSourceDao().getEnabled().associateBy { it.id }
         val preferredIds = HashSet<String>(db.favoriteDao().getAllIdsAcrossProfiles())
         for (pref in db.channelPrefDao().getAll()) {
@@ -1172,7 +1175,20 @@ class SyncRepository(
         }
         val rows = db.channelDao().getDedupRowsForEnabledSources()
         val changes = SmartChannelMapper.computeDeduplicationRowDiffs(rows, sources, preferredIds)
-        if (changes.isNotEmpty()) db.channelDao().updateVisibilityPairs(changes)
+        if (changes.isNotEmpty()) {
+            catalogChangesPending = true
+            db.channelDao().updateVisibilityPairs(changes)
+        }
+        if (publish) {
+            catalogChangesPending = false
+            catalogPublications.update { it + 1 }
+        }
+    }
+
+    /** Publishes only when channel rows changed, so an unchanged refresh does not reload the whole catalogue. */
+    private fun publishCatalogChangesLocked() {
+        if (!catalogChangesPending) return
+        catalogChangesPending = false
         catalogPublications.update { it + 1 }
     }
 
@@ -1281,6 +1297,7 @@ class SyncRepository(
                 filterDsl = compiledFilterDsl,
                 pruneCandidates = pruneCandidates,
                 udpxyBaseUrl = udpxyBaseUrl,
+                onCatalogCommit = { catalogChangesPending = true },
             )
             val outcome = when (sType) {
                 SourceType.XTREAM -> playlistIngest.syncXtream(ingestCtx)
@@ -1718,6 +1735,11 @@ class SyncRepository(
         }
         private val catalogPublications = MutableStateFlow(0L)
         val catalogRevision = catalogPublications.asStateFlow()
+
+        // Survives a sync that fails after its rows commit, so the next reconciliation still publishes them.
+        // Written only under globalSyncMutex.
+        @Volatile
+        private var catalogChangesPending = false
 
         @Volatile
         var hasRunningRecordingsHook: () -> Boolean = { false }

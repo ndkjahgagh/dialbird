@@ -70,6 +70,8 @@ data class Recording(
     @ColumnInfo(defaultValue = "0") val failoverCount: Int = 0,
     val originDevice: String? = null,
     val smbTargetId: String? = null,
+    /** Strictest guide rating in the recorded window when it was booked; blank when the guide had none. */
+    @ColumnInfo(defaultValue = "''") val contentRating: String = "",
 ) {
     companion object {
         const val SCHEDULED = "Scheduled"

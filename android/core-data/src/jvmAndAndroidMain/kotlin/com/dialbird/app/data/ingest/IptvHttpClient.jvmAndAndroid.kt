@@ -667,7 +667,15 @@ actual class IptvHttpClient private constructor(
         private val cache = ConcurrentHashMap<String, Entry>()
         private val negativeCache = ConcurrentHashMap<String, Long>()
 
+        // A lookup that began before a flush may carry the previous network's answer, so it must not be stored.
+        private val flushLock = Any()
+        private var generation = 0L
+
         private fun monotonicNowMs(): Long = (System.nanoTime() - startNanos) / 1_000_000L
+
+        private inline fun storeUnlessFlushed(startedGeneration: Long, store: () -> Unit) = synchronized(flushLock) {
+            if (generation == startedGeneration) store()
+        }
 
         override fun lookup(hostname: String): List<InetAddress> {
             val cleanHost = hostname.trim()
@@ -683,6 +691,7 @@ actual class IptvHttpClient private constructor(
             if (hit != null && hit.expiresAtMs > now && hit.addresses.isNotEmpty()) {
                 return hit.addresses
             }
+            val startedGeneration = synchronized(flushLock) { generation }
             val negUntil = negativeCache[cacheKey]
             if (negUntil != null) {
                 if (negUntil > now) {
@@ -701,14 +710,16 @@ actual class IptvHttpClient private constructor(
                 // Bounded TTL-expiring negative cache for dead provider logo/CDN hostnames;
                 // never negative-cache IP literals and clear on connectivity change.
                 if ((provider == null || e is DohNameNotFound) && negativeTtlMs > 0L && !isLikelyIpLiteral(cleanHost)) {
-                    if (negativeCache.size >= maxNegativeEntries) {
-                        negativeCache.entries.removeIf { it.value <= now }
+                    storeUnlessFlushed(startedGeneration) {
                         if (negativeCache.size >= maxNegativeEntries) {
-                            val oldest = negativeCache.entries.minByOrNull { it.value }?.key
-                            if (oldest != null) negativeCache.remove(oldest)
+                            negativeCache.entries.removeIf { it.value <= now }
+                            if (negativeCache.size >= maxNegativeEntries) {
+                                val oldest = negativeCache.entries.minByOrNull { it.value }?.key
+                                if (oldest != null) negativeCache.remove(oldest)
+                            }
                         }
+                        negativeCache[cacheKey] = now + negativeTtlMs
                     }
-                    negativeCache[cacheKey] = now + negativeTtlMs
                 }
                 throw e
             }
@@ -718,14 +729,16 @@ actual class IptvHttpClient private constructor(
                 throw UnknownHostException("Host resolved exclusively to blocked special addresses: $cleanHost")
             }
             val ordered = safe.sortedBy { if (it is Inet4Address) 0 else 1 }
-            if (cache.size >= 512) {
-                cache.entries.removeIf { it.value.expiresAtMs <= now }
+            storeUnlessFlushed(startedGeneration) {
                 if (cache.size >= 512) {
-                    val oldestKey = cache.entries.minByOrNull { it.value.expiresAtMs }?.key
-                    if (oldestKey != null) cache.remove(oldestKey)
+                    cache.entries.removeIf { it.value.expiresAtMs <= now }
+                    if (cache.size >= 512) {
+                        val oldestKey = cache.entries.minByOrNull { it.value.expiresAtMs }?.key
+                        if (oldestKey != null) cache.remove(oldestKey)
+                    }
                 }
+                cache[cacheKey] = Entry(ordered, now + positiveTtlMs)
             }
-            cache[cacheKey] = Entry(ordered, now + positiveTtlMs)
             return ordered
         }
 
@@ -819,11 +832,13 @@ actual class IptvHttpClient private constructor(
             return host.all { it in '0'..'9' || it == '.' }
         }
 
-        fun clearNegativeCache() {
+        fun clearNegativeCache() = synchronized(flushLock) {
+            generation++
             negativeCache.clear()
         }
 
-        fun clearPositiveCache() {
+        fun clearPositiveCache() = synchronized(flushLock) {
+            generation++
             cache.clear()
         }
     }

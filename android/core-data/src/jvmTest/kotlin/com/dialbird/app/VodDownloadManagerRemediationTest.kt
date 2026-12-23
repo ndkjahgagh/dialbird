@@ -1378,6 +1378,39 @@ class VodDownloadManagerRemediationTest {
     }
 
     @Test
+    fun resolveImdbIdRetriesARecordedMissOnlyAfterItExpires() = runTest {
+        var nowSec = 1_700_000_000L
+        var published = false
+        val tmdbUrls = CopyOnWriteArrayList<String>()
+        val enricher = VodMetadataEnricher(
+            cacheDao = InMemoryVodMetadataCacheDao(),
+            nowEpochSec = { nowSec },
+            tmdbConfigProvider = { TmdbConfig(enabled = true, apiReadAccessToken = "tmdb-tok") },
+            rawExecutor = { spec ->
+                tmdbUrls.add(spec.url)
+                val body = when {
+                    "/search/tv" in spec.url ->
+                        if (published) """{"results":[{"id":100,"name":"Dark","first_air_date":"2017-12-01"}]}""" else """{"results":[]}"""
+                    "/credits" in spec.url -> """{"cast":[],"crew":[]}"""
+                    spec.url.endsWith("/tv/100/external_ids") -> """{"imdb_id":"tt5753856"}"""
+                    else -> error("Unexpected request ${spec.url}")
+                }
+                HttpRawResponse(200, spec.url, ByteArray(0), body)
+            },
+        )
+        suspend fun resolve() = enricher.resolveImdbId(VodKind.SERIES, "Dark", "2017", explicitTmdbId = null)
+
+        assertNull(resolve())
+        val requestsForMiss = tmdbUrls.size
+        published = true
+        nowSec += 23L * 3600L
+        assertNull(resolve())
+        assertEquals(requestsForMiss, tmdbUrls.size)
+        nowSec += 2L * 3600L
+        assertEquals("tt5753856", resolve())
+    }
+
+    @Test
     fun m123_resolveImdbIdAndIntroDbMovieVsEpisodeRequests() = runTest {
         val cacheDao = InMemoryVodMetadataCacheDao()
         val seriesKey = VodMetadataEnricher.buildCacheKey(VodKind.SERIES, "Dark", "2017")

@@ -767,6 +767,27 @@ interface EpgProgramDao {
     }
 
     @Query(
+        "SELECT e.tvgIdLower AS tvgIdLower, e.sourceId AS sourceId, MAX(e.endEpochSec) AS lastEndEpochSec " +
+            "FROM epg_programs e " +
+            "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
+            "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +
+            "WHERE (s.enabled = 1 OR x.enabled = 1) AND e.tvgIdLower IN (:tvgIdsLower) " +
+            "AND e.endEpochSec > :minEndSec " +
+            "GROUP BY e.tvgIdLower, e.sourceId"
+    )
+    suspend fun getTvgSourceSupplyChunk(
+        tvgIdsLower: List<String>,
+        minEndSec: Long,
+    ): List<TvgSourceSupply>
+
+    @Transaction
+    suspend fun getTvgSourceSupply(
+        tvgIdsLower: Collection<String>,
+        minEndSec: Long,
+    ): List<TvgSourceSupply> =
+        tvgIdsLower.distinct().chunked(900).flatMap { chunk -> getTvgSourceSupplyChunk(chunk, minEndSec) }
+
+    @Query(
         "SELECT e.* FROM epg_programs e " +
             "LEFT JOIN playlist_sources s ON e.sourceId = s.id " +
             "LEFT JOIN extra_epg_sources x ON e.sourceId = x.id " +

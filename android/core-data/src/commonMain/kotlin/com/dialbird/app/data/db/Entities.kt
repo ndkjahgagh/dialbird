@@ -319,6 +319,10 @@ data class EpgProgramEntity(
             copy(description = "", normBlob = "").also { it.displayOffsetSeconds = this.displayOffsetSeconds }
         }
 
+    fun withContentRating(rating: String): EpgProgramEntity =
+        if (rating == contentRating) this
+        else copy(contentRating = rating).also { it.displayOffsetSeconds = this.displayOffsetSeconds }
+
     /**
      * Copies this entity while preserving the transient [displayOffsetSeconds] invariant (P1-47)
      * so callers mutating `sourceId`/`feedKey` never silently lose the offset used by
@@ -742,4 +746,11 @@ data class EpgChannelOption(
 data class TvgSourcePair(
     @ColumnInfo(name = "tvgIdLower") val tvgIdLower: String,
     @ColumnInfo(name = "sourceId") val sourceId: String,
+)
+
+/** A [TvgSourcePair] with the end of its last programme, so a later window can be checked without a query. */
+data class TvgSourceSupply(
+    @ColumnInfo(name = "tvgIdLower") val tvgIdLower: String,
+    @ColumnInfo(name = "sourceId") val sourceId: String,
+    @ColumnInfo(name = "lastEndEpochSec") val lastEndEpochSec: Long,
 )

@@ -32,7 +32,7 @@ class DialbirdDatabaseJvmTest {
                 }
             }
             assertEquals("wal", journalMode)
-            assertEquals(16, userVersion)
+            assertEquals(17, userVersion)
             assertTrue("channels" in tables)
             assertTrue("channels_fts" in tables)
             assertTrue("epg_programs" in tables)

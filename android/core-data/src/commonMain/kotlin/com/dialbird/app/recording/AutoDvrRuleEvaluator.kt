@@ -2,6 +2,7 @@
 
 import com.dialbird.app.data.UnicodeTextUtils
 import com.dialbird.app.data.config.DvrPaddingPolicy
+import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.AutoDvrRuleEntity
@@ -400,7 +401,10 @@ object AutoDvrRuleEvaluator {
         parentAllowsProgram: (ChannelEntity, EpgProgramEntity) -> Boolean = { _, _ -> true },
     ): AutoDvrSchedulePlan {
         val safeMaxPerRule = maxPerRule.coerceAtLeast(1)
-        val activeRules = rules.filter { it.enabled && it.matchQuery.isNotBlank() }
+        // A recurring rule follows the clock and needs no search term.
+        val activeRules = rules.filter {
+            it.enabled && (it.matchQuery.isNotBlank() || AutoDvrRuleTypes.normalize(it.ruleType) == AutoDvrRuleTypes.RECURRING)
+        }
         if (activeRules.isEmpty()) return AutoDvrSchedulePlan(emptyList())
 
         val allowedChannels = channels.filter(parentAllows)
@@ -1018,6 +1022,32 @@ object AutoDvrRuleEvaluator {
                 }
             }
 
+        val programsByTvg = if (candidates.isEmpty()) {
+            emptyMap()
+        } else {
+            upcomingPrograms.groupBy { it.tvgIdLower.trim().lowercase() }
+        }
+        // Games and recurring slots have no programme of their own, so the rating comes from the recorded window.
+        fun windowRating(cand: AutoDvrProgramCandidate): String {
+            val pref = channelPrefs[cand.channel.channelId]
+            val tvg = pref?.customEpgTvgId?.trim()?.lowercase().orEmpty()
+                .ifEmpty { cand.channel.tvgIdLower.trim().lowercase() }
+            if (tvg.isEmpty()) return ""
+            val rows = programsByTvg[tvg].orEmpty()
+            val winner = winningSourceByChannelId[cand.channel.channelId]
+            val sourced = if (winner != null) {
+                rows.filter { it.sourceId == winner }
+            } else {
+                rows.filter { it.sourceId == cand.channel.sourceId }.ifEmpty { rows }
+            }
+            val offsetSec = ((pref?.epgOffsetMinutes ?: 0) + cand.channel.tvgShiftMinutes) * 60L
+            return ParentalGate.strictestRating(
+                sourced.filter {
+                    it.startEpochSec + offsetSec < cand.endEpochSec && it.endEpochSec + offsetSec > cand.startEpochSec
+                }.map { it.contentRating },
+            )
+        }
+
         var scheduled = 0
         var skipped = 0
         for (cand in candidates) {
@@ -1032,6 +1062,7 @@ object AutoDvrRuleEvaluator {
                 title = cand.title,
                 startMs = cand.startEpochSec * 1000L,
                 endMs = cand.endEpochSec * 1000L,
+                contentRating = windowRating(cand),
             )
             val effectiveTrims = revalidateTrims(cand.requiredTrims)
             try {

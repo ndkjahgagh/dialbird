@@ -655,7 +655,7 @@ class Wave7ACoreDataUxAndPvrTest {
                     if (stmt.step()) stmt.getInt(0) else 0
                 }
             }
-            assertEquals(16, dbVersion) // Room v16 adds XMLTV rating/rerun/premiere/date, multi-slot backups, artwork paths, auto-DVR fields, drops redundant sourceId index.
+            assertEquals(17, dbVersion) // Room v17 adds the recording guide rating; v16 adds XMLTV rating/rerun/premiere/date, multi-slot backups, artwork paths, auto-DVR fields, drops redundant sourceId index.
             val storage = LinkedHashMap<String, String>()
             val transport = WebDavSyncTransport(
                 rawExecutor = { spec ->

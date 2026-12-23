@@ -36,7 +36,13 @@ class VodMetadataEnricher(
     /** Called only by the opt-in skip-segment integration. Resolve the series, not an episode. */
     suspend fun resolveImdbId(kind: VodKind, title: String, year: String, explicitTmdbId: Int?): String? {
         val key = buildCacheKey(kind, title, year)
-        val entry = cacheDao.getByKey(key) ?: if (explicitTmdbId == null) enrichOrGetCached(kind, title, year) else null
+        val cached = cacheDao.getByKey(key)
+        // enrichOrGetCached applies the shorter lifetime of a recorded miss.
+        val entry = if (explicitTmdbId == null && (cached == null || isNegativeCacheEntry(cached))) {
+            enrichOrGetCached(kind, title, year)
+        } else {
+            cached
+        }
         val id = explicitTmdbId ?: entry?.tmdbId ?: return null
         if (entry?.tmdbId == id) entry.imdbId?.takeIf { it.startsWith("tt") }?.let { return it }
         val config = tmdbConfigProvider()?.takeIf { it.isConfigured } ?: return null

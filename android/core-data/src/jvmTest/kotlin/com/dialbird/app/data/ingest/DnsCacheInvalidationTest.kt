@@ -2,6 +2,7 @@ package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import okhttp3.Dns
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
@@ -9,6 +10,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.net.InetAddress
 import java.net.UnknownHostException
 
 class DnsCacheInvalidationTest {
@@ -55,6 +57,40 @@ class DnsCacheInvalidationTest {
                 flush()
                 assertFalse("$name must retry the lookup after the flush", failsFromCache(dns))
             }
+        }
+    }
+
+    @Test
+    fun lookupInFlightDuringAFlushIsNotCached() {
+        val oldNetwork = InetAddress.getByName("192.168.1.50")
+        val newNetwork = InetAddress.getByName("93.184.216.34")
+        for (firstLookupFails in listOf(false, true)) {
+            var calls = 0
+            var onFirstCall: () -> Unit = {}
+            val dns = IptvHttpClient.CachedIpv4FirstDns(
+                upstreamDns = object : Dns {
+                    override fun lookup(hostname: String): List<InetAddress> {
+                        calls++
+                        if (calls > 1) return listOf(newNetwork)
+                        onFirstCall()
+                        if (firstLookupFails) throw UnknownHostException(hostname)
+                        return listOf(oldNetwork)
+                    }
+                },
+            )
+            onFirstCall = {
+                dns.clearPositiveCache()
+                dns.clearNegativeCache()
+            }
+
+            if (firstLookupFails) {
+                assertThrows(UnknownHostException::class.java) { dns.lookup("media.example.com") }
+            } else {
+                assertEquals(listOf(oldNetwork), dns.lookup("media.example.com"))
+            }
+            assertEquals(listOf(newNetwork), dns.lookup("media.example.com"))
+            assertEquals(listOf(newNetwork), dns.lookup("media.example.com"))
+            assertEquals("a lookup after the flush is cached as usual", 2, calls)
         }
     }
 

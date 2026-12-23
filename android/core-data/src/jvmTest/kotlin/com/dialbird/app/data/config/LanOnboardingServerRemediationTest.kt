@@ -2,6 +2,7 @@ package com.dialbird.app.data.config
 
 import com.dialbird.app.data.ingest.IptvHttpClient
 import kotlinx.coroutines.runBlocking
+import kotlinx.datetime.LocalDate
 import kotlinx.serialization.json.Json
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
@@ -40,6 +41,51 @@ class LanOnboardingServerRemediationTest {
         resolveProbeTargets = { error("unused") },
         baseHttpClient = IptvHttpClient.sharedBaseClient,
     )
+
+    @Test
+    fun expiryPresetScriptStaysInsideTheTargetMonth() {
+        val html = LanSetupPageRenderer.render("en", editorAvailable = false, includeJellyfin = false, includeSmb = false)
+        val function = "function setExpiryPreset" +
+            html.substringAfter("function setExpiryPreset").substringBefore("\n}\n") + "\n}\n"
+        // The day must leave the 29..31 range before the month moves, and be limited again afterwards.
+        val steps = listOf("d.setDate(1);", "d.setMonth(", "d.setDate(Math.min(").map { function.indexOf(it) }
+        assertTrue(steps.all { it >= 0 } && steps == steps.sorted(), function)
+
+        val cases = listOf(
+            LocalDate(2026, 8, 31) to 6,
+            LocalDate(2026, 3, 31) to 6,
+            LocalDate(2028, 2, 29) to 12,
+            LocalDate(2026, 12, 31) to 6,
+            LocalDate(2026, 5, 15) to 6,
+        )
+        val script = cases.joinToString("\n", prefix = "const RealDate = Date;\n") { (today, months) ->
+            """
+            (function () {
+              class Date extends RealDate {
+                constructor(...args) {
+                  if (args.length) super(...args); else super(${today.year}, ${today.month.ordinal}, ${today.day}, 9, 0, 0);
+                }
+              }
+              const field = {};
+              const document = { getElementById: () => field };
+              $function
+              setExpiryPreset(0, $months);
+              console.log(field.value);
+            })();
+            """.trimIndent()
+        }
+        // Not every build machine has a JavaScript runtime; the structural check above always applies.
+        val process = try {
+            ProcessBuilder("node", "-").redirectErrorStream(true).start()
+        } catch (_: IOException) {
+            return
+        }
+        process.outputStream.bufferedWriter().use { it.write(script) }
+        val output = process.inputStream.bufferedReader().readText().trim().lines().map { it.trim() }
+        assertEquals(0, process.waitFor(), output.toString())
+        assertEquals(cases.map { (today, months) -> SourceExpiryPolicy.presetDateIso(today, months = months.toLong()) }, output)
+        assertEquals("2027-02-28", output.first())
+    }
 
     @Test
     fun pinAttemptLimiterHandlesNegativeMonotonicTimestampsWithoutFalseLockout() {

@@ -14,6 +14,8 @@ import com.dialbird.app.sports.GameEventItem
  */
 object ParentalGate {
     const val KIDS_DEFAULT_MAX_RATING = "TV-PG"
+    /** Refused by every rating ceiling and by "Block adult content". */
+    const val ADULT_RATING = "ADULT"
     private val REPLAY_LIKE_TYPES = setOf("replay", "vod", "catchup", "iptv_vod")
     private val RECORDING_TYPES = setOf("recording", "dvr")
     private val ADULT_CATEGORY_RE = Regex(
@@ -247,6 +249,22 @@ object ParentalGate {
     }
 
     /**
+     * One rating that [allowsEpgProgramRating] refuses exactly when it would refuse any of [ratings], for a
+     * recording or archive window that spans several programmes. Blank when no programme carries a rating.
+     */
+    fun strictestRating(ratings: Iterable<String?>): String {
+        val known = ratings.mapNotNull { raw -> raw?.trim()?.takeIf { it.isNotEmpty() } }
+        if (known.isEmpty()) return ""
+        // Every ceiling refuses an unrecognised rating, so it ranks above the known ones.
+        fun rank(rating: String): Int = ratingRank(rating) ?: Int.MAX_VALUE
+        fun isAdult(rating: String): Boolean = isAdultCategory(rating) || isExplicitAdultRatingToken(rating)
+        val strictest = known.maxOf(::rank)
+        val anyAdult = known.any(::isAdult)
+        // No single programme may be both the strictest and the adult one.
+        return known.firstOrNull { rank(it) == strictest && (!anyAdult || isAdult(it)) } ?: ADULT_RATING
+    }
+
+    /**
      * Category gate plus (when [contentRating] is passed) the item rating ceiling. Omitting
      * [contentRating] performs a category-only check; passing null/blank for an item fails closed
      * under a restricted ceiling.
@@ -326,6 +344,7 @@ object ParentalGate {
     ): Boolean {
         if (!rules.restricted) return true
         if (rules.blocks(recording.channelId, recording.groupKey, recording.feedKey)) return false
+        if (!allowsEpgProgramRating(recording.contentRating, rules)) return false
         val ch = channelsById[recording.channelId]
         if (ch != null) return allowsChannel(ch, rules, channelPrefs[ch.channelId]?.customGroup)
         // Shared NAS recordings from another TV use synthetic channelIds; cross-check against local

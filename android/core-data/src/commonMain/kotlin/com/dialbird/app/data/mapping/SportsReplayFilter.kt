@@ -185,6 +185,26 @@ object SportsReplayFilter {
         ).trim()
     }
 
+    private fun isFullDate(titleDate: String): Boolean = titleDate.length == 10
+
+    /**
+     * A bare year does not identify one game (teams meet several times a season), so the upload day
+     * is added to it whenever the provider supplied one.
+     */
+    private fun replayDateToken(titleDate: String, addedEpochSec: Long): String {
+        if (isFullDate(titleDate)) return titleDate
+        val uploadDate = if (addedEpochSec > 86_400L) {
+            runCatching {
+                Instant.fromEpochSeconds(addedEpochSec).toLocalDateTime(TimeZone.UTC).date.toString()
+            }.getOrDefault("")
+        } else {
+            ""
+        }
+        return joinKey(titleDate, uploadDate)
+    }
+
+    private fun joinKey(vararg parts: String): String = parts.filter { it.isNotEmpty() }.joinToString("|")
+
     fun canonicalReplayKey(
         title: String,
         category: String = "",
@@ -194,16 +214,7 @@ object SportsReplayFilter {
         val (titleDate, matchedRaw) = extractTitleDateToken(normalized)
         val normTitle = normalizeTitleWithoutDate(normalized, matchedRaw)
         val normCat = normalizeCategoryForKey(category)
-        val dateToken = titleDate.ifEmpty {
-            if (addedEpochSec > 86_400L) {
-                runCatching {
-                    Instant.fromEpochSeconds(addedEpochSec).toLocalDateTime(TimeZone.UTC).date.toString()
-                }.getOrDefault("")
-            } else {
-                ""
-            }
-        }
-        return listOf(normCat, normTitle, dateToken).filter { it.isNotEmpty() }.joinToString("|")
+        return joinKey(normCat, normTitle, replayDateToken(titleDate, addedEpochSec))
     }
 
     /**
@@ -218,38 +229,34 @@ object SportsReplayFilter {
         if (replays.size <= 1) return replays
         val groups = LinkedHashMap<String, MutableList<SportsReplayEntity>>()
         val datedKeyByBase = HashMap<String, String>()
-        val undatedInvalid = ArrayList<Pair<String, SportsReplayEntity>>()
+        val undatedInvalid = ArrayList<Triple<String, String, SportsReplayEntity>>()
 
         for (entity in replays) {
             val normalized = SmartChannelMapper.normalizeProviderText(entity.title)
             val (titleDate, matchedRaw) = extractTitleDateToken(normalized)
             val normTitle = normalizeTitleWithoutDate(normalized, matchedRaw)
             val normCat = normalizeCategoryForKey(entity.categoryName)
-            val baseKey = listOf(normCat, normTitle).filter { it.isNotEmpty() }.joinToString("|")
-            val dateToken = titleDate.ifEmpty {
-                if (entity.addedEpochSec > 86_400L) {
-                    runCatching {
-                        Instant.fromEpochSeconds(entity.addedEpochSec).toLocalDateTime(TimeZone.UTC).date.toString()
-                    }.getOrDefault("")
-                } else {
-                    ""
-                }
-            }
-            if (dateToken.isEmpty() && entity.addedEpochSec <= 86_400L && baseKey.isNotEmpty()) {
-                undatedInvalid.add(baseKey to entity)
+            val titleKey = joinKey(normCat, normTitle)
+            // A year in the title stays part of the base, so undated copies only join a game of that year.
+            val baseKey = if (isFullDate(titleDate)) titleKey else joinKey(titleKey, titleDate)
+            if (!isFullDate(titleDate) && entity.addedEpochSec <= 86_400L && baseKey.isNotEmpty()) {
+                undatedInvalid.add(Triple(baseKey, titleKey, entity))
                 continue
             }
-            val fullKey = listOf(normCat, normTitle, dateToken).filter { it.isNotEmpty() }.joinToString("|")
-                .ifEmpty { entity.replayId }
+            val dateToken = replayDateToken(titleDate, entity.addedEpochSec)
+            val fullKey = joinKey(titleKey, dateToken).ifEmpty { entity.replayId }
             groups.getOrPut(fullKey) { mutableListOf() }.add(entity)
-            if (dateToken.isNotEmpty() && baseKey.isNotEmpty() && baseKey !in datedKeyByBase) {
-                datedKeyByBase[baseKey] = fullKey
+            if (dateToken.isNotEmpty()) {
+                if (baseKey.isNotEmpty()) datedKeyByBase.getOrPut(baseKey) { fullKey }
+                if (titleKey.isNotEmpty()) datedKeyByBase.getOrPut(titleKey) { fullKey }
             }
         }
 
-        for ((baseKey, entity) in undatedInvalid) {
-            val targetKey = datedKeyByBase[baseKey] ?: baseKey.ifEmpty { entity.replayId }
+        // Rows with a year go first: a copy without any date may join them.
+        for ((baseKey, titleKey, entity) in undatedInvalid.sortedByDescending { it.first != it.second }) {
+            val targetKey = datedKeyByBase[baseKey] ?: baseKey
             groups.getOrPut(targetKey) { mutableListOf() }.add(entity)
+            if (titleKey.isNotEmpty()) datedKeyByBase.getOrPut(titleKey) { targetKey }
         }
 
         return groups.values

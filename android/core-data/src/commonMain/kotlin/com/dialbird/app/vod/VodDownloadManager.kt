@@ -390,6 +390,9 @@ class VodDownloadManager(
     fun rebaseEntry(entry: VodDownloadEntity): Pair<VodDownloadEntity, Path?> =
         OfflineSidecarFetcher.rebaseEntryIfNeeded(entry, downloadsDir.normalized(), fileSystem)
 
+    fun mediaFileExists(localPath: String): Boolean =
+        runCatching { fileSystem.metadataOrNull(localPath.toPath())?.isRegularFile == true }.getOrDefault(false)
+
     suspend fun download(
         downloadId: String,
         request: ResolvedPlaybackRequest? = null,

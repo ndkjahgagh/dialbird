@@ -97,9 +97,10 @@ private val appleDohClient: HttpClient by lazy {
     }
 }
 
-private class AppleDnsCache(
+internal class AppleDnsCache(
     private val negativeTtlMs: Long = 15_000L,
     private val maxNegativeEntries: Int = 256,
+    private val resolver: ((String) -> List<ByteArray>)? = null,
 ) {
     private data class Entry(val addresses: List<ByteArray>, val expiresAtMs: Long)
 
@@ -107,8 +108,11 @@ private class AppleDnsCache(
     private val positive = LinkedHashMap<String, Entry>()
     private val negative = LinkedHashMap<String, Long>()
 
+    // A lookup that began before a flush may carry the previous network's answer, so it must not be stored.
+    private var generation = 0L
+
     private class DohNameNotFound(host: String) : IOException("DoH NXDOMAIN for host: $host")
-    private class PosixNameNotFound(host: String, rc: Int) : IOException("Unable to resolve host: $host (getaddrinfo=$rc)")
+    internal class PosixNameNotFound(host: String, rc: Int) : IOException("Unable to resolve host: $host (getaddrinfo=$rc)")
 
     @OptIn(ExperimentalForeignApi::class)
     fun lookup(hostname: String): List<ByteArray> {
@@ -125,7 +129,7 @@ private class AppleDnsCache(
 
         val cacheKey = cleanHost.lowercase()
         val now = platformElapsedRealtimeMs()
-        synchronized(lock) {
+        val startedGeneration = synchronized(lock) {
             val hit = positive[cacheKey]
             if (hit != null && hit.expiresAtMs > now && hit.addresses.isNotEmpty()) {
                 return hit.addresses
@@ -138,20 +142,22 @@ private class AppleDnsCache(
                     negative.remove(cacheKey)
                 }
             }
+            generation
         }
 
         val useDoh = PublicDohResolver.isEnabled() && !PublicDohPolicy.shouldBypassDoh(cleanHost)
         val resolvedRaw = try {
-            if (useDoh) {
-                resolveViaDohRequired(cleanHost)
-            } else {
-                resolvePosix(cleanHost)
+            when {
+                resolver != null -> resolver.invoke(cleanHost)
+                useDoh -> resolveViaDohRequired(cleanHost)
+                else -> resolvePosix(cleanHost)
             }
         } catch (e: IOException) {
             val isDefinitiveNotFound = e is DohNameNotFound || e is PosixNameNotFound
             if (isDefinitiveNotFound && negativeTtlMs > 0L) {
                 val negNow = platformElapsedRealtimeMs()
                 synchronized(lock) {
+                    if (generation != startedGeneration) throw e
                     if (negative.size >= maxNegativeEntries) {
                         val expired = negative.entries.filter { it.value <= negNow }.map { it.key }
                         for (k in expired) negative.remove(k)
@@ -172,6 +178,7 @@ private class AppleDnsCache(
         val ordered = safe.sortedBy { if (it.size == 4) 0 else 1 }
         val posNow = platformElapsedRealtimeMs()
         synchronized(lock) {
+            if (generation != startedGeneration) return ordered
             negative.remove(cacheKey)
             if (positive.size >= 512) {
                 val expired = positive.entries.filter { it.value.expiresAtMs <= posNow }.map { it.key }
@@ -316,11 +323,17 @@ private class AppleDnsCache(
     }
 
     fun clearNegativeCache() {
-        synchronized(lock) { negative.clear() }
+        synchronized(lock) {
+            generation++
+            negative.clear()
+        }
     }
 
     fun clearPositiveCache() {
-        synchronized(lock) { positive.clear() }
+        synchronized(lock) {
+            generation++
+            positive.clear()
+        }
     }
 
     private companion object {
@@ -1130,7 +1143,7 @@ actual class IptvHttpClient actual constructor() {
         var currentFormBody = formBody
         var currentRawBody = rawBody
         var currentContentType = contentType
-        val currentHeaders = LinkedHashMap(headers)
+        var currentHeaders: Map<String, String> = LinkedHashMap(headers)
         fun hasCredentialBody(form: List<Pair<String, String>>?, raw: ByteArray?): Boolean =
             IptvHttpSecurity.hasCredentialFormPairs(form, activeSecrets) ||
                 IptvHttpSecurity.containsJsonCredentialKeys(raw, activeSecrets)
@@ -1174,15 +1187,18 @@ actual class IptvHttpClient actual constructor() {
             initialResolved.any { DialbirdIpUtils.isPrivateLanAddressBytes(it) }
         val initialStartedPublic = !allowPrivateLan ||
             (!isConfiguredDualStackLanRoot && initialResolved.any { !DialbirdIpUtils.isPrivateLanAddressBytes(it) })
-        val initialLanHost = currentUrl.host
-        val initialLanPort = currentUrl.port
-        var leftLanZone = false
+        var chainZone = GuardedHttpExecutor.RedirectChainZone(
+            startedPublic = initialStartedPublic,
+            lanOnly = lanOnly,
+            lanHost = currentUrl.host,
+            lanPort = currentUrl.port,
+        )
 
         var currentHopResolved = initialResolved
         var hops = 0
         while (true) {
             syncReqs?.checkActive()
-            val effectiveAllowPrivateLan = allowPrivateLan && !initialStartedPublic && !leftLanZone
+            val effectiveAllowPrivateLan = allowPrivateLan && !chainZone.startedPublic && !chainZone.leftLan
             val permittedIps = currentHopResolved.filter { ip ->
                 !DialbirdIpUtils.isBlockedSpecialAddressBytes(ip) &&
                     (!lanOnly || DialbirdIpUtils.isAllowedLanAddressBytes(ip)) &&
@@ -1252,23 +1268,7 @@ actual class IptvHttpClient actual constructor() {
                 if (targetResolved.isNullOrEmpty()) {
                     throw IOException("Blocked HTTP redirect to unresolved/unsafe host")
                 }
-                if (lanOnly && targetResolved.none { DialbirdIpUtils.isAllowedLanAddressBytes(it) }) {
-                    throw IOException("Blocked LAN-only redirect outside private LAN")
-                }
-                val targetHasLan = targetResolved.any { DialbirdIpUtils.isPrivateLanAddressBytes(it) }
-                if (targetHasLan) {
-                    if (initialStartedPublic) {
-                        throw IOException("Blocked cross-zone redirect from public host to LAN IP")
-                    }
-                    if (leftLanZone) {
-                        throw IOException("Blocked redirect bouncing from public host back into private LAN")
-                    }
-                    if (!nextUrl.host.equals(initialLanHost, ignoreCase = true) || nextUrl.port != initialLanPort) {
-                        throw IOException("Blocked cross-host/port private-LAN redirect")
-                    }
-                } else if (!initialStartedPublic) {
-                    leftLanZone = true
-                }
+                chainZone = GuardedHttpExecutor.zoneAfterRedirect(chainZone, nextUrl, targetResolved)
 
                 val sameOrigin = IptvHttpSecurity.sameOrigin(currentUrl, nextUrl)
                 val downgradeToHttp = (currentUrl.isHttps || httpsOrigins.isNotEmpty()) && !nextUrl.isHttps
@@ -1300,12 +1300,7 @@ actual class IptvHttpClient actual constructor() {
                     currentRawBody = null
                     currentContentType = null
                 }
-                if (!sameOrigin || downgradeToHttp) {
-                    val keysToRemove = currentHeaders.keys.filter {
-                        it.lowercase() !in IptvHttpSecurity.SAFE_CROSS_ORIGIN_REDIRECT_HEADERS
-                    }
-                    for (k in keysToRemove) currentHeaders.remove(k)
-                }
+                currentHeaders = GuardedHttpExecutor.headersAfterRedirect(currentHeaders, currentUrl, nextUrl, downgradeToHttp)
                 currentUrl = nextUrl
                 currentHopResolved = targetResolved
                 if (nextUrl.isHttps) httpsOrigins.add(nextUrl)

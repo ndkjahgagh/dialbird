@@ -32,6 +32,8 @@ data class OfflineDownloadMetadataEnvelope(
     val ratingKnown: Boolean = true,
     val serverIdentity: String = "",
     val userIdentity: String = "",
+    /** The IPTV provider's own adult flag, which can be set on titles in ordinary categories. */
+    val isAdult: Boolean = false,
 ) {
     companion object {
         const val CURRENT_VERSION: Int = 1
@@ -52,6 +54,7 @@ object OfflineDownloadMetadataCodec {
         ratingKnown: Boolean = true,
         serverIdentity: String = "",
         userIdentity: String = "",
+        isAdult: Boolean = false,
     ): String = encodeWithSerializer(
         markersJsonOrEmpty = markersJsonOrEmpty,
         markers = markers,
@@ -59,6 +62,7 @@ object OfflineDownloadMetadataCodec {
         ratingKnown = ratingKnown,
         serverIdentity = serverIdentity,
         userIdentity = userIdentity,
+        isAdult = isAdult,
         serializer = { json.encodeToString(it) },
     )
 
@@ -69,6 +73,7 @@ object OfflineDownloadMetadataCodec {
         ratingKnown: Boolean = true,
         serverIdentity: String = "",
         userIdentity: String = "",
+        isAdult: Boolean = false,
         serializer: (OfflineDownloadMetadataEnvelope) -> String = { json.encodeToString(it) },
     ): String {
         val resolvedMarkers = if (markers.isNotEmpty()) {
@@ -83,6 +88,7 @@ object OfflineDownloadMetadataCodec {
             ratingKnown = ratingKnown,
             serverIdentity = serverIdentity.trim(),
             userIdentity = userIdentity.trim(),
+            isAdult = isAdult,
         )
         // Fail closed on serialization failure rather than silently wiping ratings/identity to "[]".
         return serializer(envelope)
@@ -113,6 +119,18 @@ object OfflineDownloadMetadataCodec {
             markers = legacyMarkers,
             contentRating = "",
             ratingKnown = false,
+        )
+    }
+
+    /** [rawJson] with the provider's adult flag set and everything else kept. */
+    fun withAdultFlag(rawJson: String?): String = decode(rawJson).let {
+        encode(
+            markers = it.markers,
+            contentRating = it.contentRating,
+            ratingKnown = it.ratingKnown,
+            serverIdentity = it.serverIdentity,
+            userIdentity = it.userIdentity,
+            isAdult = true,
         )
     }
 

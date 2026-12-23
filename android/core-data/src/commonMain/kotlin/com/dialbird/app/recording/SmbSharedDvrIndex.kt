@@ -27,6 +27,8 @@ data class SharedNasRecordingEntry(
     val failoverCount: Int = 0,
     val originDevice: String = "",
     val updatedAtMs: Long = 0L,
+    /** Blank from devices that do not publish guide ratings. */
+    val contentRating: String = "",
 )
 
 @Serializable
@@ -232,6 +234,7 @@ object SmbSharedDvrIndex {
             failoverCount = recording.failoverCount,
             originDevice = recording.originDevice?.takeIf { it.isNotBlank() } ?: deviceLabel,
             updatedAtMs = nowMs,
+            contentRating = recording.contentRating.take(64),
         )
         return withShareLock(config, lockPath) {
             SmbRecordingStorage.withExclusiveIndexLockSession(config, lockPath) { session ->
@@ -335,6 +338,7 @@ object SmbSharedDvrIndex {
                 val nextAdMarkers = entry.adMarkersJson ?: existing.adMarkersJson
                 val nextFailoverCount = maxOf(existing.failoverCount, entry.failoverCount)
                 val nextOriginDevice = entry.originDevice.takeIf { it.isNotBlank() } ?: existing.originDevice
+                val nextContentRating = entry.contentRating.trim().ifEmpty { existing.contentRating }
                 val changed = existing.title != nextTitle ||
                     existing.status != effectiveStatus ||
                     existing.endMs != entry.endMs ||
@@ -343,7 +347,8 @@ object SmbSharedDvrIndex {
                     existing.smbTargetId != effectiveTargetId ||
                     existing.detailCode != nextDetailCode ||
                     existing.failoverCount != nextFailoverCount ||
-                    existing.originDevice != nextOriginDevice
+                    existing.originDevice != nextOriginDevice ||
+                    existing.contentRating != nextContentRating
                 if (changed) {
                     out.add(
                         existing.copy(
@@ -356,6 +361,7 @@ object SmbSharedDvrIndex {
                             adMarkersJson = nextAdMarkers,
                             failoverCount = nextFailoverCount,
                             originDevice = nextOriginDevice,
+                            contentRating = nextContentRating,
                         ),
                     )
                 }
@@ -381,6 +387,7 @@ object SmbSharedDvrIndex {
                         adMarkersJson = entry.adMarkersJson,
                         failoverCount = entry.failoverCount,
                         originDevice = entry.originDevice.takeIf { it.isNotBlank() } ?: "NAS",
+                        contentRating = entry.contentRating.trim(),
                     ),
                 )
             }

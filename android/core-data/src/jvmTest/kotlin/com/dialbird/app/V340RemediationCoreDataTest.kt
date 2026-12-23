@@ -336,7 +336,7 @@ class V340RemediationCoreDataTest {
                     assertEquals(0L, stmt.getLong(1))
                 }
             }
-            assertEquals(16, userVersion) // 9 -> ... -> 15 -> 16 (XMLTV metadata, backup chain, artwork paths, auto-DVR, drop P136 index)
+            assertEquals(17, userVersion) // 9 -> ... -> 16 -> 17 (recording guide rating; v16: XMLTV metadata, backup chain, artwork paths, auto-DVR, drop P136 index)
             assertEquals("wal", journalMode)
             assertEquals(-4_000, cacheSize)
             assertEquals(10_000, busyTimeout)

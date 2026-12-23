@@ -1,5 +1,6 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.config.CatchupTemplateEngine
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.EpgProgramEntity
@@ -17,6 +18,9 @@ import com.dialbird.app.vod.VodDetailInfo
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
 import kotlinx.coroutines.CancellationException
+import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toInstant
 import okio.BufferedSource
 import okio.IOException
 import okio.buffer
@@ -504,6 +508,7 @@ class XtreamClient(
         userAgent: String,
         limit: Int = 8,
         useBackupDns: Boolean = false,
+        serverTimezone: String = "",
     ): List<EpgProgramEntity> = fetchShortEpgAtDnsIndexAsync(
         sourceId = sourceId,
         secrets = secrets,
@@ -511,6 +516,7 @@ class XtreamClient(
         userAgent = userAgent,
         limit = limit,
         backupDnsIndex = if (useBackupDns) 1 else 0,
+        serverTimezone = serverTimezone,
     )
 
     /** Lazy single-channel short EPG fallback when bulk XMLTV has no programs for an Xtream stream. */
@@ -521,6 +527,7 @@ class XtreamClient(
         userAgent: String,
         limit: Int = 8,
         backupDnsIndex: Int = 0,
+        serverTimezone: String = "",
     ): List<EpgProgramEntity> {
         val cleanId = streamId.trim()
         if (cleanId.isEmpty()) return emptyList()
@@ -535,7 +542,7 @@ class XtreamClient(
             userAgent = effectiveUa,
             allowPrivateLan = allowLan,
         ).use { resp ->
-            parseShortEpg(resp.source, sourceId, fallbackTvgIdLower = "xtream:$cleanId")
+            parseShortEpg(resp.source, sourceId, fallbackTvgIdLower = "xtream:$cleanId", serverTimezone = serverTimezone)
         }
     }
 
@@ -546,6 +553,7 @@ class XtreamClient(
         userAgent: String,
         limit: Int = 8,
         preferredDnsIndex: Int = 0,
+        serverTimezone: String = "",
     ): List<EpgProgramEntity> {
         val candidates = StreamUrlResolver.resolveXtreamBaseCandidates(secrets)
         val totalCount = maxOf(1, candidates.size)
@@ -562,6 +570,7 @@ class XtreamClient(
                     userAgent = userAgent,
                     limit = limit,
                     backupDnsIndex = dnsIdx,
+                    serverTimezone = serverTimezone,
                 )
                 if (programs.isNotEmpty()) return programs
                 receivedEmptySchedule = true
@@ -662,14 +671,26 @@ class XtreamClient(
             true
         }
 
-        private fun parseIsoTimestampEpochSec(raw: String): Long? {
+        /** Timestamps without a zone suffix are wall-clock times in the panel's own zone. */
+        private fun parseIsoTimestampEpochSec(raw: String, serverZone: TimeZone): Long? {
             val clean = raw.trim()
             if (clean.isEmpty()) return null
             val m = ISO_TIMESTAMP_RE.matchEntire(clean) ?: return null
             val sec = m.groupValues[6].ifEmpty { "00" }
             val tz = m.groupValues[7]
-            val compact = "${m.groupValues[1]}${m.groupValues[2]}${m.groupValues[3]}${m.groupValues[4]}${m.groupValues[5]}$sec" +
-                if (tz.isNotEmpty()) " $tz" else ""
+            if (tz.isEmpty()) {
+                return runCatching {
+                    LocalDateTime(
+                        m.groupValues[1].toInt(),
+                        m.groupValues[2].toInt(),
+                        m.groupValues[3].toInt(),
+                        m.groupValues[4].toInt(),
+                        m.groupValues[5].toInt(),
+                        sec.toInt(),
+                    ).toInstant(serverZone).epochSeconds
+                }.getOrNull()
+            }
+            val compact = "${m.groupValues[1]}${m.groupValues[2]}${m.groupValues[3]}${m.groupValues[4]}${m.groupValues[5]}$sec $tz"
             return XmltvStreamParser.parseXmltvTimestampOrNull(compact)
         }
 
@@ -769,8 +790,10 @@ class XtreamClient(
             source: BufferedSource,
             sourceId: String,
             fallbackTvgIdLower: String,
+            serverTimezone: String = "",
         ): List<EpgProgramEntity> {
             val out = ArrayList<EpgProgramEntity>(8)
+            val serverZone = CatchupTemplateEngine.resolveCatchupServerTimeZone(serverTimezone)
             val bounded = BoundedBufferedSource(source, MAX_JSON_SMALL_BYTES).buffer()
             PureJsonReader(bounded, lenient = true).use { reader ->
                 if (reader.peek() != PureJsonToken.BEGIN_OBJECT) return emptyList()
@@ -806,10 +829,10 @@ class XtreamClient(
                             }
                             reader.endObject()
                             if (startTs <= 0L && rawStartIso.isNotBlank()) {
-                                startTs = parseIsoTimestampEpochSec(rawStartIso) ?: 0L
+                                startTs = parseIsoTimestampEpochSec(rawStartIso, serverZone) ?: 0L
                             }
                             if (stopTs <= 0L && rawEndIso.isNotBlank()) {
-                                stopTs = parseIsoTimestampEpochSec(rawEndIso) ?: 0L
+                                stopTs = parseIsoTimestampEpochSec(rawEndIso, serverZone) ?: 0L
                             }
                             val decodedTitle = decodeXtreamBase64OrPlain(rawTitle)
                             val title = SmartChannelMapper.sanitizeMetadataField(decodedTitle)
