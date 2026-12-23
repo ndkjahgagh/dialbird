@@ -12,6 +12,7 @@ import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.execSQL
 import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDao
 import kotlinx.coroutines.Job
@@ -857,9 +858,10 @@ suspend fun DialbirdDatabase.stageAgainstLive(
 ) {
     // Three variables a row, below the 999 that older Android releases allow.
     for (chunk in rows.chunked(300)) {
-        val sql = "SELECT $PROGRAM_COLUMNS FROM epg_programs INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec " +
-            "WHERE (tvgIdLower, startEpochSec, endEpochSec) IN (VALUES " + List(chunk.size) { "(?,?,?)" }.joinToString(",") +
-            ") AND sourceId = ?"
+        // A join, because SQLite before Android 11 cannot look up several rows of values in an index with IN.
+        val sql = "SELECT $PROGRAM_COLUMNS FROM (VALUES " + List(chunk.size) { "(?,?,?)" }.joinToString(",") + ") CROSS JOIN epg_programs " +
+            "INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec " +
+            "ON tvgIdLower = column1 AND startEpochSec = column2 AND endEpochSec = column3 WHERE sourceId = ?"
         val liveIds = HashMap<EpgProgramEntity, Long>()
         useReaderConnection { connection ->
             connection.usePrepared(sql) { statement ->
@@ -887,6 +889,7 @@ private const val FTS_TRIGGER_MAX_PERCENT = 15L
 
 /**
  * Runs [commit], which moves staged guide rows into [liveSourceId], and reports whether the guide changed.
+ * A change is published here, so that it also shows when the rest of the refresh is cancelled.
  * [untouchedFeedKeys] are configured feeds that this refresh did not read again.
  */
 suspend fun DialbirdDatabase.commitStagedGuide(
@@ -899,16 +902,23 @@ suspend fun DialbirdDatabase.commitStagedGuide(
 ): Boolean {
     val dao = epgProgramDao()
     val before = dao.guideStamp(liveSourceId)
-    runWithScopedEpgFtsRefresh(
-        sourceId = liveSourceId,
-        changedRows = {
-            val minStart = unchanged.values.minOfOrNull { it.minStart } ?: Long.MAX_VALUE
-            dao.countRowsInCommit(stagingSourceId, liveSourceId, minStart, winStart, untouchedFeedKeys) -
-                unchanged.values.sumOf { it.count }
-        },
-        block = commit,
-    )
-    return dao.guideStamp(liveSourceId) != before
+    var changed = false
+    try {
+        runWithScopedEpgFtsRefresh(
+            sourceId = liveSourceId,
+            changedRows = {
+                val minStart = unchanged.values.minOfOrNull { it.minStart } ?: Long.MAX_VALUE
+                dao.countRowsInCommit(stagingSourceId, liveSourceId, minStart, winStart, untouchedFeedKeys) -
+                    unchanged.values.sumOf { it.count }
+            },
+        ) {
+            commit()
+            changed = dao.guideStamp(liveSourceId) != before
+        }
+    } finally {
+        if (changed) SyncRepository.invalidateGuideProjection()
+    }
+    return changed
 }
 
 /**

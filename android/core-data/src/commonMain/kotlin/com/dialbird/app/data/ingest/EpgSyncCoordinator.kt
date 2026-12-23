@@ -192,7 +192,6 @@ internal object EpgSyncCoordinator {
         source: PlaylistSourceEntity,
         portal: StalkerPortal,
         epgIds: Map<String, String>,
-        onPublished: () -> Unit,
         unavailableMessage: () -> String,
     ): EpgSyncOutcome {
         val stagingId = "${source.id}__staging"
@@ -203,10 +202,9 @@ internal object EpgSyncCoordinator {
                 db.stageAgainstLive(source.id, stagingId, chunk, unchanged)
             }
             if (totalInserted > 0) {
-                val guideChanged = db.commitStagedGuide(stagingId, source.id, mapOf(0L to unchanged)) {
+                db.commitStagedGuide(stagingId, source.id, mapOf(0L to unchanged)) {
                     db.epgProgramDao().commitStagingPrograms(stagingId, source.id, mapOf(0L to unchanged))
                 }
-                if (guideChanged) onPublished()
                 EpgSyncOutcome(
                     keptCount = totalInserted,
                     etag = source.epgEtag,
@@ -262,7 +260,6 @@ internal object EpgSyncCoordinator {
         emptyXmltvPreservedMessage: () -> String,
         readFeedValidators: () -> String,
         saveFeedValidators: (String) -> Unit,
-        onPublished: () -> Unit,
     ): EpgSyncOutcome {
         val existingCount = db.epgProgramDao().countForSource(source.id)
         if (epgUrls.isEmpty()) {
@@ -292,7 +289,6 @@ internal object EpgSyncCoordinator {
         val unchanged = HashMap<Long, UnchangedRows>()
         val refreshedBodyKeys = LinkedHashSet<Long>()
         val succeededFeedKeys = LinkedHashSet<Long>()
-        var stagedAnyHigherFeed = false
 
         return runCatching {
             val singleFeed = epgUrls.size == 1
@@ -309,7 +305,6 @@ internal object EpgSyncCoordinator {
             val savedFeeds = if (singleFeed) emptyList() else readFeedValidators().split('\n')
             var reuseValidators = existingCount > 0 && requestScope == (if (singleFeed) secrets.epgCacheScope else savedFeeds[0])
             val feedValidators = LinkedHashMap<Long, String>()
-            var guideChanged = false
             var latestEtag = source.epgEtag
             var latestLastMod = source.epgLastModified
             var totalKept = 0
@@ -354,11 +349,9 @@ internal object EpgSyncCoordinator {
                 val validNonEmptyFeed = stats.programsKept > 0 || stats.programsParsedRaw > 0 || stats.programsSkipped > 0
                 if (promoteToParentStaging) {
                     if (stats.programsKept > 0) {
-                        if (stagedAnyHigherFeed) {
-                            db.epgProgramDao().removeLowerPriorityStagedListings(feedStagingId, stagingId)
-                        }
+                        // With a stored guide, a staged row can still lose its slot. The commit settles those overlaps.
+                        if (existingCount == 0) db.epgProgramDao().removeLowerPriorityStagedListings(feedStagingId, stagingId)
                         db.epgProgramDao().promoteStagingFeed(feedStagingId, stagingId)
-                        stagedAnyHigherFeed = true
                     } else {
                         db.epgProgramDao().deleteStagingBySource(feedStagingId)
                     }
@@ -380,7 +373,7 @@ internal object EpgSyncCoordinator {
                     db.epgProgramDao().deleteStagingBySource(feedStagingId)
                     return 0
                 }
-                guideChanged = db.commitStagedGuide(stagingId, source.id, unchanged, winStart, keys.values - refreshedBodyKeys) {
+                db.commitStagedGuide(stagingId, source.id, unchanged, winStart, keys.values - refreshedBodyKeys) {
                     if (existingCount > 0) {
                         db.epgProgramDao().commitStagingProgramsPreservingUnrefreshed(
                             stagingSourceId = stagingId,
@@ -561,7 +554,6 @@ internal object EpgSyncCoordinator {
                 }
                 StreamUrlResolver.publishProgrammeIds(source.id, orderedPendingIds)
                 val partialSuccess = emptyXmltvFeedCount > 0 || feedErrors.isNotEmpty()
-                if (guideChanged) onPublished()
                 val latestEpgSecrets = secretProvider.getSecrets(source.id)
                 if (!partialSuccess && scope != latestEpgSecrets.epgCacheScope) {
                     secretProvider.setSecrets(source.id, latestEpgSecrets.copy(epgCacheScope = scope))

@@ -1005,16 +1005,23 @@ interface EpgProgramDao {
     )
 
     @Query("""
-        DELETE FROM epg_programs_staging WHERE sourceId = :stagingSourceId AND feedKey = :feedKey AND EXISTS (
+        DELETE FROM epg_programs_staging WHERE sourceId = :stagingSourceId AND feedKey = :feedKey AND (EXISTS (
             SELECT 1 FROM epg_programs AS liveHigher INDEXED BY index_epg_programs_tvgIdLower_startEpochSec_endEpochSec
             WHERE liveHigher.sourceId = :liveSourceId
               AND liveHigher.feedKey IN (:higherPriorityKeys)
               AND liveHigher.tvgIdLower = epg_programs_staging.tvgIdLower
               AND liveHigher.startEpochSec < epg_programs_staging.endEpochSec
               AND liveHigher.endEpochSec > epg_programs_staging.startEpochSec
-        )
+        ) OR EXISTS (
+            SELECT 1 FROM epg_programs_staging AS higher INDEXED BY index_epg_programs_staging_sourceId_tvgIdLower_startEpochSec_endEpochSec
+            WHERE higher.sourceId = :stagingSourceId
+              AND higher.feedKey IN (:higherPriorityKeys)
+              AND higher.tvgIdLower = epg_programs_staging.tvgIdLower
+              AND higher.startEpochSec < epg_programs_staging.endEpochSec
+              AND higher.endEpochSec > epg_programs_staging.startEpochSec
+        ))
     """)
-    suspend fun pruneLowerPriorityStagedAgainstLive(
+    suspend fun pruneLowerPriorityStaged(
         stagingSourceId: String,
         feedKey: Long,
         liveSourceId: String,
@@ -1086,11 +1093,12 @@ interface EpgProgramDao {
             configuredKeys = configuredKeys,
             deleteAllLegacy = !partialRefresh,
         )
-        // Resolve overlaps between feeds in configured order, highest priority first.
+        // Resolve overlaps between feeds in configured order, highest priority first, so that a row which loses its
+        // own slot is gone before the feeds below it are compared.
         for ((idx, feedKey) in configuredKeys.withIndex()) {
             if (feedKey !in refreshedBodyKeys) continue
             if (idx > 0) {
-                pruneLowerPriorityStagedAgainstLive(stagingSourceId, feedKey, liveSourceId, configuredKeys.subList(0, idx))
+                pruneLowerPriorityStaged(stagingSourceId, feedKey, liveSourceId, configuredKeys.subList(0, idx))
             }
             removeLowerPriorityLiveSupersededByStaged(
                 liveSourceId, configuredKeys.drop(idx + 1) + 0L, stagingSourceId, feedKey,

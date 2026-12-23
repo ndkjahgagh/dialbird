@@ -19,8 +19,6 @@ import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.recording.ProviderQuota
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import okio.Buffer
 import okio.BufferedSource
@@ -316,7 +314,6 @@ internal class SourcePlaylistIngest(
     private val xtreamClient: XtreamClient,
     private val hdHomeRunClient: HdHomeRunClient,
     private val dispatcharrClient: DispatcharrClient,
-    private val guidePublications: MutableStateFlow<Long>,
     private val msg: (SyncStringKey, String) -> String,
     private val pluralMsg: (SyncStringKey, Int, String) -> String,
     private val persistStreamStorageKeyPreCommit: (sourceId: String, initialKey: String, targetKey: String, keyRotated: Boolean) -> Unit,
@@ -478,7 +475,6 @@ internal class SourcePlaylistIngest(
                 source = source,
                 portal = portal,
                 epgIds = epgIds,
-                onPublished = { guidePublications.update { it + 1 } },
                 unavailableMessage = {
                     msg(
                         SyncStringKey.ERR_PORTAL_GUIDE_UNAVAILABLE,
