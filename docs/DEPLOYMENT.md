@@ -78,7 +78,7 @@ It writes these files to `dist/`:
 ### Desktop packages
 
 - **Windows:** [`windows/scripts/build-msix.ps1`](../windows/scripts/build-msix.ps1) writes the portable ZIP and the MSIX to `windows/dist/`. It can sign with a `.pfx` file, a certificate from the Windows store or a USB token (`-CertThumbprint`), or Azure Artifact Signing.
-- **Linux:** the release packages are written to `dist/linux/` as `.deb`, `.rpm` and a portable `.tar.gz`.
+- **Linux:** on Linux, run `./gradlew :app-desktop:packageDeb :app-desktop:packageRpm`. The packages are written under `android/app-desktop/build/compose/binaries/`.
 - **macOS:** build with JDK 17 and an LGPL-only `libmpv` and FFmpeg, then run `./gradlew :app-desktop:packageDmg`. Homebrew's `mpv` links GPL libraries and is refused.
 
 ### Inspecting the signed media payloads
