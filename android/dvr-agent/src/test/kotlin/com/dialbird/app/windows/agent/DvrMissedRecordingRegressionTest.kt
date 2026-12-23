@@ -33,6 +33,9 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
+import java.time.Instant
+import java.time.ZoneId
+import java.time.temporal.ChronoUnit
 import java.util.concurrent.CopyOnWriteArrayList
 
 /** Desktop DVR paths that used to lose a recording which could still have been captured. */
@@ -187,6 +190,37 @@ class DvrMissedRecordingRegressionTest {
             },
             definition = { agentsDir.listFiles { f -> f.name.endsWith(".plist") }!!.single().readText() },
         )
+    }
+
+    @Test
+    fun macReconcileMovesTriggersToANewSystemTimeZone() = withPaths("dialbird-zone-mac-") { paths, _ ->
+        val agentsDir = File(paths.rootDir, "LaunchAgents").apply { mkdirs() }
+        val newYork = ZoneId.of("America/New_York")
+        val losAngeles = ZoneId.of("America/Los_Angeles")
+        var systemZone = newYork
+        val scheduler = MacOsLaunchdScheduler(
+            paths,
+            launchAgentsDirOverride = agentsDir,
+            agentExeOverride = File(paths.rootDir, "agent").apply { writeText("stub") },
+            commandRunner = { Result.success("OK") },
+            domainTargetProvider = { "gui/501" },
+            zoneIdProvider = { systemZone },
+        )
+        val start = Instant.now().plus(48, ChronoUnit.HOURS)
+        val desired = mapOf("rec_1" to start.toEpochMilli())
+        fun triggerHour(): Int {
+            val plist = agentsDir.listFiles { f -> f.name.endsWith(".plist") }!!.single().readText()
+            return Regex("<key>Hour</key>\\s*<integer>(\\d+)</integer>").find(plist)!!.groupValues[1].toInt()
+        }
+
+        assertEquals(listOf("rec_1"), scheduler.reconcileRecordingTasks(desired).updatedTaskIds)
+        assertEquals(start.atZone(newYork).hour, triggerHour())
+        assertTrue(scheduler.reconcileRecordingTasks(desired).updatedTaskIds.isEmpty())
+
+        systemZone = losAngeles
+        assertEquals(listOf("rec_1"), scheduler.reconcileRecordingTasks(desired).updatedTaskIds)
+        assertEquals(start.atZone(losAngeles).hour, triggerHour())
+        assertTrue(scheduler.reconcileRecordingTasks(desired).updatedTaskIds.isEmpty())
     }
 
     @Test

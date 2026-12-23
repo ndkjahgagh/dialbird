@@ -296,7 +296,18 @@ class RecordingService : Service() {
         private val activeQuotaRef = AtomicReference<ProviderQuota?>(null)
         private var smbConfigSnapshot = com.dialbird.app.data.config.SmbDvrConfig()
         private var smbTargetIdSnapshot: String? = null
-        private var wake: PowerManager.WakeLock? = null
+        private val wake = RecordingWakeLock {
+            getSystemService(PowerManager::class.java)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Dialbird:Recording")
+                ?.let { lock ->
+                    lock.setReferenceCounted(false)
+                    object : RecordingWakeLock.Handle {
+                        override val isHeld: Boolean get() = lock.isHeld
+                        override fun acquire(timeoutMs: Long) = lock.acquire(timeoutMs)
+                        override fun release() = lock.release()
+                    }
+                }
+        }
         private var startedLate = false
         private var resumedAfterRestart = false
         private var preservePriorAdMarkers = false
@@ -323,14 +334,7 @@ class RecordingService : Service() {
         private suspend fun admit(hasBridge: Boolean, adjacentStart: Long?): Admission? {
             // M167: Acquire provisional wakelock immediately at the top of runRecording and hand off
             // from RecordingScheduler's bridging wakelock before any IO or DB work runs.
-            wake = runCatching {
-                getSystemService(PowerManager::class.java)
-                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Dialbird:Recording")
-                    ?.apply {
-                        setReferenceCounted(false)
-                        acquire(60_000L)
-                    }
-            }.getOrNull()
+            wake.acquire(60_000L)
             if (hasBridge) RecordingScheduler.releaseStartBridgeWakeLock()
             withContext(Dispatchers.IO) {
                 val prefStore = AndroidSharedPreferencesStore(getSharedPreferences("dialbird_prefs", MODE_PRIVATE))
@@ -373,19 +377,7 @@ class RecordingService : Service() {
                 detailCode = RecordingDetailCodes.MISSED_WINDOW
                 throw CaptureError(locStr(R.string.recordings_detail_missed_window), RecordingDetailCodes.MISSED_WINDOW)
             }
-            val fullWakeTimeoutMs = computeWakeLockTimeoutMs(remaining)
-            if (wake != null) {
-                runCatching { wake?.acquire(fullWakeTimeoutMs) }
-            } else {
-                wake = runCatching {
-                    getSystemService(PowerManager::class.java)
-                        ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Dialbird:Recording")
-                        ?.apply {
-                            setReferenceCounted(false)
-                            acquire(fullWakeTimeoutMs)
-                        }
-                }.getOrNull()
-            }
+            wake.acquire(computeWakeLockTimeoutMs(remaining))
             getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
             task.deadline = scope.launch { delay(remaining); task.stopNetwork() }
             withContext(Dispatchers.IO) {
@@ -947,7 +939,9 @@ class RecordingService : Service() {
         }
 
         private suspend fun finishRecording() {
-            try {
+            // The WakeLock outlives all SMB joins, HLS finalization, Room DB persistence,
+            // NAS manifest publish, and teardown bookkeeping.
+            wake.releaseAfter {
                 if (claimed) {
                     if (task.capture != null) com.dialbird.app.player.ViewerTransport.captureClosed(activeQuotaRef.get()?.account)
                     StreamCapacity.device.release(task)
@@ -1260,10 +1254,6 @@ class RecordingService : Service() {
                         }
                     }
                 }
-            } finally {
-                // Outermost finally: release WakeLock ONLY after all SMB joins, HLS finalization,
-                // Room DB persistence, NAS manifest publish, and teardown bookkeeping have finished.
-                runCatching { if (wake?.isHeld == true) wake?.release() }
             }
         }
     }
@@ -1577,26 +1567,6 @@ class RecordingService : Service() {
                 false
             } catch (_: Exception) {
                 false
-            }
-        }
-
-        internal suspend fun executeWithOrderedWakeLockRelease(
-            acquire: () -> Unit,
-            runCapture: suspend () -> Unit,
-            runFinalization: suspend () -> Unit,
-            release: () -> Unit,
-        ) {
-            acquire()
-            try {
-                runCapture()
-            } finally {
-                try {
-                    withContext(NonCancellable) {
-                        runFinalization()
-                    }
-                } finally {
-                    release()
-                }
             }
         }
 

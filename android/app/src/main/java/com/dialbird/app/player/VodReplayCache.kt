@@ -49,13 +49,12 @@ object VodReplayCache {
     @Volatile
     private var cache: SimpleCache? = null
     private var dbProvider: StandaloneDatabaseProvider? = null
-    private var activeReaders: Int = 0
+    private val lifecycle = ActiveCacheLifecycleCoordinator()
     private var deferredClearContext: Context? = null
-    private var deferredReleasePending: Boolean = false
 
     /**
-     * Pure lifecycle coordinator for refcount-safe cache eviction vs teardown, testable on JVM
-     * without instantiating Android SQLite / `SimpleCache`.
+     * Reader count and pending-teardown state for the live cache, testable on JVM without
+     * instantiating Android SQLite / `SimpleCache`. Not thread-safe: callers hold [lock].
      */
     internal class ActiveCacheLifecycleCoordinator {
         enum class ClearAction {
@@ -63,65 +62,55 @@ object VodReplayCache {
             RELEASE_AND_WIPE_NOW,
         }
 
-        private val guard = Any()
-        private var readerCount: Int = 0
+        enum class DeferredTeardown {
+            NONE,
+            RELEASE,
+            WIPE,
+        }
+
+        var activeReaderCount: Int = 0
+            private set
         private var wipePending: Boolean = false
         private var releasePending: Boolean = false
 
-        fun activeReaderCount(): Int = synchronized(guard) { readerCount }
-
-        fun isWipeDeferred(): Boolean = synchronized(guard) { wipePending }
-
-        fun onReaderOpened() {
-            synchronized(guard) {
-                readerCount++
-            }
+        /** Refuses new readers from the moment a teardown is requested until it has actually run. */
+        fun tryOpenReader(): Boolean {
+            if (wipePending || releasePending) return false
+            activeReaderCount++
+            return true
         }
 
         /**
-         * Decrements reader count and returns whether a deferred wipe or release should now run
-         * (`Pair(shouldWipe, shouldRelease)`).
+         * Returns the teardown to run now. It stays pending, keeping the cache unpinnable, until
+         * [requestRelease] succeeds or [onTeardownComplete] is called.
          */
-        fun onReaderClosed(): Pair<Boolean, Boolean> = synchronized(guard) {
-            if (readerCount > 0) readerCount--
-            if (readerCount == 0) {
-                val shouldWipe = wipePending
-                val shouldRelease = releasePending
-                wipePending = false
-                releasePending = false
-                shouldWipe to shouldRelease
-            } else {
-                false to false
+        fun onReaderClosed(): DeferredTeardown {
+            if (activeReaderCount > 0) activeReaderCount--
+            return when {
+                activeReaderCount > 0 -> DeferredTeardown.NONE
+                wipePending -> DeferredTeardown.WIPE
+                releasePending -> DeferredTeardown.RELEASE
+                else -> DeferredTeardown.NONE
             }
         }
 
-        fun requestClear(hasLiveCache: Boolean): ClearAction = synchronized(guard) {
-            if (hasLiveCache && readerCount > 0) {
+        fun requestClear(hasLiveCache: Boolean): ClearAction =
+            if (hasLiveCache && activeReaderCount > 0) {
                 wipePending = true
                 ClearAction.EVICT_KEYS_AND_DEFER_WIPE
             } else {
-                wipePending = false
-                releasePending = false
                 ClearAction.RELEASE_AND_WIPE_NOW
             }
+
+        /** Returns true when the caller may release now; otherwise the release waits for the last reader. */
+        fun requestRelease(): Boolean {
+            releasePending = activeReaderCount > 0
+            return !releasePending
         }
 
-        fun requestRelease(): Boolean = synchronized(guard) {
-            if (readerCount > 0) {
-                releasePending = true
-                false
-            } else {
-                releasePending = false
-                true
-            }
-        }
-
-        fun resetForTest() {
-            synchronized(guard) {
-                readerCount = 0
-                wipePending = false
-                releasePending = false
-            }
+        fun onTeardownComplete() {
+            wipePending = false
+            releasePending = false
         }
     }
 
@@ -230,33 +219,23 @@ object VodReplayCache {
     }
 
     private fun tryPinCache(expected: SimpleCache): Boolean = synchronized(lock) {
-        if (cache !== expected || deferredClearContext != null || deferredReleasePending) return@synchronized false
-        activeReaders++
-        true
+        cache === expected && lifecycle.tryOpenReader()
     }
 
     private fun onCacheReaderReleased() {
+        val teardown: ActiveCacheLifecycleCoordinator.DeferredTeardown
         val deferredCtx: Context?
-        val shouldReleaseOnly: Boolean
         synchronized(lock) {
-            if (activeReaders > 0) activeReaders--
-            if (activeReaders == 0) {
-                // Keep the cache unpinnable until the IO task has actually released it.
-                deferredCtx = deferredClearContext
-                shouldReleaseOnly = deferredCtx == null && deferredReleasePending
-            } else {
-                deferredCtx = null
-                shouldReleaseOnly = false
-            }
+            teardown = lifecycle.onReaderClosed()
+            deferredCtx = deferredClearContext
         }
-        if (deferredCtx != null) {
-            cleanupScope.launch { clearOffMain(deferredCtx) }
-        } else if (shouldReleaseOnly) {
-            cleanupScope.launch { releaseIfIdle() }
+        when (teardown) {
+            ActiveCacheLifecycleCoordinator.DeferredTeardown.NONE -> Unit
+            ActiveCacheLifecycleCoordinator.DeferredTeardown.RELEASE -> cleanupScope.launch { releaseIfIdle() }
+            ActiveCacheLifecycleCoordinator.DeferredTeardown.WIPE ->
+                deferredCtx?.let { ctx -> cleanupScope.launch { clearOffMain(ctx) } }
         }
     }
-
-    internal fun activeReaderCountForTest(): Int = synchronized(lock) { activeReaders }
 
     /** Call ONLY on a background/IO thread (performs `/proc/self/fd`, `usableSpace`, and SQLite init). */
     fun acquireCacheOffMain(context: Context): SimpleCache? {
@@ -283,7 +262,7 @@ object VodReplayCache {
                     cache = it
                     dbProvider = provider
                     deferredClearContext = null
-                    deferredReleasePending = false
+                    lifecycle.onTeardownComplete()
                 }
             }.onFailure {
                 runCatching { provider.close() }
@@ -338,14 +317,15 @@ object VodReplayCache {
     private fun clearOffMain(appCtx: Context) {
         val activeCacheToEvict: SimpleCache? = synchronized(lock) {
             val liveCache = cache
-            if (liveCache != null && activeReaders > 0) {
+            val action = lifecycle.requestClear(hasLiveCache = liveCache != null)
+            if (action == ActiveCacheLifecycleCoordinator.ClearAction.EVICT_KEYS_AND_DEFER_WIPE) {
                 deferredClearContext = appCtx
                 liveCache
             } else {
                 deferredClearContext = null
-                deferredReleasePending = false
                 runCatching { liveCache?.release() }
                 cache = null
+                lifecycle.onTeardownComplete()
                 runCatching { dbProvider?.close() }
                 dbProvider = null
                 val dir = File(appCtx.cacheDir, DIR_NAME)
@@ -381,7 +361,7 @@ object VodReplayCache {
         dispatcher: CoroutineDispatcher = Dispatchers.IO,
     ): Job = CoroutineScope(SupervisorJob() + dispatcher).launch {
         synchronized(lock) {
-            if (cache != null || activeReaders > 0) return@launch
+            if (cache != null || lifecycle.activeReaderCount > 0) return@launch
             val dir = File(cacheRoot, DIR_NAME)
             if (!dir.exists() || !dir.isDirectory) return@launch
             dir.listFiles()?.forEach { child ->
@@ -393,15 +373,7 @@ object VodReplayCache {
     }
 
     fun release() {
-        val shouldReleaseNow = synchronized(lock) {
-            if (activeReaders > 0) {
-                deferredReleasePending = true
-                false
-            } else {
-                deferredReleasePending = false
-                true
-            }
-        }
+        val shouldReleaseNow = synchronized(lock) { lifecycle.requestRelease() }
         if (shouldReleaseNow) {
             if (isMainThread()) {
                 cleanupScope.launch { releaseIfIdle() }
@@ -413,15 +385,11 @@ object VodReplayCache {
 
     private fun releaseIfIdle() {
         synchronized(lock) {
-            if (activeReaders > 0) {
-                deferredReleasePending = true
-                return
-            }
+            if (!lifecycle.requestRelease()) return
             runCatching { cache?.release() }
             cache = null
             runCatching { dbProvider?.close() }
             dbProvider = null
-            deferredReleasePending = false
         }
     }
 

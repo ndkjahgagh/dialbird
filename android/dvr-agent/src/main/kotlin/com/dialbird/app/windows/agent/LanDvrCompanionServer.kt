@@ -102,6 +102,8 @@ data class CompanionScheduleRequest(
     val tvgId: String = "",
     val streamUrl: String? = null,
     val userAgent: String? = null,
+    /** Guide rating of the recorded window; blank from clients that do not send it. */
+    val contentRating: String = "",
 )
 
 @Serializable
@@ -129,6 +131,7 @@ data class CompanionRecordingDto(
     val failoverCount: Int = 0,
     val partCount: Int = 1,
     val adMarkersJson: String? = null,
+    val contentRating: String = "",
 )
 
 @Serializable

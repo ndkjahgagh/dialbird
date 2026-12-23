@@ -22,6 +22,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.flowOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -266,6 +267,16 @@ class V343DesktopLifecycleSyncTest {
             TimeZone.setDefault(original)
             if (originalProp != null) System.setProperty("user.timezone", originalProp) else System.clearProperty("user.timezone")
         }
+    }
+
+    @Test
+    fun eachTimeZoneChangeReconcilesDvrTasksOnceEvenAfterAFailure() = kotlinx.coroutines.runBlocking {
+        var runs = 0
+        reconcileDvrOnTimeZoneChange(flowOf(4, 4, 5, 5, 6)) {
+            runs++
+            if (runs == 1) throw java.io.IOException("scheduler unavailable")
+        }
+        assertEquals(2, runs)
     }
 
     @Test

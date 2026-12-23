@@ -155,6 +155,7 @@ internal class CompanionScheduleHandler(
             failoverCount = rec.failoverCount,
             partCount = resolvedPartCount,
             adMarkersJson = rec.adMarkersJson,
+            contentRating = rec.contentRating,
         )
     }
 
@@ -785,6 +786,7 @@ internal class CompanionScheduleHandler(
                     postPaddingMinutes = clampedPost,
                     detailCode = RecordingDetailCodes.SCHEDULED,
                     originDevice = body.originDevice,
+                    contentRating = body.contentRating.trim().take(64),
                 )
                 dao.insert(rec)
 

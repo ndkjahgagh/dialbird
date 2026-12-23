@@ -309,6 +309,99 @@ class PlayerUtilitiesRemediationTest {
         assertEquals(beforePoisonEstimate, seekMap.getSeekPoints(90_000_000L).first.position)
     }
 
+    private class CuelessSeekHarness(private val fileBytes: ByteArray, durationUs: Long) {
+        val delegateReadPositions = mutableListOf<Long>()
+        val delegateSeeks = mutableListOf<Pair<Long, Long>>()
+        lateinit var seekMap: SeekMap
+        private val extractor = CuelessMkvExtractor(object : Extractor {
+            override fun sniff(input: ExtractorInput): Boolean = true
+            override fun init(output: ExtractorOutput) = output.seekMap(SeekMap.Unseekable(durationUs))
+            override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
+                delegateReadPositions += input.position
+                return Extractor.RESULT_CONTINUE
+            }
+            override fun seek(position: Long, timeUs: Long) {
+                delegateSeeks += position to timeUs
+            }
+            override fun release() = Unit
+        })
+
+        init {
+            extractor.init(object : ExtractorOutput {
+                override fun track(id: Int, type: Int): TrackOutput = error("unused")
+                override fun endTracks() = Unit
+                override fun seekMap(seekMap: SeekMap) {
+                    this@CuelessSeekHarness.seekMap = seekMap
+                }
+            })
+            extractor.read(ByteArrayExtractorInput(fileBytes), PositionHolder())
+        }
+
+        /** Seeks like the player does and returns the offset at which the delegate resumes parsing. */
+        fun seekTo(timeUs: Long): Long {
+            delegateReadPositions.clear()
+            delegateSeeks.clear()
+            val holder = PositionHolder()
+            var position = seekMap.getSeekPoints(timeUs).first.position
+            extractor.seek(position, timeUs)
+            repeat(32) {
+                if (extractor.read(ByteArrayExtractorInput(fileBytes, position), holder) != Extractor.RESULT_SEEK) {
+                    return delegateReadPositions.single()
+                }
+                assertTrue("delegate must not read before a Cluster is found", delegateReadPositions.isEmpty())
+                position = holder.position
+            }
+            error("seek did not settle")
+        }
+    }
+
+    private fun cuelessFile(sizeBytes: Int, vararg clusters: Pair<Int, Long>): ByteArray {
+        val fileBytes = ByteArray(sizeBytes)
+        for ((offset, timecodeMs) in clusters) {
+            val cluster = buildSyntheticCluster(timecodeMs = timecodeMs)
+            System.arraycopy(cluster, 0, fileBytes, offset, cluster.size)
+        }
+        return fileBytes
+    }
+
+    @Test
+    fun cuelessMkvSeekPastLastClusterHeaderResumesAtLastClusterInsteadOfFileStart() {
+        val mib = 1024 * 1024
+        val harness = CuelessSeekHarness(
+            cuelessFile(6 * mib, mib to 10_000L, 3 * mib - 5_000 to 85_000L, 3 * mib to 90_000L),
+            durationUs = 100_000_000L,
+        )
+        assertEquals(3L * mib, harness.seekTo(100_000_000L))
+        assertEquals(3L * mib to 90_000_000L, harness.delegateSeeks.last())
+        // The cluster found behind the estimate is indexed for later seeks.
+        assertEquals(3L * mib, harness.seekMap.getSeekPoints(90_000_000L).first.position)
+    }
+
+    @Test
+    fun cuelessMkvBackwardScanFindsClusterHeaderStraddlingWindowBoundary() {
+        val mib = 1024 * 1024
+        val size = 5 * mib
+        val clusterOffset = size - 64 - 2 * mib - 2
+        val harness = CuelessSeekHarness(cuelessFile(size, clusterOffset to 80_000L), durationUs = 100_000_000L)
+        assertEquals(clusterOffset.toLong(), harness.seekTo(100_000_000L))
+        assertEquals(clusterOffset.toLong() to 80_000_000L, harness.delegateSeeks.last())
+    }
+
+    @Test
+    fun cuelessMkvBackwardScanUsesEarliestLaterClusterAndOtherwiseRestartsAtZero() {
+        val mib = 1024 * 1024
+        val onlyLater = CuelessSeekHarness(
+            cuelessFile(4 * mib, mib to 95_000L, 2 * mib to 97_000L),
+            durationUs = 100_000_000L,
+        )
+        assertEquals(mib.toLong(), onlyLater.seekTo(90_000_000L))
+        assertEquals(mib.toLong() to 95_000_000L, onlyLater.delegateSeeks.last())
+
+        val noClusters = CuelessSeekHarness(cuelessFile(5 * mib), durationUs = 100_000_000L)
+        assertEquals(0L, noClusters.seekTo(100_000_000L))
+        assertEquals(0L to 0L, noClusters.delegateSeeks.last())
+    }
+
     // -------------------------------------------------------------------------
     // 2. PL-P1-7 & PL-P2-9: VodReplayCache active-reader clear & async orphan sweeps
     // -------------------------------------------------------------------------
@@ -333,6 +426,8 @@ class PlayerUtilitiesRemediationTest {
             VodReplayCache.ActiveCacheLifecycleCoordinator.ClearAction.RELEASE_AND_WIPE_NOW,
             coordinator.requestClear(hasLiveCache = true),
         )
+        coordinator.onTeardownComplete()
+        val teardowns = mutableListOf<VodReplayCache.ActiveCacheLifecycleCoordinator.DeferredTeardown>()
 
         var openCount = 0
         var closeCount = 0
@@ -351,53 +446,79 @@ class PlayerUtilitiesRemediationTest {
         val reader1 = VodReplayCache.RefCountedCacheDataSource(
             cached = DataSource.Factory { okDelegate },
             upstream = DataSource.Factory { error("unexpected fallback") },
-            onAcquireReader = { coordinator.onReaderOpened(); true },
-            onReleaseReader = { coordinator.onReaderClosed() },
+            onAcquireReader = coordinator::tryOpenReader,
+            onReleaseReader = { teardowns += coordinator.onReaderClosed() },
         )
         val reader2 = VodReplayCache.RefCountedCacheDataSource(
             cached = DataSource.Factory { okDelegate },
             upstream = DataSource.Factory { error("unexpected fallback") },
-            onAcquireReader = { coordinator.onReaderOpened(); true },
-            onReleaseReader = { /* tracked explicitly below */ },
+            onAcquireReader = coordinator::tryOpenReader,
+            onReleaseReader = { teardowns += coordinator.onReaderClosed() },
         )
 
         assertEquals(100L, reader1.openInternal { openCount++; 100L })
         assertEquals(100L, reader2.openInternal { openCount++; 100L })
-        assertEquals(2, coordinator.activeReaderCount())
+        assertEquals(2, coordinator.activeReaderCount)
 
         // Clearing while active readers are open must evict keys in-place and defer full wipe.
         assertEquals(
             VodReplayCache.ActiveCacheLifecycleCoordinator.ClearAction.EVICT_KEYS_AND_DEFER_WIPE,
             coordinator.requestClear(hasLiveCache = true),
         )
-        assertTrue(coordinator.isWipeDeferred())
+        // A reader opened after the clear must bypass the cache instead of extending its life.
+        assertFalse(coordinator.tryOpenReader())
+        assertEquals(2, coordinator.activeReaderCount)
 
         // Closing first reader keeps activeReaderCount == 1; deferred wipe must wait.
         reader1.close()
-        assertEquals(1, coordinator.activeReaderCount())
-        assertTrue(coordinator.isWipeDeferred())
+        assertEquals(1, coordinator.activeReaderCount)
+        assertEquals(listOf(VodReplayCache.ActiveCacheLifecycleCoordinator.DeferredTeardown.NONE), teardowns)
 
-        // Closing final reader drops refcount to 0 and triggers deferred wipe.
-        val (shouldWipe, shouldRelease) = coordinator.onReaderClosed()
-        assertEquals(0, coordinator.activeReaderCount())
-        assertTrue(shouldWipe)
-        assertFalse(shouldRelease)
-        assertFalse(coordinator.isWipeDeferred())
+        // Closing final reader triggers the wipe, and the cache stays unpinnable until it has run.
+        reader2.close()
+        assertEquals(0, coordinator.activeReaderCount)
+        assertEquals(VodReplayCache.ActiveCacheLifecycleCoordinator.DeferredTeardown.WIPE, teardowns.last())
+        assertFalse(coordinator.tryOpenReader())
+        assertEquals(
+            VodReplayCache.ActiveCacheLifecycleCoordinator.ClearAction.RELEASE_AND_WIPE_NOW,
+            coordinator.requestClear(hasLiveCache = true),
+        )
+        assertFalse(coordinator.tryOpenReader())
+        coordinator.onTeardownComplete()
+
+        // A release alone is deferred the same way, and a pending wipe takes precedence over it.
+        assertTrue(coordinator.tryOpenReader())
+        assertFalse(coordinator.requestRelease())
+        assertFalse(coordinator.tryOpenReader())
+        assertEquals(
+            VodReplayCache.ActiveCacheLifecycleCoordinator.DeferredTeardown.RELEASE,
+            coordinator.onReaderClosed(),
+        )
+        assertFalse(coordinator.tryOpenReader())
+        assertTrue(coordinator.requestRelease())
+        assertTrue(coordinator.tryOpenReader())
+        assertFalse(coordinator.requestRelease())
+        coordinator.requestClear(hasLiveCache = true)
+        assertEquals(
+            VodReplayCache.ActiveCacheLifecycleCoordinator.DeferredTeardown.WIPE,
+            coordinator.onReaderClosed(),
+        )
+        coordinator.onTeardownComplete()
 
         // Failed open() must roll back reader refcount cleanly (never leak active reader count).
         val failingReader = VodReplayCache.RefCountedCacheDataSource(
             cached = DataSource.Factory { okDelegate },
             upstream = DataSource.Factory { error("unexpected fallback") },
-            onAcquireReader = { coordinator.onReaderOpened(); true },
+            onAcquireReader = coordinator::tryOpenReader,
             onReleaseReader = { coordinator.onReaderClosed() },
         )
         val err = runCatching {
             failingReader.openInternal { throw IOException("simulated open failure") }
         }.exceptionOrNull()
         assertTrue(err is IOException)
-        assertEquals(0, coordinator.activeReaderCount())
+        assertEquals(0, coordinator.activeReaderCount)
         assertEquals(2, openCount)
-        assertEquals(2, closeCount)
+        assertEquals(3, closeCount)
 
         var cacheAlive = true
         var releases = 0

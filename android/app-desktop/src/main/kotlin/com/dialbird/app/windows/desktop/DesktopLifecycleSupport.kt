@@ -2,7 +2,9 @@ package com.dialbird.app.windows.desktop
 
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.ReminderEntity
+import com.dialbird.app.data.desktop.detectUnixTimeZoneId
 import com.dialbird.app.i18n.ComposeResourceStrings
 import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.ui.theme.SystemTimeZoneRevision
@@ -14,11 +16,13 @@ import com.sun.jna.Platform
 import com.sun.jna.platform.win32.Advapi32Util
 import com.sun.jna.platform.win32.WinReg
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.compose.resources.getString
 import java.io.File
-import java.nio.file.Files
 import java.time.ZoneId
 import java.util.Locale
 import java.util.TimeZone
@@ -116,6 +120,14 @@ class DesktopReminderAlarms(
 }
 
 /**
+ * Re-registers DVR tasks after the system time zone changes: macOS launchd triggers hold wall-clock times, so they
+ * would otherwise fire at the old zone's hour. The first [revisions] value is the current one, not a change.
+ */
+internal suspend fun reconcileDvrOnTimeZoneChange(revisions: Flow<Int>, reconcile: suspend () -> Unit) {
+    revisions.distinctUntilChanged().drop(1).collect { runSuspendCatching { reconcile() } }
+}
+
+/**
  * HotSpot caches the default time zone for the life of the process (and records it in `user.timezone`), so a
  * Windows/macOS/Linux time-zone change is never seen by `TimeZone.getDefault()`, `ZoneId.systemDefault()` or
  * kotlinx `TimeZone.currentSystemDefault()`.
@@ -153,37 +165,8 @@ object DesktopTimeZoneRefresher {
         }
         return when {
             Platform.isWindows() -> detectWindowsIanaTimeZoneId()
-            else -> detectUnixIanaTimeZoneId()
+            else -> detectUnixTimeZoneId()
         }
-    }
-
-    private fun detectUnixIanaTimeZoneId(): String? {
-        // /etc/localtime symlink -> .../zoneinfo/<Region/City> (Linux & macOS).
-        runCatching {
-            val localtime = File("/etc/localtime").toPath()
-            if (Files.exists(localtime)) {
-                val target = localtime.toRealPath().toString().replace('\\', '/')
-                val marker = "/zoneinfo/"
-                val idx = target.indexOf(marker)
-                if (idx >= 0) {
-                    val iana = target.substring(idx + marker.length).trim('/')
-                    if (iana.isNotEmpty() && runCatching { ZoneId.of(iana) }.isSuccess) {
-                        return iana
-                    }
-                }
-            }
-        }
-        // Debian/Ubuntu /etc/timezone fallback.
-        runCatching {
-            val tzFile = File("/etc/timezone")
-            if (tzFile.isFile) {
-                val line = tzFile.readText(Charsets.UTF_8).trim()
-                if (line.isNotEmpty() && runCatching { ZoneId.of(line) }.isSuccess) {
-                    return line
-                }
-            }
-        }
-        return null
     }
 
     private fun detectWindowsIanaTimeZoneId(): String? {

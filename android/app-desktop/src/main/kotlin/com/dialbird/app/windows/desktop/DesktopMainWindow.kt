@@ -689,6 +689,11 @@ internal fun ApplicationScope.DesktopApplicationHost(
     val activeTimeZone = remember(uiState.useDeviceLocalTimezone, uiState.manualTimezoneId, SystemTimeZoneRevision.current) {
         resolveDisplayTimeZone(uiState.useDeviceLocalTimezone, uiState.manualTimezoneId)
     }
+    LaunchedEffect(store) {
+        reconcileDvrOnTimeZoneChange(snapshotFlow { SystemTimeZoneRevision.current }) {
+            store.storePlatform.reconcileAlarmsAndRecordings()
+        }
+    }
     var systemDark by remember { mutableStateOf(true) }
     var motionEnabled by remember { mutableStateOf(true) }
     var minuteClockEpochMs by remember { mutableStateOf(System.currentTimeMillis()) }

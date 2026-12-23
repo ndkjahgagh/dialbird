@@ -1,12 +1,18 @@
 package com.dialbird.app.recording
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -239,39 +245,91 @@ class RecordingServiceRemediationTest {
         assertTrue(RecordingService.WAKELOCK_SAFETY_MARGIN_MS >= 120_000L)
     }
 
+    private class FakeWakeLock(private val events: MutableList<String>) : RecordingWakeLock.Handle {
+        override var isHeld = false
+        override fun acquire(timeoutMs: Long) {
+            isHeld = true
+            events.add("acquire:$timeoutMs")
+        }
+        override fun release() {
+            isHeld = false
+            events.add("release")
+        }
+    }
+
     @Test
-    fun executeWithOrderedWakeLockRelease_releasesWakeLockStrictlyAfterFinalization() = runBlocking {
+    fun recordingWakeLock_extendsOneLockAndReleasesOnlyAfterFinalization() = runBlocking {
         val events = ArrayList<String>()
-        RecordingService.executeWithOrderedWakeLockRelease(
-            acquire = { events.add("acquire") },
-            runCapture = { events.add("capture") },
-            runFinalization = {
-                events.add("hls_finalize")
-                events.add("room_persist")
-                events.add("nas_manifest")
-            },
-            release = { events.add("release") },
-        )
+        var created = 0
+        val lock = RecordingWakeLock { created++; FakeWakeLock(events) }
+        lock.acquire(60_000L)
+        lock.acquire(720_000L)
+        lock.releaseAfter {
+            events.add("room_persist")
+            delay(1)
+            events.add("nas_manifest")
+        }
+        assertEquals(1, created)
         assertEquals(
-            listOf("acquire", "capture", "hls_finalize", "room_persist", "nas_manifest", "release"),
+            listOf("acquire:60000", "acquire:720000", "room_persist", "nas_manifest", "release"),
             events,
         )
+    }
 
-        // Also verify order holds when capture throws an exception.
-        val errEvents = ArrayList<String>()
-        val failed = runCatching {
-            RecordingService.executeWithOrderedWakeLockRelease(
-                acquire = { errEvents.add("acquire") },
-                runCapture = {
-                    errEvents.add("capture_fail")
-                    throw IOException("stream dropped")
-                },
-                runFinalization = { errEvents.add("finalization") },
-                release = { errEvents.add("release") },
-            )
+    @Test
+    fun recordingWakeLock_releasesWhenFinalizationThrows() = runBlocking {
+        val events = ArrayList<String>()
+        val lock = RecordingWakeLock { FakeWakeLock(events) }
+        lock.acquire(1L)
+        val failure = runCatching {
+            lock.releaseAfter {
+                events.add("finalize_fail")
+                throw IOException("disk full")
+            }
+        }.exceptionOrNull()
+        assertTrue(failure is IOException)
+        assertEquals(listOf("acquire:1", "finalize_fail", "release"), events)
+    }
+
+    @Test
+    fun recordingWakeLock_staysHeldWhileCancelledCaptureFinalizes() = runBlocking {
+        val events = ArrayList<String>()
+        val lock = RecordingWakeLock { FakeWakeLock(events) }
+        val capturing = CompletableDeferred<Unit>()
+        val job = launch {
+            lock.acquire(1L)
+            try {
+                capturing.complete(Unit)
+                awaitCancellation()
+            } finally {
+                lock.releaseAfter {
+                    withContext(NonCancellable) {
+                        events.add("finalize_start")
+                        delay(10)
+                        events.add("finalize_end")
+                    }
+                }
+            }
         }
-        assertTrue(failed.isFailure)
-        assertEquals(listOf("acquire", "capture_fail", "finalization", "release"), errEvents)
+        capturing.await()
+        job.cancelAndJoin()
+        assertEquals(listOf("acquire:1", "finalize_start", "finalize_end", "release"), events)
+    }
+
+    @Test
+    fun recordingWakeLock_retriesAfterFailedAcquireAndSkipsReleaseWhenExpired() = runBlocking {
+        val events = ArrayList<String>()
+        var attempts = 0
+        val fake = FakeWakeLock(events)
+        val lock = RecordingWakeLock { if (attempts++ == 0) throw SecurityException("denied") else fake }
+        lock.acquire(1L)
+        assertFalse(fake.isHeld)
+        lock.acquire(2L)
+        assertTrue(fake.isHeld)
+        // The platform drops the lock by itself once its timeout passes.
+        fake.isHeld = false
+        lock.releaseAfter { events.add("finalize") }
+        assertEquals(listOf("acquire:2", "finalize"), events)
     }
 
     @Test

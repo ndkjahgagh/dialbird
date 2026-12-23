@@ -1,5 +1,6 @@
 package com.dialbird.app.windows.agent
 
+import com.dialbird.app.data.desktop.detectUnixTimeZoneId
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -31,6 +32,11 @@ class MacOsLaunchdScheduler(
         ProcessHandle.current().info().command().orElse(null)?.let(::File)
     },
     private val domainTargetProvider: () -> String = ::resolveUserGuiDomain,
+    // launchd uses the current system zone. The JVM default stays at the zone the process started in, and a
+    // long-lived daemon would write its plists in that old zone.
+    private val zoneIdProvider: () -> ZoneId = {
+        detectUnixTimeZoneId()?.let { ZoneId.of(it) } ?: ZoneId.systemDefault()
+    },
 ) : DesktopDvrScheduler {
 
     data class ResolvedAgentCommand(
@@ -51,10 +57,12 @@ class MacOsLaunchdScheduler(
 
     override fun scheduleHashCacheDir(): File = paths.dvrLogsDir
 
-    // Plists embed the agent's absolute path, so a moved .app must re-register them.
+    // Plists embed the agent's absolute path and a wall-clock start time, so a moved .app or a new system time
+    // zone must re-register them.
     override fun scheduleCommandVersion(): String {
         val resolved = resolveAgentCommand()
-        return (listOf(resolved.command) + resolved.baseArguments).joinToString("\u0000", prefix = "|")
+        return (listOf(resolved.command) + resolved.baseArguments + zoneIdProvider().id)
+            .joinToString("\u0000", prefix = "|")
     }
 
     override fun recordingTaskName(recordingId: String, prefix: String): String {
@@ -152,7 +160,7 @@ class MacOsLaunchdScheduler(
         label: String,
         programArguments: List<String>,
         startEpochMs: Long,
-        zoneId: ZoneId = ZoneId.systemDefault(),
+        zoneId: ZoneId = zoneIdProvider(),
         nowEpochMs: Long = System.currentTimeMillis(),
     ): String {
         validateLabel(label)
