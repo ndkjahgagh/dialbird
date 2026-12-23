@@ -983,6 +983,20 @@ class CastSessionControllerTest {
         )
         val countAfterFirstTick = e.host.progressCalls.size
 
+        fun ticks(target: ActivePlaybackTarget, state: (CastSessionUiState) -> CastSessionUiState): Int {
+            val playing = e.device.stateFlow.value
+            e.device.stateFlow.value = state(playing)
+            e.cast.updateActiveCastTarget(target, null)
+            val before = e.host.progressCalls.size
+            advanceTimeBy(10_500L)
+            e.device.stateFlow.value = playing
+            return e.host.progressCalls.size - before
+        }
+        assertEquals(0, ticks(rep) { it.copy(isPaused = true) })
+        assertEquals("A paused server session must still be reported", 1, ticks(jellyfin()) { it.copy(isPaused = true) })
+        assertEquals(0, ticks(jellyfin()) { it.copy(isPaused = true, isBuffering = true) })
+        assertEquals(0, ticks(jellyfin()) { it.copy(isPaused = true, errorReason = CastErrorReason.NETWORK_UNREACHABLE) })
+
         // Disconnecting tears down remote playback and cancels the ticker
         e.device.onSessionDisconnected!!.invoke(0L, 0L)
         val countAfterTeardown = e.host.progressCalls.size

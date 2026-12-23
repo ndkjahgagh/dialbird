@@ -153,7 +153,7 @@ class CastSessionController(
     }
 
     // M57: Periodically persist non-live cast progress (Continue Watching + Jellyfin/Plex timelines)
-    // every 10 s while connected and playing so process death during a cast never loses the whole movie.
+    // every 10 s while connected so process death during a cast never loses the whole movie.
     private fun syncCastProgressTicker(target: ActivePlaybackTarget?) {
         castProgressTickerJob?.cancel()
         castProgressTickerJob = null
@@ -165,7 +165,10 @@ class CastSessionController(
                 if (curTarget == null || curTarget is ActivePlaybackTarget.LiveChannel) break
                 val st = castController.state.value
                 if (!st.isConnected) break
-                if (!st.isPaused && !st.isBuffering && st.errorReason == CastErrorReason.NONE) {
+                // Only Plex and Jellyfin hold a server session that a silent pause would end.
+                val reportsWhilePaused = curTarget is ActivePlaybackTarget.PlexItemTarget ||
+                    curTarget is ActivePlaybackTarget.JellyfinItemTarget
+                if ((!st.isPaused || reportsWhilePaused) && !st.isBuffering && st.errorReason == CastErrorReason.NONE) {
                     host.persistCastNonLiveProgress(
                         markCompleted = false,
                         overridePosMs = null,

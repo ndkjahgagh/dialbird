@@ -1232,6 +1232,34 @@ class JellyfinClient(
             val transcodeAudioCodecs = MediaCodecProfilePolicy
                 .jellyfinTranscodeAudioCodecs(deviceCapabilities, ffmpegAudioAvailable)
                 .joinToString(",")
+            fun codecProfile(codec: String, videoRangeTypes: String?): JsonObject? {
+                val conditions = buildJsonArray {
+                    fun condition(kind: String, property: String, value: String) = add(
+                        buildJsonObject {
+                            put("Condition", kind)
+                            put("Property", property)
+                            put("Value", value)
+                            put("IsRequired", false)
+                        },
+                    )
+                    videoRangeTypes?.let { condition("EqualsAny", "VideoRangeType", it) }
+                    deviceCapabilities?.videoLimits?.get(codec)?.let { limits ->
+                        for ((property, max) in listOf(
+                            "Width" to limits.maxWidth,
+                            "Height" to limits.maxHeight,
+                            "VideoBitDepth" to limits.maxBitDepth,
+                        )) {
+                            if (max != Int.MAX_VALUE) condition("LessThanEqual", property, max.toString())
+                        }
+                    }
+                }
+                if (conditions.isEmpty()) return null
+                return buildJsonObject {
+                    put("Type", "Video")
+                    put("Codec", codec)
+                    put("Conditions", conditions)
+                }
+            }
             val root = buildJsonObject {
                 put("UserId", userId)
                 put("MaxStreamingBitrate", maxStreamingBitrateBps.coerceAtLeast(1_000_000))
@@ -1278,46 +1306,9 @@ class JellyfinClient(
                                         add("vvc")
                                     }
                                 }
-                                for (hdrCodec in hdrVideoCodecs) {
-                                    add(
-                                        buildJsonObject {
-                                            put("Type", "Video")
-                                            put("Codec", hdrCodec)
-                                            put(
-                                                "Conditions",
-                                                buildJsonArray {
-                                                    add(
-                                                        buildJsonObject {
-                                                            put("Condition", "EqualsAny")
-                                                            put("Property", "VideoRangeType")
-                                                            put("Value", hdrVideoRangeTypes)
-                                                            put("IsRequired", false)
-                                                        },
-                                                    )
-                                                },
-                                            )
-                                        },
-                                    )
-                                }
-                                add(
-                                    buildJsonObject {
-                                        put("Type", "Video")
-                                        put("Codec", "vp9")
-                                        put(
-                                            "Conditions",
-                                            buildJsonArray {
-                                                add(
-                                                    buildJsonObject {
-                                                        put("Condition", "EqualsAny")
-                                                        put("Property", "VideoRangeType")
-                                                        put("Value", "SDR|HDR10|HDR10Plus|HLG")
-                                                        put("IsRequired", false)
-                                                    },
-                                                )
-                                            },
-                                        )
-                                    },
-                                )
+                                for (hdrCodec in hdrVideoCodecs) codecProfile(hdrCodec, hdrVideoRangeTypes)?.let(::add)
+                                codecProfile("vp9", "SDR|HDR10|HDR10Plus|HLG")?.let(::add)
+                                codecProfile("h264", null)?.let(::add)
                             },
                         )
                         put(

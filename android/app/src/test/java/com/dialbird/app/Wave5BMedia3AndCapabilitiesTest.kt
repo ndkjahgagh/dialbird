@@ -26,6 +26,7 @@ import com.dialbird.app.player.BroadcastLoudnessDsp
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.player.DeviceMediaCapabilities
+import com.dialbird.app.player.VideoLimits
 import com.dialbird.app.player.DialbirdAudioCapabilities
 import com.dialbird.app.player.DualEngineRoutingPolicy
 import com.dialbird.app.player.DynamicAdaptiveLoadControl
@@ -293,6 +294,16 @@ class Wave5BMedia3AndCapabilitiesTest {
         assertTrue(DeviceMediaCapabilities.isMediaTekVc1DecoderName("OMX.MTK.VIDEO.DECODER.VC1"))
         assertTrue(DeviceMediaCapabilities.isMediaTekVc1DecoderName("c2.mtk.vc1.decoder"))
         assertFalse(DeviceMediaCapabilities.isMediaTekVc1DecoderName("c2.qti.vc1.decoder"))
+    }
+
+    @Test
+    fun videoLimitsCombineEveryDecoderAndNeverInventALimit() {
+        val hardware = DeviceMediaCapabilities.videoLimits(1920, 1088, profiles = listOf(1), tenBitProfiles = setOf(2))
+        assertEquals(VideoLimits(1920, 1088, 8), hardware)
+        val software = DeviceMediaCapabilities.videoLimits(1280, 2048, profiles = listOf(1, 2), tenBitProfiles = setOf(2))
+        assertEquals(VideoLimits(1920, 2048, 10), hardware.orBetter(software))
+        val silent = DeviceMediaCapabilities.videoLimits(null, null, profiles = emptyList(), tenBitProfiles = setOf(2))
+        assertEquals(VideoLimits(Int.MAX_VALUE, Int.MAX_VALUE, Int.MAX_VALUE), hardware.orBetter(silent))
     }
 
     @Test

@@ -18,6 +18,7 @@ import com.dialbird.app.jellyfin.collectDiscoveredJellyfinServers
 import com.dialbird.app.jellyfin.isAllowedLanUdpReplySourceBytes
 import com.dialbird.app.jellyfin.isAllowedLanUdpTargetBytes
 import com.dialbird.app.player.DeviceCapabilitySnapshot
+import com.dialbird.app.player.VideoLimits
 import com.dialbird.app.vod.VodDownloadManager
 import java.io.File
 import java.net.InetAddress
@@ -66,6 +67,37 @@ class Wave4CJellyfinHardeningTest {
     private fun fakePublicDns(): Dns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> =
             listOf(InetAddress.getByName("203.0.113.42"))
+    }
+
+    @Test
+    fun deviceProfileCarriesOnlyTheDecoderLimitsThatAreKnown() {
+        fun conditions(limits: Map<String, VideoLimits>): Map<String, List<String>> {
+            val payload = JellyfinClient.buildPlaybackInfoPayload(
+                userId = "u1",
+                maxStreamingBitrateBps = 120_000_000,
+                enableDirectPlay = true,
+                deviceCapabilities = DeviceCapabilitySnapshot(setOf("h264", "hevc"), false, emptySet(), videoLimits = limits),
+            )
+            return json.parseToJsonElement(payload).jsonObject["DeviceProfile"]!!.jsonObject["CodecProfiles"]!!.jsonArray.associate { profile ->
+                profile.jsonObject["Codec"]!!.jsonPrimitive.content to profile.jsonObject["Conditions"]!!.jsonArray
+                    .map { it.jsonObject }
+                    .filter { it["Property"]!!.jsonPrimitive.content != "VideoRangeType" }
+                    .map { c -> listOf("Property", "Condition", "Value", "IsRequired").joinToString(" ") { c[it]!!.jsonPrimitive.content } }
+            }
+        }
+        assertEquals(mapOf("hevc" to emptyList(), "av1" to emptyList(), "vp9" to emptyList<String>()), conditions(emptyMap()))
+        val limited = conditions(
+            mapOf(
+                "h264" to VideoLimits(Int.MAX_VALUE, Int.MAX_VALUE, 8),
+                "hevc" to VideoLimits(1920, 1088, 10),
+            ),
+        )
+        assertEquals(listOf("VideoBitDepth LessThanEqual 8 false"), limited["h264"])
+        assertEquals(
+            listOf("Width LessThanEqual 1920 false", "Height LessThanEqual 1088 false", "VideoBitDepth LessThanEqual 10 false"),
+            limited["hevc"],
+        )
+        assertEquals(emptyList<String>(), limited["vp9"])
     }
 
     @Test
