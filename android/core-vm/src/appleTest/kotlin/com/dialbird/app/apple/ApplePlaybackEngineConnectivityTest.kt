@@ -4,6 +4,7 @@ import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.SlotErrorEvent
+import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.vm.core.HostConnectivityGate
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -15,6 +16,22 @@ class ApplePlaybackEngineConnectivityTest {
         override fun releaseSlot(slotId: Int) = Unit
         override fun supportsSoftwareVideoDecoder(): Boolean = true
         override fun recommendedMaxMultiViewSlots(): Int = 1
+    }
+
+    @Test
+    fun frozenPictureEndsOnlyStreamsThatCanBeReopened() {
+        for ((url, reported) in mapOf("https://media.example.com/film.mkv" to 1, "file:///downloads/film.mkv" to 0)) {
+            val engine = Engine()
+            var errors = 0
+            engine.addListener(object : PlaybackEngineListener {
+                override fun onSlotError(slotId: Int, event: SlotErrorEvent) {
+                    errors++
+                }
+            })
+            engine.beginOrUpdateSlotOpening(0, SlotPlaybackConfig(channelId = "film", isLive = false), url)
+            engine.reportVideoStall(0)
+            assertEquals(reported, errors)
+        }
     }
 
     @Test

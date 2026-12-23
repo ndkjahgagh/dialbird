@@ -55,7 +55,12 @@ class VideoFrameStallDetector(
         reported = false
     }
 
-    private companion object {
-        const val PROGRESS_GAP_MS = 3_000L
+    companion object {
+        private const val PROGRESS_GAP_MS = 3_000L
+        private const val CLOSING_AUDIO_MS = 60_000L
+
+        /** Closing music can outlast the picture, so a still picture this near the end of a file is not a fault. */
+        fun isNearEnd(positionMs: Long?, durationMs: Long?): Boolean =
+            positionMs != null && durationMs != null && durationMs > 0L && durationMs - positionMs <= CLOSING_AUDIO_MS
     }
 }

@@ -64,6 +64,14 @@ class VideoFrameStallDetectorTest {
     }
 
     @Test
+    fun onlyTheLastMinuteOfAKnownLengthIsNearTheEnd() {
+        assertTrue(VideoFrameStallDetector.isNearEnd(3_540_000L, 3_600_000L))
+        assertFalse(VideoFrameStallDetector.isNearEnd(3_539_999L, 3_600_000L))
+        assertFalse(VideoFrameStallDetector.isNearEnd(10_000L, 0L))
+        assertFalse(VideoFrameStallDetector.isNearEnd(null, 3_600_000L))
+    }
+
+    @Test
     fun clockRewindAndCounterReplacementStartNewObservation() {
         val detector = VideoFrameStallDetector()
         assertFalse(detector.sample(4_000, 100, true))

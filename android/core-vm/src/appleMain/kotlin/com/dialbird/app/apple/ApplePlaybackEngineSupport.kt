@@ -406,11 +406,14 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         snapshotListeners().forEach { it.onStreamEnded(slotId) }
     }
 
-    /** Tiles recover in the stall callback. The single player reopens the same address first, as for a lost live window. */
+    /**
+     * Tiles recover in the stall callback. The single player reopens the same address first, as for a lost live window.
+     * A slot error ends playback of a downloaded file, whose sound is still playing here.
+     */
     fun reportVideoStall(slotId: Int) {
         val slot = slotState(slotId) ?: return
         snapshotListeners().forEach { it.onVideoStall(slotId, slot.channelId) }
-        if (!slot.isMultiView) {
+        if (!slot.isMultiView && !slot.currentStreamUrl.startsWith("file:")) {
             emitSlotError(slotId, PlaybackErrorCode.UNAVAILABLE, null, null, null, isBehindLiveWindow = true)
         }
     }

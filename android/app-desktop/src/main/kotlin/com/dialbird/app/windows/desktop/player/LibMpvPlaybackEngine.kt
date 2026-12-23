@@ -24,6 +24,7 @@ import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TrackType
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.VideoDecoderMode
+import com.dialbird.app.player.VideoFrameStallDetector
 import com.dialbird.app.player.ViewerTransport
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
@@ -982,6 +983,7 @@ class LibMpvPlaybackEngine(
             val channel = currentConfig.channelId
             val frame = when {
                 !observingOutput(gen, epoch) -> null
+                !currentConfig.isLive && VideoFrameStallDetector.isNearEnd(cachedPositionMs, cachedDurationMs) -> null
                 initializedInWidMode -> MpvRenderSample.freshToken(withLiveMpvResult(mpv) { LibMpvNative.getStringProp(it, "vo-passes") })
                 else -> lastDrawnFrame.takeIf { it >= 0L }
             }
