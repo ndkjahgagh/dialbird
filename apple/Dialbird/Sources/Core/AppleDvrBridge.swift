@@ -154,7 +154,8 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
             adMarkersJson: item.adMarkersJson ?? localItem?.adMarkersJson,
             failoverCount: Int32(clamping: item.failoverCount ?? Int(localItem?.failoverCount ?? 0)),
             originDevice: localItem?.originDevice ?? originDevice,
-            smbTargetId: localItem?.smbTargetId
+            smbTargetId: localItem?.smbTargetId,
+            contentRating: localItem?.contentRating ?? item.contentRating ?? ""
         )
     }
 

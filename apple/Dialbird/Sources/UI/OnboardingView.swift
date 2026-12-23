@@ -3,8 +3,14 @@ import AVFoundation
 import AVKit
 import DialbirdCore
 
-private extension DiscoveredCloneTv {
+extension DiscoveredCloneTv {
     var endpointKey: String { "\(hostIp):\(port)" }
+
+    /// A certificate check outlives a change of selection. Its fingerprint or error belongs only to the TV it was
+    /// started for, so discard the result when another TV, or none, is selected by then.
+    func isStillSelected(_ selected: DiscoveredCloneTv?) -> Bool {
+        selected?.endpointKey == endpointKey
+    }
 }
 
 enum AppleOnboardingStepKind: Equatable, Hashable {
@@ -568,6 +574,7 @@ struct OnboardingView: View {
                         )
                     }
                     .buttonStyle(.dialbirdPillFocus)
+                    .disabled(isWorking)
                 }
 
                 if let tv = selectedCloneTv {
@@ -781,6 +788,10 @@ struct OnboardingView: View {
             do {
                 guard let probed = probedCloneFingerprint, !probed.isEmpty else {
                     let probedHex = try await model.store.probeLanCloneFingerprint(host: tv.hostIp, port: tv.port)
+                    guard tv.isStillSelected(selectedCloneTv) else {
+                        isWorking = false
+                        return
+                    }
                     probedCloneFingerprint = probedHex
                     cloneSasCode = ""
                     cloneStatus = model.loc("onboarding_clone_confirm_fp")
@@ -807,7 +818,9 @@ struct OnboardingView: View {
                 )
                 cloneStatus = msg
             } catch {
-                cloneStatus = error.localizedDescription
+                if tv.isStillSelected(selectedCloneTv) {
+                    cloneStatus = error.localizedDescription
+                }
             }
             isWorking = false
         }

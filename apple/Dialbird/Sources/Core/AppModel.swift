@@ -72,6 +72,7 @@ final class AppModel {
     private let networkMonitorQueue = DispatchQueue(label: "com.dialbird.net.monitor")
     private var lastNetworkPathSignature: String?
     @ObservationIgnored nonisolated(unsafe) private var pendingNetworkChangeWork: DispatchWorkItem?
+    private let dnsPathObserverToken: UUID
 
     var isMpvActiveOnPrimarySlot: Bool {
         playbackEngine.isMpvBackendActive(slotId: 0)
@@ -129,7 +130,8 @@ final class AppModel {
             adMarkersJson: nil,
             failoverCount: 0,
             originDevice: nil,
-            smbTargetId: nil
+            smbTargetId: nil,
+            contentRating: item.contentRating ?? ""
         )
     }
 
@@ -150,6 +152,7 @@ final class AppModel {
     init() {
         AppleCryptoBridge.shared.register()
         ApplePinnedHttpBridge.shared.register(provider: ApplePinnedHttpProvider.shared)
+        self.dnsPathObserverToken = Self.flushDnsOnNetworkPathChange()
         AppleSmbClient.shared.register()
 
         let keychainStore = AppleKeychainStore()
@@ -336,7 +339,17 @@ final class AppModel {
         networkPathMonitor.start(queue: networkMonitorQueue)
     }
 
+    /// Flushes the shared Kotlin client at once, and also when only the gateway changes, as when moving between two
+    /// Wi-Fi networks. The store's own network hook is debounced and does not tell those apart.
+    /// Nonisolated because the observer runs on the path monitor's queue.
+    nonisolated private static func flushDnsOnNetworkPathChange() -> UUID {
+        AppleNetworkPathObserver.shared.addObserver {
+            IptvHttpClient.Companion.shared.clearDnsCaches()
+        }
+    }
+
     deinit {
+        AppleNetworkPathObserver.shared.removeObserver(dnsPathObserverToken)
         networkPathMonitor.cancel()
         pendingNetworkChangeWork?.cancel()
         DispatchQueue.main.async {
@@ -380,6 +393,7 @@ final class AppModel {
         case .active:
             isAppBackgrounded = false
             container.onForeground()
+            vodDownloadManager.handleSceneActive()
             refreshCompanionStatus()
         case .background:
             isAppBackgrounded = true
@@ -470,7 +484,8 @@ final class AppModel {
                         adMarkersJson: r.adMarkersJson,
                         failoverCount: Int32(r.failoverCount ?? 0),
                         originDevice: nil,
-                        smbTargetId: nil
+                        smbTargetId: nil,
+                        contentRating: r.contentRating ?? ""
                     )
                 }
                 try? await self.container.reconcileCompanionRecordings(items: mapped)

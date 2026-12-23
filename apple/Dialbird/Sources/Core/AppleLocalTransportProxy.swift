@@ -1821,8 +1821,38 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
         _ node: DashXmlNode,
         parentBaseUrl: URL,
         rewriteUri: (URL) -> URL?,
-        rewriteTemplateBase: ((URL, String) -> String?)?
+        rewriteTemplateBase: ((URL, String) -> String?)?,
+        inheritedTemplateUrls: [String: String] = [:]
     ) {
+        // Capture unmodified template URLs before walking siblings. Resolving them on the AdaptationSet alone
+        // would discard each Representation's BaseURL.
+        let template = node.children.first { localXmlName($0.name).lowercased() == "segmenttemplate" }
+        var templateUrls = inheritedTemplateUrls
+        for (name, value) in template?.attributes ?? [] where dashUrlAttrNames.contains(name.lowercased()) {
+            templateUrls[name] = value
+        }
+        let hasOtherSegmentInfo = node.children.contains {
+            ["segmentlist", "segmentbase"].contains(localXmlName($0.name).lowercased())
+        }
+        if localXmlName(node.name).lowercased() == "representation",
+           !inheritedTemplateUrls.isEmpty,
+           !hasOtherSegmentInfo {
+            let local: DashXmlNode
+            if let template {
+                local = template
+            } else {
+                let prefix = node.name.dropLast(localXmlName(node.name).count)
+                local = DashXmlNode(name: "\(prefix)SegmentTemplate", attributes: [])
+                node.children.append(local)
+            }
+            // DASH itself inherits timing and SegmentTimeline. Copy URL attributes only, so a large shared
+            // timeline is never cloned per rendition.
+            let ownNames = Set(local.attributes.map { $0.0 })
+            for (name, value) in inheritedTemplateUrls.sorted(by: { $0.key < $1.key }) where !ownNames.contains(name) {
+                local.attributes.append((name, value))
+            }
+        }
+
         var effectiveBaseUrl = parentBaseUrl
         var adoptedBase = false
         var keptChildren: [DashXmlNode] = []
@@ -1900,7 +1930,8 @@ final class AppleOriginBoundAuthProxy: @unchecked Sendable {
                     child,
                     parentBaseUrl: effectiveBaseUrl,
                     rewriteUri: rewriteUri,
-                    rewriteTemplateBase: rewriteTemplateBase
+                    rewriteTemplateBase: rewriteTemplateBase,
+                    inheritedTemplateUrls: templateUrls
                 )
             }
         }

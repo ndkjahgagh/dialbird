@@ -417,7 +417,8 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
             adMarkersJson: nil,
             failoverCount: 0,
             originDevice: "iPhone",
-            smbTargetId: nil
+            smbTargetId: nil,
+            contentRating: "TV-14"
         )
         let trim = ScheduledWindowTrim(
             recordingId: "rec-prev",
@@ -446,6 +447,7 @@ final class AppleCryptoAndKeychainTests: XCTestCase {
         XCTAssertEqual(decoded.trims, trims)
         XCTAssertEqual(decoded.groupKey, "grp1")
         XCTAssertEqual(decoded.feedKey, "feed1")
+        XCTAssertEqual(decoded.contentRating, "TV-14")
 
         // Untrimmed start boundary preserves existing pre-padding minutes.
         let window = try XCTUnwrap(

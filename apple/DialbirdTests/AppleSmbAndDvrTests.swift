@@ -847,7 +847,8 @@ final class AppleSmbAndDvrTests: XCTestCase {
             adMarkersJson: nil,
             failoverCount: 0,
             originDevice: "Windows Companion",
-            smbTargetId: nil
+            smbTargetId: nil,
+            contentRating: ""
         )
         XCTAssertTrue(bridge.isChasePlayReady(item: activeCompanionRec))
         // Use explicit part metadata so this test never probes the dummy LAN server.
@@ -909,7 +910,8 @@ final class AppleSmbAndDvrTests: XCTestCase {
                 adMarkersJson: nil,
                 failoverCount: 0,
                 originDevice: originDevice,
-                smbTargetId: nil
+                smbTargetId: nil,
+                contentRating: ""
             )
         }
 

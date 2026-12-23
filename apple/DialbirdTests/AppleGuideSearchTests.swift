@@ -90,6 +90,37 @@ final class AppleGuideSearchTests: XCTestCase {
         XCTAssertEqual(resolved?.streamRef, "current")
     }
 
+    @MainActor
+    func testIndexedInspectionMatchesAFullScanWithoutReadingTheList() {
+        func row(_ id: String, source: String = "source", ref: String) -> ChannelEntity {
+            channel(channelId: id, sourceId: source, streamRef: ref)
+        }
+        func inspect(_ target: ChannelEntity, in rows: [ChannelEntity], index: [String: Int]?) -> String? {
+            LiveGuideView.resolveInspectedChannel(
+                inspectedChannel: target, inspectedProgram: nil, displayed: rows,
+                eligiblePrograms: [], query: "", index: index
+            )?.streamRef
+        }
+        let rows = [
+            row("a", ref: "0"), row("b", ref: "1"), row("b", ref: "2"),
+            row("b", source: "other", ref: "3"), row("c", ref: "4"),
+        ]
+        let index = LiveGuideView.channelIndex(rows)
+        XCTAssertEqual(index, ["a": 0, "b": 1, "c": 4])
+
+        let targets = rows + [row("missing", ref: "x"), row("c", source: "other", ref: "x")]
+        for target in targets {
+            XCTAssertEqual(inspect(target, in: rows, index: index), inspect(target, in: rows, index: nil))
+        }
+        XCTAssertEqual(inspect(row("b", source: "other", ref: "x"), in: rows, index: index), "3")
+
+        // Only a scan could find this row, so a nil result shows the index answered on its own.
+        XCTAssertNil(inspect(rows[4], in: rows, index: ["a": 0]))
+        // A position from another list must not select the wrong channel.
+        XCTAssertEqual(inspect(rows[4], in: rows, index: ["c": 0]), "4")
+        XCTAssertEqual(inspect(rows[4], in: rows, index: ["c": 99]), "4")
+    }
+
     private func searchKey(
         query: String = "news", queryRevision: UInt64 = 1, profileId: String = "primary", epgRevision: Int64 = 1,
         favoriteIds: Set<String> = ["channel"],
@@ -111,9 +142,11 @@ final class AppleGuideSearchTests: XCTestCase {
         )
     }
 
-    private func channel(sourceId: String = "source", streamRef: String, title: String = "News") -> ChannelEntity {
+    private func channel(
+        channelId: String = "channel", sourceId: String = "source", streamRef: String, title: String = "News"
+    ) -> ChannelEntity {
         ChannelEntity(
-            channelId: "channel", sourceId: sourceId, streamRef: streamRef, tvgId: "news", tvgIdLower: "news",
+            channelId: channelId, sourceId: sourceId, streamRef: streamRef, tvgId: "news", tvgIdLower: "news",
             tvgName: "News", title: title, rawGroup: "General", bucket: "General", visibility: "visible",
             channelNumber: nil, logoUrl: "", callSign: "", network: "", canonicalKey: "", secondaryNetworkKey: "",
             fpsTier: 1, heightPx: 720, hasCatchup: false, catchupType: "", catchupDays: 0, catchupSource: "",

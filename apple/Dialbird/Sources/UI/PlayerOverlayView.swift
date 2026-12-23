@@ -12,6 +12,46 @@ enum PlayerUserAgentRecovery {
     }
 }
 
+/// Focus keys the player assigns itself when a prompt appears while the controls are hidden.
+enum PlayerPromptFocus {
+    static let surface = "surface"
+    static let retry = "recovery_retry"
+    static let skip = "skip_segment"
+    static let upNext = "up_next_play"
+
+    /// Returns nil when focus must stay where the viewer put it.
+    static func target(
+        showControls: Bool,
+        hasOpenPanel: Bool,
+        showsRecovery: Bool,
+        showsUpNext: Bool,
+        showsSkip: Bool
+    ) -> String? {
+        if hasOpenPanel { return nil }
+        if showsRecovery { return retry }
+        if showControls { return nil }
+        if showsUpNext { return upNext }
+        return showsSkip ? skip : surface
+    }
+}
+
+enum PlayerControlsAutoHide {
+    /// Playback values that must restart the hide timer when they change.
+    static func triggers(isPaused: Bool, errorMessage: String?) -> [Bool] {
+        [isPaused, errorMessage != nil]
+    }
+
+    static func isAllowed(
+        showControls: Bool,
+        isPaused: Bool,
+        errorMessage: String?,
+        isScrubbing: Bool,
+        hasOpenPanel: Bool
+    ) -> Bool {
+        showControls && !isPaused && errorMessage == nil && !isScrubbing && !hasOpenPanel
+    }
+}
+
 struct PlayerOverlayView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
@@ -60,6 +100,7 @@ struct PlayerOverlayView: View {
     @FocusState private var tvTimelineFocused: Bool
     @FocusState private var tvChromeFocus: String?
     @State private var tvScrubCommitTask: Task<Void, Never>?
+    @State private var tvPromptFocusTask: Task<Void, Never>?
     #endif
     @State private var liveBehindMs: Int64 = 0
 
@@ -91,7 +132,8 @@ struct PlayerOverlayView: View {
 
             #if os(tvOS)
             // Keep a focusable trigger when chrome is dismissed so tvOS users can always summon controls.
-            if !showControls && !showSideGuide && sp.errorMessage == nil {
+            // The recovery panel must hold the only focusable views, so it replaces this trigger.
+            if !showControls && !showSideGuide && sp.errorMessage == nil && !sp.stallDetected {
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         showControls = true
@@ -103,6 +145,7 @@ struct PlayerOverlayView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .buttonStyle(.plain)
+                .focused($tvChromeFocus, equals: PlayerPromptFocus.surface)
                 .onMoveCommand { _ in
                     withAnimation(.easeInOut(duration: 0.2)) {
                         showControls = true
@@ -244,7 +287,7 @@ struct PlayerOverlayView: View {
             if showSideGuide {
                 HStack {
                     Spacer()
-                    sideMiniGuide(state: st)
+                    PlayerSideGuide(isPresented: $showSideGuide)
                         .environment(\.dialbirdTheme, dark)
                         .environment(\.colorScheme, .dark)
                 }
@@ -295,12 +338,7 @@ struct PlayerOverlayView: View {
                 .padding(20)
             }
 
-            if (sp.isJellyfinPlayback || sp.isPlexPlayback || (sp.isIptvVodPlayback && st.introDbEnabled)),
-               st.jellyfinSkipMode != .off,
-               let prompt = skipPrompt,
-               let skipSeg = sp.activeMediaSegments.first(where: { seg in
-                   seg.id == prompt.segment && seg.startMs == prompt.startMs && seg.endMs == prompt.endMs
-               }) {
+            if let prompt = skipPrompt, let skipSeg = promptedSkipSegment(sp, state: st) {
                 let skipTitle: String = {
                     switch skipSeg.type {
                     case .outro: return model.loc("player_skip_credits")
@@ -342,7 +380,9 @@ struct PlayerOverlayView: View {
                         .environment(\.dialbirdTheme, dark)
                         .environment(\.colorScheme, .dark)
                         #if os(tvOS)
-                        .focused($tvChromeFocus, equals: "skip_segment")
+                        .focused($tvChromeFocus, equals: PlayerPromptFocus.skip)
+                        // This pill takes focus from the surface trigger, so it must summon the controls too.
+                        .onMoveCommand(perform: summonControlsOnMove)
                         #endif
                     }
                     .padding(.horizontal, 24)
@@ -350,7 +390,7 @@ struct PlayerOverlayView: View {
                 }
             }
 
-            if sp.upNextCountdownSec > 0 && !sp.nextEpisodeTitle.isEmpty {
+            if showsUpNext(sp) {
                 VStack {
                     Spacer()
                     HStack(spacing: 12) {
@@ -369,7 +409,7 @@ struct PlayerOverlayView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(dark.accent)
                         #if os(tvOS)
-                        .focused($tvChromeFocus, equals: "up_next_play")
+                        .focused($tvChromeFocus, equals: PlayerPromptFocus.upNext)
                         #endif
                         Button(model.loc("common_cancel")) {
                             model.store.cancelUpNextCountdown()
@@ -449,7 +489,7 @@ struct PlayerOverlayView: View {
                 osdAutoHideTask = nil
             }
         }
-        .onChange(of: sp.isPaused) { _, _ in
+        .onChange(of: PlayerControlsAutoHide.triggers(isPaused: sp.isPaused, errorMessage: sp.errorMessage)) { _, _ in
             scheduleOsdAutoHide(for: model.uiState.singlePlayer)
         }
         .onChange(of: isScrubbing) { _, _ in
@@ -488,6 +528,9 @@ struct PlayerOverlayView: View {
             TrickplaySpriteCache.shared.clear()
         }
         #if os(tvOS)
+        .onChange(of: promptFocusTarget(sp, state: st)) { _, target in
+            movePromptFocus(to: target)
+        }
         .onPlayPauseCommand {
             model.store.togglePauseSinglePlayer()
             scheduleOsdAutoHide(for: model.uiState.singlePlayer)
@@ -1035,64 +1078,6 @@ struct PlayerOverlayView: View {
     }
 
     @ViewBuilder
-    private func sideMiniGuide(state st: MainUiState) -> some View {
-        let nowSec = Int64(Date().timeIntervalSince1970)
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(model.loc("nav_tv_guide"))
-                    .font(DialbirdTheme.font(16, weight: .bold))
-                    .foregroundStyle(theme.overlayText)
-                Spacer()
-                Button(model.loc("common_close")) {
-                    withAnimation { showSideGuide = false }
-                }
-                .buttonStyle(.bordered)
-            }
-            ScrollView {
-                // M206: Hoist st.epgByChannelId bridge once per side-guide body instead of per channel row.
-                let epgByChannel = st.epgByChannelId
-                LazyVStack(spacing: 8) {
-                    ForEach(st.visibleChannels, id: \.channelId) { ch in
-                        let cur = epgByChannel[ch.channelId]?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
-                        let isCur = ch.channelId == st.singlePlayer.activeChannelId
-                        Button {
-                            model.store.openChannelInSinglePlayer(
-                                channel: ch,
-                                feedOptions: [],
-                                activeFeedIdx: 0,
-                                gameId: nil,
-                                originTeamKey: nil,
-                                guideProgramStartSec: cur.map { KotlinLong(value: $0.startEpochSec) }
-                            )
-                        } label: {
-                            HStack(spacing: 10) {
-                                ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 32)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(model.store.resolveDisplayChannelTitle(channel: ch, state: st))
-                                        .font(DialbirdTheme.font(13, weight: .semibold))
-                                        .foregroundStyle(theme.overlayText)
-                                        .lineLimit(1)
-                                    Text(cur?.title ?? ch.bucket)
-                                        .font(DialbirdTheme.font(11))
-                                        .foregroundStyle(theme.overlayTextMuted)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                            }
-                            .padding(8)
-                            .background(RoundedRectangle(cornerRadius: 10).fill(isCur ? theme.overlayCardFocused : theme.overlayPillIdle))
-                        }
-                        .buttonStyle(.dialbirdFocus(cornerRadius: 10, focusedScale: 1.02))
-                    }
-                }
-            }
-        }
-        .padding(16)
-        .frame(width: 320)
-        .background(theme.overlayCard)
-    }
-
-    @ViewBuilder
     private func errorRecoveryOverlay(_ sp: ActivePlaybackState, state st: MainUiState, message: String) -> some View {
         let httpCode = sp.lastFailureHttpCode?.int32Value
         let category = PlaybackRecoveryPolicy.shared.classifyFailure(
@@ -1138,6 +1123,9 @@ struct PlayerOverlayView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(dark.accent)
+                    #if os(tvOS)
+                    .focused($tvChromeFocus, equals: PlayerPromptFocus.retry)
+                    #endif
 
                     if model.store.canOfferSoftwareDecodingForCurrentError() {
                         Button(model.loc("player_decoder_software")) {
@@ -2131,41 +2119,75 @@ struct PlayerOverlayView: View {
     }
     #endif
 
+    private var hasOpenPanel: Bool {
+        showSideGuide || showTracksSheet || showUserAgentPicker || showManualCatchupSheet ||
+            showVariantsSheet || showEpisodesSheet || showChaptersSheet || showSubSyncBar
+    }
+
+    private func canAutoHideControls(for sp: ActivePlaybackState) -> Bool {
+        PlayerControlsAutoHide.isAllowed(
+            showControls: showControls,
+            isPaused: sp.isPaused,
+            errorMessage: sp.errorMessage,
+            isScrubbing: isScrubbing,
+            hasOpenPanel: hasOpenPanel
+        )
+    }
+
+    private func promptedSkipSegment(_ sp: ActivePlaybackState, state st: MainUiState) -> JellyfinMediaSegment? {
+        guard sp.isJellyfinPlayback || sp.isPlexPlayback || (sp.isIptvVodPlayback && st.introDbEnabled),
+              st.jellyfinSkipMode != .off,
+              let prompt = skipPrompt else { return nil }
+        return sp.activeMediaSegments.first(where: { seg in
+            seg.id == prompt.segment && seg.startMs == prompt.startMs && seg.endMs == prompt.endMs
+        })
+    }
+
+    private func showsUpNext(_ sp: ActivePlaybackState) -> Bool {
+        sp.upNextCountdownSec > 0 && !sp.nextEpisodeTitle.isEmpty
+    }
+
+    #if os(tvOS)
+    private func promptFocusTarget(_ sp: ActivePlaybackState, state st: MainUiState) -> String? {
+        PlayerPromptFocus.target(
+            showControls: showControls,
+            hasOpenPanel: hasOpenPanel,
+            showsRecovery: sp.errorMessage != nil || sp.stallDetected,
+            showsUpNext: showsUpNext(sp),
+            showsSkip: promptedSkipSegment(sp, state: st) != nil
+        )
+    }
+
+    private var summonControlsOnMove: ((MoveCommandDirection) -> Void)? {
+        guard !showControls else { return nil }
+        return { _ in
+            withAnimation(.easeInOut(duration: 0.2)) {
+                showControls = true
+            }
+        }
+    }
+
+    private func movePromptFocus(to target: String?) {
+        tvPromptFocusTask?.cancel()
+        tvPromptFocusTask = nil
+        guard let target else { return }
+        // A focus request made before the new button is on screen is ignored.
+        tvPromptFocusTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            guard !Task.isCancelled else { return }
+            tvChromeFocus = target
+        }
+    }
+    #endif
+
     private func scheduleOsdAutoHide(for sp: ActivePlaybackState) {
         osdAutoHideTask?.cancel()
         osdAutoHideTask = nil
-        guard showControls,
-              !sp.isPaused,
-              sp.errorMessage == nil,
-              !isScrubbing,
-              !showSideGuide,
-              !showTracksSheet,
-              !showUserAgentPicker,
-              !showManualCatchupSheet,
-              !showVariantsSheet,
-              !showEpisodesSheet,
-              !showChaptersSheet,
-              !showSubSyncBar else {
-            return
-        }
+        guard canAutoHideControls(for: sp) else { return }
         osdAutoHideTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard !Task.isCancelled else { return }
-            let curSp = model.uiState.singlePlayer
-            guard showControls,
-                  !curSp.isPaused,
-                  curSp.errorMessage == nil,
-                  !isScrubbing,
-                  !showSideGuide,
-                  !showTracksSheet,
-                  !showUserAgentPicker,
-                  !showManualCatchupSheet,
-                  !showVariantsSheet,
-                  !showEpisodesSheet,
-                  !showChaptersSheet,
-                  !showSubSyncBar else {
-                return
-            }
+            guard canAutoHideControls(for: model.uiState.singlePlayer) else { return }
             withAnimation(.easeOut(duration: 0.25)) {
                 showControls = false
             }
@@ -2308,6 +2330,88 @@ struct PlayerOverlayView: View {
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
         }
+    }
+}
+
+/// Its own view, so the player's position updates do not rebuild the channel list. It reads the
+/// state itself because passing channels or guide data in would bridge them on every update.
+struct PlayerSideGuide: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+    @Binding var isPresented: Bool
+
+    static func currentProgram(_ programs: [EpgProgramEntity]?, nowSec: Int64) -> EpgProgramEntity? {
+        programs?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+    }
+
+    var body: some View {
+        let st = model.uiState
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(model.loc("nav_tv_guide"))
+                    .font(DialbirdTheme.font(16, weight: .bold))
+                    .foregroundStyle(theme.overlayText)
+                Spacer()
+                Button(model.loc("common_close")) {
+                    withAnimation { isPresented = false }
+                }
+                .buttonStyle(.bordered)
+            }
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                channelList(st, nowSec: Int64(context.date.timeIntervalSince1970))
+            }
+        }
+        .padding(16)
+        .frame(width: 320)
+        .background(theme.overlayCard)
+    }
+
+    private func channelList(_ st: MainUiState, nowSec: Int64) -> some View {
+        ScrollView {
+            LazyVStack(spacing: 8) {
+                ForEach(st.visibleChannels, id: \.channelId) { ch in
+                    channelRow(ch, state: st, nowSec: nowSec)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func channelRow(_ ch: ChannelEntity, state st: MainUiState, nowSec: Int64) -> some View {
+        // Bridges only this row's programmes, never the whole guide map.
+        let cur = Self.currentProgram(
+            AppleModelBuilders.shared.programsForChannels(state: st, ids: [ch.channelId])[ch.channelId],
+            nowSec: nowSec
+        )
+        let isCur = ch.channelId == st.singlePlayer.activeChannelId
+        Button {
+            model.store.openChannelInSinglePlayer(
+                channel: ch,
+                feedOptions: [],
+                activeFeedIdx: 0,
+                gameId: nil,
+                originTeamKey: nil,
+                guideProgramStartSec: cur.map { KotlinLong(value: $0.startEpochSec) }
+            )
+        } label: {
+            HStack(spacing: 10) {
+                ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.store.resolveDisplayChannelTitle(channel: ch, state: st))
+                        .font(DialbirdTheme.font(13, weight: .semibold))
+                        .foregroundStyle(theme.overlayText)
+                        .lineLimit(1)
+                    Text(cur?.title ?? ch.bucket)
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.overlayTextMuted)
+                        .lineLimit(1)
+                }
+                Spacer()
+            }
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 10).fill(isCur ? theme.overlayCardFocused : theme.overlayPillIdle))
+        }
+        .buttonStyle(.dialbirdFocus(cornerRadius: 10, focusedScale: 1.02))
     }
 }
 

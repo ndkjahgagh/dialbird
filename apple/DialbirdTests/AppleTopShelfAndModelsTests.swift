@@ -480,7 +480,8 @@ final class AppleTopShelfAndModelsTests: XCTestCase {
                 adMarkersJson: nil,
                 failoverCount: 0,
                 originDevice: originDevice,
-                smbTargetId: nil
+                smbTargetId: nil,
+                contentRating: ""
             )
         }
 

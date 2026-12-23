@@ -1,8 +1,66 @@
 import XCTest
+import UIKit
 import DialbirdCore
 @testable import Dialbird
 
 final class AppleUiStateTests: XCTestCase {
+
+    // MARK: - TV clone selection
+
+    func testCloneCheckResultAppliesOnlyWhileItsTvIsStillSelected() {
+        let first = DiscoveredCloneTv(hostIp: "192.168.1.20", port: 8443, fingerprintPrefix: "", deviceLabel: "TV")
+        let rescanned = DiscoveredCloneTv(hostIp: "192.168.1.20", port: 8443, fingerprintPrefix: "AB", deviceLabel: "Den")
+        let otherHost = DiscoveredCloneTv(hostIp: "192.168.1.21", port: 8443, fingerprintPrefix: "", deviceLabel: "TV")
+        let otherPort = DiscoveredCloneTv(hostIp: "192.168.1.20", port: 8444, fingerprintPrefix: "", deviceLabel: "TV")
+        XCTAssertTrue(first.isStillSelected(first))
+        XCTAssertTrue(first.isStillSelected(rescanned))
+        XCTAssertFalse(first.isStillSelected(otherHost))
+        XCTAssertFalse(first.isStillSelected(otherPort))
+        XCTAssertFalse(first.isStillSelected(nil))
+    }
+
+    // MARK: - Background downloads
+
+    #if !os(tvOS)
+    func testReturningToTheAppRearmsAnExpiredDownloadBackgroundTask() {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dialbird_bg_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manager = AppleVodDownloadManager(customDirectoryURL: directory)
+        var expirations: [() -> Void] = []
+        var ended: [Int] = []
+        manager.beginBackgroundTask = { onExpiration in
+            expirations.append(onExpiration)
+            return UIBackgroundTaskIdentifier(rawValue: expirations.count)
+        }
+        manager.endBackgroundTask = { ended.append($0.rawValue) }
+
+        manager.handleSceneActive()
+        XCTAssertEqual(expirations.count, 0, "no task without an active download")
+
+        reportActiveDownloads(1, to: manager)
+        manager.handleSceneActive()
+        XCTAssertEqual(expirations.count, 1, "a held task is not started twice")
+
+        expirations[0]()
+        XCTAssertEqual(ended, [1])
+        manager.handleSceneActive()
+        XCTAssertEqual(expirations.count, 2)
+
+        reportActiveDownloads(0, to: manager)
+        XCTAssertEqual(ended, [1, 2])
+        manager.handleSceneActive()
+        XCTAssertEqual(expirations.count, 2)
+    }
+
+    /// The manager applies the count on the main queue, so wait for that queue to drain.
+    private func reportActiveDownloads(_ count: Int32, to manager: AppleVodDownloadManager) {
+        manager.onDownloadActiveChanged(activeCount: count, activeTitle: nil)
+        let applied = expectation(description: "download count applied")
+        DispatchQueue.main.async { applied.fulfill() }
+        wait(for: [applied], timeout: 5)
+    }
+    #endif
 
     // MARK: - Saved recording player
 
@@ -99,7 +157,89 @@ final class AppleUiStateTests: XCTestCase {
         XCTAssertFalse(PlayerUserAgentRecovery.isOffered(hint: .notFound, httpCode: 404, isMutationRestricted: false))
     }
 
+    // MARK: - Player prompts and controls
+
+    func testPromptsTakeFocusOnlyWhileTheControlsAreHidden() {
+        func target(
+            controls: Bool = false, panel: Bool = false, recovery: Bool = false, upNext: Bool = false, skip: Bool = false
+        ) -> String? {
+            PlayerPromptFocus.target(
+                showControls: controls, hasOpenPanel: panel, showsRecovery: recovery, showsUpNext: upNext, showsSkip: skip
+            )
+        }
+        XCTAssertEqual(target(), PlayerPromptFocus.surface)
+        XCTAssertEqual(target(skip: true), PlayerPromptFocus.skip)
+        XCTAssertEqual(target(upNext: true), PlayerPromptFocus.upNext)
+        XCTAssertEqual(target(upNext: true, skip: true), PlayerPromptFocus.upNext)
+        XCTAssertEqual(target(recovery: true, upNext: true, skip: true), PlayerPromptFocus.retry)
+        XCTAssertEqual(target(controls: true, recovery: true), PlayerPromptFocus.retry)
+        XCTAssertNil(target(controls: true, upNext: true, skip: true))
+        XCTAssertNil(target(panel: true, recovery: true, upNext: true, skip: true))
+    }
+
+    func testControlsHideTimerRestartsWhenAnErrorClears() {
+        func triggers(_ error: String?, paused: Bool = false) -> [Bool] {
+            PlayerControlsAutoHide.triggers(isPaused: paused, errorMessage: error)
+        }
+        XCTAssertNotEqual(triggers("Stream unavailable"), triggers(nil))
+        XCTAssertNotEqual(triggers(nil, paused: true), triggers(nil))
+
+        func allowed(controls: Bool = true, paused: Bool = false, error: String? = nil, scrubbing: Bool = false, panel: Bool = false) -> Bool {
+            PlayerControlsAutoHide.isAllowed(
+                showControls: controls, isPaused: paused, errorMessage: error, isScrubbing: scrubbing, hasOpenPanel: panel
+            )
+        }
+        XCTAssertTrue(allowed())
+        XCTAssertFalse(allowed(error: "Stream unavailable"))
+        XCTAssertFalse(allowed(controls: false))
+        XCTAssertFalse(allowed(paused: true))
+        XCTAssertFalse(allowed(scrubbing: true))
+        XCTAssertFalse(allowed(panel: true))
+    }
+
+    @MainActor
+    func testSideGuideProgrammeRollsOverAtItsBoundary() {
+        let programs = [makeProgram("First", start: 100, end: 200), makeProgram("Second", start: 200, end: 300)]
+        XCTAssertNil(PlayerSideGuide.currentProgram(programs, nowSec: 99))
+        XCTAssertEqual(PlayerSideGuide.currentProgram(programs, nowSec: 199)?.title, "First")
+        XCTAssertEqual(PlayerSideGuide.currentProgram(programs, nowSec: 200)?.title, "Second")
+        XCTAssertNil(PlayerSideGuide.currentProgram(programs, nowSec: 300))
+        XCTAssertNil(PlayerSideGuide.currentProgram(nil, nowSec: 100))
+    }
+
+    #if !os(tvOS)
+    // MARK: - Reminder notifications
+
+    func testForegroundReminderIsHiddenWhenItsChannelIsNotAllowed() {
+        func presents(
+            id: String? = "r1", channelId: String = "news", blocked: Bool = false, banner: String? = nil
+        ) -> Bool {
+            AppleReminderBridge.shouldPresent(
+                reminderId: id, channelId: channelId, isPresentationBlocked: blocked, activeBannerId: banner,
+                allowsChannel: { $0 == "news" }
+            )
+        }
+        XCTAssertTrue(presents())
+        XCTAssertTrue(presents(banner: "r2"))
+        XCTAssertFalse(presents(channelId: "adult"))
+        XCTAssertFalse(presents(channelId: ""))
+        XCTAssertFalse(presents(id: nil))
+        XCTAssertFalse(presents(blocked: true))
+        XCTAssertFalse(presents(banner: "r1"))
+    }
+    #endif
+
     // MARK: - Fixtures
+
+    private func makeProgram(_ title: String, start: Int64, end: Int64) -> EpgProgramEntity {
+        EpgProgramEntity(
+            id: start, sourceId: "source", tvgIdLower: "news", startEpochSec: start,
+            endEpochSec: end, title: title, subtitle: "", description: "", category: "",
+            isLive: false, isNew: false, iconUrl: "", normBlob: "", isSpecificMatchup: false,
+            feedKey: 0, catchupId: "",
+            contentRating: "", isPreviouslyShown: false, isPremiere: false, originalAirDate: ""
+        )
+    }
 
     private func phase(
         _ status: SlotPlaybackStatus?,

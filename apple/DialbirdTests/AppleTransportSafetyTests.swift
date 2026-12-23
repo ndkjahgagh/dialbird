@@ -576,6 +576,42 @@ final class AppleTransportSafetyTests: XCTestCase {
         XCTAssertNil(AppleOriginBoundAuthProxy.rewriteDashManifest(xxeMpd, manifestUrl: mpdUrl) { $0 })
     }
 
+    func testDashTemplateInheritedByRepresentationsResolvesAgainstEachRepresentationBaseUrl() throws {
+        let mpdUrl = try XCTUnwrap(URL(string: "https://cdn.example/dash/stream.mpd"))
+        let mpd = """
+        <MPD type="static">
+          <Period>
+            <AdaptationSet>
+              <SegmentTemplate initialization="init.mp4" media="$Number$.m4s" timescale="1000" />
+              <Representation id="v1"><BaseURL>video/720/</BaseURL></Representation>
+              <Representation id="v2">
+                <BaseURL>video/1080/</BaseURL>
+                <SegmentTemplate media="hd_$Number$.m4s" />
+              </Representation>
+              <Representation id="v3">
+                <BaseURL>video/single.mp4</BaseURL>
+                <SegmentBase indexRange="0-100" />
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """
+        let rewritten = try XCTUnwrap(
+            AppleOriginBoundAuthProxy.rewriteDashManifest(mpd, manifestUrl: mpdUrl) { target in
+                URL(string: "http://127.0.0.1/relay" + target.path)
+            }
+        )
+        let representations = rewritten.components(separatedBy: "<Representation ").dropFirst().map { $0 }
+        XCTAssertEqual(representations.count, 3)
+        XCTAssertTrue(representations[0].contains("initialization=\"http://127.0.0.1/relay/dash/video/720/init.mp4\""))
+        XCTAssertTrue(representations[0].contains("media=\"http://127.0.0.1/relay/dash/video/720/$Number$.m4s\""))
+        XCTAssertTrue(representations[1].contains("initialization=\"http://127.0.0.1/relay/dash/video/1080/init.mp4\""))
+        XCTAssertTrue(representations[1].contains("media=\"http://127.0.0.1/relay/dash/video/1080/hd_$Number$.m4s\""))
+        XCTAssertFalse(representations[1].contains("/dash/video/1080/$Number$.m4s"))
+        // A Representation that indexes a single file must not gain the shared template.
+        XCTAssertFalse(representations[2].contains("SegmentTemplate"))
+    }
+
     func testCompanionPinnedSessionDelegateRejectsHttpRedirectsAndRequiresFull64HexPin() throws {
         let fullPin = "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90"
         let delegate = CompanionPinnedSessionDelegate(expectedFingerprintHex: fullPin)

@@ -57,6 +57,8 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
     var failoverCount: Int? = nil
     var partCount: Int? = nil
     var adMarkersJson: String? = nil
+    /// Guide rating of the recorded window (nil from older companions).
+    var contentRating: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -80,6 +82,7 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
         case failoverCount
         case partCount
         case adMarkersJson
+        case contentRating
     }
 
     init(
@@ -103,7 +106,8 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
         detailCode: String? = nil,
         failoverCount: Int? = nil,
         partCount: Int? = nil,
-        adMarkersJson: String? = nil
+        adMarkersJson: String? = nil,
+        contentRating: String? = nil
     ) {
         self.id = id
         self.channelId = channelId
@@ -126,6 +130,7 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
         self.failoverCount = failoverCount
         self.partCount = partCount
         self.adMarkersJson = adMarkersJson
+        self.contentRating = contentRating
     }
 
     init(from decoder: Decoder) throws {
@@ -151,6 +156,7 @@ struct CompanionRecordingItem: Codable, Identifiable, Equatable, Sendable {
         failoverCount = try c.decodeIfPresent(Int.self, forKey: .failoverCount)
         partCount = try c.decodeIfPresent(Int.self, forKey: .partCount)
         adMarkersJson = try c.decodeIfPresent(String.self, forKey: .adMarkersJson)
+        contentRating = try c.decodeIfPresent(String.self, forKey: .contentRating)
     }
 }
 
@@ -194,6 +200,7 @@ struct CompanionSchedulePayload: Codable, Equatable, Sendable {
     var applyPadding: Bool = false
     var trims: [CompanionWindowTrimPayload] = []
     var originDevice: String
+    var contentRating: String = ""
 }
 
 /// Pinned-TLS + Bearer client for Dialbird's Windows Desktop LAN DVR Companion (`:dvr-agent`),
@@ -589,7 +596,8 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
             postPaddingMinutes: Int(item.postPaddingMinutes),
             applyPadding: applyPadding,
             trims: trims,
-            originDevice: originDevice
+            originDevice: originDevice,
+            contentRating: item.contentRating
         )
     }
 

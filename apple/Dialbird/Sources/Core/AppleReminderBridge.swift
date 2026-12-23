@@ -140,11 +140,27 @@ final class AppleReminderBridge: NSObject, AppleReminderDelegate, @unchecked Sen
 extension AppleReminderBridge: UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        let id = notification.request.content.userInfo["reminderId"] as? String
-        guard let id, let state = container?.uiState.value,
-              !state.isReminderPresentationBlocked,
-              state.activeReminderBanner?.reminder.reminderId != id else { return [] }
+        let info = notification.request.content.userInfo
+        guard let container, let state = self.container?.uiState.value,
+              Self.shouldPresent(
+                  reminderId: info["reminderId"] as? String,
+                  channelId: info["channelId"] as? String ?? "",
+                  isPresentationBlocked: state.isReminderPresentationBlocked,
+                  activeBannerId: state.activeReminderBanner?.reminder.reminderId,
+                  allowsChannel: { container.store.isReminderChannelAllowed(channelId: $0) }
+              ) else { return [] }
         return [.banner, .list, .sound]
+    }
+
+    static func shouldPresent(
+        reminderId: String?,
+        channelId: String,
+        isPresentationBlocked: Bool,
+        activeBannerId: String?,
+        allowsChannel: (String) -> Bool
+    ) -> Bool {
+        guard let reminderId, !isPresentationBlocked, activeBannerId != reminderId else { return false }
+        return allowsChannel(channelId)
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter,

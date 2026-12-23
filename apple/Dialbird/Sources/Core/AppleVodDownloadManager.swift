@@ -33,7 +33,12 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @uncheck
     private let pathMonitorQueue = DispatchQueue(label: "com.dialbird.vod.netmonitor")
     private var isUnmeteredWifiOrEthernet: Bool = false
     #if !os(tvOS)
+    // Both are confined to the main queue.
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var lastActiveCount = 0
+    var beginBackgroundTask: (@escaping @Sendable () -> Void) -> UIBackgroundTaskIdentifier
+        = AppleVodDownloadManager.beginSystemBackgroundTask
+    var endBackgroundTask: (UIBackgroundTaskIdentifier) -> Void = AppleVodDownloadManager.endSystemBackgroundTask
     #endif
 
     init(customDirectoryURL: URL? = nil) {
@@ -105,13 +110,23 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @uncheck
         let count = max(0, Int(activeCount))
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if count > 0 && self.backgroundTaskId == .invalid {
-                self.backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "DialbirdVodDownload") { [weak self] in
-                    self?.endBackgroundTaskIfNeeded()
-                }
-            } else if count == 0 {
+            self.lastActiveCount = count
+            if count == 0 {
                 self.endBackgroundTaskIfNeeded()
+            } else {
+                self.beginBackgroundTaskIfNeeded()
             }
+        }
+        #endif
+    }
+
+    /// Re-arms the background task after an earlier one expired. The download count does not change when the
+    /// app returns to the foreground, so `onDownloadActiveChanged` alone would leave the next exit uncovered.
+    /// Call on the main queue.
+    func handleSceneActive() {
+        #if !os(tvOS)
+        if lastActiveCount > 0 {
+            beginBackgroundTaskIfNeeded()
         }
         #endif
     }
@@ -311,11 +326,30 @@ final class AppleVodDownloadManager: NSObject, VodDownloadPlatformHost, @uncheck
     }
 
     #if !os(tvOS)
+    private static func beginSystemBackgroundTask(
+        onExpiration: @escaping @Sendable () -> Void
+    ) -> UIBackgroundTaskIdentifier {
+        UIApplication.shared.beginBackgroundTask(withName: "DialbirdVodDownload") {
+            onExpiration()
+        }
+    }
+
+    private static func endSystemBackgroundTask(_ taskId: UIBackgroundTaskIdentifier) {
+        UIApplication.shared.endBackgroundTask(taskId)
+    }
+
+    private func beginBackgroundTaskIfNeeded() {
+        guard backgroundTaskId == .invalid else { return }
+        backgroundTaskId = beginBackgroundTask { [weak self] in
+            self?.endBackgroundTaskIfNeeded()
+        }
+    }
+
     private func endBackgroundTaskIfNeeded() {
         let taskId = backgroundTaskId
         if taskId != .invalid {
             backgroundTaskId = .invalid
-            UIApplication.shared.endBackgroundTask(taskId)
+            endBackgroundTask(taskId)
         }
     }
     #endif

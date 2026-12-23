@@ -367,6 +367,7 @@ struct LiveGuideView: View {
     @State private var pendingGroupingReset = false
     @State private var gridWindowOffsetSteps = 0
     @State private var cachedChannels: [ChannelEntity] = []
+    @State private var cachedChannelIndex: [String: Int] = [:]
     @State private var channelListRevision: UInt64 = 0
     @State private var hasComputedChannels = false
     @State private var lastFilterKey: AppleGuideChannelListKey?
@@ -474,7 +475,7 @@ struct LiveGuideView: View {
                !showCompactInspector,
                !showChannelOptions,
                !showKeypadSheet,
-               let compactPreviewCh = st.guidePreviewChannelId.flatMap({ pid in displayed.first { $0.channelId == pid } }) ?? selectedChannel ?? displayed.first {
+               let compactPreviewCh = st.guidePreviewChannelId.flatMap({ pid in cachedChannel(pid) }) ?? selectedChannel ?? displayed.first {
                 compactChannelListPreviewBar(channel: compactPreviewCh, state: st)
             }
 
@@ -510,7 +511,7 @@ struct LiveGuideView: View {
             }
             let curSt = model.uiState
             guard let fid,
-                  let ch = displayed.first(where: { $0.channelId == fid }) else {
+                  let ch = cachedChannel(fid) else {
                 return
             }
             if previous != nil, let request = replayReturn(curSt), fid != request.target.channelId {
@@ -539,7 +540,7 @@ struct LiveGuideView: View {
                 manuallyStoppedPreviewId = nil
             }
             let curSt = model.uiState
-            guard let ch = displayed.first(where: { $0.channelId == pKey.channelId }) else { return }
+            guard let ch = cachedChannel(pKey.channelId) else { return }
             let progList = windowPrograms[pKey.channelId] ?? programs(curSt, pKey.channelId)
             if let prog = progList.first(where: { $0.startEpochSec == pKey.programStartEpochSec }) {
                 inspectedSearchKey = nil
@@ -558,7 +559,7 @@ struct LiveGuideView: View {
                   !dwellKey.castBusy,
                   targetId != manuallyStoppedPreviewId,
                   targetId != model.uiState.guidePreviewChannelId,
-                  let ch = displayed.first(where: { $0.channelId == targetId }) else {
+                  let ch = cachedChannel(targetId) else {
                 return
             }
             do {
@@ -589,7 +590,7 @@ struct LiveGuideView: View {
         }
         .task(id: st.guidePreviewChannelId.map { "\($0)|\(canShowPreview)|\(displayed.count)|\(filterKey.query)|\(st.activeSection.name)|\(st.tvGuideFavoritesOnly)|\(st.tvGuideReplaysOnly)|\(st.selectedBucket ?? "")" }) {
             if let prevId = model.uiState.guidePreviewChannelId,
-               (!canShowPreview || !displayed.contains(where: { $0.channelId == prevId })) {
+               (!canShowPreview || cachedChannel(prevId) == nil) {
                 model.store.stopGuidePreview()
             }
         }
@@ -679,7 +680,9 @@ struct LiveGuideView: View {
             let ftsIds = (query == st.directorySearchQuery) ? st.ftsSearchChannelIds : nil
             // P04: Propagate .task(id:) cancellation into the detached filter scan so superseded keystrokes stop immediately.
             let worker = Task.detached(priority: .userInitiated) {
-                UncheckedSendable(value: Self.computeFilteredChannels(snapshotBox.value, query: q, ftsIds: ftsIds))
+                () -> UncheckedSendable<(channels: [ChannelEntity], index: [String: Int])> in
+                let channels = Self.computeFilteredChannels(snapshotBox.value, query: q, ftsIds: ftsIds)
+                return UncheckedSendable(value: (channels: channels, index: Self.channelIndex(channels)))
             }
             let computedBox = await withTaskCancellationHandler {
                 await worker.value
@@ -687,7 +690,9 @@ struct LiveGuideView: View {
                 worker.cancel()
             }
             if !Task.isCancelled {
-                cachedChannels = computedBox.value
+                // Positions are only valid for this exact list, so both change together.
+                cachedChannels = computedBox.value.channels
+                cachedChannelIndex = computedBox.value.index
                 lastFilterKey = filterKey
                 // Filters can replace every channel without changing the row count.
                 channelListRevision &+= 1
@@ -2125,7 +2130,7 @@ struct LiveGuideView: View {
                   !isSearchFieldFocused, !curSt.singlePlayer.isSinglePlayerOpen,
                   lastFilterKey == Self.makeListKey(curSt, query: pendingQuery ?? curSt.directorySearchQuery),
                   let cid = lastChannelFocusRestoreId ?? inspectedChannel?.channelId,
-                  let channel = cachedChannels.first(where: { $0.channelId == cid }) else { return }
+                  let channel = cachedChannel(cid) else { return }
             let geometry = GuideTimelineGeometry()
             let start = geometry.windowStart(nowSec: Int64(Date().timeIntervalSince1970), offsetSteps: gridWindowOffsetSteps)
             if isInspectorSplit && curSt.tvGuideGridMode && curSt.activeSection == .tvGuide,
@@ -2539,7 +2544,8 @@ struct LiveGuideView: View {
         inspectedProgram: EpgProgramEntity?,
         displayed: [ChannelEntity],
         eligiblePrograms: [EpgSearchResult],
-        query: String
+        query: String,
+        index: [String: Int]? = nil
     ) -> ChannelEntity? {
         guard let inspectedChannel else { return nil }
         // M17: For an EPG programme selection whose station name doesn't match the query, resolve
@@ -2556,9 +2562,32 @@ struct LiveGuideView: View {
                 return nil
             }
         }
+        if let index {
+            guard let position = index[inspectedChannel.channelId] else { return nil }
+            if displayed.indices.contains(position) {
+                let candidate = displayed[position]
+                if candidate.channelId == inspectedChannel.channelId && candidate.sourceId == inspectedChannel.sourceId {
+                    return candidate
+                }
+            }
+        }
+        // The index keeps the first row for an ID; another source can own a later one.
         return displayed.first {
             $0.channelId == inspectedChannel.channelId && $0.sourceId == inspectedChannel.sourceId
         }
+    }
+
+    /// First row wins, like a scan from the top of the list.
+    nonisolated static func channelIndex(_ channels: [ChannelEntity]) -> [String: Int] {
+        Dictionary(
+            channels.enumerated().map { ($0.element.channelId, $0.offset) },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
+    private func cachedChannel(_ channelId: String) -> ChannelEntity? {
+        guard let position = cachedChannelIndex[channelId], cachedChannels.indices.contains(position) else { return nil }
+        return cachedChannels[position]
     }
 
     private func currentInspectedChannel(
@@ -2589,7 +2618,8 @@ struct LiveGuideView: View {
             inspectedProgram: inspectedProgram,
             displayed: displayed,
             eligiblePrograms: eligiblePrograms,
-            query: inspectedSearchKey == nil ? "" : query
+            query: inspectedSearchKey == nil ? "" : query,
+            index: cachedChannelIndex
         )
     }
 
