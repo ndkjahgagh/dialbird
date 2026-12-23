@@ -694,7 +694,19 @@ class CastSessionController(
             val curTarget = activeCastTarget
             val plexTarget = curTarget as? ActivePlaybackTarget.PlexItemTarget
             val span = plexTarget?.plan?.partSpan
-            if (plexTarget != null && span != null && span.endMs < span.totalMs) {
+            val castProg = castController.progress.value
+            val durationMs = castProg.durationMs.takeIf { it > 0L } ?: span?.durationMs ?: 0L
+            if (castProg.positionMs > 0L && durationMs > 0L &&
+                !UxPersonalizationAndDiagnosticsController.hasReachedWatchedThreshold(castProg.positionMs, durationMs, ui.value.watchedThresholdPercent)
+            ) {
+                teardownRemotePlayback(
+                    target = curTarget,
+                    overridePosMs = castProg.positionMs,
+                    overrideDurMs = castProg.durationMs,
+                    plexStopped = true,
+                    alwaysPersistAndRelease = true,
+                )
+            } else if (plexTarget != null && span != null && span.endMs < span.totalMs) {
                 // M55: Part 1..N-1 of a multi-part Plex movie ended — never mark the movie watched;
                 // persist intermediate progress and advance the cast to the next part.
                 host.persistCastNonLiveProgressWithPlexState(
@@ -709,7 +721,6 @@ class CastSessionController(
                     onPlexPartAdvanceFailed(plexTarget)
                 }
             } else {
-                val castProg = castController.progress.value
                 val endPosMs = castProg.durationMs.takeIf { it > 0L }
                     ?: castProg.positionMs.takeIf { it > 0L }
                 teardownRemotePlayback(

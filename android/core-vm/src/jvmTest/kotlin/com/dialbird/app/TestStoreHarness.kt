@@ -77,6 +77,8 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
     val seekCalls = CopyOnWriteArrayList<Pair<Int, Long>>()
     val audioGainCalls = CopyOnWriteArrayList<Pair<Int, Int>>()
 
+    val trackCalls = CopyOnWriteArrayList<Pair<TrackType, String?>>()
+
     val slotPositions = ConcurrentHashMap<Int, Long>()
     val slotDurations = ConcurrentHashMap<Int, Long>()
     @Volatile var supportsSoftwareDecoderFlag: Boolean = true
@@ -123,6 +125,15 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
             map + (slotId to cur.copy(status = status, isPlaying = isPlaying, isBuffering = status == SlotPlaybackStatus.BUFFERING))
         }
         listeners.forEach { it.onPlaybackStatusChanged(slotId, status) }
+    }
+
+    /** Reports [change] on slot 0 followed by its first picture. */
+    fun emitFirstFrame(change: (PlayerSlotState) -> PlayerSlotState = { it }) {
+        val shown = change(slots.value.getValue(0)).copy(
+            status = SlotPlaybackStatus.READY, isPlaying = true, isBuffering = false, firstFrameRendered = true,
+        )
+        _slots.update { it + (0 to shown) }
+        listeners.forEach { it.onFirstVideoFrame(0, shown.currentStreamUrl) }
     }
 
     fun seedSlotState(state: PlayerSlotState) {
@@ -200,7 +211,9 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
                 map + (slotId to cur.copy(audioGainPercent = percent))
             }
         }
-        override fun selectTrack(type: TrackType, trackId: String?) = Unit
+        override fun selectTrack(type: TrackType, trackId: String?) {
+            trackCalls.add(type to trackId)
+        }
         override fun setVideoDecoderOverride(mode: VideoDecoderMode?) = Unit
         override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot(
             videoWidth = 0,

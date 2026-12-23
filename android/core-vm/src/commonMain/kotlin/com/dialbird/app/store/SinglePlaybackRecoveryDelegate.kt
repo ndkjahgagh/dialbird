@@ -737,6 +737,20 @@ internal class SinglePlaybackRecoveryDelegate(
         }
     }
 
+    /** Listed length of [target] for streams whose container has none, or 0 when unknown. */
+    private fun catalogDurationMs(target: ActivePlaybackTarget?): Long = when (target) {
+        is ActivePlaybackTarget.JellyfinItemTarget -> target.item.durationMs
+        is ActivePlaybackTarget.IptvVodItem -> 1_000L * (
+            target.episode?.durationSec
+                ?: store.uiStateHolder.value.iptvVod.selectedDetail
+                    ?.takeIf { it.item.id == target.item.id && it.item.sourceId == target.item.sourceId }?.durationSec
+                ?: 0
+            )
+        is ActivePlaybackTarget.CatchupProgram -> target.manualDurationMinutes.takeIf { it > 0 }?.let { it * 60_000L }
+            ?: ((target.program.endEpochSec - target.program.startEpochSec).coerceAtLeast(0L) * 1_000L)
+        else -> 0L
+    }
+
     fun handleSlotStreamEnded(slotIndex: Int) {
         if (slotIndex == 0) playback.cancelSustainedPlay()
         val state = store.playbackEngine.slots.value[slotIndex]
@@ -879,25 +893,12 @@ internal class SinglePlaybackRecoveryDelegate(
                     complete = decision == PlexEndDecision.FINISH
                 } else {
                     val slotDuration = slot.durationMs()?.takeIf { it > 0L } ?: 0L
-                    // M34: For CatchupProgram with unknown container duration (e.g. .ts under libmpv),
-                    // compare against expected programme length so truncated streams are not marked completed.
-                    val catchupTarget = store.activeTarget as? ActivePlaybackTarget.CatchupProgram
-                    val expectedCatchupDurationMs = if (slotDuration <= 0L && catchupTarget != null) {
-                        val manualMins = catchupTarget.manualDurationMinutes
-                        if (manualMins > 0) {
-                            manualMins * 60_000L
-                        } else {
-                            ((catchupTarget.program.endEpochSec - catchupTarget.program.startEpochSec).coerceAtLeast(0L)) * 1_000L
-                        }
-                    } else 0L
-                    val interruptedMidStream = when {
-                        slotDuration > 0L -> endPosMs != null &&
-                            endPosMs < (slotDuration - 10_000L).coerceAtLeast(0L) &&
-                            (state?.isBuffering == true || slot.snapshotDiagnostics().rebufferCount > 0)
-                        expectedCatchupDurationMs > 0L -> endPosMs != null &&
-                            endPosMs < (expectedCatchupDurationMs * 9L) / 10L
-                        else -> false
-                    }
+                    val expectedMs = slotDuration.takeIf { it > 0L } ?: catalogDurationMs(store.activeTarget)
+                    val rebuffered = slotDuration > 0L &&
+                        (state?.isBuffering == true || slot.snapshotDiagnostics().rebufferCount > 0)
+                    val interruptedMidStream = endPosMs != null && expectedMs > 0L &&
+                        (!playback.hasReachedWatchedThreshold(endPosMs, expectedMs) ||
+                            (rebuffered && endPosMs < slotDuration - 10_000L))
                     complete = !interruptedMidStream
                     // M33: Record interrupted position for all non-live targets so Play resumes instead of restarting at 0:00.
                     if (!complete && endPosMs != null && endPosMs > 0L) {

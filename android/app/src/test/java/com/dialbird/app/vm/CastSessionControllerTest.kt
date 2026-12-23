@@ -600,7 +600,7 @@ class CastSessionControllerTest {
         e.cast.wireCastControllerIfNeeded()
         val target = replay()
         e.cast.activeCastTarget = target
-        e.device.progressFlow.value = CastPlaybackProgress(positionMs = 10L, durationMs = 100L)
+        e.device.progressFlow.value = CastPlaybackProgress(positionMs = 95L, durationMs = 100L)
         e.device.onMediaEnded!!.invoke()
         assertEquals(listOf("true:null:null:false"), e.host.progressCalls)
         assertEquals(listOf<Pair<ActivePlaybackTarget?, Long?>>(target to 100L), e.host.jellyfinStops)
@@ -613,6 +613,26 @@ class CastSessionControllerTest {
         e.device.onMediaCanceled!!.invoke(5L, 50L)
         assertEquals(listOf("false:5:50:false"), e.host.progressCalls)
         assertNull(e.cast.activeCastTarget)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun mediaEndedFarFromTheEndKeepsTheRealPosition() = runTest(dispatcher) {
+        val e = env()
+        e.cast.wireCastControllerIfNeeded()
+        val target = replay()
+        e.cast.activeCastTarget = target
+        e.device.progressFlow.value = CastPlaybackProgress(positionMs = 40L, durationMs = 100L)
+        e.device.onMediaEnded!!.invoke()
+        assertEquals(listOf("false:40:100:false"), e.host.progressCalls)
+        assertEquals(listOf<Pair<ActivePlaybackTarget?, Long?>>(target to 40L), e.host.jellyfinStops)
+        assertNull(e.cast.activeCastTarget)
+
+        e.host.progressCalls.clear()
+        e.cast.activeCastTarget = target
+        e.device.progressFlow.value = CastPlaybackProgress(positionMs = 40L, durationMs = 0L)
+        e.device.onMediaEnded!!.invoke()
+        assertEquals(listOf("true:null:null:false"), e.host.progressCalls)
         e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
     }
 

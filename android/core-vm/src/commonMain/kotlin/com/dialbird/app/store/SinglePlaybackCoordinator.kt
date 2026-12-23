@@ -191,8 +191,23 @@ internal class SinglePlaybackCoordinator(
     internal var slot0ActiveCatchupSourceId: String = ""
     internal val slot0TriedCatchupFormats = mutableSetOf<String>()
     internal var slot0CatchupFormatDiscovered: Boolean = false
-    private var appliedVodAudioPrepGen: Long = -1L
-    private var appliedVodSubPrepGen: Long = -1L
+    private val audioRestore = TrackRestore()
+    private val subtitleRestore = TrackRestore()
+
+    /** A saved track is settled for one preparation once it reports selected, or after two attempts. */
+    private class TrackRestore {
+        private var prepGen = -1L
+        private var attempts = 0
+        fun isPending(gen: Long) = gen != prepGen || attempts < 2
+        fun settle(gen: Long) {
+            prepGen = gen
+            attempts = 2
+        }
+        fun countAttempt(gen: Long) {
+            attempts = if (gen == prepGen) attempts + 1 else 1
+            prepGen = gen
+        }
+    }
 
     internal fun isZappingRecently(windowMs: Long = ZAP_QUIET_WINDOW_MS): Boolean {
         if (store.jobs.isActive(SettingsCoordinator.JOB_ZAP_DEBOUNCE) ||
@@ -3341,8 +3356,8 @@ internal class SinglePlaybackCoordinator(
     fun resetSessionTrackAndUpNextState() {
         store.jobs.cancel(HostLifecycleCoordinator.JOB_UP_NEXT)
         store.setUpNextCountdownSecInternal(0)
-        appliedVodAudioPrepGen = -1L
-        appliedVodSubPrepGen = -1L
+        audioRestore.settle(-1L)
+        subtitleRestore.settle(-1L)
     }
 
     private fun maybeRestoreSavedVodTracksAndRefresh(slotIndex: Int = 0) {
@@ -3351,12 +3366,12 @@ internal class SinglePlaybackCoordinator(
         val prepGen = store.slotState0Internal()?.prepGen ?: return
         val scopeKey = activeVodTrackScopeKey()
         if (scopeKey == null && store.activeTarget !is ActivePlaybackTarget.PlexItemTarget) return
-        if (appliedVodAudioPrepGen == prepGen && appliedVodSubPrepGen == prepGen) return
-        store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
+        if (!audioRestore.isPending(prepGen) && !subtitleRestore.isPending(prepGen)) return
+        store.jobs.launchKeyed(store.parentScope, "restoreVodTracks", store.mainImmediate) {
             val savedPref = scopeKey?.let { withContext(store.ioDispatcher) { store.storePlatform.getVodTrackPref(it) } }
-            val liveState = store.slotState0Internal() ?: return@launchTracked
+            val liveState = store.slotState0Internal() ?: return@launchKeyed
             if (!store.playbackEngine.hasSlot(0) || liveState.prepGen != prepGen || isSlot0CallbackStale() || activeVodTrackScopeKey() != scopeKey) {
-                return@launchTracked
+                return@launchKeyed
             }
             val slot0 = store.slot0HandleInternal()
             val stNow = store.uiStateHolder.value
@@ -3364,65 +3379,54 @@ internal class SinglePlaybackCoordinator(
             val subOptions = liveState.subtitleTracks
             val plex = store.activeTarget as? ActivePlaybackTarget.PlexItemTarget
 
-            if (appliedVodAudioPrepGen != prepGen && audioOptions.isNotEmpty()) {
-                val audioMatch = if (plex != null && plex.plan.explicitAudioSelection) {
+            fun apply(restore: TrackRestore, type: TrackType, trackId: String?, inEffect: Boolean) {
+                if (inEffect) return restore.settle(prepGen)
+                restore.countAttempt(prepGen)
+                slot0.selectTrack(type, trackId)
+            }
+
+            if (audioRestore.isPending(prepGen) && audioOptions.isNotEmpty()) {
+                val explicit = plex != null && plex.plan.explicitAudioSelection
+                val audioMatch = if (plex != null && explicit) {
                     PlexTrackMatcher.match(plex.item, plex.plan.selectedAudioStreamId, audioOptions, subtitles = false)
                 } else VodTrackMatcher.matchAudioTrack(
                     options = audioOptions,
                     saved = savedPref?.audio,
                     globalPreferredLang = stNow.preferredVodAudioLang,
                 )
-                if (audioMatch != null && !audioMatch.isSelected) {
-                    slot0.selectTrack(TrackType.AUDIO, audioMatch.trackId)
+                when {
+                    audioMatch != null -> apply(audioRestore, TrackType.AUDIO, audioMatch.trackId, audioMatch.isSelected)
+                    // The wanted track may be listed later.
+                    !explicit && savedPref?.audio == null -> audioRestore.settle(prepGen)
                 }
-                appliedVodAudioPrepGen = prepGen
             }
 
-            if (appliedVodSubPrepGen != prepGen && plex != null &&
-                (plex.plan.clientSubtitlesDisabled || plex.plan.explicitSubtitleSelection)
-            ) {
-                if (plex.plan.clientSubtitlesDisabled) {
-                    appliedVodSubPrepGen = prepGen
-                    if (subOptions.any { it.isSelected }) slot0.selectTrack(TrackType.TEXT, null)
-                } else {
-                    val selection = PlexTrackMatcher.match(
-                        plex.item,
-                        plex.plan.selectedSubtitleStreamId,
-                        subOptions,
-                        subtitles = true,
-                    )
-                    if (selection != null) {
-                        appliedVodSubPrepGen = prepGen
-                        if (!selection.isSelected) slot0.selectTrack(TrackType.TEXT, selection.trackId)
-                    }
-                }
-            } else if (plex?.plan?.automaticSubtitles == true) {
-                appliedVodSubPrepGen = prepGen
-            } else if (appliedVodSubPrepGen != prepGen) {
-                when (
+            val subtitlesOff = subOptions.none { it.isSelected }
+            when {
+                !subtitleRestore.isPending(prepGen) -> Unit
+                plex != null && plex.plan.clientSubtitlesDisabled ->
+                    if (subOptions.isNotEmpty()) apply(subtitleRestore, TrackType.TEXT, null, subtitlesOff)
+                plex != null && plex.plan.explicitSubtitleSelection ->
+                    PlexTrackMatcher.match(plex.item, plex.plan.selectedSubtitleStreamId, subOptions, subtitles = true)
+                        ?.let { apply(subtitleRestore, TrackType.TEXT, it.trackId, it.isSelected) }
+                plex?.plan?.automaticSubtitles == true -> subtitleRestore.settle(prepGen)
+                else -> when (
                     val subDecision = VodTrackMatcher.resolveSubtitleDecision(
                         options = subOptions,
                         savedPref = savedPref,
                         globalPreferredSubtitleLang = stNow.preferredVodSubtitleLang,
                     )
                 ) {
-                    SubtitleApplyDecision.TurnOff -> {
-                        slot0.selectTrack(TrackType.TEXT, null)
-                        appliedVodSubPrepGen = prepGen
-                    }
-                    is SubtitleApplyDecision.Select -> {
-                        slot0.selectTrack(TrackType.TEXT, subDecision.option.trackId)
-                        appliedVodSubPrepGen = prepGen
-                    }
-                    SubtitleApplyDecision.NoAction -> {
-                        if (VodTrackMatcher.isSubtitlePreferenceSatisfied(
-                                options = subOptions,
-                                savedPref = savedPref,
-                                globalPreferredSubtitleLang = stNow.preferredVodSubtitleLang,
-                            )
-                        ) {
-                            appliedVodSubPrepGen = prepGen
-                        }
+                    SubtitleApplyDecision.TurnOff -> apply(subtitleRestore, TrackType.TEXT, null, inEffect = false)
+                    is SubtitleApplyDecision.Select ->
+                        apply(subtitleRestore, TrackType.TEXT, subDecision.option.trackId, inEffect = false)
+                    SubtitleApplyDecision.NoAction -> if (subOptions.isNotEmpty() && VodTrackMatcher.isSubtitlePreferenceSatisfied(
+                            options = subOptions,
+                            savedPref = savedPref,
+                            globalPreferredSubtitleLang = stNow.preferredVodSubtitleLang,
+                        )
+                    ) {
+                        subtitleRestore.settle(prepGen)
                     }
                 }
             }
@@ -3431,7 +3435,7 @@ internal class SinglePlaybackCoordinator(
     }
 
     fun selectAudioTrack(option: MediaTrackOption) {
-        appliedVodAudioPrepGen = store.slotState0Internal()?.prepGen ?: -1L
+        audioRestore.settle(store.slotState0Internal()?.prepGen ?: -1L)
         if (store.playbackEngine.hasSlot(0)) {
             mediaPipelines.rememberPlexTrackChange(option, subtitles = false)
             store.slot0HandleInternal().selectTrack(TrackType.AUDIO, option.trackId)
@@ -3486,7 +3490,7 @@ internal class SinglePlaybackCoordinator(
             )
             return
         }
-        appliedVodSubPrepGen = store.slotState0Internal()?.prepGen ?: -1L
+        subtitleRestore.settle(store.slotState0Internal()?.prepGen ?: -1L)
         if (store.playbackEngine.hasSlot(0)) {
             mediaPipelines.rememberPlexTrackChange(option, subtitles = true)
             store.slot0HandleInternal().selectTrack(TrackType.TEXT, option?.trackId)
