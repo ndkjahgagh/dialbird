@@ -405,6 +405,7 @@ struct WatchNowHomeView: View {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(theme.textSubtle)
                     }
+                    .accessibilityLabel("\(model.loc("common_clear")), \(item.title)")
                     .buttonStyle(.dialbirdFocus(cornerRadius: 10))
                 }
                 Text(item.title)
@@ -677,6 +678,7 @@ struct WatchNowHomeView: View {
                         Image(systemName: "bookmark.slash")
                             .foregroundStyle(theme.textSubtle)
                     }
+                    .accessibilityLabel(model.loc("vod_watchlist_remove"))
                     .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                 }
                 Button {

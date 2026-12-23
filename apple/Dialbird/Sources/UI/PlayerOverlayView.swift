@@ -566,6 +566,7 @@ struct PlayerOverlayView: View {
                         .font(.system(size: 26))
                         .foregroundStyle(dark.overlayText)
                 }
+                .accessibilityLabel(model.loc("common_back"))
                 .buttonStyle(.dialbirdFocus(cornerRadius: 16))
                 #if os(tvOS)
                 .focused($tvChromeFocus, equals: "back")
@@ -713,15 +714,11 @@ struct PlayerOverlayView: View {
                                 value: $scrubPosMs,
                                 in: 0...Double(totalDurMs),
                                 onEditingChanged: { editing in
-                                    isScrubbing = editing
-                                    if !editing {
-                                        let target = Int64(scrubPosMs)
-                                        currentPosMs = target
-                                        model.store.seekToSinglePlayer(positionMs: target)
-                                        scheduleOsdAutoHide(for: sp)
-                                    }
+                                    if editing { isScrubbing = true } else { commitScrub() }
                                 }
                             )
+                            .accessibilityLabel(model.loc("a11y_playback_timeline_slider"))
+                            .accessibilityValue(DialbirdTimeFormatter.formatDuration(ms: isScrubbing ? Int64(scrubPosMs) : currentPosMs))
                             .tint(theme.darkOverlayTheme.accent)
                             #else
                             // M239: Focusable tvOS scrub bar enabling fast timeline seeking and Jellyfin/Plex trickplay previews.
@@ -752,37 +749,24 @@ struct PlayerOverlayView: View {
                             .focused($tvTimelineFocused)
                             .onMoveCommand { direction in
                                 switch direction {
-                                case .left, .right:
-                                    let delta: Double = (direction == .right) ? 15_000 : -15_000
-                                    if !isScrubbing {
-                                        scrubPosMs = Double(currentPosMs)
-                                        isScrubbing = true
-                                    }
-                                    scrubPosMs = min(Double(totalDurMs), max(0, scrubPosMs + delta))
-                                    scheduleOsdAutoHide(for: sp)
-                                    tvScrubCommitTask?.cancel()
-                                    let capturedTarget = Int64(scrubPosMs)
-                                    tvScrubCommitTask = Task { @MainActor in
-                                        try? await Task.sleep(nanoseconds: 650_000_000)
-                                        guard !Task.isCancelled else { return }
-                                        isScrubbing = false
-                                        currentPosMs = capturedTarget
-                                        model.store.seekToSinglePlayer(positionMs: capturedTarget)
-                                        scheduleOsdAutoHide(for: sp)
-                                    }
-                                default:
-                                    break
+                                case .left: nudgeScrub(-15_000)
+                                case .right: nudgeScrub(15_000)
+                                default: break
+                                }
+                            }
+                            .accessibilityElement()
+                            .accessibilityLabel(model.loc("a11y_playback_timeline_slider"))
+                            .accessibilityValue(DialbirdTimeFormatter.formatDuration(ms: Int64(displayedMs)))
+                            .accessibilityAdjustableAction { direction in
+                                switch direction {
+                                case .increment: nudgeScrub(15_000)
+                                case .decrement: nudgeScrub(-15_000)
+                                @unknown default: break
                                 }
                             }
                             .onPlayPauseCommand {
                                 if isScrubbing {
-                                    tvScrubCommitTask?.cancel()
-                                    tvScrubCommitTask = nil
-                                    let target = Int64(scrubPosMs)
-                                    isScrubbing = false
-                                    currentPosMs = target
-                                    model.store.seekToSinglePlayer(positionMs: target)
-                                    scheduleOsdAutoHide(for: sp)
+                                    commitScrub()
                                 } else {
                                     model.store.togglePauseSinglePlayer()
                                     scheduleOsdAutoHide(for: sp)
@@ -790,14 +774,10 @@ struct PlayerOverlayView: View {
                             }
                             .onChange(of: tvTimelineFocused) { _, focused in
                                 if !focused && isScrubbing {
-                                    tvScrubCommitTask?.cancel()
-                                    tvScrubCommitTask = nil
-                                    let target = Int64(scrubPosMs)
-                                    isScrubbing = false
-                                    currentPosMs = target
-                                    model.store.seekToSinglePlayer(positionMs: target)
+                                    commitScrub()
+                                } else {
+                                    scheduleOsdAutoHide(for: model.uiState.singlePlayer)
                                 }
-                                scheduleOsdAutoHide(for: model.uiState.singlePlayer)
                             }
                             .onDisappear {
                                 tvScrubCommitTask?.cancel()
@@ -2193,6 +2173,35 @@ struct PlayerOverlayView: View {
             }
         }
     }
+
+    private func commitScrub() {
+        #if os(tvOS)
+        tvScrubCommitTask?.cancel()
+        tvScrubCommitTask = nil
+        #endif
+        let target = Int64(scrubPosMs)
+        isScrubbing = false
+        currentPosMs = target
+        model.store.seekToSinglePlayer(positionMs: target)
+        scheduleOsdAutoHide(for: model.uiState.singlePlayer)
+    }
+
+    #if os(tvOS)
+    private func nudgeScrub(_ deltaMs: Double) {
+        if !isScrubbing {
+            scrubPosMs = Double(currentPosMs)
+            isScrubbing = true
+        }
+        scrubPosMs = min(Double(totalDurMs), max(0, scrubPosMs + deltaMs))
+        scheduleOsdAutoHide(for: model.uiState.singlePlayer)
+        tvScrubCommitTask?.cancel()
+        tvScrubCommitTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 650_000_000)
+            guard !Task.isCancelled else { return }
+            commitScrub()
+        }
+    }
+    #endif
 
     private func showGestureHud(_ text: String) {
         gestureHudTask?.cancel()

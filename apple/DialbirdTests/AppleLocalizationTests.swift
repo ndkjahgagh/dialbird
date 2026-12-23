@@ -73,6 +73,17 @@ final class AppleLocalizationTests: XCTestCase {
         }
     }
 
+    func testPlaybackTimelineLabelExistsInEveryLanguage() {
+        let bridge = AppleStringsBridge()
+        var labels: Set<String> = []
+        for locale in DialbirdLocales.supported {
+            bridge.setLanguageTag(locale.tag)
+            labels.insert(bridge.string(forKey: "a11y_playback_timeline_slider"))
+        }
+        XCTAssertFalse(labels.contains("a11y_playback_timeline_slider"))
+        XCTAssertEqual(labels.count, DialbirdLocales.supported.count)
+    }
+
     func testDialbirdTimeFormatterCachingAndConsistency() throws {
         let utc = try XCTUnwrap(TimeZone(identifier: "UTC"))
         let t24 = DialbirdTimeFormatter.formatClockTime(epochSec: 1_700_000_000, use24Hour: true, timeZone: utc)
