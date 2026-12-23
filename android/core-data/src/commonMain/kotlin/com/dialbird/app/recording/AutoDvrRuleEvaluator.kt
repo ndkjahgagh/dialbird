@@ -360,6 +360,16 @@ object AutoDvrRuleEvaluator {
         return if (eff.endEpochSec > nowSec + MIN_FUTURE_END_LEAD_SEC && eff.endEpochSec > eff.startEpochSec) eff else null
     }
 
+    private val GUIDE_FILLER_RE = Regex(
+        """\bno (live )?(games?|events?|match(es)?|fights?|races?|broadcasts?) """ +
+            """(right now|scheduled|today|tonight|currently|available|airing|at this time)\b|""" +
+            """^\s*(next|upcoming) (game|event|match|fight|race)\s*[:\-–—]|^\s*upcoming\s*[:\-–—]""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** Guides fill the gaps on team and event channels with titles that name the team but show nothing to record. */
+    internal fun isGuideFiller(title: String): Boolean = GUIDE_FILLER_RE.containsMatchIn(title)
+
     fun planNewProgramsToSchedule(
         rules: List<AutoDvrRuleEntity>,
         upcomingPrograms: List<EpgProgramEntity>,
@@ -464,6 +474,7 @@ object AutoDvrRuleEvaluator {
                     // 1. Match EPG programs against title + subtitle ONLY (not description) to prevent false team triggers (P1-DVR-01).
                     for (prog in validPrograms) {
                         if (rule.newOnly && prog.isPreviouslyShown) continue
+                        if (isGuideFiller(prog.title)) continue
                         val haystack = buildString {
                             append(prog.title)
                             if (prog.subtitle.isNotBlank()) append(' ').append(prog.subtitle)
@@ -528,6 +539,7 @@ object AutoDvrRuleEvaluator {
                 AutoDvrRuleTypes.KEYWORD -> {
                     for (prog in validPrograms) {
                         if (rule.newOnly && prog.isPreviouslyShown) continue
+                        if (isGuideFiller(prog.title)) continue
                         val matches = if (rule.isFollow()) {
                             UxPreferencesStore.matchesFollowedTitle(query, prog.title)
                         } else {

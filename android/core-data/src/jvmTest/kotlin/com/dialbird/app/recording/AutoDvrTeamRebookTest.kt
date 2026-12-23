@@ -116,4 +116,37 @@ class AutoDvrTeamRebookTest {
             Triple(it.channel.channelId, it.startEpochSec, it.endEpochSec)
         })
     }
+
+    @Test
+    fun guideFillerNamingTheTeamIsNeverRecorded() {
+        fun titlesBooked(ruleType: String, vararg titles: String) = titles.filter { title ->
+            AutoDvrRuleEvaluator.planNewProgramsToSchedule(
+                rules = listOf(rule.copy(ruleType = ruleType)),
+                upcomingPrograms = listOf(airing("a", title)),
+                channels = listOf(channel("a", 1080)),
+                existingRecordings = emptyList(),
+                nowSec = nowSec,
+            ).candidates.isNotEmpty()
+        }
+        val real = arrayOf(
+            "Detroit Lions at Chicago Bears",
+            "Next Gen Lions",
+            "No Game No Life: Lions",
+            "Lions: The Game Tonight",
+        )
+        for (type in listOf(AutoDvrRuleTypes.TEAM, AutoDvrRuleTypes.KEYWORD)) {
+            assertEquals(
+                real.toList(),
+                titlesBooked(
+                    type,
+                    "Detroit Lions \u2014 No game right now",
+                    "Lions: No games scheduled",
+                    "Next game: Detroit Lions at Chicago Bears at 02/19/2027 2:35 PM EST",
+                    "Upcoming - Detroit Lions at Chicago Bears",
+                    *real,
+                ),
+                type,
+            )
+        }
+    }
 }
