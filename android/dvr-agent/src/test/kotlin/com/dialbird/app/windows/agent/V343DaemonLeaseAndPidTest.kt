@@ -170,7 +170,7 @@ class V343DaemonLeaseAndPidTest {
     @Test
     fun linuxDesktopFallbackNeedsBothDaemonModeAndTheRecordedStart() {
         val started = Instant.ofEpochMilli(1_700_000_000_000L)
-        for (launcher in LinuxSystemdScheduler.DESKTOP_LAUNCHER_NAMES) {
+        for (launcher in UnixAgentCommand.DESKTOP_LAUNCHER_NAMES) {
             val executable = "/opt/dialbird/bin/$launcher"
             val token = started.toEpochMilli()
             val args = arrayOf("--dvr-agent", "--data-dir", "/var/test/dialbird", "--daemon")
