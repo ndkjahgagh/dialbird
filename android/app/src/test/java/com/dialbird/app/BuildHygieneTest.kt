@@ -53,6 +53,13 @@ class BuildHygieneTest {
             "-keep class androidx.media3.decoder.** { *; }",
             "-keep class androidx.media3.exoplayer.audio.** { *; }",
             "-keep class com.hierynomus.smbj.** { *; }",
+            "-keep class * extends androidx.room.RoomDatabase { *; }",
+            "-keep class com.dialbird.app.**.*_Impl { *; }",
+            "-keep @androidx.room.Entity class * { *; }",
+            "-keep @androidx.room.Dao interface * { *; }",
+            "-keep,includedescriptorclasses class com.dialbird.app.**\$\$serializer { *; }",
+            "-keep class * implements kotlinx.serialization.internal.GeneratedSerializer { *; }",
+            "-keep class io.github.peerless2012.ass.** { *; }",
         )
         blanket.forEach { assertFalse("Blanket keep reintroduced: $it", it in rules) }
     }
