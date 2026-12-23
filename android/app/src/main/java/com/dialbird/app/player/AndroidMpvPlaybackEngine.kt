@@ -262,11 +262,19 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val dohRouter = MpvDohRouter()
 
-    private fun releaseDohSession(holder: MpvSlotHolder) {
+    /**
+     * Cancels the routed upstream calls right away. Teardown paths also close the returned session before they
+     * complete the provider drain, so the next open never overlaps a connection the proxy still holds. A session
+     * that an earlier failure began to close is returned again, because that close may still be running.
+     */
+    private fun releaseDohSession(holder: MpvSlotHolder): MpvDohRouter.Session? {
         val session = synchronized(stateLock) {
-            holder.dohSession.also { holder.dohSession = null }
+            holder.dohSession?.let { holder.closingDohSession = it }
+            holder.dohSession = null
+            holder.closingDohSession
         }
         if (session != null) cleanupScope.launch { session.close() }
+        return session
     }
     private val caBundleExporter = AndroidCaBundleExporter(
         outputFile = File(File(appContext.noBackupFilesDir ?: appContext.filesDir, "mpv"), "cacerts.pem"),
@@ -515,6 +523,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         var validatedExternalSubtitles: List<com.dialbird.app.player.api.ExternalSubtitleConfig> = emptyList(),
         var activeSmbProxyUrl: String? = null,
         @Volatile var dohSession: MpvDohRouter.Session? = null,
+        var closingDohSession: MpvDohRouter.Session? = null,
         var audioStage: AudioPassthroughStage = AudioPassthroughStage.IEC_CARRIER_8CH_192K,
         var bluetoothAudioActive: Boolean = false,
         var memoryTier: DeviceMemoryTier = DeviceMemoryTier.STANDARD,
@@ -974,7 +983,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         // M191: Register ViewerTransport drain BEFORE releasing StreamCapacity lease so Media3 awaits mpv teardown.
         holder.providerDrain.begin()
         StreamCapacity.device.release(holder)
-        releaseDohSession(holder)
+        val routedSession = releaseDohSession(holder)
         holder.activeSmbProxyUrl?.let { proxyUrl ->
             holder.activeSmbProxyUrl = null
             revokeSmbLoopbackRoute(proxyUrl)
@@ -998,10 +1007,14 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         timeshiftDir?.let { unregisterActiveTimeshiftDir(it) }
         // All native observer removal, stop, surface detach, and destroy run serialized on the
         // holder's dedicated single-thread executor AFTER draining pending tasks, gated atomically.
-        val disposedHere = holder.nativeExecutor.dispose(
-            quiesce = {
+        holder.providerDrain.disposeRouted(
+            executor = holder.nativeExecutor,
+            session = routedSession,
+            detachObservers = {
                 eventObs?.let { obs -> runCatching { mpvToDestroy.removeObserver(obs) } }
                 logObs?.let { obs -> runCatching { mpvToDestroy.removeLogObserver(obs) } }
+            },
+            stop = {
                 runCatching { mpvToDestroy.command(arrayOf("stop")) }
                 if (holder.nativeSurfaceAttached) {
                     runCatching { mpvToDestroy.setPropertyString("vo", "null") }
@@ -1010,19 +1023,12 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 }
             },
             destroy = {
-                try {
-                    runCatching { mpvToDestroy.destroy() }
-                    if (timeshiftDir != null) {
-                        runCatching { timeshiftDir.deleteRecursively() }
-                    }
-                } finally {
-                    holder.providerDrain.complete()
+                runCatching { mpvToDestroy.destroy() }
+                if (timeshiftDir != null) {
+                    runCatching { timeshiftDir.deleteRecursively() }
                 }
             },
         )
-        if (!disposedHere) {
-            holder.providerDrain.complete()
-        }
         audioFocusTracker.clearTransientPause(holder.slotId)
         updateAudioFocusForActiveHolders()
         syncPlaybackSystemResources()
@@ -1046,7 +1052,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder.telemetryJob = null
         holder.providerDrain.begin()
         StreamCapacity.device.release(holder)
-        releaseDohSession(holder)
+        val routedSession = releaseDohSession(holder)
         holder.activeSmbProxyUrl?.let { proxyUrl ->
             holder.activeSmbProxyUrl = null
             revokeSmbLoopbackRoute(proxyUrl)
@@ -1057,10 +1063,14 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         val logObs = holder.logObserver
         holder.logObserver = null
         val mpv = holder.mpv
-        val queued = holder.nativeExecutor.submit {
-            try {
+        holder.providerDrain.stopRouted(
+            executor = holder.nativeExecutor,
+            session = routedSession,
+            detachObservers = {
                 eventObs?.let { obs -> runCatching { mpv.removeObserver(obs) } }
                 logObs?.let { obs -> runCatching { mpv.removeLogObserver(obs) } }
+            },
+            stop = {
                 runCatching { mpv.command(arrayOf("stop")) }
                 for (key in RUNTIME_NETWORK_OPTION_KEYS) {
                     runCatching { mpv.setOptionString(key, "") }
@@ -1071,13 +1081,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 runCatching { mpv.setPropertyDouble("speed", 1.0) }
                 runCatching { mpv.setPropertyString("aid", "auto") }
                 runCatching { mpv.setPropertyString("sid", "auto") }
-            } finally {
-                holder.providerDrain.complete()
-            }
-        }
-        if (!queued) {
-            holder.providerDrain.complete()
-        }
+            },
+        )
         audioFocusTracker.clearTransientPause(holder.slotId)
     }
 
@@ -2240,7 +2245,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             }
         } else {
             holder.stoppingIntentionally = true
-            holder.providerDrain.stopNative(holder.nativeExecutor) { holder.mpv.command(arrayOf("stop")) }
+            val routedSession = releaseDohSession(holder)
+            holder.providerDrain.stopRouted(holder.nativeExecutor, routedSession) {
+                holder.mpv.command(arrayOf("stop"))
+            }
             val message = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
             failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, message)
         }
@@ -3009,7 +3017,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                                     holder.openJob = null
                                     releaseHolderMediaSession(holder)
                                     val dirToDelete = holder.timeshiftDir.also { holder.timeshiftDir = null }
-                                    holder.providerDrain.stopNative(holder.nativeExecutor) {
+                                    val routedSession = releaseDohSession(holder)
+                                    holder.providerDrain.stopRouted(holder.nativeExecutor, routedSession) {
                                         runCatching { holder.mpv.command(arrayOf("stop")) }
                                         if (dirToDelete != null) {
                                             runCatching { holder.mpv.setOptionString("demuxer-cache-dir", "") }
@@ -3181,7 +3190,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                             val subs = withContext(Dispatchers.IO) {
                                 validateExternalSubtitlesOffMain(
                                     subtitles = config.activeSubtitles,
-                                    mainRequest = resolvedFinal,
+                                    mainRequest = MpvStreamSecurity.subtitleRequestAfterRedirects(playbackRequestForLoad, resolvedFinal),
                                     mainIsVerifiedLocal = resolvedIsVerifiedLocal,
                                 )
                             }
@@ -3269,6 +3278,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                             loudnessMode = holder.loudnessMode,
                             timeshiftCacheDir = holder.timeshiftDir?.absolutePath,
                         )
+                        session?.applyDemuxerOptions(resolvedOpts)
                         val playWhenReady = holder.desiredPlayWhenReady
                         val hasPendingResumeSeek = !holder.isLive &&
                             holder.pendingSeekMs > 0L &&
@@ -3449,7 +3459,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 audioFocusTracker.clearTransientPause(slotId)
                 holder.providerDrain.begin()
                 StreamCapacity.device.release(holder)
-                releaseDohSession(holder)
+                val routedSession = releaseDohSession(holder)
                 holder.activeSmbProxyUrl?.let { proxyUrl ->
                     holder.activeSmbProxyUrl = null
                     revokeSmbLoopbackRoute(proxyUrl)
@@ -3469,7 +3479,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 } else {
                     null
                 }
-                holder.providerDrain.stopNative(holder.nativeExecutor) {
+                holder.providerDrain.stopRouted(holder.nativeExecutor, routedSession) {
                     runCatching { holder.mpv.command(arrayOf("stop")) }
                     if (dirToDelete != null) {
                         runCatching { holder.mpv.setOptionString("demuxer-cache-dir", "") }

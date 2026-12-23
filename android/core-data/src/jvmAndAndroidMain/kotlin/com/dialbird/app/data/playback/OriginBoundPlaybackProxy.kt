@@ -110,7 +110,10 @@ class OriginBoundPlaybackProxy internal constructor(
         val originZone: OriginIpZone = ProxySsrfPolicy.defaultOriginZone(allowedOrigin, allowPrivateLan, allowLoopback),
         /** Canonical IP addresses pinned for [allowedOrigin] at registration. */
         val pinnedOriginIps: Set<String> = ProxySsrfPolicy.defaultPinnedOriginIps(allowedOrigin, allowPrivateLan, allowLoopback),
+        /** Credential-free Referer/Origin added to requests that leave [allowedOrigin]. */
+        val crossOriginHeaders: Map<String, String> = emptyMap(),
     ) {
+        val upstreamConnections = ProxyTrustStore.SessionConnections()
         val mediaBytes = AtomicLong()
         @Volatile var emptyHttpResponse = false
         @Volatile private var lazyOriginZone: OriginIpZone = originZone
@@ -237,6 +240,10 @@ class OriginBoundPlaybackProxy internal constructor(
         httpServer.start()
     }
 
+    /**
+     * With [forwardReferrerCrossOrigin], a Referer or Origin in [headers] that carries no credentials also goes to
+     * redirect targets and manifest entries on other origins. Every other header stays on the origin of [targetUrl].
+     */
     fun registerSession(
         targetUrl: String,
         userAgent: String,
@@ -244,6 +251,7 @@ class OriginBoundPlaybackProxy internal constructor(
         allowPrivateLan: Boolean,
         allowLoopback: Boolean = allowPrivateLan && isLoopbackHttpUrl(targetUrl),
         verifyHost: String? = null,
+        forwardReferrerCrossOrigin: Boolean = false,
     ): String {
         check(!closed.get()) { "OriginBoundPlaybackProxy is closed" }
         val parsed = targetUrl.trim().toParsedHttpUrlOrNull()
@@ -278,6 +286,11 @@ class OriginBoundPlaybackProxy internal constructor(
             primaryParsedUrl = parsed,
             originZone = originPin.zone,
             pinnedOriginIps = originPin.pinnedOriginIps,
+            crossOriginHeaders = if (forwardReferrerCrossOrigin) {
+                credentialFreeReferrerHeaders(sanitizedHeaders)
+            } else {
+                emptyMap()
+            },
         )
         require(isAllowedUpstreamUrl(parsed, session)) {
             "Blocked upstream playback target: ${parsed.host}"
@@ -315,14 +328,17 @@ class OriginBoundPlaybackProxy internal constructor(
         )
     }
 
+    /** Returns once the session's upstream calls are cancelled and its idle upstream sockets are closed. */
     fun unregisterSession(proxyUrlOrSessionId: String) {
         val sid = sessionIdOf(proxyUrlOrSessionId)
         if (!sid.isNullOrBlank()) {
-            sessions.remove(sid)?.cookieJar?.clear()
+            val session = sessions.remove(sid)
+            session?.cookieJar?.clear()
             sessionFailures.remove(sid)
             manifestTargets.remove(sid)
             manifestLineages.remove(sid)
             cancelSessionCalls(sid)
+            session?.upstreamConnections?.closeIdle()
             httpServer.closeIdleSocketsForSession(sid)
         }
     }
@@ -761,6 +777,9 @@ class OriginBoundPlaybackProxy internal constructor(
                 }
                 reqBuilder.header(k, v)
             }
+            if (!sendAuth) {
+                for ((k, v) in session.crossOriginHeaders) reqBuilder.header(k, v)
+            }
             // M113: Convert URL userinfo (direct or same-origin primaryTarget) into Basic Authorization.
             if (sendAuth && !hasAuthHeader) {
                 val strictHttpsBlock = !current.isHttps && StreamUrlResolver.isStrictHttpsCredentialsEnabled()
@@ -927,6 +946,8 @@ class OriginBoundPlaybackProxy internal constructor(
                 }
             } finally {
                 untrackCall(sid, call)
+                // A connection that was still in use when the session ended becomes idle only now.
+                if (closed.get() || !sessions.containsKey(sid)) session.upstreamConnections.closeIdle()
             }
         }
     }
@@ -1218,12 +1239,14 @@ class OriginBoundPlaybackProxy internal constructor(
         val effectiveVerifyHost = session.verifyHost?.takeIf {
             target.isHttps && targetOrigin == session.allowedOrigin
         }
-        if (effectiveVerifyHost == null && !isLoopbackTarget) {
-            return upstreamClient
+        val shared = if (effectiveVerifyHost == null && !isLoopbackTarget) {
+            upstreamClient
+        } else {
+            derivedClients.getOrCreate(
+                ProxyTrustStore.ClientCacheKey(verifyHost = effectiveVerifyHost, loopback = isLoopbackTarget),
+            )
         }
-        return derivedClients.getOrCreate(
-            ProxyTrustStore.ClientCacheKey(verifyHost = effectiveVerifyHost, loopback = isLoopbackTarget),
-        )
+        return session.upstreamConnections.clientFor(shared)
     }
 
     private fun readBoundedBytes(resp: Response, maxBytes: Int): ByteArray? {
@@ -1258,7 +1281,8 @@ class OriginBoundPlaybackProxy internal constructor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        sessions.values.forEach { it.cookieJar.clear() }
+        val ended = sessions.values.toList()
+        ended.forEach { it.cookieJar.clear() }
         sessions.clear()
         sessionFailures.clear()
         manifestTargets.clear()
@@ -1266,6 +1290,7 @@ class OriginBoundPlaybackProxy internal constructor(
         for (sid in activeCalls.keys.toList()) {
             cancelSessionCalls(sid)
         }
+        ended.forEach { it.upstreamConnections.closeIdle() }
         derivedClients.clear()
         httpServer.close()
         if (ownsUpstreamClient) {
@@ -1398,6 +1423,9 @@ class OriginBoundPlaybackProxy internal constructor(
 
         internal fun isCrossOriginSafeHeader(headerName: String): Boolean =
             ProxySsrfPolicy.isCrossOriginSafeHeader(headerName)
+
+        fun credentialFreeReferrerHeaders(headers: Map<String, String>): Map<String, String> =
+            ProxySsrfPolicy.credentialFreeReferrerHeaders(headers)
 
         fun externalSubtitleSessionHeaders(
             mainHeaders: Map<String, String>,

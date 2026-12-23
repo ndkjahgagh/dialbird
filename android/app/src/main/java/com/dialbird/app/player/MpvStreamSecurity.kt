@@ -374,10 +374,12 @@ internal object MpvStreamSecurity {
      * Validates HTTP(S) playback requests and resolves redirects before handing the final URL
      * and headers to `libmpv`, enforcing DNS + socket-zone SSRF policy on all HTTP(S) URLs and
      * stripping `Authorization`, `X-Plex-Token`, `X-Emby-Token`, and related credentials whenever
-     * a redirect crosses origins or downgrades from HTTPS to HTTP.
+     * a redirect crosses origins or downgrades from HTTPS to HTTP. A credential-free Referer or Origin is kept.
      *
      * For live streams without sensitive auth headers, validates URL safety and DNS/IP zone
      * without opening an extra streaming HTTP connection that could burn a single-slot provider limit.
+     * That check cannot bind the request made later: [MpvDohRouter] applies the same policy to the actual
+     * connection, its redirects and its sub-resources.
      */
     @JvmOverloads
     fun resolveAuthenticatedRedirects(
@@ -595,7 +597,8 @@ internal object MpvStreamSecurity {
                 )
             }
             if (!sameOrigin || downgradeToHttp) {
-                val stripped = stripSensitiveAuthHeaders(currentHeaders)
+                val stripped = stripSensitiveAuthHeaders(currentHeaders) +
+                    OriginBoundPlaybackProxy.credentialFreeReferrerHeaders(currentHeaders)
                 if (stripped.size != currentHeaders.size) {
                     strippedCrossOrigin = true
                 }
@@ -606,6 +609,21 @@ internal object MpvStreamSecurity {
         }
 
         return RedirectResolutionResult.Blocked("Exceeded maximum HTTP redirects ($MAX_REDIRECTS)")
+    }
+
+    /**
+     * The main request to validate subtitles against. Any request header limits subtitles to the origin of the
+     * stream. A Referer kept across a redirect carries no secret, so it must not reject subtitles of the first host.
+     */
+    internal fun subtitleRequestAfterRedirects(
+        original: ResolvedPlaybackRequest,
+        resolved: ResolvedPlaybackRequest,
+    ): ResolvedPlaybackRequest {
+        if (resolved.url == original.url) return resolved
+        val harmless = OriginBoundPlaybackProxy.credentialFreeReferrerHeaders(resolved.headers).keys
+        return resolved.copy(
+            headers = resolved.headers.filterKeys { name -> harmless.none { it.equals(name.trim(), ignoreCase = true) } },
+        )
     }
 
     fun validateExternalSubtitleUrl(

@@ -11,6 +11,7 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.Proxy
 import java.net.UnknownHostException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
 
@@ -172,6 +173,20 @@ internal object ProxyTrustStore {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
+
+    /**
+     * The upstream connections of one proxy session. Sessions never share a pool, so ending one closes its idle
+     * keep-alive sockets at once and leaves those of every other session open.
+     */
+    internal class SessionConnections {
+        private val pool = ConnectionPool(4, 30, TimeUnit.SECONDS)
+        private val clients = ConcurrentHashMap<OkHttpClient, OkHttpClient>()
+
+        fun clientFor(shared: OkHttpClient): OkHttpClient =
+            clients.computeIfAbsent(shared) { it.newBuilder().connectionPool(pool).build() }
+
+        fun closeIdle() = pool.evictAll()
+    }
 
     internal data class ClientCacheKey(
         val verifyHost: String?,

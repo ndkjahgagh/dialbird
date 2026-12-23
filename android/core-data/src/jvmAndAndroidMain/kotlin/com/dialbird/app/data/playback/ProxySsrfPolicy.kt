@@ -1,6 +1,7 @@
 package com.dialbird.app.data.playback
 
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.UrlSecurityPolicy
 import com.dialbird.app.data.ingest.CredentialTransportException
 import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.net.LanHostAddressPolicy
@@ -32,7 +33,8 @@ internal object ProxySsrfPolicy {
     /**
      * The only caller headers forwarded to a different origin (as OkHttp does on cross-origin redirects):
      * content negotiation and range. Origin, Referer, Cookie, Authorization and every custom provider
-     * header stay on the registered origin.
+     * header stay on the registered origin, except what [credentialFreeReferrerHeaders] allows for sessions
+     * that ask for it.
      */
     private val CROSS_ORIGIN_SAFE_HEADER_NAMES = setOf(
         "user-agent",
@@ -41,6 +43,10 @@ internal object ProxySsrfPolicy {
         "range",
         "if-range",
     )
+
+    private val NON_TOKEN_CHARS_RE = Regex("[^A-Za-z0-9_-]+")
+    private val SECRET_QUERY_NAME_PARTS =
+        listOf("token", "auth", "secret", "pass", "sig", "session", "key", "hash", "cred")
 
     internal data class PinnedOriginPolicy(
         val allowPrivateLan: Boolean,
@@ -184,6 +190,46 @@ internal object ProxySsrfPolicy {
     /** Allow-list (not keyword deny-list) of caller headers that may be sent to a non-session origin. */
     internal fun isCrossOriginSafeHeader(headerName: String): Boolean =
         headerName.trim().lowercase(Locale.ROOT) in CROSS_ORIGIN_SAFE_HEADER_NAMES
+
+    /**
+     * The configured Referer and Origin that may follow a stream to another origin, under their canonical names.
+     * A value is dropped when it is not a public HTTP(S) URL or could carry a secret: userinfo, a configured
+     * credential, or anything token-like in its path or query. No other header is ever returned.
+     */
+    internal fun credentialFreeReferrerHeaders(headers: Map<String, String>): Map<String, String> {
+        val out = LinkedHashMap<String, String>(2)
+        for ((rawKey, rawVal) in headers) {
+            val name = when (stripPlaybackHeaderControls(rawKey).replace(":", "").trim().lowercase(Locale.ROOT)) {
+                "referer", "referrer" -> "Referer"
+                "origin" -> "Origin"
+                else -> continue
+            }
+            val value = stripPlaybackHeaderControls(rawVal).trim()
+            if (isCredentialFreeReferrer(name, value)) out[name] = value
+        }
+        return out
+    }
+
+    private fun isCredentialFreeReferrer(name: String, value: String): Boolean {
+        if (value.any { it.code !in 0x21..0x7E } || '#' in value || '\\' in value) return false
+        val url = value.toParsedHttpUrlOrNull() ?: return false
+        if (StreamUrlResolver.isPrivateLanHostString(url.host)) return false
+        if (StreamUrlResolver.headersContainSensitiveMaterial(
+                listOf(name to value),
+                StreamUrlResolver.activeConfiguredSecrets(),
+            )
+        ) {
+            return false
+        }
+        fun looksLikeToken(part: String): Boolean =
+            part.split(NON_TOKEN_CHARS_RE).any(UrlSecurityPolicy.OPAQUE_PATH_TOKEN_RE::matches)
+        if (url.pathSegments.any { '=' in it || looksLikeToken(it) }) return false
+        return (0 until url.querySize).none { index ->
+            val key = url.queryParameterName(index).lowercase(Locale.ROOT)
+            SECRET_QUERY_NAME_PARTS.any { it in key } || looksLikeToken(key) ||
+                looksLikeToken(url.queryParameterValue(index).orEmpty())
+        }
+    }
 
     internal fun externalSubtitleSessionHeaders(
         mainHeaders: Map<String, String>,
