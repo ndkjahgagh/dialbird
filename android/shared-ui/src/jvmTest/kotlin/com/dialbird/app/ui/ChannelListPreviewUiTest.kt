@@ -420,7 +420,10 @@ class ChannelListPreviewUiTest {
 
             // Open ch-3 fullscreen (unmounts AllChannelsScreen while SinglePlayer is open).
             store.openChannelInSinglePlayer(ch3)
-            waitUntil(timeoutMillis = 5_000) { store.uiState.value.singlePlayer.isSinglePlayerOpen }
+            waitUntil(timeoutMillis = 5_000) {
+                store.uiState.value.singlePlayer.isSinglePlayerOpen &&
+                    onAllNodes(hasText("Charlie Match")).fetchSemanticsNodes().isEmpty()
+            }
 
             // User-initiated Back/Close from SinglePlayer resumes preview and restores TV focus to Charlie Match.
             store.closeSinglePlayer(resumeGuidePreview = true)

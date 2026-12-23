@@ -503,7 +503,8 @@ fun AllChannelsScreen(
                 }
             }
 
-            ChannelListPreviewSection(
+            // Until the first filtered list is ready, a running preview would look like a channel that is not listed.
+            if (filterState.key != null) ChannelListPreviewSection(
                 state = state,
                 viewModel = viewModel,
                 previewableChannels = filtered,
