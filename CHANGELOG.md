@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+The local database moves to Room schema `v18`. Existing watch progress is kept, but 3.6.5 and earlier cannot open an upgraded database.
+
+### Added
+
+- Create and edit repeating recordings by channel, days and time on phones, tablets, TV, desktop and Apple devices, including times that run past midnight.
+- Android explains when reminders may be late because exact alarms are not allowed, with a button to the permission screen.
+
+### Changed
+
+- Changing live channels in single view on Android can keep the video and audio decoders running when the next channel uses a compatible format.
+- Recordings and offline downloads ask Android to keep Wi-Fi out of power save while they run. Android 14 and later may ignore this while the screen is off.
+- Desktop packages no longer contain about 11 MB of unused library code.
+- Android messages take their wording from the same translations as the app's screens. Spanish, French and Brazilian Portuguese use the correct plural for counts in the millions.
+- Apple devices open an IPTV series at the season you are watching.
+
+### Fixed
+
+- Team and keyword rules no longer record guide filler such as "No game right now" or "Next game: …".
+- Public streams and subtitles played with the mpv engine on Android go through Dialbird's guarded connection, so a redirect or DNS change cannot send a request to a device on your home network. Sources on your own network still play directly.
+- While parental controls are locked, Continue Watching and Android TV Watch Next hide catch-up programmes above the maximum rating. They return at the same position after unlocking.
+- Channels you add to Android TV Watch Next yourself stay there.
+- Resetting LAN DVR pairing on desktop also repairs a damaged companion certificate store.
+
 ## [3.6.5] - 2026-12-22 (`versionCode 365`)
 
 The local database moves to Room schema `v17`. Existing recordings are kept, but 3.6.4 and earlier cannot open an upgraded database.
