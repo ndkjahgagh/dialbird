@@ -740,7 +740,7 @@ object AppleModelBuilders {
     fun makeQrMatrix(width: Int, height: Int, bits: BooleanArray): QrMatrix =
         QrMatrix(width = width, height = height, bits = bits)
 
-    fun makeVideoStallDetector() = VideoFrameStallDetector(requireProgressBeforeArming = true)
+    fun makeVideoStallDetector() = VideoFrameStallDetector(requireProgressBeforeArming = true, rearmAfterMs = 60_000L)
 
     fun makePlaybackRequest(
         url: String,
