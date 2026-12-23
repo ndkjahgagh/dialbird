@@ -13,7 +13,6 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.SportsReplayEntity
-import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.data.mapping.SportsReplayFilter
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.player.PlaybackErrorCode
@@ -1290,16 +1289,27 @@ internal class SinglePlaybackRecoveryDelegate(
             }
         }
 
-        if (curTarget is ActivePlaybackTarget.JellyfinItemTarget &&
+        val cannotPlayFile = PlaybackRecoveryPolicy.shouldFallbackToTranscode(
+            errorCode = event.rawErrorCode,
+            httpCode = httpCode,
+            isUnrecognizedFormat = isUnrecognizedFormat ||
+                (decoderFailure && !event.isCodecResourceExhausted && curTarget is ActivePlaybackTarget.PlexItemTarget),
+            isAudioErr = isAudioErr,
+            audioRetryAttempted = state.audioExtensionRetryAttempted,
+        )
+        // The converted plan no longer has the automatic mode, so this happens once per item.
+        if (cannotPlayFile && curTarget is ActivePlaybackTarget.PlexItemTarget && curTarget.plan.playbackMode == PlexPlaybackMode.AUTO &&
+            !curTarget.plan.isTranscode && !curTarget.plan.isOffline
+        ) {
+            val titleMs = slot0.currentPositionMs()?.takeIf { it > 0L }?.let(playback::playerTitlePosition)
+                ?: playback.rememberedNonLivePositionMs() ?: 0L
+            store.uiStateHolder.update { it.copy(singlePlayer = it.singlePlayer.copy(isBuffering = true)) }
+            playback.mediaPipelines.reopenPlexAt(curTarget, titleMs, resume = true, mode = PlexPlaybackMode.CONTROLLED_TRANSCODE)
+            return
+        }
+        if (cannotPlayFile && curTarget is ActivePlaybackTarget.JellyfinItemTarget &&
             !curTarget.usingTranscode &&
-            !state.jellyfinTranscodeFallbackAttempted &&
-            JellyfinClient.shouldFallbackToTranscode(
-                errorCode = event.rawErrorCode,
-                httpCode = httpCode,
-                isUnrecognizedFormat = isUnrecognizedFormat,
-                isAudioErr = isAudioErr,
-                audioRetryAttempted = state.audioExtensionRetryAttempted,
-            )
+            !state.jellyfinTranscodeFallbackAttempted
         ) {
             slot0.markJellyfinTranscodeFallbackAttempted()
             // H09: Fall back to active session start position when player reports 0 before initial seek.

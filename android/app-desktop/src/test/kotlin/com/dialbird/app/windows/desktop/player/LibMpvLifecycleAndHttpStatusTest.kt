@@ -6,6 +6,8 @@ import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.SlotErrorEvent
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.sun.jna.Platform
+import com.sun.net.httpserver.HttpServer
+import java.net.InetSocketAddress
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -30,6 +32,42 @@ class LibMpvLifecycleAndHttpStatusTest {
         assertEquals(503, parseHttpStatusFromMpvLog("HTTP/1.1 503 Service Unavailable"))
         assertNull(parseHttpStatusFromMpvLog("HTTP error 200 OK"))
         assertNull(parseHttpStatusFromMpvLog("bitrate=250000 resolution=1920x1080"))
+    }
+
+    @Test
+    fun unknownFileFormatIsReportedOnlyForOnDemandStreams() = runBlocking {
+        assumeTrue("libmpv Windows test requires Windows + libmpv-2.dll", Platform.isWindows() && LibMpvNative.isAvailable())
+        val tempDir = Files.createTempDirectory("dialbird-mpv-format-").toFile()
+        val engine = LibMpvPlaybackEngine(paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories())
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0).apply {
+            createContext("/") { exchange ->
+                exchange.sendResponseHeaders(200, 65_536)
+                runCatching { exchange.responseBody.use { it.write(ByteArray(65_536)) } }
+            }
+            start()
+        }
+        try {
+            for (isLive in listOf(false, true)) {
+                val failure = CompletableDeferred<SlotErrorEvent>()
+                val listener = object : PlaybackEngineListener {
+                    override fun onSlotError(slotId: Int, event: SlotErrorEvent) {
+                        failure.complete(event)
+                    }
+                }
+                engine.addListener(listener)
+                engine.acquireSlot(0).open(
+                    ResolvedPlaybackRequest(url = "http://127.0.0.1:${server.address.port}/film", userAgent = "", allowPrivateLan = true),
+                    SlotPlaybackConfig(channelId = "format-$isLive", isLive = isLive, playWhenReady = true),
+                )
+                val event = withTimeout(10_000L) { failure.await() }
+                assertEquals(event.toString(), !isLive, event.isUnrecognizedFormat)
+                engine.removeListener(listener)
+            }
+        } finally {
+            engine.releaseAll()
+            server.stop(0)
+            tempDir.deleteRecursively()
+        }
     }
 
     @Test

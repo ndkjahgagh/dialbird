@@ -80,6 +80,19 @@ object PlaybackRecoveryPolicy {
         }
     }
 
+    /** True when a media server should convert the file because this device cannot play it as it is. */
+    fun shouldFallbackToTranscode(
+        errorCode: Int,
+        httpCode: Int?,
+        isUnrecognizedFormat: Boolean,
+        isAudioErr: Boolean,
+        audioRetryAttempted: Boolean,
+    ): Boolean = httpCode !in setOf(401, 403, 404, 410) &&
+        (isUnrecognizedFormat || errorCode in TRANSCODE_ERROR_CODES || (isAudioErr && audioRetryAttempted))
+
+    /** Media3 decoder codes for an unavailable, failed or exceeded decoder. */
+    private val TRANSCODE_ERROR_CODES = setOf(4001, 4003, 4004, 4005)
+
     fun shouldOfferSoftwareDecoding(
         category: PlaybackFailureCategory,
         currentDecoderOverride: VideoDecoderMode?,

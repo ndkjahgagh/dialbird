@@ -806,7 +806,6 @@ class JellyfinClient(
         private const val DEFAULT_TRANSCODE_FALLBACK_BITRATE_BPS = 20_000_000
         private const val JSON_MEDIA_TYPE = "application/json; charset=utf-8"
 
-        private val JELLYFIN_TRANSCODE_ERROR_CODES = setOf(4001, 4003, 4005, 4004)
         private val DEFAULT_DIRECT_PLAY_CONTAINERS = "mkv,mp4,ts,mov,webm,m4v,mpegts"
         private val STRIPPED_AUTH_QUERY_PARAMS = setOf("api_key", "apikey", "x-emby-token", "token")
 
@@ -980,19 +979,6 @@ class JellyfinClient(
                 .fragment(null)
                 .build()
                 .toString()
-        }
-
-        fun shouldFallbackToTranscode(
-            errorCode: Int,
-            httpCode: Int?,
-            isUnrecognizedFormat: Boolean,
-            isAudioErr: Boolean,
-            audioRetryAttempted: Boolean,
-        ): Boolean {
-            if (httpCode in setOf(401, 403, 404, 410)) return false
-            if (isUnrecognizedFormat) return true
-            if (errorCode in JELLYFIN_TRANSCODE_ERROR_CODES) return true
-            return isAudioErr && audioRetryAttempted
         }
 
         fun resolveEffectivePlaybackBitrateCapBps(

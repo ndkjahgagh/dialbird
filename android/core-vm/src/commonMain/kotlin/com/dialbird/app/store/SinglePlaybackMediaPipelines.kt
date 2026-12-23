@@ -1228,13 +1228,18 @@ internal class SinglePlaybackMediaPipelines(
         automaticSubtitles = automaticSubtitles,
     )
 
-    fun reopenPlexAt(target: ActivePlaybackTarget.PlexItemTarget, titleMs: Long, resume: Boolean) {
+    fun reopenPlexAt(
+        target: ActivePlaybackTarget.PlexItemTarget,
+        titleMs: Long,
+        resume: Boolean,
+        mode: PlexPlaybackMode = target.plan.playbackMode,
+    ) {
         planPlexPlayback(
             item = target.item,
             nextEpisode = target.nextEpisode,
             episodeQueue = target.episodeQueue,
             startOver = false,
-            modeOverride = target.plan.playbackMode,
+            modeOverride = mode,
             overrideStartPositionMs = titleMs,
             selectedAudioStreamId = null,
             selectedSubtitleStreamId = null,

@@ -1119,7 +1119,8 @@ extension ApplePlayerSlotHandle {
                                     // H20: Generic END_FILE errors are not transport blocks; allow core retry/failover.
                                     transportErrorMessage: nil,
                                     isBehindLiveWindow: false,
-                                    isUnrecognizedFormat: false,
+                                    isUnrecognizedFormat: errCode == Int32(MPV_ERROR_UNKNOWN_FORMAT.rawValue)
+                                        && httpStatus == nil && self.currentConfig?.isLive == false,
                                     isAudioDecoderError: false,
                                     isDecoderFailure: false,
                                     isCodecResourceExhausted: false,

@@ -154,6 +154,7 @@ internal object LibMpvNative {
     const val MPV_END_FILE_REASON_STOP = 2
     const val MPV_END_FILE_REASON_QUIT = 3
     const val MPV_END_FILE_REASON_ERROR = 4
+    const val MPV_ERROR_UNKNOWN_FORMAT = -17
 
     // mpv_render_param_type
     const val MPV_RENDER_PARAM_INVALID = 0

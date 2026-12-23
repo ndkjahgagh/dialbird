@@ -1212,6 +1212,8 @@ class LibMpvPlaybackEngine(
                             activeProxySessionUrl?.let { activePlaybackProxy?.emptyHttpResponse(it) } == true,
                         transportErrorMessage = attribution.transportErrorMessage,
                         isBlockedByNetworkPolicy = attribution.isBlockedByNetworkPolicy,
+                        isUnrecognizedFormat = err == LibMpvNative.MPV_ERROR_UNKNOWN_FORMAT &&
+                            httpCode == null && proxyFailure == null && !currentConfig.isLive,
                     )
                     dispatchListeners {
                         if (openGeneration.get() != gen || currentRequest !== savedReq) return@dispatchListeners
