@@ -35,7 +35,6 @@ import com.dialbird.app.sports.FeedHealthStore
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.GameFeedOption
 import com.dialbird.app.sports.GameScorecardPolicy
-import com.dialbird.app.sports.GuideSummaryCache
 import com.dialbird.app.sports.MyTeamCard
 import com.dialbird.app.sports.MyTeamConfig
 import com.dialbird.app.sports.MyTeamsSchedulePolicy
@@ -991,31 +990,6 @@ class RecordingSmbAndSportsRemediationTest {
     // =========================================================================
     // 4. Sports Subsystem (P1-38, P2-37, P2-38)
     // =========================================================================
-
-    @Test
-    fun guideSummaryCache_delayMillisAvoidsUnderflow_andRefreshRollsBackOnThrow() {
-        val ch1 = ChannelEntity(channelId = "c1", sourceId = "s1", streamRef = "u1", title = "One")
-        val ch2 = ChannelEntity(channelId = "c2", sourceId = "s1", streamRef = "u2", title = "Two")
-        val cache = GuideSummaryCache(listOf(ch1, ch2))
-
-        // Before first refresh (nextRefresh == Long.MIN_VALUE), delayMillis must return 1_000L (NOT 60_000L underflow!)
-        assertEquals(1_000L, cache.delayMillis(1_700_000_000L))
-
-        val p1 = EpgProgramEntity(sourceId = "s1", tvgIdLower = "c1", startEpochSec = 100L, endEpochSec = 200L, title = "Show 1", description = "long desc")
-        val initial = cache.refresh(110L) { _, _, _ -> mapOf("c1" to listOf(p1)) }
-        assertNotNull(initial)
-        assertEquals("", initial["c1"]?.single()?.description)
-
-        // If load throws on a later refresh, internal state must remain untouched (no half-updated cache)
-        assertFailsWith<IllegalStateException> {
-            cache.refresh(210L) { _, _, _ -> throw IllegalStateException("db busy") }
-        }
-        // Subsequent retry at the same timestamp MUST still execute and succeed
-        val p2 = EpgProgramEntity(sourceId = "s1", tvgIdLower = "c1", startEpochSec = 200L, endEpochSec = 300L, title = "Show 2")
-        val retried = cache.refresh(210L) { _, _, _ -> mapOf("c1" to listOf(p2)) }
-        assertNotNull(retried)
-        assertEquals("Show 2", retried["c1"]?.single()?.title)
-    }
 
     @Test
     fun espnClient_validatesSportPath_rechecksBackoffUnderSemaphore_gatesSec_andParsesBoxScoreObjectScores() = runTest {

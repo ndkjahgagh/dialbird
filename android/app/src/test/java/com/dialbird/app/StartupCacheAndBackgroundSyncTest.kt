@@ -205,32 +205,9 @@ class StartupCacheAndBackgroundSyncTest {
     }
 
     @Test
-    fun guideSummaryCacheSkipsUnchangedRefreshAndAppliesOffsetsInBuildSummaryMap() {
+    fun guideSummaryMapAppliesSourceAndChannelOffsets() {
         val now = 1_750_000_000L
         val ch = sampleChannel("c1", sourceId = "s1", tvgIdLower = "espn.us")
-        val progNow = EpgProgramEntity(
-            sourceId = "s1",
-            tvgIdLower = "espn.us",
-            startEpochSec = now - 600L,
-            endEpochSec = now + 1800L,
-            title = "SportsCenter",
-        )
-        val progNext = EpgProgramEntity(
-            sourceId = "s1",
-            tvgIdLower = "espn.us",
-            startEpochSec = now + 1800L,
-            endEpochSec = now + 5400L,
-            title = "NBA Tonight",
-        )
-        val cache = GuideSummaryCache(listOf(ch))
-        val first = cache.refresh(now) { _, _, _ -> mapOf("c1" to listOf(progNow, progNext)) }
-        assertNotNull(first)
-        assertEquals(listOf("SportsCenter", "NBA Tonight"), first!!["c1"]?.map { it.title })
-
-        // Re-running before next boundary returns null (no redundant UI update).
-        val unchanged = cache.refresh(now + 10L) { _, _, _ -> mapOf("c1" to listOf(progNow, progNext)) }
-        assertNull(unchanged)
-
         // Static summary builder applies source + channel EPG offset minutes.
         val source = PlaylistSourceEntity(
             id = "s1",

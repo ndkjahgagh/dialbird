@@ -24,7 +24,6 @@ import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.desktop.DesktopOs
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.LanArtworkOriginPolicy
-import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexEndpointProbeResult
@@ -158,8 +157,6 @@ class V340CoreDataPlexTest {
         assertNotNull(LanArtworkOriginPolicy.pinnedLanOriginFor(plexLanHost, 32400, origins))
         assertNotNull(LanArtworkOriginPolicy.pinnedLanOriginFor(plexTailscaleHost, 32400, origins))
         assertNull(LanArtworkOriginPolicy.pinnedLanOriginFor("192-168-0-99.attacker.plex.direct", 32400, origins))
-        assertTrue(LanHostAddressPolicy.isAllowedPlexOriginUrl("https://$plexLanHost:32400/identity", plexCfg.lanBaseUrls))
-        assertFalse(LanHostAddressPolicy.isAllowedPlexOriginUrl("https://$plexLoopbackHost:32400/identity", plexCfg.lanBaseUrls))
 
         // Verify IptvHttpClient permits source-scoped LAN/Tailscale/*.plex.direct while blocking unscoped public->LAN SSRF
         val fakeDns = object : Dns {

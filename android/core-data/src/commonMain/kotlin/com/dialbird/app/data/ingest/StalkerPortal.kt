@@ -250,14 +250,6 @@ class StalkerPortal(
         }
     }
 
-    suspend fun guideAsync(sourceId: String, channelIds: Map<String, String>): List<EpgProgramEntity> {
-        val collected = ArrayList<EpgProgramEntity>()
-        guideStreamingAsync(sourceId = sourceId, channelIds = channelIds, batchSize = 500) { chunk ->
-            collected.addAll(chunk)
-        }
-        return collected
-    }
-
     suspend fun guideStreamingAsync(
         sourceId: String,
         channelIds: Map<String, String>,
@@ -717,79 +709,6 @@ class StalkerPortal(
         } finally {
             if (!keepOpen) runCatching { resp.close() }
         }
-    }
-
-    private suspend fun callRawBytesAsync(
-        type: String,
-        action: String,
-        params: Map<String, String> = emptyMap(),
-        authenticated: Boolean = true,
-        post: Boolean = false,
-        allowReauth: Boolean = true,
-    ): ByteArray {
-        val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
-        val fields = mapOf("type" to type, "action" to action, "JsHttpRequest" to "1-xml") + params
-        val allowLan = StreamUrlResolver.isPrivateLanHostString(currentEndpoint.host)
-        val usedToken = tokenRef.value
-        val hdrs = LinkedHashMap<String, String>().apply {
-            put("User-Agent", agent)
-            put("X-User-Agent", "Model: MAG254; Link: Ethernet")
-            if (authenticated) put("Authorization", "Bearer $usedToken")
-        }
-        val targetUrl = if (post) {
-            currentEndpoint.toString()
-        } else {
-            currentEndpoint.newBuilder().apply {
-                fields.forEach { (k, v) -> addQueryParameter(k, v) }
-            }.build().toString()
-        }
-
-        val resp = httpClient.executeRawAsync(
-            HttpRequestSpec(
-                url = targetUrl,
-                method = if (post) "POST" else "GET",
-                headers = hdrs,
-                userAgent = null,
-                formBody = if (post) fields.entries.map { it.key to it.value } else null,
-                zonePolicy = IptvHttpClient.OriginZonePolicy(
-                    allowPrivateLan = allowLan,
-                    lanOnly = allowLan,
-                    rootOriginHost = currentEndpoint.host,
-                ),
-                maxResponseBytes = 32L * 1024L * 1024L,
-                cookieHeader = "mac=" + secrets.portalMac.uppercase() + "; stb_lang=en; timezone=UTC",
-            ),
-        )
-        val canReauth = authenticated && allowReauth
-        if (resp.code == 404 || resp.code == 405) throw MissingEndpoint()
-        if ((resp.code == 401 || resp.code == 403) && canReauth) {
-            connectMutex.withLock {
-                if (!connectedRef.value || tokenRef.value == usedToken) connectLocked()
-            }
-            return callRawBytesAsync(type, action, params, authenticated = true, post = post, allowReauth = false)
-        }
-        if (resp.code !in 200..299) throw IOException("Portal $action failed (HTTP ${resp.code})")
-        if (resp.bodyBytes.isEmpty()) throw IOException("Empty portal reply")
-        // Detect small HTTP 200 JSON / text auth-failure replies without materializing giant 32 MiB payloads as String.
-        if (authenticated && resp.bodyBytes.size <= 4096) {
-            val headText = resp.bodyBytes.decodeToString().trimStart('\uFEFF', ' ', '\r', '\n', '\t')
-            val isAuthErr = headText.contains("Authorization failed", ignoreCase = true) ||
-                runCatching {
-                    val obj = Json.parseToJsonElement(headText) as? JsonObject ?: return@runCatching false
-                    val js = obj["js"]
-                    js == null || js is JsonNull
-                }.getOrDefault(false)
-            if (isAuthErr) {
-                if (canReauth) {
-                    connectMutex.withLock {
-                        if (!connectedRef.value || tokenRef.value == usedToken) connectLocked()
-                    }
-                    return callRawBytesAsync(type, action, params, authenticated = true, post = post, allowReauth = false)
-                }
-                throw IOException("Portal did not authorize this device")
-            }
-        }
-        return resp.bodyBytes
     }
 
     private suspend fun callAsync(

@@ -59,7 +59,8 @@ class PortalAndRecordingPolicyTest {
         val portal = connect()
         var live = ""
         portal.channelsAsync { channel, cmd -> assertEquals("Match.One", channel.tvgId); assertEquals("Sports", channel.rawGroup); live = cmd }
-        assertEquals("Final", portal.guideAsync("s", mapOf("24" to "Match.One")).single().title)
+        portal.guideStreamingAsync("s", mapOf("24" to "Match.One")) { assertEquals("Final", it.single().title) }
+            .also { assertEquals(1, it) }
         val replay = portal.sportsReplaysAsync("s") { "protected/$it" }.single()
         assertEquals(listOf("9"), catalogRequests)
         assertEquals("protected/vod:1", replay.streamRef)

@@ -297,7 +297,9 @@ class WaveP21ARemediationTest {
         assertEquals(listOf("espn.us:Game A", "espn.us:Game B", "nfl.us:Game C"), collected)
 
         payloadMode.set(1)
-        val direct = portal.guideAsync("src1", mapOf("10" to "espn.us"))
+        val direct = buildList {
+            portal.guideStreamingAsync("src1", mapOf("10" to "espn.us")) { addAll(it) }
+        }
         assertEquals(1, direct.size)
         assertEquals("Direct Map Show", direct.first().title)
 

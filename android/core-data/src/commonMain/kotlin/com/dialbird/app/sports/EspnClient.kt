@@ -170,10 +170,6 @@ class EspnClient(
         }
     }
 
-    fun backoffUntilMs(bucketKey: String): Long? = synchronized(cacheLock) {
-        backoffByBucket[bucketKey]?.blockedUntilMs
-    }
-
     private class HttpStatusException(val statusCode: Int) : IOException("HTTP $statusCode")
 
     private suspend fun fetchTextWithRateLimitBackoff(
