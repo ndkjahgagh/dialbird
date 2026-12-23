@@ -1,6 +1,7 @@
 package com.dialbird.app.player
 
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -41,6 +42,25 @@ class VideoFrameStallDetectorTest {
         assertFalse(detector.sample(40_000, 1, true))
         assertFalse(detector.sample(41_000, 2, true))
         assertTrue(detector.sample(53_000, 2, true))
+    }
+
+    @Test
+    fun sustainedProgressAllowsAnotherReport() {
+        for ((rearmAfterMs, expected) in listOf(60_000L to listOf(12L, 142L), null to listOf(12L))) {
+            val detector = VideoFrameStallDetector(rearmAfterMs = rearmAfterMs)
+            // Frozen until 20 s, 30 s of progress, a 10 s freeze, 70 s of progress, frozen again.
+            val reports = (0L..160L).filter { s ->
+                val token = when {
+                    s < 20L -> 0L
+                    s < 50L -> s
+                    s < 60L -> 49L
+                    s < 131L -> s
+                    else -> 130L
+                }
+                detector.sample(s * 1_000L, token, true)
+            }
+            assertEquals(expected, reports)
+        }
     }
 
     @Test

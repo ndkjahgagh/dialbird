@@ -17,18 +17,19 @@ class DesktopVideoProgressTest {
     )
 
     @Test
-    fun onlyVisiblePlayingLiveVideoIsEligible() {
-        assertTrue(ready.canObserveLiveVideo(true, true, false))
-        assertTrue(ready.copy(isMultiView = true).canObserveLiveVideo(true, true, false))
-        assertFalse(ready.canObserveLiveVideo(false, true, false))
-        assertFalse(ready.canObserveLiveVideo(true, false, false))
-        assertFalse(ready.canObserveLiveVideo(true, true, true))
+    fun onlyVisiblePlayingVideoIsEligible() {
+        assertTrue(ready.canObserveVideo(true, true, false))
+        assertTrue(ready.copy(isLive = false).canObserveVideo(true, true, false))
+        assertTrue(ready.copy(isMultiView = true).canObserveVideo(true, true, false))
+        assertFalse(ready.canObserveVideo(false, true, false))
+        assertFalse(ready.canObserveVideo(true, false, false))
+        assertFalse(ready.canObserveVideo(true, true, true))
         listOf(
             ready.copy(status = SlotPlaybackStatus.ENDED), ready.copy(hasMediaItem = false),
-            ready.copy(isLive = false), ready.copy(isPlaying = false), ready.copy(playWhenReady = false),
+            ready.copy(isPlaying = false), ready.copy(playWhenReady = false),
             ready.copy(isConnecting = true), ready.copy(isBuffering = true), ready.copy(videoWidth = 0),
             ready.copy(firstFrameRendered = false), ready.copy(videoFpsFloat = 0.1f),
-        ).forEach { assertFalse(it.canObserveLiveVideo(true, true, false)) }
+        ).forEach { assertFalse(it.canObserveVideo(true, true, false)) }
     }
 
     @Test

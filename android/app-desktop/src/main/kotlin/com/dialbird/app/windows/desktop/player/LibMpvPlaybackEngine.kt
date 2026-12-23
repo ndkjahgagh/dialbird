@@ -949,7 +949,7 @@ class LibMpvPlaybackEngine(
         private fun observingOutput(gen: Long, epoch: Long): Boolean {
             if (!ownsOutput(gen) || epoch != observationEpoch.get() || playingGen != gen) return false
             val state = _slots.value[slotId] ?: return false
-            return state.canObserveLiveVideo(
+            return state.canObserveVideo(
                 visible = focusedSurfaces.containsKey(slotId) && (!initializedInWidMode || attachedNativeWid != 0L),
                 activeVideo = videoTrackGen == gen && firstFrameSeenForGen == gen,
                 interrupted = coreIdle || isPausedState || renderPaused || backgroundAudioOnly || wasPausedForCache,
@@ -994,8 +994,11 @@ class LibMpvPlaybackEngine(
                 }
                 if (tile) return@launch
                 if (observingOutput(gen, epoch)) {
+                    val config = currentConfig
                     openInternal(
-                        request, currentConfig, expectedOpenGen = gen,
+                        request,
+                        if (config.isLive) config else config.copy(startPositionMs = cachedPositionMs),
+                        expectedOpenGen = gen,
                         internalReopenState = snapshotReopenState(mpv),
                     )
                 }

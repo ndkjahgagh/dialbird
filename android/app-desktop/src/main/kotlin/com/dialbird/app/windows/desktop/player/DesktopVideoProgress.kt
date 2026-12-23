@@ -4,9 +4,9 @@ import com.dialbird.app.player.VideoFrameStallDetector
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
 
-/** A single live slot. All samples run on its mpv event thread, including after a surface restart. */
+/** A single slot. All samples run on its mpv event thread, including after a surface restart. */
 internal class DesktopVideoProgress {
-    private val detector = VideoFrameStallDetector(requireProgressBeforeArming = true)
+    private val detector = VideoFrameStallDetector(requireProgressBeforeArming = true, rearmAfterMs = 60_000L)
     private var channel: String? = null
     private var tileGeneration: Long? = null
     private var epoch = -1L
@@ -27,11 +27,11 @@ internal class DesktopVideoProgress {
     }
 }
 
-internal fun PlayerSlotState.canObserveLiveVideo(
+internal fun PlayerSlotState.canObserveVideo(
     visible: Boolean,
     activeVideo: Boolean,
     interrupted: Boolean,
 ): Boolean =
-    visible && activeVideo && !interrupted && channelId.isNotBlank() && isLive && hasMediaItem &&
+    visible && activeVideo && !interrupted && channelId.isNotBlank() && hasMediaItem &&
         status == SlotPlaybackStatus.READY && isPlaying && playWhenReady && !isConnecting && !isBuffering &&
         firstFrameRendered && videoWidth > 0 && videoHeight > 0 && (videoFpsFloat == 0f || videoFpsFloat >= 1f)
