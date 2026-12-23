@@ -17,8 +17,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Wayland and headless Mesa sessions render via GPU without requiring an X11 `DISPLAY`, and falls
  * back to `EGL_DEFAULT_DISPLAY` PBuffer when surfaceless EGL is unavailable.
  *
- * Never calls `eglTerminate` on `EGL_DEFAULT_DISPLAY` because terminating the process-global
- * default display invalidates Compose/Skiko's own EGL contexts and surfaces across the JVM.
+ * Never terminates a display. Every caller gets the same process-wide display, and terminating the default
+ * one invalidates Compose/Skiko's contexts. Terminating the surfaceless one unloads the graphics driver, and
+ * a thread that used it then crashes the process when it exits. `eglInitialize` may be called repeatedly.
  */
 internal object LinuxEglGlContext {
     internal const val EGL_PLATFORM_SURFACELESS_MESA = 0x31DD
@@ -39,51 +40,6 @@ internal object LinuxEglGlContext {
     private const val EGL_CONTEXT_MAJOR_VERSION = 0x3098
     private const val EGL_CONTEXT_MINOR_VERSION = 0x30FB
 
-    /**
-     * Thread-safe process-wide reference counter per shared `EGLDisplay` handle.
-     * Ensures `eglInitialize` runs on `0 -> 1` and optional `terminateDisplay` runs ONLY on `1 -> 0`
-     * for isolated non-default platform displays (never terminating `EGL_DEFAULT_DISPLAY`).
-     */
-    internal class EglDisplayRefCounter {
-        private val lock = Any()
-        private val counts = HashMap<Long, Int>()
-
-        fun acquire(displayHandle: Long, initializeDisplay: () -> Boolean): Boolean = synchronized(lock) {
-            if (displayHandle == 0L) return false
-            val current = counts[displayHandle] ?: 0
-            if (current > 0) {
-                counts[displayHandle] = current + 1
-                return true
-            }
-            if (!initializeDisplay()) {
-                return false
-            }
-            counts[displayHandle] = 1
-            true
-        }
-
-        fun release(displayHandle: Long, terminateDisplay: () -> Boolean): Boolean = synchronized(lock) {
-            if (displayHandle == 0L) return false
-            val current = counts[displayHandle] ?: 0
-            when {
-                current <= 0 -> false
-                current == 1 -> {
-                    counts.remove(displayHandle)
-                    terminateDisplay()
-                    true
-                }
-                else -> {
-                    counts[displayHandle] = current - 1
-                    false
-                }
-            }
-        }
-
-        fun refCount(displayHandle: Long): Int = synchronized(lock) { counts[displayHandle] ?: 0 }
-    }
-
-    internal val sharedDisplayRefCounter = EglDisplayRefCounter()
-
     internal interface EglLib : Library {
         fun eglGetDisplay(displayId: Pointer?): Pointer?
         fun eglInitialize(dpy: Pointer, major: IntByReference?, minor: IntByReference?): Boolean
@@ -100,7 +56,6 @@ internal object LinuxEglGlContext {
         fun eglMakeCurrent(dpy: Pointer, draw: Pointer?, read: Pointer?, ctx: Pointer?): Boolean
         fun eglDestroySurface(dpy: Pointer, surface: Pointer): Boolean
         fun eglDestroyContext(dpy: Pointer, ctx: Pointer): Boolean
-        fun eglTerminate(dpy: Pointer): Boolean
         fun eglGetProcAddress(procname: String): Pointer?
         fun eglQueryString(dpy: Pointer?, name: Int): String?
     }
@@ -121,7 +76,6 @@ internal object LinuxEglGlContext {
         val eglContext: Pointer,
         internal val isSurfaceless: Boolean = surface == null,
         internal val isDefaultDisplay: Boolean = !isSurfaceless,
-        private val displayRefCounter: EglDisplayRefCounter = sharedDisplayRefCounter,
         private val onReleaseTargets: (() -> Unit)? = null,
     ) : DesktopGlContext {
         private val closed = AtomicBoolean(false)
@@ -179,14 +133,6 @@ internal object LinuxEglGlContext {
             surface?.let { s ->
                 runCatching { egl.eglDestroySurface(display, s) }
             }
-            displayRefCounter.release(Pointer.nativeValue(display)) {
-                // Never call eglTerminate on EGL_DEFAULT_DISPLAY: it invalidates Skiko/Compose's display.
-                if (isDefaultDisplay) {
-                    false
-                } else {
-                    runCatching { egl.eglTerminate(display) }.getOrDefault(false)
-                }
-            }
         }
     }
 
@@ -198,7 +144,6 @@ internal object LinuxEglGlContext {
             egl = egl,
             glLib = glLib,
             sharedContext = sharedContext,
-            displayRefCounter = sharedDisplayRefCounter,
         )
     }
 
@@ -221,7 +166,6 @@ internal object LinuxEglGlContext {
         egl: EglLib,
         glLib: NativeLibrary?,
         sharedContext: Pointer? = null,
-        displayRefCounter: EglDisplayRefCounter = sharedDisplayRefCounter,
         skipGlPipelineCheckForTest: Boolean = false,
         getPlatformDisplayExt: ((platform: Int, nativeDisplay: Pointer?, attribList: IntArray?) -> Pointer?)? = null,
     ): DesktopGlContext? {
@@ -230,18 +174,16 @@ internal object LinuxEglGlContext {
             egl = egl,
             glLib = glLib,
             sharedContext = sharedContext,
-            displayRefCounter = displayRefCounter,
             skipGlPipelineCheckForTest = skipGlPipelineCheckForTest,
             getPlatformDisplayExt = getPlatformDisplayExt,
         )
         if (surfaceless != null) return surfaceless
 
-        // 2. Fall back to EGL_DEFAULT_DISPLAY PBuffer (never calling eglTerminate on the shared default display).
+        // 2. Fall back to EGL_DEFAULT_DISPLAY PBuffer.
         return tryCreateDefaultDisplayPbufferSurface(
             egl = egl,
             glLib = glLib,
             sharedContext = sharedContext,
-            displayRefCounter = displayRefCounter,
             skipGlPipelineCheckForTest = skipGlPipelineCheckForTest,
         )
     }
@@ -250,7 +192,6 @@ internal object LinuxEglGlContext {
         egl: EglLib,
         glLib: NativeLibrary?,
         sharedContext: Pointer?,
-        displayRefCounter: EglDisplayRefCounter,
         skipGlPipelineCheckForTest: Boolean,
         getPlatformDisplayExt: ((Int, Pointer?, IntArray?) -> Pointer?)?,
     ): DesktopGlContext? = runCatching {
@@ -260,14 +201,8 @@ internal object LinuxEglGlContext {
         }
         val platformDisplayFn = getPlatformDisplayExt ?: defaultGetPlatformDisplayExt(egl) ?: return null
         val display = platformDisplayFn(EGL_PLATFORM_SURFACELESS_MESA, null, null) ?: return null
-        val displayHandle = Pointer.nativeValue(display)
-        if (displayHandle == 0L) return null
-        if (!displayRefCounter.acquire(displayHandle) {
-                egl.eglInitialize(display, IntByReference(), IntByReference())
-            }
-        ) {
-            return null
-        }
+        if (Pointer.nativeValue(display) == 0L) return null
+        if (!egl.eglInitialize(display, IntByReference(), IntByReference())) return null
 
         var ctx: Pointer? = null
         var transferredOwnership = false
@@ -306,7 +241,6 @@ internal object LinuxEglGlContext {
                 eglContext = ctx,
                 isSurfaceless = true,
                 isDefaultDisplay = false,
-                displayRefCounter = displayRefCounter,
             )
             if (!skipGlPipelineCheckForTest && (!offscreen.isReady || isSoftwareGlRenderer(offscreen))) {
                 transferredOwnership = true
@@ -319,9 +253,6 @@ internal object LinuxEglGlContext {
             if (!transferredOwnership) {
                 runCatching { egl.eglMakeCurrent(display, null, null, null) }
                 ctx?.let { runCatching { egl.eglDestroyContext(display, it) } }
-                displayRefCounter.release(displayHandle) {
-                    runCatching { egl.eglTerminate(display) }.getOrDefault(false)
-                }
             }
         }
     }.getOrNull()
@@ -330,18 +261,11 @@ internal object LinuxEglGlContext {
         egl: EglLib,
         glLib: NativeLibrary?,
         sharedContext: Pointer?,
-        displayRefCounter: EglDisplayRefCounter,
         skipGlPipelineCheckForTest: Boolean,
     ): DesktopGlContext? = runCatching {
         val display = egl.eglGetDisplay(null) ?: return null
-        val displayHandle = Pointer.nativeValue(display)
-        if (displayHandle == 0L) return null
-        if (!displayRefCounter.acquire(displayHandle) {
-                egl.eglInitialize(display, IntByReference(), IntByReference())
-            }
-        ) {
-            return null
-        }
+        if (Pointer.nativeValue(display) == 0L) return null
+        if (!egl.eglInitialize(display, IntByReference(), IntByReference())) return null
 
         var surface: Pointer? = null
         var ctx: Pointer? = null
@@ -379,7 +303,6 @@ internal object LinuxEglGlContext {
                 eglContext = ctx,
                 isSurfaceless = false,
                 isDefaultDisplay = true,
-                displayRefCounter = displayRefCounter,
             )
             if (!skipGlPipelineCheckForTest && (!offscreen.isReady || isSoftwareGlRenderer(offscreen))) {
                 transferredOwnership = true
@@ -393,8 +316,6 @@ internal object LinuxEglGlContext {
                 runCatching { egl.eglMakeCurrent(display, null, null, null) }
                 ctx?.let { runCatching { egl.eglDestroyContext(display, it) } }
                 surface?.let { runCatching { egl.eglDestroySurface(display, it) } }
-                // Never call eglTerminate on EGL_DEFAULT_DISPLAY even on failed init.
-                displayRefCounter.release(displayHandle) { false }
             }
         }
     }.getOrNull()

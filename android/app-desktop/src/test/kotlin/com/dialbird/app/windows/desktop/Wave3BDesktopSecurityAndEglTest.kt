@@ -34,13 +34,15 @@ class Wave3BDesktopSecurityAndEglTest {
         val surfaceIds = AtomicInteger(0x2000)
         val contextIds = AtomicInteger(0x3000)
         val initializeCount = AtomicInteger(0)
-        val terminateCount = AtomicInteger(0)
         val destroyContextCalls = CopyOnWriteArrayList<Long>()
         val destroySurfaceCalls = CopyOnWriteArrayList<Long>()
         val failNextCreateContext = AtomicBoolean(false)
 
-        // 1. Default display PBuffer fallback: must NEVER call eglTerminate(EGL_DEFAULT_DISPLAY),
-        //    so Skiko/Compose's process-wide EGL display stays intact even when all tiles close.
+        // No display may ever be terminated: that breaks Skiko/Compose's contexts on the default display, and on
+        // the surfaceless one it unloads the driver under threads that still run its exit handlers.
+        assertTrue(LinuxEglGlContext.EglLib::class.java.methods.none { it.name == "eglTerminate" })
+
+        // 1. Default display PBuffer fallback.
         val fakeDefaultEgl = object : LinuxEglGlContext.EglLib {
             override fun eglGetDisplay(displayId: Pointer?): Pointer = sharedDisplay
             override fun eglInitialize(dpy: Pointer, major: IntByReference?, minor: IntByReference?): Boolean {
@@ -79,32 +81,24 @@ class Wave3BDesktopSecurityAndEglTest {
                 destroyContextCalls.add(Pointer.nativeValue(ctx))
                 return true
             }
-            override fun eglTerminate(dpy: Pointer): Boolean {
-                terminateCount.incrementAndGet()
-                return true
-            }
             override fun eglGetProcAddress(procname: String): Pointer? = null
             override fun eglQueryString(dpy: Pointer?, name: Int): String? = null
         }
 
-        val refCounter = LinuxEglGlContext.EglDisplayRefCounter()
-        val displayKey = Pointer.nativeValue(sharedDisplay)
 
         val tiles = (0 until 4).map { idx ->
             val tile = LinuxEglGlContext.createOffscreenPboSurfaceInternal(
                 egl = fakeDefaultEgl,
                 glLib = null,
                 sharedContext = null,
-                displayRefCounter = refCounter,
                 skipGlPipelineCheckForTest = true,
             )
             assertNotNull("Expected tile $idx created", tile)
             tile!!
         }
 
-        assertEquals(1, initializeCount.get())
-        assertEquals(4, refCounter.refCount(displayKey))
-        assertEquals(0, terminateCount.get())
+        assertTrue("A display must be initialized before use", initializeCount.get() > 0)
+        assertTrue("No tile may be closed yet", destroyContextCalls.isEmpty())
 
         // Failed creation on a 5th attempt while 4 tiles are active must clean up its orphaned surface and never terminate.
         failNextCreateContext.set(true)
@@ -112,13 +106,11 @@ class Wave3BDesktopSecurityAndEglTest {
             LinuxEglGlContext.createOffscreenPboSurfaceInternal(
                 egl = fakeDefaultEgl,
                 glLib = null,
-                displayRefCounter = refCounter,
                 skipGlPipelineCheckForTest = true,
             ),
         )
         failNextCreateContext.set(false)
-        assertEquals(4, refCounter.refCount(displayKey))
-        assertEquals(0, terminateCount.get())
+        assertTrue("A failed tile must not close another one", destroyContextCalls.isEmpty())
         assertEquals("Failed tile creation must clean up its orphaned pbuffer surface", 1, destroySurfaceCalls.size)
         destroySurfaceCalls.clear()
 
@@ -126,23 +118,17 @@ class Wave3BDesktopSecurityAndEglTest {
         tiles[1].close()
         tiles[1].close() // idempotent
         tiles[2].close()
-        assertEquals(1, refCounter.refCount(displayKey))
-        assertEquals(0, terminateCount.get())
+        assertEquals(3, destroyContextCalls.size)
 
-        // Closing the final default-display tile drops refcount to 0, destroys all 4 contexts/surfaces,
-        // and STILL never calls eglTerminate(EGL_DEFAULT_DISPLAY).
+        // Closing the final tile has destroyed all 4 contexts and surfaces.
         tiles[3].close()
-        assertEquals(0, refCounter.refCount(displayKey))
-        assertEquals("EGL_DEFAULT_DISPLAY must never be terminated", 0, terminateCount.get())
         assertEquals(4, destroyContextCalls.size)
         assertEquals(4, destroySurfaceCalls.size)
 
         // 2. Pure Wayland / headless Mesa path: EGL_PLATFORM_SURFACELESS_MESA + EGL_KHR_surfaceless_context
-        //    is preferred over EGL_DEFAULT_DISPLAY, creates zero pbuffer surfaces, and terminates its isolated
-        //    platform display cleanly when the final tile closes.
+        //    is preferred over EGL_DEFAULT_DISPLAY, and creates zero pbuffer surfaces.
         val surfacelessDisplay = Pointer.createConstant(0x5555L)
         val slInitCount = AtomicInteger(0)
-        val slTerminateCount = AtomicInteger(0)
         val slPbufferCalls = AtomicInteger(0)
         val slMakeCurrentNullSurfaceCalls = AtomicInteger(0)
         val slDestroyCtxCalls = AtomicInteger(0)
@@ -187,10 +173,6 @@ class Wave3BDesktopSecurityAndEglTest {
                 slDestroyCtxCalls.incrementAndGet()
                 return true
             }
-            override fun eglTerminate(dpy: Pointer): Boolean {
-                slTerminateCount.incrementAndGet()
-                return true
-            }
             override fun eglGetProcAddress(procname: String): Pointer? = null
             override fun eglQueryString(dpy: Pointer?, name: Int): String? = when {
                 dpy == null && name == LinuxEglGlContext.EGL_EXTENSIONS ->
@@ -201,12 +183,10 @@ class Wave3BDesktopSecurityAndEglTest {
             }
         }
 
-        val slRefCounter = LinuxEglGlContext.EglDisplayRefCounter()
         val slTiles = (0 until 2).map {
             val ctx = LinuxEglGlContext.createOffscreenPboSurfaceInternal(
                 egl = fakeSurfacelessEgl,
                 glLib = null,
-                displayRefCounter = slRefCounter,
                 skipGlPipelineCheckForTest = true,
                 getPlatformDisplayExt = { platform, _, _ ->
                     requestedPlatforms.add(platform)
@@ -220,13 +200,11 @@ class Wave3BDesktopSecurityAndEglTest {
         assertTrue(slTiles.all { it.isSurfaceless && !it.isDefaultDisplay })
         assertEquals(0, slPbufferCalls.get())
         assertEquals(2, slMakeCurrentNullSurfaceCalls.get())
-        assertEquals(1, slInitCount.get())
-        assertEquals(0, slTerminateCount.get())
+        assertTrue(slInitCount.get() > 0)
 
         slTiles[0].close()
-        assertEquals(0, slTerminateCount.get())
+        assertEquals(1, slDestroyCtxCalls.get())
         slTiles[1].close()
-        assertEquals(1, slTerminateCount.get())
         assertEquals(2, slDestroyCtxCalls.get())
     }
     @Test
