@@ -410,6 +410,8 @@ object SmartChannelMapper {
     private val GUIDE_FILLER_RE = Regex(
         """\bno (live )?(games?|events?|match(es)?|fights?|races?|broadcasts?) """ +
             """(right now|scheduled|today|tonight|currently|available|airing|at this time)\b|""" +
+            """\bno (active|further|upcoming|scheduled) (games?|events?|match(es)?|fights?|races?|broadcasts?)\b|""" +
+            """^\s*past\s*:.*\b(vs?|at)\b|""" +
             """^\s*(next|upcoming) (scheduled )?(game|event|match|fight|race)\s*[:\-–—]|^\s*upcoming\s*[:\-–—]""",
         RegexOption.IGNORE_CASE,
     )

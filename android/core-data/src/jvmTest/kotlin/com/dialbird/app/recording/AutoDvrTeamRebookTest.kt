@@ -133,6 +133,8 @@ class AutoDvrTeamRebookTest {
             "Next Gen Lions",
             "No Game No Life: Lions",
             "Lions: The Game Tonight",
+            "Lions Past: The Glory Years",
+            "Past: A Lions Story",
         )
         for (type in listOf(AutoDvrRuleTypes.TEAM, AutoDvrRuleTypes.KEYWORD)) {
             assertEquals(
@@ -143,6 +145,8 @@ class AutoDvrTeamRebookTest {
                     "Lions: No games scheduled",
                     "Next game: Detroit Lions at Chicago Bears at 02/19/2027 2:35 PM EST",
                     "Upcoming - Detroit Lions at Chicago Bears",
+                    "Past: Detroit Lions vs Chicago Bears",
+                    "Lions Event Slot \u2014 No active game",
                     *real,
                 ),
                 type,
@@ -157,9 +161,10 @@ class AutoDvrTeamRebookTest {
                 rules = listOf(rule.copy(ruleType = type)),
                 upcomingPrograms = listOf(
                     airing("a", "Detroit Lions event feed", subtitle = "Next scheduled game: Detroit Lions at Chicago Bears"),
+                    airing("c", "Detroit Lions event feed", subtitle = "No further game time published in this schedule."),
                     airing("b", "NFL Football", subtitle = "Detroit Lions at Chicago Bears"),
                 ),
-                channels = listOf(channel("a", 1080), channel("b", 480)),
+                channels = listOf(channel("a", 1080), channel("b", 480), channel("c", 1080)),
                 existingRecordings = emptyList(),
                 nowSec = nowSec,
             ).candidates.map { it.channel.channelId }

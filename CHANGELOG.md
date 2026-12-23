@@ -25,7 +25,7 @@ The local database moves to Room schema `v18`. Existing watch progress is kept, 
 
 ### Fixed
 
-- Guide filler such as "No game right now", "Next game: …" or an "event feed" waiting for the next scheduled game is no longer recorded by team and keyword rules, listed under Events or announced by follow alerts.
+- Guide filler such as "No game right now", "Next game: …", "Past: …" or an "event feed" waiting for the next scheduled game is no longer recorded by team and keyword rules, listed under Events or announced by follow alerts.
 - A college team's rule no longer records local news and talk shows that only name its state, such as "Good Morning Arkansas".
 - The recording notification no longer says "Dialbird is being recorded" in Spanish, French, Arabic, Hindi and Chinese.
 - Public streams and subtitles played with the mpv engine on Android go through Dialbird's guarded connection, so a redirect or DNS change cannot send a request to a device on your home network. Sources on your own network still play directly.
