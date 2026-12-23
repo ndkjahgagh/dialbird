@@ -149,4 +149,27 @@ class AutoDvrTeamRebookTest {
             )
         }
     }
+
+    @Test
+    fun programsTheGuideLabelsAsSomethingElseAreNotTheTeam() {
+        fun booked(title: String, category: String, type: String = AutoDvrRuleTypes.TEAM) =
+            AutoDvrRuleEvaluator.planNewProgramsToSchedule(
+                rules = listOf(rule.copy(matchQuery = "Arkansas", ruleType = type)),
+                upcomingPrograms = listOf(airing("a", title).copy(category = category)),
+                channels = listOf(channel("a", 1080)),
+                existingRecordings = emptyList(),
+                nowSec = nowSec,
+            ).candidates.isNotEmpty()
+
+        assertEquals(false, booked("Live: Good Morning Arkansas", "Series, News"))
+        assertEquals(false, booked("Arkansas Today at Noon", "News"))
+        assertEquals(false, booked("Arkansas Style", "Series, Newsmagazine"))
+        assertEquals(true, booked("Arkansas at Auburn", "Sports, College Football"))
+        assertEquals(true, booked("Arkansas Football Weekly", "Series, Sports talk"))
+        assertEquals(true, booked("Arkansas at Auburn", "Special, Basketball"))
+        assertEquals(true, booked("Arkansas at Auburn", ""))
+        assertEquals(true, booked("Arkansas at Auburn", "Series"))
+        assertEquals(true, booked("Arkansas vs. Auburn", "News"))
+        assertEquals(true, booked("Live: Good Morning Arkansas", "Series, News", AutoDvrRuleTypes.KEYWORD))
+    }
 }

@@ -127,6 +127,27 @@ object AutoDvrRuleEvaluator {
         "tampa bay", "tennessee", "texas", "utah", "vegas", "virginia", "washington", "wisconsin",
     )
 
+    private val SPORT_CATEGORY_RE = Regex(
+        """sport|deporte|esporte|ball\b|f[u\u00FA]tbol|futebol|calcio|soccer|hockey|golf|tennis|racing|motor|boxing|wrestling|rugby|""" +
+            """cricket|lacrosse|martial|olympic|\b(nfl|w?nba|mlb|nhl|mls|ncaa|ufc|mma|nascar)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val NON_SPORT_CATEGORY_RE = Regex(
+        """\b(news|newsmagazine|weather|talk|public affairs|movies?|films?|sitcom|drama|soap|reality|documentary|""" +
+            """cooking|travel|children|kids|game show|religious|consumer|shopping)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val VERSUS_RE = Regex("""\bvs?\b""", RegexOption.IGNORE_CASE)
+
+    /**
+     * A college team's name is often just its state, so local news names it too. Only a guide that labels the
+     * program as something else rules it out; unlabelled programs still count.
+     */
+    private fun isLabelledNonSport(prog: EpgProgramEntity): Boolean =
+        NON_SPORT_CATEGORY_RE.containsMatchIn(prog.category) &&
+            !SPORT_CATEGORY_RE.containsMatchIn(prog.category) &&
+            !VERSUS_RE.containsMatchIn(prog.title) && !VERSUS_RE.containsMatchIn(prog.subtitle)
+
     fun sanitizeTeamAliasTerms(
         query: String,
         teamAliasesByQuery: Map<String, List<String>>,
@@ -465,7 +486,7 @@ object AutoDvrRuleEvaluator {
                     // 1. Match EPG programs against title + subtitle ONLY (not description) to prevent false team triggers (P1-DVR-01).
                     for (prog in validPrograms) {
                         if (rule.newOnly && prog.isPreviouslyShown) continue
-                        if (SmartChannelMapper.isGuideFiller(prog.title)) continue
+                        if (SmartChannelMapper.isGuideFiller(prog.title) || isLabelledNonSport(prog)) continue
                         val haystack = buildString {
                             append(prog.title)
                             if (prog.subtitle.isNotBlank()) append(' ').append(prog.subtitle)
