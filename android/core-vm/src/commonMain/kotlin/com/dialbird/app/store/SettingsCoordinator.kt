@@ -716,6 +716,7 @@ internal class SettingsCoordinator(
         internal const val JOB_TV_HOME_WATCH_NEXT = "tv_home_watch_next"
         internal const val JOB_ZAP_DEBOUNCE = "zap_debounce"
         internal const val JOB_ERROR_RECOVERY = "error_recovery"
+        internal const val JOB_TUNE_DEADLINE = "tune_deadline"
         internal const val JOB_STALL_WATCHDOG = "stall_watchdog"
 
         internal fun resolveNonEqualThemeScheduleMinute(

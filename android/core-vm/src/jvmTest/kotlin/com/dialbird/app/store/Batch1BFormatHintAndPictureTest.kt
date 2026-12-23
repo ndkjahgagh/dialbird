@@ -1,6 +1,7 @@
 package com.dialbird.app.store
 
 import com.dialbird.app.player.PictureAdjustments
+import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.player.StreamFormat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -38,6 +39,19 @@ class Batch1BFormatHintAndPictureTest {
 
         nowMs += 30_000L
         assertNull(cache.get("ch3"))
+    }
+
+    @Test
+    fun rememberedPlayerExpiresSoonerThanARememberedFormat() {
+        var nowMs = 0L
+        val cache = StreamFormatHintCache(clockMs = { nowMs })
+        cache.put("format", "src1", StreamFormat.HLS, flipXtreamUrl = false)
+        cache.put("player", "src1", StreamFormat.AUTO, flipXtreamUrl = false, engine = PlaybackEnginePreference.COMPATIBILITY)
+        assertEquals(PlaybackEnginePreference.COMPATIBILITY, cache.get("player")?.engine)
+
+        nowMs = StreamFormatHintCache.ENGINE_TTL_MS
+        assertNull(cache.get("player"))
+        assertNotNull(cache.get("format"))
     }
 
     @Test

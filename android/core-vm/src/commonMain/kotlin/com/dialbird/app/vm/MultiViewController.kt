@@ -1364,7 +1364,7 @@ class MultiViewController(
         }
         if (transportRetry && prevSlot != null) playerPool.stopStream(prevSlot)
         val hint = if (resetRecovery && forcedFormat == StreamFormat.AUTO && overrideUrl.isNullOrBlank() && ch.drmScheme.isBlank()) {
-            streamFormatHintCache?.get(ch.channelId)?.takeIf { it.sourceId == ch.sourceId }
+            streamFormatHintCache?.get(ch.channelId)?.takeIf { it.sourceId == ch.sourceId && it.format != StreamFormat.AUTO }
         } else null
         val hintedAltUrl = if (hint?.flipXtreamUrl == true) {
             StreamUrlResolver.alternateXtreamLiveUrl(baseReq.url)

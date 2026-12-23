@@ -4,6 +4,7 @@ import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.ActiveSeriesEpisodeOption
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.DialbirdStoreKeys
+import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.GameFeedOption
 import com.dialbird.app.MainUiState
@@ -178,6 +179,9 @@ internal class SinglePlaybackCoordinator(
     }
 
     val singleSessionTriedChannelIds = mutableSetOf<String>()
+
+    /** Provider accounts that refused a stream for lack of connections: false after the one retry, true once refused again. */
+    internal val accountRefusals = mutableMapOf<String, Boolean>()
     var singlePlayerBackupDnsIndex: Int = 0
     var pendingZapChannelId: String? = null
     private var zapPreviewShown: Boolean = false
@@ -186,6 +190,9 @@ internal class SinglePlaybackCoordinator(
     @Volatile private var lastZapPressElapsedMs: Long = -1L
     internal var slot0UsedFormatHintChannelId: String? = null
     internal var slot0FormatFlipUsedAltUrl: Boolean = false
+
+    /** The player that opened slot 0, or empty when a particular one was asked for. */
+    private var slot0OpenedBackend: String = ""
     internal var slot0ActiveSourceId: String = ""
     internal var slot0ActiveCatchupFormat: String? = null
     internal var slot0ActiveCatchupSourceId: String = ""
@@ -294,6 +301,7 @@ internal class SinglePlaybackCoordinator(
         store.uiStateHolder.update(stateUpdate)
         store.clearSubtitleCuesInternal()
         store.storePlatform.savedStateSetString(DialbirdStoreKeys.KEY_PLAYER_CHANNEL_ID, savedChannelId)
+        if (target is ActivePlaybackTarget.LiveChannel) recovery.startTuneDeadline()
     }
 
     fun dispatchSlot0Open(
@@ -356,8 +364,9 @@ internal class SinglePlaybackCoordinator(
         }
     }
 
-    fun cancelSlot0Recovery() {
+    fun cancelSlot0Recovery(keepTuneDeadline: Boolean = false) {
         store.jobs.cancel(SettingsCoordinator.JOB_ERROR_RECOVERY)
+        if (!keepTuneDeadline) store.jobs.cancel(SettingsCoordinator.JOB_TUNE_DEADLINE)
         store.jobs.cancel(SettingsCoordinator.JOB_STALL_WATCHDOG)
         cancelSustainedPlay()
     }
@@ -369,6 +378,7 @@ internal class SinglePlaybackCoordinator(
 
     /** Failure limits start afresh only after slot 0 has played without interruption for a while. */
     private fun armSustainedPlay(slot: PlayerSlotState) {
+        store.jobs.cancel(SettingsCoordinator.JOB_TUNE_DEADLINE)
         cancelSustainedPlay()
         val chId = slot.channelId
         sustainedPlay = SustainedPlay(
@@ -379,6 +389,7 @@ internal class SinglePlaybackCoordinator(
         ) {
             backgroundLiveAudioReloadCount = 0
             singleSessionTriedChannelIds.clear()
+            accountRefusals.clear()
             store.circuitBreakerInternal.resetChannelFailures(slot.currentStreamUrl)
             if (chId.isNotEmpty()) {
                 singleSessionTriedChannelIds.add(chId)
@@ -422,6 +433,8 @@ internal class SinglePlaybackCoordinator(
             nonLiveFinished = false
             soughtAfterEndMs = null
             val liveSlot = store.slotState0Internal()
+            slot0OpenedBackend = liveSlot?.activeEngineBackend.orEmpty()
+                .takeIf { request.preferredEngine == PlaybackEnginePreference.AUTO }.orEmpty()
             if (liveSlot != null && liveSlot.channelId.isNotEmpty() && liveSlot.channelId != config.channelId) {
                 return@launchKeyed
             }
@@ -604,11 +617,19 @@ internal class SinglePlaybackCoordinator(
                     }
                     val chId = store.uiStateHolder.value.singlePlayer.activeChannelId
                     val srcId = slot0ActiveSourceId.ifBlank { store.uiStateHolder.value.singlePlayer.activeSourceId }
-                    if (slot.isLive && slot.formatFlipAttempted && slot.format != StreamFormat.AUTO && chId.isNotEmpty() && srcId.isNotEmpty()) {
-                        store.streamFormatHintCache.put(chId, srcId, slot.format, slot0FormatFlipUsedAltUrl)
+                    val fellBackToMpv = slot0OpenedBackend == "Media3" && slot.activeEngineBackend == "libmpv"
+                    val isDrm = (store.activeTarget as? ActivePlaybackTarget.LiveChannel)?.channel?.drmScheme?.isNotBlank() == true
+                    if (slot.isLive && (slot.formatFlipAttempted || (fellBackToMpv && !isDrm))) {
+                        val formatLearned = slot.formatFlipAttempted || slot0UsedFormatHintChannelId == chId
+                        store.streamFormatHintCache.put(
+                            chId,
+                            srcId,
+                            if (formatLearned) slot.format else StreamFormat.AUTO,
+                            formatLearned && slot0FormatFlipUsedAltUrl,
+                            if (fellBackToMpv) PlaybackEnginePreference.COMPATIBILITY else PlaybackEnginePreference.AUTO,
+                        )
                     }
                     slot0UsedFormatHintChannelId = null
-                    slot0FormatFlipUsedAltUrl = false
                     if (slot0CatchupFormatDiscovered && slot0ActiveCatchupFormat != null && slot0ActiveCatchupSourceId.isNotEmpty()) {
                         com.dialbird.app.data.config.CatchupTemplateEngine.setXtreamTimeshiftFormat(
                             slot0ActiveCatchupSourceId,
@@ -1308,6 +1329,7 @@ internal class SinglePlaybackCoordinator(
         }
         store.releaseMultiViewPlayers()
         singleSessionTriedChannelIds.clear()
+        accountRefusals.clear()
         singlePlayerBackupDnsIndex = 0
     }
 
@@ -2358,21 +2380,28 @@ internal class SinglePlaybackCoordinator(
         singlePlayerBackupDnsIndex = backupDnsIndex
         slot0ActiveSourceId = channel.sourceId
         val baseReq = liveRequestAtDnsIndex(channel, backupDnsIndex, preparingSinglePlayer = true)
-        val hint = if (baseReq != null && forcedFormat == StreamFormat.AUTO && overrideUrl.isNullOrBlank() && channel.drmScheme.isBlank()) {
+        val cached = if (baseReq != null && channel.drmScheme.isBlank()) {
             store.streamFormatHintCache.get(channel.channelId)?.takeIf { it.sourceId == channel.sourceId }
         } else null
+        val hint = cached?.takeIf {
+            it.format != StreamFormat.AUTO && forcedFormat == StreamFormat.AUTO && overrideUrl.isNullOrBlank()
+        }
+        val hintedEngine = cached?.engine?.takeIf {
+            it != PlaybackEnginePreference.AUTO && baseReq?.preferredEngine == PlaybackEnginePreference.AUTO
+        }
         val effFormat = hint?.format ?: forcedFormat
         val hintedAltUrl = if (hint?.flipXtreamUrl == true && baseReq != null) {
             StreamUrlResolver.alternateXtreamLiveUrl(baseReq.url)
         } else null
-        if (hint != null) {
+        if (hint != null || hintedEngine != null) {
             slot0UsedFormatHintChannelId = channel.channelId
         }
+        if (overrideUrl.isNullOrBlank()) slot0FormatFlipUsedAltUrl = !hintedAltUrl.isNullOrBlank()
         val req = when {
             baseReq != null && !overrideUrl.isNullOrBlank() -> baseReq.copy(url = overrideUrl)
             baseReq != null && !hintedAltUrl.isNullOrBlank() -> baseReq.copy(url = hintedAltUrl)
             else -> baseReq
-        }
+        }?.let { if (hintedEngine != null) it.copy(preferredEngine = hintedEngine) else it }
         if (req == null) {
             stopStaleSlot0(channel.channelId, isLive = true)
             store.uiStateHolder.update {
@@ -2828,6 +2857,7 @@ internal class SinglePlaybackCoordinator(
         val slot0 = store.slot0HandleInternal()
         if (wasAfrPaused || state0.isPlaying || state0.playWhenReady) {
             store.jobs.cancel(SettingsCoordinator.JOB_ERROR_RECOVERY)
+            store.jobs.cancel(SettingsCoordinator.JOB_TUNE_DEADLINE)
             slot0.pause()
             store.uiStateHolder.update { cur -> cur.copy(singlePlayer = cur.singlePlayer.copy(isPaused = true)) }
             persistCurrentNonLiveProgress()
@@ -2873,6 +2903,7 @@ internal class SinglePlaybackCoordinator(
         val hasLease = slot0.ownsCapacityLease()
         if (hasLease && state0.isConnecting && state0.channelId == state.singlePlayer.activeChannelId) {
             slot0.setPlayWhenReady(true)
+            if (state.singlePlayer.isLiveStream) recovery.startTuneDeadline()
             val usesExternalHeartbeat = store.activeTarget is ActivePlaybackTarget.JellyfinItemTarget ||
                 store.activeTarget is ActivePlaybackTarget.PlexItemTarget
             if (!state.singlePlayer.isLiveStream && !usesExternalHeartbeat) startWatchProgressTracker()
@@ -2990,6 +3021,7 @@ internal class SinglePlaybackCoordinator(
             return
         }
         store.jobs.cancel(SettingsCoordinator.JOB_ERROR_RECOVERY)
+        store.jobs.cancel(SettingsCoordinator.JOB_TUNE_DEADLINE)
         val wasAfrPaused = store.hostLifecycle.pausedByAfrResync
         store.hostLifecycle.pausedByAfrResync = false
         store.jobs.cancel(HostLifecycleCoordinator.JOB_AFR_RESYNC)

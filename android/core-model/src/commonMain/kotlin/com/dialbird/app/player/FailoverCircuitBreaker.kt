@@ -154,6 +154,7 @@ class FailoverCircuitBreaker(
         isAudioCodecFallbackCandidate: Boolean = false,
         audioFallbackAlreadyAttempted: Boolean = false,
         retryAfterMs: Long? = null,
+        accountRefusalRetry: Boolean = false,
     ): Pair<PlaybackEventDisposition, Long> = synchronized(lock) {
         val chanKey = canonicalKey(streamUrl)
         val pruneHorizon = nowMs - maxOf(windowMs, rapidEofWindowMs, failureWindowMs)
@@ -227,6 +228,9 @@ class FailoverCircuitBreaker(
         if (failCount >= maxConsecutiveFailuresPerUrl) {
             return@synchronized PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
         }
+
+        // The provider may still be releasing the previous connection.
+        if (accountRefusalRetry) return@synchronized PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY to 5_000L
 
         if (isMultiViewTile) {
             return@synchronized PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L

@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
@@ -11,9 +12,11 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
 import com.dialbird.app.player.MediaTrackOption
+import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.SavedSubtitleMode
 import com.dialbird.app.player.SavedTrackDescriptor
+import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TrackType
 import com.dialbird.app.player.VodTrackPreferenceEntry
 import com.dialbird.app.player.api.PlayerSlotState
@@ -40,7 +43,7 @@ class SinglePlaybackRecoveryTest {
     private fun channel(id: String, streamId: Int, sourceId: String = "s1") = ChannelEntity(
         channelId = id,
         sourceId = sourceId,
-        streamRef = streamId.toString(),
+        streamRef = "xtream:live:$streamId.ts",
         title = "News $id",
         rawGroup = "News",
     )
@@ -195,5 +198,156 @@ class SinglePlaybackRecoveryTest {
         val shown = track("en", "en", 3, selected = true)
         repeat(2) { showTracks(engine) { it.copy(subtitleTracks = listOf(shown)) } }
         assertEquals(List(2) { TrackType.TEXT to null }, engine.trackCalls)
+    }
+
+    private fun host(url: String) = url.substringAfter("://").substringBefore('/')
+
+    @Test
+    fun accountRefusalWaitsOnceThenLeavesTheAccount() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val main = channel("one", 101)
+        val sameAccount = channel("two", 102)
+        val otherAccount = channel("three", 103, sourceId = "s2")
+        seed(store, db, secrets, listOf(main, sameAccount, otherAccount), mirrors = listOf("https://mirror.example.com"))
+        store.uiStateHolder.update {
+            it.copy(channelPrefs = mapOf("one" to ChannelPrefEntity("one", backupChannelId = "two", backupChannelIdsJson = """["three"]""")))
+        }
+        store.streamFormatHintCache.put("one", "s1", StreamFormat.HLS, flipXtreamUrl = true)
+        tune(store, engine, main)
+        val hinted = engine.openCalls.last()
+
+        store.fail(SlotErrorEvent(httpStatusCode = 458))
+        assertTrue(awaitCondition(8_000L) { engine.openCalls.size == 2 })
+        assertEquals(hinted.request.url, engine.openCalls.last().request.url)
+        assertEquals(StreamFormat.HLS, engine.openCalls.last().config.forcedFormat)
+        assertEquals(StreamFormat.HLS, store.streamFormatHintCache.get("one")?.format)
+
+        store.fail(SlotErrorEvent(httpStatusCode = 458))
+        assertTrue(awaitCondition { engine.openCalls.size == 3 })
+        assertEquals("three", engine.openCalls.last().config.channelId)
+        assertEquals("s2.example.com", host(engine.openCalls.last().request.url))
+    }
+
+    @Test
+    fun earlyForbiddenIsRetriedInPlaceOnlyOnSingleConnectionAccounts() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val single = channel("one", 101)
+        seed(store, db, secrets, listOf(single), mirrors = listOf("https://mirror.example.com"))
+        tune(store, engine, single)
+        store.fail(SlotErrorEvent(httpStatusCode = 403))
+        assertTrue(awaitCondition(8_000L) { engine.openCalls.size == 2 })
+        store.fail(SlotErrorEvent(httpStatusCode = 403))
+        assertTrue(awaitCondition { engine.openCalls.size == 3 })
+        assertEquals(
+            listOf("s1.example.com", "s1.example.com", "mirror.example.com"),
+            engine.openCalls.map { host(it.request.url) },
+        )
+    }
+
+    @Test
+    fun earlyForbiddenGoesToTheMirrorWhenMoreConnectionsAreAllowed() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val news = channel("one", 101)
+        seed(store, db, secrets, listOf(news), mirrors = listOf("https://mirror.example.com"), maxConnections = 2)
+        tune(store, engine, news)
+        store.fail(SlotErrorEvent(httpStatusCode = 403))
+        assertTrue(awaitCondition { engine.openCalls.size == 2 })
+        assertEquals("mirror.example.com", host(engine.openCalls.last().request.url))
+    }
+
+    private fun DialbirdStore.tuneFailed() = uiState.value.singlePlayer.errorMessage != null
+
+    @Test
+    fun liveTuneStopsAtTheTimeLimitAcrossMirrorsAndReportsTheLastFailure() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val news = channel("one", 101)
+        seed(store, db, secrets, listOf(news), mirrors = listOf("https://mirror.example.com"), maxConnections = 2)
+        store.singlePlayback.recovery.liveTuneLimitMs = 1_500L
+        val started = System.nanoTime()
+        tune(store, engine, news)
+        delay(500L)
+        store.fail(SlotErrorEvent(httpStatusCode = 503))
+        assertTrue(awaitCondition { engine.openCalls.size == 2 })
+        assertFalse(store.tuneFailed())
+        assertTrue(awaitCondition { store.tuneFailed() })
+        assertTrue((System.nanoTime() - started) / 1_000_000L < 2_300L)
+        assertEquals(503, store.uiState.value.singlePlayer.lastFailureHttpCode)
+        assertFalse(store.uiState.value.singlePlayer.isBuffering)
+        assertEquals(SlotPlaybackStatus.IDLE, engine.slots.value[0]?.status)
+
+        store.retryCurrentStream()
+        assertTrue(awaitCondition { engine.openCalls.size == 3 })
+        delay(300L)
+        assertFalse(store.tuneFailed())
+        assertTrue(awaitCondition { store.tuneFailed() })
+    }
+
+    @Test
+    fun pictureRadioAndPauseEndTheTuneLimit() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val news = channel("one", 101)
+        seed(store, db, secrets, listOf(news))
+        store.singlePlayback.recovery.liveTuneLimitMs = 400L
+
+        tune(store, engine, news)
+        engine.emitFirstFrame()
+        delay(50L)
+        engine.emitStatus(0, SlotPlaybackStatus.BUFFERING)
+        delay(600L)
+        assertFalse(store.tuneFailed())
+
+        store.retryCurrentStream()
+        assertTrue(awaitCondition { engine.openCalls.size == 2 })
+        engine.seedSlotState(engine.slots.value.getValue(0).copy(isRadio = true, isPlaying = true, isBuffering = false))
+        delay(600L)
+        assertFalse(store.tuneFailed())
+
+        store.retryCurrentStream()
+        assertTrue(awaitCondition { engine.openCalls.size == 3 })
+        store.pauseSinglePlayerIfPlaying()
+        delay(600L)
+        assertFalse(store.tuneFailed())
+    }
+
+    @Test
+    fun rateLimitWaitExtendsTheTuneLimit() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val news = channel("one", 101)
+        seed(store, db, secrets, listOf(news))
+        store.singlePlayback.recovery.liveTuneLimitMs = 400L
+        tune(store, engine, news)
+        store.fail(SlotErrorEvent(httpStatusCode = 429))
+        assertTrue(awaitCondition(8_000L) { engine.openCalls.size == 2 || store.tuneFailed() })
+        assertFalse(store.tuneFailed())
+        assertTrue(awaitCondition { store.tuneFailed() })
+    }
+
+    @Test
+    fun channelThatNeededTheCompatibilityPlayerOpensInItNextTime() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val news = channel("one", 101)
+        val sport = channel("two", 102)
+        seed(store, db, secrets, listOf(news, sport))
+        engine.openedBackend = "Media3"
+        fun lastEngine() = engine.openCalls.last().request.preferredEngine
+
+        tune(store, engine, news)
+        assertEquals(PlaybackEnginePreference.AUTO, lastEngine())
+        engine.emitFirstFrame { it.copy(activeEngineBackend = "libmpv") }
+        assertTrue(awaitCondition { store.streamFormatHintCache.get("one") != null })
+        assertEquals(StreamFormat.AUTO, store.streamFormatHintCache.get("one")?.format)
+
+        engine.openedBackend = "libmpv"
+        tune(store, engine, sport)
+        engine.emitFirstFrame()
+        delay(100L)
+        assertEquals(null, store.streamFormatHintCache.get("two"))
+
+        tune(store, engine, news)
+        assertEquals(PlaybackEnginePreference.COMPATIBILITY, lastEngine())
+        store.fail(SlotErrorEvent(httpStatusCode = 500))
+        assertTrue(awaitCondition { engine.openCalls.size == 4 })
+        assertEquals(PlaybackEnginePreference.AUTO, lastEngine())
+
+        store.streamFormatHintCache.put("one", "s1", StreamFormat.AUTO, false, PlaybackEnginePreference.COMPATIBILITY)
+        store.uiStateHolder.update {
+            it.copy(channelPrefs = mapOf("one" to ChannelPrefEntity("one", preferredEngine = "PRIMARY")))
+        }
+        store.retryCurrentStream()
+        assertTrue(awaitCondition { engine.openCalls.size == 5 })
+        assertEquals(PlaybackEnginePreference.PRIMARY, lastEngine())
     }
 }

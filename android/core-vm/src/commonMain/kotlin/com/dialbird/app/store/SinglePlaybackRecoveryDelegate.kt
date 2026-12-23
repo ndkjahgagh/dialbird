@@ -1,6 +1,7 @@
 package com.dialbird.app.store
 
 import com.dialbird.app.DialbirdStore
+import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.sports.GameFeedOption
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.mapping.ChannelGrouping
@@ -51,6 +52,9 @@ internal class SinglePlaybackRecoveryDelegate(
     private val store: DialbirdStore,
     private val playback: SinglePlaybackCoordinator,
 ) {
+    internal var liveTuneLimitMs = 30_000L
+    private var lastTuneFailure: SlotFailure? = null
+
     // ==================== DECODER SWITCH, RETRY, FAILOVER & RECOVERY ====================
 
     fun switchSinglePlayerDecoder(mode: VideoDecoderMode) {
@@ -142,6 +146,7 @@ internal class SinglePlaybackRecoveryDelegate(
         val offlineDl = playback.activeOfflineDownload
         if (target == null && offlineDl == null) return
         playback.waitingForConnectivitySlot0 = false
+        playback.accountRefusals.clear()
         val rememberedPos = playback.rememberedNonLivePositionMs()
         val curOfflinePos = if (target == null && offlineDl != null && store.playbackEngine.hasSlot(0)) {
             store.slot0HandleInternal().currentPositionMs()?.takeIf { it > 0L }
@@ -181,6 +186,7 @@ internal class SinglePlaybackRecoveryDelegate(
             )
             return
         }
+        if (target is ActivePlaybackTarget.LiveChannel && resumePlayback) startTuneDeadline()
         when (target!!) {
             is ActivePlaybackTarget.LiveChannel -> playback.startChannelPlayback(
                 channel = target.channel,
@@ -275,7 +281,7 @@ internal class SinglePlaybackRecoveryDelegate(
 
     /** `P1-20`: Shared live peer transition cancelling stale recovery jobs and refreshing EPG/variants. */
     private fun transitionLivePlayerToPeer(peer: ChannelEntity, nextFeedIdx: Int) {
-        playback.cancelSlot0Recovery()
+        playback.cancelSlot0Recovery(keepTuneDeadline = true)
         val st = store.uiStateHolder.value
         val nowSec = store.storePlatform.currentTimeMs() / 1000L
         val nowProg = EpgSelectionPolicy.selectCurrentAndNext(st.epgByChannelId[peer.channelId].orEmpty(), nowSec).first
@@ -344,6 +350,7 @@ internal class SinglePlaybackRecoveryDelegate(
         }
         store.activeTarget = peerTarget
         transitionLivePlayerToPeer(peer, nextFeedIdx)
+        startTuneDeadline()
     }
 
     /**
@@ -654,6 +661,7 @@ internal class SinglePlaybackRecoveryDelegate(
             st.singlePlayer.videoDecoderOverride == VideoDecoderMode.SOFTWARE
         store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
             if (store.activeTarget !== target || !store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen) return@launchTracked
+            if (target is ActivePlaybackTarget.LiveChannel && intent) startTuneDeadline()
             startTargetPlaybackAtDnsIndex(
                 target = target,
                 resumePlayback = intent,
@@ -721,6 +729,24 @@ internal class SinglePlaybackRecoveryDelegate(
         val isDecoderFailure: Boolean = false,
         val httpCode: Int? = null,
     )
+
+    /** Ends a live tune that still shows nothing after [liveTuneLimitMs], however many feeds were tried meanwhile. */
+    fun startTuneDeadline(holdMs: Long = 0L) {
+        if (holdMs == 0L) lastTuneFailure = null
+        store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_TUNE_DEADLINE, store.mainImmediate) {
+            delay(holdMs + liveTuneLimitMs)
+            val sp = store.uiStateHolder.value.singlePlayer
+            val slot = store.slotState0Internal()
+            val showing = slot?.firstFrameRendered == true || (slot?.status == SlotPlaybackStatus.READY && slot.isPlaying)
+            if (!sp.isSinglePlayerOpen || sp.isPaused || sp.errorMessage != null || showing) return@launchKeyed
+            store.jobs.cancel(SettingsCoordinator.JOB_ERROR_RECOVERY)
+            playback.cancelPendingSlot0Open()
+            if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().stop(clearItems = false)
+            failSinglePlayer(
+                lastTuneFailure ?: SlotFailure(store.str(VmStringKey.ERR_CHANNEL_COULD_NOT_PLAY), PlaybackErrorCode.UNAVAILABLE),
+            )
+        }
+    }
 
     private fun failSinglePlayer(failure: SlotFailure, paused: Boolean = false, recordHttp: Boolean = true) {
         store.uiStateHolder.update {
@@ -983,7 +1009,7 @@ internal class SinglePlaybackRecoveryDelegate(
         state: PlayerSlotState,
     ): String? {
         if (target !is ActivePlaybackTarget.LiveChannel) return null
-        if (!state.formatFlipAttempted) return null
+        if (!state.formatFlipAttempted && !playback.slot0FormatFlipUsedAltUrl) return null
         return state.currentStreamUrl.takeIf { it.isNotBlank() }
     }
 
@@ -1093,6 +1119,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 playback.offlinePlayIntent = !store.uiStateHolder.value.singlePlayer.isPaused
             }
             playback.waitingForConnectivitySlot0 = true
+            store.jobs.cancel(SettingsCoordinator.JOB_TUNE_DEADLINE)
             playback.waitingForConnectivityDnsIndex = playback.singlePlayerBackupDnsIndex
             store.slot0HandleInternal().stop(clearItems = false)
             store.uiStateHolder.update { cur ->
@@ -1107,6 +1134,14 @@ internal class SinglePlaybackRecoveryDelegate(
             return
         }
 
+        val srcId = store.uiStateHolder.value.singlePlayer.activeSourceId
+        val hasMirrors = store.activeTarget !is ActivePlaybackTarget.JellyfinItemTarget &&
+            store.activeTarget !is ActivePlaybackTarget.PlexItemTarget && srcId != "jellyfin" && srcId != "plex"
+        val refused = PlaybackRecoveryPolicy.isAccountRefusal(httpCode)
+        val quota = playback.quotaFor(store.uiStateHolder.value, srcId)
+        // With one connection, an early 403 is often the provider still counting the previous stream.
+        val retryRefusal = slotIndex == 0 && !isMultiView && hasMirrors && quota.account !in playback.accountRefusals &&
+            (refused || (httpCode == 403 && quota.limit == 1 && state?.firstFrameRendered != true))
         val (disp, delayMs) = store.circuitBreakerInternal.classifyPlaybackEndingOrError(
             streamUrl = streamUrl,
             isLiveStream = isLive,
@@ -1122,6 +1157,7 @@ internal class SinglePlaybackRecoveryDelegate(
             isAudioCodecFallbackCandidate = isAudioErr,
             audioFallbackAlreadyAttempted = audioExtRetryAttempted,
             retryAfterMs = FailoverCircuitBreaker.parseRetryAfterMs(event.retryAfterHeader, store.storePlatform.currentTimeMs()),
+            accountRefusalRetry = retryRefusal,
         )
 
         if (disp == PlaybackEventDisposition.FALLBACK_SINGLE_VIEW && isMultiView) {
@@ -1184,6 +1220,8 @@ internal class SinglePlaybackRecoveryDelegate(
         val curTarget = store.activeTarget
         val slot0 = store.slot0HandleInternal()
         val failure = SlotFailure(failureMessage, classifiedCode, decoderFailure, httpCode)
+        lastTuneFailure = failure
+        if (retryRefusal || refused) playback.accountRefusals[quota.account] = !retryRefusal
         fun launchFenced(waitMs: Long, block: (PlayerSlotState) -> Unit) =
             launchFenced(waitMs, expectedGen, expectedChannelId, wasAfrPaused, block)
         fun tryNextDns(delayMs: Long, candidates: List<String>): Boolean {
@@ -1207,7 +1245,8 @@ internal class SinglePlaybackRecoveryDelegate(
         // v3.6.0: If a remembered live StreamFormat hint failed before first frame, drop it and retry AUTO once.
         if (curTarget is ActivePlaybackTarget.LiveChannel &&
             !state.firstFrameRendered &&
-            playback.slot0UsedFormatHintChannelId == expectedChannelId
+            playback.slot0UsedFormatHintChannelId == expectedChannelId &&
+            httpCode != 429 && !refused && !retryRefusal
         ) {
             store.streamFormatHintCache.invalidate(expectedChannelId)
             playback.slot0UsedFormatHintChannelId = null
@@ -1335,9 +1374,6 @@ internal class SinglePlaybackRecoveryDelegate(
             }
         }
 
-        val srcId = store.uiStateHolder.value.singlePlayer.activeSourceId
-        val hasMirrors = curTarget !is ActivePlaybackTarget.JellyfinItemTarget &&
-            curTarget !is ActivePlaybackTarget.PlexItemTarget && srcId != "jellyfin" && srcId != "plex"
         when (disp) {
             PlaybackEventDisposition.RETRY_ALTERNATE_FORMAT_ZERO_PENALTY -> {
                 // M123: For DRM live channels without an explicit manifest_type, try DASH on format flip.
@@ -1369,7 +1405,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 }
             }
             PlaybackEventDisposition.FAILOVER_NEXT_FEED_WITH_BACKOFF -> {
-                val candidates = if (hasMirrors) {
+                val candidates = if (hasMirrors && !refused) {
                     playback.withPlaybackSecrets(srcId) { StreamUrlResolver.resolveXtreamBaseCandidates(it) }
                 } else {
                     emptyList()
@@ -1382,7 +1418,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 if (tryNextDns(delayMs, candidates)) return
                 if (curTarget != null && curTarget !is ActivePlaybackTarget.LiveChannel) {
                     // RC-03: Terminal client/not-found HTTP errors on VOD should surface immediately once DNS candidates are exhausted.
-                    if (httpCode in setOf(401, 403, 404, 410)) {
+                    if (refused || httpCode in setOf(401, 403, 404, 410)) {
                         playback.captureSlot0NonLivePositionBeforeStop()
                         slot0.stop(clearItems = false)
                         failSinglePlayer(failure, paused = true)
@@ -1414,7 +1450,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 failSinglePlayer(failure)
             }
             PlaybackEventDisposition.CIRCUIT_OPEN_HOLD_CURRENT -> {
-                if (httpCode != 429 && curTarget != null && hasMirrors) {
+                if (httpCode != 429 && !refused && curTarget != null && hasMirrors) {
                     val candidates = playback.withPlaybackSecrets(srcId) { StreamUrlResolver.resolveXtreamBaseCandidates(it) }.orEmpty()
                     if (tryNextDns(delayMs, candidates)) return
                 }
@@ -1431,6 +1467,7 @@ internal class SinglePlaybackRecoveryDelegate(
                     store.str(VmStringKey.ERR_STREAM_INTERRUPTED_RETRYING, delayMs / 1000L)
                 }
                 store.showToast(msg)
+                if (httpCode == 429 && store.jobs.isActive(SettingsCoordinator.JOB_TUNE_DEADLINE)) startTuneDeadline(holdMs = delayMs)
                 val keepDnsIdx = playback.singlePlayerBackupDnsIndex
                 launchFenced(delayMs) { s ->
                     startTargetPlaybackAtDnsIndex(curTarget, s.preferExtensionAudio, s.format, keepDnsIdx, true, preservedFlippedLiveUrl(curTarget, s))
@@ -1442,7 +1479,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 playback.captureSlot0NonLivePositionBeforeStop()
                 slot0.stop(clearItems = false)
                 val ch = (curTarget as? ActivePlaybackTarget.LiveChannel)?.channel
-                if (ch != null && httpCode != 429) {
+                if (ch != null && httpCode != 429 && !refused) {
                     store.feedHealthStoreInternal.recordFailure(ch.channelId, ch.title, hardDead = true, nowMs = store.storePlatform.currentTimeMs())
                     store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStoreInternal.unhealthyChannelIds()) }
                 }
@@ -1454,12 +1491,14 @@ internal class SinglePlaybackRecoveryDelegate(
     private fun findNextPeer(current: ChannelEntity): ChannelEntity? {
         val state = store.uiStateHolder.value
         val projected = store.catalogProjection.enabledChannelsById[current.channelId] ?: current
+        fun isRefused(channel: ChannelEntity) =
+            playback.accountRefusals[playback.quotaFor(state, channel.sourceId).account] == true
         val explicitBackupIds = state.channelPrefs[current.channelId]?.effectiveBackupChannelIds().orEmpty()
         for (explicitBackupId in explicitBackupIds) {
             if (explicitBackupId in playback.singleSessionTriedChannelIds) continue
             val explicitMatch = (store.catalogProjection.rawEnabledChannelsById[explicitBackupId]
                 ?: state.allEnabledChannels.firstOrNull { it.channelId == explicitBackupId })
-                ?.takeIf { store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs) }
+                ?.takeIf { !isRefused(it) && store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs) }
             if (explicitMatch != null) return explicitMatch
         }
         val sourceTypeById = state.sources.associate { it.id to it.sourceType }
@@ -1476,7 +1515,7 @@ internal class SinglePlaybackRecoveryDelegate(
         for (opt in sortedOpts) {
             val match = (store.catalogProjection.rawEnabledChannelsById[opt.channelId]
                 ?: state.allEnabledChannels.firstOrNull { it.channelId == opt.channelId })
-                ?.takeIf { store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs) }
+                ?.takeIf { !isRefused(it) && store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs) }
             if (match != null && ChannelGrouping.allowsAutomaticPeer(projected, match) &&
                 !DispatcharrFailoverPolicy.isRedundantHop(current, match, sourceTypeById)
             ) return match
@@ -1489,7 +1528,7 @@ internal class SinglePlaybackRecoveryDelegate(
             healthTiers = store.feedHealthStoreInternal.healthSnapshot(),
             verifiedStats = state.verifiedStreamStats,
         ).mapNotNull { store.catalogProjection.enabledChannelsById[it.channelId] }.firstOrNull {
-            ChannelGrouping.allowsAutomaticPeer(projected, it) &&
+            !isRefused(it) && ChannelGrouping.allowsAutomaticPeer(projected, it) &&
                 store.parentalSession.allowsChannelWithPrefs(it, state.parent, state.channelPrefs) &&
                 !DispatcharrFailoverPolicy.isRedundantHop(current, it, sourceTypeById)
         }

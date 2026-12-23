@@ -1,5 +1,6 @@
 package com.dialbird.app.store
 
+import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.player.StreamFormat
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
@@ -10,11 +11,13 @@ internal data class StreamFormatHint(
     val format: StreamFormat,
     val flipXtreamUrl: Boolean,
     val expiresAtMs: Long,
+    val engine: PlaybackEnginePreference = PlaybackEnginePreference.AUTO,
 )
 
 /**
  * Bounded, TTL-scoped in-memory cache of winning live-channel [StreamFormat] overrides learned
- * after a format-flip retry succeeded with video, invalidated immediately on open failure or
+ * after a format-flip retry succeeded with video, and of the player that showed the channel after
+ * the preferred one failed. Invalidated immediately on open failure or
  * source refresh/deletion.
  */
 internal class StreamFormatHintCache(
@@ -44,13 +47,16 @@ internal class StreamFormatHintCache(
         sourceId: String,
         format: StreamFormat,
         flipXtreamUrl: Boolean,
+        engine: PlaybackEnginePreference = PlaybackEnginePreference.AUTO,
     ) {
-        if (channelId.isBlank() || sourceId.isBlank() || format == StreamFormat.AUTO) return
+        val hasEngine = engine != PlaybackEnginePreference.AUTO
+        if (channelId.isBlank() || sourceId.isBlank() || (format == StreamFormat.AUTO && !hasEngine)) return
         val hint = StreamFormatHint(
             sourceId = sourceId,
             format = format,
             flipXtreamUrl = flipXtreamUrl,
-            expiresAtMs = clockMs() + ttlMs,
+            expiresAtMs = clockMs() + if (hasEngine) minOf(ttlMs, ENGINE_TTL_MS) else ttlMs,
+            engine = engine,
         )
         synchronized(lock) {
             entries.remove(channelId)
@@ -86,5 +92,6 @@ internal class StreamFormatHintCache(
     companion object {
         const val DEFAULT_MAX_ENTRIES = 512
         const val DEFAULT_TTL_MS = 24L * 3600_000L
+        const val ENGINE_TTL_MS = 4L * 3600_000L
     }
 }

@@ -247,6 +247,19 @@ class CoreModelCommonTest {
     }
 
     @Test
+    fun accountRefusalWaitsOnTheSameStreamWithoutUsingAFeedHop() {
+        val breaker = FailoverCircuitBreaker()
+        fun classify(retry: Boolean) = breaker.classifyPlaybackEndingOrError(
+            streamUrl = "https://cdn.example/stream.ts",
+            httpStatusCode = 458,
+            nowMs = 10_000L,
+            accountRefusalRetry = retry,
+        )
+        assertEquals(PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY to 5_000L, classify(retry = true))
+        assertEquals(PlaybackEventDisposition.FAILOVER_NEXT_FEED_WITH_BACKOFF to 500L, classify(retry = false))
+    }
+
+    @Test
     fun tmdbAndUserSyncConfigsValidateConfigurationAndDefaults() {
         assertFalse(TmdbConfig().isConfigured)
         assertFalse(TmdbConfig(enabled = true, apiReadAccessToken = "   ").isConfigured)

@@ -1,6 +1,7 @@
 package com.dialbird.app.vm
 
 import com.dialbird.app.player.PlaybackErrorCode
+import com.dialbird.app.player.PlaybackRecoveryPolicy
 import com.dialbird.app.player.api.SlotErrorEvent
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -123,7 +124,7 @@ internal class ProviderReliability(private val clockMs: () -> Long) {
                 event.isDrmUnsupported || event.isEngineUnavailable || event.isCodecResourceExhausted ||
                 event.isBehindLiveWindow || event.errorCode != PlaybackErrorCode.UNAVAILABLE -> null
             event.httpStatusCode == 401 || event.httpStatusCode == 403 -> StreamOutcome.REFUSED
-            event.httpStatusCode in listOf(429, 458, 509) -> StreamOutcome.BUSY
+            event.httpStatusCode == 429 || PlaybackRecoveryPolicy.isAccountRefusal(event.httpStatusCode) -> StreamOutcome.BUSY
             event.emptyHttpResponse || event.isTransientTransportError ||
                 event.httpStatusCode != null || event.transportErrorMessage != null -> StreamOutcome.UNAVAILABLE
             else -> null

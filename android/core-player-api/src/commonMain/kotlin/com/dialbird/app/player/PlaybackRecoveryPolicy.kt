@@ -34,6 +34,9 @@ enum class PlaybackRecoveryHint {
 }
 
 object PlaybackRecoveryPolicy {
+    /** The provider account is out of connections, whichever mirror or channel is asked. */
+    fun isAccountRefusal(httpStatusCode: Int?): Boolean = httpStatusCode == 458 || httpStatusCode == 509
+
     fun classifyFailure(
         errorCode: PlaybackErrorCode,
         httpStatusCode: Int?,

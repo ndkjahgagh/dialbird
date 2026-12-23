@@ -83,6 +83,7 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
     val slotDurations = ConcurrentHashMap<Int, Long>()
     @Volatile var supportsSoftwareDecoderFlag: Boolean = true
     @Volatile var autoEmitReadyOnOpen: Boolean = false
+    @Volatile var openedBackend: String = ""
     @Volatile var ownsCapacityLeaseFlag: Boolean = false
 
     private val handles = ConcurrentHashMap<Int, FakeSlotHandle>()
@@ -162,6 +163,7 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
                     currentStreamUrl = request.url,
                     preferExtensionAudio = config.preferExtensionAudio,
                     hasMediaItem = true,
+                    activeEngineBackend = openedBackend,
                     audioGainPercent = config.engineConfig.audioGainPercent,
                 ))
             }
