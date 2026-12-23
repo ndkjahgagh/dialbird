@@ -1313,9 +1313,9 @@ internal class SinglePlaybackRecoveryDelegate(
             !curTarget.plan.isTranscode && !curTarget.plan.isOffline
         ) {
             val titleMs = slot0.currentPositionMs()?.takeIf { it > 0L }?.let(playback::playerTitlePosition)
-                ?: playback.rememberedNonLivePositionMs() ?: 0L
+                ?: playback.rememberedNonLivePositionMs() ?: playback.playerTitlePosition(0L)
             store.uiStateHolder.update { it.copy(singlePlayer = it.singlePlayer.copy(isBuffering = true)) }
-            playback.mediaPipelines.reopenPlexAt(curTarget, titleMs, resume = true, mode = PlexPlaybackMode.CONTROLLED_TRANSCODE)
+            playback.mediaPipelines.reopenPlexAt(curTarget, titleMs, resume = false, mode = PlexPlaybackMode.CONTROLLED_TRANSCODE)
             return
         }
         if (cannotPlayFile && curTarget is ActivePlaybackTarget.JellyfinItemTarget &&
@@ -1350,16 +1350,11 @@ internal class SinglePlaybackRecoveryDelegate(
                         }
                     }
                 }.getOrNull()
-                val liveState = store.slotState0Internal()
-                if (transcodePlan != null && (store.activeTarget !== curTarget || liveState?.prepGen != expectedGen)) {
-                    store.jellyfin.discardPlaybackPlan(transcodePlan)
+                if (store.activeTarget !== curTarget || store.slotState0Internal()?.prepGen != expectedGen) {
+                    transcodePlan?.let(store.jellyfin::discardPlaybackPlan)
+                    return@launchTracked
                 }
-                if (transcodePlan?.transcodeHlsUrl != null &&
-                    liveState != null &&
-                    liveState.prepGen == expectedGen &&
-                    store.jellyfin.jellyfinSessionGen.get() == expectedSessionGen &&
-                    store.activeTarget === curTarget
-                ) {
+                if (transcodePlan?.transcodeHlsUrl != null && store.jellyfin.jellyfinSessionGen.get() == expectedSessionGen) {
                     if (curTarget.plan.playSessionId != transcodePlan.playSessionId) {
                         playback.mediaPipelines.stopActiveJellyfinSessionIfNeeded(
                             target = curTarget,
@@ -1376,9 +1371,10 @@ internal class SinglePlaybackRecoveryDelegate(
                         upgraded,
                         preferExtAudio = true,
                         initialStartPositionMs = resumePos,
+                        resumePlayback = !store.uiStateHolder.value.singlePlayer.isPaused,
                         preserveTrackOverrides = true,
                     )
-                } else if (store.activeTarget === curTarget) {
+                } else {
                     failSinglePlayer(failure)
                 }
             }

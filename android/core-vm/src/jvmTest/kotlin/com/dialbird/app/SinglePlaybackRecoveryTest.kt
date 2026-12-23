@@ -2,6 +2,7 @@ package com.dialbird.app
 
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
@@ -30,12 +31,15 @@ import com.dialbird.app.player.api.SlotErrorEvent
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.plex.PlexPartSpan
 import com.dialbird.app.plex.PlexPlaybackPlan
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
 import java.net.InetAddress
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import okhttp3.Dns
@@ -475,8 +479,8 @@ class SinglePlaybackRecoveryTest {
 
     private val plexFilm = PlexMediaItem(ratingKey = "7", key = "/library/metadata/7", type = "movie", title = "Film", durationMs = 6_000_000L)
 
-    /** A server that lists [plexFilm] and agrees to convert it. */
-    private fun plexServer(decisions: MutableList<String>) = IptvHttpClient(
+    /** A server that lists [plexFilm] in [parts] files of equal length and agrees to convert it. */
+    private fun plexServer(decisions: MutableList<String>, parts: Int) = IptvHttpClient(
         IptvHttpClient.createGuardedClient(
             upstreamDns = object : Dns {
                 override fun lookup(hostname: String) = listOf(InetAddress.getByName("192.168.0.50"))
@@ -485,12 +489,15 @@ class SinglePlaybackRecoveryTest {
         ).newBuilder().addInterceptor { chain ->
             val url = chain.request().url.toString()
             if ("/transcode/universal/decision" in url) decisions += url
+            val files = (0 until parts).joinToString(",") {
+                """{"id":${2 + it},"key":"/library/parts/${2 + it}/file.mkv","duration":${6_000_000 / parts},"container":"mkv","Stream":[{"id":${30 + it},"streamType":1,"codec":"hevc"}]}"""
+            }
             val body = when {
                 "/identity" in url -> """{"MediaContainer":{"machineIdentifier":"srv-1","version":"1.41.0"}}"""
                 "/transcode/universal/decision" in url ->
                     """{"MediaContainer":{"generalDecisionCode":1001,"transcodeDecisionCode":1001,"Metadata":[{"Media":[{"container":"mpegts","bitrate":8000,"Part":[{"Stream":[{"streamType":1,"codec":"h264","decision":"transcode"}]}]}]}]}}"""
                 "/library/metadata/7" in url ->
-                    """{"MediaContainer":{"Metadata":[{"ratingKey":"7","type":"movie","title":"Film","duration":6000000,"Media":[{"id":1,"container":"mkv","Part":[{"id":2,"key":"/library/parts/2/file.mkv","duration":6000000,"container":"mkv","Stream":[{"id":3,"streamType":1,"codec":"hevc"}]}]}]}]}}"""
+                    """{"MediaContainer":{"Metadata":[{"ratingKey":"7","type":"movie","title":"Film","duration":6000000,"Media":[{"id":1,"container":"mkv","Part":[$files]}]}]}}"""
                 else -> """{"MediaContainer":{"size":0}}"""
             }
             Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
@@ -498,8 +505,10 @@ class SinglePlaybackRecoveryTest {
         }.build(),
     )
 
-    @Test
-    fun plexFileThatCannotBePlayedIsConvertedOnceFromTheSamePosition() {
+    private fun runPlexTest(
+        parts: Int = 1,
+        block: suspend (DialbirdStore, StoreTestPlaybackEngine, CopyOnWriteArrayList<String>) -> Unit,
+    ) {
         val decisions = CopyOnWriteArrayList<String>()
         val config = PlexConfig(
             enabled = true,
@@ -512,36 +521,141 @@ class SinglePlaybackRecoveryTest {
         )
         runIsolatedStoreTest(
             secrets = InMemorySecretStore().apply { setPlexConfig(config) },
-            httpClient = plexServer(decisions),
-        ) { store, _, engine, _, _, _ ->
+            httpClient = plexServer(decisions, parts),
+        ) { store, _, engine, _, _, _ -> block(store, engine, decisions) }
+    }
+
+    private suspend fun openPlexFilm(
+        store: DialbirdStore,
+        engine: StoreTestPlaybackEngine,
+        mode: PlexPlaybackMode = PlexPlaybackMode.AUTO,
+        offline: Boolean = false,
+        transcode: Boolean = false,
+        span: PlexPartSpan? = null,
+    ) {
+        store.uiStateHolder.update {
+            it.copy(
+                enabledModules = EnabledAppModules(plex = true),
+                plex = it.plex.copy(isConfigured = true, serverMachineId = "srv-1"),
+                singlePlayer = ActivePlaybackState(
+                    isSinglePlayerOpen = true, activeChannelId = "7", isLiveStream = false, isPlexPlayback = true,
+                ),
+            )
+        }
+        store.activeTarget = ActivePlaybackTarget.PlexItemTarget(
+            plexFilm,
+            PlexPlaybackPlan(
+                ratingKey = "7",
+                sessionIdentifier = "session",
+                playbackMode = mode,
+                routeTier = PlexRouteTier.LAN_HTTP,
+                primaryUrl = "https://192-168-0-50.abc.plex.direct:32400/library/parts/2/file.mkv",
+                isDirectPlay = !transcode,
+                isTranscode = transcode,
+                isOffline = offline,
+                partSpan = span,
+            ),
+        )
+        engine.acquireSlot(0).open(
+            ResolvedPlaybackRequest(url = "https://media.example.com/7", userAgent = ""),
+            SlotPlaybackConfig(channelId = "7", isLive = false, playWhenReady = true),
+        )
+        engine.slotPositions[0] = 0L
+    }
+
+    @Test
+    fun laterPartOfAPlexFilmThatFailsAtItsStartIsConvertedFromThere() = runPlexTest(parts = 2) { store, engine, decisions ->
+        val second = PlexPartSpan(mediaId = 1L, partId = 3L, startMs = 3_000_000L, durationMs = 3_000_000L, totalMs = 6_000_000L)
+        openPlexFilm(store, engine, span = second)
+        store.fail(SlotErrorEvent(isUnrecognizedFormat = true))
+        assertTrue(awaitCondition(8_000L) { engine.openCalls.size == 2 })
+        assertEquals(1, decisions.size)
+        val plan = (store.activeTarget as ActivePlaybackTarget.PlexItemTarget).plan
+        assertTrue(plan.isTranscode)
+        assertEquals(second, plan.partSpan)
+    }
+
+    @Test
+    fun pausingWhilePlexPreparesTheConversionKeepsItPaused() = runPlexTest { store, engine, _ ->
+        openPlexFilm(store, engine)
+        store.fail(SlotErrorEvent(isUnrecognizedFormat = true))
+        store.togglePauseSinglePlayer()
+        assertTrue(awaitCondition(8_000L) { engine.openCalls.size == 2 })
+        assertFalse(engine.openCalls.last().config.playWhenReady)
+        assertTrue(store.uiState.value.singlePlayer.isPaused)
+    }
+
+    /** Fails a Jellyfin file, runs [meanwhile] while the server prepares the conversion, then lets it answer. */
+    private fun runJellyfinConversion(
+        meanwhile: suspend (DialbirdStore, StoreTestPlaybackEngine) -> Unit,
+        check: suspend (DialbirdStore, StoreTestPlaybackEngine, released: List<String>) -> Unit,
+    ) {
+        val answer = CountDownLatch(1)
+        val released = CopyOnWriteArrayList<String>()
+        val server = IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = true).newBuilder().addInterceptor { chain ->
+            val url = chain.request().url
+            if (url.encodedPath.endsWith("/ActiveEncodings")) released += url.queryParameter("playSessionId").orEmpty()
+            val body = if (url.encodedPath.endsWith("/PlaybackInfo")) {
+                answer.await(20, TimeUnit.SECONDS)
+                """{"PlaySessionId":"converted","MediaSources":[{"Id":"ms1","Container":"mkv","SupportsDirectPlay":false,"SupportsTranscoding":true,"TranscodingUrl":"/videos/film/master.m3u8?PlaySessionId=converted","MediaStreams":[]}]}"""
+            } else "{}"
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(body.toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        val config = JellyfinConfig(
+            enabled = true, serverUrl = "http://192.168.1.20:8096", serverName = "Den", userId = "u1", username = "sam",
+            accessToken = "tok", deviceId = "dev-1",
+        )
+        try {
+            runIsolatedStoreTest(
+                secrets = InMemorySecretStore().apply { setJellyfinConfig(config) },
+                httpClient = IptvHttpClient(server),
+            ) { store, _, engine, _, _, _ ->
+                store.jellyfin.getOrCreateJellyfinClient()
+                openJellyfin(store, engine, durationMs = 6_000_000L, id = "film")
+                store.fail(SlotErrorEvent(isUnrecognizedFormat = true))
+                meanwhile(store, engine)
+                answer.countDown()
+                check(store, engine, released)
+            }
+        } finally {
+            answer.countDown()
+            server.dispatcher.executorService.shutdownNow()
+        }
+    }
+
+    @Test
+    fun jellyfinConversionFollowsTheCurrentPauseState() {
+        for (paused in listOf(false, true)) {
+            runJellyfinConversion({ store, _ -> if (paused) store.togglePauseSinglePlayer() }) { store, engine, _ ->
+                assertTrue(awaitCondition(8_000L) { engine.openCalls.size == 2 })
+                assertEquals(!paused, engine.openCalls.last().config.playWhenReady)
+                assertTrue((store.activeTarget as ActivePlaybackTarget.JellyfinItemTarget).usingTranscode)
+            }
+        }
+    }
+
+    @Test
+    fun jellyfinConversionThatArrivesAfterANewAttemptIsDroppedQuietly() = runJellyfinConversion(
+        meanwhile = { _, engine ->
+            engine.acquireSlot(0).open(
+                ResolvedPlaybackRequest(url = "https://media.example.com/film", userAgent = ""),
+                SlotPlaybackConfig(channelId = "film", isLive = false, playWhenReady = true),
+            )
+        },
+    ) { store, engine, released ->
+        assertTrue(awaitCondition(8_000L) { released.isNotEmpty() })
+        delay(100L)
+        assertEquals(listOf("converted"), released.toList())
+        assertEquals(null, store.uiState.value.singlePlayer.errorMessage)
+        assertEquals(2, engine.openCalls.size)
+    }
+
+    @Test
+    fun plexFileThatCannotBePlayedIsConvertedOnceFromTheSamePosition() {
+        runPlexTest { store, engine, decisions ->
             suspend fun open(mode: PlexPlaybackMode, offline: Boolean = false, transcode: Boolean = false) {
-                store.uiStateHolder.update {
-                    it.copy(
-                        enabledModules = EnabledAppModules(plex = true),
-                        plex = it.plex.copy(isConfigured = true, serverMachineId = "srv-1"),
-                        singlePlayer = ActivePlaybackState(
-                            isSinglePlayerOpen = true, activeChannelId = "7", isLiveStream = false, isPlexPlayback = true,
-                        ),
-                    )
-                }
-                store.activeTarget = ActivePlaybackTarget.PlexItemTarget(
-                    plexFilm,
-                    PlexPlaybackPlan(
-                        ratingKey = "7",
-                        sessionIdentifier = "session",
-                        playbackMode = mode,
-                        routeTier = PlexRouteTier.LAN_HTTP,
-                        primaryUrl = "https://192-168-0-50.abc.plex.direct:32400/library/parts/2/file.mkv",
-                        isDirectPlay = !transcode,
-                        isTranscode = transcode,
-                        isOffline = offline,
-                    ),
-                )
-                engine.acquireSlot(0).open(
-                    ResolvedPlaybackRequest(url = "https://media.example.com/7", userAgent = ""),
-                    SlotPlaybackConfig(channelId = "7", isLive = false, playWhenReady = true),
-                )
-                engine.slotPositions[0] = 0L
+                openPlexFilm(store, engine, mode, offline, transcode)
                 store.singlePlayback.recordNonLivePosition(1_200_000L)
             }
             val planGen = store.plexController.plexPlaybackPlanGen
@@ -588,6 +702,7 @@ class SinglePlaybackRecoveryTest {
             assertTrue(awaitCondition(8_000L) { engine.openCalls.size > opens })
             assertEquals(1, decisions.size)
             assertEquals(1_200_000L, engine.openCalls.last().config.startPositionMs)
+            assertTrue(engine.openCalls.last().config.playWhenReady)
             val converted = (store.activeTarget as ActivePlaybackTarget.PlexItemTarget).plan
             assertTrue(converted.isTranscode)
             assertFalse(replans(unplayable))
