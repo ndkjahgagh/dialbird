@@ -9,7 +9,7 @@ import kotlinx.coroutines.launch
 /**
  * Calls [onSustained] once after [intervalMs] of uninterrupted playback. A rebuffer need not emit another first
  * frame, so buffering restarts the interval at the next READY. [currentStatus] is null once the preparation this
- * was armed for has been replaced.
+ * was armed for has been replaced, and BUFFERING while playback is paused.
  */
 internal class SustainedPlay(
     private val scope: CoroutineScope,
@@ -23,9 +23,10 @@ internal class SustainedPlay(
 
     fun onStatus(status: SlotPlaybackStatus) {
         if (finished) return
+        val current = currentStatus()
         when {
-            currentStatus() == null || (status != SlotPlaybackStatus.READY && status != SlotPlaybackStatus.BUFFERING) -> cancel()
-            status == SlotPlaybackStatus.BUFFERING -> timer?.cancel()
+            current == null || (status != SlotPlaybackStatus.READY && status != SlotPlaybackStatus.BUFFERING) -> cancel()
+            status == SlotPlaybackStatus.BUFFERING || current == SlotPlaybackStatus.BUFFERING -> timer?.cancel()
             timer?.isActive != true -> timer = scope.launch {
                 delay(intervalMs)
                 val now = currentStatus()

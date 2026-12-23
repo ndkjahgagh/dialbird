@@ -77,6 +77,7 @@ internal class SinglePlaybackRecoveryDelegate(
         }
         val preferExt = mode == VideoDecoderMode.SOFTWARE
         val currentPlayWhenReady = store.slotState0Internal()?.playWhenReady ?: true
+        if (target is ActivePlaybackTarget.LiveChannel && currentPlayWhenReady) startTuneDeadline()
         val currentPos = (if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().currentPositionMs() else null)
             ?.takeIf { it > 0L }
             ?.let(playback::playerTitlePosition)
@@ -326,6 +327,7 @@ internal class SinglePlaybackRecoveryDelegate(
             return
         }
         val current = sp.activeChannelId?.let(playback::lookupEnabledChannelById) ?: return
+        playback.accountRefusals.clear()
         playback.singleSessionTriedChannelIds.add(current.channelId)
         selectAllowedPeer(current) { peer ->
             if (peer == null) store.showToast(store.str(VmStringKey.ERR_NO_BACKUP_FEED))
@@ -385,9 +387,12 @@ internal class SinglePlaybackRecoveryDelegate(
         }
     }
 
-    private fun attemptLivePeerFailover(ch: ChannelEntity, onNoPeer: () -> Unit) {
-        store.feedHealthStoreInternal.recordFailure(ch.channelId, ch.title, nowMs = store.storePlatform.currentTimeMs())
-        store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStoreInternal.unhealthyChannelIds()) }
+    /** An account that is out of connections ([refused]) says nothing about the health of [ch]. */
+    private fun attemptLivePeerFailover(ch: ChannelEntity, refused: Boolean = false, onNoPeer: () -> Unit) {
+        if (!refused) {
+            store.feedHealthStoreInternal.recordFailure(ch.channelId, ch.title, nowMs = store.storePlatform.currentTimeMs())
+            store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStoreInternal.unhealthyChannelIds()) }
+        }
         playback.singleSessionTriedChannelIds.add(ch.channelId)
         selectAllowedPeer(ch) { peer -> if (peer == null) onNoPeer() else failOverToPeer(peer) }
     }
@@ -823,7 +828,7 @@ internal class SinglePlaybackRecoveryDelegate(
             val curBackupDnsIdx = playback.singlePlayerBackupDnsIndex.takeIf { it > 0 }
                 ?: if (state?.backupDnsAttempted == true) 1 else 0
             launchFenced(delayMs, expectedGen, expectedChId, wasAfrPaused) { liveState ->
-                val preservedUrl = liveState.currentStreamUrl.takeIf { liveState.formatFlipAttempted && it.isNotBlank() }
+                val preservedUrl = preservedFlippedLiveUrl(store.activeTarget, liveState)
                 playback.startChannelPlaybackAtDnsIndex(ch, prefExt, curFmt, curBackupDnsIdx, overrideUrl = preservedUrl, preserveTrackOverrides = true)
             }
         } else if (isBgLiveAudio) {
@@ -921,9 +926,13 @@ internal class SinglePlaybackRecoveryDelegate(
                     val expectedMs = slotDuration.takeIf { it > 0L } ?: catalogDurationMs(store.activeTarget)
                     val rebuffered = slotDuration > 0L &&
                         (state?.isBuffering == true || slot.snapshotDiagnostics().rebufferCount > 0)
-                    val interruptedMidStream = endPosMs != null && expectedMs > 0L &&
-                        (!playback.hasReachedWatchedThreshold(endPosMs, expectedMs) ||
-                            (rebuffered && endPosMs < slotDuration - 10_000L))
+                    // Providers often list a wrong length, so on its own it only exposes an end in the first half.
+                    val lengthIsReliable = slotDuration > 0L || store.activeTarget is ActivePlaybackTarget.JellyfinItemTarget
+                    val interruptedMidStream = endPosMs != null && expectedMs > 0L && when {
+                        !lengthIsReliable -> endPosMs < expectedMs / 2
+                        !playback.hasReachedWatchedThreshold(endPosMs, expectedMs) -> true
+                        else -> rebuffered && endPosMs < slotDuration - 10_000L
+                    }
                     complete = !interruptedMidStream
                     // M33: Record interrupted position for all non-live targets so Play resumes instead of restarting at 0:00.
                     if (!complete && endPosMs != null && endPosMs > 0L) {
@@ -1289,10 +1298,12 @@ internal class SinglePlaybackRecoveryDelegate(
             }
         }
 
-        val cannotPlayFile = PlaybackRecoveryPolicy.shouldFallbackToTranscode(
+        // Another local audio decoder is tried before the server is asked to convert.
+        val audioRetryPending = isAudioErr && !state.audioExtensionRetryAttempted && curTarget is ActivePlaybackTarget.PlexItemTarget
+        val cannotPlayFile = !audioRetryPending && PlaybackRecoveryPolicy.shouldFallbackToTranscode(
             errorCode = event.rawErrorCode,
             httpCode = httpCode,
-            isUnrecognizedFormat = isUnrecognizedFormat ||
+            isUnrecognizedFormat = isUnrecognizedFormat || event.isUnplayableInEveryPlayer ||
                 (decoderFailure && !event.isCodecResourceExhausted && curTarget is ActivePlaybackTarget.PlexItemTarget),
             isAudioErr = isAudioErr,
             audioRetryAttempted = state.audioExtensionRetryAttempted,
@@ -1452,7 +1463,7 @@ internal class SinglePlaybackRecoveryDelegate(
                 val ch = (curTarget as? ActivePlaybackTarget.LiveChannel)?.channel
                 if (ch != null) {
                     launchFenced(delayMs) {
-                        attemptLivePeerFailover(ch) {
+                        attemptLivePeerFailover(ch, refused) {
                             if (store.playbackEngine.hasSlot(0)) store.slot0HandleInternal().stop(clearItems = false)
                             failSinglePlayer(failure)
                         }

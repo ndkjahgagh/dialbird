@@ -385,7 +385,11 @@ internal class SinglePlaybackCoordinator(
             store.parentScope + store.mainImmediate,
             sustainedPlayResetMs,
             slot.prepGen,
-            currentStatus = { store.slotState0Internal()?.takeIf { it.prepGen == slot.prepGen && it.channelId == chId }?.status },
+            currentStatus = {
+                store.slotState0Internal()?.takeIf { it.prepGen == slot.prepGen && it.channelId == chId }?.let {
+                    if (it.status == SlotPlaybackStatus.READY && !it.playWhenReady && !it.isPlaying) SlotPlaybackStatus.BUFFERING else it.status
+                }
+            },
         ) {
             backgroundLiveAudioReloadCount = 0
             singleSessionTriedChannelIds.clear()
@@ -650,6 +654,7 @@ internal class SinglePlaybackCoordinator(
             if (slotId != 0 || isSlot0CallbackStale() || waitingForConnectivitySlot0) return
             store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
                 if (isSlot0CallbackStale()) return@launchTracked
+                store.slotState0Internal()?.let { sustainedPlay?.onStatus(it.status) }
                 store.uiStateHolder.update { cur ->
                     cur.copy(singlePlayer = cur.singlePlayer.copy(isPaused = !playWhenReady && !store.hostLifecycle.pausedByAfrResync))
                 }

@@ -23,6 +23,7 @@ import com.dialbird.app.player.SavedSubtitleMode
 import com.dialbird.app.player.SavedTrackDescriptor
 import com.dialbird.app.player.StreamFormat
 import com.dialbird.app.player.TrackType
+import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.player.VodTrackPreferenceEntry
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotErrorEvent
@@ -30,6 +31,9 @@ import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexPlaybackPlan
+import com.dialbird.app.vod.VodCatalogItem
+import com.dialbird.app.vod.VodEpisodeItem
+import com.dialbird.app.vod.VodKind
 import java.net.InetAddress
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.delay
@@ -125,6 +129,42 @@ class SinglePlaybackRecoveryTest {
     }
 
     @Test
+    fun pausedTimeDoesNotCountTowardsResettingRetryLimits() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val news = channel("one", 101)
+        seed(store, db, secrets, listOf(news))
+        val playback = store.singlePlayback
+        playback.sustainedPlayResetMs = 400L
+        tune(store, engine, news)
+        playback.singleSessionTriedChannelIds.add("tried")
+
+        engine.emitFirstFrame()
+        delay(50L)
+        engine.acquireSlot(0).pause()
+        delay(600L)
+        assertTrue("tried" in playback.singleSessionTriedChannelIds)
+        engine.acquireSlot(0).play()
+        delay(150L)
+        assertTrue("tried" in playback.singleSessionTriedChannelIds)
+        assertTrue(awaitCondition { "tried" !in playback.singleSessionTriedChannelIds })
+    }
+
+    @Test
+    fun cleanEndOfAChannelOpenedFromItsLearnedAddressReopensThatAddress() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val news = channel("one", 101)
+        seed(store, db, secrets, listOf(news))
+        store.streamFormatHintCache.put("one", "s1", StreamFormat.HLS, flipXtreamUrl = true)
+        tune(store, engine, news)
+        engine.emitFirstFrame()
+        delay(100L)
+
+        engine.emitStreamEnded(0)
+        assertTrue(awaitCondition { engine.openCalls.size == 2 })
+        assertTrue(engine.openCalls.last().request.url.endsWith("/101.m3u8"))
+        assertEquals(engine.openCalls.first().request.url, engine.openCalls.last().request.url)
+        assertEquals(StreamFormat.HLS, engine.openCalls.last().config.forcedFormat)
+    }
+
+    @Test
     fun displayModeHoldResumesTheSameLiveStream() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
         val news = channel("one", 101)
         seed(store, db, secrets, listOf(news))
@@ -192,6 +232,21 @@ class SinglePlaybackRecoveryTest {
         assertTrue(endsFinished(positionMs = 400_000L, playerMs = 0L, listedMs = 0L))
     }
 
+    @Test
+    fun listedLengthOfAProviderFilmOnlyExposesAnEarlyEnd() = runIsolatedStoreTest { store, _, engine, _, _, _ ->
+        val series = VodCatalogItem("series", "s1", VodKind.SERIES, "Series", categoryId = "1", categoryName = "Series")
+        val episode = VodEpisodeItem("film", seasonNumber = 1, episodeNumber = 1, title = "Pilot", durationSec = 7_200)
+        suspend fun endsFinished(positionMs: Long): Boolean {
+            openJellyfin(store, engine, 0L, id = "film")
+            store.activeTarget = ActivePlaybackTarget.IptvVodItem(series, episode)
+            engine.slotPositions[0] = positionMs
+            store.singlePlayback.handleSlotStreamEnded(0)
+            return store.singlePlayback.nonLiveFinished
+        }
+        assertTrue(endsFinished(5_700_000L))
+        assertFalse(endsFinished(2_400_000L))
+    }
+
     private fun track(id: String, language: String, type: Int, selected: Boolean = false) = MediaTrackOption(
         groupIndex = 0, trackIndex = 0, label = language, language = language, isSelected = selected, trackType = type, trackId = id,
     )
@@ -240,7 +295,9 @@ class SinglePlaybackRecoveryTest {
     private fun host(url: String) = url.substringAfter("://").substringBefore('/')
 
     @Test
-    fun accountRefusalWaitsOnceThenLeavesTheAccount() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+    fun accountRefusalWaitsOnceThenLeavesTheAccount() = runIsolatedStoreTest(
+        platform = ControllableStorePlatformHost().apply { nowMs = System.currentTimeMillis() },
+    ) { store, db, engine, _, secrets, _ ->
         val main = channel("one", 101)
         val sameAccount = channel("two", 102)
         val otherAccount = channel("three", 103, sourceId = "s2")
@@ -262,6 +319,20 @@ class SinglePlaybackRecoveryTest {
         assertTrue(awaitCondition { engine.openCalls.size == 3 })
         assertEquals("three", engine.openCalls.last().config.channelId)
         assertEquals("s2.example.com", host(engine.openCalls.last().request.url))
+        assertEquals(emptySet<String>(), store.uiState.value.unhealthyChannelIds)
+    }
+
+    @Test
+    fun askingForABackupFeedTriesARefusedAccountAgain() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val main = channel("one", 101)
+        seed(store, db, secrets, listOf(main, channel("two", 102)))
+        store.uiStateHolder.update { it.copy(channelPrefs = mapOf("one" to ChannelPrefEntity("one", backupChannelId = "two"))) }
+        tune(store, engine, main)
+        store.singlePlayback.accountRefusals[store.singlePlayback.quotaFor(store.uiState.value, "s1").account] = true
+
+        store.tryNextBackupFeed()
+        assertTrue(awaitCondition { engine.openCalls.size == 2 })
+        assertEquals("two", engine.openCalls.last().config.channelId)
     }
 
     @Test
@@ -339,6 +410,20 @@ class SinglePlaybackRecoveryTest {
         store.pauseSinglePlayerIfPlaying()
         delay(600L)
         assertFalse(store.tuneFailed())
+    }
+
+    @Test
+    fun changingTheDecoderStartsTheTuneLimitAgain() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val news = channel("one", 101)
+        seed(store, db, secrets, listOf(news))
+        store.singlePlayback.recovery.liveTuneLimitMs = 400L
+        tune(store, engine, news)
+        engine.emitFirstFrame()
+        delay(50L)
+        store.switchSinglePlayerDecoder(VideoDecoderMode.SOFTWARE)
+        assertTrue(awaitCondition { engine.openCalls.size == 2 })
+        assertFalse(store.tuneFailed())
+        assertTrue(awaitCondition { store.tuneFailed() })
     }
 
     @Test
@@ -478,8 +563,27 @@ class SinglePlaybackRecoveryTest {
                 assertFalse(replans(unplayable.copy(httpStatusCode = status, isDecoderFailure = true)))
             }
 
+            // Media3 decoder start failure: the other audio decoder gets one try before the server is asked.
+            val audioFailure = SlotErrorEvent(rawErrorCode = 4001, isAudioDecoderError = true, isDecoderFailure = true)
             open(PlexPlaybackMode.AUTO)
-            val opens = engine.openCalls.size
+            var opens = engine.openCalls.size
+            assertFalse(replans(audioFailure))
+            assertTrue(awaitCondition { engine.openCalls.size > opens })
+            assertTrue(engine.openCalls.last().config.preferExtensionAudio)
+            engine.seedSlotState(engine.slots.value.getValue(0).copy(audioExtensionRetryAttempted = true))
+            assertTrue(replans(audioFailure))
+            assertTrue(awaitCondition(8_000L) { decisions.size == 1 && engine.openCalls.size > opens + 1 })
+            decisions.clear()
+
+            open(PlexPlaybackMode.AUTO)
+            assertTrue(replans(SlotErrorEvent(isUnplayableInEveryPlayer = true)))
+            open(PlexPlaybackMode.AUTO)
+            assertFalse(replans(SlotErrorEvent()))
+            store.singlePlayback.cancelSlot0Recovery()
+            decisions.clear()
+
+            open(PlexPlaybackMode.AUTO)
+            opens = engine.openCalls.size
             assertTrue(replans(SlotErrorEvent(isDecoderFailure = true)))
             assertTrue(awaitCondition(8_000L) { engine.openCalls.size > opens })
             assertEquals(1, decisions.size)
