@@ -252,7 +252,7 @@ internal class HostLifecycleCoordinator(
         } else if (mods.iptvLive && st.activeSection.supportsLiveChannelPreview && st.previewInGuide && backgroundGuidePreviewChannelId != null) {
             val prevId = backgroundGuidePreviewChannelId
             backgroundGuidePreviewChannelId = null
-            val ch = st.allEnabledChannels.firstOrNull { it.channelId == prevId }
+            val ch = prevId?.let { store.catalogProjection.enabledChannel(it, st) }
             if (ch != null) store.previewChannelInGuide(ch)
         } else {
             backgroundGuidePreviewChannelId = null

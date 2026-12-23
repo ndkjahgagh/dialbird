@@ -234,7 +234,7 @@ class PlaybackRatingAndResumeTest {
                 )
             },
         )
-        store.catalogProjection.rawEnabledChannelsById = channels.associateBy { it.channelId }
+        store.catalogProjection.catalogIndex = com.dialbird.app.store.CatalogIndex(channels)
         store.catalogProjection.enabledChannelsById = channels.associateBy { it.channelId }
         store.uiStateAccess.update {
             it.copy(

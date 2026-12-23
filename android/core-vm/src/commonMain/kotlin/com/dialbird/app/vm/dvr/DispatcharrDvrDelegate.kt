@@ -164,15 +164,7 @@ internal class DispatcharrDvrDelegate(
         if (!effRules.restricted && !hasProfileFilters) return true
         val normName = ParentalGate.normalizeTitleForMatch(rec.channelName)
         if (normName.isEmpty()) return false
-        val byNormTitle = ctx.host.rawChannelsByNormTitle()
-        val pool = if (byNormTitle.isNotEmpty()) {
-            byNormTitle[normName] ?: return false
-        } else {
-            val rawById = ctx.host.rawEnabledChannelsById().ifEmpty {
-                ctx.host.enabledChannelsById().ifEmpty { state.allEnabledChannels.associateBy { it.channelId } }
-            }
-            rawById.values.filter { ParentalGate.normalizeTitleForMatch(it.title) == normName }
-        }
+        val pool = ctx.host.catalogIndex().ifEmpty(state.allEnabledChannels).byNormTitle[normName] ?: return false
         val matches = pool.filter { it.sourceId == rec.sourceId }
         if (matches.isEmpty()) return false
         return matches.all { ch ->

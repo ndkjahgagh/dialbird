@@ -891,7 +891,7 @@ class V355StoreRemediationTest {
     fun p2_07_perChannel100PercentAudioGainOverrides150PercentGlobalGain() = runIsolatedStoreTest { store, db, _, _, _, _ ->
         val ch = ChannelEntity(channelId = "ch-gain", sourceId = "src-1", streamRef = "1", title = "Loud Channel")
         db.channelDao().insertBatch(listOf(ch))
-        store.catalogProjection.updateRawEnabledIndexes(listOf(ch))
+        store.catalogProjection.catalogIndex = com.dialbird.app.store.CatalogIndex(listOf(ch))
         store.uiStateAccess.update { it.copy(allEnabledChannels = listOf(ch), visibleChannels = listOf(ch)) }
 
         store.setAudioGainPercent(150)

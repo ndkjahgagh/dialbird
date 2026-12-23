@@ -1194,10 +1194,7 @@ class V340RemediationCoreVmTest {
                         channelPrefs: Map<String, ChannelPrefEntity>,
                         profile: UserProfileEntity,
                     ) = true
-                    override fun rawEnabledChannelsById(): Map<String, ChannelEntity> = emptyMap()
-                    override fun enabledChannelsById(): Map<String, ChannelEntity> = emptyMap()
-                    override fun rawChannelsByFeedKey(): Map<String, List<ChannelEntity>> = emptyMap()
-                    override fun rawChannelsByNormTitle(): Map<String, List<ChannelEntity>> = emptyMap()
+                    override fun catalogIndex() = com.dialbird.app.store.CatalogIndex.EMPTY
                 },
                 platform = object : DvrPlatform {
                     override fun putDvrPadding(pre: Int, post: Int) {}

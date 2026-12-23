@@ -99,6 +99,8 @@ internal fun DialbirdStore.createUxPersonalization(): UxPersonalizationAndDiagno
             rules: ParentRules,
             channelPrefs: Map<String, ChannelPrefEntity>,
         ): (ChannelEntity) -> Boolean = parentalSession.compileChannelPredicate(rules, channelPrefs)
+        override fun enabledChannel(channelId: String, state: MainUiState): ChannelEntity? =
+            catalogProjection.enabledChannel(channelId, state)
         override fun resolveDisplayChannelTitle(channel: ChannelEntity, state: MainUiState): String =
             this@createUxPersonalization.resolveDisplayChannelTitle(channel, state)
         override fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity =
@@ -455,7 +457,7 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
                 vodDownloadController.refreshPlexSmartRules(next.id)
             }
             if (curSt.enabledModules.iptvLive) {
-                val rawAll = catalogProjection.latestRawEnabledChannels.get()
+                val rawAll = catalogProjection.catalogIndex.channels
                 if (rawAll.isNotEmpty()) {
                     catalogProjection.projectCatalogOffMain(
                         sources = curSt.sources,
@@ -624,10 +626,7 @@ internal fun DialbirdStore.createDvr(): DvrController = DvrController(
             channelPrefs: Map<String, ChannelPrefEntity>,
             profile: UserProfileEntity,
         ): Boolean = this@createDvr.allowsChannelWithPrefs(channel, rules, channelPrefs, profile)
-        override fun rawEnabledChannelsById(): Map<String, ChannelEntity> = catalogProjection.rawEnabledChannelsById
-        override fun enabledChannelsById(): Map<String, ChannelEntity> = catalogProjection.enabledChannelsById
-        override fun rawChannelsByFeedKey(): Map<String, List<ChannelEntity>> = catalogProjection.rawChannelsByFeedKey
-        override fun rawChannelsByNormTitle(): Map<String, List<ChannelEntity>> = catalogProjection.rawChannelsByNormTitle
+        override fun catalogIndex(): CatalogIndex = catalogProjection.catalogIndex
         override fun onLocalTrashChanged() {
             uxPersonalization.refreshUnifiedContinueWatching()
             catalogProjection.scheduleTvHomeWatchNextSync(uiStateHolder.value.continueWatching)
@@ -836,6 +835,8 @@ internal fun DialbirdStore.createMultiView(): MultiViewController = MultiViewCon
     parent = parentScope,
     ui = uiStateAccess,
     host = object : MultiViewHost {
+        override fun enabledChannel(channelId: String, state: MainUiState): ChannelEntity? =
+            catalogProjection.enabledChannel(channelId, state)
         override fun providerPenalty(sourceId: String) = reliability.penalty(sourceId)
         override fun isHostForeground(): Boolean = isHostForeground
         override fun allowsChannelWithPrefs(

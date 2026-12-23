@@ -60,8 +60,7 @@ class ProfileHandoverTest {
             db.playlistSourceDao().upsert(source)
             db.channelDao().insertBatch(raw)
             db.favoriteDao().upsert(FavoriteChannelEntity(channelId = family.channelId, profileId = child.id, sortOrder = 1))
-            store.catalogProjection.latestRawEnabledChannels.set(raw)
-            store.catalogProjection.updateRawEnabledIndexes(raw)
+            store.catalogProjection.catalogIndex = com.dialbird.app.store.CatalogIndex(raw)
             store.uiStateAccess.update { state ->
                 state.copy(
                     enabledModules = EnabledAppModules(sportsHub = false, dvrRecordings = false),

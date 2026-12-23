@@ -12,6 +12,7 @@ import com.dialbird.app.SavedGuideSearch
 import com.dialbird.app.SavedGuideSearches
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgChannelOption
@@ -1088,7 +1089,7 @@ internal class EpgGuideCoordinator(
             val stSnap = store.uiStateHolder.value
             val chPrefs = stSnap.channelPrefs
             val safeChPrefs = store.parentalSession.sanitizeChannelPrefsForParental(chPrefs, stSnap.effectiveParentRules)
-            val visibleIds = stSnap.visibleChannels.mapTo(HashSet()) { it.channelId }
+            val visibleIds = store.catalogProjection.visiblePositions(stSnap.visibleChannels).keys
             val ftsExpr = buildFtsPrefixQuery(trimmed)
             val ftsHits = if (ftsExpr != null) {
                 runSuspendCatching { store.db.channelDao().searchAllVisibleFtsIds(ftsExpr, visibleIds) }.getOrNull()
@@ -1098,14 +1099,6 @@ internal class EpgGuideCoordinator(
             val rawTokens = trimmed.split(searchTokenSplitRe).map { it.trim() }.filter { it.isNotEmpty() }
             val normTokens = rawTokens.map { SmartChannelMapper.normalizeProviderText(it).uppercase() }
             val directAndPrefHits = HashSet<String>()
-            for ((chId, pref) in safeChPrefs) {
-                if (chId !in visibleIds) continue
-                if (rawTokens.size <= 1) {
-                    if (matchesQueryTerm(pref.customTitle, trimmed, normTrimmed) || matchesQueryTerm(pref.customGroup, trimmed, normTrimmed)) {
-                        directAndPrefHits.add(chId)
-                    }
-                }
-            }
             for (ch in stSnap.visibleChannels) {
                 val pref = safeChPrefs[ch.channelId]
                 if (matchesDirectoryQuery(ch, pref, trimmed, normTrimmed, rawTokens, normTokens)) {
@@ -1254,17 +1247,19 @@ internal class EpgGuideCoordinator(
     ): List<LiveNowSearchHit> {
         if (trimmed.isEmpty() || state.visibleChannels.isEmpty()) return emptyList()
         val nowSec = store.storePlatform.currentTimeMs() / 1000L
-        val visibleById = HashMap<String, ChannelEntity>(state.visibleChannels.size)
-        for (ch in state.visibleChannels) {
-            if (ch.channelId !in visibleById) visibleById[ch.channelId] = ch
-        }
+        val positions = store.catalogProjection.visiblePositions(state.visibleChannels)
+        fun visible(channelId: String) = positions[channelId]?.let(state.visibleChannels::get)
+        fun currentProgram(ch: ChannelEntity) = EpgSelectionPolicy.selectCurrentAndNext(
+            state.epgByChannelId[ch.channelId].orEmpty(),
+            nowSec,
+        ).first?.takeIf { ParentalGate.allowsEpgProgramRating(it.contentRating, state.effectiveParentRules) }
         val byChannelId = LinkedHashMap<String, LiveNowSearchHit>()
 
         // 1. Live EPG matches (every distinct HD/SD/alternate feed stays its own row).
         val epgHits = precomputedEpg ?: collectEligibleGuideMatches(state, trimmed, includeCatchupDays = 0, limit = limit, liveNowAtSec = nowSec)
         for (hit in epgHits) {
             if (nowSec !in hit.program.startEpochSec until hit.program.endEpochSec) continue
-            val ch = visibleById[hit.channel.channelId] ?: continue
+            val ch = visible(hit.channel.channelId) ?: continue
             if (ch.channelId !in byChannelId) {
                 byChannelId[ch.channelId] = LiveNowSearchHit(
                     channel = ch,
@@ -1274,7 +1269,7 @@ internal class EpgGuideCoordinator(
             }
         }
 
-        // 2. Local Sports Hub corroboration (zero network calls; strictly filtered by visibleById / parental rules).
+        // 2. Local Sports Hub corroboration (zero network calls; strictly filtered by the visible list / parental rules).
         // M79: Skip stale ESPN snapshots (>5 min old) and games outside their plausible live window so
         // finished games with stale isLive=true are never shown as verified live.
         val scoresStale = state.lastScoresRefreshEpochSec > 0L &&
@@ -1296,7 +1291,7 @@ internal class EpgGuideCoordinator(
                 val gameLabel = game.shortTitle.ifBlank { game.title }
                 for (feed in game.feeds) {
                     if (!GameScorecardPolicy.isVerifiedLiveBroadcast(feed)) continue
-                    val ch = visibleById[feed.channelId] ?: continue
+                    val ch = visible(feed.channelId) ?: continue
                     val existing = byChannelId[ch.channelId]
                     if (existing != null) {
                         byChannelId[ch.channelId] = existing.copy(
@@ -1304,15 +1299,9 @@ internal class EpgGuideCoordinator(
                             isVerifiedLiveGame = true,
                         )
                     } else {
-                        val liveProg = EpgSelectionPolicy.selectCurrentAndNext(
-                            state.epgByChannelId[ch.channelId].orEmpty(),
-                            nowSec,
-                        ).first?.takeIf { p ->
-                            com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(p.contentRating, state.effectiveParentRules)
-                        }
                         byChannelId[ch.channelId] = LiveNowSearchHit(
                             channel = ch,
-                            program = liveProg,
+                            program = currentProgram(ch),
                             matchKind = LiveSearchMatchKind.SPORTS_VERIFIED_LIVE,
                             verifiedGameLabel = gameLabel,
                             isVerifiedLiveGame = true,
@@ -1322,44 +1311,32 @@ internal class EpgGuideCoordinator(
             }
         }
 
-        // 3. Matching station names not already surfaced via live EPG or Sports Hub (omitted for Programs-tab search per S02).
-        if (includeChannelNameMatches) {
-            val matchingChannels: List<ChannelEntity> = if (precomputedChannelIds != null) {
-                precomputedChannelIds.mapNotNull { visibleById[it] }
-            } else {
-                searchGuideChannels(trimmed, limit = limit)
-            }
-            for (ch in matchingChannels) {
-                if (ch.channelId in byChannelId) continue
-                val liveProg = EpgSelectionPolicy.selectCurrentAndNext(
-                    state.epgByChannelId[ch.channelId].orEmpty(),
-                    nowSec,
-                ).first?.takeIf { p ->
-                    com.dialbird.app.data.config.ParentalGate.allowsEpgProgramRating(p.contentRating, state.effectiveParentRules)
-                }
-                byChannelId[ch.channelId] = LiveNowSearchHit(
-                    channel = ch,
-                    program = liveProg,
-                    matchKind = LiveSearchMatchKind.CHANNEL_NAME,
-                )
-            }
-        }
+        val hits = byChannelId.values.sortedWith(
+            compareBy({ !it.isVerifiedLiveGame }, { -it.channel.heightPx }, { it.channel.title.lowercase() }, { it.channel.channelId }),
+        )
+        val maxHits = limit.coerceIn(1, 150)
+        if (!includeChannelNameMatches || hits.size >= maxHits) return hits.take(maxHits)
 
-        return byChannelId.values.sortedWith(
-            compareBy<LiveNowSearchHit>(
-                {
-                    when {
-                        it.isVerifiedLiveGame -> 0
-                        it.matchKind == LiveSearchMatchKind.EPG_LIVE -> 1
-                        it.matchKind == LiveSearchMatchKind.SPORTS_VERIFIED_LIVE -> 1
-                        else -> 2
-                    }
-                },
-                { -it.channel.heightPx },
-                { it.channel.title.lowercase() },
-                { it.channel.channelId },
-            ),
-        ).take(limit.coerceIn(1, 150))
+        // 3. Matching station names not already surfaced above. They rank last, so only the free places are filled
+        // (omitted for Programs-tab search per S02).
+        val matchingChannels = precomputedChannelIds?.asSequence()?.mapNotNull(::visible)
+            ?: searchGuideChannels(trimmed, limit = limit).asSequence()
+        return hits + matchingChannels.filter { it.channelId !in byChannelId }
+            .map { it.title.lowercase() to it }
+            .smallest(maxHits - hits.size, compareBy({ -it.second.heightPx }, { it.first }, { it.second.channelId }))
+            .map { (_, ch) -> LiveNowSearchHit(ch, currentProgram(ch), LiveSearchMatchKind.CHANNEL_NAME) }
+    }
+
+    /** The first [count] items in [order], without sorting the rest. */
+    private fun <T> Sequence<T>.smallest(count: Int, order: Comparator<T>): List<T> {
+        val kept = ArrayList<T>(count + 1)
+        for (item in this) {
+            if (kept.size == count && order.compare(item, kept.last()) >= 0) continue
+            val at = kept.binarySearch(item, order)
+            kept.add(if (at < 0) -at - 1 else at + 1, item)
+            if (kept.size > count) kept.removeAt(count)
+        }
+        return kept
     }
 
     suspend fun searchGuideChannels(query: String, limit: Int = 80): List<ChannelEntity> = withContext(store.ioDispatcher) {
@@ -1370,7 +1347,7 @@ internal class EpgGuideCoordinator(
         val normalized = SmartChannelMapper.normalizeProviderText(trimmed).uppercase()
         val tokens = trimmed.split(searchTokenSplitRe).filter { it.isNotBlank() }
         val normalizedTokens = tokens.map { SmartChannelMapper.normalizeProviderText(it).uppercase() }
-        state.visibleChannels.mapNotNull { channel ->
+        state.visibleChannels.asSequence().mapNotNull { channel ->
             val pref = safePrefs[channel.channelId]
             if (!matchesDirectoryQuery(channel, pref, trimmed, normalized, tokens, normalizedTokens)) {
                 return@mapNotNull null
@@ -1385,10 +1362,8 @@ internal class EpgGuideCoordinator(
                     matchesQueryTerm(channel.tvgName, trimmed, normalized) -> 4
                 else -> 5
             }
-            Triple(rank, title, channel)
-        }.sortedWith(
-            compareBy({ it.first }, { it.second.lowercase() }, { it.third.channelId }),
-        ).take(limit.coerceIn(1, 150)).map { it.third }
+            Triple(rank, title.lowercase(), channel)
+        }.smallest(limit.coerceIn(1, 150), compareBy({ it.first }, { it.second }, { it.third.channelId })).map { it.third }
     }
 
     suspend fun searchEpgChannels(query: String, limit: Int = 80): List<EpgChannelOption> {

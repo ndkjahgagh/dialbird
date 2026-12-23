@@ -946,7 +946,7 @@ class DialbirdStore(
         val cleanId = channelId.trim()
         if (cleanId.isEmpty()) return
         uiStateHolder.update { cur ->
-            val target = cur.visibleChannels.firstOrNull { it.channelId == cleanId } ?: return@update cur
+            val target = catalogProjection.visibleChannel(cleanId, cur) ?: return@update cur
             val effBucket = cur.channelPrefs[cleanId]?.customGroup?.takeIf { it.isNotBlank() } ?: target.bucket
             val clearBucket = cur.selectedBucket != null && cur.selectedBucket != effBucket
             val clearFavs = cur.tvGuideFavoritesOnly && cleanId !in cur.favoriteChannelIds
@@ -1682,7 +1682,7 @@ class DialbirdStore(
         val state = uiStateHolder.value
         if (!game.isLive || !state.multiViewBudget.isMultiViewSupported || state.cast.isConnectingOrConnected) return
         val channelId = game.feeds.getOrNull(feedIndex)?.channelId ?: return
-        val channel = state.allEnabledChannels.firstOrNull { it.channelId == channelId } ?: return
+        val channel = catalogProjection.enabledChannel(channelId, state) ?: return
         if (channelId in state.unhealthyChannelIds || !allowsChannelWithPrefs(channel)) return
         val tiles = state.multiView.tileChannels
         if (tiles.any { it.channelId == channelId }) {
@@ -1730,6 +1730,8 @@ class DialbirdStore(
     fun swapFocusBetweenTilesZeroRebuffer(targetTileIndex: Int) =
         multiView.swapFocusBetweenTilesZeroRebuffer(targetTileIndex)
     fun clearTileZoomZeroRebuffer() = multiView.clearTileZoomZeroRebuffer()
+    fun visiblePositions(channels: List<ChannelEntity>): Map<String, Int> = catalogProjection.visiblePositions(channels)
+    fun visibleChannel(channelId: String, state: MainUiState): ChannelEntity? = catalogProjection.visibleChannel(channelId, state)
     fun lookupEnabledChannelById(channelId: String): ChannelEntity? =
         catalogProjection.rawEnabledChannelsById[channelId]
             ?: catalogProjection.enabledChannelsById[channelId]

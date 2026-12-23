@@ -76,6 +76,7 @@ import com.dialbird.app.data.ingest.GuideHealthStatus
 import com.dialbird.app.data.ingest.GuideHealthSummary
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.store.channelPositions
 import com.dialbird.app.player.VerifiedStreamStatsFormatter
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.sports.ChannelDirectoryPolicy
@@ -139,6 +140,8 @@ internal data class GuideChannelProjection(
     val baseDisplayedChannels: List<ChannelEntity>,
     val replayFilterResult: ReplayFilterResult?,
     val displayedChannels: List<ChannelEntity>,
+    /** Each displayed channel's row, always built from [displayedChannels]. */
+    val rowIndexById: Map<String, Int>,
 ) {
     companion object {
         val EMPTY = GuideChannelProjection(
@@ -147,6 +150,7 @@ internal data class GuideChannelProjection(
             baseDisplayedChannels = emptyList(),
             replayFilterResult = null,
             displayedChannels = emptyList(),
+            rowIndexById = emptyMap(),
         )
     }
 }
@@ -248,9 +252,10 @@ internal fun computeGuideBaseChannelProjection(
     showUnhealthyFeeds: Boolean,
     favoriteChannelIds: Set<String>,
     showFavoritesOnly: Boolean,
+    positions: Map<String, Int> = channelPositions(allChannels),
 ): GuideChannelProjection {
     if (allChannels.isEmpty()) return GuideChannelProjection.EMPTY
-    val uniqueChannels = allChannels.distinctBy { it.channelId }
+    val uniqueChannels = if (positions.size == allChannels.size) allChannels else allChannels.distinctBy { it.channelId }
     val offlineCount = if (unhealthyChannelIds.isEmpty()) {
         0
     } else {
@@ -279,6 +284,7 @@ internal fun computeGuideBaseChannelProjection(
         baseDisplayedChannels = baseDisplayedChannels,
         replayFilterResult = null,
         displayedChannels = baseDisplayedChannels,
+        rowIndexById = if (baseDisplayedChannels === allChannels) positions else channelPositions(baseDisplayedChannels),
     )
 }
 
@@ -312,6 +318,7 @@ internal fun applyGuideReplayFilter(
     return base.copy(
         replayFilterResult = replayFilterResult,
         displayedChannels = replayFilterResult.channels,
+        rowIndexById = channelPositions(replayFilterResult.channels),
     )
 }
 
@@ -443,6 +450,7 @@ fun TvGuideScreen(
                 showUnhealthyFeeds = baseProjectionKey.showUnhealthyFeeds,
                 favoriteChannelIds = baseProjectionKey.favoriteChannelIds,
                 showFavoritesOnly = baseProjectionKey.showFavoritesOnly,
+                positions = viewModel.visiblePositions(baseProjectionKey.allChannels),
             )
         }
         value = GuideBaseProjectionState(computedBase, key = baseProjectionKey)
@@ -496,27 +504,20 @@ fun TvGuideScreen(
     val favoriteChannels = projectionState.projection.favoriteChannels
     val replayFilterResult = projectionState.projection.replayFilterResult
     val displayedChannels = projectionState.projection.displayedChannels
-    val displayedChannelEntriesById = remember(displayedChannels) {
-        HashMap<String, Pair<Int, ChannelEntity>>(displayedChannels.size).apply {
-            displayedChannels.forEachIndexed { idx, ch -> put(ch.channelId, idx to ch) }
-        }
-    }
+    val rowIndexById = projectionState.projection.rowIndexById
     val distinctBuckets = remember(state.buckets) { state.buckets.distinct() }
 
-    LaunchedEffect(isProjectionReady, displayedChannelEntriesById, state.guidePreviewChannelId) {
+    LaunchedEffect(isProjectionReady, rowIndexById, state.guidePreviewChannelId) {
         if (!isProjectionReady) return@LaunchedEffect
         val prevId = state.guidePreviewChannelId
-        if (prevId != null && prevId !in displayedChannelEntriesById) {
+        if (prevId != null && prevId !in rowIndexById) {
             viewModel.stopGuidePreview()
         }
     }
 
     val listState = rememberLazyListState()
     val requestNotifyPermission = rememberPlatformNotificationPermissionRequester()
-    val targetChannelId = remember(state.lastReturnedChannelId, displayedChannels) {
-        state.lastReturnedChannelId?.takeIf { id -> displayedChannels.any { it.channelId == id } }
-            ?: displayedChannels.firstOrNull()?.channelId
-    }
+    val targetChannelId = state.lastReturnedChannelId?.takeIf { it in rowIndexById } ?: displayedChannels.firstOrNull()?.channelId
     val targetFocusRequester = remember { FocusRequester() }
     val favFilterFocusRequester = remember { FocusRequester() }
     val filterBarEntryFocusRequester = remember { FocusRequester() }
@@ -651,7 +652,7 @@ fun TvGuideScreen(
         state.cast.isConnectingOrConnected,
         state.guidePreviewChannelId,
     ) {
-        val rowIdx = targetChannelId?.let { displayedChannelEntriesById[it]?.first } ?: -1
+        val rowIdx = targetChannelId?.let(rowIndexById::get) ?: -1
         if (rowIdx < 0) {
             -1
         } else {
@@ -1042,6 +1043,7 @@ fun TvGuideScreen(
                     state = state,
                     viewModel = viewModel,
                     channels = displayedChannels,
+                    rowIndexById = rowIndexById,
                     nowSecState = nowSecState,
                     activeTimeZone = activeTimeZone,
                     isPhoneCompact = isPhoneCompact,

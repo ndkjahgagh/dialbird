@@ -472,6 +472,7 @@ internal fun VirtualizedTimelineEpgView(
     state: MainUiState,
     viewModel: DialbirdStore,
     channels: List<ChannelEntity>,
+    rowIndexById: Map<String, Int>,
     nowSecState: State<Long>,
     activeTimeZone: TimeZone,
     isPhoneCompact: Boolean,
@@ -533,37 +534,26 @@ internal fun VirtualizedTimelineEpgView(
     val gridWidth = 104.dp * slotCount
     val windowEndSec = windowStartSec + (slotCount * 1800L)
 
-    // Opt #10: Memoize O(1) channelId -> (index, ChannelEntity) map once per channels snapshot.
-    val channelEntriesById = remember(channels) {
-        HashMap<String, Pair<Int, ChannelEntity>>(channels.size).apply {
-            channels.forEachIndexed { idx, ch -> put(ch.channelId, idx to ch) }
-        }
-    }
+    fun channelById(id: String) = rowIndexById[id]?.let(channels::get)
+    fun seedRow() = state.guidePreviewChannelId?.let(rowIndexById::get) ?: targetChannelId?.let(rowIndexById::get) ?: 0
 
     // Isolate spotlight focus state so D-pad navigation recomposes ONLY GuideSpotlightBanner, not the grid rows.
     val spotlightState = remember {
-        val initialEntry = state.guidePreviewChannelId?.let { channelEntriesById[it] }
-            ?: targetChannelId?.let { channelEntriesById[it] }
-            ?: channels.firstOrNull()?.let { 0 to it }
-        val initialId = initialEntry?.second?.channelId
-        val initialRow = initialEntry?.first ?: 0
+        val initialRow = seedRow()
         GuideSpotlightFocusState(
-            initialChannelId = initialId,
+            initialChannelId = channels.getOrNull(initialRow)?.channelId,
             initialAnchorEpoch = slotFloorSec,
         ).apply { focusedRowIndex = initialRow }
     }
-    LaunchedEffect(channels, channelEntriesById, targetChannelId, state.guidePreviewChannelId) {
+    LaunchedEffect(channels, targetChannelId, state.guidePreviewChannelId) {
         val currentId = spotlightState.focusedChannelId
-        if (currentId == null || currentId !in channelEntriesById) {
-            val seededEntry = state.guidePreviewChannelId?.let { channelEntriesById[it] }
-                ?: targetChannelId?.let { channelEntriesById[it] }
-                ?: channels.firstOrNull()?.let { 0 to it }
-            spotlightState.focusedChannelId = seededEntry?.second?.channelId
-            spotlightState.focusedRowIndex = seededEntry?.first ?: 0
+        if (currentId == null || currentId !in rowIndexById) {
+            val row = seedRow()
+            spotlightState.focusedChannelId = channels.getOrNull(row)?.channelId
+            spotlightState.focusedRowIndex = row
         }
     }
     val eligibleForGridScrollSettle = !state.isTvDevice && !isPhoneCompact && previewVisible && state.autoPreviewInGuide && channels.isNotEmpty()
-    val gridScrollEntriesById = if (eligibleForGridScrollSettle) channelEntriesById else emptyMap()
     LaunchedEffect(listState, channels, eligibleForGridScrollSettle) {
         if (!eligibleForGridScrollSettle) return@LaunchedEffect
         var wasScrolling = listState.isScrollInProgress
@@ -571,22 +561,22 @@ internal fun VirtualizedTimelineEpgView(
             if (wasScrolling && !scrolling) {
                 val info = listState.layoutInfo
                 val minBottom = info.viewportStartOffset
-                var fallbackEntry: Pair<Int, ChannelEntity>? = null
-                var settledEntry: Pair<Int, ChannelEntity>? = null
+                var fallbackRow: Int? = null
+                var settledRow: Int? = null
                 for (item in info.visibleItemsInfo) {
                     val keyStr = item.key?.toString()
                     if (keyStr == null || keyStr == "guide_spotlight_header") continue
-                    val entry = gridScrollEntriesById[keyStr] ?: continue
-                    if (fallbackEntry == null) fallbackEntry = entry
+                    val row = rowIndexById[keyStr] ?: continue
+                    if (fallbackRow == null) fallbackRow = row
                     if (item.offset + item.size / 2 >= minBottom) {
-                        settledEntry = entry
+                        settledRow = row
                         break
                     }
                 }
-                val chosen = settledEntry ?: fallbackEntry
+                val chosen = settledRow ?: fallbackRow
                 if (chosen != null) {
-                    spotlightState.focusedRowIndex = chosen.first
-                    spotlightState.focusedChannelId = chosen.second.channelId
+                    spotlightState.focusedRowIndex = chosen
+                    spotlightState.focusedChannelId = channels[chosen].channelId
                     spotlightState.focusedProgramStart = null
                 }
             }
@@ -655,11 +645,11 @@ internal fun VirtualizedTimelineEpgView(
                     lastVisibleIdx = visible.lastOrNull()?.index ?: (listState.firstVisibleItemIndex + 12),
                     lastChannelIdx = channels.lastIndex,
                     focusedChannelId = focusedId,
-                    focusedRowIdx = focusedId?.let { channelEntriesById[it]?.first },
+                    focusedRowIdx = focusedId?.let(rowIndexById::get),
                 )
             },
             channels = channels,
-            channelById = { channelEntriesById[it]?.second },
+            channelById = ::channelById,
             sliceCache = sliceCache,
             windowStartSec = windowStartSec,
             windowEndSec = windowEndSec,
@@ -676,9 +666,7 @@ internal fun VirtualizedTimelineEpgView(
     val tightTvGrid = state.isTvDevice
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(if (tightTvGrid) 3.dp else 8.dp)) {
         // Spotlight Banner + Preview-in-Guide (slot 0 state isolated inside GuideSpotlightBanner leaf)
-        val activePreview = remember(state.guidePreviewChannelId, channelEntriesById) {
-            state.guidePreviewChannelId?.let { id -> channelEntriesById[id]?.second }
-        }
+        val activePreview = state.guidePreviewChannelId?.let(::channelById)
         LaunchedEffect(state.guidePreviewChannelId, activePreview?.channelId) {
             if (state.guidePreviewChannelId != null && activePreview == null) viewModel.stopGuidePreview()
         }
@@ -707,7 +695,7 @@ internal fun VirtualizedTimelineEpgView(
         LaunchedEffect(
             state.guidePreviewChannelId, previewAllowed,
             state.singlePlayer.isSinglePlayerOpen, state.isHostForeground,
-            state.cast.isConnectingOrConnected, channelEntriesById,
+            state.cast.isConnectingOrConnected, channels,
         ) {
             val prev = lastObservedPreviewChannelId
             val curr = state.guidePreviewChannelId
@@ -715,7 +703,7 @@ internal fun VirtualizedTimelineEpgView(
             if (prev != null && curr == null && prev != userStoppedPreviewChannelId &&
                 prev == spotlightState.focusedChannelId && previewAllowed &&
                 !state.singlePlayer.isSinglePlayerOpen && state.isHostForeground &&
-                !state.cast.isConnectingOrConnected && prev in channelEntriesById
+                !state.cast.isConnectingOrConnected && prev in rowIndexById
             ) {
                 failedPreviewChannelId = prev
             }
@@ -753,7 +741,7 @@ internal fun VirtualizedTimelineEpgView(
                 .collectLatest { id ->
                     if (id == null) return@collectLatest
                     delay(GuideAutoPreviewPolicy.DWELL_DELAY_MS)
-                    val ch = channelEntriesById[id]?.second ?: return@collectLatest
+                    val ch = channelById(id) ?: return@collectLatest
                     viewModel.previewChannelInGuide(ch)
                 }
         }
@@ -1058,7 +1046,7 @@ internal fun VirtualizedTimelineEpgView(
         // consuming only on confirmed focus success or deliberate fallback.
         LaunchedEffect(
             activeProgramRestoreStart, state.returnToDirectoryFocusSeq, activeModalRestore,
-            windowStartSec, windowEndSec, restoreChannelId, channelEntriesById, sliceCache, isProjectionReady,
+            windowStartSec, windowEndSec, restoreChannelId, channels, sliceCache, isProjectionReady,
         ) {
             if (!isProjectionReady) return@LaunchedEffect
             val modalTarget = activeModalRestore
@@ -1066,7 +1054,7 @@ internal fun VirtualizedTimelineEpgView(
             val retStart = if (modalTarget != null) modalTarget.programStartSec else activeProgramRestoreStart
             val retGapStart = modalTarget?.gapStartSec
             if (modalTarget == null && activeProgramRestoreStart == null) return@LaunchedEffect
-            val rowIdx = retChId?.let { channelEntriesById[it]?.first } ?: -1
+            val rowIdx = retChId?.let(rowIndexById::get) ?: -1
             if (rowIdx < 0) {
                 // Channel absent from active filter -> deliberate fallback to filter pill.
                 val fallbackFocused = runCatching { fallbackFocusRequester.requestFocus() }.getOrDefault(false)

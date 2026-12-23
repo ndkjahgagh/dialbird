@@ -111,7 +111,7 @@ internal class FollowAndWatchlistDelegate(
         if (cleanTitle.isEmpty()) return null
         val cleanChannelId = channelId?.trim()?.takeIf { it.isNotEmpty() }
         if (cleanChannelId != null) {
-            val targetCh = st.allEnabledChannels.firstOrNull { it.channelId == cleanChannelId }
+            val targetCh = ctx.host.enabledChannel(cleanChannelId, st)
             val hasRestrictions = st.effectiveParentRules.restricted ||
                 !st.activeProfile.allowedGroupsJson.isNullOrBlank() ||
                 !st.activeProfile.countryFilterJson.isNullOrBlank()

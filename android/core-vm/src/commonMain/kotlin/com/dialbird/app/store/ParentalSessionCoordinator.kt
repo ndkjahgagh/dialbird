@@ -623,7 +623,7 @@ internal class ParentalSessionCoordinator(
                 }
                 return@launchKeyed
             }
-            val cachedRaw = store.catalogProjection.latestRawEnabledChannels.get()
+            val cachedRaw = store.catalogProjection.catalogIndex.channels
             when {
                 cachedRaw.isNotEmpty() -> {
                     store.catalogProjection.projectCatalogOffMain(
@@ -814,8 +814,7 @@ internal class ParentalSessionCoordinator(
         if (!rules.restricted || chPrefs.isEmpty() || chPrefs.values.none { it.customEpgTvgId.isNotBlank() }) {
             return chPrefs
         }
-        val rawChannels = store.catalogProjection.latestRawEnabledChannels.get()
-            .ifEmpty { store.catalogProjection.rawEnabledChannelsById.values.toList() }
+        val rawChannels = store.catalogProjection.catalogIndex.channels
         if (rawChannels.isEmpty()) {
             val sanitized = HashMap<String, ChannelPrefEntity>(chPrefs.size)
             for ((chId, pref) in chPrefs) {
@@ -859,17 +858,13 @@ internal class ParentalSessionCoordinator(
     fun filterRecordingsForState(
         recordings: List<Recording>,
         state: MainUiState,
-        channelsByIdOverride: Map<String, ChannelEntity>? = null,
     ): List<Recording> {
         if (recordings.isEmpty()) return emptyList()
         val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
         val hasProfileGroupFilter = !state.activeProfile.allowedGroupsJson.isNullOrBlank()
         val hasProfileCountryFilter = ProfileController.parseCountryFilter(state.activeProfile.countryFilterJson)?.isActive == true
         if (!effRules.restricted && !hasProfileGroupFilter && !hasProfileCountryFilter) return recordings
-        val rawById = store.catalogProjection.rawEnabledChannelsById
-        val byId = channelsByIdOverride
-            ?: rawById.ifEmpty { store.catalogProjection.enabledChannelsById.ifEmpty { state.allEnabledChannels.associateBy { it.channelId } } }
-        val useRawSecondary = rawById.isNotEmpty() && byId === rawById
+        val raw = store.catalogProjection.catalogIndex.ifEmpty(state.allEnabledChannels)
         val sourceTypesById = if (hasProfileCountryFilter) state.sources.associate { it.id to it.sourceType } else emptyMap()
         val profilePredicate = if (hasProfileGroupFilter || hasProfileCountryFilter) {
             ProfileController.compileChannelFilter(state.activeProfile)
@@ -879,17 +874,17 @@ internal class ParentalSessionCoordinator(
         return recordings.filter { rec ->
             if (effRules.restricted && !ParentalGate.allowsRecording(
                     recording = rec,
-                    channelsById = byId,
+                    channelsById = raw.byId,
                     rules = effRules,
                     channelPrefs = state.channelPrefs,
-                    channelsByFeedKey = if (useRawSecondary) store.catalogProjection.rawChannelsByFeedKey else null,
-                    channelsByNormTitle = if (useRawSecondary) store.catalogProjection.rawChannelsByNormTitle else null,
+                    channelsByFeedKey = raw.byFeedKey,
+                    channelsByNormTitle = raw.byNormTitle,
                 )
             ) {
                 return@filter false
             }
             if (profilePredicate != null) {
-                val ch = byId[rec.channelId]
+                val ch = raw.byId[rec.channelId]
                 if (ch != null) {
                     profilePredicate.allows(
                         channel = ch,
@@ -976,26 +971,23 @@ internal class ParentalSessionCoordinator(
         items: List<PlaybackProgressEntity>,
         parent: ParentRules,
         recordings: List<Recording>,
-        allEnabledChannels: List<ChannelEntity>,
         channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
-        channelsByIdOverride: Map<String, ChannelEntity>? = store.catalogProjection.rawEnabledChannelsById.takeIf { it.isNotEmpty() }
-            ?: store.catalogProjection.enabledChannelsById.takeIf { it.isNotEmpty() },
-        channelsByFeedKey: Map<String, List<ChannelEntity>>? = store.catalogProjection.rawChannelsByFeedKey.takeIf { it.isNotEmpty() },
-        channelsByNormTitle: Map<String, List<ChannelEntity>>? = store.catalogProjection.rawChannelsByNormTitle.takeIf { it.isNotEmpty() },
         activeProfile: UserProfileEntity = store.uiStateHolder.value.activeProfile,
         vodDownloads: List<VodDownloadEntity> = store.catalogProjection.currentRawDownloads(store.uiStateHolder.value),
         stateForOfflineCheck: MainUiState = store.uiStateHolder.value.copy(parent = parent, activeProfile = activeProfile),
+        raw: CatalogIndex = store.catalogProjection.catalogIndex.ifEmpty(stateForOfflineCheck.allEnabledChannels),
     ): List<PlaybackProgressEntity> {
         val effRules = ParentalGate.effectiveRules(parent, activeProfile)
         val parentFiltered = ParentalGate.filterContinueWatching(
             items = items,
             rules = effRules,
             recordings = recordings,
-            allEnabledChannels = allEnabledChannels,
+            allEnabledChannels = raw.channels,
             channelPrefs = channelPrefs,
-            channelsByIdOverride = channelsByIdOverride,
-            channelsByFeedKey = channelsByFeedKey,
-            channelsByNormTitle = channelsByNormTitle,
+            channelsByIdOverride = raw.byId,
+            channelsByFeedKey = raw.byFeedKey,
+            // Other profiles never match by title, so they do not wait for that lookup.
+            channelsByNormTitle = if (effRules.restricted) raw.byNormTitle else null,
         )
         val hasProfileGroupFilter = !activeProfile.allowedGroupsJson.isNullOrBlank()
         val hasProfileCountryFilter = ProfileController.parseCountryFilter(activeProfile.countryFilterJson)?.isActive == true
@@ -1010,7 +1002,6 @@ internal class ParentalSessionCoordinator(
             emptyMap()
         }
         val downloadsById = if (vodDownloads.isNotEmpty()) vodDownloads.associateBy { it.downloadId } else emptyMap()
-        val chById = channelsByIdOverride ?: allEnabledChannels.associateBy { it.channelId }
         return parentFiltered.filter { item ->
             if (item.profileId != activeProfile.id) return@filter false
             val typeLower = item.itemType.lowercase()
@@ -1031,7 +1022,7 @@ internal class ParentalSessionCoordinator(
                 }
                 item.channelId != null -> {
                     if (profilePredicate == null) return@filter true
-                    val ch = chById[item.channelId] ?: return@filter false
+                    val ch = raw.byId[item.channelId] ?: return@filter false
                     profilePredicate.allows(
                         channel = ch,
                         customGroup = channelPrefs[ch.channelId]?.customGroup,

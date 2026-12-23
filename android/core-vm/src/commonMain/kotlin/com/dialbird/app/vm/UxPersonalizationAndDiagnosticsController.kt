@@ -62,6 +62,9 @@ interface UxPersonalizationHost {
         rules: ParentRules,
         channelPrefs: Map<String, ChannelPrefEntity>,
     ): (ChannelEntity) -> Boolean = { ch -> allowsChannelWithPrefs(ch, rules, channelPrefs) }
+    /** The profile's channel with this id, or null when it is unknown or blocked. */
+    fun enabledChannel(channelId: String, state: MainUiState): ChannelEntity? =
+        state.allEnabledChannels.firstOrNull { it.channelId == channelId }
     fun resolveDisplayChannelTitle(channel: ChannelEntity, state: MainUiState): String
     fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity
     suspend fun scheduleFollowedProgrammeRecording(

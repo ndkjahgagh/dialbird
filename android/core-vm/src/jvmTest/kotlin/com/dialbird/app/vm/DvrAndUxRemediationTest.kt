@@ -97,10 +97,7 @@ class DvrAndUxRemediationTest {
             channelPrefs: Map<String, ChannelPrefEntity>,
             profile: UserProfileEntity,
         ): Boolean = true
-        override fun rawEnabledChannelsById(): Map<String, ChannelEntity> = raw
-        override fun enabledChannelsById(): Map<String, ChannelEntity> = raw
-        override fun rawChannelsByFeedKey(): Map<String, List<ChannelEntity>> = emptyMap()
-        override fun rawChannelsByNormTitle(): Map<String, List<ChannelEntity>> = emptyMap()
+        override fun catalogIndex() = com.dialbird.app.store.CatalogIndex(raw.values.toList())
     }
 
     private class FakeDvrPlatform : DvrPlatform {

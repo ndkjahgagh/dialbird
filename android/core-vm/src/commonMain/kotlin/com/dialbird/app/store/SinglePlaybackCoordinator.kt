@@ -76,6 +76,8 @@ import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.aspectLabel
 import com.dialbird.app.data.config.runSuspendCatching
+import kotlin.math.abs
+import kotlin.math.sign
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.delay
@@ -1481,10 +1483,11 @@ internal class SinglePlaybackCoordinator(
                 lookupEnabledChannelById(bId)
             }
             val canonKey = rawChannel.canonicalKey.trim()
+            val raw = store.catalogProjection.catalogIndex
             val sameKeyPeers = store.catalogProjection.manualFeedGroups[canonKey]
-                ?: store.catalogProjection.rawChannelsByFeedKey[canonKey].orEmpty()
+                ?: raw.byFeedKey[canonKey].orEmpty()
             val normTitle = ParentalGate.normalizeTitleForMatch(rawChannel.title)
-            val sameTitlePeers = if (normTitle.isNotEmpty()) store.catalogProjection.rawChannelsByNormTitle[normTitle].orEmpty() else emptyList()
+            val sameTitlePeers = if (normTitle.isNotEmpty()) raw.byNormTitle[normTitle].orEmpty() else emptyList()
             ChannelQualityPeerPolicy.buildLiveFeedOptions(
                 current = rawChannel,
                 sameKeyPeers = sameKeyPeers,
@@ -2590,17 +2593,22 @@ internal class SinglePlaybackCoordinator(
         val effectiveDelta = if (store.uiStateHolder.value.invertChannelUpDown) -delta else delta
         val sp = store.uiStateHolder.value.singlePlayer
         if (!sp.isSinglePlayerOpen || !sp.isLiveStream) return
-        val list = getActiveChannelNavigationList()
-        if (list.isEmpty()) return
         val cursor = pendingZapChannelId.takeIf { store.jobs.isActive(SettingsCoordinator.JOB_ZAP_DEBOUNCE) } ?: sp.activeChannelId
         val st = store.uiStateHolder.value
-        val curIdx = if (list === st.visibleChannels) {
-            store.catalogProjection.visibleIndexFor(st)[cursor] ?: -1
+        val list = navigationChannels(st)
+        var idx = if (list === st.visibleChannels) {
+            store.catalogProjection.visiblePositions(list)[cursor] ?: -1
         } else {
             list.indexOfFirst { it.channelId == cursor }
         }
-        val nextIdx = if (curIdx < 0) 0 else ((curIdx + effectiveDelta) % list.size + list.size) % list.size
-        val target = list[nextIdx]
+        val target = if (idx < 0 || !isNavigable(list[idx], st)) {
+            list.firstOrNull { isNavigable(it, st) } ?: return
+        } else {
+            repeat(abs(effectiveDelta)) {
+                do idx = (idx + effectiveDelta.sign).mod(list.size) while (!isNavigable(list[idx], st))
+            }
+            list[idx]
+        }
         store.jobs.cancel(SettingsCoordinator.JOB_ZAP_DEBOUNCE)
         if (target.channelId == sp.activeChannelId) {
             if (pendingZapChannelId != null) {
@@ -2696,13 +2704,22 @@ internal class SinglePlaybackCoordinator(
 
     fun getActiveChannelNavigationList(): List<ChannelEntity> {
         val st = store.uiStateHolder.value
+        val channels = navigationChannels(st)
+        return if (st.showUnhealthyFeeds || st.unhealthyChannelIds.isEmpty()) channels else channels.filter { isNavigable(it, st) }
+    }
+
+    /** Hidden feeds are skipped, except the one that is playing. */
+    private fun isNavigable(channel: ChannelEntity, st: MainUiState): Boolean = st.showUnhealthyFeeds ||
+        channel.channelId !in st.unhealthyChannelIds || channel.channelId == st.singlePlayer.activeChannelId
+
+    private fun navigationChannels(st: MainUiState): List<ChannelEntity> {
         val favoritesOnly = when (st.activeSection) {
             NavSection.ALL_CHANNELS -> st.directoryFavoritesOnly
             NavSection.FAVORITES -> true
             NavSection.TV_GUIDE -> st.tvGuideFavoritesOnly
             else -> false
         }
-        val base = if (favoritesOnly) {
+        return if (favoritesOnly) {
             store.catalogProjection.favoriteNavigationChannelsFor(st)
         } else {
             val bucket = st.selectedBucket
@@ -2718,8 +2735,6 @@ internal class SinglePlaybackCoordinator(
                 }
             }
         }
-        return if (st.showUnhealthyFeeds || st.unhealthyChannelIds.isEmpty()) base
-        else base.filterNot { it.channelId != st.singlePlayer.activeChannelId && it.channelId in st.unhealthyChannelIds }
     }
 
     fun switchFeedInPlayer(feedIndex: Int) {
@@ -2824,7 +2839,7 @@ internal class SinglePlaybackCoordinator(
             stAfter.isTvDevice &&
             canRunGuidePreview(stAfter) &&
             store.parentalSession.allowsChannelWithPrefs(closedLiveChannel, stAfter.parent, stAfter.channelPrefs, stAfter.activeProfile) &&
-            stAfter.visibleChannels.any { it.channelId == closedLiveChannel.channelId }
+            store.catalogProjection.visibleChannel(closedLiveChannel.channelId, stAfter) != null
         ) {
             startGuidePreviewPlayback(closedLiveChannel)
         }
@@ -3606,16 +3621,17 @@ internal class SinglePlaybackCoordinator(
         )
         val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
         val normTitle = ParentalGate.normalizeTitleForMatch(channel.title)
-        val candidatePool: Collection<ChannelEntity> = if (store.catalogProjection.rawEnabledChannelsById.isNotEmpty()) {
+        val raw = store.catalogProjection.catalogIndex
+        val candidatePool: Collection<ChannelEntity> = if (raw.channels.isNotEmpty()) {
             val seen = LinkedHashMap<String, ChannelEntity>()
             if (channel.canonicalKey.isNotEmpty()) {
-                for (c in store.catalogProjection.rawChannelsByFeedKey[channel.canonicalKey].orEmpty()) seen[c.channelId] = c
+                for (c in raw.byFeedKey[channel.canonicalKey].orEmpty()) seen[c.channelId] = c
             }
             if (channel.tvgIdLower.isNotEmpty()) {
-                for (c in store.catalogProjection.rawChannelsByTvgIdLower[channel.tvgIdLower].orEmpty()) seen[c.channelId] = c
+                for (c in raw.byTvgIdLower[channel.tvgIdLower].orEmpty()) seen[c.channelId] = c
             }
             if (normTitle.isNotEmpty()) {
-                for (c in store.catalogProjection.rawChannelsByNormTitle[normTitle].orEmpty()) seen[c.channelId] = c
+                for (c in raw.byNormTitle[normTitle].orEmpty()) seen[c.channelId] = c
             }
             seen.values
         } else {
