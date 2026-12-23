@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 object LiveTimeshiftCache {
     private const val LEGACY_DIR_NAME = "dialbird_timeshift"
     private const val LEGACY_SESSION_DIR_NAME = "dialbird_timeshift_sessions"
+    private const val LEGACY_MPV_DIR_NAME = "mpv_timeshift"
     private val lock = Any()
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cleaned = AtomicBoolean(false)
@@ -55,6 +56,7 @@ object LiveTimeshiftCache {
     }
 
     internal fun sweepOrphanSessionFiles(cacheRoot: File) {
+        runCatching { File(cacheRoot, LEGACY_MPV_DIR_NAME).deleteRecursively() }
         val sessionDir = File(cacheRoot, LEGACY_SESSION_DIR_NAME)
         if (!sessionDir.exists() || !sessionDir.isDirectory) return
         sessionDir.listFiles()?.forEach { f ->

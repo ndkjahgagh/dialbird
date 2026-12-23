@@ -221,15 +221,25 @@ class Wave5CAndroidMpvAndSurfaceTest {
             ),
             memoryTier = DeviceMemoryTier.LOW,
             useGpuNext = true,
-            timeshiftCacheDir = "/data/cache/mpv_timeshift/slot_0",
         )
         assertEquals("gpu-next", gpuNextOpts["vo"])
         assertEquals("yes", gpuNextOpts["target-colorspace-hint"])
-        assertEquals("12MiB", gpuNextOpts["demuxer-max-bytes"])
-        assertEquals("yes", gpuNextOpts["cache-on-disk"])
-        assertEquals("/data/cache/mpv_timeshift/slot_0", gpuNextOpts["demuxer-cache-dir"])
-        assertEquals("16MiB", gpuNextOpts["demuxer-max-back-bytes"])
+        // 12 MiB ahead plus 16 MiB of rewind, all in memory.
+        assertEquals("28MiB", gpuNextOpts["demuxer-max-bytes"])
+        assertEquals("1MiB", gpuNextOpts["demuxer-max-back-bytes"])
+        assertEquals(null, gpuNextOpts["cache-on-disk"])
+        assertEquals(null, gpuNextOpts["demuxer-cache-dir"])
         assertEquals("120", gpuNextOpts["cache-secs"])
+        val tileOpts = AndroidMpvPlaybackEngine.buildRuntimeMpvOptions(
+            request = baseRequest,
+            config = SlotPlaybackConfig(
+                channelId = "tile", isLive = true, isMultiView = true,
+                engineConfig = PlayerEngineConfig(liveTimeshiftSec = 120),
+            ),
+            memoryTier = DeviceMemoryTier.LOW,
+        )
+        assertEquals("12MiB", tileOpts["demuxer-max-bytes"])
+        assertEquals("4MiB", tileOpts["demuxer-max-back-bytes"])
 
         // FORCE_HDR10 keeps vo=gpu even if useGpuNext=true
         val forcedHdr10 = AndroidMpvPlaybackEngine.buildRuntimeMpvOptions(

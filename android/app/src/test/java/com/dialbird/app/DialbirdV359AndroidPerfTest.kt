@@ -415,7 +415,6 @@ class DialbirdV359AndroidPerfTest {
                 candidateDecoderMode = VideoDecoderMode.HARDWARE,
                 voFallbackAttempted = false,
                 swFallbackAttempted = false,
-                hasTimeshiftDir = false,
                 loadfileSubmitted = true,
                 hasMediaItem = true,
                 firstFrameRendered = true,
@@ -437,7 +436,6 @@ class DialbirdV359AndroidPerfTest {
                 candidateDecoderMode = VideoDecoderMode.HARDWARE,
                 voFallbackAttempted = false,
                 swFallbackAttempted = false,
-                hasTimeshiftDir = false,
                 loadfileSubmitted = true,
                 hasMediaItem = true,
                 firstFrameRendered = true,
@@ -459,7 +457,6 @@ class DialbirdV359AndroidPerfTest {
                 candidateDecoderMode = VideoDecoderMode.HARDWARE,
                 voFallbackAttempted = false,
                 swFallbackAttempted = false,
-                hasTimeshiftDir = false,
                 loadfileSubmitted = true,
                 hasMediaItem = true,
                 firstFrameRendered = true,
@@ -467,7 +464,7 @@ class DialbirdV359AndroidPerfTest {
                 stoppingIntentionally = false,
             ),
         )
-        // Timeshift disk cache and fallback-mutated handles must rebuild.
+        // Fallback-mutated handles must rebuild.
         assertFalse(
             AndroidMpvPlaybackEngine.canReuseWarmMpvHolder(
                 holderReleased = false,
@@ -480,27 +477,6 @@ class DialbirdV359AndroidPerfTest {
                 candidateDecoderMode = VideoDecoderMode.HARDWARE,
                 voFallbackAttempted = true,
                 swFallbackAttempted = false,
-                hasTimeshiftDir = false,
-                loadfileSubmitted = true,
-                hasMediaItem = true,
-                firstFrameRendered = true,
-                status = SlotPlaybackStatus.READY,
-                stoppingIntentionally = false,
-            ),
-        )
-        assertFalse(
-            AndroidMpvPlaybackEngine.canReuseWarmMpvHolder(
-                holderReleased = false,
-                executorDisposed = false,
-                existingKey = keyA,
-                candidateKey = keyB,
-                existingActiveVo = "gpu-next",
-                candidateVo = "gpu-next",
-                existingDecoderMode = VideoDecoderMode.HARDWARE,
-                candidateDecoderMode = VideoDecoderMode.HARDWARE,
-                voFallbackAttempted = false,
-                swFallbackAttempted = false,
-                hasTimeshiftDir = true,
                 loadfileSubmitted = true,
                 hasMediaItem = true,
                 firstFrameRendered = true,
@@ -521,7 +497,6 @@ class DialbirdV359AndroidPerfTest {
                 candidateDecoderMode = VideoDecoderMode.HARDWARE,
                 voFallbackAttempted = false,
                 swFallbackAttempted = false,
-                hasTimeshiftDir = false,
                 loadfileSubmitted = true,
                 hasMediaItem = false,
                 firstFrameRendered = false,

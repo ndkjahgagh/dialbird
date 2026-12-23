@@ -448,9 +448,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
     init {
         registerEngineInstance(engineRef)
-        scope.launch(Dispatchers.IO) {
-            sweepOrphanTimeshiftDirs(appContext.cacheDir)
-        }
+        LiveTimeshiftCache.releaseAndClear(appContext)
         scope.launch(Dispatchers.IO) {
             runCatching { caBundleExporter.ensureCaBundlePem() }
         }
@@ -527,7 +525,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         var audioStage: AudioPassthroughStage = AudioPassthroughStage.IEC_CARRIER_8CH_192K,
         var bluetoothAudioActive: Boolean = false,
         var memoryTier: DeviceMemoryTier = DeviceMemoryTier.STANDARD,
-        var timeshiftDir: File? = null,
         var enableMediaSession: Boolean = false,
         var mediaSession: MediaSession? = null,
         var sessionPlayer: MpvSessionPlayer? = null,
@@ -642,7 +639,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             pendingHolders.forEach { it.nativeExecutor.awaitDestroy(timeoutMs = 2_000L) }
             runCatching { proxyToClose?.close() }
             runCatching { dohRouter.close() }
-            sweepOrphanTimeshiftDirs(appContext.cacheDir)
         }
     }
 
@@ -1002,9 +998,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder.surfaceAttachedToMpv = false
         holder.attachedSurfaceView = null
         val mpvToDestroy = holder.mpv
-        val timeshiftDir = holder.timeshiftDir
-        holder.timeshiftDir = null
-        timeshiftDir?.let { unregisterActiveTimeshiftDir(it) }
         // All native observer removal, stop, surface detach, and destroy run serialized on the
         // holder's dedicated single-thread executor AFTER draining pending tasks, gated atomically.
         holder.providerDrain.disposeRouted(
@@ -1022,12 +1015,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     holder.nativeSurfaceAttached = false
                 }
             },
-            destroy = {
-                runCatching { mpvToDestroy.destroy() }
-                if (timeshiftDir != null) {
-                    runCatching { timeshiftDir.deleteRecursively() }
-                }
-            },
+            destroy = { runCatching { mpvToDestroy.destroy() } },
         )
         audioFocusTracker.clearTransientPause(holder.slotId)
         updateAudioFocusForActiveHolders()
@@ -2614,760 +2602,667 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     audioProbe = audioProbe,
                     memoryTier = tier,
                     hwdecCodecs = hwCodecs,
-                    timeshiftDir = null,
                 )
             }
 
-            var pendingTimeshiftDir: File? = null
-            try {
-                withContext(Dispatchers.Main.immediate) {
-                    val stillCurrent = synchronized(stateLock) {
-                        lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
-                    }
-                    if (!stillCurrent) return@withContext
+            withContext(Dispatchers.Main.immediate) {
+                val stillCurrent = synchronized(stateLock) {
+                    lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
+                }
+                if (!stillCurrent) return@withContext
 
-                    val normalizedEngineCfg = config.engineConfig.normalized()
-                    val initialStage = selectInitialAudioPassthroughStage(
-                        config = normalizedEngineCfg,
-                        bluetoothAudioActive = envSnapshot.audioProbe.bluetoothAudioActive,
-                        supportsIec192k8ch = envSnapshot.audioProbe.supportsIec192k8ch,
-                        supportsRawDirectBitstream = envSnapshot.audioProbe.supportsRawDirectBitstream,
+                val normalizedEngineCfg = config.engineConfig.normalized()
+                val initialStage = selectInitialAudioPassthroughStage(
+                    config = normalizedEngineCfg,
+                    bluetoothAudioActive = envSnapshot.audioProbe.bluetoothAudioActive,
+                    supportsIec192k8ch = envSnapshot.audioProbe.supportsIec192k8ch,
+                    supportsRawDirectBitstream = envSnapshot.audioProbe.supportsRawDirectBitstream,
+                )
+                val initialVo = if (normalizedEngineCfg.doviProfile7Mode != DoviProfile7Mode.FORCE_HDR10 &&
+                    envSnapshot.memoryTier != DeviceMemoryTier.LOW
+                ) {
+                    "gpu-next"
+                } else {
+                    "gpu"
+                }
+                val initialPicture = globalPictureControls.clamped()
+                val initialLoudness = if (config.loudnessMode != BroadcastLoudnessMode.OFF) {
+                    config.loudnessMode
+                } else if (normalizedEngineCfg.broadcastLoudnessMode != BroadcastLoudnessMode.OFF) {
+                    normalizedEngineCfg.broadcastLoudnessMode
+                } else {
+                    globalLoudnessMode
+                }
+                val requestedDecoder = config.videoDecoderOverride ?: normalizedEngineCfg.videoDecoderMode
+                val preInitOptions = buildRuntimeMpvOptions(
+                    request = request,
+                    config = config,
+                    audioAttemptStage = initialStage,
+                    caBundlePath = caBundlePath,
+                    bluetoothAudioActive = envSnapshot.audioProbe.bluetoothAudioActive,
+                    memoryTier = envSnapshot.memoryTier,
+                    useGpuNext = initialVo == "gpu-next",
+                    hwdecCodecs = envSnapshot.hwdecCodecs,
+                    pictureControls = initialPicture,
+                    loudnessMode = initialLoudness,
+                ).apply {
+                    // Never install per-request network headers/referrer/user-agent/stream-lavf-o before redirect resolution.
+                    keys.removeAll(RUNTIME_NETWORK_OPTION_KEYS_SET)
+                }
+                val candidateReuseKey = MpvOptionsBuilder.buildStructuralReuseKey(
+                    preInitOptions = preInitOptions,
+                    doviProfile7Mode = normalizedEngineCfg.doviProfile7Mode,
+                    isLive = config.isLive,
+                    isMultiView = config.isMultiView,
+                    enableMediaSession = config.enableMediaSession,
+                    memoryTier = envSnapshot.memoryTier,
+                )
+                val existingHolder = synchronized(stateLock) { slotHolders[slotId] }
+                val canReuse = existingHolder != null &&
+                    canReuseWarmMpvHolder(
+                        holderReleased = existingHolder.released,
+                        executorDisposed = existingHolder.nativeExecutor.isDisposedOrDestroying,
+                        existingKey = existingHolder.structuralReuseKey,
+                        candidateKey = candidateReuseKey,
+                        existingActiveVo = existingHolder.activeVo,
+                        candidateVo = initialVo,
+                        existingDecoderMode = existingHolder.decoderMode,
+                        candidateDecoderMode = requestedDecoder,
+                        voFallbackAttempted = existingHolder.voFallbackAttempted,
+                        swFallbackAttempted = existingHolder.swFallbackAttempted,
+                        loadfileSubmitted = existingHolder.loadfileSubmitted,
+                        hasMediaItem = existingHolder.hasMediaItem,
+                        firstFrameRendered = existingHolder.firstFrameRendered,
+                        status = existingHolder.status,
+                        stoppingIntentionally = existingHolder.stoppingIntentionally,
                     )
-                    val initialVo = if (normalizedEngineCfg.doviProfile7Mode != DoviProfile7Mode.FORCE_HDR10 &&
-                        envSnapshot.memoryTier != DeviceMemoryTier.LOW
-                    ) {
-                        "gpu-next"
-                    } else {
-                        "gpu"
+                val audioOnly = backgroundAudioOnly
+
+                val gen: Long
+                val nativeExecutor: MpvSerialExecutor
+                val activeMpv: MPVLib
+                val reusedHandle: Boolean
+                val inheritedSurfaceView: SurfaceView?
+                val inheritedSurfaceAttached: Boolean
+                val nativeSurface: MpvNativeSurfaceState
+                val cacheLimits: MpvCacheLimits
+                val inheritedSurfaceFrameRate: Float
+                val inheritedVoPassesSubPropUnsupported: Boolean
+                val inheritedVoPassesUnsupported: Boolean
+                val inheritedVideoPtsUnsupported: Boolean
+                val inheritedDhdr10PlusUnsupported: Boolean
+
+                if (canReuse) {
+                    val removed = synchronized(stateLock) {
+                        if (slotHolders[slotId] === existingHolder) slotHolders.remove(slotId) else null
                     }
-                    val initialPicture = globalPictureControls.clamped()
-                    val initialLoudness = if (config.loudnessMode != BroadcastLoudnessMode.OFF) {
-                        config.loudnessMode
-                    } else if (normalizedEngineCfg.broadcastLoudnessMode != BroadcastLoudnessMode.OFF) {
-                        normalizedEngineCfg.broadcastLoudnessMode
-                    } else {
-                        globalLoudnessMode
-                    }
-                    val requestedDecoder = config.videoDecoderOverride ?: normalizedEngineCfg.videoDecoderMode
-                    val wantsTimeshift = config.isLive &&
-                        normalizedEngineCfg.liveTimeshiftSec > 0 &&
-                        !config.bypassVodDiskCache
-                    val basePreInitOptions = buildRuntimeMpvOptions(
-                        request = request,
-                        config = config,
-                        audioAttemptStage = initialStage,
-                        caBundlePath = caBundlePath,
-                        bluetoothAudioActive = envSnapshot.audioProbe.bluetoothAudioActive,
-                        memoryTier = envSnapshot.memoryTier,
-                        useGpuNext = initialVo == "gpu-next",
-                        hwdecCodecs = envSnapshot.hwdecCodecs,
-                        pictureControls = initialPicture,
-                        loudnessMode = initialLoudness,
-                        timeshiftCacheDir = null,
-                    ).apply {
-                        // Never install per-request network headers/referrer/user-agent/stream-lavf-o before redirect resolution.
-                        keys.removeAll(RUNTIME_NETWORK_OPTION_KEYS_SET)
-                    }
-                    val candidateReuseKey = MpvOptionsBuilder.buildStructuralReuseKey(
-                        preInitOptions = basePreInitOptions,
-                        doviProfile7Mode = normalizedEngineCfg.doviProfile7Mode,
-                        isLive = config.isLive,
-                        isMultiView = config.isMultiView,
-                        enableMediaSession = config.enableMediaSession,
-                        memoryTier = envSnapshot.memoryTier,
-                    )
-                    val existingHolder = synchronized(stateLock) { slotHolders[slotId] }
-                    val canReuse = existingHolder != null &&
-                        !wantsTimeshift &&
-                        canReuseWarmMpvHolder(
-                            holderReleased = existingHolder.released,
-                            executorDisposed = existingHolder.nativeExecutor.isDisposedOrDestroying,
-                            existingKey = existingHolder.structuralReuseKey,
-                            candidateKey = candidateReuseKey,
-                            existingActiveVo = existingHolder.activeVo,
-                            candidateVo = initialVo,
-                            existingDecoderMode = existingHolder.decoderMode,
-                            candidateDecoderMode = requestedDecoder,
-                            voFallbackAttempted = existingHolder.voFallbackAttempted,
-                            swFallbackAttempted = existingHolder.swFallbackAttempted,
-                            hasTimeshiftDir = existingHolder.timeshiftDir != null,
-                            loadfileSubmitted = existingHolder.loadfileSubmitted,
-                            hasMediaItem = existingHolder.hasMediaItem,
-                            firstFrameRendered = existingHolder.firstFrameRendered,
-                            status = existingHolder.status,
-                            stoppingIntentionally = existingHolder.stoppingIntentionally,
-                        )
-                    val audioOnly = backgroundAudioOnly
-
-                    val gen: Long
-                    val nativeExecutor: MpvSerialExecutor
-                    val activeMpv: MPVLib
-                    val reusedHandle: Boolean
-                    val allocatedTimeshiftDir: File?
-                    val inheritedSurfaceView: SurfaceView?
-                    val inheritedSurfaceAttached: Boolean
-                    val nativeSurface: MpvNativeSurfaceState
-                    val cacheLimits: MpvCacheLimits
-                    val inheritedSurfaceFrameRate: Float
-                    val inheritedVoPassesSubPropUnsupported: Boolean
-                    val inheritedVoPassesUnsupported: Boolean
-                    val inheritedVideoPtsUnsupported: Boolean
-                    val inheritedDhdr10PlusUnsupported: Boolean
-
-                    if (canReuse) {
-                        val removed = synchronized(stateLock) {
-                            if (slotHolders[slotId] === existingHolder) slotHolders.remove(slotId) else null
-                        }
-                        if (removed === existingHolder) {
-                            inheritedSurfaceView = existingHolder.attachedSurfaceView
-                            inheritedSurfaceAttached = existingHolder.surfaceAttachedToMpv
-                            nativeSurface = existingHolder.nativeSurface
-                            cacheLimits = MpvCacheLimits.fromOptions(basePreInitOptions)
-                            inheritedSurfaceFrameRate = existingHolder.lastAppliedSurfaceFrameRate
-                            inheritedVoPassesSubPropUnsupported = existingHolder.voPassesSubPropUnsupported
-                            inheritedVoPassesUnsupported = existingHolder.voPassesUnsupported
-                            inheritedVideoPtsUnsupported = existingHolder.videoPtsUnsupported
-                            inheritedDhdr10PlusUnsupported = existingHolder.dhdr10PlusUnsupported
-                            retireHolderForReuse(existingHolder)
-                            gen = nextPrepGen.getAndIncrement()
-                            nativeExecutor = existingHolder.nativeExecutor
-                            activeMpv = existingHolder.mpv
-                            reusedHandle = true
-                            allocatedTimeshiftDir = null
-                        } else {
-                            return@withContext
-                        }
-                    } else {
-                        val previousHolder = synchronized(stateLock) { slotHolders.remove(slotId) }
-                        previousHolder?.let { disposeHolder(it) }
-                        if (previousHolder != null) {
-                            withContext(Dispatchers.IO) {
-                                previousHolder.nativeExecutor.awaitQuiesce(timeoutMs = 500L)
-                            }
-                        }
-                        val createdTimeshiftDir = if (wantsTimeshift) {
-                            withContext(Dispatchers.IO) {
-                                if (DeviceProfile.isFdPressureHigh()) {
-                                    null
-                                } else {
-                                    val budget = DeviceProfile.budgetedDiskCacheBytes(
-                                        cacheDir = appContext.cacheDir,
-                                        maxCapBytes = 256L * 1024L * 1024L,
-                                    )
-                                    if (budget >= 32L * 1024L * 1024L) {
-                                        File(appContext.cacheDir, "$TIMESHIFT_DIR_NAME/slot_${slotId}_${System.nanoTime()}").apply {
-                                            runCatching { mkdirs() }
-                                        }.takeIf { it.isDirectory }?.also { registerActiveTimeshiftDir(it) }
-                                    } else {
-                                        null
-                                    }
-                                }
-                            }
-                        } else {
-                            null
-                        }
-                        pendingTimeshiftDir = createdTimeshiftDir
-                        val stillCurrentBeforeInit = synchronized(stateLock) {
-                            lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
-                        }
-                        if (!stillCurrentBeforeInit) {
-                            createdTimeshiftDir?.let { dir ->
-                                unregisterActiveTimeshiftDir(dir)
-                                cleanupScope.launch { runCatching { dir.deleteRecursively() } }
-                            }
-                            return@withContext
-                        }
-                        val preInitOptions = if (createdTimeshiftDir != null) {
-                            buildRuntimeMpvOptions(
-                                request = request,
-                                config = config,
-                                audioAttemptStage = initialStage,
-                                caBundlePath = caBundlePath,
-                                bluetoothAudioActive = envSnapshot.audioProbe.bluetoothAudioActive,
-                                memoryTier = envSnapshot.memoryTier,
-                                useGpuNext = initialVo == "gpu-next",
-                                hwdecCodecs = envSnapshot.hwdecCodecs,
-                                pictureControls = initialPicture,
-                                loudnessMode = initialLoudness,
-                                timeshiftCacheDir = createdTimeshiftDir.absolutePath,
-                            ).apply {
-                                keys.removeAll(RUNTIME_NETWORK_OPTION_KEYS_SET)
-                            }
-                        } else {
-                            basePreInitOptions
-                        }
-                        gen = nextPrepGen.getAndIncrement()
-                        nativeExecutor = MpvSerialExecutor(slotId, gen)
-                        val destroyedMpv = java.util.concurrent.atomic.AtomicBoolean(false)
-                        fun cleanupTimeshiftDir() {
-                            createdTimeshiftDir?.let { dir ->
-                                unregisterActiveTimeshiftDir(dir)
-                                runCatching { dir.deleteRecursively() }
-                            }
-                        }
-
-                        // M164: Call nativeExecutor.executeSuspend directly (no extra withContext(IO) hop)
-                        // and track the initialized instance in an AtomicReference so cancellation before Main
-                        // resumption can never leak an initialized native MPVLib instance.
-                        val createdInstanceRef = java.util.concurrent.atomic.AtomicReference<MPVLib?>(null)
-                        val createdMpv = try {
-                            nativeExecutor.executeSuspend(
-                                onDropped = { droppedMpv ->
-                                    val toDestroy = createdInstanceRef.getAndSet(null) ?: droppedMpv
-                                    val disposedHere = nativeExecutor.dispose(
-                                        quiesce = {},
-                                        destroy = {
-                                            if (toDestroy != null && destroyedMpv.compareAndSet(false, true)) {
-                                                runCatching { toDestroy.destroy() }
-                                            }
-                                            cleanupTimeshiftDir()
-                                        },
-                                    )
-                                    if (!disposedHere && toDestroy != null && destroyedMpv.compareAndSet(false, true)) {
-                                        runCatching { toDestroy.destroy() }
-                                    }
-                                },
-                            ) {
-                                val instance = MPVLib.create(appContext) ?: return@executeSuspend null
-                                for ((k, v) in preInitOptions) {
-                                    instance.setOptionString(k, v)
-                                }
-                                if (audioOnly) {
-                                    instance.setOptionString("vid", "no")
-                                }
-                                val ok = runCatching {
-                                    instance.init()
-                                    true
-                                }.getOrDefault(false)
-                                if (!ok) {
-                                    runCatching { instance.destroy() }
-                                    null
-                                } else {
-                                    createdInstanceRef.set(instance)
-                                    instance
-                                }
-                            }?.also { createdInstanceRef.set(null) }
-                        } catch (c: CancellationException) {
-                            val leaked = createdInstanceRef.getAndSet(null)
-                            val disposedHere = nativeExecutor.dispose(
-                                quiesce = {},
-                                destroy = {
-                                    if (leaked != null && destroyedMpv.compareAndSet(false, true)) {
-                                        runCatching { leaked.destroy() }
-                                    }
-                                    cleanupTimeshiftDir()
-                                },
-                            )
-                            if (!disposedHere && leaked != null && destroyedMpv.compareAndSet(false, true)) {
-                                runCatching { leaked.destroy() }
-                            }
-                            throw c
-                        }
-
-                        val stillCurrentAfterInit = synchronized(stateLock) {
-                            lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
-                        }
-                        if (!stillCurrentAfterInit) {
-                            nativeExecutor.dispose(
-                                quiesce = {},
-                                destroy = {
-                                    if (createdMpv != null && destroyedMpv.compareAndSet(false, true)) {
-                                        runCatching { createdMpv.destroy() }
-                                    }
-                                    cleanupTimeshiftDir()
-                                },
-                            )
-                            return@withContext
-                        }
-
-                        if (createdMpv == null) {
-                            nativeExecutor.dispose(
-                                quiesce = {},
-                                destroy = {
-                                    cleanupTimeshiftDir()
-                                },
-                            )
-                            val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
-                            emitOpenFailure(slotId, config, PlaybackErrorCode.UNAVAILABLE, msg)
-                            return@withContext
-                        }
-                        activeMpv = createdMpv
-                        reusedHandle = false
-                        allocatedTimeshiftDir = createdTimeshiftDir
-                        inheritedSurfaceView = null
-                        inheritedSurfaceAttached = false
-                        nativeSurface = MpvNativeSurfaceState()
+                    if (removed === existingHolder) {
+                        inheritedSurfaceView = existingHolder.attachedSurfaceView
+                        inheritedSurfaceAttached = existingHolder.surfaceAttachedToMpv
+                        nativeSurface = existingHolder.nativeSurface
                         cacheLimits = MpvCacheLimits.fromOptions(preInitOptions)
-                        inheritedSurfaceFrameRate = 0f
-                        inheritedVoPassesSubPropUnsupported = false
-                        inheritedVoPassesUnsupported = false
-                        inheritedVideoPtsUnsupported = false
-                        inheritedDhdr10PlusUnsupported = false
-                    }
-
-                    val startPos = config.startPositionMs?.takeIf {
-                        it > 0L && it != C.TIME_UNSET && it != PlaybackConstants.TIME_UNSET
-                    } ?: PlaybackConstants.TIME_UNSET
-
-                    val holder = MpvSlotHolder(
-                        slotId = slotId,
-                        prepGen = gen,
-                        openToken = openToken,
-                        requiresLease = request.quota != null,
-                        audioProbe = envSnapshot.audioProbe,
-                        mpv = activeMpv,
-                        nativeExecutor = nativeExecutor,
-                        channelId = config.channelId.ifBlank { "slot-$slotId" },
-                        streamUrl = request.url,
-                        isLive = config.isLive,
-                        isMultiView = config.isMultiView,
-                        playWhenReady = config.playWhenReady,
-                        status = SlotPlaybackStatus.BUFFERING,
-                        isBuffering = true,
-                        audioGainPercent = normalizedEngineCfg.clampedAudioGainPercent,
-                        loudnessMode = initialLoudness,
-                        pictureControls = initialPicture,
-                        audioDelayMs = normalizedEngineCfg.audioSyncOffsetMs.coerceIn(-1000, 1000).toLong(),
-                        captionOffsetMs = globalCaptionOffsetMs,
-                        pendingSeekMs = startPos,
-                        aspectMode = config.aspectMode,
-                        decoderMode = requestedDecoder,
-                        activeVo = initialVo,
-                        engineConfig = normalizedEngineCfg,
-                        audioStage = initialStage,
-                        bluetoothAudioActive = envSnapshot.audioProbe.bluetoothAudioActive,
-                        memoryTier = envSnapshot.memoryTier,
-                        timeshiftDir = allocatedTimeshiftDir,
-                        enableMediaSession = config.enableMediaSession,
-                        voPassesSubPropUnsupported = inheritedVoPassesSubPropUnsupported,
-                        voPassesUnsupported = inheritedVoPassesUnsupported,
-                        videoPtsUnsupported = inheritedVideoPtsUnsupported,
-                        dhdr10PlusUnsupported = inheritedDhdr10PlusUnsupported,
-                        attachedSurfaceView = inheritedSurfaceView,
-                        surfaceAttachedToMpv = inheritedSurfaceAttached,
-                        nativeSurface = nativeSurface,
-                        cacheLimits = cacheLimits,
-                        lastAppliedSurfaceFrameRate = inheritedSurfaceFrameRate,
-                        structuralReuseKey = if (!wantsTimeshift && allocatedTimeshiftDir == null) candidateReuseKey else null,
-                        reusedHandle = reusedHandle,
-                        awaitingStartFile = reusedHandle,
-                        loadfileSubmitted = false,
-                        openStartElapsedMs = openStartMs,
-                    )
-                    var registered = false
-                    var boundSurface: SurfaceView? = null
-                    synchronized(stateLock) {
-                        if (lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)) {
-                            pendingOpens.remove(slotId)?.let { intent ->
-                                holder.playWhenReady = intent.play
-                                holder.desiredPlayWhenReady = intent.play
-                            }
-                            slotHolders[slotId] = holder
-                            boundSurface = surfaceCoordinator.boundSurfaceLocked(slotId)
-                            registered = true
-                        }
-                    }
-                    if (!registered) {
-                        disposeHolder(holder)
+                        inheritedSurfaceFrameRate = existingHolder.lastAppliedSurfaceFrameRate
+                        inheritedVoPassesSubPropUnsupported = existingHolder.voPassesSubPropUnsupported
+                        inheritedVoPassesUnsupported = existingHolder.voPassesUnsupported
+                        inheritedVideoPtsUnsupported = existingHolder.videoPtsUnsupported
+                        inheritedDhdr10PlusUnsupported = existingHolder.dhdr10PlusUnsupported
+                        retireHolderForReuse(existingHolder)
+                        gen = nextPrepGen.getAndIncrement()
+                        nativeExecutor = existingHolder.nativeExecutor
+                        activeMpv = existingHolder.mpv
+                        reusedHandle = true
+                    } else {
                         return@withContext
                     }
-                    val bgNow = backgroundAudioOnly
-                    if (reusedHandle || bgNow != audioOnly) {
-                        holder.nativeExecutor.submit {
-                            resolveForegroundRestoreVo(bgNow, holder.nativeSurfaceAttached, holder.activeVo)?.let { vo ->
-                                holder.mpv.setPropertyString("vo", vo)
-                            }
-                            holder.mpv.setPropertyString("vid", if (bgNow) "no" else "auto")
+                } else {
+                    val previousHolder = synchronized(stateLock) { slotHolders.remove(slotId) }
+                    previousHolder?.let { disposeHolder(it) }
+                    if (previousHolder != null) {
+                        withContext(Dispatchers.IO) {
+                            previousHolder.nativeExecutor.awaitQuiesce(timeoutMs = 500L)
                         }
                     }
-                    createAndPublishMediaSessionIfEligible(holder)
-                    attachMpvObservers(holder, observeProperties = !reusedHandle)
-                    applyAspectMode(holder)
-                    applyAudioFiltersAndVolume(holder)
-                    applyPictureControlsNativeAsync(holder)
-                    applyVideoFiltersNativeAsync(holder)
-                    updateAudioFocusForActiveHolders()
-
-                    boundSurface?.let { sv ->
-                        val alreadyAttached = reusedHandle &&
-                            holder.surfaceAttachedToMpv &&
-                            holder.attachedSurfaceView === sv &&
-                            holder.nativeSurfaceAttached
-                        if (!alreadyAttached) {
-                            attachSurfaceToHolder(holder, sv)
-                        }
+                    val stillCurrentBeforeInit = synchronized(stateLock) {
+                        lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
                     }
-                    publishSlotState(holder)
-                    listeners.forEach { it.onPoolChanged() }
+                    if (!stillCurrentBeforeInit) return@withContext
+                    gen = nextPrepGen.getAndIncrement()
+                    nativeExecutor = MpvSerialExecutor(slotId, gen)
+                    val destroyedMpv = java.util.concurrent.atomic.AtomicBoolean(false)
 
-                    val quota = request.quota
-                    if (quota != null) {
-                        val acquired = StreamCapacity.device.watch(
-                            holder,
-                            quota,
-                            isAudible = { holder.playWhenReady && holder.volumeFactor > 0f },
-                        ) {
-                            // The recorder may claim the account off Main, so register the drain before posting.
-                            holder.providerDrain.begin()
-                            runOnMain {
-                                val isCurrent = synchronized(stateLock) { slotHolders[slotId] === holder }
-                                if (isCurrent && !holder.isDisposedOrDestroying()) {
-                                    holder.stoppingIntentionally = true
-                                    holder.openJob?.cancel()
-                                    holder.openJob = null
-                                    releaseHolderMediaSession(holder)
-                                    val dirToDelete = holder.timeshiftDir.also { holder.timeshiftDir = null }
-                                    val routedSession = releaseDohSession(holder)
-                                    holder.providerDrain.stopRouted(holder.nativeExecutor, routedSession) {
-                                        runCatching { holder.mpv.command(arrayOf("stop")) }
-                                        if (dirToDelete != null) {
-                                            runCatching { holder.mpv.setOptionString("demuxer-cache-dir", "") }
-                                            runCatching { holder.mpv.setOptionString("cache-on-disk", "no") }
-                                            cleanupScope.launch {
-                                                unregisterActiveTimeshiftDir(dirToDelete)
-                                                runCatching { dirToDelete.deleteRecursively() }
-                                            }
+                    // M164: Call nativeExecutor.executeSuspend directly (no extra withContext(IO) hop)
+                    // and track the initialized instance in an AtomicReference so cancellation before Main
+                    // resumption can never leak an initialized native MPVLib instance.
+                    val createdInstanceRef = java.util.concurrent.atomic.AtomicReference<MPVLib?>(null)
+                    val createdMpv = try {
+                        nativeExecutor.executeSuspend(
+                            onDropped = { droppedMpv ->
+                                val toDestroy = createdInstanceRef.getAndSet(null) ?: droppedMpv
+                                val disposedHere = nativeExecutor.dispose(
+                                    quiesce = {},
+                                    destroy = {
+                                        if (toDestroy != null && destroyedMpv.compareAndSet(false, true)) {
+                                            runCatching { toDestroy.destroy() }
                                         }
-                                    }
-                                    val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_recording_handoff)
-                                    failActiveHolder(holder, PlaybackErrorCode.RECORDING_HANDOFF, msg)
+                                    },
+                                )
+                                if (!disposedHere && toDestroy != null && destroyedMpv.compareAndSet(false, true)) {
+                                    runCatching { toDestroy.destroy() }
                                 }
+                            },
+                        ) {
+                            val instance = MPVLib.create(appContext) ?: return@executeSuspend null
+                            for ((k, v) in preInitOptions) {
+                                instance.setOptionString(k, v)
                             }
+                            if (audioOnly) {
+                                instance.setOptionString("vid", "no")
+                            }
+                            val ok = runCatching {
+                                instance.init()
+                                true
+                            }.getOrDefault(false)
+                            if (!ok) {
+                                runCatching { instance.destroy() }
+                                null
+                            } else {
+                                createdInstanceRef.set(instance)
+                                instance
+                            }
+                        }?.also { createdInstanceRef.set(null) }
+                    } catch (c: CancellationException) {
+                        val leaked = createdInstanceRef.getAndSet(null)
+                        val disposedHere = nativeExecutor.dispose(
+                            quiesce = {},
+                            destroy = {
+                                if (leaked != null && destroyedMpv.compareAndSet(false, true)) {
+                                    runCatching { leaked.destroy() }
+                                }
+                            },
+                        )
+                        if (!disposedHere && leaked != null && destroyedMpv.compareAndSet(false, true)) {
+                            runCatching { leaked.destroy() }
                         }
-                        if (!acquired) {
-                            val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_provider_conn_limit)
-                            failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg)
-                            return@withContext
-                        }
-                        holder.providerDrain.onLeaseAcquired(quota.account)
+                        throw c
                     }
 
-                    holder.openJob = scope.launch {
-                        // M191: Wait for any retiring Media3/mpv socket on this account before opening a new stream.
-                        if (quota != null && !ViewerTransport.awaitHandoffForQuota(quota.account, quota.limit)) {
-                            val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_prev_stream_closing)
-                            failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg, retryable = true)
-                            return@launch
-                        }
-                        holder.handoffElapsedMs = SystemClock.elapsedRealtime() - openStartMs
-                        val resolvedResult = if (!hasPortalResolver) {
-                            Result.success(request)
-                        } else {
-                            withContext(Dispatchers.IO) {
-                                com.dialbird.app.data.config.runSuspendCatching {
-                                    SyncRequests.run { request.materializeAsync() }
+                    val stillCurrentAfterInit = synchronized(stateLock) {
+                        lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
+                    }
+                    if (!stillCurrentAfterInit) {
+                        nativeExecutor.dispose(
+                            quiesce = {},
+                            destroy = {
+                                if (createdMpv != null && destroyedMpv.compareAndSet(false, true)) {
+                                    runCatching { createdMpv.destroy() }
                                 }
+                            },
+                        )
+                        return@withContext
+                    }
+
+                    if (createdMpv == null) {
+                        nativeExecutor.dispose(quiesce = {}, destroy = {})
+                        val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
+                        emitOpenFailure(slotId, config, PlaybackErrorCode.UNAVAILABLE, msg)
+                        return@withContext
+                    }
+                    activeMpv = createdMpv
+                    reusedHandle = false
+                    inheritedSurfaceView = null
+                    inheritedSurfaceAttached = false
+                    nativeSurface = MpvNativeSurfaceState()
+                    cacheLimits = MpvCacheLimits.fromOptions(preInitOptions)
+                    inheritedSurfaceFrameRate = 0f
+                    inheritedVoPassesSubPropUnsupported = false
+                    inheritedVoPassesUnsupported = false
+                    inheritedVideoPtsUnsupported = false
+                    inheritedDhdr10PlusUnsupported = false
+                }
+
+                val startPos = config.startPositionMs?.takeIf {
+                    it > 0L && it != C.TIME_UNSET && it != PlaybackConstants.TIME_UNSET
+                } ?: PlaybackConstants.TIME_UNSET
+
+                val holder = MpvSlotHolder(
+                    slotId = slotId,
+                    prepGen = gen,
+                    openToken = openToken,
+                    requiresLease = request.quota != null,
+                    audioProbe = envSnapshot.audioProbe,
+                    mpv = activeMpv,
+                    nativeExecutor = nativeExecutor,
+                    channelId = config.channelId.ifBlank { "slot-$slotId" },
+                    streamUrl = request.url,
+                    isLive = config.isLive,
+                    isMultiView = config.isMultiView,
+                    playWhenReady = config.playWhenReady,
+                    status = SlotPlaybackStatus.BUFFERING,
+                    isBuffering = true,
+                    audioGainPercent = normalizedEngineCfg.clampedAudioGainPercent,
+                    loudnessMode = initialLoudness,
+                    pictureControls = initialPicture,
+                    audioDelayMs = normalizedEngineCfg.audioSyncOffsetMs.coerceIn(-1000, 1000).toLong(),
+                    captionOffsetMs = globalCaptionOffsetMs,
+                    pendingSeekMs = startPos,
+                    aspectMode = config.aspectMode,
+                    decoderMode = requestedDecoder,
+                    activeVo = initialVo,
+                    engineConfig = normalizedEngineCfg,
+                    audioStage = initialStage,
+                    bluetoothAudioActive = envSnapshot.audioProbe.bluetoothAudioActive,
+                    memoryTier = envSnapshot.memoryTier,
+                    enableMediaSession = config.enableMediaSession,
+                    voPassesSubPropUnsupported = inheritedVoPassesSubPropUnsupported,
+                    voPassesUnsupported = inheritedVoPassesUnsupported,
+                    videoPtsUnsupported = inheritedVideoPtsUnsupported,
+                    dhdr10PlusUnsupported = inheritedDhdr10PlusUnsupported,
+                    attachedSurfaceView = inheritedSurfaceView,
+                    surfaceAttachedToMpv = inheritedSurfaceAttached,
+                    nativeSurface = nativeSurface,
+                    cacheLimits = cacheLimits,
+                    lastAppliedSurfaceFrameRate = inheritedSurfaceFrameRate,
+                    structuralReuseKey = candidateReuseKey,
+                    reusedHandle = reusedHandle,
+                    awaitingStartFile = reusedHandle,
+                    loadfileSubmitted = false,
+                    openStartElapsedMs = openStartMs,
+                )
+                var registered = false
+                var boundSurface: SurfaceView? = null
+                synchronized(stateLock) {
+                    if (lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)) {
+                        pendingOpens.remove(slotId)?.let { intent ->
+                            holder.playWhenReady = intent.play
+                            holder.desiredPlayWhenReady = intent.play
+                        }
+                        slotHolders[slotId] = holder
+                        boundSurface = surfaceCoordinator.boundSurfaceLocked(slotId)
+                        registered = true
+                    }
+                }
+                if (!registered) {
+                    disposeHolder(holder)
+                    return@withContext
+                }
+                val bgNow = backgroundAudioOnly
+                if (reusedHandle || bgNow != audioOnly) {
+                    holder.nativeExecutor.submit {
+                        resolveForegroundRestoreVo(bgNow, holder.nativeSurfaceAttached, holder.activeVo)?.let { vo ->
+                            holder.mpv.setPropertyString("vo", vo)
+                        }
+                        holder.mpv.setPropertyString("vid", if (bgNow) "no" else "auto")
+                    }
+                }
+                createAndPublishMediaSessionIfEligible(holder)
+                attachMpvObservers(holder, observeProperties = !reusedHandle)
+                applyAspectMode(holder)
+                applyAudioFiltersAndVolume(holder)
+                applyPictureControlsNativeAsync(holder)
+                applyVideoFiltersNativeAsync(holder)
+                updateAudioFocusForActiveHolders()
+
+                boundSurface?.let { sv ->
+                    val alreadyAttached = reusedHandle &&
+                        holder.surfaceAttachedToMpv &&
+                        holder.attachedSurfaceView === sv &&
+                        holder.nativeSurfaceAttached
+                    if (!alreadyAttached) {
+                        attachSurfaceToHolder(holder, sv)
+                    }
+                }
+                publishSlotState(holder)
+                listeners.forEach { it.onPoolChanged() }
+
+                val quota = request.quota
+                if (quota != null) {
+                    val acquired = StreamCapacity.device.watch(
+                        holder,
+                        quota,
+                        isAudible = { holder.playWhenReady && holder.volumeFactor > 0f },
+                    ) {
+                        // The recorder may claim the account off Main, so register the drain before posting.
+                        holder.providerDrain.begin()
+                        runOnMain {
+                            val isCurrent = synchronized(stateLock) { slotHolders[slotId] === holder }
+                            if (isCurrent && !holder.isDisposedOrDestroying()) {
+                                holder.stoppingIntentionally = true
+                                holder.openJob?.cancel()
+                                holder.openJob = null
+                                releaseHolderMediaSession(holder)
+                                val routedSession = releaseDohSession(holder)
+                                holder.providerDrain.stopRouted(holder.nativeExecutor, routedSession) {
+                                    runCatching { holder.mpv.command(arrayOf("stop")) }
+                                }
+                                val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_recording_handoff)
+                                failActiveHolder(holder, PlaybackErrorCode.RECORDING_HANDOFF, msg)
                             }
                         }
-                        val stillValid = isActive && !holder.isDisposedOrDestroying() && synchronized(stateLock) {
+                    }
+                    if (!acquired) {
+                        val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_provider_conn_limit)
+                        failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg)
+                        return@withContext
+                    }
+                    holder.providerDrain.onLeaseAcquired(quota.account)
+                }
+
+                holder.openJob = scope.launch {
+                    // M191: Wait for any retiring Media3/mpv socket on this account before opening a new stream.
+                    if (quota != null && !ViewerTransport.awaitHandoffForQuota(quota.account, quota.limit)) {
+                        val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_prev_stream_closing)
+                        failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg, retryable = true)
+                        return@launch
+                    }
+                    holder.handoffElapsedMs = SystemClock.elapsedRealtime() - openStartMs
+                    val resolvedResult = if (!hasPortalResolver) {
+                        Result.success(request)
+                    } else {
+                        withContext(Dispatchers.IO) {
+                            com.dialbird.app.data.config.runSuspendCatching {
+                                SyncRequests.run { request.materializeAsync() }
+                            }
+                        }
+                    }
+                    val stillValid = isActive && !holder.isDisposedOrDestroying() && synchronized(stateLock) {
+                        slotHolders[slotId] === holder && lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
+                    }
+                    if (!stillValid) return@launch
+
+                    val resolved = resolvedResult.getOrElse { err ->
+                        val transportErr = CredentialTransportException.find(err)
+                        val localized = AppLocaleContext.wrap(appContext)
+                        val code = if (transportErr != null) {
+                            PlaybackErrorCode.TRANSPORT_BLOCKED
+                        } else {
+                            PlaybackErrorCode.UNAVAILABLE
+                        }
+                        val msg = localized.getString(
+                            if (transportErr != null) R.string.err_provider_requires_https else R.string.err_portal_open_channel,
+                        )
+                        failActiveHolder(holder, code, msg)
+                        return@launch
+                    }
+
+                    val resolvedIsVerifiedLocal = !hasPortalResolver &&
+                        MpvStreamSecurity.isVerifiedLocalFileUrl(appContext, resolved.url)
+                    if (!MpvStreamSecurity.isAllowedPlaybackUrl(resolved.url, isVerifiedLocalFile = resolvedIsVerifiedLocal)) {
+                        val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
+                        failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg)
+                        return@launch
+                    }
+
+                    var activeSmbProxyUrl: String? = null
+                    var logicalStreamUrl = resolved.url
+                    var playbackRequestForLoad = resolved
+                    var skipExternalRedirectValidation = false
+
+                    if (PlexSmbUri.isAnySmbUri(resolved.url)) {
+                        // Register and transfer ownership before withContext can discard a cancelled result.
+                        val proxyUrl = withContext(Dispatchers.IO) {
+                            val route = resolveSmbLoopbackUrlOffMain(resolved)
+                            val adopted = synchronized(stateLock) {
+                                if (isActive && !holder.isDisposedOrDestroying() &&
+                                    slotHolders[slotId] === holder && lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
+                                ) {
+                                    holder.activeSmbProxyUrl = route
+                                    true
+                                } else false
+                            }
+                            if (!adopted) revokeSmbLoopbackRoute(route)
+                            route.takeIf { adopted }
+                        }
+                        if (!isActive || holder.isDisposedOrDestroying() || synchronized(stateLock) { slotHolders[slotId] !== holder }) return@launch
+                        if (!proxyUrl.isNullOrBlank()) {
+                            activeSmbProxyUrl = proxyUrl
+                            skipExternalRedirectValidation = true
+                            playbackRequestForLoad = resolved.copy(
+                                url = proxyUrl,
+                                headers = emptyMap(),
+                            )
+                        } else {
+                            val fallbackHttpUrl = resolved.headers[IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER]
+                                ?.trim()
+                                ?.takeIf { it.isNotEmpty() && MpvStreamSecurity.isHttpOrHttpsUrl(it) }
+                            if (fallbackHttpUrl != null) {
+                                playbackRequestForLoad = resolved.copy(
+                                    url = fallbackHttpUrl,
+                                    headers = resolved.headers - IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER,
+                                    resolvePortalLink = null,
+                                    resolvePortalLinkSuspend = null,
+                                )
+                                logicalStreamUrl = fallbackHttpUrl
+                            } else {
+                                val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
+                                failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg)
+                                return@launch
+                            }
+                        }
+                    }
+
+                    val (finalRequest, validatedSubs) = if (skipExternalRedirectValidation) {
+                        val subMainRequest = resolveSubtitleValidationRequest(
+                            resolved = resolved,
+                            playbackRequestForLoad = playbackRequestForLoad,
+                        )
+                        val subs = withContext(Dispatchers.IO) {
+                            validateExternalSubtitlesOffMain(
+                                subtitles = config.activeSubtitles,
+                                mainRequest = subMainRequest,
+                                mainIsVerifiedLocal = false,
+                            )
+                        }
+                        playbackRequestForLoad to subs
+                    } else {
+                        // Guard all HTTP/HTTPS streams against SSRF and cross-origin redirect credential disclosure.
+                        val redirectResult = withContext(Dispatchers.IO) {
+                            MpvStreamSecurity.resolveAuthenticatedRedirects(
+                                request = playbackRequestForLoad,
+                                isLive = config.isLive,
+                                isVerifiedLocalFile = resolvedIsVerifiedLocal,
+                            )
+                        }
+                        holder.redirectElapsedMs = SystemClock.elapsedRealtime() - openStartMs
+                        val stillValidAfterRedirect = isActive && !holder.isDisposedOrDestroying() && synchronized(stateLock) {
                             slotHolders[slotId] === holder && lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
                         }
-                        if (!stillValid) return@launch
+                        if (!stillValidAfterRedirect) return@launch
 
-                        val resolved = resolvedResult.getOrElse { err ->
-                            val transportErr = CredentialTransportException.find(err)
-                            val localized = AppLocaleContext.wrap(appContext)
-                            val code = if (transportErr != null) {
-                                PlaybackErrorCode.TRANSPORT_BLOCKED
-                            } else {
-                                PlaybackErrorCode.UNAVAILABLE
+                        val resolvedFinal = when (redirectResult) {
+                            is MpvStreamSecurity.RedirectResolutionResult.Success -> redirectResult.request
+                            is MpvStreamSecurity.RedirectResolutionResult.NetworkFailure -> {
+                                // M230: Transient DNS/connect failures during redirect preflight are retryable
+                                // network errors; keep playWhenReady intact and let SinglePlaybackRecoveryDelegate
+                                // run backup DNS / feed failover instead of firing terminal onStreamUnavailable.
+                                val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
+                                failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg, retryable = true)
+                                return@launch
                             }
-                            val msg = localized.getString(
-                                if (transportErr != null) R.string.err_provider_requires_https else R.string.err_portal_open_channel,
+                            is MpvStreamSecurity.RedirectResolutionResult.Blocked -> {
+                                val transportErr = redirectResult.cause?.let { CredentialTransportException.find(it) }
+                                val code = if (transportErr != null) {
+                                    PlaybackErrorCode.TRANSPORT_BLOCKED
+                                } else {
+                                    PlaybackErrorCode.UNAVAILABLE
+                                }
+                                val msg = AppLocaleContext.wrap(appContext).getString(
+                                    if (transportErr != null) R.string.err_provider_requires_https else R.string.err_channel_could_not_play,
+                                )
+                                failActiveHolder(holder, code, msg)
+                                return@launch
+                            }
+                        }
+                        val subs = withContext(Dispatchers.IO) {
+                            validateExternalSubtitlesOffMain(
+                                subtitles = config.activeSubtitles,
+                                mainRequest = MpvStreamSecurity.subtitleRequestAfterRedirects(playbackRequestForLoad, resolvedFinal),
+                                mainIsVerifiedLocal = resolvedIsVerifiedLocal,
                             )
-                            failActiveHolder(holder, code, msg)
-                            return@launch
                         }
+                        logicalStreamUrl = resolvedFinal.url
+                        resolvedFinal to subs
+                    }
 
-                        val resolvedIsVerifiedLocal = !hasPortalResolver &&
-                            MpvStreamSecurity.isVerifiedLocalFileUrl(appContext, resolved.url)
-                        if (!MpvStreamSecurity.isAllowedPlaybackUrl(resolved.url, isVerifiedLocalFile = resolvedIsVerifiedLocal)) {
-                            val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
-                            failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg)
-                            return@launch
-                        }
+                    val stillValidAfterSubValidation = isActive && !holder.isDisposedOrDestroying() && synchronized(stateLock) {
+                        slotHolders[slotId] === holder && lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
+                    }
+                    if (!stillValidAfterSubValidation) {
+                        revokeSmbLoopbackRoute(activeSmbProxyUrl)
+                        return@launch
+                    }
 
-                        var activeSmbProxyUrl: String? = null
-                        var logicalStreamUrl = resolved.url
-                        var playbackRequestForLoad = resolved
-                        var skipExternalRedirectValidation = false
+                    if (!skipExternalRedirectValidation &&
+                        MpvStreamSecurity.isHttpsUrl(finalRequest.url) &&
+                        caBundlePath.isNullOrBlank()
+                    ) {
+                        val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
+                        failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg)
+                        return@launch
+                    }
 
-                        if (PlexSmbUri.isAnySmbUri(resolved.url)) {
-                            // Register and transfer ownership before withContext can discard a cancelled result.
-                            val proxyUrl = withContext(Dispatchers.IO) {
-                                val route = resolveSmbLoopbackUrlOffMain(resolved)
+                    holder.activeSmbProxyUrl?.takeIf { it != activeSmbProxyUrl }?.let(::revokeSmbLoopbackRoute)
+                    holder.activeSmbProxyUrl = activeSmbProxyUrl
+                    // Transfer ownership on IO before cancellation can discard a newly registered route.
+                    // Keep the logical URL for playback state, and give native code only the routed URL.
+                    val routed = withContext(Dispatchers.IO) {
+                        com.dialbird.app.data.config.runSuspendCatching {
+                            val session = dohRouter.register(finalRequest, validatedSubs)
+                            if (session != null) {
                                 val adopted = synchronized(stateLock) {
-                                    if (isActive && !holder.isDisposedOrDestroying() &&
+                                    if (isActive && !holder.stoppingIntentionally && !holder.isDisposedOrDestroying() &&
                                         slotHolders[slotId] === holder && lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
                                     ) {
-                                        holder.activeSmbProxyUrl = route
+                                        holder.dohSession = session
                                         true
                                     } else false
                                 }
-                                if (!adopted) revokeSmbLoopbackRoute(route)
-                                route.takeIf { adopted }
-                            }
-                            if (!isActive || holder.isDisposedOrDestroying() || synchronized(stateLock) { slotHolders[slotId] !== holder }) return@launch
-                            if (!proxyUrl.isNullOrBlank()) {
-                                activeSmbProxyUrl = proxyUrl
-                                skipExternalRedirectValidation = true
-                                playbackRequestForLoad = resolved.copy(
-                                    url = proxyUrl,
-                                    headers = emptyMap(),
-                                )
-                            } else {
-                                val fallbackHttpUrl = resolved.headers[IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER]
-                                    ?.trim()
-                                    ?.takeIf { it.isNotEmpty() && MpvStreamSecurity.isHttpOrHttpsUrl(it) }
-                                if (fallbackHttpUrl != null) {
-                                    playbackRequestForLoad = resolved.copy(
-                                        url = fallbackHttpUrl,
-                                        headers = resolved.headers - IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER,
-                                        resolvePortalLink = null,
-                                        resolvePortalLinkSuspend = null,
-                                    )
-                                    logicalStreamUrl = fallbackHttpUrl
-                                } else {
-                                    val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
-                                    failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg)
-                                    return@launch
+                                if (!adopted) {
+                                    session.close()
+                                    throw CancellationException("Playback superseded")
                                 }
                             }
+                            session
                         }
-
-                        val (finalRequest, validatedSubs) = if (skipExternalRedirectValidation) {
-                            val subMainRequest = resolveSubtitleValidationRequest(
-                                resolved = resolved,
-                                playbackRequestForLoad = playbackRequestForLoad,
-                            )
-                            val subs = withContext(Dispatchers.IO) {
-                                validateExternalSubtitlesOffMain(
-                                    subtitles = config.activeSubtitles,
-                                    mainRequest = subMainRequest,
-                                    mainIsVerifiedLocal = false,
-                                )
-                            }
-                            playbackRequestForLoad to subs
-                        } else {
-                            // Guard all HTTP/HTTPS streams against SSRF and cross-origin redirect credential disclosure.
-                            val redirectResult = withContext(Dispatchers.IO) {
-                                MpvStreamSecurity.resolveAuthenticatedRedirects(
-                                    request = playbackRequestForLoad,
-                                    isLive = config.isLive,
-                                    isVerifiedLocalFile = resolvedIsVerifiedLocal,
-                                )
-                            }
-                            holder.redirectElapsedMs = SystemClock.elapsedRealtime() - openStartMs
-                            val stillValidAfterRedirect = isActive && !holder.isDisposedOrDestroying() && synchronized(stateLock) {
-                                slotHolders[slotId] === holder && lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
-                            }
-                            if (!stillValidAfterRedirect) return@launch
-
-                            val resolvedFinal = when (redirectResult) {
-                                is MpvStreamSecurity.RedirectResolutionResult.Success -> redirectResult.request
-                                is MpvStreamSecurity.RedirectResolutionResult.NetworkFailure -> {
-                                    // M230: Transient DNS/connect failures during redirect preflight are retryable
-                                    // network errors; keep playWhenReady intact and let SinglePlaybackRecoveryDelegate
-                                    // run backup DNS / feed failover instead of firing terminal onStreamUnavailable.
-                                    val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
-                                    failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg, retryable = true)
-                                    return@launch
-                                }
-                                is MpvStreamSecurity.RedirectResolutionResult.Blocked -> {
-                                    val transportErr = redirectResult.cause?.let { CredentialTransportException.find(it) }
-                                    val code = if (transportErr != null) {
-                                        PlaybackErrorCode.TRANSPORT_BLOCKED
-                                    } else {
-                                        PlaybackErrorCode.UNAVAILABLE
-                                    }
-                                    val msg = AppLocaleContext.wrap(appContext).getString(
-                                        if (transportErr != null) R.string.err_provider_requires_https else R.string.err_channel_could_not_play,
-                                    )
-                                    failActiveHolder(holder, code, msg)
-                                    return@launch
-                                }
-                            }
-                            val subs = withContext(Dispatchers.IO) {
-                                validateExternalSubtitlesOffMain(
-                                    subtitles = config.activeSubtitles,
-                                    mainRequest = MpvStreamSecurity.subtitleRequestAfterRedirects(playbackRequestForLoad, resolvedFinal),
-                                    mainIsVerifiedLocal = resolvedIsVerifiedLocal,
-                                )
-                            }
-                            logicalStreamUrl = resolvedFinal.url
-                            resolvedFinal to subs
+                    }
+                    if (!isActive || holder.isDisposedOrDestroying() || holder.stoppingIntentionally ||
+                        synchronized(stateLock) {
+                            slotHolders[slotId] !== holder || !lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
                         }
-
-                        val stillValidAfterSubValidation = isActive && !holder.isDisposedOrDestroying() && synchronized(stateLock) {
-                            slotHolders[slotId] === holder && lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
-                        }
-                        if (!stillValidAfterSubValidation) {
-                            revokeSmbLoopbackRoute(activeSmbProxyUrl)
-                            return@launch
-                        }
-
-                        if (!skipExternalRedirectValidation &&
-                            MpvStreamSecurity.isHttpsUrl(finalRequest.url) &&
-                            caBundlePath.isNullOrBlank()
-                        ) {
-                            val msg = AppLocaleContext.wrap(appContext).getString(R.string.err_channel_could_not_play)
-                            failActiveHolder(holder, PlaybackErrorCode.UNAVAILABLE, msg)
-                            return@launch
-                        }
-
-                        holder.activeSmbProxyUrl?.takeIf { it != activeSmbProxyUrl }?.let(::revokeSmbLoopbackRoute)
-                        holder.activeSmbProxyUrl = activeSmbProxyUrl
-                        // Transfer ownership on IO before cancellation can discard a newly registered route.
-                        // Keep the logical URL for playback state, and give native code only the routed URL.
-                        val routed = withContext(Dispatchers.IO) {
-                            com.dialbird.app.data.config.runSuspendCatching {
-                                val session = dohRouter.register(finalRequest, validatedSubs)
-                                if (session != null) {
-                                    val adopted = synchronized(stateLock) {
-                                        if (isActive && !holder.stoppingIntentionally && !holder.isDisposedOrDestroying() &&
-                                            slotHolders[slotId] === holder && lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
-                                        ) {
-                                            holder.dohSession = session
-                                            true
-                                        } else false
-                                    }
-                                    if (!adopted) {
-                                        session.close()
-                                        throw CancellationException("Playback superseded")
-                                    }
-                                }
-                                session
-                            }
-                        }
-                        if (!isActive || holder.isDisposedOrDestroying() || holder.stoppingIntentionally ||
-                            synchronized(stateLock) {
-                                slotHolders[slotId] !== holder || !lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
-                            }
-                        ) return@launch
-                        val session = routed.getOrElse { failure ->
-                            val blocked = failure is IllegalArgumentException
-                            val msg = AppLocaleContext.wrap(appContext).getString(
-                                if (blocked) R.string.err_stream_target_blocked else R.string.err_channel_could_not_play,
-                            )
-                            failActiveHolder(
-                                holder,
-                                if (blocked) PlaybackErrorCode.TRANSPORT_BLOCKED else PlaybackErrorCode.UNAVAILABLE,
-                                msg,
-                                retryable = !blocked,
-                            )
-                            return@launch
-                        }
-                        val loadRequest = session?.request ?: finalRequest
-                        holder.validatedExternalSubtitles = session?.subtitles ?: validatedSubs
-                        holder.streamUrl = logicalStreamUrl
-                        val (rewrittenUrl, _) = if (skipExternalRedirectValidation) {
-                            loadRequest.url to null
-                        } else {
-                            rewritePlexDirectForMpv(loadRequest.url)
-                        }
-                        val resolvedOpts = buildRuntimeMpvOptions(
-                            request = loadRequest,
-                            config = config,
-                            audioAttemptStage = holder.audioStage,
-                            caBundlePath = caBundlePath,
-                            bluetoothAudioActive = holder.bluetoothAudioActive,
-                            memoryTier = holder.memoryTier,
-                            useGpuNext = holder.activeVo == "gpu-next",
-                            hwdecCodecs = envSnapshot.hwdecCodecs,
-                            pictureControls = holder.pictureControls,
-                            loudnessMode = holder.loudnessMode,
-                            timeshiftCacheDir = holder.timeshiftDir?.absolutePath,
+                    ) return@launch
+                    val session = routed.getOrElse { failure ->
+                        val blocked = failure is IllegalArgumentException
+                        val msg = AppLocaleContext.wrap(appContext).getString(
+                            if (blocked) R.string.err_stream_target_blocked else R.string.err_channel_could_not_play,
                         )
-                        session?.applyDemuxerOptions(resolvedOpts)
-                        val playWhenReady = holder.desiredPlayWhenReady
-                        val hasPendingResumeSeek = !holder.isLive &&
-                            holder.pendingSeekMs > 0L &&
-                            holder.pendingSeekMs != C.TIME_UNSET &&
-                            holder.pendingSeekMs != PlaybackConstants.TIME_UNSET
-                        holder.nativeExecutor.submit {
-                            // Apply (and reset any stale) per-request runtime network/header/TLS options after resolution.
-                            for (key in RUNTIME_NETWORK_OPTION_KEYS) {
-                                runCatching { holder.mpv.setOptionString(key, resolvedOpts[key] ?: "") }
-                            }
-                            val shouldPauseAtLoad = !playWhenReady ||
-                                hasPendingResumeSeek ||
-                                ((!holder.isMultiView || holder.volumeFactor > 0f) && !hasAudioFocus)
-                            runCatching { holder.mpv.setPropertyBoolean("pause", shouldPauseAtLoad) }
-                            config.mpvSubtitleSelection?.let { sid ->
-                                runCatching { holder.mpv.setPropertyString("sid", sid) }
-                            }
-                            holder.loadfileSubmitted = true
-                            runCatching { holder.mpv.command(arrayOf("loadfile", rewrittenUrl, "replace")) }
+                        failActiveHolder(
+                            holder,
+                            if (blocked) PlaybackErrorCode.TRANSPORT_BLOCKED else PlaybackErrorCode.UNAVAILABLE,
+                            msg,
+                            retryable = !blocked,
+                        )
+                        return@launch
+                    }
+                    val loadRequest = session?.request ?: finalRequest
+                    holder.validatedExternalSubtitles = session?.subtitles ?: validatedSubs
+                    holder.streamUrl = logicalStreamUrl
+                    val (rewrittenUrl, _) = if (skipExternalRedirectValidation) {
+                        loadRequest.url to null
+                    } else {
+                        rewritePlexDirectForMpv(loadRequest.url)
+                    }
+                    val resolvedOpts = buildRuntimeMpvOptions(
+                        request = loadRequest,
+                        config = config,
+                        audioAttemptStage = holder.audioStage,
+                        caBundlePath = caBundlePath,
+                        bluetoothAudioActive = holder.bluetoothAudioActive,
+                        memoryTier = holder.memoryTier,
+                        useGpuNext = holder.activeVo == "gpu-next",
+                        hwdecCodecs = envSnapshot.hwdecCodecs,
+                        pictureControls = holder.pictureControls,
+                        loudnessMode = holder.loudnessMode,
+                    )
+                    session?.applyDemuxerOptions(resolvedOpts)
+                    val playWhenReady = holder.desiredPlayWhenReady
+                    val hasPendingResumeSeek = !holder.isLive &&
+                        holder.pendingSeekMs > 0L &&
+                        holder.pendingSeekMs != C.TIME_UNSET &&
+                        holder.pendingSeekMs != PlaybackConstants.TIME_UNSET
+                    holder.nativeExecutor.submit {
+                        // Apply (and reset any stale) per-request runtime network/header/TLS options after resolution.
+                        for (key in RUNTIME_NETWORK_OPTION_KEYS) {
+                            runCatching { holder.mpv.setOptionString(key, resolvedOpts[key] ?: "") }
                         }
-                        holder.loadfileElapsedMs = SystemClock.elapsedRealtime() - openStartMs
-                        publishSlotState(holder)
+                        val shouldPauseAtLoad = !playWhenReady ||
+                            hasPendingResumeSeek ||
+                            ((!holder.isMultiView || holder.volumeFactor > 0f) && !hasAudioFocus)
+                        runCatching { holder.mpv.setPropertyBoolean("pause", shouldPauseAtLoad) }
+                        config.mpvSubtitleSelection?.let { sid ->
+                            runCatching { holder.mpv.setPropertyString("sid", sid) }
+                        }
+                        holder.loadfileSubmitted = true
+                        runCatching { holder.mpv.command(arrayOf("loadfile", rewrittenUrl, "replace")) }
+                    }
+                    holder.loadfileElapsedMs = SystemClock.elapsedRealtime() - openStartMs
+                    publishSlotState(holder)
 
-                        val hwEnabled = holder.decoderMode != VideoDecoderMode.SOFTWARE
-                        holder.swFallbackJob?.cancel()
-                        if (hwEnabled && holder.playWhenReady && !holder.swFallbackAttempted) {
-                            holder.swFallbackJob = scope.launch {
-                                // Network startup is not a decoder failure. Require ten seconds of
-                                // actual demux/clock progress after FILE_LOADED, with video expected.
-                                var lastPosition = holder.lastKnownPositionMs
-                                var lastBuffered = holder.lastKnownBufferSec
-                                var advancingSeconds = 0
-                                while (advancingSeconds < 10) {
-                                    delay(1_000L)
-                                    if (holder.isDisposedOrDestroying() || holder.firstFrameRendered ||
-                                        holder.videoWidth > 0 || holder.audioOnly || holder.radioConfirmed ||
-                                        holder.status == SlotPlaybackStatus.IDLE || holder.status == SlotPlaybackStatus.ERROR ||
-                                        synchronized(stateLock) { slotHolders[slotId] !== holder }
-                                    ) return@launch
-                                    val progressed = holder.lastKnownPositionMs > lastPosition ||
-                                        holder.lastKnownBufferSec > lastBuffered
-                                    if (!holder.hasMediaItem || !holder.playWhenReady || backgroundAudioOnly) {
-                                        advancingSeconds = 0
-                                    } else if (progressed) {
-                                        advancingSeconds++
-                                    }
-                                    lastPosition = holder.lastKnownPositionMs
-                                    lastBuffered = holder.lastKnownBufferSec
+                    val hwEnabled = holder.decoderMode != VideoDecoderMode.SOFTWARE
+                    holder.swFallbackJob?.cancel()
+                    if (hwEnabled && holder.playWhenReady && !holder.swFallbackAttempted) {
+                        holder.swFallbackJob = scope.launch {
+                            // Network startup is not a decoder failure. Require ten seconds of
+                            // actual demux/clock progress after FILE_LOADED, with video expected.
+                            var lastPosition = holder.lastKnownPositionMs
+                            var lastBuffered = holder.lastKnownBufferSec
+                            var advancingSeconds = 0
+                            while (advancingSeconds < 10) {
+                                delay(1_000L)
+                                if (holder.isDisposedOrDestroying() || holder.firstFrameRendered ||
+                                    holder.videoWidth > 0 || holder.audioOnly || holder.radioConfirmed ||
+                                    holder.status == SlotPlaybackStatus.IDLE || holder.status == SlotPlaybackStatus.ERROR ||
+                                    synchronized(stateLock) { slotHolders[slotId] !== holder }
+                                ) return@launch
+                                val progressed = holder.lastKnownPositionMs > lastPosition ||
+                                    holder.lastKnownBufferSec > lastBuffered
+                                if (!holder.hasMediaItem || !holder.playWhenReady || backgroundAudioOnly) {
+                                    advancingSeconds = 0
+                                } else if (progressed) {
+                                    advancingSeconds++
                                 }
-                                val active = synchronized(stateLock) { slotHolders[slotId] === holder }
-                                if (!active || holder.isDisposedOrDestroying() || holder.swFallbackAttempted) {
-                                    return@launch
-                                }
-                                val metrics = withContext(Dispatchers.IO) {
-                                    holder.nativeExecutor.executeSuspend { readVideoMetricsNative(holder) }
-                                }
-                                val stillActive = synchronized(stateLock) { slotHolders[slotId] === holder }
-                                if (!stillActive || holder.isDisposedOrDestroying() || holder.swFallbackAttempted) {
-                                    return@launch
-                                }
-                                if (metrics != null) {
-                                    applyVideoMetricsAndNotify(holder, metrics)
-                                }
-                                if (holder.videoWidth > 0 ||
-                                    holder.firstFrameRendered ||
-                                    !holder.playWhenReady || holder.audioOnly || backgroundAudioOnly ||
-                                    holder.status == SlotPlaybackStatus.ERROR ||
-                                    holder.status == SlotPlaybackStatus.IDLE
-                                ) {
-                                    return@launch
-                                }
-                                holder.swFallbackAttempted = true
-                                holder.decoderMode = VideoDecoderMode.SOFTWARE
-                                holder.nativeExecutor.submit {
-                                    holder.mpv.setPropertyString("hwdec", "no")
-                                }
-                                publishSlotState(holder)
+                                lastPosition = holder.lastKnownPositionMs
+                                lastBuffered = holder.lastKnownBufferSec
                             }
+                            val active = synchronized(stateLock) { slotHolders[slotId] === holder }
+                            if (!active || holder.isDisposedOrDestroying() || holder.swFallbackAttempted) {
+                                return@launch
+                            }
+                            val metrics = withContext(Dispatchers.IO) {
+                                holder.nativeExecutor.executeSuspend { readVideoMetricsNative(holder) }
+                            }
+                            val stillActive = synchronized(stateLock) { slotHolders[slotId] === holder }
+                            if (!stillActive || holder.isDisposedOrDestroying() || holder.swFallbackAttempted) {
+                                return@launch
+                            }
+                            if (metrics != null) {
+                                applyVideoMetricsAndNotify(holder, metrics)
+                            }
+                            if (holder.videoWidth > 0 ||
+                                holder.firstFrameRendered ||
+                                !holder.playWhenReady || holder.audioOnly || backgroundAudioOnly ||
+                                holder.status == SlotPlaybackStatus.ERROR ||
+                                holder.status == SlotPlaybackStatus.IDLE
+                            ) {
+                                return@launch
+                            }
+                            holder.swFallbackAttempted = true
+                            holder.decoderMode = VideoDecoderMode.SOFTWARE
+                            holder.nativeExecutor.submit {
+                                holder.mpv.setPropertyString("hwdec", "no")
+                            }
+                            publishSlotState(holder)
                         }
                     }
                 }
-            } catch (c: CancellationException) {
-                pendingTimeshiftDir?.let { dir ->
-                    if (synchronized(stateLock) { slotHolders[slotId]?.timeshiftDir !== dir }) {
-                        unregisterActiveTimeshiftDir(dir)
-                        cleanupScope.launch { runCatching { dir.deleteRecursively() } }
-                    }
-                }
-                throw c
             }
         }
 
@@ -3472,23 +3367,12 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     surfaceCoordinator.resetSurfaceFrameRate(holder.attachedSurfaceView?.holder?.surface)
                     holder.lastAppliedSurfaceFrameRate = 0f
                 }
-                val dirToDelete = if (clearItems) {
+                if (clearItems) {
                     holder.hasMediaItem = false
                     releaseHolderMediaSession(holder)
-                    holder.timeshiftDir.also { holder.timeshiftDir = null }
-                } else {
-                    null
                 }
                 holder.providerDrain.stopRouted(holder.nativeExecutor, routedSession) {
                     runCatching { holder.mpv.command(arrayOf("stop")) }
-                    if (dirToDelete != null) {
-                        runCatching { holder.mpv.setOptionString("demuxer-cache-dir", "") }
-                        runCatching { holder.mpv.setOptionString("cache-on-disk", "no") }
-                        cleanupScope.launch {
-                            unregisterActiveTimeshiftDir(dirToDelete)
-                            runCatching { dirToDelete.deleteRecursively() }
-                        }
-                    }
                 }
                 updateAudioFocusForActiveHolders()
                 publishSlotState(holder)
@@ -3817,7 +3701,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         val audioProbe: DirectAudioProbeResult,
         val memoryTier: DeviceMemoryTier,
         val hwdecCodecs: String,
-        val timeshiftDir: File?,
     )
 
     internal data class MpvHdrInfo(
@@ -3844,7 +3727,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             candidateDecoderMode: VideoDecoderMode,
             voFallbackAttempted: Boolean,
             swFallbackAttempted: Boolean,
-            hasTimeshiftDir: Boolean,
             loadfileSubmitted: Boolean,
             hasMediaItem: Boolean,
             firstFrameRendered: Boolean,
@@ -3853,7 +3735,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         ): Boolean {
             if (holderReleased || executorDisposed) return false
             if (existingKey == null || existingKey != candidateKey) return false
-            if (existingKey.cacheOnDisk || candidateKey.cacheOnDisk || hasTimeshiftDir) return false
             if (existingActiveVo != candidateVo) return false
             if (existingDecoderMode != candidateDecoderMode) return false
             if (voFallbackAttempted || swFallbackAttempted) return false
@@ -3869,7 +3750,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
 
         const val BACKEND_NAME = "libmpv"
 
-        private const val TIMESHIFT_DIR_NAME = "mpv_timeshift"
         private const val TELEMETRY_POLL_INTERVAL_MS = 1_000L
 
         private val RUNTIME_NETWORK_OPTION_KEYS = MpvOptionsBuilder.RUNTIME_NETWORK_OPTION_KEYS
@@ -4074,39 +3954,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             aspectRatio = aspectRatio,
         )
 
-        private val activeTimeshiftLock = Any()
-        private val activeTimeshiftDirs = HashSet<String>()
-
-        private fun timeshiftDirKey(dir: File): String =
-            runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
-
-        private fun registerActiveTimeshiftDir(dir: File) {
-            synchronized(activeTimeshiftLock) {
-                activeTimeshiftDirs.add(timeshiftDirKey(dir))
-            }
-        }
-
-        private fun unregisterActiveTimeshiftDir(dir: File) {
-            synchronized(activeTimeshiftLock) {
-                activeTimeshiftDirs.remove(timeshiftDirKey(dir))
-            }
-        }
-
-        private fun sweepOrphanTimeshiftDirs(cacheRoot: File) {
-            val root = File(cacheRoot, TIMESHIFT_DIR_NAME)
-            if (!root.exists() || !root.isDirectory) return
-            val pinned = synchronized(activeTimeshiftLock) { activeTimeshiftDirs.toSet() }
-            root.listFiles()?.forEach { child ->
-                val key = timeshiftDirKey(child)
-                if (key !in pinned) {
-                    runCatching { child.deleteRecursively() }
-                }
-            }
-            if (root.listFiles().isNullOrEmpty()) {
-                runCatching { root.delete() }
-            }
-        }
-
         fun rewritePlexDirectForMpv(url: String): Pair<String, String?> =
             MpvOptionsBuilder.rewritePlexDirectForMpv(url)
 
@@ -4146,7 +3993,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             deinterlaceActive: Boolean = false,
             pictureControls: PictureControls = PictureControls(),
             loudnessMode: BroadcastLoudnessMode = config.loudnessMode,
-            timeshiftCacheDir: String? = null,
             enableOpenSlesFallback: Boolean = true,
         ): LinkedHashMap<String, String> = MpvOptionsBuilder.buildRuntimeMpvOptions(
             request = request,
@@ -4160,7 +4006,6 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
             deinterlaceActive = deinterlaceActive,
             pictureControls = pictureControls,
             loudnessMode = loudnessMode,
-            timeshiftCacheDir = timeshiftCacheDir,
             enableOpenSlesFallback = enableOpenSlesFallback,
         )
     }

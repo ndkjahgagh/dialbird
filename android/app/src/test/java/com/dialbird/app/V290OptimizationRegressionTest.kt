@@ -557,7 +557,10 @@ class V290OptimizationRegressionTest {
             val sessionDir = File(cacheRoot, "dialbird_timeshift_sessions").apply { mkdirs() }
             File(sessionDir, "timeshift_deadbeef.bin").apply { writeText("stale") }
             val unrelated = File(sessionDir, "keep_me.txt").apply { writeText("keep") }
+            val mpvDir = File(cacheRoot, "mpv_timeshift")
+            File(mpvDir, "slot_0_1").apply { mkdirs() }.resolve("cache.tmp").writeText("stale")
             LiveTimeshiftCache.sweepOrphanSessionFiles(cacheRoot)
+            assertFalse(mpvDir.exists())
             assertTrue(sessionDir.listFiles().orEmpty().none { it.name == "timeshift_deadbeef.bin" })
             assertTrue(unrelated.exists())
         } finally {

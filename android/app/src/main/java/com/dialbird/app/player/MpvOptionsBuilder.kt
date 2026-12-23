@@ -50,7 +50,6 @@ internal object MpvOptionsBuilder {
         val audioSamplerate: String,
         val audioFormat: String,
         val doviProfile7Mode: DoviProfile7Mode,
-        val cacheOnDisk: Boolean,
         val demuxerMaxBytes: String,
         val cacheSecs: String,
         val demuxerMaxBackBytes: String,
@@ -77,7 +76,6 @@ internal object MpvOptionsBuilder {
         audioSamplerate = preInitOptions["audio-samplerate"].orEmpty(),
         audioFormat = preInitOptions["audio-format"].orEmpty(),
         doviProfile7Mode = doviProfile7Mode,
-        cacheOnDisk = preInitOptions["cache-on-disk"] == "yes",
         demuxerMaxBytes = preInitOptions["demuxer-max-bytes"].orEmpty(),
         cacheSecs = preInitOptions["cache-secs"].orEmpty(),
         demuxerMaxBackBytes = preInitOptions["demuxer-max-back-bytes"].orEmpty(),
@@ -736,7 +734,6 @@ internal object MpvOptionsBuilder {
         deinterlaceActive: Boolean = false,
         pictureControls: PictureControls = PictureControls(),
         loudnessMode: BroadcastLoudnessMode = config.loudnessMode,
-        timeshiftCacheDir: String? = null,
         enableOpenSlesFallback: Boolean = true,
     ): LinkedHashMap<String, String> = buildMpvOptionsInternal(
         request = request,
@@ -751,7 +748,6 @@ internal object MpvOptionsBuilder {
         deinterlaceActive = deinterlaceActive,
         pictureControls = pictureControls,
         loudnessMode = loudnessMode,
-        timeshiftCacheDir = timeshiftCacheDir,
     )
 
     private fun buildMpvOptionsInternal(
@@ -767,7 +763,6 @@ internal object MpvOptionsBuilder {
         deinterlaceActive: Boolean,
         pictureControls: PictureControls,
         loudnessMode: BroadcastLoudnessMode,
-        timeshiftCacheDir: String?,
     ): LinkedHashMap<String, String> {
         val opts = LinkedHashMap<String, String>(40)
         val engineCfg = config.engineConfig.normalized()
@@ -884,17 +879,20 @@ internal object MpvOptionsBuilder {
         opts["network-timeout"] = "15"
         opts["cache"] = "yes"
         val baseCacheSecs = cacheSecsForProfile(engineCfg.liveBufferProfile, config.isLive, memoryTier)
-        opts["demuxer-max-bytes"] = demuxerMaxBytesForProfile(engineCfg.liveBufferProfile, config.isLive, memoryTier)
-        if (config.isLive && engineCfg.liveTimeshiftSec > 0 && !timeshiftCacheDir.isNullOrBlank()) {
-            opts["cache-on-disk"] = "yes"
-            opts["demuxer-cache-dir"] = sanitizeMpvOptionValue(timeshiftCacheDir)
-            opts["cache-secs"] = maxOf(baseCacheSecs, engineCfg.liveTimeshiftSec).toString()
-            opts["demuxer-max-back-bytes"] = when (memoryTier) {
-                DeviceMemoryTier.LOW -> "16MiB"
-                DeviceMemoryTier.STANDARD -> "32MiB"
-                DeviceMemoryTier.HIGH -> "64MiB"
+        val maxBytes = demuxerMaxBytesForProfile(engineCfg.liveBufferProfile, config.isLive, memoryTier)
+        if (config.isLive && engineCfg.liveTimeshiftSec > 0 && !config.isMultiView) {
+            // mpv lends unused forward space to rewind. Sizing the rewind share as forward space keeps the
+            // live connection reading after a rewind, when the kept data is ahead of the playback position.
+            val rewindMiB = when (memoryTier) {
+                DeviceMemoryTier.LOW -> 16
+                DeviceMemoryTier.STANDARD -> 32
+                DeviceMemoryTier.HIGH -> 64
             }
+            opts["demuxer-max-bytes"] = "${maxBytes.removeSuffix("MiB").toInt() + rewindMiB}MiB"
+            opts["demuxer-max-back-bytes"] = "1MiB"
+            opts["cache-secs"] = maxOf(baseCacheSecs, engineCfg.liveTimeshiftSec).toString()
         } else {
+            opts["demuxer-max-bytes"] = maxBytes
             opts["cache-secs"] = baseCacheSecs.toString()
             opts["demuxer-max-back-bytes"] = when (memoryTier) {
                 DeviceMemoryTier.LOW -> "4MiB"

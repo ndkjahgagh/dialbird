@@ -574,7 +574,6 @@ class ShardBRegressionTest {
                     engineConfig = PlayerEngineConfig(liveTimeshiftSec = 0),
                 ),
                 memoryTier = tier,
-                timeshiftCacheDir = null,
             )
             assertEquals(expectedBytes, liveNoTimeshiftOpts["demuxer-max-back-bytes"])
         }
