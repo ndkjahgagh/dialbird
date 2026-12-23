@@ -105,6 +105,7 @@ class JellyfinController(
             libraryDelegate.cancelAllJobs()
             playbackDelegate.cancelAllJobs()
         },
+        onReportStopped = playbackDelegate::reportStoppedForRestore,
     )
 
     var jellyfinHomeStale: Boolean
@@ -121,6 +122,16 @@ class JellyfinController(
         get() = ctx.jellyfinPlaybackPlanJob
         set(value) {
             ctx.jellyfinPlaybackPlanJob = value
+        }
+
+    /**
+     * Adds a late season list to the item already playing. Backgrounding does not cancel it, because
+     * picture-in-picture keeps that item playing; see [cancelPendingEpisodeQueue].
+     */
+    var jellyfinEpisodeQueueJob: Job?
+        get() = ctx.jellyfinEpisodeQueueJob
+        set(value) {
+            ctx.jellyfinEpisodeQueueJob = value
         }
 
     /** The scope openJellyfinPlayback launches [jellyfinPlaybackPlanJob] on. */
@@ -254,6 +265,8 @@ class JellyfinController(
         authDelegate.setJellyfinMaxBitrateBps(bitrateBps)
 
     fun cancelPendingJellyfinPlaybackPlan() = playbackDelegate.cancelPendingJellyfinPlaybackPlan()
+
+    fun cancelPendingEpisodeQueue() = playbackDelegate.cancelPendingEpisodeQueue()
 
     fun loadMediaSegmentsForPlayback(itemId: String) =
         playbackDelegate.loadMediaSegmentsForPlayback(itemId)

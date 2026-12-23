@@ -157,6 +157,7 @@ class SourceSyncController(
     private sealed interface ActiveSyncScope {
         data object All : ActiveSyncScope
         data object EpgOnly : ActiveSyncScope
+        data object ExtraEpg : ActiveSyncScope
         data class Sources(val ids: Set<String>) : ActiveSyncScope
         class Due(val plan: LaunchSyncPlan) : ActiveSyncScope
     }
@@ -200,6 +201,19 @@ class SourceSyncController(
                     syncEpgOnlyNow()
                 }
             }
+            ActiveSyncScope.ExtraEpg -> {
+                if (includeSourceId != null) {
+                    syncDueSources(
+                        LaunchSyncPlan(
+                            action = LaunchSyncAction.FULL_SYNC,
+                            duePlaylistIds = setOf(includeSourceId),
+                            dueExtraEpgIds = null,
+                        ),
+                    )
+                } else {
+                    syncExtraEpgSourcesNow()
+                }
+            }
             is ActiveSyncScope.Due -> {
                 val plan = operation.plan
                 val full = plan.action == LaunchSyncAction.FULL_SYNC
@@ -241,6 +255,7 @@ class SourceSyncController(
     private val startupCacheMutex = Mutex()
     private val startupCacheGen = VmAtomicLong(0L)
     private var startupCacheSaveJob: Job? = null
+    private var recentsCacheSaveJob: Job? = null
     private var activeSyncCount = 0
     private val prefJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -286,6 +301,7 @@ class SourceSyncController(
         startupCacheGen.incrementAndGet()
         startupCacheSaveJob?.cancel()
         startupCacheSaveJob = null
+        cancelRecentsCacheSave()
     }
 
     override fun onCleared() {
@@ -298,6 +314,7 @@ class SourceSyncController(
         startupCacheGen.incrementAndGet()
         startupCacheSaveJob?.cancel()
         startupCacheSaveJob = null
+        cancelRecentsCacheSave()
         scope.cancel()
     }
 
@@ -867,7 +884,7 @@ class SourceSyncController(
     fun syncExtraEpgSourcesNow() {
         cancelPendingLaunchSync()
         if (syncJob?.isActive == true) return
-        activeSyncScope = null
+        activeSyncScope = ActiveSyncScope.ExtraEpg
         syncJob = scope.launch {
             val enabled = withContext(ioDispatcher) { db.extraEpgSourceDao().getEnabled() }
             if (enabled.isEmpty()) return@launch
@@ -882,6 +899,7 @@ class SourceSyncController(
             val synced = try {
                 val result = withContext(ioDispatcher) { refreshExtraGuides(enabled) }
                 if (result.anySucceeded) host.rebuildEpgAndSportsIndex()
+                if (activeSyncScope == ActiveSyncScope.ExtraEpg) activeSyncScope = null
                 finishSync(result.error)
                 if (result.error != null) showToast(str(VmStringKey.ERR_EXTRA_EPG_WARNING, result.error))
                 else showToast(str(VmStringKey.ERR_SYNCED_EXTRA_EPG))
@@ -1708,6 +1726,7 @@ class SourceSyncController(
         val priorSave = startupCacheSaveJob
         startupCacheSaveJob = null
         priorSave?.cancel()
+        cancelRecentsCacheSave()
         scope.launch(ioDispatcher) {
             startupCacheMutex.withLock {
                 if (ControllerAccessPolicy.isMutationBlocked(ui.value)) return@withLock
@@ -1725,6 +1744,7 @@ class SourceSyncController(
         val priorSave = startupCacheSaveJob
         startupCacheSaveJob = null
         priorSave?.cancel()
+        cancelRecentsCacheSave()
         scope.launch(ioDispatcher) {
             startupCacheMutex.withLock {
                 platform.clearStartupCache()
@@ -1735,15 +1755,41 @@ class SourceSyncController(
         }
     }
 
-    fun scheduleStartupCatalogCacheSave() {
+    fun scheduleStartupCatalogCacheSave() = saveStartupCatalogCacheAfter(1_500L)
+
+    /**
+     * Each channel change updates only the short recents list, but a save rewrites the whole snapshot. Batch those
+     * saves without restarting the timer, so continuous surfing still saves once per interval.
+     */
+    fun scheduleStartupCatalogCacheSaveForRecents() {
+        if (recentsCacheSaveJob?.isActive == true) return
+        recentsCacheSaveJob = scope.launch(ioDispatcher) {
+            delay(RECENTS_CACHE_SAVE_DELAY_MS)
+            saveStartupCatalogCacheAfter(0L)
+        }
+    }
+
+    /** onBackgroundStop: the process may not live long enough for the batched recents save. */
+    fun flushRecentsCacheSave() {
+        if (recentsCacheSaveJob?.isActive == true) saveStartupCatalogCacheAfter(0L)
+    }
+
+    private fun cancelRecentsCacheSave() {
+        recentsCacheSaveJob?.cancel()
+        recentsCacheSaveJob = null
+    }
+
+    private fun saveStartupCatalogCacheAfter(delayMs: Long) {
         if (!ui.value.enabledModules.iptvLive) {
             clearStartupCacheSilently()
             return
         }
         val myGen = startupCacheGen.incrementAndGet()
         startupCacheSaveJob?.cancel()
+        // This save writes the latest recents too.
+        cancelRecentsCacheSave()
         startupCacheSaveJob = scope.launch(ioDispatcher) {
-            delay(1_500L)
+            delay(delayMs)
             startupCacheMutex.withLock {
                 if (!isActive || startupCacheGen.get() != myGen) return@withLock
                 val st = ui.value
@@ -1861,6 +1907,7 @@ class SourceSyncController(
 
     companion object {
         internal const val LAUNCH_SYNC_GRACE_MS = 5_000L
+        internal const val RECENTS_CACHE_SAVE_DELAY_MS = 60_000L
     }
 }
 
@@ -1913,11 +1960,15 @@ object LaunchSyncPolicy {
             health?.lastAttemptEpochSec ?: 0L,
             health?.lastGuideAttemptEpochSec ?: 0L,
         )
-        val failing = hasError ||
-            !health?.lastPlaylistError.isNullOrBlank() ||
-            !health?.lastGuideError.isNullOrBlank()
+        // The stored error text also carries warnings from successful syncs. Only the health entry tells them apart.
+        val failing = if (health != null) {
+            health.lastPlaylistError.isNotBlank() || health.lastGuideError.isNotBlank()
+        } else {
+            hasError
+        }
         if (failing && lastAttempt > 0L && nowSec >= lastAttempt) {
-            val streak = (health?.consecutiveFailures ?: 1).coerceAtLeast(1)
+            // A playlist success resets the shared streak right before a broken guide is counted again.
+            val streak = maxOf(health?.consecutiveFailures ?: 1, health?.consecutiveGuideFailures ?: 0, 1)
             val shift = (streak - 1).coerceIn(0, 4)
             val backoffSec = minOf(staleAgeSec, MIN_FAILURE_BACKOFF_SEC shl shift)
             return (nowSec - lastAttempt) >= backoffSec

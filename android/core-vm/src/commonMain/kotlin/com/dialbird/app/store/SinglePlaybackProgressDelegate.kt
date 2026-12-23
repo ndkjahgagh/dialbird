@@ -8,6 +8,7 @@ import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.api.SlotPlaybackStatus
@@ -279,12 +280,22 @@ internal class SinglePlaybackProgressDelegate(
                         playback.openCatchupProgram(ch, matched, startOver = startOver)
                     } else if (targetStartSec != null && targetStartSec > 0L && targetStartSec < nowSec) {
                         val estDurSec = (item.durationMs / 1_000L).takeIf { it > 0L }?.coerceIn(300L, 6L * 3600L) ?: 3600L
+                        val endSec = minOf(nowSec, targetStartSec + estDurSec)
+                        // The guide hides programmes over the limit, so a missing row may be a refused one.
+                        val rating = runSuspendCatching {
+                            store.epgGuide.strictestBroadcastRating(ch, targetStartSec, endSec, providerStartSec = targetStartSec)
+                        }.getOrNull()
+                        if (rating == null) {
+                            store.showToast(store.str(VmStringKey.ERR_ARCHIVE_UNAVAILABLE))
+                            return@launchTracked
+                        }
                         val syntheticProg = EpgProgramEntity(
                             sourceId = ch.sourceId,
                             tvgIdLower = ch.tvgIdLower.ifBlank { "__manual_archive__" },
                             startEpochSec = targetStartSec,
-                            endEpochSec = minOf(nowSec, targetStartSec + estDurSec),
+                            endEpochSec = endSec,
                             title = item.title.ifBlank { ch.title },
+                            contentRating = rating,
                         )
                         if (isEligible(syntheticProg)) {
                             playback.openCatchupProgram(

@@ -13,6 +13,7 @@ import com.dialbird.app.data.config.StartupCacheStats
 import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.config.VodWatchlistItem
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.FavoriteChannelEntity
@@ -38,7 +39,9 @@ import com.dialbird.app.player.MultiViewBudgetPolicy
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.data.ingest.withDispatcharrConnectionPolicy
 import com.dialbird.app.recording.Recording
+import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.data.ingest.SyncRepository
+import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.ToastAction
 import com.dialbird.app.vm.core.VmAtomicLong
@@ -1168,7 +1171,7 @@ internal class CatalogProjectionCoordinator(
                 }.collectLatest { recents ->
                     hasLoadedRecentsFromRoom = true
                     store.uiStateHolder.update { it.copy(recentChannelIds = recents.map { r -> r.channelId }) }
-                    if (catalogProjectionGen.get() > 0L) store.sync.scheduleStartupCatalogCacheSave()
+                    if (catalogProjectionGen.get() > 0L) store.sync.scheduleStartupCatalogCacheSaveForRecents()
                 }
         }
         observed += store.jobs.launchTracked(store.parentScope) {
@@ -1226,9 +1229,26 @@ internal class CatalogProjectionCoordinator(
             }
         }
         observed += store.jobs.launchTracked(store.parentScope) {
+            store.uiState.map { Triple(it.iptvVod.items, it.vodDownloads, it.effectiveParentRules.restricted) }
+                .distinctUntilChanged { a, b -> a.first === b.first && a.second === b.second && a.third == b.third }
+                .collectLatest { saveMissingAdultFlags() }
+        }
+        if (store.resolvedReminderAlarms.deliversWithoutAppCode) {
+            observed += store.jobs.launchTracked(store.parentScope) {
+                store.uiState.map { st ->
+                    listOf(st.parent, st.activeProfile, st.channelPrefs, st.sources, st.catalogRevision, st.reminders)
+                }.distinctUntilChanged().collect { store.reminders.reconcileDeliveryAccess() }
+            }
+        }
+        observed += store.jobs.launchTracked(store.parentScope) {
+            var firstLoad = true
             iptvLiveEnabled.flatMapLatest { enabled ->
                 if (!enabled) emptyFlow() else store.db.reminderDao().observePending()
             }.collectLatest { pendingReminders ->
+                if (firstLoad) {
+                    firstLoad = false
+                    store.reminders.onStoredRemindersLoaded(pendingReminders)
+                }
                 store.uiStateHolder.update { it.copy(reminders = pendingReminders) }
                 val activeId = store.uiStateHolder.value.activeReminderBanner?.reminder?.reminderId
                 if (activeId != null && pendingReminders.none { it.reminderId == activeId }) {
@@ -1240,13 +1260,18 @@ internal class CatalogProjectionCoordinator(
             }
         }
         observed += store.jobs.launchTracked(store.parentScope) {
-            combine(store.db.sportsReplayDao().observeAll(), store.db.playlistSourceDao().observeAll()) { reps, srcs ->
-                reps to srcs
-            }.collectLatest { (reps, srcs) ->
+            // Every sync metadata write re-emits both queries. Only replays and priorities affect this projection.
+            combine(
+                store.db.sportsReplayDao().observeAll().distinctUntilChanged(),
+                store.db.playlistSourceDao().observeAll()
+                    .map { srcs -> srcs.associate { it.id to it.priority } }
+                    .distinctUntilChanged(),
+            ) { reps, priorities ->
+                reps to priorities
+            }.collectLatest { (reps, priorities) ->
                 val (deduped, countsBySource) = withContext(store.defaultDispatcher) {
                     val valid = reps.filter { SportsReplayFilter.isReplayItem(it.categoryName, it.title) }
                     val counts = valid.groupingBy { it.sourceId }.eachCount()
-                    val priorities = srcs.associate { it.id to it.priority }
                     SportsReplayFilter.deduplicateReplays(valid, priorities) to counts
                 }
                 rawReplays = deduped
@@ -1395,6 +1420,25 @@ internal class CatalogProjectionCoordinator(
             UxPreferencesStore.readVodWatchlist(store.prefs, profileId = cur.activeProfile.id), cur,
         )
 
+    /** Lets downloads made before the adult flag was stored be hidden after the next relock. */
+    private suspend fun saveMissingAdultFlags() {
+        val snap = store.uiStateHolder.value
+        val missing = withContext(store.defaultDispatcher) { OfflineDownloadPolicy.missingAdultFlag(snap) }
+        if (missing.isEmpty()) return
+        runSuspendCatching {
+            withContext(store.ioDispatcher) {
+                val dao = store.db.vodDownloadDao()
+                store.db.runInWriteTransaction {
+                    for (row in missing) {
+                        val current = dao.getById(row.downloadId)
+                            ?.takeIf { it.status == VodDownloadEntity.STATUS_COMPLETED } ?: continue
+                        dao.upsert(current.copy(markersJson = OfflineDownloadMetadataCodec.withAdultFlag(current.markersJson)))
+                    }
+                }
+            }
+        }
+    }
+
     suspend fun reloadProfileScopedState(profileId: String) {
         val cleanPid = profileId.trim().ifEmpty { UserProfileEntity.DEFAULT_ID }
         val (favs, recents, allProgressItems, downloads) = withContext(store.ioDispatcher) {
@@ -1416,6 +1460,7 @@ internal class CatalogProjectionCoordinator(
 
         // Capture this before IO. A later snapshot can already include an intervening edit.
         val watchlistBeforeRead = store.uiStateHolder.value.vodWatchlist
+        val followedBeforeRead = store.uiStateHolder.value.followedProgrammes
         val watchlistForProfile = withContext(store.ioDispatcher) {
             UxPreferencesStore.readVodWatchlist(store.prefs, profileId = cleanPid)
         }
@@ -1482,7 +1527,7 @@ internal class CatalogProjectionCoordinator(
                         recentChannelIds = typedRecents.map { it.channelId },
                         vodDownloads = typedDownloads.filter { store.parentalSession.canAccessOfflineDownload(it, cur) },
                         vodWatchlist = latestVisibleWatchlist(cur),
-                        followedProgrammes = followedForProfile,
+                        followedProgrammes = if (cur.followedProgrammes === followedBeforeRead) followedForProfile else cur.followedProgrammes,
                         trashedRecordingIds = trashedForProfile,
                     )
                     return@update projectWatchProgress(latest, typedProgress)
@@ -1495,7 +1540,7 @@ internal class CatalogProjectionCoordinator(
                     progressByKey = finalMap,
                     vodDownloads = finalDls,
                     vodWatchlist = finalWl,
-                    followedProgrammes = followedForProfile,
+                    followedProgrammes = if (cur.followedProgrammes === followedBeforeRead) followedForProfile else cur.followedProgrammes,
                     trashedRecordingIds = trashedForProfile,
                     unifiedContinueWatching = finalUcw,
                 )

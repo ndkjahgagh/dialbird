@@ -79,6 +79,7 @@ class Wave2DRemediationTest {
         val scheduled = CopyOnWriteArrayList<ReminderEntity>()
         val cancelled = CopyOnWriteArrayList<String>()
         @Volatile var handler: ((ReminderEntity) -> Boolean)? = null
+        @Volatile override var deliversWithoutAppCode: Boolean = false
         override var activeBannerReminderId: String? = null
         override fun schedule(reminder: ReminderEntity): Boolean {
             scheduled.add(reminder)
@@ -538,6 +539,76 @@ class Wave2DRemediationTest {
                 assertEquals(otherAlarm, db.reminderDao().getById(otherAlarm.reminderId))
                 assertFalse(alarms.cancelled.contains(otherAlarm.reminderId))
                 assertFalse(alarms.cancelled.contains(manual.reminderId))
+            } finally {
+                withContext(NonCancellable) {
+                    store.onCleared()
+                    scope.coroutineContext[Job]?.cancelAndJoin()
+                }
+            }
+        } finally {
+            db.close()
+            dir.deleteRecursively()
+            mainExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun systemDeliveredRemindersFollowProfileSwitchesAndRelocks() = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-w2d-reminder-access-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("test.db"))
+        val mainExecutor = Executors.newSingleThreadExecutor()
+        val mainDisp = mainExecutor.asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + mainDisp)
+        try {
+            val secrets = InMemorySecretStore()
+            db.playlistSourceDao().upsert(PlaylistSourceEntity(
+                id = "src", name = "TV", sourceType = SourceType.M3U_PLAYLIST.name,
+                classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name, enabled = true,
+            ))
+            db.channelDao().insertBatch(listOf("News", "Kids").map { group ->
+                ChannelEntity(
+                    channelId = "ch-$group", sourceId = "src", title = "$group channel", rawGroup = group, bucket = group,
+                    streamRef = "https://example.invalid/$group.ts",
+                )
+            })
+            val trigger = System.currentTimeMillis() / 1000L + 24L * 3600L
+            for (group in listOf("News", "Kids")) {
+                db.reminderDao().upsert(ReminderEntity(
+                    reminderId = "r-$group", title = "$group show", subtitle = "$group channel",
+                    channelId = "ch-$group", triggerEpochSec = trigger,
+                ))
+            }
+            val alarms = RecordingAlarms().apply { deliversWithoutAppCode = true }
+            val store = buildTestStore(db, InMemoryPreferencesStore(), secrets, scope, mainDisp, alarms)
+            fun scheduledCount(id: String) = alarms.scheduled.count { it.reminderId == id }
+            fun cancelledCount(id: String) = alarms.cancelled.count { it == id }
+            suspend fun waitUntil(condition: () -> Boolean) = withTimeout(10_000L) { while (!condition()) delay(20L) }
+            try {
+                withContext(mainDisp) { store.catalogProjection.observeDatabase() }
+                waitUntil { store.catalogProjection.rawEnabledChannelsById.size == 2 }
+                waitUntil { scheduledCount("r-News") > 0 && scheduledCount("r-Kids") > 0 }
+                assertEquals(0, cancelledCount("r-News"))
+
+                val adult = store.uiState.value.activeProfile
+                val kids = UserProfileEntity(id = "k1", name = "Kids", isKidsProfile = true, allowedGroupsJson = "[\"Kids\"]")
+                store.uiStateHolder.update { it.copy(activeProfile = kids) }
+                waitUntil { cancelledCount("r-News") > 0 }
+                assertEquals(0, cancelledCount("r-Kids"))
+                assertFalse(requireNotNull(db.reminderDao().getById("r-News")).fired)
+                assertTrue(store.isReminderChannelAllowed("ch-Kids"))
+                assertFalse(store.isReminderChannelAllowed("ch-News"))
+
+                val beforeReturn = scheduledCount("r-News")
+                store.uiStateHolder.update { it.copy(activeProfile = adult) }
+                waitUntil { scheduledCount("r-News") > beforeReturn }
+
+                val beforeRelock = cancelledCount("r-News")
+                val afterRelock = withContext(mainDisp) {
+                    store.parentalSession.applyParentRules(ParentRules(enabled = true, unlocked = false, groups = setOf("News")))
+                    cancelledCount("r-News")
+                }
+                assertTrue("A relock must withdraw the request before it returns", afterRelock > beforeRelock)
+                assertEquals(0, cancelledCount("r-Kids"))
             } finally {
                 withContext(NonCancellable) {
                     store.onCleared()

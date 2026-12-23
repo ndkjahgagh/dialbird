@@ -148,6 +148,7 @@ internal class ParentalSessionCoordinator(
                 allowsChannelWithPrefs(target.channel, effRules, channelPrefs, profile)
             is ActivePlaybackTarget.CatchupProgram ->
                 !(effRules.restricted && effRules.lockReplays) &&
+                    ParentalGate.allowsEpgProgramRating(target.program.contentRating, effRules) &&
                     allowsChannelWithPrefs(target.channel, effRules, channelPrefs, profile)
             is ActivePlaybackTarget.ReplayVod ->
                 !(effRules.restricted && effRules.lockReplays) &&
@@ -574,6 +575,8 @@ internal class ParentalSessionCoordinator(
                 base
             }
         }
+        // Called directly as well as from the state observer: a relock can be the last code to run before suspension.
+        store.reminders.reconcileDeliveryAccess()
         if (curSnap.effectiveParentRules.restricted && !effRules.restricted) {
             store.jellyfin.jellyfinHomeStale = true
             val source = curSnap.vodCapableSources.firstOrNull { it.id == curSnap.iptvVod.selectedSourceId }

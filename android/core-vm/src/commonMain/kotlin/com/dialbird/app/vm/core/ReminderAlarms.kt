@@ -16,6 +16,11 @@ interface ReminderAlarms {
     /** H52: Returns true only when an OS notification was actually posted/enqueued; false leaves the reminder pending. */
     fun postNotificationNow(reminder: ReminderEntity): Boolean
     fun parentRules(): ParentRules
+    /**
+     * True when the system shows a scheduled reminder without running app code, so parental rules cannot be
+     * checked at delivery. Requests for channels the active profile may not see are then withdrawn up front.
+     */
+    val deliversWithoutAppCode: Boolean get() = false
     /** True on Android 12+ (API 31+) or tvOS where reminders warrant a one-time notice. */
     fun warnsOnInexactAlarm(): Boolean = false
     /** Optional platform-specific notice when [schedule] returns false and [warnsOnInexactAlarm] is true. */

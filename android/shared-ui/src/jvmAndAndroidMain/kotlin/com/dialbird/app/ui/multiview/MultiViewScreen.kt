@@ -24,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -366,24 +367,28 @@ fun MultiViewScreen(
     }
 
     // UI-PB-P2-1: Offload preset JSON parsing and O(20k) allowed-channel scan to Dispatchers.Default.
-    val visiblePresets by produceState(
-        initialValue = emptyList<MultiViewPresetEntity>(),
-        state.multiViewPresets,
-        state.activeProfile,
-        state.effectiveParentRules,
-        state.allEnabledChannels,
-        state.sources,
-        state.channelPrefs,
-    ) {
-        value = withContext(Dispatchers.Default) {
-            filterVisibleMultiViewPresets(
-                presets = state.multiViewPresets,
-                activeProfile = state.activeProfile,
-                effectiveParentRules = state.effectiveParentRules,
-                allEnabledChannels = state.allEnabledChannels,
-                sources = state.sources,
-                channelPrefs = state.channelPrefs,
-            )
+    // Keyed so a session that becomes restricted never shows the previous unfiltered list.
+    val visiblePresets by key(state.isMutationRestricted) {
+        produceState(
+            initialValue = emptyList<MultiViewPresetEntity>(),
+            state.multiViewPresets,
+            state.activeProfile,
+            state.effectiveParentRules,
+            state.allEnabledChannels,
+            state.sources,
+            state.channelPrefs,
+        ) {
+            value = withContext(Dispatchers.Default) {
+                filterVisibleMultiViewPresets(
+                    presets = state.multiViewPresets,
+                    isRestricted = state.isMutationRestricted,
+                    activeProfile = state.activeProfile,
+                    effectiveParentRules = state.effectiveParentRules,
+                    allEnabledChannels = state.allEnabledChannels,
+                    sources = state.sources,
+                    channelPrefs = state.channelPrefs,
+                )
+            }
         }
     }
 

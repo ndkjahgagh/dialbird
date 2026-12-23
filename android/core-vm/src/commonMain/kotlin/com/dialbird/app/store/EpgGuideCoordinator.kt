@@ -17,6 +17,8 @@ import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgChannelOption
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.TvgSourcePair
+import com.dialbird.app.data.db.TvgSourceSupply
 import com.dialbird.app.data.db.searchWinningProgramsLikeStreamed
 import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.sports.GameEventItem
@@ -40,6 +42,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
+import kotlin.concurrent.Volatile
 import kotlin.math.abs
 
 /**
@@ -78,6 +81,20 @@ internal class EpgGuideCoordinator(
     private var cachedFutureEventsFetchedAtSec: Long = Long.MIN_VALUE
     private var cachedFutureEventsWindowEndSec: Long = Long.MIN_VALUE
     private val cachedFutureEventsByChannelId = HashMap<String, List<EpgProgramEntity>>()
+
+    /** Which sources supply each guide id. Depends on the guide and catalogue, never on the typed text. */
+    private class SearchSupply(
+        val catalogRev: Long,
+        val epgRev: Long,
+        val writeGen: Long,
+        val enabledSourceIds: Set<String>,
+        val tvgIds: Set<String>,
+        val minEndSec: Long,
+        val loadedAtMs: Long,
+        val rows: List<TvgSourceSupply>,
+    )
+    @Volatile private var searchSupply: SearchSupply? = null
+    private val searchSupplyWriteGen = VmAtomicLong(0L)
 
     // P50: Skip heavy CatalogIndex + sports + full EPG scan on foreground return when nothing changed.
     private data class EpgRebuildKey(
@@ -147,7 +164,11 @@ internal class EpgGuideCoordinator(
             val sourcesById = enabledSources.associateBy { it.id }
             val allSourcesById = state.sources.associateBy { it.id }
             if (!isFreshForegroundReturn) {
-                val index = SportsChannelMatcher.CatalogIndex(
+                // Guide rows are queried on demand, so only a new channel list requires new lookups.
+                val reusable = store.sports.catalogIndex?.takeIf {
+                    it.queryProgramsOnDemand && it.channels === state.allEnabledChannels
+                }
+                val index = reusable ?: SportsChannelMatcher.CatalogIndex(
                     channels = state.allEnabledChannels,
                     sourcesById = sourcesById,
                     epgBySourceAndTvgIdLower = emptyMap(),
@@ -160,6 +181,10 @@ internal class EpgGuideCoordinator(
                         store.uiStateHolder.value.activeProfile.id != state.activeProfile.id ||
                         store.uiStateHolder.value.effectiveParentRules != effParent
                     ) return@withContext
+                    if (reusable != null) {
+                        reusable.sourcesById = sourcesById
+                        reusable.replays = store.uiStateHolder.value.sportsReplays
+                    }
                     store.sports.catalogIndex = index
                     store.sports.recomputeMatchedSports()
                 }
@@ -694,6 +719,27 @@ internal class EpgGuideCoordinator(
         }
     }
 
+    /**
+     * Strictest guide rating of what [channel] broadcast in [startSec, endSec), before restricted rows are hidden.
+     * Blank when the guide has no rating for that time. [providerStartSec] also matches a programme by its original
+     * start, for saved positions that do not include the guide's display offset.
+     */
+    suspend fun strictestBroadcastRating(
+        channel: ChannelEntity,
+        startSec: Long,
+        endSec: Long,
+        providerStartSec: Long? = null,
+    ): String = withContext(store.ioDispatcher) {
+        val padSec = if (providerStartSec == null) 0L else 86_400L
+        val rows = resolveWindow(listOf(channel), startSec - padSec, endSec + padSec, ratingCheck = true)[channel.channelId].orEmpty()
+        com.dialbird.app.data.config.ParentalGate.strictestRating(
+            rows.filter {
+                (it.startEpochSec < endSec && it.endEpochSec > startSec) ||
+                    (providerStartSec != null && it.providerStartEpochSec() == providerStartSec)
+            }.map { it.contentRating },
+        )
+    }
+
     suspend fun queryChannelPrograms(
         channels: List<ChannelEntity>,
         windowStartSec: Long,
@@ -839,7 +885,7 @@ internal class EpgGuideCoordinator(
             val extraSources = runSuspendCatching { store.db.extraEpgSourceDao().getAll() }.getOrDefault(st.extraEpgSources)
             val totalPrograms = (enabledSources.sumOf { it.lastSyncEpgCount.coerceAtLeast(0) } +
                 extraSources.filter { it.enabled }.sumOf { it.programCount.coerceAtLeast(0) })
-                .coerceAtLeast(snapshot.values.sumOf { it.programsKept.coerceAtLeast(0) })
+                .coerceAtLeast(enabledSources.sumOf { snapshot[it.id]?.programsKept?.coerceAtLeast(0) ?: 0 })
             val summary = GuideHealthPolicy.evaluate(
                 enabledSources = enabledSources,
                 entriesBySourceId = snapshot,
@@ -1373,6 +1419,40 @@ internal class EpgGuideCoordinator(
         ) emptyList() else proposals.filter { current.channelPrefs[it.channelId]?.customEpgTvgId.isNullOrBlank() }
     }
 
+    /** For guide rows written outside a sync, which do not publish a new guide revision. */
+    fun invalidateSearchSupply() {
+        searchSupplyWriteGen.incrementAndGet()
+    }
+
+    private suspend fun availableTvgSources(
+        tvgIds: Set<String>,
+        enabledSourceIds: Set<String>,
+        minEndSec: Long,
+    ): List<TvgSourcePair> {
+        // Read the revisions first, so a publication during the query leaves the stored entry stale.
+        val catalogRev = SyncRepository.catalogRevision.value
+        val epgRev = SyncRepository.epgRevision.value
+        val writeGen = searchSupplyWriteGen.get()
+        val nowMs = store.storePlatform.elapsedRealtimeMs()
+        val supply = searchSupply?.takeIf {
+            it.catalogRev == catalogRev && it.epgRev == epgRev && it.writeGen == writeGen &&
+                it.minEndSec <= minEndSec && (nowMs - it.loadedAtMs) in 0L until SEARCH_SUPPLY_MAX_AGE_MS &&
+                it.enabledSourceIds == enabledSourceIds && it.tvgIds == tvgIds
+        } ?: SearchSupply(
+            catalogRev = catalogRev,
+            epgRev = epgRev,
+            writeGen = writeGen,
+            enabledSourceIds = enabledSourceIds.toSet(),
+            tvgIds = tvgIds.toSet(),
+            minEndSec = minEndSec,
+            loadedAtMs = nowMs,
+            rows = store.db.epgProgramDao().getTvgSourceSupply(tvgIds, minEndSec),
+        ).also { searchSupply = it }
+        return supply.rows.mapNotNull { row ->
+            if (row.lastEndEpochSec > minEndSec) TvgSourcePair(row.tvgIdLower, row.sourceId) else null
+        }
+    }
+
     internal suspend fun collectEligibleGuideMatches(
         state: MainUiState,
         query: String,
@@ -1399,7 +1479,7 @@ internal class EpgGuideCoordinator(
         val minDatabaseEnd = minDisplayEnd - offsetPaddingSec
         val epgDao = store.db.epgProgramDao()
         val availablePairs = runSuspendCatching {
-            epgDao.getAvailableTvgSourcePairs(channelsByTvg.keys.toList(), minDatabaseEnd)
+            availableTvgSources(channelsByTvg.keys, enabledSources.keys, minDatabaseEnd)
         }.getOrDefault(emptyList())
         val winnerByChannel = GuideSummaryCache.resolveWinningSourceByChannel(
             channels = state.visibleChannels,
@@ -1541,6 +1621,7 @@ internal class EpgGuideCoordinator(
         private const val MAX_REPLAY_PRELOAD_ROWS = 20_000
         private const val FOREGROUND_REBUILD_FRESH_MS = 5L * 60_000L
         private const val LIVE_SCORES_MAX_STALE_SEC = 300L
+        private const val SEARCH_SUPPLY_MAX_AGE_MS = 5L * 60_000L
 
         internal data class PriorityChannelPartition(
             val fastChannels: List<ChannelEntity>,

@@ -42,6 +42,8 @@ interface DvrHost {
     /** StreamUrlResolver.updateActiveConfiguredSecrets(...) over the credential store */
     fun refreshActiveConfiguredSecrets()
     fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity
+    /** Strictest guide rating of what [channel] broadcasts in [startSec, endSec); blank when the guide has none. */
+    suspend fun strictestBroadcastRating(channel: ChannelEntity, startSec: Long, endSec: Long): String
     fun allowsChannelWithPrefs(
         channel: ChannelEntity,
         rules: ParentRules,

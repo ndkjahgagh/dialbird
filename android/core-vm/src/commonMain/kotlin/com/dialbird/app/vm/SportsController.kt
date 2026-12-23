@@ -208,6 +208,8 @@ class SportsController(
     private val standingsGen = VmAtomicLong(0L)
     private val boxScoreGen = VmAtomicLong(0L)
 
+    internal val replaysGeneration: Long get() = sportsReplaysGen.get()
+
     /** sportsReplaysGen.incrementAndGet() (replays observer). */
     fun bumpReplaysGen() {
         sportsReplaysGen.incrementAndGet()

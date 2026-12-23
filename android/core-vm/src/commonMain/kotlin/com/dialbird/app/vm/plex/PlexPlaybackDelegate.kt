@@ -353,6 +353,7 @@ internal class PlexPlaybackDelegate(
         savedTracks: VodTrackPreferenceEntry? = null,
         automaticSubtitles: Boolean = false,
         previousPart: PlexMediaPart? = null,
+        ignoreOffline: Boolean = false,
     ): Pair<PlexMediaItem, PlexPlaybackPlan> {
         val cfg = withContext(ctx.ioDispatcher) { ctx.secretStore.getPlexConfig() }
         val profileId = ctx.ui.value.activeProfile.id
@@ -361,7 +362,7 @@ internal class PlexPlaybackDelegate(
             homeUserUuid = cfg.activeHomeUserUuid.trim(),
             serverMachineId = ctx.serverMachineId(cfg),
         )
-        val offlineDl = withContext(ctx.ioDispatcher) {
+        val offlineDl = if (ignoreOffline) null else withContext(ctx.ioDispatcher) {
             val kinds = if (item.type.equals("episode", ignoreCase = true) || item.grandparentRatingKey.isNotBlank()) {
                 listOf("plex_episode", "plex_movie")
             } else {
@@ -370,7 +371,8 @@ internal class PlexPlaybackDelegate(
             kinds.firstNotNullOfOrNull { k ->
                 VodDownloadManager.findScopedPlexDownload(
                     candidates = ctx.db.vodDownloadDao().findAllByItem(k, item.ratingKey, profileId)
-                        .filter { it.status == VodDownloadEntity.STATUS_COMPLETED && it.localPath.isNotBlank() },
+                        .filter { it.status == VodDownloadEntity.STATUS_COMPLETED && it.localPath.isNotBlank() }
+                        .mapNotNull(ctx.resolveOfflineDownload),
                     serverMachineId = cfg.serverMachineId,
                     plexUserUuid = cfg.activeHomeUserUuid,
                 )

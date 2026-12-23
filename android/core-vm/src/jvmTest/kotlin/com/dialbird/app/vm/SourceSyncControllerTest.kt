@@ -55,6 +55,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -95,7 +96,8 @@ class SourceSyncControllerTest {
         override suspend fun reloadCatalogFromDb() { reloads++ }
         override fun rebuildEpgAndSportsIndex() { rebuilds++ }
         override fun refreshSportsData(force: Boolean) { sportsRefreshes += force }
-        override fun evaluateAutoDvrRules() { dvrEvals++ }
+        var onDvrEval: () -> Unit = {}
+        override fun evaluateAutoDvrRules() { dvrEvals++; onDvrEval() }
         override fun clearVodSourceCache(sourceId: String) { vodCleared += sourceId }
     }
 
@@ -433,6 +435,85 @@ class SourceSyncControllerTest {
         assertEquals(1, e.platform.saved.size)
         assertEquals(e.platform.savedStats, e.ui.value.startupCacheStats)
         assertEquals(0, e.platform.cacheClears)
+    }
+
+    private fun TestScope.loadedCatalogEnv(): Env {
+        val e = env(
+            MainUiState(
+                sources = listOf(source("a")),
+                visibleChannels = listOf(channel("c1", "a")),
+                hasLoadedCatalog = true,
+            ),
+        )
+        e.host.gen = 1L
+        return e
+    }
+
+    private fun Env.watch(channelId: String) {
+        ui.update { it.copy(recentChannelIds = listOf(channelId) + it.recentChannelIds) }
+        c.scheduleStartupCatalogCacheSaveForRecents()
+    }
+
+    @Test
+    fun channelSurfingSavesTheStartupCacheOncePerInterval() = runTest(dispatcher) {
+        val e = loadedCatalogEnv()
+        repeat(10) { i ->
+            e.watch("r$i")
+            advanceTimeBy(5_000L)
+        }
+        assertTrue(e.platform.saved.isEmpty())
+        advanceTimeBy(10_001L)
+        runCurrent()
+        assertEquals("r9", e.platform.saved.single().recentChannelIds.first())
+        advanceUntilIdle()
+        assertEquals(1, e.platform.saved.size)
+    }
+
+    @Test
+    fun recentsNeverDelayACatalogueSaveAndAreIncludedInIt() = runTest(dispatcher) {
+        val e = loadedCatalogEnv()
+        e.watch("before")
+        e.c.scheduleStartupCatalogCacheSave()
+        advanceTimeBy(1_501L)
+        runCurrent()
+        assertEquals("before", e.platform.saved.single().recentChannelIds.first())
+        advanceUntilIdle()
+        assertEquals("the catalogue save already wrote these recents", 1, e.platform.saved.size)
+
+        e.c.scheduleStartupCatalogCacheSave()
+        advanceTimeBy(1_000L)
+        e.watch("during")
+        advanceTimeBy(501L)
+        runCurrent()
+        assertEquals(2, e.platform.saved.size)
+    }
+
+    @Test
+    fun backgroundingWritesPendingRecentsUnderTheSameParentalChecks() = runTest(dispatcher) {
+        val e = loadedCatalogEnv()
+        e.c.flushRecentsCacheSave()
+        advanceUntilIdle()
+        assertTrue("nothing is pending", e.platform.saved.isEmpty())
+
+        e.watch("c1")
+        e.c.flushRecentsCacheSave()
+        runCurrent()
+        assertEquals(listOf("c1"), e.platform.saved.single().recentChannelIds)
+        advanceUntilIdle()
+        assertEquals(1, e.platform.saved.size)
+
+        e.watch("c2")
+        e.ui.update { it.copy(parent = restricted) }
+        e.c.flushRecentsCacheSave()
+        runCurrent()
+        assertEquals(1, e.platform.saved.size)
+        assertEquals(1, e.platform.cacheClears)
+
+        e.ui.update { it.copy(parent = ParentRules()) }
+        e.watch("c3")
+        e.c.clearStartupCacheSilently()
+        advanceUntilIdle()
+        assertEquals("clearing the cache drops the pending save", 1, e.platform.saved.size)
     }
 
     @Test
@@ -854,6 +935,123 @@ class SourceSyncControllerTest {
             db.close()
             dir.deleteRecursively()
         }
+    }
+
+    private class ExtraGuideEnv(
+        val c: SourceSyncController,
+        val host: FakeHost,
+        val ui: FakeUi,
+        val requests: java.util.concurrent.CopyOnWriteArrayList<String>,
+    ) {
+        fun count(path: String) = requests.count { it == path }
+
+        suspend fun await(what: String, condition: () -> Boolean) {
+            val met = kotlinx.coroutines.withTimeoutOrNull(15_000) {
+                while (!condition()) kotlinx.coroutines.delay(10)
+                true
+            }
+            assertTrue("Timed out waiting for $what; requests were $requests", met == true)
+        }
+    }
+
+    /** "s1" is an enabled playlist, "s2" a disabled one, and "x" an extra guide that has never been synced. */
+    private fun withExtraGuide(blockFirstGuide: Boolean, block: suspend (ExtraGuideEnv) -> Unit) = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-extra-guide-resume-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
+        val exec = Executors.newFixedThreadPool(3)
+        val pool = exec.asCoroutineDispatcher()
+        val parent = CoroutineScope(SupervisorJob() + pool)
+        try {
+            db.playlistSourceDao().upsert(source("s1"))
+            db.playlistSourceDao().upsert(source("s2", enabled = false))
+            db.channelDao().insertBatch(listOf(channel("tv1", "s1")))
+            db.extraEpgSourceDao().upsert(extra("x", 0L).copy(epgUrl = "https://guide.example.com/guide.xml"))
+            val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val stamp = java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss Z").withZone(java.time.ZoneOffset.UTC)
+            val now = java.time.Instant.now()
+            val http = com.dialbird.app.data.ingest.IptvHttpClient(
+                okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                    val path = chain.request().url.encodedPath
+                    requests += path
+                    if (blockFirstGuide && path == "/guide.xml" && requests.count { it == path } == 1) {
+                        while (!chain.call().isCanceled()) Thread.sleep(5)
+                        throw java.io.IOException("Canceled")
+                    }
+                    val body = if (path == "/guide.xml") {
+                        """<tv><programme start="${stamp.format(now.minusSeconds(300))}" stop="${stamp.format(now.plusSeconds(3600))}" channel="tv1"><title>News</title></programme></tv>"""
+                    } else {
+                        "#EXTM3U\n#EXTINF:-1 tvg-id=\"tv1\" group-title=\"News\",Title tv1\nhttps://list.example.com/tv1.ts\n"
+                    }
+                    okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200).message("OK").body(body.toResponseBody()).build()
+                }.build(),
+            )
+            val secrets = InMemorySecretStore().apply {
+                setSecrets("s1", SourceSecrets(playlistUrl = "https://list.example.com/list.m3u"))
+            }
+            val ui = FakeUi(MainUiState(sources = db.playlistSourceDao().getAll()))
+            val host = FakeHost()
+            val c = SourceSyncController(
+                parent = parent,
+                ui = ui,
+                host = host,
+                playback = FakePlayback(),
+                platform = FakePlatform(),
+                prefs = FakePrefs(),
+                secretStore = secrets,
+                dbProvider = { db },
+                syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets, httpClient = http) },
+                configMutex = Mutex(),
+                toasts = ToastController(parent, mainImmediate = pool),
+                strings = FakeStrings,
+                ioDispatcher = pool,
+                mainImmediate = pool,
+            )
+            block(ExtraGuideEnv(c, host, ui, requests))
+        } finally {
+            withContext(NonCancellable) { parent.coroutineContext[Job]?.cancelAndJoin() }
+            exec.shutdownNow()
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun togglingASourceRestartsTheExtraGuideSyncItInterrupted() = withExtraGuide(blockFirstGuide = true) { e ->
+        e.c.syncExtraEpgSourcesNow()
+        e.await("the first guide download") { e.count("/guide.xml") == 1 }
+        e.c.toggleSourceEnabled(source("s2", enabled = false), true)
+        e.await("the restarted guide download") { e.count("/guide.xml") == 2 }
+        e.await("the restarted sync to finish") { !e.c.isSyncRunning }
+        assertEquals("only the extra guide was interrupted", 0, e.count("/list.m3u"))
+    }
+
+    @Test
+    fun changingASourceFilterSyncsThatSourceAndTheInterruptedExtraGuide() = withExtraGuide(blockFirstGuide = true) { e ->
+        e.c.syncExtraEpgSourcesNow()
+        e.await("the first guide download") { e.count("/guide.xml") == 1 }
+        e.c.updateSourceFilterDsl("s1", "")
+        e.await("the restarted guide download") { e.count("/guide.xml") == 2 }
+        e.await("the restarted sync to finish") { !e.c.isSyncRunning }
+        assertEquals(1, e.count("/list.m3u"))
+    }
+
+    @Test
+    fun aFinishedExtraGuideDownloadIsNotRepeatedWhenItsFollowUpWorkIsCancelled() = withExtraGuide(blockFirstGuide = false) { e ->
+        val release = java.util.concurrent.CountDownLatch(1)
+        e.host.onDvrEval = { release.await(15, java.util.concurrent.TimeUnit.SECONDS) }
+        try {
+            e.c.syncExtraEpgSourcesNow()
+            e.await("the follow-up work") { e.host.dvrEvals == 1 }
+            assertTrue(e.c.isSyncRunning)
+            e.c.toggleSourceEnabled(source("s2", enabled = false), true)
+            e.await("the toggle") { e.host.sportsRefreshes.isNotEmpty() }
+        } finally {
+            release.countDown()
+        }
+        kotlinx.coroutines.delay(300)
+        e.await("all syncs to finish") { !e.c.isSyncRunning }
+        assertEquals(1, e.count("/guide.xml"))
     }
 
     @Test

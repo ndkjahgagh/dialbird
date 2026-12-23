@@ -12,6 +12,7 @@ import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
@@ -62,6 +63,8 @@ internal class PlexControllerContext(
     val timelineHeartbeatIntervalMs: Long,
     val onOutboxFlushed: (() -> Unit)?,
     val onSmartDownloadSyncRequested: ((PlexConfig, String, PlexRouteTier) -> Unit)?,
+    val onAccountReplaced: (() -> Unit)?,
+    val resolveOfflineDownload: (VodDownloadEntity) -> VodDownloadEntity?,
 ) {
     val clientLock = SynchronizedObject()
     val db: DialbirdDatabase get() = dbProvider()
@@ -100,6 +103,26 @@ internal class PlexControllerContext(
     @Volatile var activePlaybackPartId: Long? = null
     @Volatile var activePlaybackRatingKey: String? = null
     @Volatile var activeTranscodeSession: ActiveTranscodeSession? = null
+
+    private val retiredSessions = LinkedHashSet<String>()
+
+    /** Main-confined. Set while a replaced account's playback closes, so a session without an ID is not reported as the new one. */
+    var closingRetiredPlayback: Boolean = false
+
+    /** A session opened by an account that is being replaced. Its late reports must not be sent as the next account. */
+    fun setSessionRetired(sessionIdentifier: String, retired: Boolean) {
+        if (sessionIdentifier.isBlank()) return
+        synchronized(clientLock) {
+            if (!retired) {
+                retiredSessions.remove(sessionIdentifier)
+            } else {
+                if (retiredSessions.size >= MAX_STOPPED_SESSIONS) retiredSessions.iterator().let { it.next(); it.remove() }
+                retiredSessions.add(sessionIdentifier)
+            }
+        }
+    }
+
+    fun isSessionRetired(sessionIdentifier: String): Boolean = synchronized(clientLock) { sessionIdentifier in retiredSessions }
 
     var plexBackgroundResumePosMs: Long = PlaybackConstants.TIME_UNSET
 

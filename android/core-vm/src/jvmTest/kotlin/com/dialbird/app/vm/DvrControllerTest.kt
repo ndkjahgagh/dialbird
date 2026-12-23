@@ -92,6 +92,8 @@ class DvrControllerTest {
         override fun openSettings() { settingsOpened++ }
         override fun refreshActiveConfiguredSecrets() { secretsRefreshed++ }
         override fun resolveAuthoritativeChannel(channel: ChannelEntity) = raw[channel.channelId] ?: channel
+        var broadcastRating: () -> String = { "" }
+        override suspend fun strictestBroadcastRating(channel: ChannelEntity, startSec: Long, endSec: Long) = broadcastRating()
         override fun allowsChannelWithPrefs(
             channel: ChannelEntity,
             rules: ParentRules,
@@ -335,6 +337,16 @@ class DvrControllerTest {
         assertEquals("c1", item.channelId)
         runCurrent()
         assertEquals("${VmStringKey.ERR_RECORDING_SCHEDULED}", e.toasts.state.value?.message)
+    }
+
+    @Test
+    fun addRecordingKeepsTheGuideRatingAndTreatsAFailedLookupAsAdult() = runTest(dispatcher) {
+        val e = env()
+        e.host.broadcastRating = { "TV-MA" }
+        assertNull(e.c.addRecording(channel(), "Show", NOW_MS + 60_000L, NOW_MS + 120_000L))
+        e.host.broadcastRating = { error("guide unavailable") }
+        assertNull(e.c.addRecording(channel(), "Show", NOW_MS + 180_000L, NOW_MS + 240_000L))
+        assertEquals(listOf("TV-MA", "ADULT"), e.platform.scheduled.map { it.first.contentRating })
     }
 
     @Test
@@ -992,6 +1004,96 @@ class DvrControllerTest {
         } finally {
             withContext(NonCancellable) {
                 controller?.onCleared()
+                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+            }
+            parent.cancel()
+        }
+    }
+
+    @Test
+    fun stoppingARecordingNeverReachesAServerThatDidNotListIt() = runBlocking {
+        val serverA = SourceSecrets(
+            dispatcharrUrl = "https://a.example.com", dispatcharrApiUsername = "demo",
+            dispatcharrApiPassword = "pw", dispatcharrApiToken = "tok-1",
+        )
+        val secretsProvider = InMemorySecretStore().apply { setSecrets("disp-1", serverA) }
+        val stops = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val lists = java.util.concurrent.atomic.AtomicInteger()
+        val refusedByB = java.util.concurrent.atomic.AtomicInteger()
+        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val path = req.url.encodedPath
+            if (req.method == "POST" && path.endsWith("/stop/")) {
+                stops += "${req.url.host}$path"
+            } else if (req.url.host == "b.example.com") {
+                refusedByB.incrementAndGet()
+                throw java.io.IOException("unreachable")
+            }
+            val body = when {
+                path.endsWith("/api/accounts/users/me/") ->
+                    """{"id":1,"username":"demo","is_superuser":true,"user_level":10}"""
+                path.endsWith("/api/channels/recordings/") -> {
+                    lists.incrementAndGet()
+                    """[{"id":12,"channel":2,"channel_name":"News","title":"Evening News","start_time":1700000100,"end_time":1700003700,"status":"recording"}]"""
+                }
+                else -> "{}"
+            }
+            okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+                .body(body.toResponseBody(null)).build()
+        }.build()
+        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val ui = FakeUi(
+            MainUiState(
+                sources = listOf(
+                    PlaylistSourceEntity(
+                        id = "disp-1", name = "Dispatcharr", sourceType = SourceType.DISPATCHARR.name,
+                        classificationMode = "CURATED_PASSTHROUGH", enabled = true,
+                    ),
+                ),
+            ),
+        )
+        val toasts = ToastController(parent, mainImmediate = Dispatchers.Default)
+        val c = DvrController(
+            parent = parent, ui = ui, host = FakeHost(), platform = FakePlatform(), secretStore = FakeSecrets(),
+            dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = FakeStrings,
+            ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Default, nowMs = { NOW_MS },
+            sourceSecretProvider = secretsProvider, dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
+        )
+        suspend fun until(condition: () -> Boolean) = withTimeout(10_000) { while (!condition()) delay(10) }
+        // A successful stop refreshes the list, so each step waits for that before the next one.
+        suspend fun listedTimes(count: Int) = until { lists.get() == count && !ui.value.isSyncingDispatcharrDvr }
+        try {
+            c.refreshDispatcharrDvr(silent = true)
+            listedTimes(1)
+            val rec = ui.value.dispatcharrRecordings.single()
+            c.stopDispatcharrRecording(rec)
+            listedTimes(2)
+            assertEquals(1, stops.size)
+
+            // A renewed JWT for the same login is still the same server account.
+            secretsProvider.setSecrets("disp-1", serverA.copy(dispatcharrApiToken = "tok-2"))
+            c.invalidateDispatcharrCredentialCache("disp-1")
+            assertEquals(1, ui.value.dispatcharrRecordings.size)
+            c.stopDispatcharrRecording(rec)
+            listedTimes(3)
+            assertEquals(2, stops.size)
+            assertTrue(stops.all { it.startsWith("a.example.com/") })
+
+            secretsProvider.setSecrets("disp-1", serverA.copy(dispatcharrUrl = "https://b.example.com"))
+            c.stopDispatcharrRecording(rec)
+            until { toasts.state.value?.message == VmStringKey.DISPATCHARR_DVR_ERR_ACTION_FAILED.name || stops.size > 2 }
+            assertEquals("another server's recording 12 was stopped", 2, stops.size)
+
+            c.invalidateDispatcharrCredentialCache("disp-1")
+            assertTrue(ui.value.dispatcharrRecordings.isEmpty())
+            c.refreshDispatcharrDvr(silent = true)
+            until { refusedByB.get() > 0 && !ui.value.isSyncingDispatcharrDvr }
+            assertTrue("an unreachable new server must not bring back the old list", ui.value.dispatcharrRecordings.isEmpty())
+            c.stopDispatcharrRecording(rec)
+            assertEquals(2, stops.size)
+        } finally {
+            withContext(NonCancellable) {
+                c.onCleared()
                 parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
             }
             parent.cancel()

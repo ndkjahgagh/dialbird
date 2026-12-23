@@ -11,6 +11,7 @@ import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.UiStateAccess
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -52,6 +53,8 @@ class ReminderControllerTest {
         var savedRecording = false
         var allows = true
         var windowHidden = false
+        val blockedChannels = mutableSetOf<String>()
+        val storedOnlyChannels = mutableSetOf<String>()
         val channels = mutableMapOf<String, ChannelEntity>()
         val tuned = mutableListOf<Pair<String, String?>>()
         override fun isHostForeground() = foreground
@@ -59,7 +62,10 @@ class ReminderControllerTest {
         override fun isSavedRecordingOpen() = savedRecording
         override fun enabledChannel(channelId: String) = channels[channelId]
         override fun hasEnabledChannel(channelId: String) = channels.containsKey(channelId)
-        override fun allowsChannelId(channelId: String) = allows
+        override fun allowsChannelId(channelId: String) =
+            allows && channelId !in blockedChannels && channelId !in storedOnlyChannels
+        override fun allowsStoredChannel(channel: ChannelEntity, customGroup: String?) =
+            allows && channel.channelId !in blockedChannels
         override fun tune(channel: ChannelEntity, gameId: String?) { tuned += channel.channelId to gameId }
     }
 
@@ -89,7 +95,13 @@ class ReminderControllerTest {
         val notified = mutableListOf<String>()
         var idHandler: ((String) -> Boolean)? = null
         var entityHandler: ((ReminderEntity) -> Boolean)? = null
+        override var deliversWithoutAppCode = false
+        var authorization: CompletableDeferred<Unit>? = null
         override fun schedule(reminder: ReminderEntity): Boolean { scheduled += reminder.reminderId; return exact }
+        override suspend fun scheduleConfirmed(reminder: ReminderEntity): Boolean {
+            authorization?.await()
+            return schedule(reminder)
+        }
         override fun cancel(reminderId: String) { cancelled += reminderId }
         override fun postNotificationNow(reminder: ReminderEntity): Boolean {
             notified += reminder.reminderId
@@ -625,6 +637,110 @@ class ReminderControllerTest {
         e.c.syncForegroundReminderHandler(); runCurrent()
         assertEquals(listOf("r-nopost"), e.alarms.notified)
         assertFalse(e.store.rows.getValue("r-nopost").fired)
+        e.parent.cancel()
+    }
+
+    private fun Env.storeReminders(vararg rows: ReminderEntity) {
+        alarms.deliversWithoutAppCode = true
+        rows.forEach { store.rows[it.reminderId] = it }
+        ui.update { it.copy(reminders = rows.toList()) }
+    }
+
+    private val futureSec = NOW_BASE_MS / 1000L + 3_600L
+
+    @Test fun systemDeliveredReminderIsWithdrawnWhileBlockedAndRegisteredAgainAfterwards() = runTest(dispatcher) {
+        val e = env()
+        e.storeReminders(reminder("adult", "chAdult", futureSec), reminder("news", "chNews", futureSec))
+        e.c.reconcileDeliveryAccess(); runCurrent()
+        assertTrue(e.alarms.scheduled.isEmpty(), "An accepted request must not be submitted again")
+
+        e.host.blockedChannels += "chAdult"
+        e.c.reconcileDeliveryAccess()
+        // Before any coroutine runs: the app may be suspended right after a relock.
+        assertEquals(listOf("adult"), e.alarms.cancelled)
+        runCurrent()
+        assertFalse("news" in e.alarms.cancelled)
+        assertTrue(e.alarms.scheduled.isEmpty())
+        assertFalse(e.store.rows.getValue("adult").fired)
+
+        e.host.blockedChannels.clear()
+        e.c.reconcileDeliveryAccess(); runCurrent()
+        e.c.reconcileDeliveryAccess(); runCurrent()
+        assertEquals(listOf("adult"), e.alarms.scheduled)
+        e.parent.cancel()
+    }
+
+    @Test fun withdrawnReminderWhoseTimePassedIsNotDeliveredLate() = runTest(dispatcher) {
+        val e = env()
+        e.storeReminders(reminder("adult", "chAdult", NOW_BASE_MS / 1000L - 60L))
+        e.host.blockedChannels += "chAdult"
+        e.c.reconcileDeliveryAccess(); runCurrent()
+        e.host.blockedChannels.clear()
+        e.c.reconcileDeliveryAccess(); runCurrent()
+        assertTrue(e.alarms.scheduled.isEmpty())
+        e.parent.cancel()
+    }
+
+    @Test fun storedRemindersAreRegisteredAfterRestartOnlyWhereAllowed() = runTest(dispatcher) {
+        val e = env()
+        val rows = arrayOf(
+            reminder("adult", "chAdult", futureSec), reminder("early", "chEarly", futureSec), reminder("gone", "chGone", futureSec),
+        )
+        e.storeReminders(*rows)
+        e.host.blockedChannels += "chAdult"
+        // The catalog is not in memory yet, so these can only be judged from the database row.
+        e.host.storedOnlyChannels += listOf("chEarly", "chGone")
+        e.store.channels["chAdult"] = channel("chAdult")
+        e.store.channels["chEarly"] = channel("chEarly")
+        e.c.onStoredRemindersLoaded(rows.toList())
+        e.c.reconcileDeliveryAccess(); runCurrent()
+        assertEquals(listOf("early"), e.alarms.scheduled)
+        e.parent.cancel()
+    }
+
+    @Test fun lockedStartupPlaceholderKeepsExistingRequests() = runTest(dispatcher) {
+        val e = env()
+        e.storeReminders(reminder("adult", "chAdult", futureSec))
+        e.host.allows = false
+        val viewer = e.ui.value.activeProfile
+        e.ui.update { it.copy(activeProfile = viewer.copy(id = ProfileController.LOCKED_PROFILE_ID)) }
+        e.c.reconcileDeliveryAccess(); runCurrent()
+        assertTrue(e.alarms.cancelled.isEmpty())
+        e.ui.update { it.copy(activeProfile = viewer) }
+        e.c.reconcileDeliveryAccess()
+        assertEquals(listOf("adult"), e.alarms.cancelled)
+        e.parent.cancel()
+    }
+
+    @Test fun accessLostWhileAuthorizationIsPendingStillWithdrawsTheRequest() = runTest(dispatcher) {
+        val e = env()
+        val row = reminder("adult", "chAdult", futureSec)
+        e.storeReminders(row)
+        val sheet = CompletableDeferred<Unit>()
+        e.alarms.authorization = sheet
+        e.c.onStoredRemindersLoaded(listOf(row))
+        e.c.reconcileDeliveryAccess(); runCurrent()
+        e.host.blockedChannels += "chAdult"
+        sheet.complete(Unit); runCurrent()
+        assertEquals(listOf("adult"), e.alarms.scheduled)
+        assertEquals(listOf("adult"), e.alarms.cancelled)
+
+        e.host.blockedChannels.clear()
+        e.c.reconcileDeliveryAccess(); runCurrent()
+        assertEquals(listOf("adult", "adult"), e.alarms.scheduled)
+        e.parent.cancel()
+    }
+
+    @Test fun platformsThatCheckRulesAtDeliveryKeepTheirAlarms() = runTest(dispatcher) {
+        val e = env()
+        val row = reminder("adult", "chAdult", futureSec)
+        e.storeReminders(row)
+        e.alarms.deliversWithoutAppCode = false
+        e.host.allows = false
+        e.c.onStoredRemindersLoaded(listOf(row))
+        e.c.reconcileDeliveryAccess(); runCurrent()
+        assertTrue(e.alarms.cancelled.isEmpty())
+        assertTrue(e.alarms.scheduled.isEmpty())
         e.parent.cancel()
     }
 

@@ -104,7 +104,7 @@ internal class PlexTimelineAndOutboxDelegate(
         forceOffline: Boolean = false,
         owner: PlexSessionOwner?,
     ) {
-        if (!ctx.isPlexModuleEnabled()) return
+        if (!ctx.isPlexModuleEnabled() || ctx.closingRetiredPlayback) return
         val sessionGen = ctx.plexSessionGen.get()
         ctx.scope.launch(ctx.ioDispatcher) {
             if (ctx.plexSessionGen.get() != sessionGen || !ctx.isPlexModuleEnabled()) return@launch
@@ -157,6 +157,8 @@ internal class PlexTimelineAndOutboxDelegate(
             var termMessage: String? = null
 
             ctx.plexReportMutex.withLock {
+                // Checked after the config read: a session is retired before the next account is saved.
+                if (ctx.isSessionRetired(sessionIdentifier)) return@withLock
                 // M88: Reject any timeline state (playing, paused, or stopped) for an already-stopped session
                 // so stale transitions after end-of-stream or backgrounding never leave ghost Plex sessions.
                 if (sessionIdentifier.isNotBlank()) {
@@ -505,10 +507,15 @@ internal class PlexTimelineAndOutboxDelegate(
                 }
                 stoppedSessions.add(plan.sessionIdentifier)
             }
+            val stored = runSuspendCatching { ctx.secretStore.getPlexConfig() }.getOrNull()
+            val stillCurrent = stored != null && isSamePlexIdentity(stored, cfg)
+            // A row without a Home user is later sent with whichever account is configured by then.
+            val canQueue = cfg.isConfigured &&
+                (stillCurrent || stored?.isConfigured != true || !plan.owner?.homeUserUuid.isNullOrBlank())
             val baseUrl = resolvedBaseUrl
             val token = if (capturedBase != null) plan.token else reportToken(cfg, plan.owner)
             if (baseUrl == null || token.isBlank()) {
-                if (cfg.isConfigured) {
+                if (canQueue) {
                     queueOfflineProgressLocked(
                         cfg = cfg,
                         ratingKey = item.ratingKey,
@@ -553,14 +560,16 @@ internal class PlexTimelineAndOutboxDelegate(
                 if (transcodeSession != null) {
                     ctx.stopTranscodeSessionBestEffort(plexClient, transcodeSession)
                 }
-                queueOfflineProgressLocked(
-                    cfg = cfg,
-                    ratingKey = item.ratingKey,
-                    positionMs = safePos,
-                    durationMs = dur,
-                    markedWatched = reachedThreshold,
-                    owner = plan.owner,
-                )
+                if (canQueue) {
+                    queueOfflineProgressLocked(
+                        cfg = cfg,
+                        ratingKey = item.ratingKey,
+                        positionMs = safePos,
+                        durationMs = dur,
+                        markedWatched = reachedThreshold,
+                        owner = plan.owner,
+                    )
+                }
                 return@withLock
             }
             if (transcodeSession != null) {
@@ -581,9 +590,9 @@ internal class PlexTimelineAndOutboxDelegate(
                     }
                     scrobbledSessions.add(scrobbleKey)
                     if (item.type.equals("episode", ignoreCase = true) || item.grandparentRatingKey.isNotBlank()) {
-                        if (cfg.hasConfiguredBaseUrl(baseUrl)) ctx.onSmartDownloadSyncRequested?.invoke(cfg, baseUrl, plan.routeTier)
+                        if (stillCurrent && cfg.hasConfiguredBaseUrl(baseUrl)) ctx.onSmartDownloadSyncRequested?.invoke(cfg, baseUrl, plan.routeTier)
                     }
-                } else {
+                } else if (canQueue) {
                     queueOfflineProgressLocked(
                         cfg = cfg,
                         ratingKey = item.ratingKey,

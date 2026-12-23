@@ -1048,4 +1048,96 @@ class JellyfinControllerTest {
         assertEquals(otherServer, e.secrets.cfg.serverUrl)
         assertFalse(OfflineDownloadPolicy.canAccess(download, e.ui.value))
     }
+
+    // ---- abandoned sign-ins and account changes ----
+
+    private fun quickConnectResponse(req: okhttp3.Request, userId: String, serverId: String): Response = when (req.url.encodedPath) {
+        "/System/Info/Public" -> json(req, """{"ServerName":"Loft","Id":"$serverId","Version":"10.10.0"}""")
+        "/QuickConnect/Enabled" -> json(req, "true")
+        "/QuickConnect/Initiate" -> json(req, """{"Secret":"s-1","Code":"123456","Authenticated":false}""")
+        "/QuickConnect/Connect" -> json(req, """{"Secret":"s-1","Code":"123456","Authenticated":true}""")
+        "/Users/AuthenticateWithQuickConnect" ->
+            json(req, """{"User":{"Id":"$userId","Name":"sam"},"AccessToken":"next-token","ServerId":"$serverId"}""")
+        else -> json(req, "{}")
+    }
+
+    @Test fun restrictionDuringPasswordSignInLeavesNoBusyState() = runTest(dispatcher) {
+        val e = mockEnv(initial = configuredUi()) { req, _ -> json(req, "{}") }
+        e.c.signInJellyfinWithPassword("http://192.168.1.30:8096", "sam", "pw")
+        assertTrue(e.ui.value.jellyfin.authBusy)
+        e.c.cancelAuthForRestriction()
+        runCurrent()
+        val jf = e.ui.value.jellyfin
+        assertFalse(jf.authBusy)
+        assertFalse(jf.quickConnectPolling)
+        assertNull(jf.authError)
+    }
+
+    @Test fun restrictionDuringQuickConnectClearsTheCode() = runTest(dispatcher) {
+        val e = mockEnv(initial = configuredUi()) { req, _ -> quickConnectResponse(req, "u2", "srv-b") }
+        e.c.startJellyfinQuickConnect("http://192.168.1.30:8096")
+        awaitCondition { e.ui.value.jellyfin.quickConnectPolling }
+        assertTrue(e.ui.value.jellyfin.quickConnectPolling)
+        e.c.cancelAuthForRestriction()
+        assertEquals("", e.ui.value.jellyfin.quickConnectCode)
+        assertFalse(e.ui.value.jellyfin.quickConnectPolling)
+    }
+
+    @Test fun failedPhoneSignInDuringQuickConnectClearsTheAbandonedCode() = runTest(dispatcher) {
+        val e = mockEnv(initial = configuredUi()) { req, _ -> quickConnectResponse(req, "u2", "srv-b") }
+        e.c.startJellyfinQuickConnect("http://192.168.1.30:8096")
+        awaitCondition { e.ui.value.jellyfin.quickConnectPolling }
+        assertTrue(e.ui.value.jellyfin.quickConnectPolling)
+        try {
+            e.c.configureJellyfinFromLan("http://192.168.1.30:8096", "", "pw")
+            fail("expected IllegalArgumentException")
+        } catch (_: IllegalArgumentException) {
+        }
+        assertEquals("", e.ui.value.jellyfin.quickConnectCode)
+        assertFalse(e.ui.value.jellyfin.quickConnectPolling)
+    }
+
+    @Test fun signingInAsAnotherUserStopsTheOldSessionAsItsOwnUser() = runTest(dispatcher) {
+        val reports = CopyOnWriteArrayList<Pair<String, String>>()
+        val e = mockEnv(initial = configuredUi()) { req, _ ->
+            if (req.url.encodedPath.startsWith("/Sessions/Playing")) {
+                reports.add(req.url.encodedPath to req.headers.names().joinToString { "$it=${req.header(it)}" })
+            }
+            quickConnectResponse(req, "u2", "srv-b")
+        }
+        e.c.getOrCreateJellyfinClient()
+        val playing = target("ps-old")
+        e.playback.activeTarget = playing
+        e.playback.position = 42_000L
+        e.c.startJellyfinQuickConnect(configured.serverUrl)
+        awaitCondition { e.ui.value.jellyfin.quickConnectPolling }
+        advanceTimeBy(3_001)
+        awaitCondition { e.secrets.cfg.userId == "u2" && reports.isNotEmpty() }
+        assertEquals("u2", e.secrets.cfg.userId)
+        assertEquals(1, e.playback.closes)
+
+        // A report that arrives after the change must not reach the server as the new user.
+        e.c.stopActiveJellyfinSessionIfNeeded(target = playing, posMs = 43_000L)
+        awaitCondition(timeoutMs = 200L) { reports.size > 1 }
+        assertEquals(listOf("/Sessions/Playing/Stopped"), reports.map { it.first })
+        assertTrue(reports.single().second.contains("\"tok\""))
+        assertFalse(reports.single().second.contains("next-token"))
+    }
+
+    @Test fun signingInAgainAsTheSameUserKeepsPlaying() = runTest(dispatcher) {
+        val reports = CopyOnWriteArrayList<String>()
+        val e = mockEnv(initial = configuredUi()) { req, _ ->
+            if (req.url.encodedPath.startsWith("/Sessions/Playing")) reports.add(req.url.encodedPath)
+            quickConnectResponse(req, "u1", "srv-a")
+        }
+        e.playback.activeTarget = target("ps-kept")
+        e.playback.position = 42_000L
+        e.c.startJellyfinQuickConnect(configured.serverUrl)
+        awaitCondition { e.ui.value.jellyfin.quickConnectPolling }
+        advanceTimeBy(3_001)
+        awaitCondition { e.secrets.cfg.accessToken == "next-token" }
+        assertEquals("next-token", e.secrets.cfg.accessToken)
+        assertEquals(0, e.playback.closes)
+        assertTrue(reports.isEmpty())
+    }
 }

@@ -370,7 +370,8 @@ internal class FollowAndWatchlistDelegate(
         val allowsChannel = ctx.host.compileChannelPredicate(effectiveRules, st.channelPrefs)
         val matches = ArrayList<FollowedProgrammeMatch>()
         val seenMatches = HashSet<String>()
-        val pendingFollows = priorAlerts.mapTo(hashSetOf()) { it.reminderId }
+        val pendingFollows = priorAlerts.associateByTo(HashMap()) { it.reminderId }
+        val alertCandidates = ArrayList<ReminderEntity>()
         val currentAlerts = hashSetOf<String>()
         var recordingsByChannel: MutableMap<String, MutableList<Recording>>? = null
         suspend fun loadRecordingsByChannel(): MutableMap<String, MutableList<Recording>> {
@@ -415,6 +416,7 @@ internal class FollowAndWatchlistDelegate(
             }
             for (prog in progs) {
                 if (prog.endEpochSec <= nowEpochSec) continue
+                if (!ParentalGate.allowsEpgProgramRating(prog.contentRating, effectiveRules)) continue
                 for (rule in candidateRules) {
                     if (!UxPreferencesStore.matchesFollowedProgramme(rule, prog.title, chId)) continue
                     val dedupKey = "${rule.id}|$chId|${prog.providerStartEpochSec()}"
@@ -431,36 +433,12 @@ internal class FollowAndWatchlistDelegate(
                     if (rule.notifyEnabled && prog.startEpochSec > nowEpochSec && isSessionStillCurrent()) {
                         val remId = "follow_${rule.id}_${chId}_${prog.providerStartEpochSec()}"
                         currentAlerts.add(remId)
-                        if (pendingFollows.size < 200 || remId in pendingFollows) {
-                            pendingFollows.add(remId)
-                            val triggerSec = (prog.startEpochSec - leadSec).coerceAtLeast(nowEpochSec)
-                            // A fresh guide evaluation cancels this scan. Keep an already
-                            // started upsert and platform registration together in the
-                            // controller scope so a refresh cannot strand an unbooked row.
-                            ctx.scope.async(ctx.ioDispatcher) {
-                                runSuspendCatching {
-                                    val dao = ctx.db.reminderDao()
-                                    val previous = dao.getById(remId)
-                                    val row = ReminderEntity(
-                                        reminderId = remId, title = prog.title, subtitle = chTitle,
-                                        channelId = chId, triggerEpochSec = triggerSec,
-                                    )
-                                    // Avoid moving an already due reminder forward at each tick.
-                                    if (previous?.fired != true && previous != row && isSessionStillCurrent() &&
-                                        (previous == null || triggerSec > nowEpochSec || previous.triggerEpochSec > nowEpochSec)
-                                    ) {
-                                        dao.upsert(row)
-                                        if (ctx.ui.value.followedProgrammes.none { it.id == rule.id && it.notifyEnabled && !it.deleted } &&
-                                            ctx.ui.value.activeProfile.id == expectedProfileId) {
-                                            dao.deleteById(remId)
-                                            ctx.host.cancelFollowAlert(remId)
-                                        } else {
-                                            ctx.host.registerFollowAlert(row)
-                                        }
-                                    }
-                                }
-                            }.await()
-                        }
+                        alertCandidates.add(
+                            ReminderEntity(
+                                reminderId = remId, title = prog.title, subtitle = chTitle, channelId = chId,
+                                triggerEpochSec = (prog.startEpochSec - leadSec).coerceAtLeast(nowEpochSec),
+                            ),
+                        )
                     }
                     var scheduledDvr = false
                     val canAttemptDvr = rule.autoRecord &&
@@ -548,9 +526,18 @@ internal class FollowAndWatchlistDelegate(
                     if (!isSessionStillCurrent() || dao.getById(row.reminderId) != row) continue
                     dao.deleteById(row.reminderId)
                     ctx.host.cancelFollowAlert(row.reminderId)
+                    pendingFollows.remove(row.reminderId)
                 }
             }
         }
+        bookFollowAlerts(
+            candidates = alertCandidates,
+            pending = pendingFollows,
+            ownRuleIds = rules.mapTo(hashSetOf()) { it.id },
+            profileId = expectedProfileId,
+            nowEpochSec = nowEpochSec,
+            isSessionStillCurrent = ::isSessionStillCurrent,
+        )
         val sortedMatches = matches.sortedBy { it.startEpochSec }
         withContext(ctx.mainImmediate) {
             ctx.ui.update { cur ->
@@ -565,6 +552,61 @@ internal class FollowAndWatchlistDelegate(
             }
         }
         return sortedMatches
+    }
+
+    /**
+     * Books the soonest [candidates] within the shared limit. When it is full, a sooner alert replaces the farthest one
+     * of this profile's own rules; other profiles' alerts count towards the limit but are never replaced.
+     */
+    private suspend fun bookFollowAlerts(
+        candidates: List<ReminderEntity>,
+        pending: MutableMap<String, ReminderEntity>,
+        ownRuleIds: Set<String>,
+        profileId: String,
+        nowEpochSec: Long,
+        isSessionStillCurrent: () -> Boolean,
+    ) {
+        for (row in candidates.sortedWith(ALERT_ORDER)) {
+            if (!isSessionStillCurrent()) return
+            val replaced = if (row.reminderId in pending || pending.size < MAX_PENDING_FOLLOW_ALERTS) {
+                null
+            } else {
+                pending.values.filter { it.followRuleId() in ownRuleIds }.maxWithOrNull(ALERT_ORDER)
+                    ?.takeIf { ALERT_ORDER.compare(row, it) < 0 } ?: continue
+            }
+            // A fresh guide evaluation cancels this scan. Keep an already
+            // started upsert and platform registration together in the
+            // controller scope so a refresh cannot strand an unbooked row.
+            val booked = ctx.scope.async(ctx.ioDispatcher) {
+                runSuspendCatching {
+                    val dao = ctx.db.reminderDao()
+                    val previous = dao.getById(row.reminderId)
+                    // Avoid moving an already due reminder forward at each tick.
+                    if (previous?.fired == true || previous == row || !isSessionStillCurrent() ||
+                        (previous != null && row.triggerEpochSec <= nowEpochSec && previous.triggerEpochSec <= nowEpochSec)
+                    ) return@runSuspendCatching false
+                    dao.upsert(row)
+                    val ruleId = row.followRuleId()
+                    if (ctx.ui.value.followedProgrammes.none { it.id == ruleId && it.notifyEnabled && !it.deleted } &&
+                        ctx.ui.value.activeProfile.id == profileId
+                    ) {
+                        dao.deleteById(row.reminderId)
+                        ctx.host.cancelFollowAlert(row.reminderId)
+                        return@runSuspendCatching false
+                    }
+                    if (replaced != null) {
+                        dao.deleteById(replaced.reminderId)
+                        ctx.host.cancelFollowAlert(replaced.reminderId)
+                    }
+                    ctx.host.registerFollowAlert(row)
+                    true
+                }.getOrDefault(false)
+            }.await()
+            if (booked) {
+                replaced?.let { pending.remove(it.reminderId) }
+                pending[row.reminderId] = row
+            }
+        }
     }
 
     fun onCleared() {
@@ -586,5 +628,7 @@ internal class FollowAndWatchlistDelegate(
 
     companion object {
         private const val MAX_FOLLOWED_DEDUP_KEYS = 500
+        private const val MAX_PENDING_FOLLOW_ALERTS = 200
+        private val ALERT_ORDER = compareBy<ReminderEntity>({ it.triggerEpochSec }, { it.reminderId })
     }
 }

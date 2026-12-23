@@ -28,14 +28,20 @@ import kotlin.math.roundToInt
 
 private val MultiViewPresetJson = Json { ignoreUnknownKeys = true }
 
+/**
+ * Restricted sessions only see presets whose channels are all allowed. Otherwise every preset is
+ * listed: loading skips unavailable channels, and an unusable preset must remain deletable.
+ */
 internal fun filterVisibleMultiViewPresets(
     presets: List<MultiViewPresetEntity>,
+    isRestricted: Boolean,
     activeProfile: UserProfileEntity,
     effectiveParentRules: ParentRules,
     allEnabledChannels: List<ChannelEntity>,
     sources: List<PlaylistSourceEntity>,
     channelPrefs: Map<String, ChannelPrefEntity>,
 ): List<MultiViewPresetEntity> {
+    if (!isRestricted) return presets
     if (presets.isEmpty() || allEnabledChannels.isEmpty()) return emptyList()
     val sourcesById = sources.associateBy { it.id }
     val allowedIds = HashSet<String>(allEnabledChannels.size)

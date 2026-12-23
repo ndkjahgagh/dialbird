@@ -24,6 +24,7 @@ import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.JvmDvrPlatform
 import com.dialbird.app.vm.core.LanPlatform
 import com.dialbird.app.vm.core.StorePlatformHost
+import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -224,7 +225,7 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
     }
 }
 
-internal class ControllableStorePlatformHost(
+internal open class ControllableStorePlatformHost(
     var nowMs: Long = 1_796_500_000_000L,
     var elapsedMs: Long = 50_000L,
     var currentBootCount: Int = 10,
@@ -262,6 +263,7 @@ internal fun runIsolatedStoreTest(
     platform: ControllableStorePlatformHost = ControllableStorePlatformHost(),
     dvrPlatform: DvrPlatform? = null,
     lanPlatform: LanPlatform? = null,
+    vodDownloadPlatform: VodDownloadPlatformHost? = null,
     castBridgeFactory: (CastStoreOps) -> CastBridge = { CastBridge.NoOp },
     autoStartStartupLoads: Boolean = false,
     httpClient: IptvHttpClient? = null,
@@ -310,6 +312,7 @@ internal fun runIsolatedStoreTest(
             storePlatform = platform,
             dvrPlatform = dvrPlatform ?: JvmDvrPlatform(prefs),
             lanPlatform = lanPlatform,
+            vodDownloadPlatform = vodDownloadPlatform,
             httpClient = httpClient ?: offlineHttp,
             castBridgeFactory = castBridgeFactory,
             ioDispatcher = Dispatchers.IO,

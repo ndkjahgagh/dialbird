@@ -50,6 +50,7 @@ internal class JellyfinControllerContext(
     val clientLock = SynchronizedObject()
     @Volatile var jellyfinHomeStale: Boolean = false
     var jellyfinPlaybackPlanJob: Job? = null
+    var jellyfinEpisodeQueueJob: Job? = null
 
     val jellyfinPlaybackPlanGen = VmAtomicLong(0L)
     val jellyfinSessionGen = VmAtomicLong(0L)
@@ -58,6 +59,23 @@ internal class JellyfinControllerContext(
 
     val jellyfinReportMutex = Mutex()
     val stoppedJellyfinSessions = LinkedHashSet<String>()
+    private val retiredSessions = LinkedHashSet<String>()
+
+    /** A session opened by a user who is being replaced. Its late reports must not be sent as the next user. */
+    fun setSessionRetired(playSessionId: String, retired: Boolean) {
+        if (playSessionId.isBlank()) return
+        synchronized(clientLock) {
+            if (!retired) {
+                retiredSessions.remove(playSessionId)
+            } else {
+                if (retiredSessions.size >= 32) retiredSessions.iterator().let { it.next(); it.remove() }
+                retiredSessions.add(playSessionId)
+            }
+        }
+    }
+
+    fun isSessionRetired(playSessionId: String): Boolean = synchronized(clientLock) { playSessionId in retiredSessions }
+
     var jellyfinBackgroundResumePosMs: Long = PlaybackConstants.TIME_UNSET
     @Volatile var jellyfinClientInstance: JellyfinClient? = null
 

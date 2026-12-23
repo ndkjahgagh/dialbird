@@ -50,7 +50,9 @@ import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.data.config.runSuspendCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -599,6 +601,7 @@ internal class SinglePlaybackMediaPipelines(
             )
         }
         store.jellyfin.jellyfinPlaybackPlanJob?.cancel()
+        store.jellyfin.cancelPendingEpisodeQueue()
         store.jellyfin.jellyfinBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
         val planGen = store.jellyfin.jellyfinPlaybackPlanGen.incrementAndGet()
         val sessionGen = store.jellyfin.jellyfinSessionGen.get()
@@ -607,144 +610,208 @@ internal class SinglePlaybackMediaPipelines(
             if (ep.libraryViewName.isBlank() && resolvedViewName.isNotBlank()) ep.copy(libraryViewName = resolvedViewName) else ep
         }
         val ffmpegOk = store.playbackEngine.supportsJellyfinFfmpegAudio()
+        fun isStillAllowed(state: MainUiState): Boolean {
+            val rules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
+            return store.jellyfin.jellyfinSessionGen.get() == sessionGen &&
+                state.activeProfile.id == playbackOwnerProfileId &&
+                state.enabledModules.jellyfin &&
+                state.jellyfin.isConfigured &&
+                !(rules.restricted && rules.lockReplays) &&
+                ParentalGate.allowsVodCategory(resolvedViewName, rules) &&
+                ParentalGate.allowsRating(jellyfinParentalRating(normalizedItem, state), rules) &&
+                ProfileController.allowsVodCategory(resolvedViewName, state.activeProfile)
+        }
         store.jellyfin.jellyfinPlaybackPlanJob = store.jellyfin.playbackPlanScope.launch {
             val cfg = withContext(store.ioDispatcher) { store.jellyfinSecretStore.getJellyfinConfig() }
             if (!cfg.isConfigured || store.jellyfin.jellyfinSessionGen.get() != sessionGen) return@launch
             var resolvedQueue = initialQueue
-            var resolvedNextEpisode = nextEpisode?.let { ne ->
-                if (ne.libraryViewName.isBlank() && resolvedViewName.isNotBlank()) ne.copy(libraryViewName = resolvedViewName) else ne
-            }
-            val planResult = withContext(store.ioDispatcher) {
-                runSuspendCatching {
-                    val caps = store.storePlatform.deviceCapabilities()
-                    SyncRequests.run {
-                        if (resolvedQueue.isEmpty() && normalizedItem.type.equals("Episode", true) && normalizedItem.seriesId.isNotBlank()) {
-                            val seasonEps = runSuspendCatching {
-                                client.fetchEpisodesAsync(cfg, normalizedItem.seriesId, normalizedItem.seasonId, store.jellyfin.jellyfinDeviceName()).map { ep ->
-                                    if (ep.libraryViewName.isBlank() && resolvedViewName.isNotBlank()) ep.copy(libraryViewName = resolvedViewName) else ep
-                                }
-                            }.getOrDefault(emptyList())
-                            if (seasonEps.isNotEmpty()) resolvedQueue = seasonEps
+            // Not a child of this job: the local transition below cancels it, and the list may land later.
+            val seasonFetch: Deferred<List<JellyfinItem>>? =
+                if (initialQueue.isEmpty() && normalizedItem.type.equals("Episode", true) && normalizedItem.seriesId.isNotBlank()) {
+                    store.jellyfin.playbackPlanScope.async(store.ioDispatcher) {
+                        runSuspendCatching {
+                            SyncRequests.run {
+                                client.fetchEpisodesAsync(cfg, normalizedItem.seriesId, normalizedItem.seasonId, store.jellyfin.jellyfinDeviceName())
+                            }.map { ep ->
+                                if (ep.libraryViewName.isBlank() && resolvedViewName.isNotBlank()) ep.copy(libraryViewName = resolvedViewName) else ep
+                            }
+                        }.getOrDefault(emptyList())
+                    }
+                } else {
+                    null
+                }
+            var seasonFetchHandedOff = false
+            try {
+                var resolvedNextEpisode = nextEpisode?.let { ne ->
+                    if (ne.libraryViewName.isBlank() && resolvedViewName.isNotBlank()) ne.copy(libraryViewName = resolvedViewName) else ne
+                }
+                val planResult = withContext(store.ioDispatcher) {
+                    runSuspendCatching {
+                        val caps = store.storePlatform.deviceCapabilities()
+                        SyncRequests.run {
+                            client.fetchPlaybackPlanAsync(
+                                config = cfg,
+                                itemId = normalizedItem.id,
+                                forceTranscode = forceTranscode,
+                                deviceName = store.jellyfin.jellyfinDeviceName(),
+                                deviceCapabilities = caps,
+                                ffmpegAudioAvailable = ffmpegOk,
+                            )
                         }
-                        client.fetchPlaybackPlanAsync(
-                            config = cfg,
-                            itemId = normalizedItem.id,
-                            forceTranscode = forceTranscode,
-                            deviceName = store.jellyfin.jellyfinDeviceName(),
-                            deviceCapabilities = caps,
-                            ffmpegAudioAvailable = ffmpegOk,
-                        )
                     }
                 }
-            }
-            val curState = store.uiStateHolder.value
-            val curEffRules = ParentalGate.effectiveRules(curState.parent, curState.activeProfile)
-            if (store.jellyfin.jellyfinPlaybackPlanGen.get() != planGen ||
-                store.jellyfin.jellyfinSessionGen.get() != sessionGen ||
-                curState.activeProfile.id != playbackOwnerProfileId ||
-                !curState.enabledModules.jellyfin ||
-                !curState.jellyfin.isConfigured ||
-                (curEffRules.restricted && curEffRules.lockReplays) ||
-                !ParentalGate.allowsVodCategory(resolvedViewName, curEffRules) ||
-                !ParentalGate.allowsRating(jellyfinParentalRating(normalizedItem, curState), curEffRules) ||
-                !ProfileController.allowsVodCategory(resolvedViewName, curState.activeProfile)
-            ) {
-                return@launch
-            }
-            val allowedQueue = resolvedQueue.filter { ep ->
-                isJellyfinEpisodeAllowed(ep, resolvedViewName, curState)
-            }
-            resolvedNextEpisode = resolvedNextEpisode?.takeIf { ne ->
-                isJellyfinEpisodeAllowed(ne, resolvedViewName, curState)
-            } ?: if (allowedQueue.isNotEmpty()) {
-                val idx = allowedQueue.indexOfFirst { it.id == normalizedItem.id }
-                if (idx >= 0) allowedQueue.getOrNull(idx + 1) else null
-            } else {
-                null
-            }
-            val plan = planResult.getOrElse { err ->
-                if (err is CancellationException) throw err
-                val safeErr = err.message?.let(PlaybackDiagnosticsClipboardFormatter::scrubEndpointsAndCredentials)
-                    ?.takeIf { it.isNotBlank() }
-                    ?: store.str(VmStringKey.JELLYFIN_ERR_PLAYBACK_FAILED)
-                reportPlanningFailure(item.id, safeErr)
-                return@launch
-            }
-            val useTranscode = (forceTranscode ||
-                plan.playMethod == JellyfinPlayMethod.TRANSCODE ||
-                (!plan.supportsDirectPlay && plan.playMethod != JellyfinPlayMethod.DIRECT_STREAM)) &&
-                plan.transcodeHlsUrl != null
-            val target = ActivePlaybackTarget.JellyfinItemTarget(
-                item = normalizedItem,
-                plan = plan,
-                usingTranscode = useTranscode,
-                nextEpisode = resolvedNextEpisode,
-                episodeQueue = allowedQueue,
-            )
-            val resumePosMs = when {
-                startOver -> PlaybackConstants.TIME_UNSET
-                overrideStartPositionMs != PlaybackConstants.TIME_UNSET && overrideStartPositionMs > 0L ->
-                    playback.applyRewindOnResume(overrideStartPositionMs)
-                item.resumePositionMs >= 5_000L && (item.durationMs <= 0L || !playback.hasReachedWatchedThreshold(item.resumePositionMs, item.durationMs)) ->
-                    playback.applyRewindOnResume(item.resumePositionMs)
-                else -> PlaybackConstants.TIME_UNSET
-            }
-            if (playback.tryRouteToCast(target, resumePosMs)) return@launch
-            if (!store.hostLifecycle.isHostForeground) return@launch
-
-            val adjacentEps = allowedQueue.map { ep ->
-                val sNum = ep.seasonNumber ?: 0
-                val eNum = ep.episodeNumber ?: 0
-                ActiveSeriesEpisodeOption(
-                    episodeId = ep.id,
-                    title = ep.name,
-                    seasonNumber = sNum,
-                    episodeNumber = eNum,
-                    isCurrent = ep.id == item.id,
+                // A receiver gets its target once, so Cast waits for the list. Local playback does not.
+                if (seasonFetch != null && planResult.isSuccess &&
+                    (seasonFetch.isCompleted || store.uiStateHolder.value.cast.isConnectingOrConnected)
+                ) {
+                    resolvedQueue = seasonFetch.await()
+                }
+                val curState = store.uiStateHolder.value
+                if (store.jellyfin.jellyfinPlaybackPlanGen.get() != planGen || !isStillAllowed(curState)) return@launch
+                val allowedQueue = resolvedQueue.filter { ep ->
+                    isJellyfinEpisodeAllowed(ep, resolvedViewName, curState)
+                }
+                resolvedNextEpisode = resolvedNextEpisode?.takeIf { ne ->
+                    isJellyfinEpisodeAllowed(ne, resolvedViewName, curState)
+                } ?: episodeAfter(allowedQueue, normalizedItem.id)
+                val plan = planResult.getOrElse { err ->
+                    if (err is CancellationException) throw err
+                    val safeErr = err.message?.let(PlaybackDiagnosticsClipboardFormatter::scrubEndpointsAndCredentials)
+                        ?.takeIf { it.isNotBlank() }
+                        ?: store.str(VmStringKey.JELLYFIN_ERR_PLAYBACK_FAILED)
+                    reportPlanningFailure(item.id, safeErr)
+                    return@launch
+                }
+                val useTranscode = (forceTranscode ||
+                    plan.playMethod == JellyfinPlayMethod.TRANSCODE ||
+                    (!plan.supportsDirectPlay && plan.playMethod != JellyfinPlayMethod.DIRECT_STREAM)) &&
+                    plan.transcodeHlsUrl != null
+                val target = ActivePlaybackTarget.JellyfinItemTarget(
+                    item = normalizedItem,
+                    plan = plan,
+                    usingTranscode = useTranscode,
+                    nextEpisode = resolvedNextEpisode,
+                    episodeQueue = allowedQueue,
                 )
+                val resumePosMs = when {
+                    startOver -> PlaybackConstants.TIME_UNSET
+                    overrideStartPositionMs != PlaybackConstants.TIME_UNSET && overrideStartPositionMs > 0L ->
+                        playback.applyRewindOnResume(overrideStartPositionMs)
+                    item.resumePositionMs >= 5_000L && (item.durationMs <= 0L || !playback.hasReachedWatchedThreshold(item.resumePositionMs, item.durationMs)) ->
+                        playback.applyRewindOnResume(item.resumePositionMs)
+                    else -> PlaybackConstants.TIME_UNSET
+                }
+                if (playback.tryRouteToCast(target, resumePosMs)) return@launch
+                if (!store.hostLifecycle.isHostForeground) return@launch
+
+                val adjacentEps = jellyfinEpisodeOptions(allowedQueue, item.id)
+                val epPrefix = if (item.seasonNumber != null && item.episodeNumber != null) {
+                    "S${item.seasonNumber}E${item.episodeNumber} · "
+                } else ""
+                val title = if (item.seriesName.isNotBlank()) "${item.seriesName}: $epPrefix${item.name}" else item.name
+                playback.beginLocalTargetTransition(
+                    target = target,
+                    ownerProfileId = playbackOwnerProfileId,
+                ) { cur ->
+                    cur.copy(
+                        guidePreviewChannelId = null,
+                        canReturnToMultiView = false,
+                        singlePlayer = ActivePlaybackState(
+                            isSinglePlayerOpen = true,
+                            title = title,
+                            subtitle = cur.jellyfin.serverName.ifBlank { store.str(VmStringKey.JELLYFIN_LABEL) },
+                            activeChannelId = item.id,
+                            activeSourceId = "jellyfin",
+                            isLiveStream = false,
+                            isCatchupPlayback = false,
+                            isReplayPlayback = false,
+                            isJellyfinPlayback = true,
+                            isJellyfinTranscoding = useTranscode,
+                            hasNextEpisode = resolvedNextEpisode != null,
+                            nextEpisodeTitle = resolvedNextEpisode?.name.orEmpty(),
+                            adjacentEpisodes = adjacentEps,
+                            activeEpisodeId = if (allowedQueue.isNotEmpty()) item.id else "",
+                            isBuffering = true,
+                            isPaused = !resumePlayback,
+                            errorCode = PlaybackErrorCode.NONE,
+                            playbackSpeed = 1.0f,
+                            videoDecoderOverride = videoDecoderOverride,
+                            aspectMode = cur.singlePlayer.aspectMode,
+                            audioGainPercent = store.settings.resolveEffectiveAudioGainPercent(item.id, cur),
+                        ),
+                    )
+                }
+                startJellyfinSlotPlayback(
+                    target = target,
+                    preferExtAudio = preferExtAudio,
+                    initialStartPositionMs = resumePosMs,
+                    resumePlayback = resumePlayback,
+                )
+                if (seasonFetch != null && resolvedQueue.isEmpty()) {
+                    seasonFetchHandedOff = true
+                    store.jellyfin.jellyfinEpisodeQueueJob = store.jellyfin.playbackPlanScope.launch {
+                        try {
+                            val seasonEps = seasonFetch.await()
+                            val state = store.uiStateHolder.value
+                            if (isStillAllowed(state)) {
+                                attachJellyfinEpisodeQueue(
+                                    itemId = normalizedItem.id,
+                                    queue = seasonEps.filter { ep -> isJellyfinEpisodeAllowed(ep, resolvedViewName, state) },
+                                )
+                            }
+                        } finally {
+                            seasonFetch.cancel()
+                        }
+                    }
+                }
+            } finally {
+                if (!seasonFetchHandedOff) seasonFetch?.cancel()
             }
-            val epPrefix = if (item.seasonNumber != null && item.episodeNumber != null) {
-                "S${item.seasonNumber}E${item.episodeNumber} · "
-            } else ""
-            val title = if (item.seriesName.isNotBlank()) "${item.seriesName}: $epPrefix${item.name}" else item.name
-            playback.beginLocalTargetTransition(
-                target = target,
-                ownerProfileId = playbackOwnerProfileId,
-            ) { cur ->
+        }
+    }
+
+    private fun episodeAfter(queue: List<JellyfinItem>, itemId: String): JellyfinItem? {
+        val idx = queue.indexOfFirst { it.id == itemId }
+        return if (idx >= 0) queue.getOrNull(idx + 1) else null
+    }
+
+    private fun jellyfinEpisodeOptions(queue: List<JellyfinItem>, currentId: String): List<ActiveSeriesEpisodeOption> =
+        queue.map { ep ->
+            ActiveSeriesEpisodeOption(
+                episodeId = ep.id,
+                title = ep.name,
+                seasonNumber = ep.seasonNumber ?: 0,
+                episodeNumber = ep.episodeNumber ?: 0,
+                isCurrent = ep.id == currentId,
+            )
+        }
+
+    /** Adds a season list that landed after [itemId] started, on this device or on a receiver it moved to. */
+    private fun attachJellyfinEpisodeQueue(itemId: String, queue: List<JellyfinItem>) {
+        if (queue.isEmpty()) return
+        val targets = listOf(store.activeTarget, store.castBridge.activeCastTarget, store.castBridge.pendingCastTarget)
+            .filterIsInstance<ActivePlaybackTarget.JellyfinItemTarget>()
+            .filter { it.item.id == itemId && it.episodeQueue.isEmpty() }
+        if (targets.isEmpty()) return
+        for (target in targets) {
+            target.episodeQueue = queue
+            if (target.nextEpisode == null) target.nextEpisode = episodeAfter(queue, itemId)
+        }
+        val next = targets.first().nextEpisode
+        store.uiStateHolder.update { cur ->
+            val player = cur.singlePlayer
+            if (!player.isSinglePlayerOpen || !player.isJellyfinPlayback || player.activeChannelId != itemId) {
+                cur
+            } else {
                 cur.copy(
-                    guidePreviewChannelId = null,
-                    canReturnToMultiView = false,
-                    singlePlayer = ActivePlaybackState(
-                        isSinglePlayerOpen = true,
-                        title = title,
-                        subtitle = cur.jellyfin.serverName.ifBlank { store.str(VmStringKey.JELLYFIN_LABEL) },
-                        activeChannelId = item.id,
-                        activeSourceId = "jellyfin",
-                        isLiveStream = false,
-                        isCatchupPlayback = false,
-                        isReplayPlayback = false,
-                        isJellyfinPlayback = true,
-                        isJellyfinTranscoding = useTranscode,
-                        hasNextEpisode = resolvedNextEpisode != null,
-                        nextEpisodeTitle = resolvedNextEpisode?.name.orEmpty(),
-                        adjacentEpisodes = adjacentEps,
-                        activeEpisodeId = if (allowedQueue.isNotEmpty()) item.id else "",
-                        isBuffering = true,
-                        isPaused = !resumePlayback,
-                        errorCode = PlaybackErrorCode.NONE,
-                        playbackSpeed = 1.0f,
-                        videoDecoderOverride = videoDecoderOverride,
-                        aspectMode = cur.singlePlayer.aspectMode,
-                        audioGainPercent = store.settings.resolveEffectiveAudioGainPercent(item.id, cur),
+                    singlePlayer = player.copy(
+                        hasNextEpisode = next != null,
+                        nextEpisodeTitle = next?.name.orEmpty(),
+                        adjacentEpisodes = if (cur.cast.isConnected) player.adjacentEpisodes else jellyfinEpisodeOptions(queue, itemId),
+                        activeEpisodeId = if (cur.cast.isConnected) player.activeEpisodeId else itemId,
                     ),
                 )
             }
-            startJellyfinSlotPlayback(
-                target = target,
-                preferExtAudio = preferExtAudio,
-                initialStartPositionMs = resumePosMs,
-                resumePlayback = resumePlayback,
-            )
         }
     }
 
@@ -1042,6 +1109,7 @@ internal class SinglePlaybackMediaPipelines(
                                 PlexPlaybackMode.FORCE_DIRECT_PLAY
                             },
                             registerActiveSession = false,
+                            ignoreOffline = true,
                         )
                     }
                 }
@@ -1082,6 +1150,11 @@ internal class SinglePlaybackMediaPipelines(
                         PlexClient.buildDirectFileUrl(plan.apiBaseUrl, originalPart.key, plan.token, download = true)
                     } else {
                         plan.fallbackUrl?.takeIf { it.isNotBlank() } ?: plan.primaryUrl
+                    }
+                    // The URL is also stored as the row's server reference. An SMB route is not one.
+                    if (!httpUrl.startsWith("http://", ignoreCase = true) && !httpUrl.startsWith("https://", ignoreCase = true)) {
+                        store.showToast(store.str(VmStringKey.PLEX_ERR_PLAYBACK_FAILED))
+                        return@launch
                     }
                     ResolvedPlaybackRequest(
                         url = httpUrl,

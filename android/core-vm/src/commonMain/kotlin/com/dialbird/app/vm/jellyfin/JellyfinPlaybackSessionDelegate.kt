@@ -208,9 +208,15 @@ internal class JellyfinPlaybackSessionDelegate(
         clearMediaSegments()
     }
 
+    fun cancelPendingEpisodeQueue() {
+        ctx.jellyfinEpisodeQueueJob?.cancel()
+        ctx.jellyfinEpisodeQueueJob = null
+    }
+
     fun cancelAllJobs() {
         cancelProgressHeartbeat()
         cancelPendingJellyfinPlaybackPlan()
+        cancelPendingEpisodeQueue()
     }
 
     fun loadMediaSegmentsForPlayback(itemId: String) {
@@ -440,6 +446,7 @@ internal class JellyfinPlaybackSessionDelegate(
                     ?: return@withLock
                 if (!cfg.isConfigured || ctx.jellyfinSessionGen.get() != sessionGen) return@withLock
                 if (plan.playSessionId in ctx.stoppedJellyfinSessions) return@withLock
+                if (ctx.isSessionRetired(plan.playSessionId)) return@withLock
                 if (stopped && handoffStartPositionMs != null) {
                     val current = ctx.ui.value
                     if (handoffOwner != current.activeProfile.id || current.isProfileSelectionRequired ||

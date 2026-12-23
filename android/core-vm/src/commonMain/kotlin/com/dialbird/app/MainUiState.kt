@@ -161,8 +161,10 @@ sealed interface ActivePlaybackTarget {
         val item: JellyfinItem,
         val plan: JellyfinPlaybackPlan,
         val usingTranscode: Boolean = false,
-        val nextEpisode: JellyfinItem? = null,
-        val episodeQueue: List<JellyfinItem> = emptyList(),
+        // Filled in place when the season list lands after playback has started. Recovery, Up Next and
+        // Cast compare targets by identity, so replacing the active target would cancel them.
+        var nextEpisode: JellyfinItem? = null,
+        var episodeQueue: List<JellyfinItem> = emptyList(),
     ) : ActivePlaybackTarget
 
     data class PlexItemTarget(

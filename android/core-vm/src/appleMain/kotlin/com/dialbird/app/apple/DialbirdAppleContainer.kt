@@ -191,6 +191,7 @@ private class AppleReminderAlarms(
     }
     override fun postNotificationNow(reminder: ReminderEntity): Boolean = false
     override fun parentRules(): ParentRules = parental.rules()
+    override val deliversWithoutAppCode: Boolean get() = delegate != null && !isTvDevice
     override fun warnsOnInexactAlarm(): Boolean = delegate?.warnsOnInexactAlarm() ?: isTvDevice
     override fun inexactAlarmWarningMessage(): String? =
         delegate?.inexactAlarmWarningMessage()

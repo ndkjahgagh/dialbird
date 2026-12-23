@@ -139,6 +139,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -220,6 +221,84 @@ internal class GuideWindowSliceCache(
         lru[channelId] = slice
         slot(channelId).value = slice
         return slice
+    }
+}
+
+private const val GUIDE_SLICE_OVERSCAN_ROWS = 5
+private const val GUIDE_SLICE_PAGE_ROWS = 8
+
+/** Rows [firstIdx]..[lastIdx] to keep loaded, plus the focused channel when its row lies outside them. */
+internal data class GuideSliceLoadRange(
+    val firstIdx: Int,
+    val lastIdx: Int,
+    val offRangeFocusedId: String?,
+)
+
+/**
+ * Widens the visible rows to whole pages, so stepping row by row changes the range once per page
+ * instead of restarting the programme load on every step.
+ */
+internal fun guideSliceLoadRange(
+    firstVisibleIdx: Int,
+    lastVisibleIdx: Int,
+    lastChannelIdx: Int,
+    focusedChannelId: String?,
+    focusedRowIdx: Int?,
+): GuideSliceLoadRange {
+    val first = (firstVisibleIdx - GUIDE_SLICE_OVERSCAN_ROWS).coerceAtLeast(0)
+    val last = lastVisibleIdx + GUIDE_SLICE_OVERSCAN_ROWS
+    val pageFirst = first / GUIDE_SLICE_PAGE_ROWS * GUIDE_SLICE_PAGE_ROWS
+    val pageLast = (last / GUIDE_SLICE_PAGE_ROWS * GUIDE_SLICE_PAGE_ROWS + GUIDE_SLICE_PAGE_ROWS - 1)
+        .coerceAtMost(lastChannelIdx)
+    return GuideSliceLoadRange(
+        firstIdx = pageFirst,
+        lastIdx = pageLast,
+        offRangeFocusedId = focusedChannelId.takeIf { focusedRowIdx != null && focusedRowIdx !in pageFirst..pageLast },
+    )
+}
+
+/** Loads the uncovered rows of each new range into [sliceCache]. A newer range cancels an unfinished load. */
+internal suspend fun collectGuideSliceLoads(
+    ranges: Flow<GuideSliceLoadRange>,
+    channels: List<ChannelEntity>,
+    channelById: (String) -> ChannelEntity?,
+    sliceCache: GuideWindowSliceCache,
+    windowStartSec: Long,
+    windowEndSec: Long,
+    onPendingChanged: (channelIds: Set<String>, pending: Boolean) -> Unit,
+    onLoadFinished: (channelIds: Set<String>, failed: Boolean) -> Unit,
+    load: suspend (channels: List<ChannelEntity>, fromSec: Long, toSec: Long) -> Map<String, List<EpgProgramEntity>>,
+) {
+    ranges.distinctUntilChanged().collectLatest { (firstIdx, lastIdx, offRangeFocusedId) ->
+        val slice = if (channels.isNotEmpty() && firstIdx <= lastIdx) {
+            channels.subList(firstIdx, lastIdx + 1)
+        } else {
+            emptyList()
+        }
+        val focusedChannel = offRangeFocusedId?.let(channelById)
+        val targetChannels = if (focusedChannel != null) slice + focusedChannel else slice
+        val missing = targetChannels.filterNot { sliceCache.isCovered(it.channelId, windowStartSec, windowEndSec) }
+        if (missing.isEmpty()) return@collectLatest
+        val missingIds = missing.mapTo(HashSet()) { it.channelId }
+        val fetchFrom = windowStartSec - 1800L
+        val fetchTo = windowEndSec + 1800L
+        onPendingChanged(missingIds, true)
+        val loaded = try {
+            load(missing, fetchFrom, fetchTo)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            null
+        } finally {
+            onPendingChanged(missingIds, false)
+        }
+        if (loaded != null) {
+            val range = fetchFrom..fetchTo
+            for (ch in missing) {
+                sliceCache.putFetched(ch.channelId, range, loaded[ch.channelId].orEmpty())
+            }
+        }
+        onLoadFinished(missingIds, loaded == null)
     }
 }
 
@@ -520,7 +599,8 @@ internal fun VirtualizedTimelineEpgView(
     val sliceCache = remember(state.epgRevision, guideSources, state.channelPrefs, state.effectiveParentRules, state.activeProfile.id) {
         GuideWindowSliceCache(maxEntries = 180)
     }
-    var pendingSliceChannelIds by remember(sliceCache, windowStartSec, windowEndSec) { mutableStateOf<Set<String>>(emptySet()) }
+    // Keyed like the loading effect below, so a cancelled load cannot clear the ids of its replacement.
+    var pendingSliceChannelIds by remember(sliceCache, windowStartSec, windowEndSec, channels) { mutableStateOf<Set<String>>(emptySet()) }
     var failedSliceChannelIds by remember(sliceCache, windowStartSec, windowEndSec) { mutableStateOf<Set<String>>(emptySet()) }
     var failedPreviewChannelId by remember { mutableStateOf<String?>(null) }
     var userStoppedPreviewChannelId by remember { mutableStateOf<String?>(null) }
@@ -555,64 +635,31 @@ internal fun VirtualizedTimelineEpgView(
     // Fetch past (< -2h) or future (> +18h) programs lazily into bounded 180-channel snapshot-backed
     // LRU cache without clearing existing entries at :00/:30 ticks or time paging (P1-GUIDE-01 / UI-PB-P1-9).
     LaunchedEffect(windowStartSec, windowEndSec, channels, sliceCache) {
-        snapshotFlow {
-            val visible = listState.layoutInfo.visibleItemsInfo
-            val first = (visible.firstOrNull()?.index ?: listState.firstVisibleItemIndex) - 5
-            val last = (visible.lastOrNull()?.index ?: (listState.firstVisibleItemIndex + 12)) + 5
-            Triple(
-                first.coerceAtLeast(0),
-                last.coerceAtMost(channels.lastIndex),
-                spotlightState.focusedChannelId,
-            )
-        }
-            .distinctUntilChanged()
-            .collectLatest { (firstIdx, lastIdx, focusedId) ->
-                val slice = if (channels.isNotEmpty() && firstIdx <= lastIdx) {
-                    channels.subList(firstIdx, lastIdx + 1)
-                } else {
-                    emptyList()
-                }
-                val fChTarget = if (focusedId != null && slice.none { it.channelId == focusedId }) {
-                    channels.getOrNull(spotlightState.focusedRowIndex)?.takeIf { it.channelId == focusedId }
-                        ?: channelEntriesById[focusedId]?.second
-                } else {
-                    null
-                }
-                val targetChannels = if (fChTarget != null) {
-                    slice + fChTarget
-                } else {
-                    slice
-                }
-                val missing = ArrayList<ChannelEntity>()
-                for (ch in targetChannels) {
-                    if (!sliceCache.isCovered(ch.channelId, windowStartSec, windowEndSec)) {
-                        missing.add(ch)
-                    }
-                }
-                if (missing.isNotEmpty()) {
-                    val missingIds = missing.mapTo(HashSet()) { it.channelId }
-                    pendingSliceChannelIds = pendingSliceChannelIds + missingIds
-                    val fetchFrom = windowStartSec - 1800L
-                    val fetchTo = windowEndSec + 1800L
-                    val loaded = try {
-                        viewModel.loadProgramsForWindow(missing, fetchFrom, fetchTo)
-                    } catch (c: CancellationException) {
-                        throw c
-                    } catch (_: Throwable) {
-                        null
-                    }
-                    pendingSliceChannelIds = pendingSliceChannelIds - missingIds
-                    if (loaded != null) {
-                        failedSliceChannelIds = failedSliceChannelIds - missingIds
-                        val range = fetchFrom..fetchTo
-                        for (ch in missing) {
-                            sliceCache.putFetched(ch.channelId, range, loaded[ch.channelId].orEmpty())
-                        }
-                    } else {
-                        failedSliceChannelIds = failedSliceChannelIds + missingIds
-                    }
-                }
-            }
+        collectGuideSliceLoads(
+            ranges = snapshotFlow {
+                val visible = listState.layoutInfo.visibleItemsInfo
+                val focusedId = spotlightState.focusedChannelId
+                guideSliceLoadRange(
+                    firstVisibleIdx = visible.firstOrNull()?.index ?: listState.firstVisibleItemIndex,
+                    lastVisibleIdx = visible.lastOrNull()?.index ?: (listState.firstVisibleItemIndex + 12),
+                    lastChannelIdx = channels.lastIndex,
+                    focusedChannelId = focusedId,
+                    focusedRowIdx = focusedId?.let { channelEntriesById[it]?.first },
+                )
+            },
+            channels = channels,
+            channelById = { channelEntriesById[it]?.second },
+            sliceCache = sliceCache,
+            windowStartSec = windowStartSec,
+            windowEndSec = windowEndSec,
+            onPendingChanged = { ids, pending ->
+                pendingSliceChannelIds = if (pending) pendingSliceChannelIds + ids else pendingSliceChannelIds - ids
+            },
+            onLoadFinished = { ids, failed ->
+                failedSliceChannelIds = if (failed) failedSliceChannelIds + ids else failedSliceChannelIds - ids
+            },
+            load = viewModel::loadProgramsForWindow,
+        )
     }
 
     val tightTvGrid = state.isTvDevice

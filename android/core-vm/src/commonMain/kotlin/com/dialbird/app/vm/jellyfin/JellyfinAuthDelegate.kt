@@ -30,6 +30,7 @@ internal class JellyfinAuthDelegate(
     private val ctx: JellyfinControllerContext,
     private val onCancelNonAuthJobs: () -> Unit,
     private val safeReportPosition: (String, Long?) -> Long?,
+    private val onReportStopped: (JellyfinClient, JellyfinConfig, ActivePlaybackTarget.JellyfinItemTarget, Long, String) -> Unit,
 ) {
     private var jellyfinQuickConnectJob: Job? = null
     private var jellyfinPasswordAuthJob: Job? = null
@@ -44,13 +45,34 @@ internal class JellyfinAuthDelegate(
     }
 
     fun cancelAuthForRestriction() {
+        abandonPendingAuth()
+    }
+
+    /** Cancelled jobs never publish, so whoever abandons an attempt also clears what it was showing. */
+    private fun abandonPendingAuth(): Long {
+        val attemptGen = ctx.jellyfinAuthAttemptGen.incrementAndGet()
         cancelAllJobs()
-        ctx.jellyfinAuthAttemptGen.incrementAndGet()
+        clearPendingAuth(attemptGen)
+        return attemptGen
+    }
+
+    private fun clearPendingAuth(attemptGen: Long) {
+        ctx.ui.update { cur ->
+            if (ctx.jellyfinAuthAttemptGen.get() != attemptGen) return@update cur
+            cur.copy(
+                jellyfin = cur.jellyfin.copy(
+                    quickConnectCode = "",
+                    quickConnectPolling = false,
+                    authBusy = false,
+                    authError = null,
+                ),
+            )
+        }
     }
 
     suspend fun configureJellyfinFromLan(serverUrl: String, username: String, password: String): String {
         val expectedCredGen = ctx.jellyfinCredentialGen.get()
-        val expectedAuthGen = ctx.jellyfinAuthAttemptGen.incrementAndGet()
+        val expectedAuthGen = abandonPendingAuth()
         return connectJellyfinFromPhone(
             rawServerUrl = serverUrl,
             username = username,
@@ -93,6 +115,7 @@ internal class JellyfinAuthDelegate(
                 return@launch
             }
             if (ctx.jellyfinAuthAttemptGen.get() != attemptGen || ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+                clearPendingAuth(attemptGen)
                 return@launch
             }
             val existingDeviceId = withContext(ctx.ioDispatcher) {
@@ -123,6 +146,7 @@ internal class JellyfinAuthDelegate(
                 return@launch
             }
             if (ctx.jellyfinAuthAttemptGen.get() != attemptGen || ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+                clearPendingAuth(attemptGen)
                 return@launch
             }
             quickConnectSecret = qcState.secret
@@ -145,6 +169,7 @@ internal class JellyfinAuthDelegate(
             ) {
                 delay(3_000L)
                 if (!isActive || ctx.jellyfinAuthAttemptGen.get() != attemptGen || ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+                    clearPendingAuth(attemptGen)
                     return@launch
                 }
                 val secret = quickConnectSecret.ifBlank { qcState.secret }
@@ -219,18 +244,7 @@ internal class JellyfinAuthDelegate(
     }
 
     fun cancelJellyfinQuickConnect() {
-        ctx.jellyfinAuthAttemptGen.incrementAndGet()
-        cancelAllJobs()
-        ctx.ui.update { cur ->
-            cur.copy(
-                jellyfin = cur.jellyfin.copy(
-                    quickConnectCode = "",
-                    quickConnectPolling = false,
-                    authBusy = false,
-                    authError = null,
-                ),
-            )
-        }
+        abandonPendingAuth()
     }
 
     fun signInJellyfinWithPassword(rawServerUrl: String, username: String, password: String) {
@@ -310,6 +324,51 @@ internal class JellyfinAuthDelegate(
         return ctx.str(VmStringKey.JELLYFIN_CONNECTED_TOAST, serverInfo.serverName.ifBlank { cleanUser })
     }
 
+    private class RetiredPlayback(
+        val config: JellyfinConfig,
+        val target: ActivePlaybackTarget.JellyfinItemTarget?,
+        val positionMs: Long,
+        val sessionIds: List<String>,
+    )
+
+    private fun isSameUser(a: JellyfinConfig, b: JellyfinConfig): Boolean {
+        val sameServer = if (a.serverId.isNotBlank() && b.serverId.isNotBlank()) {
+            a.serverId.trim().equals(b.serverId.trim(), ignoreCase = true)
+        } else {
+            a.serverUrl.trim().trimEnd('/').equals(b.serverUrl.trim().trimEnd('/'), ignoreCase = true)
+        }
+        return a.isConfigured && b.isConfigured && sameServer && a.userId.trim() == b.userId.trim()
+    }
+
+    /** Must run before the next user's credentials are saved, so no report can pair this session with them. */
+    private fun retireActivePlayback(config: JellyfinConfig): RetiredPlayback {
+        val cast = ctx.host.activeCastTarget as? ActivePlaybackTarget.JellyfinItemTarget
+        val local = ctx.playback.activeTarget as? ActivePlaybackTarget.JellyfinItemTarget
+        val target = cast ?: local
+        val observedPosMs = if (cast != null) {
+            ctx.host.castPositionMs().coerceAtLeast(0L)
+        } else {
+            ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
+                ?: ctx.jellyfinBackgroundResumePosMs.takeIf { it > 0L }
+                ?: 0L
+        }
+        val positionMs = target?.let { safeReportPosition(it.plan.playSessionId, observedPosMs) } ?: observedPosMs
+        val sessionIds = listOfNotNull(cast?.plan?.playSessionId, local?.plan?.playSessionId)
+        sessionIds.forEach { ctx.setSessionRetired(it, true) }
+        return RetiredPlayback(config, target, positionMs, sessionIds)
+    }
+
+    private fun closeRetiredPlayback(retired: RetiredPlayback) {
+        onCancelNonAuthJobs()
+        if (ctx.host.pendingCastTarget is ActivePlaybackTarget.JellyfinItemTarget) ctx.host.cancelCastCredentialWarning()
+        if (ctx.host.activeCastTarget is ActivePlaybackTarget.JellyfinItemTarget) ctx.host.disconnectCast()
+        if (ctx.playback.activeTarget is ActivePlaybackTarget.JellyfinItemTarget) ctx.playback.closeSinglePlayer()
+        ctx.jellyfinBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
+        val target = retired.target ?: return
+        if (!retired.config.isConfigured || target.plan.playSessionId.isBlank()) return
+        onReportStopped(ctx.getOrCreateJellyfinClient(), retired.config, target, retired.positionMs, ctx.jellyfinDeviceName())
+    }
+
     private suspend fun saveJellyfinSession(
         serverUrl: String,
         serverName: String,
@@ -318,14 +377,16 @@ internal class JellyfinAuthDelegate(
         expectedCredGen: Long,
         expectedAuthGen: Long,
     ) {
+        fun isAttemptCurrent(): Boolean {
+            check(!ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+                ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
+            }
+            return ctx.jellyfinCredentialGen.get() == expectedCredGen && ctx.jellyfinAuthAttemptGen.get() == expectedAuthGen
+        }
         val committed = withContext(NonCancellable + ctx.ioDispatcher) {
-            ctx.configMutex.withLock {
-                check(!ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
-                    ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
-                }
-                if (ctx.jellyfinCredentialGen.get() != expectedCredGen || ctx.jellyfinAuthAttemptGen.get() != expectedAuthGen) {
-                    return@withLock null
-                }
+            var retired: RetiredPlayback? = null
+            val saved = ctx.configMutex.withLock {
+                if (!isAttemptCurrent()) return@withLock null
                 val prev = runCatching { ctx.secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
                 val updated = JellyfinConfig(
                     enabled = true,
@@ -338,12 +399,27 @@ internal class JellyfinAuthDelegate(
                     deviceId = deviceId,
                     maxStreamingBitrateBps = prev.maxStreamingBitrateBps,
                 )
-                ctx.secretStore.setJellyfinConfig(updated)
+                if (!isSameUser(prev, updated)) {
+                    retired = withContext(ctx.mainImmediate) { retireActivePlayback(prev) }
+                }
+                var stored = false
+                try {
+                    if (!isAttemptCurrent()) return@withLock null
+                    ctx.secretStore.setJellyfinConfig(updated)
+                    stored = true
+                } finally {
+                    if (!stored) retired?.sessionIds?.forEach { ctx.setSessionRetired(it, false) }
+                }
                 ctx.host.refreshActiveConfiguredSecrets()
                 val committedCredGen = ctx.jellyfinCredentialGen.incrementAndGet()
                 ctx.jellyfinSessionGen.incrementAndGet()
                 updated to committedCredGen
             }
+            val replaced = retired
+            if (saved != null && replaced != null) {
+                withContext(ctx.mainImmediate) { closeRetiredPlayback(replaced) }
+            }
+            saved
         } ?: throw CancellationException("Jellyfin authentication attempt was cancelled or superseded")
         val (next, committedCredGen) = committed
         ctx.jellyfinClientInstance?.clearCache()

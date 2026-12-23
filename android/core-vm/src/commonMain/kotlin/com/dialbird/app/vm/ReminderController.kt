@@ -7,6 +7,7 @@ import com.dialbird.app.vm.core.DomainController
 import com.dialbird.app.vm.core.ReminderAlarms
 import com.dialbird.app.vm.core.ReminderStore
 import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.vm.core.SynchronizedVmSet
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.vm.core.vmCurrentTimeMs
@@ -20,6 +21,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** Follow IDs end with the full channel ID and provider timestamp. Both the channel
@@ -43,6 +46,8 @@ interface ReminderHost {
     fun hasEnabledChannel(channelId: String): Boolean
     /** allowsChannelIdWithPrefs(channelId) */
     fun allowsChannelId(channelId: String): Boolean
+    /** The same rules for a channel read from the database, for use before the catalog is in memory. */
+    fun allowsStoredChannel(channel: ChannelEntity, customGroup: String?): Boolean = false
     /** openChannelInSinglePlayer(channel, gameId) */
     fun tune(channel: ChannelEntity, gameId: String?)
 
@@ -78,6 +83,11 @@ class ReminderController(
     private var reminderTickerJob: Job? = null
     private var reminderCountdownJob: Job? = null
     private val autoDismissedMissedIds = LinkedHashSet<String>()
+
+    /** Pending reminders whose system request was withdrawn, or may have been by an earlier process. */
+    private val withdrawnDeliveries = SynchronizedVmSet<String>()
+    private val deliveryAccessMutex = Mutex()
+    private var deliveryAccessJob: Job? = null
 
     /**
      * Seconds left on the active (non-missed) reminder banner's auto-tune countdown, or null when
@@ -350,6 +360,54 @@ class ReminderController(
             if (pending == current) return if (current == entity) scheduled else null
             current = pending
         }
+    }
+
+    /** Requests an earlier process withdrew are not recorded, so every stored reminder is registered again if allowed. */
+    internal fun onStoredRemindersLoaded(rows: List<ReminderEntity>) {
+        if (alarms.deliversWithoutAppCode) rows.forEach { withdrawnDeliveries.add(it.reminderId) }
+    }
+
+    /**
+     * Matches system-delivered reminders to what the active profile may see now. Withdrawals of known channels
+     * happen before this returns; the stored rows are kept, and registered again once access returns.
+     */
+    internal fun reconcileDeliveryAccess() {
+        // The locked start-up placeholder is not a viewer: keep what the last profile was allowed.
+        if (!alarms.deliversWithoutAppCode || ui.value.isProfileSelectionRequired) return
+        deliveryAccessJob?.cancel()
+        ui.value.reminders.forEach { if (!host.allowsChannelId(it.channelId)) withdrawDelivery(it.reminderId) }
+        deliveryAccessJob = scope.launch(ioDispatcher) {
+            deliveryAccessMutex.withLock {
+                for (reminder in ui.value.reminders) {
+                    val id = reminder.reminderId
+                    if (!allowsDelivery(reminder)) {
+                        withdrawDelivery(id)
+                        continue
+                    }
+                    // A request for a past time would be delivered at once.
+                    if (reminder.triggerEpochSec <= nowMs() / 1000L || !withdrawnDeliveries.remove(id)) continue
+                    try {
+                        registerPersistedReminder(reminder)
+                    } catch (failure: Throwable) {
+                        withdrawnDeliveries.add(id)
+                        throw failure
+                    }
+                    // Access can change while the system authorization sheet is open.
+                    if (!allowsDelivery(reminder)) withdrawDelivery(id)
+                }
+            }
+        }
+    }
+
+    private suspend fun allowsDelivery(reminder: ReminderEntity): Boolean {
+        if (host.allowsChannelId(reminder.channelId)) return true
+        val channel = store.channelById(reminder.channelId) ?: return false
+        return host.allowsStoredChannel(channel, store.customGroupFor(reminder.channelId))
+    }
+
+    private fun withdrawDelivery(reminderId: String) {
+        withdrawnDeliveries.add(reminderId)
+        alarms.cancel(reminderId)
     }
 
     internal fun forgetFollowAlerts(ruleId: String) {

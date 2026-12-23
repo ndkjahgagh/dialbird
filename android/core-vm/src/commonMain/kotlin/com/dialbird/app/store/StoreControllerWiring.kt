@@ -590,6 +590,13 @@ internal fun DialbirdStore.createReminders(): ReminderController = ReminderContr
         override fun enabledChannel(channelId: String): ChannelEntity? = catalogProjection.enabledChannelsById[channelId]
         override fun hasEnabledChannel(channelId: String): Boolean = catalogProjection.enabledChannelsById.containsKey(channelId)
         override fun allowsChannelId(channelId: String): Boolean = parentalSession.allowsChannelIdWithPrefs(channelId)
+        override fun allowsStoredChannel(channel: ChannelEntity, customGroup: String?): Boolean =
+            parentalSession.allowsChannelWithPrefs(
+                channel,
+                channelPrefs = mapOf(
+                    channel.channelId to ChannelPrefEntity(channelId = channel.channelId, customGroup = customGroup),
+                ),
+            )
         override fun tune(channel: ChannelEntity, gameId: String?) {
             openChannelInSinglePlayer(channel, gameId = gameId)
         }
@@ -612,6 +619,8 @@ internal fun DialbirdStore.createDvr(): DvrController = DvrController(
         override fun refreshActiveConfiguredSecrets() = refreshActiveConfiguredSecretsInternal()
         override fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity =
             this@createDvr.resolveAuthoritativeChannel(channel)
+        override suspend fun strictestBroadcastRating(channel: ChannelEntity, startSec: Long, endSec: Long): String =
+            epgGuide.strictestBroadcastRating(channel, startSec, endSec)
         override fun allowsChannelWithPrefs(
             channel: ChannelEntity,
             rules: ParentRules,
@@ -734,6 +743,8 @@ internal fun DialbirdStore.createPlexController(): PlexController = PlexControll
             vodDownloadController.evaluatePlexSmartRules(cfg, baseUrl, tier)
         }
     },
+    onAccountReplaced = { vodDownloadController.cancelPlexSmartSync() },
+    resolveOfflineDownload = { vodDownloadController.playableOfflineDownload(it) },
 )
 
 

@@ -654,6 +654,51 @@ class IptvVodControllerTest {
         assertNull(e.vod.repo)
     }
 
+    @Test fun clearingASourceStopsItsRunningLoadAndTheNextLoadUsesTheNewAccount() = runTest(dispatcher) {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val url = chain.request().url
+            if (url.host == "old.example.com") {
+                started.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+            }
+            val body = if (url.queryParameter("action") == "get_vod_categories") {
+                """[{"category_id":"c1","category_name":"${url.host}","parent_id":0}]"""
+            } else {
+                "[]"
+            }
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(body.toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        val old = SourceSecrets(xtreamBaseUrl = "https://old.example.com", xtreamUsername = "u", xtreamPassword = "p")
+        val xtream = PlaylistSourceEntity(
+            id = "s1", name = "Xtream", sourceType = SourceType.XTREAM.name,
+            classificationMode = "RAW_PROVIDER_SMART_FILTER",
+        )
+        try {
+            val e = env(sources = listOf(xtream to old), httpClient = IptvHttpClient(http))
+            e.vod.selectIptvVodSource("s1")
+            awaitUntil { started.count == 0L }
+            assertTrue(e.ui.value.iptvVod.isLoadingCategories)
+
+            e.vod.clearSourceCache("another-source")
+            assertTrue("another source's load keeps running", e.ui.value.iptvVod.isLoadingCategories)
+
+            e.secrets.setSecrets("s1", old.copy(xtreamBaseUrl = "https://new.example.com"))
+            e.vod.clearSourceCache("s1")
+            assertFalse(e.ui.value.iptvVod.isLoadingCategories)
+            release.countDown()
+
+            e.vod.selectIptvVodSource("s1")
+            awaitUntil { e.ui.value.iptvVod.let { it.categories.isNotEmpty() && !it.isLoadingItems } }
+            assertEquals(listOf("new.example.com"), e.ui.value.iptvVod.categories.map { it.name })
+        } finally {
+            release.countDown()
+            http.dispatcher.executorService.shutdownNow()
+        }
+    }
+
     // ---- M100 & L207 regressions ----
 
     @Test fun openSavedItemLoadsXtreamItemPast2500WithoutSelectedSourceAndOpensDetail() = runTest(dispatcher) {

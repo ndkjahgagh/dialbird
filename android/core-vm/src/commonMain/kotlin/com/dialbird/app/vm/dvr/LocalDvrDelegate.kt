@@ -68,6 +68,11 @@ internal class LocalDvrDelegate(
         ) {
             return ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL)
         }
+        val startSec = startMs / 1000L
+        // An unreadable guide must not leave the recording open to restricted profiles.
+        val contentRating = runSuspendCatching {
+            ctx.host.strictestBroadcastRating(rawChannel, startSec, maxOf(endMs / 1000L, startSec + 1L))
+        }.getOrDefault(ParentalGate.ADULT_RATING)
         val item = Recording(
             channelId = rawChannel.channelId,
             sourceId = rawChannel.sourceId,
@@ -77,6 +82,7 @@ internal class LocalDvrDelegate(
             title = title.ifBlank { channel.title },
             startMs = startMs,
             endMs = endMs,
+            contentRating = contentRating,
         )
         return try {
             val scheduled = ctx.platform.scheduleRecording(

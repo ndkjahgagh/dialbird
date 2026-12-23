@@ -116,12 +116,22 @@ internal class DispatcharrDvrDelegate(
                 oldScope != DispatcharrProgress.scope(key, current)
             ) {
                 recordingScopes.remove(key, oldScope)
+                // Recording IDs repeat across servers, so rows from the old one must not stay actionable.
+                if (current != null) dropDispatcharrRecordings(key)
             }
         }
         if (sourceId == null) {
             dispatcharrConfiguredCache.clear()
         } else {
             dispatcharrConfiguredCache.remove(sourceId)
+        }
+    }
+
+    private fun dropDispatcharrRecordings(sourceId: String) {
+        rawDispatcharrRecordings = rawDispatcharrRecordings.filter { it.sourceId != sourceId }
+        ctx.ui.update { cur ->
+            if (cur.dispatcharrRecordings.none { it.sourceId == sourceId }) cur
+            else cur.copy(dispatcharrRecordings = cur.dispatcharrRecordings.filter { it.sourceId != sourceId })
         }
     }
 
@@ -285,8 +295,12 @@ internal class DispatcharrDvrDelegate(
                     }
                 }
                 if (transientFailedSourceIds.isNotEmpty()) {
+                    val carriedSourceIds = transientFailedSourceIds.filterTo(HashSet()) { id ->
+                        val latest = runCatching { provider.getSecrets(id) }.getOrNull()
+                        latest != null && recordingScopes[id] == DispatcharrProgress.scope(id, latest)
+                    }
                     for (existing in priorRaw) {
-                        if (existing.sourceId in transientFailedSourceIds) {
+                        if (existing.sourceId in carriedSourceIds) {
                             recs.add(existing)
                         }
                     }
@@ -427,9 +441,18 @@ internal class DispatcharrDvrDelegate(
             return
         }
         val provider = ctx.sourceSecretProvider ?: return
+        val expected = dispatcharrProgressId(rec)
+        if (expected == null) {
+            ctx.showToast(ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_ACTION_FAILED))
+            return
+        }
         ctx.launchDvr(ctx.ioDispatcher) {
             if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value) || !canAccessDispatcharrRecording(rec)) return@launchDvr
             val secrets = runCatching { provider.getSecrets(rec.sourceId) }.getOrNull() ?: return@launchDvr
+            if (DispatcharrProgress.id(DispatcharrProgress.scope(rec.sourceId, secrets), rec) != expected) {
+                ctx.showToast(ctx.str(VmStringKey.DISPATCHARR_DVR_ERR_ACTION_FAILED))
+                return@launchDvr
+            }
             val cfg = DispatcharrConfig.fromSecrets(secrets) ?: return@launchDvr
             runSuspendCatching {
                 ctx.dispatcharrDvrClient.stopRecording(cfg, secrets, rec.id, ctx.ui.value.defaultUserAgent) { newTok ->

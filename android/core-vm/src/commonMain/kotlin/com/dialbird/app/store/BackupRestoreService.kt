@@ -95,6 +95,8 @@ import com.dialbird.app.vm.ParentalIdleRelockPolicy
 import com.dialbird.app.vm.SportsSelectionSanitizer
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.plex.RetiredPlexPlayback
+import com.dialbird.app.vm.plex.isSamePlexIdentity
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.IptvVodUiState
 import kotlinx.coroutines.CancellationException
@@ -463,6 +465,8 @@ internal class BackupRestoreService(
         val restoredJfCredGen: Long,
         val previousJellyfinForStop: JellyfinConfig,
         val nextPlex: PlexConfig?,
+        val plexIdentityChanged: Boolean,
+        val retiredPlexPlayback: RetiredPlexPlayback?,
         val nextTmdb: TmdbConfig?,
         val updatedExtraHosts: Map<String, String>,
         val prevAppLanguageTag: String,
@@ -962,7 +966,15 @@ internal class BackupRestoreService(
                         var restoredFavCount = 0
                         var restoredJfCredGen = -1L
                         val updatedExtraHosts: Map<String, String>
+                        val plexIdentityChanged = nextPlex != null && !isSamePlexIdentity(previousPlex, nextPlex)
+                        val retiredPlexPlayback = if (nextPlex != null) {
+                            withContext(store.mainImmediate) { store.plexController.retireActivePlayback(previousPlex) }
+                        } else {
+                            null
+                        }
                         try {
+                            // Parental controls can lock during the main-thread hop above.
+                            check(!store.uiStateHolder.value.isMutationRestricted) { store.str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
                             store.secretStore.setSecretsBatch(replacements)
                             if (extraEpgReplacements.isNotEmpty()) store.secretStore.setExtraEpgUrlsBatch(extraEpgReplacements)
                             if (nextSmb != null) store.smbSecretStoreInternal.setSmbDvrConfig(nextSmb)
@@ -974,13 +986,17 @@ internal class BackupRestoreService(
                             restoredFavCount = store.db.runInWriteTransaction {
                                 restoreDatabaseRows(payload, existingExtraUrls, preserveMetaAndValidatorsIds)
                             }
+                            // Restored rows can enable or disable an extra guide that already has programmes.
+                            if (payload.extraEpgSources.isNotEmpty()) SyncRepository.invalidateGuideProjection()
                             if (nextJellyfin != null) {
                                 restoredJfCredGen = store.jellyfin.jellyfinCredentialGen.incrementAndGet()
                                 store.jellyfin.jellyfinSessionGen.incrementAndGet()
                                 store.jellyfin.jellyfinAuthAttemptGen.incrementAndGet()
                             }
                             updatedExtraHosts = store.sync.buildExtraEpgDisplayHosts()
+                            if (nextPlex != null) store.plexController.onRestoredAccountSaved(plexIdentityChanged)
                         } catch (failure: Exception) {
+                            retiredPlexPlayback?.let(store.plexController::releaseRetiredPlayback)
                             if (nextExtensions != null) {
                                 runCatching { store.secretStore.writeBackupExtensions(previousExtensions) }
                                     .onFailure { failure.addSuppressed(it) }
@@ -1382,6 +1398,8 @@ internal class BackupRestoreService(
                             restoredJfCredGen = restoredJfCredGen,
                             previousJellyfinForStop = previousJellyfin,
                             nextPlex = nextPlex,
+                            plexIdentityChanged = plexIdentityChanged,
+                            retiredPlexPlayback = retiredPlexPlayback,
                             nextTmdb = nextTmdb,
                             updatedExtraHosts = updatedExtraHosts,
                             prevAppLanguageTag = curState.appLanguageTag,
@@ -1449,6 +1467,7 @@ internal class BackupRestoreService(
                         store.resolvedJellyfinPlatformInternal.clearJellyfinArtworkAuth()
                     }
                 }
+                rc.retiredPlexPlayback?.let { store.plexController.adoptRestoredAccount(it, rc.plexIdentityChanged) }
                 if (rc.nextPlex != null || !rc.effectiveRestoredModules.plex) {
                     store.castBridge.stopCastPlaybackIfMatches { it is ActivePlaybackTarget.PlexItemTarget }
                     if (store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen && store.activeTarget is ActivePlaybackTarget.PlexItemTarget) {
@@ -1456,6 +1475,8 @@ internal class BackupRestoreService(
                     }
                     store.resolvedPlexPlatform.clearPlexArtworkAuth()
                 }
+                // The caches are keyed by source ID, which a restore can point at another provider.
+                for (source in payload.sources) store.vod.clearSourceCache(source.id)
                 store.uiStateHolder.update {
                     it.copy(
                         useDeviceLocalTimezone = rc.st.useDeviceLocalTimezone,
@@ -1514,7 +1535,7 @@ internal class BackupRestoreService(
                         preferredVodSubtitleLang = rc.safeVodSubLang,
                         enabledModules = rc.effectiveRestoredModules,
                         modulesConfigured = rc.restoredModulesConfigured,
-                        iptvVod = if (rc.effectiveRestoredModules.iptvVod) it.iptvVod else IptvVodUiState(),
+                        iptvVod = if (rc.effectiveRestoredModules.iptvVod && payload.sources.isEmpty()) it.iptvVod else IptvVodUiState(),
                         extraEpgDisplayHosts = rc.updatedExtraHosts.ifEmpty { it.extraEpgDisplayHosts },
                         selectedRegions = rc.restoredMarkets.selectedRegions,
                         selectedMetros = rc.restoredMarkets.selectedMetros,
@@ -1539,7 +1560,14 @@ internal class BackupRestoreService(
                         plex = if (!rc.effectiveRestoredModules.plex) {
                             PlexUiState()
                         } else if (rc.nextPlex != null) {
-                            store.plexController.plexConfigToUiState(rc.nextPlex, it.plex)
+                            store.plexController.plexConfigToUiState(
+                                rc.nextPlex,
+                                if (rc.plexIdentityChanged) {
+                                    PlexUiState(smartRules = it.plex.smartRules, sessionRevision = it.plex.sessionRevision + 1)
+                                } else {
+                                    it.plex
+                                },
+                            )
                         } else {
                             it.plex
                         },
@@ -1562,6 +1590,7 @@ internal class BackupRestoreService(
                 }
                 store.settings.applyLiveAvEngineSettingsIfOpen()
                 if (!rc.effectiveRestoredModules.iptvVod) store.vod.resetForDisabled()
+                if (rc.nextPlex != null || !rc.effectiveRestoredModules.plex) store.vodDownloadController.cancelPlexSmartSync()
                 store.uxPersonalization.reloadUxAndProfilePrefs(store.uiStateHolder.value.activeProfile.id)
                 store.parentalSession.restoreParentalContentLimits(payload.parentalContentLimits)
                 if (rc.effectiveRestoredModules.plex && rc.nextPlex != null) {

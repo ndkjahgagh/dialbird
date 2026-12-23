@@ -1187,6 +1187,7 @@ class V340RemediationCoreVmTest {
                     override fun openSettings() {}
                     override fun refreshActiveConfiguredSecrets() {}
                     override fun resolveAuthoritativeChannel(channel: ChannelEntity) = channel
+                    override suspend fun strictestBroadcastRating(channel: ChannelEntity, startSec: Long, endSec: Long) = ""
                     override fun allowsChannelWithPrefs(
                         channel: ChannelEntity,
                         rules: ParentRules,
@@ -1955,11 +1956,13 @@ class V340RemediationCoreVmTest {
                 try {
                     assertFalse(toggle("old"))
                     assertTrue(toggle("new"))
+                    assertNotNull(store.toggleFollowProgramme("New Show"))
                 } finally {
                     resume.run()
                 }
                 reload.await()
                 assertEquals(listOf("new"), store.uiState.value.vodWatchlist.map { it.itemId })
+                assertEquals(listOf("New Show"), store.uiState.value.followedProgrammes.map { it.titleQuery })
             }
         } finally {
             store.onCleared()

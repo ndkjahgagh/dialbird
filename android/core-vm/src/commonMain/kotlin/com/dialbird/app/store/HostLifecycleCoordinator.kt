@@ -279,6 +279,7 @@ internal class HostLifecycleCoordinator(
         store.plexController.cancelPendingPlaybackPlan()
         // Relock parental/Kids sessions before checking whether PiP or background audio may stay active.
         if (store.uiStateHolder.value.parent.unlocked) store.lockParentalControls() else store.lockKidsSettings()
+        store.sync.flushRecentsCacheSave()
         val preState = store.uiStateHolder.value
         val canKeepPip = keepPictureInPicture &&
             preState.singlePlayer.isSinglePlayerOpen &&

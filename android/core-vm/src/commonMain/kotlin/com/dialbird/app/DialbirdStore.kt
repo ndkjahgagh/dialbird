@@ -1015,6 +1015,9 @@ class DialbirdStore(
     fun isChannelAllowedByParental(channel: ChannelEntity): Boolean =
         allowsChannelWithPrefs(channel, uiStateHolder.value.parent, uiStateHolder.value.channelPrefs, uiStateHolder.value.activeProfile)
 
+    /** Whether a reminder for this channel may be shown to the active profile under the current rules. */
+    fun isReminderChannelAllowed(channelId: String): Boolean = parentalSession.allowsChannelIdWithPrefs(channelId)
+
     fun isTargetAllowedByRules(
         target: ActivePlaybackTarget?,
         rules: ParentRules,

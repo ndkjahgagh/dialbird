@@ -90,6 +90,7 @@ class DvrAndUxRemediationTest {
         override fun openSettings() = Unit
         override fun refreshActiveConfiguredSecrets() = Unit
         override fun resolveAuthoritativeChannel(channel: ChannelEntity): ChannelEntity = raw[channel.channelId] ?: channel
+        override suspend fun strictestBroadcastRating(channel: ChannelEntity, startSec: Long, endSec: Long): String = ""
         override fun allowsChannelWithPrefs(
             channel: ChannelEntity,
             rules: ParentRules,

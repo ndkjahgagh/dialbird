@@ -23,6 +23,7 @@ import com.dialbird.app.plex.choosePlexServer
 import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.PlexController
 import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.hasConfiguredBaseUrl
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
@@ -45,6 +46,31 @@ internal interface CheckedPlexSecretStore : PlexSecretStore {
  * Handles Plex OAuth PIN sign-in, Home user switching & PIN locking, Dialbird profile rebinding,
  * manual server/SMB configuration, serialized `mutatePlexConfig`, and account disconnect.
  */
+/** Both configs are configured and address the same server as the same Plex user. */
+internal fun isSamePlexIdentity(a: PlexConfig, b: PlexConfig): Boolean {
+    if (!a.isConfigured || !b.isConfigured) return false
+    val aServer = a.serverMachineId.trim()
+    val bServer = b.serverMachineId.trim()
+    val sameServer = if (aServer.isNotEmpty() && bServer.isNotEmpty()) {
+        aServer.equals(bServer, ignoreCase = true)
+    } else {
+        (a.lanBaseUrls + a.tailscaleBaseUrls + a.wanBaseUrls).any(b::hasConfiguredBaseUrl)
+    }
+    val aUser = a.activeHomeUserUuid.trim()
+    if (!sameServer || !aUser.equals(b.activeHomeUserUuid.trim(), ignoreCase = true)) return false
+    return aUser.isNotEmpty() ||
+        (a.accountToken.trim() == b.accountToken.trim() && a.serverAccessToken.trim() == b.serverAccessToken.trim())
+}
+
+/** What was playing when its Plex account was replaced, with everything needed to stop it as that account. */
+internal class RetiredPlexPlayback(
+    val config: PlexConfig,
+    val target: ActivePlaybackTarget.PlexItemTarget?,
+    val positionMs: Long,
+    val sessionIds: List<String>,
+    val fallbackBaseUrl: String,
+)
+
 internal class PlexAuthAndHomeDelegate(
     private val ctx: PlexControllerContext,
     private val router: PlexEndpointRouter,
@@ -94,6 +120,65 @@ internal class PlexAuthAndHomeDelegate(
             rosterJob = null
             rosterRequestSession = null
             rosterRequestGen++
+        }
+    }
+
+    /** Main thread. Must run before the next account is saved, so no report can pair this session with it. */
+    fun retireActivePlayback(config: PlexConfig): RetiredPlexPlayback {
+        val cast = ctx.host.activeCastTarget as? ActivePlaybackTarget.PlexItemTarget
+        val local = ctx.playback.activeTarget as? ActivePlaybackTarget.PlexItemTarget
+        val target = cast ?: local
+        val observedPosMs = if (cast != null) {
+            ctx.host.castPositionMs().coerceAtLeast(0L)
+        } else {
+            ctx.playback.slot0PositionMs()?.takeIf { it >= 0L }
+                ?: ctx.plexBackgroundResumePosMs.takeIf { it > 0L }
+                ?: 0L
+        }
+        val sessionIds = listOfNotNull(cast?.plan?.sessionIdentifier, local?.plan?.sessionIdentifier)
+        sessionIds.forEach { ctx.setSessionRetired(it, true) }
+        return RetiredPlexPlayback(
+            config = config,
+            target = target,
+            positionMs = target?.plan?.partSpan?.titleTime(observedPosMs) ?: observedPosMs,
+            sessionIds = sessionIds,
+            fallbackBaseUrl = ctx.activeEndpoint?.baseUrl.orEmpty(),
+        )
+    }
+
+    /** The replacement was not saved, so the session goes on reporting as before. */
+    fun releaseRetiredPlayback(retired: RetiredPlexPlayback) {
+        retired.sessionIds.forEach { ctx.setSessionRetired(it, false) }
+    }
+
+    /** Main thread, after the next account is saved. */
+    fun closeRetiredPlayback(retired: RetiredPlexPlayback) {
+        val client = ctx.getOrCreateClient()
+        val transcode = ctx.takeActiveTranscodeSession(null)
+        onCancelAllNonAuthJobs()
+        ctx.closingRetiredPlayback = true
+        try {
+            if (ctx.host.pendingCastTarget is ActivePlaybackTarget.PlexItemTarget) ctx.host.cancelCastCredentialWarning()
+            if (ctx.host.activeCastTarget is ActivePlaybackTarget.PlexItemTarget) ctx.host.disconnectCast()
+            if (ctx.playback.activeTarget is ActivePlaybackTarget.PlexItemTarget) ctx.playback.closeSinglePlayer()
+        } finally {
+            ctx.closingRetiredPlayback = false
+        }
+        ctx.plexBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
+        val target = retired.target?.takeIf { retired.config.isConfigured }
+        if (target == null && transcode == null) return
+        ctx.scope.launch(ctx.ioDispatcher) {
+            if (target != null) {
+                onReportStoppedSafely(
+                    client,
+                    retired.config,
+                    target.item,
+                    target.plan,
+                    retired.positionMs,
+                    retired.fallbackBaseUrl,
+                )
+            }
+            if (transcode != null) ctx.stopTranscodeSessionBestEffort(client, transcode)
         }
     }
 
@@ -349,16 +434,15 @@ internal class PlexAuthAndHomeDelegate(
                             return@launch
                         }
                     }
+                    fun isAttemptCurrent() = ctx.plexCredentialGen.get() == expectedCredGen &&
+                        ctx.plexAuthAttemptGen.get() == attemptGen &&
+                        ctx.ui.value.activeProfile.id == requestingProfile &&
+                        !ControllerAccessPolicy.isMutationBlocked(ctx.ui.value) &&
+                        ctx.isPlexModuleEnabled()
                     val committed = withContext(NonCancellable + ctx.ioDispatcher) {
-                        ctx.configMutex.withLock {
-                            if (ctx.plexCredentialGen.get() != expectedCredGen ||
-                                ctx.plexAuthAttemptGen.get() != attemptGen ||
-                                ctx.ui.value.activeProfile.id != requestingProfile ||
-                                ControllerAccessPolicy.isMutationBlocked(ctx.ui.value) ||
-                                !ctx.isPlexModuleEnabled()
-                            ) {
-                                return@withLock null
-                            }
+                        var retired: RetiredPlexPlayback? = null
+                        val saved = ctx.configMutex.withLock {
+                            if (!isAttemptCurrent()) return@withLock null
                             val prev = readCredentials(attemptGen) ?: return@withLock null
                             val oauthResetSmb = prev.isConfigured && (
                                 prev.accountToken.trim() != polled.authToken.trim() ||
@@ -393,7 +477,14 @@ internal class PlexAuthAndHomeDelegate(
                                 smbDomain = if (oauthResetSmb) "" else prev.smbDomain,
                                 smbAllowUnencryptedSmb2Fallback = if (oauthResetSmb) false else prev.smbAllowUnencryptedSmb2Fallback,
                             )
-                            if (!saveCredentials(updated, attemptGen)) return@withLock null
+                            // A new link to the same account keeps what is playing, even though its token changed.
+                            if (prev.isConfigured && !isSamePlexIdentity(prev, updated)) {
+                                retired = withContext(ctx.mainImmediate) { retireActivePlayback(prev) }
+                            }
+                            if (!isAttemptCurrent() || !saveCredentials(updated, attemptGen)) {
+                                retired?.let(::releaseRetiredPlayback)
+                                return@withLock null
+                            }
                             ctx.host.refreshActiveConfiguredSecrets()
                             val committedCredGen = ctx.plexCredentialGen.incrementAndGet()
                             ctx.interactiveHomeSession = PlexControllerContext.InteractiveHomeSession(
@@ -404,6 +495,14 @@ internal class PlexAuthAndHomeDelegate(
                             )
                             updated to committedCredGen
                         }
+                        val replaced = retired
+                        if (saved != null && replaced != null) {
+                            withContext(ctx.mainImmediate) {
+                                closeRetiredPlayback(replaced)
+                                ctx.platform.publishWatchNext(emptyList(), PlexConfig())
+                            }
+                        }
+                        saved
                     } ?: return@launch
 
                     val (savedCfg, committedCredGen) = committed
@@ -433,6 +532,7 @@ internal class PlexAuthAndHomeDelegate(
                                 ),
                             )
                         }
+                        ctx.onAccountReplaced?.invoke()
                         ctx.showToast(ctx.str(VmStringKey.PLEX_CONNECTED_TOAST, savedCfg.serverName.ifBlank { savedCfg.username }))
                     }
                     val winner = router.raceEndpoints(forceRefresh = true)
@@ -755,6 +855,22 @@ internal class PlexAuthAndHomeDelegate(
         return true
     }
 
+    /**
+     * Launcher cards outlive the app's own state, so every profile change republishes what the next
+     * profile may see, before any reload that could fail.
+     */
+    private fun publishWatchNextForProfile(vodLocked: Boolean, cfg: PlexConfig) {
+        if (vodLocked) {
+            ctx.platform.publishWatchNext(emptyList(), PlexConfig())
+            return
+        }
+        val allowed = ctx.ui.value.plex.hubs
+            .firstOrNull { it.hubIdentifier == com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID }
+            ?.items
+            .orEmpty()
+        ctx.platform.publishWatchNext(allowed, cfg, ctx.activeEndpoint?.baseUrl.orEmpty())
+    }
+
     suspend fun onAppProfileSwitched(next: UserProfileEntity) {
         if (!ctx.isPlexModuleEnabled()) return
         ctx.interactiveHomeSession = null
@@ -835,18 +951,7 @@ internal class PlexAuthAndHomeDelegate(
                     )
                 }
             }
-            if (shouldClearWatchNext) {
-                // M19: Clear launcher Watch Next cards when switching into a restricted/locked-VOD profile.
-                ctx.platform.publishWatchNext(emptyList(), PlexConfig())
-            } else if (!shouldLoadHubs) {
-                // M17: Republish re-filtered Continue Watching items so tighter profile rating ceilings
-                // immediately prune restricted Plex Watch Next rows on the same Plex Home user.
-                val filteredContinue = ctx.ui.value.plex.hubs
-                    .firstOrNull { it.hubIdentifier == com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID }
-                    ?.items
-                    .orEmpty()
-                ctx.platform.publishWatchNext(filteredContinue, cfg, ctx.activeEndpoint?.baseUrl.orEmpty())
-            }
+            publishWatchNextForProfile(vodLocked = shouldClearWatchNext, cfg = cfg)
             if (shouldLoadHubs && ctx.activeEndpoint != null) {
                 onLoadHomeHubs(false)
             }
@@ -888,6 +993,7 @@ internal class PlexAuthAndHomeDelegate(
             if (restoredResult != null) {
                 val (restoredCfg, expectedSessionGen) = restoredResult
                 var shouldLoadHubs = false
+                var vodLocked = false
                 withContext(ctx.mainImmediate) {
                     if (isProfileSwitchSuperseded() || ctx.plexSessionGen.get() != expectedSessionGen) return@withContext
                     ctx.syncPlexArtworkAuth(restoredCfg)
@@ -900,16 +1006,18 @@ internal class PlexAuthAndHomeDelegate(
                         val filteredDetail = if (lockVod) null else cur.plex.detailItem?.takeIf {
                             ctx.allowsCategory(it.librarySectionTitle, nextSt, it.contentRating)
                         }
-                        shouldLoadHubs = !lockVod && (filteredSections.isEmpty() || cur.plex.hubs.isEmpty())
+                        vodLocked = lockVod
+                        val filteredHubs = if (lockVod) emptyList() else cur.plex.hubs.mapNotNull { hub ->
+                            val items = hub.items.filter { ctx.allowsCategory(it.librarySectionTitle, nextSt, it.contentRating) }
+                            if (items.isEmpty()) null else hub.copy(items = items)
+                        }
+                        shouldLoadHubs = !lockVod && (filteredSections.isEmpty() || filteredHubs.isEmpty())
                         cur.copy(
                             plex = ctx.plexConfigToUiState(restoredCfg, cur.plex).copy(
                                 homeSessionLocked = false,
                                 sections = filteredSections,
                                 selectedSectionKey = keptSectionKey,
-                                hubs = if (lockVod) emptyList() else cur.plex.hubs.mapNotNull { hub ->
-                                    val items = hub.items.filter { ctx.allowsCategory(it.librarySectionTitle, nextSt, it.contentRating) }
-                                    if (items.isEmpty()) null else hub.copy(items = items)
-                                },
+                                hubs = filteredHubs,
                                 sectionItems = if (lockVod) emptyList() else cur.plex.sectionItems.filter {
                                     ctx.allowsCategory(it.librarySectionTitle, nextSt, it.contentRating)
                                 },
@@ -929,6 +1037,7 @@ internal class PlexAuthAndHomeDelegate(
                             ),
                         )
                     }
+                    publishWatchNextForProfile(vodLocked = vodLocked, cfg = restoredCfg)
                     if (shouldLoadHubs) {
                         onLoadHomeHubs(false)
                     }
@@ -1175,7 +1284,8 @@ internal class PlexAuthAndHomeDelegate(
             }
         }
         val saveResult = withContext(NonCancellable + ctx.ioDispatcher) {
-            ctx.configMutex.withLock {
+            var retired: RetiredPlexPlayback? = null
+            val saved = ctx.configMutex.withLock {
                 if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
                     withContext(ctx.mainImmediate) { ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED)) }
                     return@withLock null
@@ -1246,7 +1356,13 @@ internal class PlexAuthAndHomeDelegate(
                     smbDomain = if (clearSmbCredsAndMappings) "" else prev.smbDomain,
                     smbAllowUnencryptedSmb2Fallback = if (clearSmbCredsAndMappings) false else prev.smbAllowUnencryptedSmb2Fallback,
                 )
-                if (!saveCredentials(updated)) return@withLock null
+                if (resetIdentityAndRoutes) {
+                    retired = withContext(ctx.mainImmediate) { retireActivePlayback(prev) }
+                }
+                if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value) || !saveCredentials(updated)) {
+                    retired?.let(::releaseRetiredPlayback)
+                    return@withLock null
+                }
                 ctx.host.refreshActiveConfiguredSecrets()
                 ctx.plexCredentialGen.incrementAndGet()
                 // P1-22: preserve interactiveHomeSession generation when identity/routes did not reset; clear on reset.
@@ -1259,6 +1375,14 @@ internal class PlexAuthAndHomeDelegate(
                 ctx.interactiveHomeSession = preservedSession?.copy(generation = newGen)
                 updated to resetIdentityAndRoutes
             }
+            val replaced = retired
+            if (saved != null && replaced != null) {
+                withContext(ctx.mainImmediate) {
+                    closeRetiredPlayback(replaced)
+                    ctx.platform.publishWatchNext(emptyList(), PlexConfig())
+                }
+            }
+            saved
         } ?: return false
         val (savedCfg, resetIdentityAndRoutes) = saveResult
         plexClient.clearCache()
@@ -1295,6 +1419,7 @@ internal class PlexAuthAndHomeDelegate(
                     ),
                 )
             }
+            if (resetIdentityAndRoutes) ctx.onAccountReplaced?.invoke()
             ctx.showToast(ctx.str(VmStringKey.PLEX_CONNECTED_TOAST, savedCfg.serverName))
         }
         router.raceEndpointsAsync(forceRefresh = true)
@@ -1595,6 +1720,8 @@ internal class PlexAuthAndHomeDelegate(
                     }
                     updated.copy(activeSection = nextSection)
                 }
+                // After the state update, so an evaluation that starts now already sees no account.
+                ctx.onAccountReplaced?.invoke()
                 ctx.showToast(ctx.str(VmStringKey.PLEX_DISCONNECTED_TOAST))
                 Triple(clientToClear, prevEndpoint, prevTranscode)
             }

@@ -55,13 +55,21 @@ class IptvVodController(
     private val repoLock = SynchronizedObject()
     @Volatile private var iptvVodLoadJob: Job? = null
     @Volatile private var iptvVodDetailJob: Job? = null
+    @Volatile private var loadSourceId: String? = null
+    @Volatile private var detailSourceId: String? = null
     @Volatile private var iptvVodRepoInstance: IptvVodRepository? = null
     internal var searchDebounceMs: Long = DEFAULT_SEARCH_DEBOUNCE_MS
 
-    private fun launchVodRequest(detail: Boolean = false, block: suspend CoroutineScope.() -> Unit) {
+    private fun launchVodRequest(sourceId: String, detail: Boolean = false, block: suspend CoroutineScope.() -> Unit) {
         val previous = if (detail) iptvVodDetailJob else iptvVodLoadJob
         val job = scope.launch(start = CoroutineStart.LAZY, block = block)
-        if (detail) iptvVodDetailJob = job else iptvVodLoadJob = job
+        if (detail) {
+            detailSourceId = sourceId
+            iptvVodDetailJob = job
+        } else {
+            loadSourceId = sourceId
+            iptvVodLoadJob = job
+        }
         previous?.cancel()
         job.invokeOnCompletion { cause ->
             if (cause != null) {
@@ -100,8 +108,26 @@ class IptvVodController(
         return !st.iptvVodEnabled || (eff.restricted && eff.lockReplays)
     }
 
-    /** iptvVodRepoInstance?.clearSource(sourceId) (source delete, refreshActiveOnDemand). */
+    /** Also stops the requests of [sourceId], which may still use its previous credentials. */
     fun clearSourceCache(sourceId: String) {
+        val load = iptvVodLoadJob?.takeIf { loadSourceId == sourceId }
+        val detail = iptvVodDetailJob?.takeIf { detailSourceId == sourceId }
+        if (load != null) iptvVodLoadJob = null
+        if (detail != null) iptvVodDetailJob = null
+        load?.cancel()
+        detail?.cancel()
+        if (load != null || detail != null) {
+            ui.update { cur ->
+                val vod = cur.iptvVod
+                cur.copy(
+                    iptvVod = vod.copy(
+                        isLoadingCategories = vod.isLoadingCategories && load == null,
+                        isLoadingItems = vod.isLoadingItems && load == null,
+                        isLoadingDetail = vod.isLoadingDetail && detail == null,
+                    ),
+                )
+            }
+        }
         iptvVodRepoInstance?.clearSource(sourceId)
     }
 
@@ -220,7 +246,7 @@ class IptvVodController(
 
     fun loadIptvVodCategoriesInternal(source: PlaylistSourceEntity, kind: VodKind, forceRefresh: Boolean) {
         val repo = getOrCreateIptvVodRepo()
-        launchVodRequest {
+        launchVodRequest(source.id) {
             val defaultUa = ui.value.defaultUserAgent
             val result = withContext(ioDispatcher) {
                 runSuspendCatching {
@@ -349,7 +375,7 @@ class IptvVodController(
         append: Boolean,
         debounceMs: Long = 0L,
     ) {
-        launchVodRequest {
+        launchVodRequest(source.id) {
             ui.update { it.copy(iptvVod = it.iptvVod.copy(isLoadingCategories = false)) }
             if (debounceMs > 0L) {
                 delay(debounceMs)
@@ -440,7 +466,7 @@ class IptvVodController(
         if (isVodRestricted(initial)) return
         val repo = getOrCreateIptvVodRepo()
         ui.update { cur -> cur.copy(iptvVod = cur.iptvVod.copy(isLoadingDetail = true, errorMessage = null)) }
-        launchVodRequest(detail = true) {
+        launchVodRequest(sourceId, detail = true) {
             val match = withContext(ioDispatcher) {
                 com.dialbird.app.data.config.runSuspendCatching {
                     val secrets = secretStore.getSecrets(sourceId)
@@ -501,7 +527,7 @@ class IptvVodController(
             cur.copy(iptvVod = cur.iptvVod.copy(selectedDetail = VodDetailInfo(item = normalizedItem), isLoadingDetail = true, errorMessage = null))
         }
         val repo = getOrCreateIptvVodRepo()
-        launchVodRequest(detail = true) {
+        launchVodRequest(source.id, detail = true) {
             val defaultUa = ui.value.defaultUserAgent
             val fetched = withContext(ioDispatcher) {
                 try {

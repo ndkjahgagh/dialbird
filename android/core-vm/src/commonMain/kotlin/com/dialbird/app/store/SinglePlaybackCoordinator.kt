@@ -1271,6 +1271,7 @@ internal class SinglePlaybackCoordinator(
         activePlaybackOwnerProfileId = null
         mediaPipelines.stopActiveJellyfinSessionIfNeeded()
         store.jellyfin.cancelPendingJellyfinPlaybackPlan()
+        store.jellyfin.cancelPendingEpisodeQueue()
         mediaPipelines.stopActivePlexSessionIfNeeded()
         store.plexController.cancelPendingPlaybackPlan()
         store.jellyfin.clearMediaSegments()
@@ -1321,6 +1322,7 @@ internal class SinglePlaybackCoordinator(
         preferredDnsIndex: Int = 0,
     ) {
         store.jobs.cancel("checkLiveTune")
+        store.jobs.cancel("checkCatchupRating")
         val snapshot = store.uiStateHolder.value
         if (snapshot.isProfileSelectionRequired) return
         fun open() = openCheckedChannel(channel, feedOptions, activeFeedIdx, gameId, originTeamKey,
@@ -1624,6 +1626,25 @@ internal class SinglePlaybackCoordinator(
         store.showToast(store.str(VmStringKey.ERR_NO_LIVE_OR_REPLAY))
     }
 
+    /**
+     * Looks up what [channel] broadcast in an archive window and hands the strictest rating to [open]. Does nothing
+     * when the player moved on or the profile changed meanwhile, and refuses when the guide could not be read.
+     */
+    private fun withArchiveRating(channel: ChannelEntity, startSec: Long, endSec: Long, open: (String) -> Unit) {
+        store.jobs.cancel("checkLiveTune")
+        restoreActiveLiveOverlay()
+        val sequence = singlePlayerTargetSeq
+        val profileId = store.uiStateHolder.value.activeProfile.id
+        store.jobs.launchKeyed(store.parentScope, "checkCatchupRating", store.mainImmediate) {
+            val rating = runSuspendCatching { store.epgGuide.strictestBroadcastRating(channel, startSec, endSec) }.getOrNull()
+            val current = store.uiStateHolder.value
+            if (sequence != singlePlayerTargetSeq || current.activeProfile.id != profileId || current.isProfileSelectionRequired) {
+                return@launchKeyed
+            }
+            if (rating == null) store.showToast(store.str(VmStringKey.ERR_ARCHIVE_UNAVAILABLE)) else open(rating)
+        }
+    }
+
     fun openCatchupProgram(
         channel: ChannelEntity,
         program: EpgProgramEntity,
@@ -1631,6 +1652,26 @@ internal class SinglePlaybackCoordinator(
         originTeamKey: String? = null,
         startOver: Boolean = false,
         overrideStartPositionMs: Long = PlaybackConstants.TIME_UNSET,
+    ) {
+        fun open(rated: EpgProgramEntity) =
+            openCheckedCatchupProgram(channel, rated, gameId, originTeamKey, startOver, overrideStartPositionMs)
+        val rules = store.uiStateHolder.value.effectiveParentRules
+        // Placeholder and resumed programmes have no rating of their own. Look it up while unlocked too, so
+        // that a later relock can judge what is playing.
+        if (program.contentRating.isNotBlank() || !rules.enabled || (rules.restricted && rules.lockReplays)) return open(program)
+        val endSec = program.endEpochSec.takeIf { it > program.startEpochSec } ?: (program.startEpochSec + 3_600L)
+        withArchiveRating(store.resolveAuthoritativeChannel(channel), program.startEpochSec, endSec) { rating ->
+            open(program.withContentRating(rating))
+        }
+    }
+
+    private fun openCheckedCatchupProgram(
+        channel: ChannelEntity,
+        program: EpgProgramEntity,
+        gameId: String?,
+        originTeamKey: String?,
+        startOver: Boolean,
+        overrideStartPositionMs: Long,
     ) {
         if (store.uiStateHolder.value.sources.none { it.enabled && it.id == channel.sourceId }) {
             return store.showToast(store.str(VmStringKey.ERR_SOURCE_DISABLED))
@@ -1792,10 +1833,11 @@ internal class SinglePlaybackCoordinator(
         if (rawChannel.streamRef.isBlank()) {
             val targetId = rawChannel.channelId
             val expectedProfileId = st.activeProfile.id
+            val hydrateSeq = singlePlayerTargetSeq
             store.jobs.launchTracked(store.parentScope) {
                 val hydrated = withContext(store.ioDispatcher) { store.db.channelDao().getById(targetId) }
                 val latest = store.uiStateHolder.value
-                if (latest.activeProfile.id != expectedProfileId) return@launchTracked
+                if (latest.activeProfile.id != expectedProfileId || singlePlayerTargetSeq != hydrateSeq) return@launchTracked
                 val latestSource = latest.sources.firstOrNull { it.enabled && it.id == targetId.let { hydrated?.sourceId ?: channel.sourceId } }
                 if (hydrated == null || hydrated.streamRef.isBlank() || latestSource == null) {
                     store.showToast(store.str(VmStringKey.ERR_ARCHIVE_UNAVAILABLE))
@@ -1842,6 +1884,28 @@ internal class SinglePlaybackCoordinator(
         }
 
         val endSec = (clampedStart + clampedDuration.toLong() * 60L).coerceAtMost(nowSec).coerceAtLeast(clampedStart + 60L)
+        withArchiveRating(rawChannel, clampedStart, endSec) { rating ->
+            openManualArchive(rawChannel, clampedStart, endSec, clampedDuration, rating)
+        }
+    }
+
+    private fun openManualArchive(
+        rawChannel: ChannelEntity,
+        clampedStart: Long,
+        endSec: Long,
+        clampedDuration: Int,
+        contentRating: String,
+    ) {
+        val st = store.uiStateHolder.value
+        if (st.sources.none { it.enabled && it.id == rawChannel.sourceId }) {
+            return store.showToast(store.str(VmStringKey.ERR_SOURCE_DISABLED))
+        }
+        if (!store.parentalSession.allowsChannelWithPrefs(rawChannel) ||
+            st.effectiveParentRules.run { restricted && lockReplays } ||
+            !ParentalGate.allowsEpgProgramRating(contentRating, st.effectiveParentRules)
+        ) {
+            return store.selectSection(NavSection.SETTINGS)
+        }
         val displayTitle = store.catalogProjection.resolveDisplayChannelTitle(rawChannel, st)
         val syntheticProgram = EpgProgramEntity(
             id = 0L,
@@ -1852,6 +1916,7 @@ internal class SinglePlaybackCoordinator(
             title = store.str(VmStringKey.PLAYER_MANUAL_ARCHIVE_TITLE, displayTitle),
             subtitle = store.str(VmStringKey.PLAYER_MANUAL_CATCHUP_SUBTITLE),
             category = store.str(VmStringKey.PLAYER_MANUAL_ARCHIVE_CATEGORY),
+            contentRating = contentRating,
         )
         val catchupTarget = ActivePlaybackTarget.CatchupProgram(
             channel = rawChannel,
@@ -2184,6 +2249,7 @@ internal class SinglePlaybackCoordinator(
                             streamId = streamId,
                             userAgent = ua,
                             preferredDnsIndex = resolvedPreferredDns,
+                            serverTimezone = source.serverTimezone,
                         )
                     }
                     val normalized = fetched.map { prog ->
@@ -2191,6 +2257,7 @@ internal class SinglePlaybackCoordinator(
                     }
                     if (normalized.isNotEmpty() && channel.tvgIdLower.isNotBlank()) {
                         runSuspendCatching { store.db.epgProgramDao().insertNonOverlappingBatch(normalized) }
+                        store.epgGuide.invalidateSearchSupply()
                     }
                     normalized
                 }.getOrDefault(emptyList())
@@ -2631,6 +2698,7 @@ internal class SinglePlaybackCoordinator(
 
     fun closeSinglePlayer(resumeGuidePreview: Boolean = false) {
         store.jobs.cancel("checkLiveTune")
+        store.jobs.cancel("checkCatchupRating")
         // P1-20: Advance target sequence and clear pending zap state so in-flight hydrations/callbacks fence cleanly.
         singlePlayerTargetSeq++
         pendingZapChannelId = null
@@ -2654,6 +2722,7 @@ internal class SinglePlaybackCoordinator(
         zapPreviewShown = false
         activePlaybackOwnerProfileId = null
         store.jellyfin.cancelPendingJellyfinPlaybackPlan()
+        store.jellyfin.cancelPendingEpisodeQueue()
         store.plexController.cancelPendingPlaybackPlan()
         store.jellyfin.clearMediaSegments()
         store.uxPersonalization.cancelIntroDbLookup()

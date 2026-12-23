@@ -314,6 +314,16 @@ class VodDownloadController(
         }
     }
 
+    /**
+     * The playable form of a finished row, or null when its file is gone. The rebase alone does not
+     * prove that: it accepts a path already in the directory, or one with only a partial file.
+     */
+    internal fun playableOfflineDownload(entry: VodDownloadEntity): VodDownloadEntity? {
+        val manager = getOrCreateManager() ?: return null
+        val (rebased, _) = manager.rebaseEntry(entry)
+        return listOf(rebased, entry).firstOrNull { manager.mediaFileExists(it.localPath) }
+    }
+
     internal fun rebaseDownloadForCurrentDir(entry: VodDownloadEntity): VodDownloadEntity {
         val manager = getOrCreateManager() ?: return entry
         val (rebased, path) = manager.rebaseEntry(entry)
@@ -428,6 +438,7 @@ class VodDownloadController(
         serverIdentity: String = "",
         userIdentity: String = "",
         markersJson: String = "[]",
+        isAdult: Boolean = false,
     ): String {
         if (itemKind == VodDownloadManager.CATCHUP) return ""
         val st = ui.value
@@ -452,6 +463,7 @@ class VodDownloadController(
             ratingKnown = ratingKnown,
             serverIdentity = serverIdentity,
             userIdentity = userIdentity,
+            isAdult = isAdult,
         )
         val transfer = if (itemKind.startsWith("iptv_")) {
             IptvTransfer(VodDownloadManager.iptvIdentityKey(profileId, sourceId, itemKind, itemId))
@@ -548,6 +560,7 @@ class VodDownloadController(
             resolvedRequest = resolvedRequest,
             contentRating = item.rating,
             ratingKnown = true,
+            isAdult = item.isAdult,
         )
     }
 
@@ -867,8 +880,13 @@ class VodDownloadController(
         return downloadId
     }
 
+    /** [config] is a snapshot, so the live session must still be the account, server and user it describes. */
     private fun canEvaluatePlexSmartRules(state: MainUiState, config: PlexConfig): Boolean {
-        if (!state.enabledModules.plex || state.plex.homeSessionLocked || !config.isConfigured) return false
+        val live = state.plex
+        if (!state.enabledModules.plex || live.homeSessionLocked || !config.isConfigured) return false
+        if (!live.isConfigured || live.serverMachineId.trim() != config.serverMachineId.trim() ||
+            !live.activeHomeUserUuid.trim().equals(config.activeHomeUserUuid.trim(), ignoreCase = true)
+        ) return false
         val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
         return !(effRules.restricted && effRules.lockReplays)
     }
@@ -911,10 +929,8 @@ class VodDownloadController(
                         val effRules = ParentalGate.effectiveRules(cur.parent, cur.activeProfile)
                         val parentAllowed = !(effRules.restricted && effRules.lockReplays)
                         val profileAllowed = ruleProfileId == cur.activeProfile.id && !cur.plex.homeSessionLocked
-                        val serverAllowed = serverMachineId.isBlank() ||
-                            cur.plex.serverMachineId.isBlank() ||
-                            serverMachineId == cur.plex.serverMachineId
-                        if (!parentAllowed || !profileAllowed || !serverAllowed) {
+                        val serverAllowed = serverMachineId.isBlank() || serverMachineId == cur.plex.serverMachineId.trim()
+                        if (!parentAllowed || !profileAllowed || !serverAllowed || !canEvaluatePlexSmartRules(cur, config)) {
                             null
                         } else {
                             val userUuid = cur.plex.activeHomeUserUuid.trim()
@@ -1602,7 +1618,10 @@ class VodDownloadController(
         }
     }
 
-    fun cancelSmartSyncForServiceTimeout() {
+    fun cancelSmartSyncForServiceTimeout() = cancelPlexSmartSync()
+
+    /** Stops every evaluation. Unfinished rows stay resumable, as after a service timeout. */
+    fun cancelPlexSmartSync() {
         activeSmartEvalTokens.snapshot().values.forEach { it.cancel() }
         smartSyncJob?.cancel()
         smartSyncJob = null

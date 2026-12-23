@@ -287,6 +287,63 @@ class WaveP32A2CoreVmTest {
         assertEquals(3000L, afterSuccess.lastAttemptEpochSec)
     }
 
+    private fun planOne(source: PlaylistSourceEntity, health: Map<String, SourceGuideHealthEntry>, nowSec: Long) =
+        LaunchSyncPolicy.planDueSources(
+            enabled = listOf(source),
+            extraEnabled = emptyList(),
+            nowSec = nowSec,
+            intervalHours = 12,
+            scope = BackgroundSyncScope.FULL_CATALOG_AND_EPG,
+            healthBySourceId = health,
+        ).action
+
+    @Test
+    fun guideFailureBackoffGrowsAlthoughEveryPlaylistSyncSucceeds() {
+        val store = GuideHealthStore(storagePath = null)
+        fun guideResult(atSec: Long, error: String) = store.recordGuideResult(
+            sourceId = "s1",
+            sourceName = "Source 1",
+            attemptEpochSec = atSec,
+            succeeded = error.isEmpty(),
+            epgConfigured = true,
+            programsParsedRaw = 0,
+            programsUnmatchedChannel = 0,
+            programsKept = if (error.isEmpty()) 10 else 0,
+            emptyFeedReturned = false,
+            errorMessage = error,
+            nowMs = atSec * 1000L,
+        )
+        val first = 1_700_000_000L
+        val last = first + 3 * 3600L
+        for (atSec in listOf(first, first + 3600L, last)) {
+            store.recordPlaylistSync("s1", "Source 1", syncEpochSec = atSec, nowMs = atSec * 1000L)
+            guideResult(atSec, "HTTP 404")
+        }
+        val broken = source(id = "s1", lastSyncEpochSec = first - 3600L, lastSyncError = "HTTP 404")
+        assertEquals(LaunchSyncAction.NONE, planOne(broken, store.snapshot(), last + 60 * 60L))
+        assertEquals(LaunchSyncAction.FULL_SYNC, planOne(broken, store.snapshot(), last + 120 * 60L))
+
+        store.recordPlaylistSync("s1", "Source 1", syncEpochSec = last, nowMs = last * 1000L)
+        guideResult(last, "")
+        val healthy = source(id = "s1", lastSyncEpochSec = last)
+        assertEquals(LaunchSyncAction.NONE, planOne(healthy, store.snapshot(), last + 11 * 3600L))
+        assertEquals(LaunchSyncAction.FULL_SYNC, planOne(healthy, store.snapshot(), last + 12 * 3600L))
+    }
+
+    @Test
+    fun warningFromASuccessfulSyncKeepsTheNormalRefreshInterval() {
+        val syncedAt = 1_700_000_000L
+        val warned = source(id = "s1", lastSyncEpochSec = syncedAt, lastSyncError = "Replay refresh incomplete")
+        val clean = SourceGuideHealthEntry(sourceId = "s1", lastAttemptEpochSec = syncedAt)
+        assertEquals(LaunchSyncAction.NONE, planOne(warned, mapOf("s1" to clean), syncedAt + 45 * 60L))
+        assertEquals(LaunchSyncAction.FULL_SYNC, planOne(warned, mapOf("s1" to clean), syncedAt + 12 * 3600L))
+
+        val guideFailed = clean.copy(lastGuideError = "HTTP 404", consecutiveFailures = 1, consecutiveGuideFailures = 1)
+        assertEquals(LaunchSyncAction.FULL_SYNC, planOne(warned, mapOf("s1" to guideFailed), syncedAt + 45 * 60L))
+        // Without a health entry the stored text is the only failure signal.
+        assertEquals(LaunchSyncAction.FULL_SYNC, planOne(warned, emptyMap(), syncedAt + 45 * 60L))
+    }
+
     // -------------------------------------------------------------------------
     // M185: Dispatcharr change checker defers cleanly when busy
     // -------------------------------------------------------------------------

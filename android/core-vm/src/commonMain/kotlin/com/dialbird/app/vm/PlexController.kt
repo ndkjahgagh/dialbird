@@ -10,6 +10,7 @@ import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.PlexSmbPathMapping
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
 import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.player.PlaybackConstants
@@ -39,6 +40,7 @@ import com.dialbird.app.vm.plex.PlexEndpointRouter
 import com.dialbird.app.vm.plex.PlexLibraryDelegate
 import com.dialbird.app.vm.plex.PlexPlaybackDelegate
 import com.dialbird.app.vm.plex.PlexTimelineAndOutboxDelegate
+import com.dialbird.app.vm.plex.RetiredPlexPlayback
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -99,6 +101,9 @@ class PlexController(
     private val timelineHeartbeatIntervalMs: Long = DEFAULT_TIMELINE_HEARTBEAT_MS,
     private val onOutboxFlushed: (() -> Unit)? = null,
     private val onSmartDownloadSyncRequested: ((PlexConfig, String, PlexRouteTier) -> Unit)? = null,
+    private val onAccountReplaced: (() -> Unit)? = null,
+    /** Maps a finished download to its current files, or null when they are gone. */
+    private val resolveOfflineDownload: (VodDownloadEntity) -> VodDownloadEntity? = { it },
 ) : DomainController(parent) {
 
     private val ctx = PlexControllerContext(
@@ -120,6 +125,8 @@ class PlexController(
         timelineHeartbeatIntervalMs = timelineHeartbeatIntervalMs,
         onOutboxFlushed = onOutboxFlushed,
         onSmartDownloadSyncRequested = onSmartDownloadSyncRequested,
+        onAccountReplaced = onAccountReplaced,
+        resolveOfflineDownload = resolveOfflineDownload,
     )
 
     private val endpointRouter = PlexEndpointRouter(ctx)
@@ -237,6 +244,37 @@ class PlexController(
 
     /** Hydrate Plex state, race endpoints, and replay pending offline outbox when module is enabled. */
     suspend fun initializeFromStore() = authAndHomeDelegate.initializeFromStore()
+
+    /** Main thread, before a restored account is saved. Pair with [releaseRetiredPlayback] or [adoptRestoredAccount]. */
+    internal fun retireActivePlayback(config: PlexConfig): RetiredPlexPlayback =
+        authAndHomeDelegate.retireActivePlayback(config)
+
+    internal fun releaseRetiredPlayback(retired: RetiredPlexPlayback) =
+        authAndHomeDelegate.releaseRetiredPlayback(retired)
+
+    /** Rejects work started before a restore saved [PlexConfig] over the previous account. */
+    internal fun onRestoredAccountSaved(identityChanged: Boolean) {
+        ctx.plexCredentialGen.incrementAndGet()
+        ctx.plexAuthAttemptGen.incrementAndGet()
+        // An unlocked Home session belongs to its generation, so the same user keeps both.
+        if (!identityChanged) return
+        ctx.interactiveHomeSession = null
+        ctx.plexSessionGen.incrementAndGet()
+    }
+
+    /** Main thread, before the restored account is shown and initialized. */
+    internal fun adoptRestoredAccount(retired: RetiredPlexPlayback, identityChanged: Boolean) {
+        authAndHomeDelegate.cancelAuth()
+        authAndHomeDelegate.closeRetiredPlayback(retired)
+        if (!identityChanged) return
+        authAndHomeDelegate.cancelAllJobs()
+        timelineDelegate.cancelDebouncedOutboxFlush()
+        ctx.plexClientInstance?.clearCache()
+        ctx.clearTrackedPartAndStreamSelections()
+        ctx.activeEndpoint = null
+        ctx.homeRevision.incrementAndGet()
+        platform.publishWatchNext(emptyList(), PlexConfig())
+    }
 
     // ---- OAuth PIN + QR Sign-In ----
 
@@ -476,6 +514,7 @@ class PlexController(
         savedTracks: VodTrackPreferenceEntry? = null,
         automaticSubtitles: Boolean = false,
         previousPart: PlexMediaPart? = null,
+        ignoreOffline: Boolean = false,
     ): Pair<PlexMediaItem, PlexPlaybackPlan> = playbackDelegate.planPlayback(
         item = item,
         part = part,
@@ -490,6 +529,7 @@ class PlexController(
         savedTracks = savedTracks,
         automaticSubtitles = automaticSubtitles,
         previousPart = previousPart,
+        ignoreOffline = ignoreOffline,
     )
 
     /** Only the store may adopt a prepared session, after its profile and handoff checks. */

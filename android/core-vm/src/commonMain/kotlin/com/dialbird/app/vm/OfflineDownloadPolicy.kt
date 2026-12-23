@@ -5,6 +5,7 @@ import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
+import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodKind
 
 /**
@@ -48,6 +49,7 @@ object OfflineDownloadPolicy {
             null
         }
         if (effRules.restricted) {
+            if (effRules.blockAdult && env.isAdult) return false
             val hasRatingCeiling = !effRules.maxRating.isNullOrBlank()
             if (resolvedRating.isNullOrBlank() && hasRatingCeiling) {
                 return false
@@ -159,19 +161,35 @@ object OfflineDownloadPolicy {
                     ?: jfItems.firstOrNull { seriesId.isNotEmpty() && it.id == seriesId }
                 match?.officialRating
             }
-            else -> {
-                // The IPTV catalog contains movies and series. Episode rows reference their parent series.
-                val (kind, catalogId) = when (entry.itemKind.lowercase()) {
-                    "iptv_movie", "movie" -> VodKind.MOVIE to itemId
-                    "iptv_episode", "episode" -> VodKind.SERIES to seriesId
-                    "iptv_series", "series" -> VodKind.SERIES to itemId
-                    else -> return null
-                }
-                if (catalogId.isEmpty()) return null
-                val items = state.iptvVod.items.asSequence().filter { it.sourceId == entry.sourceId && it.kind == kind }
-                val match = items.firstOrNull { it.id == catalogId } ?: items.firstOrNull { it.providerItemId == catalogId }
-                match?.rating
-            }
+            else -> loadedIptvItem(entry, state.iptvVod.items)?.rating
+        }
+    }
+
+    /** The loaded catalogue entry an IPTV download came from. Episode rows reference their parent series. */
+    private fun loadedIptvItem(entry: VodDownloadEntity, catalog: List<VodCatalogItem>): VodCatalogItem? {
+        val itemId = entry.itemId.trim()
+        val (kind, catalogId) = when (entry.itemKind.lowercase()) {
+            "iptv_movie", "movie" -> VodKind.MOVIE to itemId
+            "iptv_episode", "episode" -> VodKind.SERIES to entry.seriesId?.trim().orEmpty()
+            "iptv_series", "series" -> VodKind.SERIES to itemId
+            else -> return null
+        }
+        if (catalogId.isEmpty()) return null
+        val items = catalog.asSequence().filter { it.sourceId == entry.sourceId && it.kind == kind }
+        return items.firstOrNull { it.id == catalogId } ?: items.firstOrNull { it.providerItemId == catalogId }
+    }
+
+    /**
+     * Finished downloads saved without the adult flag that the loaded catalogue marks as adult. Empty while restricted,
+     * because the catalogue has then already dropped those titles.
+     */
+    fun missingAdultFlag(state: MainUiState): List<VodDownloadEntity> {
+        if (state.effectiveParentRules.restricted) return emptyList()
+        val adult = state.iptvVod.items.filter { it.isAdult }
+        if (adult.isEmpty()) return emptyList()
+        return state.vodDownloads.filter {
+            it.status == VodDownloadEntity.STATUS_COMPLETED && loadedIptvItem(it, adult) != null &&
+                !OfflineDownloadMetadataCodec.decode(it.markersJson).isAdult
         }
     }
 }
