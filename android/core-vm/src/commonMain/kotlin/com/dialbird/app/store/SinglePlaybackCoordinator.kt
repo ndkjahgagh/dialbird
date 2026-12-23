@@ -70,6 +70,7 @@ import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.vm.ProviderReliability
 import com.dialbird.app.vm.RecordingHandoff
 import com.dialbird.app.vm.StreamOutcome
+import com.dialbird.app.vm.SustainedPlay
 import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.aspectLabel
@@ -79,6 +80,7 @@ import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.plus
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
@@ -141,7 +143,9 @@ internal class SinglePlaybackCoordinator(
     internal var slot0AwaitingOpen: Boolean = false
     // M32/M46: Remember intended / last-good non-live title position per target seq across error stops & retries.
     @Volatile internal var rememberedNonLivePosition: Pair<Long, Long>? = null
-    // M157: Bounded background live audio reload counter (reset on first video frame / foreground / target change).
+    private var sustainedPlay: SustainedPlay? = null
+    internal var sustainedPlayResetMs = 8_000L
+    // M157: Bounded background live audio reload counter (reset on sustained play / foreground / target change).
     @Volatile internal var backgroundLiveAudioReloadCount: Int = 0
     // M186: Connectivity gate state while slot 0 waits for device network to return without poisoning feed health.
     @Volatile internal var waitingForConnectivitySlot0: Boolean = false
@@ -340,7 +344,33 @@ internal class SinglePlaybackCoordinator(
     fun cancelSlot0Recovery() {
         store.jobs.cancel(SettingsCoordinator.JOB_ERROR_RECOVERY)
         store.jobs.cancel(SettingsCoordinator.JOB_STALL_WATCHDOG)
-        store.jobs.cancel(HostLifecycleCoordinator.JOB_SUSTAINED_PLAY)
+        cancelSustainedPlay()
+    }
+
+    internal fun cancelSustainedPlay() {
+        sustainedPlay?.cancel()
+        sustainedPlay = null
+    }
+
+    /** Failure limits start afresh only after slot 0 has played without interruption for a while. */
+    private fun armSustainedPlay(slot: PlayerSlotState) {
+        cancelSustainedPlay()
+        val chId = slot.channelId
+        sustainedPlay = SustainedPlay(
+            store.parentScope + store.mainImmediate,
+            sustainedPlayResetMs,
+            slot.prepGen,
+            currentStatus = { store.slotState0Internal()?.takeIf { it.prepGen == slot.prepGen && it.channelId == chId }?.status },
+        ) {
+            backgroundLiveAudioReloadCount = 0
+            singleSessionTriedChannelIds.clear()
+            store.circuitBreakerInternal.resetChannelFailures(slot.currentStreamUrl)
+            if (chId.isNotEmpty()) {
+                singleSessionTriedChannelIds.add(chId)
+                store.feedHealthStoreInternal.clearChannel(chId)
+                store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStoreInternal.unhealthyChannelIds()) }
+            }
+        }.also { it.onStatus(store.slotState0Internal()?.status ?: slot.status) }
     }
 
     fun cancelPendingSlot0Open() {
@@ -572,24 +602,8 @@ internal class SinglePlaybackCoordinator(
                         )
                         slot0CatchupFormatDiscovered = false
                     }
-                    backgroundLiveAudioReloadCount = 0
                     waitingForConnectivitySlot0 = false
-                    val gen = store.slotState0Internal()?.prepGen ?: -1L
-                    store.jobs.launchKeyed(store.parentScope, HostLifecycleCoordinator.JOB_SUSTAINED_PLAY) {
-                        delay(8_000L)
-                        val curState = store.slotState0Internal()
-                        if (!store.playbackEngine.hasSlot(0) || curState == null || curState.prepGen != gen) return@launchKeyed
-                        // M80: Reset tried peer set after 8 s of real video so recovered backup feeds can be tried again later.
-                        singleSessionTriedChannelIds.clear()
-                        if (chId.isNotEmpty()) {
-                            singleSessionTriedChannelIds.add(chId)
-                        }
-                        store.circuitBreakerInternal.resetChannelFailures(streamUrl)
-                        if (chId.isNotEmpty()) {
-                            store.feedHealthStoreInternal.clearChannel(chId)
-                            store.uiStateHolder.update { it.copy(unhealthyChannelIds = store.feedHealthStoreInternal.unhealthyChannelIds()) }
-                        }
-                    }
+                    armSustainedPlay(slot)
                 } else if (store.uiStateHolder.value.activeSection == NavSection.MULTI_VIEW) {
                     store.multiView.onTileFirstFrame(slotId)
                 }
@@ -641,6 +655,7 @@ internal class SinglePlaybackCoordinator(
             if (slotId != 0 || isSlot0CallbackStale()) return
             store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
                 if (isSlot0CallbackStale()) return@launchTracked
+                sustainedPlay?.onStatus(status)
                 val buffering = status == SlotPlaybackStatus.BUFFERING
                 store.uiStateHolder.update { cur ->
                     cur.copy(
@@ -745,6 +760,7 @@ internal class SinglePlaybackCoordinator(
                 }
                 val slot0 = slotsMap[0] ?: return@collectLatest
                 if (isSlot0CallbackStale()) return@collectLatest
+                if (slot0.isRadio && slot0.isPlaying && sustainedPlay?.generation != slot0.prepGen) armSustainedPlay(slot0)
                 val backend = slot0.activeEngineBackend
                 val gain = slot0.clampedAudioGainPercent
                 store.uiStateHolder.update { cur ->

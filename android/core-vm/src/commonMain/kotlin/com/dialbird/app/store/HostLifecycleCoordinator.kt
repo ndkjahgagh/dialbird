@@ -610,7 +610,6 @@ internal class HostLifecycleCoordinator(
         internal const val JOB_SLEEP_TIMER = "sleep_timer"
         internal const val JOB_AFR_RESYNC = "afr_resync"
         internal const val JOB_WATCH_PROGRESS = "watch_progress"
-        internal const val JOB_SUSTAINED_PLAY = "sustained_play"
         internal const val JOB_WATCH_RECORDING = "watch_recording"
         internal const val JOB_SLOT_OBSERVER = "slot_observer"
         internal const val JOB_BACKGROUND_INIT = "background_init"

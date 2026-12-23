@@ -159,13 +159,6 @@ class MultiViewController(
 
     private val multiViewRecoveryJobs = HashMap<Int, TileRecovery>()
     // M108: Keyed per-tile sustained-play reset jobs so recovered tiles regain their transport retry budget after 8 s.
-    private class SustainedPlay(val generation: Long, val channelId: String, val streamUrl: String) {
-        var timer: Job? = null
-        fun cancel() {
-            timer?.cancel()
-            timer = null
-        }
-    }
     private val tileSustainedPlayJobs = HashMap<Int, SustainedPlay>()
     // Track by feed, not tile position. A layout change can move a standby or a refresh can promote it.
     private val originalIdByStandby = HashMap<String, String>()
@@ -402,44 +395,27 @@ class MultiViewController(
             tileUsedFormatHintChannel.remove(slotIdx)
             tileFormatFlipAltUrl.remove(slotIdx)
             if (slotIdx in multiViewRecoveryJobs) return
-            tileSustainedPlayJobs[slotIdx] = SustainedPlay(expectedGen, expectedChId, streamUrl)
+            tileSustainedPlayJobs[slotIdx] = SustainedPlay(
+                scope,
+                tileSustainedPlayResetMs,
+                expectedGen,
+                currentStatus = {
+                    playerPool.getSlot(slotIdx)?.takeIf {
+                        it.isMultiViewMode && it.prepGen == expectedGen && it.currentChannelId == expectedChId &&
+                            slotIdx !in multiViewRecoveryJobs
+                    }?.status
+                },
+            ) {
+                retriedChannels.remove(expectedChId)
+                flippedUrlsByTile.remove(slotIdx)
+                if (streamUrl.isNotEmpty()) circuitBreaker.resetChannelFailures(streamUrl)
+            }
             onTilePlaybackStatusChanged(slotIdx, slot.status)
         }
     }
 
-    // A rebuffer need not emit another first frame. Require a fresh healthy interval
-    // after READY, and never grant a retry to a different preparation of this tile.
     internal fun onTilePlaybackStatusChanged(slotIdx: Int, status: SlotPlaybackStatus) {
-        val play = tileSustainedPlayJobs[slotIdx] ?: return
-        val slot = playerPool.getSlot(slotIdx)
-        if (slot == null || !slot.isMultiViewMode || slot.prepGen != play.generation ||
-            slot.currentChannelId != play.channelId || slotIdx in multiViewRecoveryJobs ||
-            (status != SlotPlaybackStatus.READY && status != SlotPlaybackStatus.BUFFERING)
-        ) {
-            tileSustainedPlayJobs.remove(slotIdx)?.cancel()
-            return
-        }
-        if (status == SlotPlaybackStatus.BUFFERING) {
-            play.cancel()
-            return
-        }
-        if (play.timer != null) return
-        play.timer = scope.launch {
-            if (tileSustainedPlayResetMs > 0L) delay(tileSustainedPlayResetMs)
-            if (tileSustainedPlayJobs[slotIdx] !== play) return@launch
-            play.timer = null
-            val current = playerPool.getSlot(slotIdx)
-            if (current?.status == SlotPlaybackStatus.BUFFERING) return@launch
-            tileSustainedPlayJobs.remove(slotIdx)
-            if (current != null && current.isMultiViewMode && current.status == SlotPlaybackStatus.READY &&
-                current.prepGen == play.generation && current.currentChannelId == play.channelId &&
-                slotIdx !in multiViewRecoveryJobs
-            ) {
-                retriedChannels.remove(play.channelId)
-                flippedUrlsByTile.remove(slotIdx)
-                if (play.streamUrl.isNotEmpty()) circuitBreaker.resetChannelFailures(play.streamUrl)
-            }
-        }
+        tileSustainedPlayJobs[slotIdx]?.onStatus(status)
     }
 
     private fun scheduleTileRecovery(

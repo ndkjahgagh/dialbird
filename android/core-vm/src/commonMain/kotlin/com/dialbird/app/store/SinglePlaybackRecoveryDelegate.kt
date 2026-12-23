@@ -738,6 +738,7 @@ internal class SinglePlaybackRecoveryDelegate(
     }
 
     fun handleSlotStreamEnded(slotIndex: Int) {
+        if (slotIndex == 0) playback.cancelSustainedPlay()
         val state = store.playbackEngine.slots.value[slotIndex]
         val tileSlot = store.resolvedTilePlaybackInternal.getSlot(slotIndex)?.takeIf { it.isMultiViewMode }
         if (state == null && tileSlot == null) return
@@ -986,6 +987,7 @@ internal class SinglePlaybackRecoveryDelegate(
     }
 
     fun handleSlotPlayerError(slotIndex: Int, event: SlotErrorEvent) {
+        if (slotIndex == 0) playback.cancelSustainedPlay()
         if (event.isEngineLibraryUnavailable) store.setPlayerEngineUnavailable(true)
         val state = store.playbackEngine.slots.value[slotIndex]
         val tileSlot = store.resolvedTilePlaybackInternal.getSlot(slotIndex)?.takeIf { it.isMultiViewMode }
