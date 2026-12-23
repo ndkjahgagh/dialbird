@@ -1095,7 +1095,7 @@
     <string name="notif_bg_audio_channel_desc">बैकग्राउंड में लाइव टीवी सुनते समय प्लेबैक नियंत्रण।</string>
     <string name="notif_bg_audio_playing">लाइव ऑडियो चल रहा है</string>
     <string name="notif_recording_channel_name">लाइव रिकॉर्डिंग</string>
-    <string name="notif_recording_title">%1$s रिकॉर्ड हो रहा है</string>
+    <string name="notif_recording_title">%1$s रिकॉर्ड कर रहा है</string>
     <string name="notif_recording_body">प्रगति देखने या रोकने के लिए रिकॉर्डिंग खोलें।</string>
     <string name="notif_interrupted_recordings_channel">बाधित रिकॉर्डिंग</string>
     <string name="notif_recording_interrupted_title">रीस्टार्ट के कारण रिकॉर्डिंग बाधित हुई</string>

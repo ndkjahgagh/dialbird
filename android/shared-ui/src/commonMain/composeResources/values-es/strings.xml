@@ -1118,7 +1118,7 @@
     <string name="notif_bg_audio_channel_desc">Controles de reproducción al escuchar TV en vivo en segundo plano.</string>
     <string name="notif_bg_audio_playing">Reproduciendo audio en vivo</string>
     <string name="notif_recording_channel_name">Grabaciones en vivo</string>
-    <string name="notif_recording_title">%1$s se está grabando</string>
+    <string name="notif_recording_title">%1$s está grabando</string>
     <string name="notif_recording_body">Abre Grabaciones para ver el progreso o detenerla.</string>
     <string name="notif_interrupted_recordings_channel">Grabaciones interrumpidas</string>
     <string name="notif_recording_interrupted_title">Grabación interrumpida por reinicio</string>

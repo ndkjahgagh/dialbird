@@ -1187,7 +1187,7 @@
     <string name="notif_bg_audio_channel_desc">عناصر تحكم التشغيل عند الاستماع إلى التلفزيون المباشر في الخلفية.</string>
     <string name="notif_bg_audio_playing">جارٍ تشغيل الصوت المباشر</string>
     <string name="notif_recording_channel_name">التسجيلات المباشرة</string>
-    <string name="notif_recording_title">جارٍ تسجيل %1$s</string>
+    <string name="notif_recording_title">%1$s يسجّل الآن</string>
     <string name="notif_recording_body">افتح التسجيلات لعرض التقدّم أو الإيقاف.</string>
     <string name="notif_interrupted_recordings_channel">التسجيلات المنقطعة</string>
     <string name="notif_recording_interrupted_title">انقطع التسجيل بسبب إعادة التشغيل</string>

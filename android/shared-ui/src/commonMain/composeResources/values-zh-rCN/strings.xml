@@ -1072,7 +1072,7 @@
     <string name="notif_bg_audio_channel_desc">在后台收听直播电视时的播放控制。</string>
     <string name="notif_bg_audio_playing">正在播放直播音频</string>
     <string name="notif_recording_channel_name">直播录制</string>
-    <string name="notif_recording_title">正在录制 %1$s</string>
+    <string name="notif_recording_title">%1$s 正在录制</string>
     <string name="notif_recording_body">打开“录制”以查看进度或停止录制。</string>
     <string name="notif_interrupted_recordings_channel">已中断的录制</string>
     <string name="notif_recording_interrupted_title">录制因重启而中断</string>

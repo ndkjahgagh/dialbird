@@ -27,6 +27,7 @@ The local database moves to Room schema `v18`. Existing watch progress is kept, 
 
 - Guide filler such as "No game right now" or "Next game: …" is no longer recorded by team and keyword rules, listed under Events or announced by follow alerts.
 - A college team's rule no longer records local news and talk shows that only name its state, such as "Good Morning Arkansas".
+- The recording notification no longer says "Dialbird is being recorded" in Spanish, French, Arabic, Hindi and Chinese.
 - Public streams and subtitles played with the mpv engine on Android go through Dialbird's guarded connection, so a redirect or DNS change cannot send a request to a device on your home network. Sources on your own network still play directly.
 - While parental controls are locked, Continue Watching and Android TV Watch Next hide catch-up programmes above the maximum rating. They return at the same position after unlocking.
 - Channels you add to Android TV Watch Next yourself stay there.

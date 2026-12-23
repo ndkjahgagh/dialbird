@@ -1118,7 +1118,7 @@
     <string name="notif_bg_audio_channel_desc">Commandes de lecture lors de l'écoute de la TV en direct en arrière-plan.</string>
     <string name="notif_bg_audio_playing">Lecture audio en direct</string>
     <string name="notif_recording_channel_name">Enregistrements en direct</string>
-    <string name="notif_recording_title">Enregistrement de %1$s en cours</string>
+    <string name="notif_recording_title">%1$s enregistre</string>
     <string name="notif_recording_body">Ouvrez Enregistrements pour voir la progression ou arrêter.</string>
     <string name="notif_interrupted_recordings_channel">Enregistrements interrompus</string>
     <string name="notif_recording_interrupted_title">Enregistrement interrompu par un redémarrage</string>
