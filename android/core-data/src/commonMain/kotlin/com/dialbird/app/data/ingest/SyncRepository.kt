@@ -810,6 +810,7 @@ class SyncRepository(
                         )
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
+                        StalkerPortal.invalidateSharedSession(src.id)
                         EpgSyncOutcome(
                             keptCount = db.epgProgramDao().countForSource(src.id),
                             etag = src.epgEtag,

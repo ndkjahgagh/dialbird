@@ -82,13 +82,13 @@ class GuideRefreshProgressTest {
             .build(),
     )
 
+    private val secrets = InMemorySecretStore()
+
     private fun withRepo(guides: String, block: suspend (DialbirdDatabase, SyncRepository) -> Unit) = runBlocking {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
         try {
             db.playlistSourceDao().upsert(source)
-            val secrets = InMemorySecretStore().apply {
-                setSecrets(source.id, SourceSecrets(playlistUrl = "https://provider.example.com/list.m3u"))
-            }
+            secrets.setSecrets(source.id, SourceSecrets(playlistUrl = "https://provider.example.com/list.m3u"))
             block(db, SyncRepository(db = db, secretProvider = secrets, httpClient = client(guides)))
         } finally {
             db.close()
@@ -239,6 +239,25 @@ class GuideRefreshProgressTest {
             feeds["/b.xml"] = b
             assertEquals(listOf("/a.xml 304", "/b.xml 200"), refresh())
             assertEquals(listOf("A now", "A one", "B two", "A late"), db.titles())
+        }
+
+    @Test
+    fun feedsAreReadAgainAfterASingleGuideReplacedThem() =
+        withRepo("https://guide.example.com/a.xml,https://guide.example.com/b.xml") { db, repo ->
+            feeds["/a.xml"] = Feed(guide(programme("A one", now, now + 3_600)), etag = "\"a1\"")
+            feeds["/b.xml"] = Feed(guide(programme("B two", now + 3_600, now + 7_200)), etag = "\"b1\"")
+            feeds["/own.xml"] = Feed(guide(programme("Own", now, now + 3_600)), etag = "\"c1\"")
+            suspend fun useGuide(url: String) = secrets.setSecrets(source.id, secrets.getSecrets(source.id).copy(epgUrl = url))
+            repo.syncAllEnabledSources()
+            assertEquals(listOf("A one", "B two"), db.titles())
+
+            useGuide("https://guide.example.com/own.xml")
+            repo.syncEpgOnlyEnabledSources()
+            assertEquals(listOf("Own"), db.titles())
+
+            useGuide("")
+            repo.syncEpgOnlyEnabledSources()
+            assertEquals(listOf("A one", "B two"), db.titles())
         }
 
     @Test

@@ -51,6 +51,8 @@ class StalkerChannelImportTest {
     private var xmltv = ""
     private var handshakes = 0
     private var token = ""
+    private var refusal = "Authorization failed."
+    private var guideDown = false
 
     private val client = IptvHttpClient(
         OkHttpClient.Builder()
@@ -64,7 +66,11 @@ class StalkerChannelImportTest {
                     val action = req.url.queryParameter("action")
                     if (action != "handshake" && req.header("Authorization") != "Bearer $token") {
                         return@addInterceptor Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200)
-                            .message("OK").body("Authorization failed.".toResponseBody("text/plain".toMediaType())).build()
+                            .message("OK").body(refusal.toResponseBody("text/plain".toMediaType())).build()
+                    }
+                    if (guideDown && action == "get_epg_info") {
+                        return@addInterceptor Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200)
+                            .message("OK").body("".toResponseBody("text/plain".toMediaType())).build()
                     }
                     val js = when (action) {
                         "handshake" -> {
@@ -184,6 +190,34 @@ class StalkerChannelImportTest {
             token = "replaced elsewhere"
             assertNull(repo.syncSingleSource(portal.id))
             assertEquals(2, handshakes)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun aGuideRefreshThatFailsMakesTheNextOneSignInAgain() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            db.playlistSourceDao().upsert(portal)
+            val store = InMemorySecretStore().apply { setSecrets(portal.id, secrets) }
+            val repo = SyncRepository(db = db, secretProvider = store, httpClient = client)
+            guideTitle = "Portal show"
+            assertNull(repo.syncSingleSource(portal.id))
+            assertEquals(1, handshakes)
+
+            // This portal answers an expired session with an empty page.
+            refusal = ""
+            token = "replaced elsewhere"
+            assertEquals(1, repo.syncEpgOnlyEnabledSources().failedSources)
+            assertEquals(1, repo.syncEpgOnlyEnabledSources().syncedSources)
+            assertEquals(2, handshakes)
+
+            guideDown = true
+            assertEquals(1, repo.syncEpgOnlyEnabledSources().failedSources)
+            guideDown = false
+            assertEquals(1, repo.syncEpgOnlyEnabledSources().syncedSources)
+            assertEquals(3, handshakes)
         } finally {
             db.close()
         }

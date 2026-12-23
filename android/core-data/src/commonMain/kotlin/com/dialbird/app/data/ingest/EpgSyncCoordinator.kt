@@ -230,6 +230,7 @@ internal object EpgSyncCoordinator {
                 runCatching { db.epgProgramDao().deleteBySource(stagingId) }
             }
             if (e is CancellationException) throw e
+            StalkerPortal.invalidateSharedSession(source.id)
             EpgSyncOutcome(
                 keptCount = db.epgProgramDao().countForSource(source.id),
                 etag = source.epgEtag,
@@ -516,6 +517,8 @@ internal object EpgSyncCoordinator {
                     if (exc is CancellationException) throw exc
                     feedErrors.add(providerError(exc, secrets))
                 }
+                // This commit removed the rows of any other feed.
+                if (totalKept > 0 && readFeedValidators().isNotEmpty()) saveFeedValidators("")
             } else {
                 try {
                     db.epgProgramDao().deleteStagingBySource(stagingId)
