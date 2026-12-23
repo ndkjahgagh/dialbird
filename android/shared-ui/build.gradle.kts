@@ -92,5 +92,7 @@ compose.resources {
 }
 
 composeCompiler {
+    includeSourceInformation = false
+    includeTraceMarkers = false
     stabilityConfigurationFiles.add(rootProject.layout.projectDirectory.file("app/compose_stability.conf"))
 }
