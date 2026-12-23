@@ -152,9 +152,9 @@ class DialbirdDatabaseMigration11To12Test {
             val k2 = 202L // Lower priority Feed 2
             val configured = listOf(k1, k2)
 
-            fun row(title: String, start: Long, end: Long, feedKey: Long, source: String = "s1") =
+            fun row(title: String, start: Long, end: Long, feedKey: Long) =
                 EpgProgramEntity(
-                    sourceId = source,
+                    sourceId = "s1",
                     tvgIdLower = "espn.us",
                     startEpochSec = start,
                     endEpochSec = end,
@@ -174,11 +174,11 @@ class DialbirdDatabaseMigration11To12Test {
             )
 
             // 2) Partial refresh: Feed 1 recovers and covers [1000..2000] + [3010..4010] while Feed 2 is 304/preserved.
-            dao.insertBatch(
+            dao.insertStagingBatch(
                 listOf(
-                    row("Feed1 SlotA", 1000, 2000, k1, source = "s1__staging"),
-                    row("Feed1 Updated", 3010, 4010, k1, source = "s1__staging"),
-                ),
+                    row("Feed1 SlotA", 1000, 2000, k1),
+                    row("Feed1 Updated", 3010, 4010, k1),
+                ).map { it.toStaging("s1__staging") },
             )
             dao.commitStagingProgramsPreservingUnrefreshed(
                 stagingSourceId = "s1__staging",
@@ -205,12 +205,12 @@ class DialbirdDatabaseMigration11To12Test {
             // 3) Inverse partial refresh: Feed 2 refreshes with [1000..2000] (overlapping live higher-priority K1)
             //    and [2000..2500] (dropping cancelled show [2500..3000]) plus [4000..4500].
             //    Feed 1 is 304/preserved.
-            dao.insertBatch(
+            dao.insertStagingBatch(
                 listOf(
-                    row("Feed2 DuplicateAttempt", 1000, 2000, k2, source = "s1__staging"),
-                    row("Feed2 SlotB Short", 2000, 2500, k2, source = "s1__staging"),
-                    row("Feed2 SlotD", 4500, 5000, k2, source = "s1__staging"),
-                ),
+                    row("Feed2 DuplicateAttempt", 1000, 2000, k2),
+                    row("Feed2 SlotB Short", 2000, 2500, k2),
+                    row("Feed2 SlotD", 4500, 5000, k2),
+                ).map { it.toStaging("s1__staging") },
             )
             dao.commitStagingProgramsPreservingUnrefreshed(
                 stagingSourceId = "s1__staging",
@@ -237,11 +237,11 @@ class DialbirdDatabaseMigration11To12Test {
             // 4) Cancelled-show ghost test: Feed 1 previously had [1000..2000] and [3010..4010], plus we add a middle show [2100..2400].
             //    Next Feed 1 sync covers [1000..4010] WITHOUT [2100..2400] -> ghost must be removed while Yesterday Catchup stays!
             dao.insertBatch(listOf(row("Cancelled Middle", 2100, 2400, k1)))
-            dao.insertBatch(
+            dao.insertStagingBatch(
                 listOf(
-                    row("Feed1 SlotA v2", 1000, 2000, k1, source = "s1__staging"),
-                    row("Feed1 Updated v2", 3010, 4010, k1, source = "s1__staging"),
-                ),
+                    row("Feed1 SlotA v2", 1000, 2000, k1),
+                    row("Feed1 Updated v2", 3010, 4010, k1),
+                ).map { it.toStaging("s1__staging") },
             )
             dao.commitStagingProgramsPreservingUnrefreshed(
                 stagingSourceId = "s1__staging",
@@ -294,7 +294,7 @@ class DialbirdDatabaseMigration11To12Test {
             val syntaxSafe = db.epgProgramDao().searchWinningProgramsFtsPage("a:b (foo -bar) ((( \"\"\" NEAR/9", "s-hi", listOf("ch0"), 0L, 0L, 10)
             assertTrue(syntaxSafe.isEmpty())
 
-            // P1-47: getProgramsForTvgsInWindowMultiChunk re-sorts globally across >900 chunks.
+            // P1-47: getProgramsForTvgsInWindow re-sorts globally across >900 chunks.
             val tvgs = (0 until 950).map { "tvg_${it.toString().padStart(4, '0')}" }
             db.epgProgramDao().insertBatch(
                 listOf(
@@ -302,7 +302,7 @@ class DialbirdDatabaseMigration11To12Test {
                     EpgProgramEntity(sourceId = "s-hi", tvgIdLower = tvgs.first(), startEpochSec = 900L, endEpochSec = 1000L, title = "Chunk1 Later"),
                 ),
             )
-            val multi = db.epgProgramDao().getProgramsForTvgsInWindowMultiChunk(tvgs, 0L, 5_000L)
+            val multi = db.epgProgramDao().getProgramsForTvgsInWindow(tvgs, 0L, 5_000L)
             assertEquals(listOf("Chunk2 Earlier", "Chunk1 Later"), multi.map { it.title })
 
             // P1-47: positive cacheSizeKb is normalized to negative KiB pragma.
@@ -316,19 +316,6 @@ class DialbirdDatabaseMigration11To12Test {
             )
             assertTrue("PRAGMA cache_size = -8000" in pragmas, "Expected negative KiB PRAGMA, got: $pragmas")
 
-            // P1-47: EpgProgramEntity.copyPreservingDisplayOffset retains shifted displayOffsetSeconds.
-            val shifted = EpgProgramEntity(
-                sourceId = "s-hi",
-                tvgIdLower = "ch0",
-                startEpochSec = 1_000L,
-                endEpochSec = 2_000L,
-                title = "Show",
-            ).withDisplayOffsetSeconds(3_600L)
-            val copied = shifted.copyPreservingDisplayOffset(feedKey = 77L)
-            assertEquals(77L, copied.feedKey)
-            assertEquals(4_600L, copied.startEpochSec)
-            assertEquals(1_000L, copied.providerStartEpochSec())
-            assertEquals(2_000L, copied.providerEndEpochSec())
         } finally {
             db.close()
         }

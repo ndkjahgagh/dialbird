@@ -6,6 +6,7 @@ import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.runWithDeferredFtsRebuild
 import com.dialbird.app.data.db.storedProgramsInWindow
+import com.dialbird.app.data.db.toStaging
 import com.dialbird.app.data.ingest.GuideFeedKeys
 import com.dialbird.app.data.ingest.XmltvStreamParser
 import kotlinx.coroutines.CancellationException
@@ -35,21 +36,21 @@ class GuideFeedCorrectionTest {
         try {
             db.playlistSourceDao().upsert(PlaylistSourceEntity("s", "Source", "M3U_PLAYLIST", "CURATED_PASSTHROUGH"))
             val dao = db.epgProgramDao()
-            fun row(title: String, start: Long, end: Long, key: Long = 1L, source: String = "s") =
-                EpgProgramEntity(sourceId = source, tvgIdLower = "shared", startEpochSec = start,
+            fun row(title: String, start: Long, end: Long, key: Long = 1L) =
+                EpgProgramEntity(sourceId = "s", tvgIdLower = "shared", startEpochSec = start,
                     endEpochSec = end, title = title, feedKey = key)
             suspend fun titles() = db.storedProgramsInWindow(0, 5000).map { it.title }
             dao.insertBatch(listOf(row("Old", 10, 1000), row("Gap", 1000, 1500),
                 row("Other feed", 1500, 1800, 2L), row("Later", 1800, 2300)))
             suspend fun publish() = dao.commitStagingProgramsPreservingUnrefreshed(
                 "stage", "s", 0, 5000, listOf(2L, 1L),
-                partialRefresh = true,
+                partialRefresh = true, refreshedBodyKeys = listOf(1L),
             )
-            dao.insertBatch(listOf(row("Corrected", 10, 1000, source = "stage")))
+            suspend fun stage(row: EpgProgramEntity) = dao.insertStagingBatch(listOf(row.toStaging("stage")))
+            stage(row("Corrected", 10, 1000))
             db.runWithDeferredFtsRebuild(deferEpgFts = true) { publish() }
             assertEquals(listOf("Corrected", "Gap", "Other feed", "Later"), titles())
-            dao.insertBatch(listOf(row("Corrected", 310, 1000, source = "stage"),
-                row("Later new", 1800, 2200, source = "stage")))
+            stage(row("Corrected", 310, 1000))
             assertFailsWith<CancellationException> {
                 db.runWithDeferredFtsRebuild(deferEpgFts = true) {
                     publish()
@@ -58,6 +59,8 @@ class GuideFeedCorrectionTest {
             }
             assertEquals(10L, db.storedProgramsInWindow(0, 5000).first().startEpochSec)
             assertEquals(4, db.runWithDeferredFtsRebuild(deferEpgFts = true) { publish() })
+            stage(row("Later new", 1800, 2200))
+            assertEquals(4, db.runWithDeferredFtsRebuild(deferEpgFts = true) { publish() })
             assertEquals(listOf("Corrected", "Gap", "Other feed", "Later new"), titles())
             assertEquals(310L, dao.searchProgramsForAutoDvrFtsRaw("Corrected", 0, 5000).single().startEpochSec)
             assertEquals(1, dao.searchWinningProgramsFtsPage("Corrected", "s", listOf("shared"), 0, 0, 10).size)
@@ -65,21 +68,23 @@ class GuideFeedCorrectionTest {
         } finally { db.close() }
     }
 
-    @Test fun legacyOverlapRequiresFullRefreshUnlessItIsAnExactMatch() = runBlocking {
+    @Test fun partialRefreshKeepsLegacyRowsTheNewFeedDoesNotCover() = runBlocking {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
         try {
             db.playlistSourceDao().upsert(PlaylistSourceEntity("s", "Source", "M3U_PLAYLIST", "CURATED_PASSTHROUGH"))
             val dao = db.epgProgramDao()
             val old = EpgProgramEntity(sourceId = "s", tvgIdLower = "shared", startEpochSec = 100,
                 endEpochSec = 200, title = "Legacy")
-            val staged = old.copy(sourceId = "stage", feedKey = 1, title = "Corrected", startEpochSec = 110)
-            dao.insertBatch(listOf(old, old.copy(title = "Corrected", startEpochSec = 110), staged))
+            val staged = old.copy(feedKey = 1, title = "Corrected", startEpochSec = 110).toStaging("stage")
+            dao.insertBatch(listOf(old, old.copy(title = "Corrected", startEpochSec = 110),
+                old.copy(startEpochSec = 20, endEpochSec = 110)))
+            dao.insertStagingBatch(listOf(staged))
             suspend fun publish(partial: Boolean) = dao.commitStagingProgramsPreservingUnrefreshed(
-                "stage", "s", 0, 5000, listOf(1L, 2L), partialRefresh = partial,
+                "stage", "s", 0, 5000, listOf(1L, 2L), partialRefresh = partial, refreshedBodyKeys = listOf(1L),
             )
             assertEquals(2, publish(true))
             assertEquals(listOf(0L, 1L), db.storedProgramsInWindow(0, 5000).map { it.feedKey })
-            dao.insertBatch(listOf(staged))
+            dao.insertStagingBatch(listOf(staged))
             assertEquals(1, publish(false))
             assertEquals("Corrected", db.storedProgramsInWindow(0, 5000).single().title)
         } finally { db.close() }

@@ -126,15 +126,14 @@ class DialbirdDatabaseMigration16To17Test {
     @Test
     fun queriesThatNameAnIndexStillRunAfterMigration() = withMigratedDatabase { db ->
         val dao = db.epgProgramDao()
-        fun staged(title: String, start: Long, end: Long, feedKey: Long, source: String = "stage") =
-            EpgProgramEntity(sourceId = source, tvgIdLower = "four.us", startEpochSec = start, endEpochSec = end, title = title, feedKey = feedKey)
+        fun staged(title: String, start: Long, end: Long, feedKey: Long) =
+            EpgProgramEntity(sourceId = "src1", tvgIdLower = "four.us", startEpochSec = start, endEpochSec = end, title = title, feedKey = feedKey)
         suspend fun publish(refreshed: List<Long>) = dao.commitStagingProgramsPreservingUnrefreshed(
             stagingSourceId = "stage", liveSourceId = "src1", winStart = 0L, winEnd = 10_000L,
             configuredKeys = listOf(101L, 202L), partialRefresh = true, refreshedBodyKeys = refreshed,
         )
         suspend fun titles() = db.storedProgramsInWindow(0L, 10_000L).map { it.title }
 
-        // The dedicated staging table, first with known feeds and then without them.
         dao.insertStagingBatch(listOf(staged("First feed", 1_000L, 2_000L, 101L).toStaging("stage", 101L)))
         dao.insertStagingBatch(
             listOf(
@@ -147,14 +146,10 @@ class DialbirdDatabaseMigration16To17Test {
         assertEquals(2, publish(listOf(101L, 202L)))
         assertEquals(listOf("First feed", "Gap"), titles())
         dao.insertStagingBatch(listOf(staged("First feed again", 1_000L, 2_000L, 101L).toStaging("stage", 101L)))
-        assertEquals(2, publish(emptyList()))
+        assertEquals(2, publish(listOf(101L)))
         assertEquals(listOf("First feed again", "Gap"), titles())
-
-        // Rows staged directly in the guide table.
-        dao.insertBatch(listOf(staged("Second feed", 2_000L, 3_000L, 202L)))
+        dao.insertStagingBatch(listOf(staged("Second feed again", 2_000L, 3_000L, 202L).toStaging("stage", 202L)))
         assertEquals(2, publish(listOf(202L)))
-        dao.insertBatch(listOf(staged("Second feed again", 2_000L, 3_000L, 202L)))
-        assertEquals(2, publish(emptyList()))
         assertEquals(listOf("First feed again", "Second feed again"), titles())
 
         val hits = ArrayList<String>()
