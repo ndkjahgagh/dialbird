@@ -132,6 +132,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         batchSize: Int = 500,
         fallbackCharsetName: String? = null,
         fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
+        sourceLocalIds: Map<String, String> = emptyMap(),
         deferCatchupPublication: Boolean = false,
         canonicalSourceId: String? = null,
         lanOrigin: LanArtworkOriginPolicy.Pin? = null,
@@ -153,6 +154,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
             fallbackTargets = fallbackTargets,
             explicitCanonicalSourceId = canonicalSourceId,
             lanOrigin = lanOrigin,
+            sourceLocalIds = sourceLocalIds,
         )
         state.deferCatchupPublication = deferCatchupPublication
         return state.parseAllAsync { emitBatch -> onBatch(emitBatch) }
@@ -171,6 +173,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         fallbackTargets: List<XmltvFallbackTarget>,
         explicitCanonicalSourceId: String? = null,
         private val lanOrigin: LanArtworkOriginPolicy.Pin? = null,
+        sourceLocalIds: Map<String, String> = emptyMap(),
     ) {
         private val pendingBatches = ArrayDeque<List<EpgProgramEntity>>()
         private val batch = ArrayList<EpgProgramEntity>(batchSize)
@@ -183,7 +186,9 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         private var unmatchedChannel = 0
         private val offsetSec = epgOffsetMinutes.toLong() * 60L
 
-        private val aliasIndex = XmltvChannelAliasIndex(activeTvgIdsLower, displayNameToTvgIdLower, fallbackTargets)
+        private val aliasIndex = XmltvChannelAliasIndex(
+            activeTvgIdsLower, displayNameToTvgIdLower, fallbackTargets, sourceLocalIds,
+        )
         private val pendingProgrammes = PendingProgrammeBuffer()
 
         private var inChannelTag = false
@@ -798,6 +803,7 @@ class XmltvChannelAliasIndex(
     private val activeTvgIdsLower: Set<String>,
     private val displayNameToTvgIdLower: Map<String, String>,
     fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
+    private val sourceLocalIds: Map<String, String> = emptyMap(),
 ) {
     private data class FallbackBinding(
         val targetTvgIdLower: String,
@@ -913,6 +919,10 @@ class XmltvChannelAliasIndex(
         }
         if (isFinalized && newlyDeclared) {
             revokeTarget(idLower)
+        }
+        sourceLocalIds[idLower]?.let { target ->
+            // The feed names this channel by its number, so a display-name guess must not add another.
+            if (declaredChannelIds.add(target) && isFinalized) revokeTarget(target)
         }
         if (targetsByFallbackKey.isNotEmpty() && newlyDeclared) {
             val idNorm = SmartChannelMapper.normalizeEpgIdentity(idLower)
@@ -1061,7 +1071,11 @@ class XmltvChannelAliasIndex(
     }
 
     /** Alias targets granted for a declared XMLTV id (or the id itself when it is a playlist tvg-id). */
-    fun aliasTargets(xmltvIdLower: String): List<String>? = aliasMap[xmltvIdLower]?.takeIf { it.isNotEmpty() }
+    fun aliasTargets(xmltvIdLower: String): List<String>? {
+        val granted = aliasMap[xmltvIdLower]?.takeIf { it.isNotEmpty() }
+        val local = sourceLocalIds[xmltvIdLower] ?: return granted
+        return if (granted == null) listOf(local) else if (local in granted) granted else granted + local
+    }
 
     private fun recordNegativeProgramme(chAttrLower: String): List<String>? {
         if (negativeProgrammeCache.size < MAX_NEGATIVE_CACHE_ENTRIES) {

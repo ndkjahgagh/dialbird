@@ -270,6 +270,17 @@ data class PlexTranscodeDecision(
     val transcodeDecisionText: String = "",
 )
 
+/** The account a playback session was opened with. Its progress belongs there even if the active Home user changes. */
+@Serializable
+data class PlexSessionOwner(
+    val profileId: String,
+    /** Blank when the account has no tracked Home users. */
+    val homeUserUuid: String,
+    val serverMachineId: String,
+) {
+    override fun toString(): String = "PlexSessionOwner([redacted])"
+}
+
 @Serializable
 data class PlexPlaybackPlan(
     val ratingKey: String,
@@ -301,6 +312,7 @@ data class PlexPlaybackPlan(
     val clientIdentifier: String = "",
     val trackScope: String? = null,
     val automaticSubtitles: Boolean = false,
+    val owner: PlexSessionOwner? = null,
 ) {
     /** Plex uses 0 for explicit Off. null keeps automatic track selection. */
     val clientSubtitlesDisabled: Boolean get() = selectedSubtitleStreamId == 0L || subtitlesBurnedIn

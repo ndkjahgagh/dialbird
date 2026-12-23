@@ -132,9 +132,13 @@ class LiveCapture(
     private var hasOutageStart = false
     private var outageStartedAtMs = 0L
     private var outageBytesMark = -1L
+    /** Bytes captured when the feed last ended well before [endMs]; `-1` while that has not happened. */
+    private var earlyEndBytesMark = -1L
+    private var earlyEndReopens = 0
 
     private enum class HlsCaptureOutcome {
         ENDED,
+        ENDED_EARLY,
         FAILED_OVER,
         FAILOVER_EXHAUSTED,
         ROTATE_PLAYLIST,
@@ -160,6 +164,13 @@ class LiveCapture(
         var lastMap: String? = null
         var lastCapturedKey: SegmentKey? = null
         var nextSequence: Long? = null
+        /** Segment that keeps failing, how often it did, and how far capture has looked past it. */
+        var failingSequence: Long? = null
+        var failingAttempts = 0
+        var probedUpToSequence = 0L
+        /** Window end of the last playlist that ended before [nextSequence], and how often it advanced since. */
+        var rollbackEnd: Long? = null
+        var rollbackAdvances = 0
         val mapFiles = mutableMapOf<Triple<String, Long, Long>, String>()
         val lines = StringBuilder()
         /** Number of segments present in the last playlist written to disk. */
@@ -167,9 +178,24 @@ class LiveCapture(
         var lastWriteElapsedMs = 0L
         /** A discontinuity / map change was appended but not yet written. */
         var structuralChangePending = false
+
+        fun clearSegmentFailure() {
+            failingSequence = null
+            failingAttempts = 0
+        }
+
+        fun clearRollback() {
+            rollbackEnd = null
+            rollbackAdvances = 0
+        }
     }
     private val persistedTrackStates = mutableMapOf<String, PersistedTrackState>()
     private val pendingRotationResumes = mutableMapOf<String, RotationResume>()
+
+    /** A segment that cannot be downloaded, held while later segments of the same playlist are tried. */
+    private class LookPast(val sequence: Long, val gapBefore: Boolean, val failure: IOException) {
+        var probesLeft = MAX_LOOK_PAST_PROBES
+    }
 
     private class GuardedSinkOutputStream(private val delegate: OutputStream) : OutputStream() {
         override fun write(b: Int) {
@@ -309,6 +335,8 @@ class LiveCapture(
             persistedTrackStates.values.forEach {
                 it.lastCapturedKey = null
                 it.nextSequence = null
+                it.clearSegmentFailure()
+                it.clearRollback()
             }
             rotatedOnFailover = true
             scte35Scanner.onDiscontinuity(elapsedRealtimeClock())
@@ -459,6 +487,18 @@ class LiveCapture(
                                 }
                                 break
                             }
+                            HlsCaptureOutcome.ENDED_EARLY -> {
+                                // Either media is lost while the packager restarts or the rest never airs.
+                                missedSegments = true
+                                flushPendingPlaylists()
+                                if (totalBytesWritten != earlyEndBytesMark) {
+                                    earlyEndBytesMark = totalBytesWritten
+                                    earlyEndReopens = 0
+                                }
+                                if (!reopenAfterEarlyEnd()) break
+                                failures = 0
+                                continue
+                            }
                             HlsCaptureOutcome.ENDED -> break
                         }
                     }
@@ -476,6 +516,13 @@ class LiveCapture(
                                 failure.detailCode != RecordingDetailCodes.PROTECTED_STREAM))
                     if (!canFailover) throw failure
                     lastFailureWasLocalOutage = isLocalNetworkOutage(failure)
+                    if (!lastFailureWasLocalOutage && awaitingRestartAfterEarlyEnd()) {
+                        // A finished channel often stops answering; do not hold a connection until endMs for it.
+                        if (!reopenAfterEarlyEnd()) break
+                        failures = 0
+                        localOutageGraceStartMs = -1L
+                        continue
+                    }
                     if (!transient(failure)) {
                         if (trySwitchToBackupFeed()) {
                             failures = 0
@@ -536,6 +583,22 @@ class LiveCapture(
             closeSafOutput()
         }
         return if (missedSegments) msg(CaptureMessageKey.PART_UNAVAILABLE, "Part of the live stream was unavailable.") else ""
+    }
+
+    /** True from an early end of the feed until any feed delivers new media. */
+    private fun awaitingRestartAfterEarlyEnd(): Boolean =
+        earlyEndBytesMark > 0L && totalBytesWritten == earlyEndBytesMark
+
+    /** Moves to a backup feed, or waits before reopening the same one. False once the attempts are used up. */
+    private fun reopenAfterEarlyEnd(): Boolean {
+        if (trySwitchToBackupFeed()) {
+            earlyEndReopens = 0
+            return true
+        }
+        val delayMs = EARLY_END_REOPEN_DELAYS_MS.getOrNull(earlyEndReopens) ?: return false
+        earlyEndReopens++
+        sleepWhileRunning(delayMs, 100L)
+        return true
     }
 
     private fun ensureInternalDir() {
@@ -619,6 +682,31 @@ class LiveCapture(
         return running() && now - outageStartedAtMs < reconnectOutageBudgetMs
     }
 
+    private fun indexOfSegment(playlist: HlsMediaPlaylist, key: SegmentKey?): Int {
+        val base = playlist.baseUri.toHttpUrlOrNull()
+        if (key == null || base == null) return -1
+        return playlist.segments.indexOfFirst { seg ->
+            val resolved = base.resolve(seg.url)?.toString() ?: return@indexOfFirst false
+            SegmentKey(resolved, seg.byteRangeOffset, seg.byteRangeLength) == key
+        }
+    }
+
+    /**
+     * A live window that ends slightly before [next] comes from a CDN edge that lags behind the one read
+     * earlier. A larger step back, or one that lasts while the window advances, is a restarted sequence.
+     */
+    private fun isLaggingWindow(playlist: HlsMediaPlaylist, next: Long, advances: Int): Boolean {
+        if (playlist.hasEndTag || playlist.segments.isEmpty()) return false
+        val shortfall = next - (playlist.mediaSequence + playlist.segments.size)
+        return shortfall > 0L && shortfall <= maxOf(playlist.segments.size, MIN_LAG_TOLERANCE_SEGMENTS) &&
+            advances < ROLLBACK_CONFIRM_ADVANCES
+    }
+
+    /** An already ended playlist that repeats captured media must not be recorded a second time. */
+    private fun isRepeatOfEndedMedia(playlist: HlsMediaPlaylist, checkpoint: Long?): Boolean =
+        playlist.hasEndTag && awaitingRestartAfterEarlyEnd() &&
+            (checkpoint == null || playlist.mediaSequence + playlist.segments.size < checkpoint)
+
     internal fun resolveInitialTrackNext(
         playlist: HlsMediaPlaylist,
         resume: RotationResume?,
@@ -672,9 +760,7 @@ class LiveCapture(
         private val resume = pendingRotationResumes.remove(id)
         // A refreshed manifest can change every signed URL. Resume by sequence when
         // the same feed still contains the checkpoint, including a partially read VOD.
-        var next = (resume?.nextSeq ?: state.nextSequence)
-            ?.takeIf { it >= playlist.mediaSequence && it - playlist.mediaSequence <= playlist.segments.size }
-            ?: resolveInitialTrackNext(playlist, resume, state.lastCapturedKey)
+        var next = initialNext(resume?.nextSeq ?: state.nextSequence)
         // If resuming/failing over into an already-populated track, insert an HLS discontinuity before the next segment.
         var gap = state.count > 0
         var lastProgressMs = elapsedRealtimeClock()
@@ -682,6 +768,20 @@ class LiveCapture(
         var stalled = false
         var targetRotationNeeded = false
         val count: Int get() = state.count
+        private var lookPast: LookPast? = null
+
+        private fun initialNext(checkpoint: Long?): Long {
+            if (checkpoint != null) {
+                val inWindow = checkpoint >= playlist.mediaSequence &&
+                    checkpoint - playlist.mediaSequence <= playlist.segments.size
+                if (inWindow || isLaggingWindow(playlist, checkpoint, state.rollbackAdvances)) return checkpoint
+            }
+            if (isRepeatOfEndedMedia(playlist, checkpoint)) {
+                val idx = indexOfSegment(playlist, state.lastCapturedKey)
+                return playlist.mediaSequence + if (idx >= 0) idx + 1 else playlist.segments.size
+            }
+            return resolveInitialTrackNext(playlist, resume, state.lastCapturedKey)
+        }
 
         fun checkpointForRotation() {
             pendingRotationResumes[id] = RotationResume(state.lastCapturedKey, next)
@@ -702,13 +802,24 @@ class LiveCapture(
                 ?: throw CaptureError(msg(CaptureMessageKey.INVALID_HLS_LOCATION, "Invalid HLS playlist location."), RecordingDetailCodes.STREAM_ERROR)
             // Only treat a strictly backward media-sequence rollback as a sequence reset;
             // `mediaSequence + segments.size == next` simply means no new segment has published yet.
-            if (!playlist.hasEndTag && playlist.segments.isNotEmpty() &&
-                playlist.mediaSequence + playlist.segments.size < next
-            ) {
-                missedSegments = true
-                gap = true
-                sequenceResetDetected = true
-                next = playlist.mediaSequence + (playlist.segments.size - 1).coerceAtLeast(0)
+            val windowEnd = playlist.mediaSequence + playlist.segments.size
+            if (windowEnd >= next) {
+                state.clearRollback()
+            } else if (!playlist.hasEndTag && playlist.segments.isNotEmpty()) {
+                val previousEnd = state.rollbackEnd
+                if (previousEnd != null && windowEnd > previousEnd) state.rollbackAdvances++
+                state.rollbackEnd = windowEnd
+                // Every segment of a lagging window is already captured, so the loop below skips all of them.
+                if (!isLaggingWindow(playlist, next, state.rollbackAdvances)) {
+                    missedSegments = true
+                    gap = true
+                    sequenceResetDetected = true
+                    val capturedIdx = indexOfSegment(playlist, state.lastCapturedKey)
+                    next = if (capturedIdx >= 0) playlist.mediaSequence + capturedIdx + 1 else windowEnd - 1
+                    state.nextSequence = next
+                    state.clearSegmentFailure()
+                    state.clearRollback()
+                }
             }
             if (next < playlist.mediaSequence) { missedSegments = true; gap = true; next = playlist.mediaSequence }
             val upstreamTargetSec = HlsPlaylistDurationPolicy.initialTargetDurationSec(playlist.targetDurationUs)
@@ -720,6 +831,63 @@ class LiveCapture(
             if (state.writtenCount == 0 && upstreamTargetSec > state.maxDuration) {
                 state.maxDuration = upstreamTargetSec
             }
+            try {
+                saveNewSegments(base)
+                val blocked = lookPast
+                if (blocked != null && !targetRotationNeeded) throw blocked.failure
+            } catch (e: IOException) {
+                // Nothing after the failing segment could be saved: retry from it on the next pass.
+                val blocked = lookPast
+                if (blocked != null) {
+                    next = blocked.sequence
+                    gap = blocked.gapBefore
+                }
+                throw e
+            } finally {
+                lookPast = null
+            }
+            if (targetRotationNeeded) return
+            // Time-based flush even when this poll brought no new segment, so a throttled tail never
+            // stays invisible to chase-play for longer than the staleness bound.
+            maybeWriteTrackPlaylist(id, state)
+            if (!playlist.hasEndTag && elapsedRealtimeClock() - lastProgressMs >
+                maxOf(45_000L, playlist.targetDurationUs / 1000 * 4)
+            ) {
+                missedSegments = true
+                stalled = true
+            }
+        }
+
+        /**
+         * Rethrows [failure] until segment [seq] has used up its retries and no backup feed is left. After
+         * that it returns, so that capture can look for a later segment that still downloads.
+         */
+        private fun onSegmentFailure(seq: Long, failure: IOException) {
+            if (!running() || !isSegmentUnavailable(failure)) throw failure
+            if (lookPast != null) {
+                state.probedUpToSequence = seq + 1
+                next = seq + 1
+                return
+            }
+            if (state.failingSequence != seq) {
+                state.failingSequence = seq
+                state.failingAttempts = 0
+                state.probedUpToSequence = seq + 1
+            }
+            state.failingAttempts++
+            if (state.failingAttempts <= SEGMENT_ATTEMPTS_BEFORE_SKIP || !feedCandidatesExhausted) throw failure
+            lookPast = LookPast(seq, gap, failure)
+            missedSegments = true
+            gap = true
+            next = seq + 1
+        }
+
+        private fun onSegmentSaved() {
+            lookPast = null
+            state.clearSegmentFailure()
+        }
+
+        private fun saveNewSegments(base: HttpUrl) {
             for ((index, segment) in playlist.segments.withIndex()) {
                 val seq = playlist.mediaSequence + index
                 if (seq < next || !running()) {
@@ -727,6 +895,14 @@ class LiveCapture(
                     continue
                 }
                 if (segment.hasGapTag) { missedSegments = true; gap = true; next = seq + 1; continue }
+                val blocked = lookPast
+                if (blocked != null) {
+                    if (seq < state.probedUpToSequence) {
+                        next = seq + 1
+                        continue
+                    }
+                    if (blocked.probesLeft-- <= 0) return
+                }
                 requireClear(segment.encryptionKey)
                 if (allowSafSingleTs && !safDisabled && outputStreamFactory != null) {
                     if (segment.initializationSegment == null) {
@@ -745,6 +921,7 @@ class LiveCapture(
                                 missedSegments = true
                                 gap = true
                                 next = seq + 1
+                                if (lookPast != null) state.probedUpToSequence = next
                                 continue
                             } catch (sinkErr: StorageSinkException) {
                                 if (!running()) throw sinkErr
@@ -752,8 +929,12 @@ class LiveCapture(
                                 safDisabled = true
                                 notifyFallback(msg(CaptureMessageKey.EXTERNAL_FALLBACK, "External storage was unavailable; saved to internal storage."))
                                 false
+                            } catch (segmentErr: IOException) {
+                                onSegmentFailure(seq, segmentErr)
+                                continue
                             }
                             if (wroteExternal) {
+                                onSegmentSaved()
                                 gap = false
                                 state.count++
                                 state.lastCapturedKey = SegmentKey(url.toString(), segment.byteRangeOffset, segment.byteRangeLength)
@@ -799,7 +980,13 @@ class LiveCapture(
                 if (gap && state.count > 0) {
                     scte35Scanner.onDiscontinuity(elapsedRealtimeClock())
                 }
-                saveSegment(url, segment.byteRangeOffset, segment.byteRangeLength, name)
+                try {
+                    saveSegment(url, segment.byteRangeOffset, segment.byteRangeLength, name)
+                } catch (segmentErr: IOException) {
+                    onSegmentFailure(seq, segmentErr)
+                    continue
+                }
+                onSegmentSaved()
                 val discontinuity = playlist.discontinuitySequence + segment.relativeDiscontinuitySequence
                 if (state.lastDiscontinuity != null && (gap || state.lastDiscontinuity != discontinuity)) {
                     state.lines.append("#EXT-X-DISCONTINUITY\n")
@@ -821,16 +1008,14 @@ class LiveCapture(
                 lastProgressMs = elapsedRealtimeClock()
                 maybeWriteTrackPlaylist(id, state)
             }
-            // Time-based flush even when this poll brought no new segment, so a throttled tail never
-            // stays invisible to chase-play for longer than the staleness bound.
-            maybeWriteTrackPlaylist(id, state)
-            if (!playlist.hasEndTag && elapsedRealtimeClock() - lastProgressMs >
-                maxOf(45_000L, playlist.targetDurationUs / 1000 * 4)
-            ) {
-                missedSegments = true
-                stalled = true
-            }
         }
+    }
+
+    /** The provider answered, but cannot deliver this segment: missing, empty, cut short or a server error. */
+    private fun isSegmentUnavailable(e: IOException): Boolean = when (e) {
+        is TemporaryResponse -> e.code == 404 || e.code == 410 || e.code >= 500
+        is java.io.EOFException, is java.net.ProtocolException -> true
+        else -> false
     }
 
     private fun capturePlaylists(entry: HlsPlaylist): HlsCaptureOutcome {
@@ -943,9 +1128,9 @@ class LiveCapture(
             }
             failures = 0
             if (tracks.all { it.playlist.hasEndTag }) {
-                // All published segments were consumed. Reopening a completed
-                // playlist cannot extend the recording window.
-                return HlsCaptureOutcome.ENDED
+                // All published segments were consumed. A packager that restarts mid-programme also writes an
+                // end tag, so only trust it close to the end of the recording window.
+                return if (endMs - wallClock() > EARLY_END_LEAD_MS) HlsCaptureOutcome.ENDED_EARLY else HlsCaptureOutcome.ENDED
             }
             val poll = (tracks.minOf { it.playlist.targetDurationUs } / 2000L).coerceIn(500L, 5000L)
             sleepWhileRunning(poll, 150L)
@@ -1499,6 +1684,13 @@ class LiveCapture(
 
     companion object {
         private const val LOCAL_OUTAGE_GRACE_MS = 45_000L
+        private const val SEGMENT_ATTEMPTS_BEFORE_SKIP = 3
+        /** Per pass, so that a provider-wide outage is not answered with a request for every listed segment. */
+        private const val MAX_LOOK_PAST_PROBES = 8
+        private const val MIN_LAG_TOLERANCE_SEGMENTS = 3
+        private const val ROLLBACK_CONFIRM_ADVANCES = 3
+        private const val EARLY_END_LEAD_MS = 120_000L
+        private val EARLY_END_REOPEN_DELAYS_MS = longArrayOf(5_000L, 15_000L, 30_000L)
         data class DvrFailoverTarget(
             val channel: ChannelEntity,
             val source: PlaylistSourceEntity?,

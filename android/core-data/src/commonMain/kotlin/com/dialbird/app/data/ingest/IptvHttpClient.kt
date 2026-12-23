@@ -46,6 +46,10 @@ object PrivateLanResolutionBlocked {
         generateSequence(cause) { it.cause }.any { it is IOException && it.message == MESSAGE }
 }
 
+/** A 301/302/303 would have replayed a [HttpRequestSpec.rejectMethodRewrite] request as a bodyless GET. */
+class HttpMethodRewriteException(val statusCode: Int) :
+    IOException("HTTP $statusCode redirect would change the request method")
+
 class NonImageArtworkResponseException(
     val mimeType: String,
 ) : IOException("Unexpected non-image artwork response ($mimeType)")
@@ -106,6 +110,8 @@ data class HttpRequestSpec(
     val registerWithSyncRequests: Boolean = true,
     val forceCloseConnection: Boolean = false,
     val cookieHeader: String? = null,
+    /** Fail with [HttpMethodRewriteException] instead of following a redirect that turns this request into a GET. */
+    val rejectMethodRewrite: Boolean = false,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -127,7 +133,8 @@ data class HttpRequestSpec(
             maxResponseBytes == other.maxResponseBytes &&
             registerWithSyncRequests == other.registerWithSyncRequests &&
             forceCloseConnection == other.forceCloseConnection &&
-            cookieHeader == other.cookieHeader
+            cookieHeader == other.cookieHeader &&
+            rejectMethodRewrite == other.rejectMethodRewrite
     }
 
     override fun hashCode(): Int {
@@ -149,6 +156,7 @@ data class HttpRequestSpec(
         result = 31 * result + registerWithSyncRequests.hashCode()
         result = 31 * result + forceCloseConnection.hashCode()
         result = 31 * result + (cookieHeader?.hashCode() ?: 0)
+        result = 31 * result + rejectMethodRewrite.hashCode()
         return result
     }
 }
@@ -798,6 +806,9 @@ expect class IptvHttpClient() {
         fun setPlexArtworkAuth(originUrl: String?, token: String?)
         fun resolvePlexArtworkToken(candidateUrl: String): String?
         fun clearNegativeDnsCache()
+
+        /** Drops resolved and failed lookups alike; addresses learned on one network may be wrong on the next. */
+        fun clearDnsCaches()
         fun sameOrigin(aUrl: String, bUrl: String): Boolean
         fun isTrustedJellyfinAuthOrigin(candidateUrl: String, allowedOriginUrl: String): Boolean
         fun isAllowedJellyfinArtworkUrl(

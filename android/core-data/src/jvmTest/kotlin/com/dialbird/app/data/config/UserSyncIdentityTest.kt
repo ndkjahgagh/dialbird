@@ -457,4 +457,95 @@ class UserSyncIdentityTest {
             b.db.close()
         }
     }
+
+    @Test fun favoritesAndFollowedChannelsSurviveATemporarilyMissingCatalogue() = runBlocking {
+        val a = Device("a")
+        try {
+            a.setup()
+            UxPreferencesStore.replaceFollowedProgrammesAll(
+                a.prefs,
+                listOf(FollowedProgrammeRule(id = "rule", titleQuery = "News", channelId = a.channel(1), updatedAtEpochMs = 2000)),
+            )
+            val remote = a.send()
+            assertTrue(a.channel(1) in remote.channelKeys)
+
+            // The provider answers with a short playlist, so the channel row goes away for now.
+            a.db.channelDao().deleteBySource("a")
+            a.receive(remote)
+            assertEquals(listOf(a.channel(1)), a.db.favoriteDao().getAll().map { it.channelId })
+            assertEquals(listOf("rule"), UxPreferencesStore.readFollowedProgrammes(a.prefs).map { it.id })
+
+            // Another device's newer removal still applies while the channel is missing.
+            a.receive(
+                remote.copy(
+                    favorites = remote.favorites.map { it.copy(deleted = true, updatedAtEpochMs = 3900) },
+                    followedProgrammes = remote.followedProgrammes.map { it.copy(deleted = true, updatedAtEpochMs = 3900) },
+                ),
+            )
+            assertTrue(a.db.favoriteDao().getAll().isEmpty())
+            assertTrue(UxPreferencesStore.readFollowedProgrammes(a.prefs).isEmpty())
+        } finally {
+            a.db.close()
+        }
+    }
+
+    @Test fun unreadableSourceSecretsDoNotRemoveFavoritesOrWatchlistItems() = runBlocking {
+        val a = Device("a")
+        try {
+            a.setup()
+            a.db.playlistSourceDao().upsert(PlaylistSourceEntity("healthy", "Healthy", "XTREAM", "CURATED_PASSTHROUGH"))
+            a.secrets.setSecrets("healthy", SourceSecrets(xtreamBaseUrl = "https://healthy.invalid", xtreamUsername = "u", xtreamPassword = "p"))
+            fun movie(source: String) = VodWatchlistItem(
+                itemKey = "iptv_movie:$source:xc_vod:$source:201", itemKind = "movie", itemId = "xc_vod:$source:201",
+                sourceId = source, title = source, addedAtEpochMs = 1000, updatedAtEpochMs = 2000,
+            )
+            UxPreferencesStore.replaceVodWatchlistAll(a.prefs, listOf(movie("a"), movie("healthy")))
+            val remote = a.send()
+
+            a.secrets.setSecrets("a", SourceSecrets())
+            val foreign = movie("a").copy(itemKey = "iptv_movie:a:xc_vod:a:999", itemId = "xc_vod:a:999", title = "foreign")
+            a.receive(remote.copy(vodWatchlist = remote.vodWatchlist + foreign))
+            assertEquals(listOf(a.channel(1)), a.db.favoriteDao().getAll().map { it.channelId })
+            assertEquals(setOf("a", "healthy"), UxPreferencesStore.readVodWatchlist(a.prefs).map { it.title }.toSet())
+
+            a.receive(remote.copy(vodWatchlist = remote.vodWatchlist.map { it.copy(deleted = true, updatedAtEpochMs = 3900) }))
+            assertTrue(UxPreferencesStore.readVodWatchlist(a.prefs).isEmpty())
+        } finally {
+            a.db.close()
+        }
+    }
+
+    @Test fun localFilePlaylistWatchlistItemsStayOnTheirOwnDevice() = runBlocking {
+        val a = Device("a")
+        val b = Device("b")
+        try {
+            for (device in listOf(a, b)) {
+                device.setup()
+                device.db.playlistSourceDao().upsert(
+                    PlaylistSourceEntity("local_file", "File", SourceType.M3U_PLAYLIST.name, "CURATED_PASSTHROUGH"),
+                )
+                device.secrets.setSecrets("local_file", SourceSecrets(playlistUrl = "content://documents/${device.id}.m3u"))
+            }
+            UxPreferencesStore.replaceVodWatchlistAll(
+                a.prefs,
+                listOf(
+                    VodWatchlistItem(itemKey = "iptv_movie:a:xc_vod:a:201", itemKind = "movie", itemId = "xc_vod:a:201",
+                        sourceId = "a", title = "Provider Movie", addedAtEpochMs = 1000, updatedAtEpochMs = 2000),
+                    VodWatchlistItem(itemKey = "iptv_movie:local_file:m3u_vod_0123456789abcdef", itemKind = "movie",
+                        itemId = "m3u_vod_0123456789abcdef", sourceId = "local_file", title = "File Movie",
+                        addedAtEpochMs = 1000, updatedAtEpochMs = 2000),
+                ),
+            )
+            val exported = a.repo.exportLocalPayload("a", 3000)
+            a.receive(exported)
+            assertEquals(setOf("Provider Movie", "File Movie"), UxPreferencesStore.readVodWatchlist(a.prefs).map { it.title }.toSet())
+
+            // The other device has an unrelated file under the same source ID.
+            b.receive(exported)
+            assertEquals(listOf("Provider Movie"), UxPreferencesStore.readVodWatchlist(b.prefs).map { it.title })
+        } finally {
+            a.db.close()
+            b.db.close()
+        }
+    }
 }

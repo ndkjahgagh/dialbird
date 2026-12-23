@@ -541,6 +541,26 @@ class EspnClient(
         return out
     }
 
+    /**
+     * A fight card or race weekend lists every bout or session as its own competition, so the first
+     * one says nothing about whether the whole event has finished.
+     */
+    private fun multiCompetitionStatus(ev: EspnEventDto): EspnStatusDto? {
+        if (ev.status?.type != null) return ev.status
+        val statuses = ev.competitions.map { it.status }
+        fun isCalledOff(status: EspnStatusDto?): Boolean {
+            val name = status?.type?.name.orEmpty().uppercase()
+            return "CANCEL" in name || "POSTPONED" in name
+        }
+        return statuses.firstOrNull { status ->
+            val type = status?.type
+            type != null && !type.completed && "IN_PROGRESS" in type.name.uppercase()
+        }
+            ?: statuses.firstOrNull { it?.type?.completed != true && !isCalledOff(it) }
+            ?: statuses.lastOrNull { it?.type?.completed == true }
+            ?: statuses.last()
+    }
+
     private fun parseSingleEventDto(
         ev: EspnEventDto,
         leagueKey: String,
@@ -551,7 +571,7 @@ class EspnClient(
         if (evId.isEmpty()) return null
         val startTs = parseIsoTimestampSec(ev.date.trim())
         val comp = ev.competitions.firstOrNull()
-        val statusObj = comp?.status ?: ev.status
+        val statusObj = if (ev.competitions.size > 1) multiCompetitionStatus(ev) else comp?.status ?: ev.status
         val stType = statusObj?.type
         val stateName = stType?.name?.trim()?.ifBlank { "STATUS_SCHEDULED" } ?: "STATUS_SCHEDULED"
         val shortDetail = stType?.shortDetail?.trim()?.ifBlank { stType.detail.trim() }.orEmpty()

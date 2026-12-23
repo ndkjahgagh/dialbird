@@ -116,23 +116,30 @@ internal actual suspend fun platformDiscoverHdHomeRunIps(
                 sin_port = (((port and 0xFF) shl 8) or ((port ushr 8) and 0xFF)).toUShort()
             }
             val targets = collectLanIpv4BroadcastTargets()
-            for (bcastBytes in targets) {
-                bcastBytes.usePinned { pinned ->
-                    memcpy(dst.sin_addr.ptr, pinned.addressOf(0), 4.convert<size_t>())
-                }
-                queryPacket.usePinned { pinned ->
-                    sendto(
-                        fd,
-                        pinned.addressOf(0),
-                        queryPacket.size.convert(),
-                        0,
-                        dst.ptr.reinterpret(),
-                        sizeOf<sockaddr_in>().convert(),
-                    )
+            fun sendQueries() {
+                for (bcastBytes in targets) {
+                    bcastBytes.usePinned { pinned ->
+                        memcpy(dst.sin_addr.ptr, pinned.addressOf(0), 4.convert<size_t>())
+                    }
+                    queryPacket.usePinned { pinned ->
+                        sendto(
+                            fd,
+                            pinned.addressOf(0),
+                            queryPacket.size.convert(),
+                            0,
+                            dst.ptr.reinterpret(),
+                            sizeOf<sockaddr_in>().convert(),
+                        )
+                    }
                 }
             }
+            sendQueries()
 
-            val deadline = platformElapsedRealtimeMs() + timeoutMs.coerceIn(400L, 3_500L)
+            val windowMs = timeoutMs.coerceIn(400L, 3_500L)
+            val deadline = platformElapsedRealtimeMs() + windowMs
+            // Wi-Fi power save or a short burst can drop all of the back-to-back first datagrams, so query once more.
+            val resendAt = deadline - windowMs * 2L / 3L
+            var resent = false
             val recvBuf = ByteArray(1024)
             val pfd = alloc<pollfd>()
             val src = alloc<sockaddr_in>()
@@ -141,6 +148,10 @@ internal actual suspend fun platformDiscoverHdHomeRunIps(
                 coroutineContext.ensureActive()
                 val remaining = deadline - platformElapsedRealtimeMs()
                 if (remaining <= 0L) break
+                if (!resent && platformElapsedRealtimeMs() >= resendAt) {
+                    resent = true
+                    sendQueries()
+                }
                 pfd.fd = fd
                 pfd.events = POLLIN.convert()
                 pfd.revents = 0.convert()

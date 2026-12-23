@@ -139,6 +139,112 @@ class M3uFeedIdentityTest {
     }
 
     @Test
+    fun aRenamedFeedKeepsItsIdOnlyWhenTheAddressIsUnique() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            suspend fun refresh(installedRef: String, vararg incoming: Pair<String, String>): List<ChannelEntity> {
+                val prior = previous().copy(streamRef = cipher.seal(installedRef))
+                val storage = M3uChannelStorage(listOf(prior), secrets, "test")
+                val dao = db.channelDao()
+                for ((title, ref) in incoming) {
+                    val row = feed(title).copy(streamRef = ref, title = title)
+                    dao.insertStagingBatch(listOf(storage.prepareForStaging(row).toStaging("stage")))
+                }
+                db.runInWriteTransaction {
+                    storage.resolveStagedMoves(db, "stage")
+                    dao.commitStagingChannels("stage", "test")
+                }
+                return dao.getBySource("test")
+            }
+            val url = "https://example.org/a.ts"
+            val renamed = refresh(url, "News HD" to url).single()
+            assertEquals("installed", renamed.channelId)
+            assertEquals("News HD", renamed.title)
+            assertEquals("dialbird-name:installed", renamed.tvgIdLower)
+            assertEquals("installed", refresh("$url?token=1", "News HD" to "$url?token=2").single().channelId)
+
+            // One address under two titles, or a parameter that may select another channel, proves nothing.
+            val shared = refresh(url, "News HD" to url, "News SD" to url)
+            assertEquals(2, shared.map { it.channelId }.toSet().size)
+            shared.forEach { assertNotEquals("installed", it.channelId) }
+            assertNotEquals("installed", refresh("$url?feed=1", "Sports" to "$url?feed=2").single().channelId)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun aRenamedFeedHiddenByTheSmartFilterMovesItsSavedStateToTheNewId() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            db.favoriteDao().upsert(FavoriteChannelEntity("installed", 1L))
+            val row = feed("a").copy(title = "News HD")
+            suspend fun remaps(vararg siblings: ChannelEntity): Map<String, String> {
+                val storage = M3uChannelStorage(listOf(previous()), secrets, "test")
+                val candidates = mutableSetOf("installed")
+                storage.preserveFilteredIds(row, candidates)
+                assertEquals(emptySet<String>(), candidates)
+                siblings.forEach { storage.prepareForStaging(it) }
+                storage.resolveStagedMoves(db, "stage")
+                return storage.filteredRemaps(db, filtered = false, preferenceIds = emptySet())
+            }
+            assertEquals(setOf("installed"), remaps().keys)
+            assertEquals(emptyMap<String, String>(), remaps(row.copy(title = "News SD")))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun renamedAndRegroupedFeedKeepsUserStateThroughAFullSync() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val source = PlaylistSourceEntity(
+                id = "test", name = "Local", sourceType = SourceType.M3U_PLAYLIST.name,
+                classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+            )
+            var news = """tvg-id="News.1" group-title="Local",News"""
+            val opener = object : LocalDocumentOpener {
+                override fun openBufferedSource(uriString: String) = Buffer().writeUtf8(
+                    "#EXTM3U\n#EXTINF:-1 $news\n${feed("a").streamRef}\n" +
+                        "#EXTINF:-1 tvg-id=\"sports\" group-title=\"Local\",Sports\nhttps://example.org/sports.ts\n",
+                )
+            }
+            db.playlistSourceDao().upsert(source)
+            val store = InMemorySecretStore().apply {
+                setSecrets(source.id, secrets.copy(playlistUrl = "content://local/test.m3u"))
+            }
+            val repo = SyncRepository(db = db, secretProvider = store, localDocumentOpener = opener)
+            assertEquals(1, repo.syncAllEnabledSources().syncedSources)
+            val installed = db.channelDao().getBySource(source.id)
+            val id = installed.single { it.title == "News" }.channelId
+            val other = installed.single { it.title == "Sports" }.channelId
+            db.favoriteDao().upsert(FavoriteChannelEntity(id, 1L))
+            db.recentChannelDao().upsert(RecentChannelEntity(id, 1L))
+            val pref = ChannelPrefEntity(channelId = id, customTitle = "My local news")
+            val backup = ChannelPrefEntity(channelId = other, backupChannelId = id, backupChannelIdsJson = """["$id"]""")
+            db.channelPrefDao().upsertAll(listOf(pref, backup))
+            for (change in listOf(
+                """tvg-id="News.1" group-title="Local",News Extra""",
+                """tvg-id="News.1" group-title="Regional",News Extra""",
+                """tvg-id="News.2" group-title="Regional",News Extra""",
+            )) {
+                news = change
+                assertEquals(1, repo.syncAllEnabledSources().syncedSources)
+                assertEquals(2, db.channelDao().getBySource(source.id).size)
+                assertEquals("News Extra", db.channelDao().getById(id)?.title)
+                assertEquals(id, db.favoriteDao().getAllIdsAcrossProfiles().single())
+                assertEquals(id, db.recentChannelDao().getAllAcrossProfiles().single().channelId)
+                assertEquals(pref, db.channelPrefDao().getById(id))
+                assertEquals(backup, db.channelPrefDao().getById(other))
+            }
+            assertEquals("News.2", db.channelDao().getById(id)?.tvgId)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun savedFeedAndIncomingBackupLinksSurviveBothPlaylistOrders() = runBlocking {
         val db = DialbirdDatabase.buildJvmInMemoryDatabase()
         try {

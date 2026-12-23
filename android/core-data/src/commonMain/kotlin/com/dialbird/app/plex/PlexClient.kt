@@ -418,6 +418,7 @@ class PlexClient(
             token = token,
             clientIdentifier = clientIdentifier,
         )
+        requireMetadataContainer(raw)
         val item = parseMetadataListResponse(raw).firstOrNull()
         if (item != null) {
             val cachedNow = monotonicNowMs()
@@ -1669,6 +1670,15 @@ class PlexClient(
                     s.str("title").ifBlank { s.str("displayTitle") }.take(100)
                         .takeIf { name -> name.all { it.isLetterOrDigit() || it in " ._-[]()" } }.orEmpty())
             }.distinctBy { it.sourceKey }.take(20)
+        }
+
+        /**
+         * A proxy or captive portal can answer 200 with its own page. Callers treat an empty
+         * container as "deleted on the server", so any other body must fail instead.
+         */
+        private fun requireMetadataContainer(rawJson: String) {
+            val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
+            if (root?.get("MediaContainer") !is JsonObject) throw IOException("Unexpected Plex metadata response")
         }
 
         fun parseMetadataListResponse(rawJson: String): List<PlexMediaItem> {

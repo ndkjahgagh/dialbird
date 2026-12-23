@@ -928,6 +928,7 @@ actual class IptvHttpClient actual constructor() {
             readTimeoutMs = readTimeout,
             callTimeoutMs = spec.callTimeoutMs ?: DEFAULT_CALL_TIMEOUT_MS,
             syncReqs = syncReqs,
+            rejectMethodRewrite = spec.rejectMethodRewrite,
         )
         try {
             val bytes = readChannelBounded(opened, spec.maxResponseBytes, readTimeout, syncReqs)
@@ -971,6 +972,7 @@ actual class IptvHttpClient actual constructor() {
             readTimeoutMs = readTimeout,
             callTimeoutMs = spec.callTimeoutMs ?: DEFAULT_CALL_TIMEOUT_MS,
             syncReqs = syncReqs,
+            rejectMethodRewrite = spec.rejectMethodRewrite,
         )
         own(opened)
     }
@@ -1007,6 +1009,7 @@ actual class IptvHttpClient actual constructor() {
             readTimeoutMs = readTimeout,
             callTimeoutMs = spec.callTimeoutMs ?: DEFAULT_CALL_TIMEOUT_MS,
             syncReqs = syncReqs,
+            rejectMethodRewrite = spec.rejectMethodRewrite,
         )
         try {
             opened.meta.statusCode
@@ -1098,6 +1101,7 @@ actual class IptvHttpClient actual constructor() {
         readTimeoutMs: Long,
         callTimeoutMs: Long,
         syncReqs: SyncRequests?,
+        rejectMethodRewrite: Boolean = false,
     ): OpenedStream {
         syncReqs?.checkActive()
         val initialParsed = url.toParsedHttpUrlOrNull()
@@ -1289,8 +1293,9 @@ actual class IptvHttpClient actual constructor() {
                 if (GuardedHttpExecutor.rejectsForwardedBody(sameOrigin, preserveMethod, hasBody)) {
                     throw IOException("Provider redirected an authenticated form to another origin")
                 }
-                if (!preserveMethod && currentMethod != "GET" && currentMethod != "HEAD") {
-                    currentMethod = "GET"
+                val nextMethod = GuardedHttpExecutor.redirectedMethod(currentMethod, code, rejectMethodRewrite)
+                if (nextMethod != currentMethod) {
+                    currentMethod = nextMethod
                     currentFormBody = null
                     currentRawBody = null
                     currentContentType = null
@@ -1430,10 +1435,14 @@ actual class IptvHttpClient actual constructor() {
             sharedDns.clearNegativeCache()
         }
 
-        actual fun configureDoh(enabled: Boolean, providerId: String) {
-            PublicDohResolver.configure(enabled = enabled, providerId = providerId)
+        actual fun clearDnsCaches() {
             sharedDns.clearPositiveCache()
             clearNegativeDnsCache()
+        }
+
+        actual fun configureDoh(enabled: Boolean, providerId: String) {
+            PublicDohResolver.configure(enabled = enabled, providerId = providerId)
+            clearDnsCaches()
         }
 
         actual fun isDohEnabled(): Boolean = PublicDohResolver.isEnabled()
@@ -1455,8 +1464,7 @@ actual class IptvHttpClient actual constructor() {
 
         actual fun hydrateDohPrefs(prefs: PreferencesStore) {
             PublicDohResolver.hydrateFromPrefs(prefs)
-            sharedDns.clearPositiveCache()
-            clearNegativeDnsCache()
+            clearDnsCaches()
         }
 
         actual fun sameOrigin(aUrl: String, bUrl: String): Boolean =

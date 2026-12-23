@@ -849,12 +849,16 @@ object M3uStreamParser : M3uStreamParserBase() {
                 val tvgId = attrs["tvg-id"].orEmpty().trim()
                 val logoUrl = logoSanitizer(rawLogo)
                 val chNum = channelNumberParser(attrs["tvg-chno"] ?: attrs["channel-number"])
-                val rawCatchupSource = attrs["catchup-source"].orEmpty().trim().ifEmpty { playlistCatchupSource }
-                val catchupType = (attrs["catchup"] ?: attrs["catchup-type"] ?: "").trim().lowercase()
-                    .ifEmpty { playlistCatchupType }
-                val rawCatchupDays = (attrs["catchup-days"] ?: attrs["tvg-rec"] ?: attrs["timeshift"])
+                val ownCatchupSource = attrs["catchup-source"].orEmpty().trim()
+                val ownCatchupType = (attrs["catchup"] ?: attrs["catchup-type"] ?: "").trim().lowercase()
+                val ownCatchupDays = (attrs["catchup-days"] ?: attrs["tvg-rec"] ?: attrs["timeshift"])
                     ?.takeIf { it.isNotBlank() }
-                    ?: playlistCatchupDays
+                // An explicit zero opts this channel out of the archive declared for the whole playlist.
+                val declinesCatchup = ownCatchupDays?.trim()?.toIntOrNull() == 0 &&
+                    ownCatchupType.isEmpty() && ownCatchupSource.isEmpty()
+                val rawCatchupSource = if (declinesCatchup) "" else ownCatchupSource.ifEmpty { playlistCatchupSource }
+                val catchupType = if (declinesCatchup) "" else ownCatchupType.ifEmpty { playlistCatchupType }
+                val rawCatchupDays = ownCatchupDays ?: playlistCatchupDays
                 val catchupDays = (rawCatchupDays ?: "")
                     .trim()
                     .toIntOrNull()

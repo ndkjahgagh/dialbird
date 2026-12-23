@@ -293,6 +293,11 @@ object ConcurrentDownloadCoordinator {
         }
     }
 
+    /** True while a coroutine in this process owns [key], so its row is not a leftover from process death. */
+    internal fun isClaimed(key: String): Boolean = synchronized(mapLock) {
+        entries[key]?.mutex?.isLocked == true
+    }
+
     private fun isDescendantJob(ancestor: Job, candidate: Job): Boolean {
         if (ancestor === candidate) return true
         val queue = ArrayDeque<Job>()

@@ -377,15 +377,13 @@ class SyncRepository(
                         activeTvgIdsLower = activeTvgIdsLower,
                         displayNameToTvgIdLower = guideAliases(srcRows),
                         fallbackTargets = guideFallbackTargets(srcRows),
+                        sourceLocalIds = EpgSyncCoordinator.sourceLocalGuideIds(srcRows),
                         maxCatchupDays = maxCatchupDays,
                         preferredXtreamDnsIndex = metaInfo.preferredXtreamDnsIndex,
                     )
                 }
                 val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
                 val epgSucceeded = epgOutcome.errorMessage.isBlank()
-                // M184: Advance lastSyncEpochSec on partial multi-feed success where at least one guide feed
-                // kept programs, so one broken secondary feed does not keep the source permanently due.
-                val advanceSyncTimestamp = epgSucceeded || epgOutcome.keptCount > 0
                 val combinedErr = listOf(metaInfo.replayWarning, epgOutcome.errorMessage)
                     .map { it.trim().trimEnd('.') }
                     .filter(String::isNotEmpty)
@@ -395,9 +393,9 @@ class SyncRepository(
                 }
                 db.playlistSourceDao().updateSyncMeta(
                     id = updatedSrc.id,
-                    epochSec = if (advanceSyncTimestamp) nowSec else updatedSrc.lastSyncEpochSec,
+                    epochSec = if (epgOutcome.guideAdvanced) nowSec else updatedSrc.lastSyncEpochSec,
                     channelCount = visCount,
-                    epgCount = if (advanceSyncTimestamp) epgOutcome.keptCount else updatedSrc.lastSyncEpgCount,
+                    epgCount = if (epgOutcome.guideAdvanced) epgOutcome.keptCount else updatedSrc.lastSyncEpgCount,
                     error = combinedErr,
                     maxConnections = updatedSrc.maxConnections,
                     expiryEpochSec = updatedSrc.accountExpiryEpochSec,
@@ -418,7 +416,7 @@ class SyncRepository(
                     epgConfigured = epgOutcome.epgConfigured,
                     programsParsedRaw = epgOutcome.parsedRawCount,
                     programsUnmatchedChannel = epgOutcome.unmatchedChannelCount,
-                    programsKept = if (epgSucceeded) epgOutcome.keptCount else updatedSrc.lastSyncEpgCount,
+                    programsKept = if (epgOutcome.guideAdvanced) epgOutcome.keptCount else updatedSrc.lastSyncEpgCount,
                     emptyFeedReturned = epgOutcome.emptyFeedReturned,
                     errorMessage = epgOutcome.errorMessage,
                     maxProgramEndEpochSec = maxEndEpochSec,
@@ -530,12 +528,8 @@ class SyncRepository(
                         .joinToString(" · ")
                     db.playlistSourceDao().updateSyncError(src.id, combinedCheckErr)
                 }
-                if (epgOutcome.errorMessage.isBlank() && catalogCheckError == null) {
-                    okCount++
-                } else {
-                    failCount++
-                    if (epgOutcome.errorMessage.isNotBlank()) errors.add("${src.name}: ${epgOutcome.errorMessage}")
-                }
+                if (epgOutcome.guideAdvanced && catalogCheckError == null) okCount++ else failCount++
+                if (epgOutcome.errorMessage.isNotBlank()) errors.add("${src.name}: ${epgOutcome.errorMessage}")
             }
 
             val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
@@ -788,11 +782,14 @@ class SyncRepository(
                         val published = aliasesBySource[src.id].orEmpty().mapTo(HashSet()) { it.tvgIdLower }
                         portal.channelsAsync { candidate, _ ->
                             val rawId = candidate.streamRef.removePrefix("stalker:")
-                            val tvgId = SmartChannelMapper.sanitizeMetadataField(candidate.tvgId)
-                            if (rawId.isNotEmpty() && tvgId.isNotBlank() && tvgId.lowercase() in published &&
-                                seenGuideIds.add(tvgId.lowercase())
-                            ) {
-                                epgIds[rawId] = tvgId
+                            val tvgId = SmartChannelMapper.sanitizeMetadataField(candidate.tvgId).lowercase()
+                            val guideId = if (tvgId.isNotEmpty()) tvgId else {
+                                val local = "dialbird-name:" + SmartChannelMapper.makeDeterministicChannelId(src.id, candidate.streamRef)
+                                // Rows imported before numbers became source-local keep theirs until the next playlist sync.
+                                if (local in published) local else SmartChannelMapper.sanitizeMetadataField(rawId).lowercase()
+                            }
+                            if (rawId.isNotEmpty() && guideId in published && seenGuideIds.add(guideId)) {
+                                epgIds[rawId] = guideId
                             }
                         }
                         EpgSyncCoordinator.syncStalkerInlineGuideLocked(
@@ -832,6 +829,7 @@ class SyncRepository(
                         activeTvgIdsLower = activeTvgIdsLower,
                         displayNameToTvgIdLower = guideAliases(srcRows),
                         fallbackTargets = guideFallbackTargets(srcRows),
+                        sourceLocalIds = EpgSyncCoordinator.sourceLocalGuideIds(srcRows),
                         maxCatchupDays = maxCatchupDays,
                     )
                 }
@@ -850,9 +848,9 @@ class SyncRepository(
                     .joinToString(" · ")
                 db.playlistSourceDao().updateGuideMeta(
                     id = src.id,
-                    epochSec = if (epgSucceeded) nowSec else src.lastSyncEpochSec,
+                    epochSec = if (epgOutcome.guideAdvanced) nowSec else src.lastSyncEpochSec,
                     channelCount = visCount,
-                    epgCount = if (epgSucceeded) epgOutcome.keptCount else src.lastSyncEpgCount,
+                    epgCount = if (epgOutcome.guideAdvanced) epgOutcome.keptCount else src.lastSyncEpgCount,
                     error = effectiveError,
                     epgEtag = epgOutcome.etag,
                     epgLastModified = epgOutcome.lastModified,
@@ -868,7 +866,7 @@ class SyncRepository(
                     epgConfigured = epgOutcome.epgConfigured,
                     programsParsedRaw = epgOutcome.parsedRawCount,
                     programsUnmatchedChannel = epgOutcome.unmatchedChannelCount,
-                    programsKept = if (epgSucceeded) epgOutcome.keptCount else src.lastSyncEpgCount,
+                    programsKept = if (epgOutcome.guideAdvanced) epgOutcome.keptCount else src.lastSyncEpgCount,
                     emptyFeedReturned = epgOutcome.emptyFeedReturned,
                     errorMessage = epgOutcome.errorMessage,
                     maxProgramEndEpochSec = maxEndEpochSec,
@@ -955,6 +953,7 @@ class SyncRepository(
                     activeTvgIdsLower = activeTvgIdsLower,
                     displayNameToTvgIdLower = displayMap,
                     fallbackTargets = fallbackTargets,
+                    sourceLocalIds = EpgSyncCoordinator.sourceLocalGuideIds(srcAliasRows),
                     maxCatchupDays = maxCatchupDays,
                     preferredXtreamDnsIndex = plRes.preferredXtreamDnsIndex,
                 )
@@ -968,9 +967,9 @@ class SyncRepository(
                 .joinToString(". ")
             db.playlistSourceDao().updateSyncMeta(
                 id = source.id,
-                epochSec = if (epgSucceeded) nowSec else plRes.updatedSource.lastSyncEpochSec,
+                epochSec = if (epgOutcome.guideAdvanced) nowSec else plRes.updatedSource.lastSyncEpochSec,
                 channelCount = db.channelDao().countVisibleForSource(source.id),
-                epgCount = if (epgSucceeded) epgOutcome.keptCount else plRes.updatedSource.lastSyncEpgCount,
+                epgCount = if (epgOutcome.guideAdvanced) epgOutcome.keptCount else plRes.updatedSource.lastSyncEpgCount,
                 error = warning,
                 maxConnections = plRes.updatedSource.maxConnections,
                 expiryEpochSec = plRes.updatedSource.accountExpiryEpochSec,
@@ -991,7 +990,7 @@ class SyncRepository(
                 epgConfigured = epgOutcome.epgConfigured,
                 programsParsedRaw = epgOutcome.parsedRawCount,
                 programsUnmatchedChannel = epgOutcome.unmatchedChannelCount,
-                programsKept = if (epgSucceeded) epgOutcome.keptCount else plRes.updatedSource.lastSyncEpgCount,
+                programsKept = if (epgOutcome.guideAdvanced) epgOutcome.keptCount else plRes.updatedSource.lastSyncEpgCount,
                 emptyFeedReturned = epgOutcome.emptyFeedReturned,
                 errorMessage = epgOutcome.errorMessage,
                 maxProgramEndEpochSec = maxEndEpochSec,
@@ -1400,6 +1399,7 @@ class SyncRepository(
         activeTvgIdsLower: Set<String>,
         displayNameToTvgIdLower: Map<String, String>,
         fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
+        sourceLocalIds: Map<String, String>,
         maxCatchupDays: Int,
         preferredXtreamDnsIndex: Int = 0,
     ): EpgSyncOutcome = EpgSyncCoordinator.syncEpgForSourceLocked(
@@ -1413,6 +1413,7 @@ class SyncRepository(
         activeTvgIdsLower = activeTvgIdsLower,
         displayNameToTvgIdLower = displayNameToTvgIdLower,
         fallbackTargets = fallbackTargets,
+        sourceLocalIds = sourceLocalIds,
         maxCatchupDays = maxCatchupDays,
         preferredXtreamDnsIndex = preferredXtreamDnsIndex,
         retryOnTransientAbort = { maxRetries, block -> retryOnTransientStreamAbort(maxRetries, block) },

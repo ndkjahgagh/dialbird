@@ -318,7 +318,7 @@ class PlexTranscodeDownloader(
     ): VodDownloadEntity {
         val rawEntry = dao.getById(cleanId)
             ?: throw IllegalArgumentException("Unknown VOD download id: $cleanId")
-        val (entry, rebasedPath) = com.dialbird.app.vod.OfflineSidecarFetcher.rebaseEntryIfNeeded(
+        val (entry, rebasedPath) = com.dialbird.app.vod.OfflineSidecarFetcher.rebaseEntryForDownload(
             entry = rawEntry,
             normalizedDir = normalizedDir,
             fileSystem = fileSystem,
@@ -1163,7 +1163,8 @@ class PlexTranscodeDownloader(
             val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(row.downloadId) }.getOrNull() ?: continue
             val key = "${normalizedDir}|${cleanId}"
             val isLive = synchronized(lock) { activeJobs[cleanId]?.isActive == true } ||
-                ConcurrentDownloadCoordinator.hasActiveTransfer(key)
+                ConcurrentDownloadCoordinator.hasActiveTransfer(key) ||
+                ConcurrentDownloadCoordinator.isClaimed(key)
             if (isLive) continue
             ConcurrentDownloadCoordinator.withClaim(key) {
                 val stillLive = synchronized(lock) { activeJobs[cleanId]?.isActive == true } ||

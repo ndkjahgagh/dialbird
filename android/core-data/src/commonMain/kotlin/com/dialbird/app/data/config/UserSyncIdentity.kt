@@ -32,6 +32,24 @@ internal class UserSyncIdentity(
         }
     }
 
+    /**
+     * Rows this device already had when the sync started. A provider outage or unreadable secrets can
+     * make their channel or source unidentifiable, which must not read as a removal by another device.
+     */
+    private class LocalRows(snapshot: UserSyncPayload, private val unidentifiedSources: Set<String>) {
+        private val favorites = snapshot.favorites.filterNot { it.deleted }
+            .mapTo(hashSetOf()) { it.profileId to it.channelId }
+        private val followed = snapshot.followedProgrammes.filterNot { it.deleted }
+            .mapTo(hashSetOf()) { Triple(it.profileId, it.id, it.channelId) }
+        private val watchlist = snapshot.vodWatchlist.filterNot { it.deleted }
+            .mapTo(hashSetOf()) { it.profileId to it.canonicalWatchlistItem().itemKey }
+
+        operator fun contains(row: SyncedFavorite) = (row.profileId to row.channelId) in favorites
+        operator fun contains(row: FollowedProgrammeRule) = Triple(row.profileId, row.id, row.channelId) in followed
+        operator fun contains(row: VodWatchlistItem) = row.sourceId in unidentifiedSources &&
+            (row.profileId to row.canonicalWatchlistItem().itemKey) in watchlist
+    }
+
     private suspend fun providers(): Map<String, Provider> = db.playlistSourceDao().getAll().mapNotNull { row ->
         val type = SourceType.fromString(row.sourceType)
         val auth = secrets.getSecrets(row.id)
@@ -98,7 +116,10 @@ internal class UserSyncIdentity(
         val channelMap = payload.channelKeys.mapNotNull { (id, key) ->
             matches[key]?.takeIf { it.isNotEmpty() }?.let { id to it }
         }.toMap() + known.keys.associateWith { it }
-        return payload.translate(localKeys, channelMap, localOnly = true)
+        val existing = snapshot?.let { local ->
+            LocalRows(local, db.playlistSourceDao().getAll().mapTo(hashSetOf()) { it.id } - localKeys.keys)
+        }
+        return payload.translate(localKeys, channelMap, localOnly = true, existing = existing)
     }
 
     companion object {
@@ -174,6 +195,7 @@ internal class UserSyncIdentity(
             localKeys: Map<String, String>,
             channels: Map<String, String>,
             localOnly: Boolean,
+            existing: LocalRows? = null,
         ): UserSyncPayload {
             val sources = if (localOnly) aliases(localKeys, sourceKeys) else alignKeys(localKeys, sourceKeys)
             fun available(id: String) = !localOnly || id !in channelKeys || id in channels
@@ -189,7 +211,7 @@ internal class UserSyncIdentity(
             return copy(
                 sourceKeys = sourceKeys.mapKeys { sources[it.key] ?: it.key },
                 channelKeys = channelKeys.mapKeys { channel(it.key) },
-                favorites = favorites.filter { available(it.channelId) }.map { it.copy(channelId = channel(it.channelId)) },
+                favorites = favorites.filter { available(it.channelId) || (existing != null && it in existing) }.map { it.copy(channelId = channel(it.channelId)) },
                 channelPrefs = channelPrefs.filter { available(it.channelId) }.map {
                     it.copy(
                         channelId = channel(it.channelId),
@@ -197,7 +219,7 @@ internal class UserSyncIdentity(
                         backupChannelIds = it.backupChannelIds?.filter(::available)?.map(::channel),
                     )
                 },
-                followedProgrammes = followedProgrammes.filter { it.channelId == null || available(it.channelId) }
+                followedProgrammes = followedProgrammes.filter { it.channelId == null || available(it.channelId) || (existing != null && it in existing) }
                     .map { it.copy(channelId = it.channelId?.let(::channel)) },
                 watchProgress = watchProgress.mapNotNull {
                     val id = item(it.itemId, it.itemType) ?: return@mapNotNull null
@@ -207,6 +229,7 @@ internal class UserSyncIdentity(
                     )
                 },
                 vodWatchlist = vodWatchlist.mapNotNull {
+                    if (existing != null && it in existing) return@mapNotNull it
                     if (isM3uVodId(it.itemId)) {
                         val rawSrc = it.sourceId
                         val origSrc = rawSrc.substringBefore(SYNC_DISAMBIG_MARKER)

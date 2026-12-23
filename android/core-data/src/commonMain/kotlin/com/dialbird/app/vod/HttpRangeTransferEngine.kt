@@ -310,15 +310,35 @@ internal class HttpRangeTransferEngine(
                             )
                             break
                         }
-                        val outcome = openStreamRecovering416(
-                            transferKey = transferKey,
-                            entry = entry,
-                            baseRequest = activeBaseRequest,
-                            initialHeaders = nextReqHeaders,
-                            existingPartBytes = nextExistingBytes,
-                            ckptPath = ckptPath,
-                            hostThrottle = hostThrottle,
-                        )
+                        val outcome = try {
+                            openStreamRecovering416(
+                                transferKey = transferKey,
+                                entry = entry,
+                                baseRequest = activeBaseRequest,
+                                initialHeaders = nextReqHeaders,
+                                existingPartBytes = nextExistingBytes,
+                                ckptPath = ckptPath,
+                                hostThrottle = hostThrottle,
+                            )
+                        } catch (io: IOException) {
+                            // An outage that broke the body usually outlasts the first reconnect.
+                            // First opens and HTTP answers still fail at once.
+                            val canRetryOpen = totalMidBodyResumes > 0 &&
+                                nextExistingBytes > 0L &&
+                                extractHttpStatusCode(io) == null &&
+                                !isOutOfSpaceError(io) &&
+                                !ConcurrentDownloadCoordinator.isPauseOrCancelRequested(transferKey)
+                            consecutiveNoProgressRetries++
+                            if (!canRetryOpen ||
+                                consecutiveNoProgressRetries > MAX_MID_BODY_NO_PROGRESS_RETRIES ||
+                                totalMidBodyResumes >= MAX_MID_BODY_RESUMES
+                            ) {
+                                throw io
+                            }
+                            totalMidBodyResumes++
+                            delayFn(midBodyRetryBackoffMs(consecutiveNoProgressRetries))
+                            continue
+                        }
                         when (outcome) {
                             is StreamOpenOutcome.AlreadyComplete -> {
                                 activeBaseRequest = outcome.activeRequest
@@ -646,11 +666,7 @@ internal class HttpRangeTransferEngine(
                                                         errorDetail = "",
                                                         updatedAtEpochMs = nowMs(),
                                                     )
-                                                    val backoffMs = minOf(
-                                                        1_000L shl minOf(consecutiveNoProgressRetries, 4),
-                                                        MAX_RATE_LIMIT_BACKOFF_MS,
-                                                    )
-                                                    delayFn(backoffMs)
+                                                    delayFn(midBodyRetryBackoffMs(consecutiveNoProgressRetries))
                                                     nextExistingBytes = currentDownloaded
                                                     nextReqHeaders = LinkedHashMap<String, String>(activeBaseRequest.headers).apply {
                                                         putHeaderCaseInsensitive(this, "Range", "bytes=$currentDownloaded-")
@@ -1424,6 +1440,10 @@ internal class HttpRangeTransferEngine(
         private const val PROGRESS_REPORT_MIN_INTERVAL_MS = 250L
         private const val MAX_RATE_LIMIT_BACKOFF_MS = 16_000L
         private const val MAX_HOST_THROTTLES = 64
+
+        private fun midBodyRetryBackoffMs(noProgressRetries: Int): Long =
+            minOf(1_000L shl minOf(noProgressRetries, 4), MAX_RATE_LIMIT_BACKOFF_MS)
+
         private val RATE_LIMIT_HTTP_CODES = setOf(429, 503)
         private val JELLYFIN_DOWNLOAD_FALLBACK_CODES = setOf(403, 404, 405, 501)
         private val CONTENT_RANGE_SPEC_RE = Regex("""^bytes\s+(\d+)-(\d+)/(\d+|\*)$""", RegexOption.IGNORE_CASE)

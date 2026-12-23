@@ -1,5 +1,6 @@
 package com.dialbird.app.data.config
 
+import com.dialbird.app.data.ingest.HttpMethodRewriteException
 import com.dialbird.app.data.ingest.HttpRawResponse
 import com.dialbird.app.data.ingest.HttpRequestSpec
 import com.dialbird.app.data.ingest.IptvHttpClient
@@ -99,26 +100,31 @@ class WebDavSyncTransport(
         var currentUrl = endpoint.baseUrl
         for (seg in collectionSegments) {
             currentUrl = "$currentUrl/${seg.encodeURLPathPart()}"
-            val resp = execute(
-                HttpRequestSpec(
-                    url = "$currentUrl/",
-                    method = "MKCOL",
-                    headers = headers,
-                    userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
-                    zonePolicy = IptvHttpClient.OriginZonePolicy(
-                        allowPrivateLan = endpoint.allowPrivateLan,
-                        rootOriginHost = endpoint.parsedBase.host,
-                    ),
-                    connectTimeoutMs = 8_000L,
-                    readTimeoutMs = 15_000L,
-                    callTimeoutMs = 20_000L,
-                    maxResponseBytes = 256L * 1024L,
-                    registerWithSyncRequests = false,
+            val spec = HttpRequestSpec(
+                url = "$currentUrl/",
+                method = "MKCOL",
+                headers = headers,
+                userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
+                zonePolicy = IptvHttpClient.OriginZonePolicy(
+                    allowPrivateLan = endpoint.allowPrivateLan,
+                    rootOriginHost = endpoint.parsedBase.host,
                 ),
+                connectTimeoutMs = 8_000L,
+                readTimeoutMs = 15_000L,
+                callTimeoutMs = 20_000L,
+                maxResponseBytes = 256L * 1024L,
+                registerWithSyncRequests = false,
+                rejectMethodRewrite = true,
             )
+            val code = try {
+                (rawExecutor?.invoke(spec) ?: httpClient.executeRawAsync(spec)).code
+            } catch (e: HttpMethodRewriteException) {
+                if (e.statusCode != 301) throw redirected(spec.method, e)
+                e.statusCode
+            }
             // 200/201/204 = created, 405/301 = collection already exists on standard WebDAV servers
-            if (resp.code !in setOf(200, 201, 204, 301, 405)) {
-                throw IOException("WebDAV MKCOL failed with HTTP ${resp.code}")
+            if (code !in setOf(200, 201, 204, 301, 405)) {
+                throw IOException("WebDAV MKCOL failed with HTTP $code")
             }
         }
     }
@@ -223,6 +229,7 @@ class WebDavSyncTransport(
                 callTimeoutMs = 25_000L,
                 maxResponseBytes = 256L * 1024L,
                 registerWithSyncRequests = false,
+                rejectMethodRewrite = true,
             ),
         )
         if (resp.code == 412) {
@@ -250,11 +257,22 @@ class WebDavSyncTransport(
                 callTimeoutMs = 12_000L,
                 maxResponseBytes = 256L * 1024L,
                 registerWithSyncRequests = false,
+                rejectMethodRewrite = true,
             ),
         )
-        return resp.code in 200..299 || resp.code == 207
+        // Only 207 proves WebDAV: a login page or a plain web server can answer with another 2xx.
+        return resp.code == 207
     }
 
     private suspend fun execute(spec: HttpRequestSpec): HttpRawResponse =
-        rawExecutor?.invoke(spec) ?: httpClient.executeRawAsync(spec)
+        try {
+            rawExecutor?.invoke(spec) ?: httpClient.executeRawAsync(spec)
+        } catch (e: HttpMethodRewriteException) {
+            throw redirected(spec.method, e)
+        }
+
+    private fun redirected(method: String, cause: HttpMethodRewriteException) = IOException(
+        "The WebDAV server redirected $method (HTTP ${cause.statusCode}). Update the server URL to its new address.",
+        cause,
+    )
 }

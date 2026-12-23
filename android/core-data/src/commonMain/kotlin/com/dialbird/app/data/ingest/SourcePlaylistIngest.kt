@@ -332,11 +332,14 @@ internal class SourcePlaylistIngest(
             db.channelDao().deleteStagingBySource(stagingId)
             portal.channelsAsync { candidate, command ->
                 SyncRequests.checkActive()
-                val channel = ctx.mapChannel(candidate)
+                val portalId = candidate.streamRef.removePrefix("stalker:")
+                val channel = ctx.mapChannel(candidate)?.let {
+                    // tvgIdLower is already private to this channel. Keep the number so an XMLTV
+                    // feed configured for this portal can still match it.
+                    if (it.tvgId.isBlank()) it.copy(tvgId = SmartChannelMapper.sanitizeMetadataField(portalId)) else it
+                }
                 if (channel != null && seen.add(channel.channelId)) {
-                    if (channel.tvgId.isNotBlank() && seenGuideIds.add(channel.tvgId.lowercase())) {
-                        epgIds[candidate.streamRef.removePrefix("stalker:")] = channel.tvgId
-                    }
+                    if (seenGuideIds.add(channel.tvgIdLower)) epgIds[portalId] = channel.tvgIdLower
                     if (channel.visibility == "visible") {
                         ctx.sawVisible = true
                         visibleCount++

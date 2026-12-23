@@ -129,7 +129,9 @@ class StalkerPortal(
     ) {
         val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
         val effectiveLanPin = lanOrigin ?: lanPinForEndpoint(currentEndpoint)
-        val groups = callAsync("itv", "get_genres").rows().associate { it.string("id") to it.string("title") }
+        val genres = callAsync("itv", "get_genres").rows()
+        val groups = genres.associate { it.string("id") to it.string("title") }
+        val censoredGenres = genres.filter { isCensored(it.string("censored")) }.mapTo(HashSet()) { it.string("id") }
         var emitted = 0
         var idx = 0
         callStreamAsync("itv", "get_all_channels").use { resp ->
@@ -148,7 +150,7 @@ class StalkerPortal(
                                 if (reader.nextName() == "data" && reader.peek() == PureJsonToken.BEGIN_ARRAY) {
                                     reader.beginArray()
                                     while (reader.hasNext()) {
-                                        val next = readChannelRow(reader, currentEndpoint, groups, effectiveLanPin, idx++)
+                                        val next = readChannelRow(reader, currentEndpoint, groups, censoredGenres, effectiveLanPin, idx++)
                                         if (next != null) {
                                             emitted++
                                             accept(next.first, next.second)
@@ -164,7 +166,7 @@ class StalkerPortal(
                         PureJsonToken.BEGIN_ARRAY -> {
                             reader.beginArray()
                             while (reader.hasNext()) {
-                                val next = readChannelRow(reader, currentEndpoint, groups, effectiveLanPin, idx++)
+                                val next = readChannelRow(reader, currentEndpoint, groups, censoredGenres, effectiveLanPin, idx++)
                                 if (next != null) {
                                     emitted++
                                     accept(next.first, next.second)
@@ -189,6 +191,7 @@ class StalkerPortal(
         reader: PureJsonReader,
         currentEndpoint: ParsedHttpUrl,
         groups: Map<String, String>,
+        censoredGenres: Set<String>,
         lanOrigin: LanArtworkOriginPolicy.Pin?,
         index: Int,
     ): Pair<MappedChannelCandidate, String>? {
@@ -203,6 +206,7 @@ class StalkerPortal(
         var rawLogo = ""
         var genreId = ""
         var numberStr = ""
+        var censored = ""
         reader.beginObject()
         while (reader.hasNext()) {
             when (reader.nextName()) {
@@ -213,23 +217,25 @@ class StalkerPortal(
                 "logo" -> rawLogo = readScalarString(reader)
                 "tv_genre_id" -> genreId = readScalarString(reader)
                 "number" -> numberStr = readScalarString(reader)
+                "censored" -> censored = readScalarString(reader)
                 else -> reader.skipValue()
             }
         }
         reader.endObject()
         if (id.isBlank() || command.isBlank() || title.isBlank()) return null
-        val epgId = xmltvId.ifBlank { id }
         val logo = rawLogo.takeIf { it.isNotBlank() }?.let { currentEndpoint.resolve(it) }
             ?.toString()?.let { StreamUrlResolver.sanitizeSourceScopedLogoUrl(it, lanOrigin) }.orEmpty()
         return MappedChannelCandidate(
             streamRef = "stalker:$id",
-            tvgId = epgId,
+            // The bare portal number is not a guide ID: other sources use the same numbers.
+            tvgId = xmltvId,
             tvgName = title,
             title = title,
             rawGroup = groups[genreId].orEmpty(),
             channelNumber = numberStr.toIntOrNull(),
             logoUrl = logo,
             sortOrder = index,
+            isAdult = isCensored(censored) || genreId in censoredGenres,
         ) to command
     }
 
@@ -380,7 +386,7 @@ class StalkerPortal(
         val result = LinkedHashMap<String, SportsReplayEntity>()
         for (group in callAsync("vod", "get_categories").rows()) {
             val category = group.string("title")
-            if (!SportsReplayFilter.isSportsReplayCategory(category)) continue
+            if (isCensored(group.string("censored")) || !SportsReplayFilter.isSportsReplayCategory(category)) continue
             val categoryId = group.string("id").takeIf { it.isNotBlank() && it != "*" } ?: continue
             var seen = 0
             val pageKeys = mutableSetOf<String>()
@@ -399,7 +405,7 @@ class StalkerPortal(
                     val id = row.string("id")
                     val title = row.string("name")
                     val command = row.string("cmd")
-                    if (id.isBlank() || command.isBlank() || row.string("is_series") == "1" ||
+                    if (id.isBlank() || command.isBlank() || isCensored(row.string("censored")) || row.string("is_series") == "1" ||
                         (row["series"] as? JsonArray)?.isNotEmpty() == true ||
                         !SportsReplayFilter.isReplayItem(category, title)
                     ) {
@@ -488,6 +494,7 @@ class StalkerPortal(
                     streamRef = "",
                     stalkerCmd = cmd,
                     providerItemId = id,
+                    isAdult = isCensored(row.string("censored")),
                 ),
             )
         }
@@ -869,6 +876,9 @@ class StalkerPortal(
         }
         throw IOException("Invalid reply to portal $action")
     }
+
+    private fun isCensored(flag: String): Boolean =
+        flag.trim().let { it.equals("true", ignoreCase = true) || (it.toDoubleOrNull() ?: 0.0) > 0.0 }
 
     private class MissingEndpoint : IOException()
     private fun JsonElement.asObject() = this as? JsonObject ?: throw IOException("Unexpected portal reply")

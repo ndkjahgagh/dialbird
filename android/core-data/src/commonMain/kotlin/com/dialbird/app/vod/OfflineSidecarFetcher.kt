@@ -7,6 +7,7 @@ import com.dialbird.app.data.ingest.HttpBufferedResponse
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.net.urlEncodeFormUtf8
 import com.dialbird.app.data.platformNormalizeNfkd
+import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexExternalSubtitle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -40,6 +41,7 @@ internal object OfflineSidecarFetcher {
         StreamUrlResolver.PLACEHOLDER_XTREAM_PASS,
         StreamUrlResolver.PLACEHOLDER_BASIC_AUTH,
     )
+    private const val PLEX_LIBRARY_PATH = "/library/"
     private val EXTRA_AUTH_QUERY_PARAMS = setOf(
         "x-plex-token",
         "x-emby-token",
@@ -162,6 +164,14 @@ internal object OfflineSidecarFetcher {
         fileSystem: FileSystem,
         checkPartSuffix: Boolean = false,
     ): Path? {
+        val candidate = pathInDirOrNull(rawPath, normalizedDir) ?: return null
+        if (isPathInsideDir(rawPath, normalizedDir)) return candidate
+        if (fileSystem.exists(candidate)) return candidate
+        if (checkPartSuffix && fileSystem.exists("${candidate}.part".toPath())) return candidate
+        return null
+    }
+
+    private fun pathInDirOrNull(rawPath: String, normalizedDir: Path): Path? {
         val clean = rawPath.trim()
         if (clean.isEmpty() || clean.startsWith("http://", true) || clean.startsWith("https://", true)) return null
         if (clean.split('/', '\\').any { it == ".." }) return null
@@ -169,11 +179,7 @@ internal object OfflineSidecarFetcher {
         if (parsed.parent == normalizedDir) return parsed
         val name = parsed.name.trim()
         if (name.isEmpty() || name == "." || name == ".." || '/' in name || '\\' in name) return null
-        val candidate = (normalizedDir / name).normalized()
-        if (candidate.parent != normalizedDir) return null
-        if (fileSystem.exists(candidate)) return candidate
-        if (checkPartSuffix && fileSystem.exists("${candidate}.part".toPath())) return candidate
-        return null
+        return (normalizedDir / name).normalized().takeIf { it.parent == normalizedDir }
     }
 
     fun rebaseEntryIfNeeded(
@@ -183,6 +189,30 @@ internal object OfflineSidecarFetcher {
     ): Pair<VodDownloadEntity, Path?> {
         val targetPath = rebasePathIntoDir(entry.localPath, normalizedDir, fileSystem, checkPartSuffix = true)
             ?: return entry to null
+        return rebaseEntryOnto(entry, targetPath, normalizedDir, fileSystem) to targetPath
+    }
+
+    /**
+     * Like [rebaseEntryIfNeeded], but an unfinished row does not need an existing file: a paused
+     * transcode or a queued download has no `.part`, and must still start in the current directory.
+     */
+    fun rebaseEntryForDownload(
+        entry: VodDownloadEntity,
+        normalizedDir: Path,
+        fileSystem: FileSystem,
+    ): Pair<VodDownloadEntity, Path?> {
+        val (rebased, existingPath) = rebaseEntryIfNeeded(entry, normalizedDir, fileSystem)
+        if (existingPath != null || entry.status == VodDownloadEntity.STATUS_COMPLETED) return rebased to existingPath
+        val targetPath = pathInDirOrNull(entry.localPath, normalizedDir) ?: return entry to null
+        return rebaseEntryOnto(entry, targetPath, normalizedDir, fileSystem) to targetPath
+    }
+
+    private fun rebaseEntryOnto(
+        entry: VodDownloadEntity,
+        targetPath: Path,
+        normalizedDir: Path,
+        fileSystem: FileSystem,
+    ): VodDownloadEntity {
         val nextLocalPath = targetPath.toString()
         val nextPosterUrl = if (entry.posterUrl.isNotBlank() &&
             !entry.posterUrl.startsWith("http://", true) &&
@@ -224,7 +254,7 @@ internal object OfflineSidecarFetcher {
         } else {
             entry.subtitleSidecarsJson
         }
-        val updatedEntry = if (nextLocalPath != entry.localPath ||
+        return if (nextLocalPath != entry.localPath ||
             nextPosterUrl != entry.posterUrl ||
             nextSidecarsJson != entry.subtitleSidecarsJson
         ) {
@@ -236,7 +266,44 @@ internal object OfflineSidecarFetcher {
         } else {
             entry
         }
-        return updatedEntry to targetPath
+    }
+
+    /**
+     * Moves a stored Plex media or subtitle reference onto [baseUrl], the route in use now. The stored
+     * origin is only the route that was active at enqueue time. Returns "" when it is not a Plex library path.
+     */
+    fun rebasePlexUrlOntoBase(rawUrl: String, baseUrl: String): String {
+        val clean = rawUrl.trim()
+        val pathAndQuery = if (clean.startsWith("http://", true) || clean.startsWith("https://", true)) {
+            val parsed = clean.toParsedHttpUrlOrNull() ?: return ""
+            parsed.encodedPath + parsed.encodedQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+        } else {
+            clean
+        }
+        // Drop any reverse-proxy prefix of the old route. The new base brings its own.
+        val libraryIndex = pathAndQuery.substringBefore('?').indexOf(PLEX_LIBRARY_PATH)
+        if (libraryIndex < 0) return ""
+        return stripAuthFromUrl(
+            PlexClient.resolveServerRelativeUrl(baseUrl, pathAndQuery.substring(libraryIndex)),
+        )
+    }
+
+    /** Remote sidecars must share the media request's origin, or they are skipped after a route change. */
+    fun rebasePlexSidecarsOntoRequest(rawJson: String, requestUrl: String): String {
+        if (rawJson.isBlank() || rawJson.trim() == "[]") return rawJson
+        val base = requestUrl.trim().substringBefore('?').substringBefore(PLEX_LIBRARY_PATH, missingDelimiterValue = "")
+        if (base.isEmpty()) return rawJson
+        val sidecars = runCatching {
+            plexJson.decodeFromString<List<PlexExternalSubtitle>>(rawJson)
+        }.getOrNull() ?: return rawJson
+        val rebased = sidecars.map { sub ->
+            val url = sub.url.trim()
+            val isRemote = url.startsWith("http://", true) || url.startsWith("https://", true)
+            val moved = if (isRemote && !isStrictSameOrigin(url, requestUrl)) rebasePlexUrlOntoBase(url, base) else ""
+            if (moved.isEmpty()) sub else sub.copy(url = moved)
+        }
+        if (rebased == sidecars) return rawJson
+        return runCatching { plexJson.encodeToString(rebased) }.getOrDefault(rawJson)
     }
 
     fun usedStorageBytes(

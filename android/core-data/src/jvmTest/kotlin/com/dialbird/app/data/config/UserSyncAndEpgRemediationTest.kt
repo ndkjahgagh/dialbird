@@ -3,6 +3,7 @@ package com.dialbird.app.data.config
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.FavoriteChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
@@ -32,6 +33,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -546,5 +548,133 @@ class UserSyncAndEpgRemediationTest {
         assertTrue(saved)
         assertTrue(stats.exists)
         assertNotNull(StartupCatalogCache.readPath(true, false, "startup_catalog_v1.json".toPath(), fs))
+    }
+
+    @Test
+    fun undeletableProfileMediaDoesNotStopTheRestOfTheSyncAndIsRetried() = runBlocking {
+        val db = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val attempts = mutableListOf<String>()
+            val prefs = InMemoryPreferencesStore()
+            val repo = UserSyncRepository(
+                db, prefs, InMemorySecretStore(),
+                nowMs = { 20_000L },
+                purgeProfileDownloads = { id ->
+                    attempts += id
+                    check(id != "locked") { "File in use" }
+                },
+            )
+            for (id in listOf("locked", "free")) db.userProfileDao().upsert(UserProfileEntity(id = id, name = id))
+            val incoming = UserSyncPayload(
+                exportedAtEpochMs = 10_000L, deviceId = "dev-b",
+                profiles = listOf("locked", "free").map {
+                    SyncedProfile(id = it, name = "", updatedAtEpochMs = 10_000L, deleted = true)
+                },
+                uxSettings = SyncedUxSettings(rewindOnResumeSec = 7, updatedAtEpochMs = 10_000L),
+                vodWatchlist = listOf(
+                    VodWatchlistItem(itemKey = "plex:plex:1", itemKind = "plex", itemId = "1", sourceId = "plex", title = "Saved", updatedAtEpochMs = 10_000L),
+                ),
+                followedProgrammes = listOf(FollowedProgrammeRule(id = "rule", titleQuery = "News", updatedAtEpochMs = 10_000L)),
+                enabledAppModules = EnabledAppModules(plex = true),
+                enabledAppModulesUpdatedAtEpochMs = 10_000L,
+            )
+            repo.applyMergedPayload(incoming)
+            assertEquals(listOf("locked", "free"), attempts)
+            assertEquals(setOf("locked", "free"), repo.loadTombstones().profileTombstones.keys)
+            assertEquals(7, UxPreferencesStore.readUxSettings(prefs).rewindOnResumeSec)
+            assertEquals(listOf("Saved"), UxPreferencesStore.readVodWatchlist(prefs).map { it.title })
+            assertEquals(listOf("rule"), UxPreferencesStore.readFollowedProgrammes(prefs).map { it.id })
+            assertEquals(true, ModuleGatingPolicy.readPersistedModulesOrNull(prefs)?.plex)
+
+            repo.applyMergedPayload(incoming)
+            assertEquals(listOf("locked", "free", "locked", "free"), attempts)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun bulkRemovalsStayDeletedAfterAnotherDeviceSyncs() = runBlocking {
+        var now = 1_700_000_000_000L
+        var remote: String? = null
+        val transport = WebDavSyncTransport(
+            rawExecutor = { spec ->
+                if (spec.method == "PUT") {
+                    remote = checkNotNull(spec.rawBody).decodeToString()
+                    HttpRawResponse(204, spec.url, ByteArray(0))
+                } else {
+                    remote?.let { HttpRawResponse(200, spec.url, it.encodeToByteArray()) }
+                        ?: HttpRawResponse(404, spec.url, ByteArray(0))
+                }
+            },
+        )
+        val config = UserSyncConfig(
+            enabled = true, backend = UserSyncBackend.WEBDAV, webDavBaseUrl = "https://dav.example.com/sync",
+            webDavUsername = "alice", webDavPassword = "fixture-password", syncPassphrase = "fixture-passphrase",
+        )
+        val dbA = DialbirdDatabase.buildJvmInMemoryDatabase()
+        val dbB = DialbirdDatabase.buildJvmInMemoryDatabase()
+        try {
+            val a = UserSyncRepository(dbA, InMemoryPreferencesStore(), InMemorySecretStore(), transport, nowMs = { now })
+            val b = UserSyncRepository(dbB, InMemoryPreferencesStore(), InMemorySecretStore(), transport, nowMs = { now })
+            suspend fun UserSyncRepository.sync(): UserSyncPayload {
+                now += 1_000L
+                val result = syncNow(config, deviceId = if (this === a) "a" else "b")
+                return assertIs<UserSyncResult.Success>(result, result.toString()).mergedPayload.also { now += 1_000L }
+            }
+            val favorites = (1..700).map { "fav-$it" }
+            val prefs = (1..2_100).map { "pref-$it" }
+            dbA.favoriteDao().upsertAll(favorites.map { FavoriteChannelEntity(channelId = it, addedEpochSec = 1L) })
+            dbA.channelPrefDao().upsertAll(prefs.map { ChannelPrefEntity(channelId = it, hidden = true) })
+            a.sync()
+            b.sync()
+            assertEquals(favorites.size, dbB.favoriteDao().getAllAcrossProfiles().size)
+            assertEquals(prefs.size, dbB.channelPrefDao().getAll().size)
+
+            dbA.favoriteDao().deleteAllProfiles()
+            a.recordFavoriteChanges(UserProfileEntity.DEFAULT_ID, emptyList(), favorites)
+            prefs.chunked(400).forEach { dbA.channelPrefDao().deleteByIds(it) }
+            a.recordChannelPrefsDeleted(prefs)
+            a.sync()
+            b.sync()
+            val last = a.sync()
+            for (db in listOf(dbA, dbB)) {
+                assertTrue(db.favoriteDao().getAllAcrossProfiles().isEmpty())
+                assertTrue(db.channelPrefDao().getAll().isEmpty())
+            }
+            assertEquals(favorites.toSet(), last.favorites.filter { it.deleted }.map { it.channelId }.toSet())
+            assertEquals(prefs.toSet(), last.channelPrefs.filter { it.deleted }.map { it.channelId }.toSet())
+        } finally {
+            dbA.close()
+            dbB.close()
+        }
+    }
+
+    @Test
+    fun oversizedUploadDropsOnlyItsOldestTombstones() {
+        val active = SyncedFavorite(channelId = "active", updatedAtEpochMs = 1L)
+        val payload = UserSyncPayload(
+            favorites = listOf(active) + (1..3_000).map {
+                SyncedFavorite(channelId = "gone-$it", updatedAtEpochMs = 1_000L + it, deleted = true)
+            },
+        )
+        fun decode(json: String) = UserSyncRepository.syncPayloadJson.decodeFromString<UserSyncPayload>(json)
+        val encoded = UserSyncRepository.encryptWithinSizeLimit(payload) { json ->
+            if (decode(json).favorites.size > 1_000) {
+                throw BackupValidationException(BackupValidationError.TOO_LARGE, "Too large")
+            }
+            json
+        }
+        val kept = decode(encoded).favorites
+        assertEquals(active, kept.single { !it.deleted })
+        val deleted = kept.filter { it.deleted }.map { it.updatedAtEpochMs }
+        assertTrue(deleted.size >= UserSyncRepository.MAX_FAVORITE_TOMBSTONES)
+        assertEquals((4_000L downTo 4_001L - deleted.size).toList(), deleted.sortedDescending())
+
+        assertFailsWith<BackupValidationException> {
+            UserSyncRepository.encryptWithinSizeLimit(payload.copy(favorites = listOf(active))) {
+                throw BackupValidationException(BackupValidationError.TOO_LARGE, "Too large")
+            }
+        }
     }
 }

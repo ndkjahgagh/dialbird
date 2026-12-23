@@ -124,6 +124,13 @@ actual open class SmbRecordingStorageBase actual constructor() {
         private const val SMB_RECONNECT_WINDOW_MS = 45_000L
         private const val SMB_STAGE_BUFFER_BYTES = 64 * 1024
         private const val HEALTHY_BYTES_TO_RESET_RECONNECT = 1024L * 1024L
+
+        // After an abrupt network loss the NAS can keep the previous handle open for minutes. A reconnect
+        // must be allowed next to it, so never request an access right that the share mode does not grant.
+        internal val RECORDING_SINK_ACCESS: Set<AccessMask> =
+            EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.GENERIC_READ)
+        internal val RECORDING_SINK_SHARE: Set<SMB2ShareAccess> =
+            EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ, SMB2ShareAccess.FILE_SHARE_WRITE)
         private val HOSTNAME_RE =
             Regex("""^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$""")
     }
@@ -514,7 +521,6 @@ actual open class SmbRecordingStorageBase actual constructor() {
             try {
                 sessionHandle = connectAndAuthenticate(normalizedCfg)
                 ensureDirectoryPath(sessionHandle.share, cleanSubdir)
-                val access = EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.GENERIC_READ, AccessMask.DELETE)
                 val disposition = if (reopen) {
                     SMB2CreateDisposition.FILE_OPEN
                 } else {
@@ -522,9 +528,9 @@ actual open class SmbRecordingStorageBase actual constructor() {
                 }
                 smbFile = sessionHandle.share.openFile(
                     relativePath,
-                    access,
+                    RECORDING_SINK_ACCESS,
                     EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
-                    EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ, SMB2ShareAccess.FILE_SHARE_WRITE),
+                    RECORDING_SINK_SHARE,
                     disposition,
                     EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
                 )

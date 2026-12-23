@@ -211,10 +211,13 @@ class V340CodexAuditCoreDataTest {
             assertTrue(ConfigBackupCodec.urlMayContainCredentials("https://epg.example.com/feed/a0b1c2d3e4f56789$suffix"))
         }
         assertFalse(ConfigBackupCodec.urlMayContainCredentials("https://epg.example.com/feed/schedule.xml.gz"))
-        for (name in listOf("La Sexta", "Sexto", "Sexton News")) {
+        for (name in listOf("La Sexta", "Sexto", "Sexton News", "Sextet", "Sextant", "Sextuplets")) {
             assertFalse(com.dialbird.app.data.config.ParentalGate.isAdultCategory(name), name)
         }
-        for (name in listOf("Sex", "Sexe", "Sexo", "Sexy", "Sexual", "Sexxx")) {
+        for (name in listOf(
+            "Sex", "Sexe", "Sexo", "Sexy", "Sexual", "Sexxx", "SEXFILME", "Sexfilm", "SEXKANAL", "SEXSHOP",
+            "Sexting", "Sexchat", "SexTV", "Sex Videos", "Sextape", "Sextoys", "Sextube",
+        )) {
             assertTrue(com.dialbird.app.data.config.ParentalGate.isAdultCategory(name), name)
         }
     }

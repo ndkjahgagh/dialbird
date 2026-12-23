@@ -6,6 +6,7 @@ import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.PlatformTrust
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import com.dialbird.app.data.playback.ProxyTrustStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineStart
@@ -275,6 +276,9 @@ actual class IptvHttpClient private constructor(
         reqBuilder.tag(OriginZonePolicy::class.java, policy)
         if (spec.rawBody != null && spec.rawBody.isNotEmpty() && IptvHttpSecurity.containsJsonCredentialKeys(spec.rawBody, StreamUrlResolver.activeConfiguredSecrets())) {
             reqBuilder.tag(RawBodyCredentialsTag::class.java, RawBodyCredentialsTag)
+        }
+        if (spec.rejectMethodRewrite) {
+            reqBuilder.tag(RejectMethodRewriteTag::class.java, RejectMethodRewriteTag)
         }
 
         val methodUpper = spec.method.trim().uppercase(Locale.ROOT)
@@ -1000,8 +1004,13 @@ actual class IptvHttpClient private constructor(
                         rootOriginHost = rootOriginHost,
                     ),
                 )
-                if (!preserveMethod && currentRequest.method != "GET" && currentRequest.method != "HEAD") {
-                    nextBuilder.method("GET", null)
+                val nextMethod = GuardedHttpExecutor.redirectedMethod(
+                    method = currentRequest.method,
+                    statusCode = response.code,
+                    rejectMethodRewrite = currentRequest.tag(RejectMethodRewriteTag::class.java) != null,
+                )
+                if (nextMethod != currentRequest.method) {
+                    nextBuilder.method(nextMethod, null)
                     // Drop body-credential tag once POST/PUT/PATCH body is stripped on 301/302/303 redirect.
                     nextBuilder.tag(RawBodyCredentialsTag::class.java, null)
                 }
@@ -1088,6 +1097,8 @@ actual class IptvHttpClient private constructor(
     }
 
     private object RawBodyCredentialsTag
+
+    private object RejectMethodRewriteTag
 
     actual companion object {
         actual val COIL_ACCEPT_HEADER: String = IptvHttpSecurity.COIL_ACCEPT_HEADER
@@ -1323,13 +1334,19 @@ actual class IptvHttpClient private constructor(
         actual fun clearNegativeDnsCache() {
             sharedDns.clearNegativeCache()
             imageNegativeDns.clearNegativeCache()
+            ProxyTrustStore.guardedDns.clearNegativeCache()
+        }
+
+        actual fun clearDnsCaches() {
+            sharedDns.clearPositiveCache()
+            imageNegativeDns.clearPositiveCache()
+            ProxyTrustStore.guardedDns.clearPositiveCache()
+            clearNegativeDnsCache()
         }
 
         actual fun configureDoh(enabled: Boolean, providerId: String) {
             PublicDohResolver.configure(enabled = enabled, providerId = providerId)
-            sharedDns.clearPositiveCache()
-            imageNegativeDns.clearPositiveCache()
-            clearNegativeDnsCache()
+            clearDnsCaches()
         }
 
         actual fun isDohEnabled(): Boolean = PublicDohResolver.isEnabled()
@@ -1338,9 +1355,7 @@ actual class IptvHttpClient private constructor(
 
         actual fun hydrateDohPrefs(prefs: PreferencesStore) {
             PublicDohResolver.hydrateFromPrefs(prefs)
-            sharedDns.clearPositiveCache()
-            imageNegativeDns.clearPositiveCache()
-            clearNegativeDnsCache()
+            clearDnsCaches()
         }
 
         actual fun isRetryableStaleStreamIo(e: IOException): Boolean =

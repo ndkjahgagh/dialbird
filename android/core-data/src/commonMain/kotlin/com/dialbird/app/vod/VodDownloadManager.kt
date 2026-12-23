@@ -409,7 +409,7 @@ class VodDownloadManager(
             ConcurrentDownloadCoordinator.withClaim(key) {
                 val rawFreshEntry = dao.getById(cleanId)
                     ?: throw CancellationException("VOD download record missing: $cleanId")
-                val (freshEntry, rebasedPath) = OfflineSidecarFetcher.rebaseEntryIfNeeded(
+                val (freshEntry, rebasedPath) = OfflineSidecarFetcher.rebaseEntryForDownload(
                     entry = rawFreshEntry,
                     normalizedDir = normalizedDir,
                     fileSystem = fileSystem,
@@ -422,12 +422,22 @@ class VodDownloadManager(
                 if (freshEntry.status == VodDownloadEntity.STATUS_COMPLETED && fileSystem.exists(freshTargetPath)) {
                     return@withClaim freshEntry
                 }
+                val transferEntry = if (freshEntry.sourceId == "plex" && request != null) {
+                    freshEntry.copy(
+                        subtitleSidecarsJson = OfflineSidecarFetcher.rebasePlexSidecarsOntoRequest(
+                            freshEntry.subtitleSidecarsJson,
+                            request.url,
+                        ),
+                    )
+                } else {
+                    freshEntry
+                }
                 val secrets = secretProvider?.getSecrets(freshEntry.sourceId) ?: SourceSecrets()
                 val preExtraTokens = collectPreResolutionSensitiveTokens(freshEntry, request, posterHeaders)
                 transferEngine.executeClaimedDownload(
                     cleanId = cleanId,
                     transferKey = key,
-                    entry = freshEntry,
+                    entry = transferEntry,
                     normalizedDir = normalizedDir,
                     targetPath = freshTargetPath,
                     partPath = partPathFor(freshTargetPath),
@@ -510,7 +520,7 @@ class VodDownloadManager(
             if (row.sourceId == "plex" && row.downloadMode != PlexDownloadMode.ORIGINAL.name) continue
             val cleanId = runCatching { sanitizeIdComponent(row.downloadId) }.getOrNull() ?: continue
             val key = transferKey(cleanId)
-            if (ConcurrentDownloadCoordinator.hasActiveTransfer(key)) continue
+            if (ConcurrentDownloadCoordinator.hasActiveTransfer(key) || ConcurrentDownloadCoordinator.isClaimed(key)) continue
             ConcurrentDownloadCoordinator.withClaim(key) {
                 if (ConcurrentDownloadCoordinator.hasActiveTransfer(key)) return@withClaim
                 val fresh = dao.getById(cleanId) ?: return@withClaim
@@ -790,6 +800,10 @@ class VodDownloadManager(
 
         fun stripAuthFromUrl(rawUrl: String): String =
             OfflineSidecarFetcher.stripAuthFromUrl(rawUrl)
+
+        /** Moves a stored Plex library URL onto the route in use now, or returns "" if it is not one. */
+        fun rebasePlexUrlOntoBase(rawUrl: String, baseUrl: String): String =
+            OfflineSidecarFetcher.rebasePlexUrlOntoBase(rawUrl, baseUrl)
 
         fun sanitizeSubtitleSidecarsJson(rawJson: String): String =
             OfflineSidecarFetcher.sanitizeSubtitleSidecarsJson(rawJson)

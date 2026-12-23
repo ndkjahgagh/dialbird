@@ -384,7 +384,8 @@ object UxPreferenceKeys {
 object UxPreferencesStore {
     private const val MAX_ACTIVE_WATCHLIST_ITEMS = ConfigBackupCodec.MAX_VOD_WATCHLIST
     private const val MAX_ACTIVE_FOLLOWED_RULES = ConfigBackupCodec.MAX_FOLLOWED_PROGRAMMES
-    private const val MAX_WATCHLIST_TOMBSTONES = 500
+    // Every active item can be removed between two syncs, and a forgotten removal is undone by the next one.
+    private const val MAX_WATCHLIST_TOMBSTONES = MAX_ACTIVE_WATCHLIST_ITEMS
     private const val MAX_FOLLOWED_TOMBSTONES = 500
     const val DEFAULT_MAX_SPEED_TEST_ENTRIES = 50
 

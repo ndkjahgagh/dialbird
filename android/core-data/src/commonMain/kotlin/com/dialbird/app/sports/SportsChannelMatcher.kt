@@ -743,6 +743,10 @@ class SportsChannelMatcher(
         }
         val acceptedDates = setOfNotNull(leagueDate?.toString(), localDate?.toString())
         val acceptedYears = setOfNotNull(leagueDate?.year, localDate?.year)
+        // Providers name January-June games by the year the season started ("NFL 2026 Week 18").
+        val seasonStartYear = leagueDate
+            ?.takeIf { leagueKeyLow in CROSS_YEAR_SEASON_LEAGUES && it.month.number <= 6 }
+            ?.let { it.year - 1 }
         val leagueDateRegexes = leagueDate?.let(::buildDateRegexes).orEmpty()
         val localDateRegexes = if (localDate != null && localDate != leagueDate) buildDateRegexes(localDate) else emptyList()
 
@@ -763,6 +767,7 @@ class SportsChannelMatcher(
                 false
             }
             if (!teamMatch) continue
+            val titleDates = com.dialbird.app.data.mapping.SportsReplayFilter.replayTitleDates(rep.title)
             if (acceptedYears.isNotEmpty()) {
                 val titleYears = REPLAY_TITLE_YEAR_RE.findAll(REPLAY_RESOLUTION.replace(rep.title, " "))
                     .flatMap { hit ->
@@ -771,10 +776,12 @@ class SportsChannelMatcher(
                         if (suffix == (year + 1) % 100) listOf(year, year + 1) else listOf(year)
                     }
                     .toList()
-                if (titleYears.isNotEmpty() && titleYears.none { it in acceptedYears }) continue
+                // Without an upload time, last season's replay of the same matchup is indistinguishable.
+                val seasonYearAccepted = seasonStartYear != null && rep.addedEpochSec > 0L && titleDates.isEmpty() &&
+                    seasonStartYear in titleYears
+                if (titleYears.isNotEmpty() && titleYears.none { it in acceptedYears } && !seasonYearAccepted) continue
             }
 
-            val titleDates = com.dialbird.app.data.mapping.SportsReplayFilter.replayTitleDates(rep.title)
             if (acceptedDates.isNotEmpty() && titleDates.isNotEmpty() && titleDates.none { it in acceptedDates }) continue
             val titleLow = rep.title.lowercase()
             val leagueDateHit = leagueDateRegexes.any { it.containsMatchIn(titleLow) }
@@ -879,6 +886,10 @@ class SportsChannelMatcher(
         private val US_TIMEZONE_LEAGUES = setOf(
             "nfl", "nba", "wnba", "mlb", "nhl", "mls", "cfb", "ncaaf", "ncaab", "ncaaw",
             "college-baseball", "college-softball", "sec", "ufc",
+        )
+        private val CROSS_YEAR_SEASON_LEAGUES = setOf(
+            "nfl", "cfb", "ncaaf", "nba", "nhl", "ncaab", "ncaaw",
+            "epl", "ucl", "uel", "laliga", "bundesliga", "seriea", "ligue1",
         )
         private val SCHOOL_FOLLOWING_QUALIFIERS = setOf(
             "STATE", "ST", "TECH", "SOUTHERN", "A", "AM", "CHRISTIAN", "INTERNATIONAL", "OH", "FL",

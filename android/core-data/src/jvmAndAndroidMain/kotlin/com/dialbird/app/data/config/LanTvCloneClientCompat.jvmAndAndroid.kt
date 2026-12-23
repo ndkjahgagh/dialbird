@@ -11,6 +11,7 @@ import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -234,6 +235,7 @@ actual open class LanTvCloneClientBase actual constructor() {
             override fun lookup(hostname: String): List<InetAddress> = orderedAddresses
         }
         val client = OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
             .dns(pinnedDns)
             .sslSocketFactory(sslCtx.socketFactory, pinnedTrustManager)
             .hostnameVerifier { _, _ -> true }

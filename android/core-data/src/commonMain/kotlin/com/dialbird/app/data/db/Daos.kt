@@ -166,6 +166,8 @@ data class ChannelGuideAliasRow(
     val catchupDays: Int,
     val rawGroup: String = "",
     val visibility: String = "visible",
+    /** Provider's own number for a channel without a guide ID. Meaningful only in that source's feeds. */
+    val sourceLocalId: String = "",
 )
 
 data class DedupRow(
@@ -426,7 +428,8 @@ interface ChannelDao {
     suspend fun searchChannelsLike(query: String, limit: Int = 200): List<ChannelEntity>
 
     @Query(
-        "SELECT c.sourceId, c.tvgIdLower, c.title, c.tvgName, CASE WHEN c.hasCatchup AND c.catchupDays <= 0 THEN 14 ELSE c.catchupDays END AS catchupDays, c.rawGroup, c.visibility FROM channels c " +
+        "SELECT c.sourceId, c.tvgIdLower, c.title, c.tvgName, CASE WHEN c.hasCatchup AND c.catchupDays <= 0 THEN 14 ELSE c.catchupDays END AS catchupDays, c.rawGroup, c.visibility, " +
+            "CASE WHEN c.tvgIdLower LIKE 'dialbird-name:%' THEN c.tvgId ELSE '' END AS sourceLocalId FROM channels c " +
             "INNER JOIN playlist_sources s ON c.sourceId = s.id WHERE s.enabled = 1"
     )
     suspend fun getEnabledGuideAliasRows(): List<ChannelGuideAliasRow>

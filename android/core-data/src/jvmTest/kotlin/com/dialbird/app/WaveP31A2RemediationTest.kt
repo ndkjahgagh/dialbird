@@ -27,6 +27,7 @@ import com.dialbird.app.data.ingest.XmltvLimitExceededException
 import com.dialbird.app.data.ingest.XmltvPullCallbacks
 import com.dialbird.app.data.ingest.platformIsTransientSyncStreamAbort
 import com.dialbird.app.data.mapping.SmartChannelMapper
+import com.dialbird.app.data.playback.OriginBoundPlaybackProxy
 import com.dialbird.app.sports.MetroRegionConfig
 import com.dialbird.app.sports.UserMarketPrefs
 import kotlinx.coroutines.runBlocking
@@ -375,6 +376,7 @@ class WaveP31A2RemediationTest {
         assertEquals(Proxy.NO_PROXY, IptvHttpClient.sharedBaseClient.proxy)
         assertEquals(Proxy.NO_PROXY, IptvHttpClient.createGuardedClient().proxy)
         assertEquals(Proxy.NO_PROXY, IptvHttpClient.createArtworkHttpClient().proxy)
+        assertEquals(Proxy.NO_PROXY, OriginBoundPlaybackProxy.defaultClient().proxy)
     }
 
     @Test

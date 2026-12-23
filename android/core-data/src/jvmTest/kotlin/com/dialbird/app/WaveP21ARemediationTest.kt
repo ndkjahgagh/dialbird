@@ -307,6 +307,29 @@ class WaveP21ARemediationTest {
     }
 
     @Test
+    fun anExplicitZeroOptsAChannelOutOfTheHeaderCatchupDefault() {
+        val entries = listOf("tvg-rec=\"0\"", "catchup-days=\"0\"", "", "catchup-days=\"0\" catchup=\"append\"")
+        val m3u = buildString {
+            appendLine("""#EXTM3U catchup="append" catchup-days="7" catchup-source="&cutv={Y}-{m}-{d}"""")
+            entries.forEachIndexed { index, attrs ->
+                appendLine("""#EXTINF:-1 tvg-id="ch$index" $attrs group-title="News",Channel $index""")
+                appendLine("https://cdn.example.com/live/$index.ts")
+            }
+        }
+        val rows = M3uStreamParser.parse(
+            text = m3u, redactionCtx = UrlRedactionContext(sourceId = "s1"), includeSportsReplayVod = false,
+        ).candidates
+        assertEquals(listOf(false, false, true, true), rows.map { it.hasCatchup })
+        for (declined in rows.take(2)) {
+            assertEquals("", declined.catchupType)
+            assertEquals("", declined.catchupSource)
+            assertEquals(0, declined.catchupDays)
+        }
+        assertEquals(7, rows[2].catchupDays)
+        assertEquals("append", rows[3].catchupType)
+    }
+
+    @Test
     fun m218_m219_p07_m3uHeaderCatchupRelativeSourceAndVodFastSkip() {
         val m3u = """
             #EXTM3U catchup="append" catchup-days="7" catchup-source="&cutv={Y}-{m}-{d}" catchup-correction="1"

@@ -17,8 +17,17 @@ import com.dialbird.app.vod.ConcurrentDownloadCoordinator
 import com.dialbird.app.vod.VodDownloadManager
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.time.Clock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okio.FileSystem
@@ -117,6 +126,7 @@ class PlexSmartDownloadManager(
 
         for (rule in allEnabledRules) {
             if (!shouldContinue() || stopAllRules) break
+            if (!isRuleCurrent(rule)) continue
             val resolvedAuth = resolveRuleAuth(
                 config = config,
                 rule = rule,
@@ -177,7 +187,7 @@ class PlexSmartDownloadManager(
             val ruleKey = ruleOwnershipKey(rule, serverMachineId)
 
             for (ep in keepWindow) {
-                if (!shouldContinue()) break
+                if (!shouldContinue() || !isRuleCurrent(rule)) break
                 val downloadId = VodDownloadManager.buildScopedPlexDownloadId(
                     profileId = rule.profileId,
                     serverMachineId = serverMachineId,
@@ -224,6 +234,7 @@ class PlexSmartDownloadManager(
 
                 var quotaBreak = false
                 var wifiBreak = false
+                var ruleStopped = false
                 ConcurrentDownloadCoordinator.withClaim("${normalizedDir}|${downloadId}") {
                     val existing = db.vodDownloadDao().getById(downloadId)
                     // M73: Respect explicit user-initiated pause so smart sync does not immediately restart it.
@@ -274,70 +285,81 @@ class PlexSmartDownloadManager(
                         PlexClient.buildImageUrl(cleanBase, thumb, ruleToken)
                     }
 
+                    if (!isRuleCurrent(rule)) {
+                        ruleStopped = true
+                        return@withClaim
+                    }
+
                     onTransferStateChanged?.invoke(downloadId, fullEp.title)
                     val result = try {
-                        if (mode == PlexDownloadMode.ORIGINAL) {
-                            val streamUrl = PlexClient.buildDirectFileUrl(cleanBase, playablePart.key, token = "", download = true)
-                            vodDownloadManager.enqueuePlexOriginal(
-                                downloadId = downloadId,
-                                profileId = rule.profileId,
-                                item = fullEp,
-                                baseUrl = cleanBase,
-                                token = ruleToken,
-                                streamRefOverride = streamUrl,
-                                plexServerMachineId = serverMachineId,
-                                plexUserUuid = ruleUserUuid,
-                            )
-                            markSmartOwnedIfNotManual(downloadsDir, downloadId, ruleKey, fileSystem)
-                            val req = com.dialbird.app.data.config.ResolvedPlaybackRequest(
-                                url = streamUrl,
-                                userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
-                                headers = headers,
-                                allowPrivateLan = allowLan,
-                            )
-                            vodDownloadManager.download(
-                                downloadId = downloadId,
-                                request = req,
-                                wifiOnly = rule.wifiOnly,
-                                maxStorageBytes = maxStorageBytes,
-                                posterDownloadUrl = posterUrl,
-                                posterHeaders = headers,
-                                posterAllowPrivateLan = allowLan,
-                            )
-                        } else {
-                            val configForRule = if (ruleUserUuid.isBlank() && config.activeHomeUserUuid.isNotBlank()) {
-                                config.copy(activeHomeUserUuid = "")
+                        transferWhileRuleEnabled(rule, downloadId) {
+                            if (mode == PlexDownloadMode.ORIGINAL) {
+                                val streamUrl = PlexClient.buildDirectFileUrl(cleanBase, playablePart.key, token = "", download = true)
+                                vodDownloadManager.enqueuePlexOriginal(
+                                    downloadId = downloadId,
+                                    profileId = rule.profileId,
+                                    item = fullEp,
+                                    baseUrl = cleanBase,
+                                    token = ruleToken,
+                                    streamRefOverride = streamUrl,
+                                    plexServerMachineId = serverMachineId,
+                                    plexUserUuid = ruleUserUuid,
+                                )
+                                markSmartOwnedIfNotManual(downloadsDir, downloadId, ruleKey, fileSystem)
+                                val req = com.dialbird.app.data.config.ResolvedPlaybackRequest(
+                                    url = streamUrl,
+                                    userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
+                                    headers = headers,
+                                    allowPrivateLan = allowLan,
+                                )
+                                vodDownloadManager.download(
+                                    downloadId = downloadId,
+                                    request = req,
+                                    wifiOnly = rule.wifiOnly,
+                                    maxStorageBytes = maxStorageBytes,
+                                    posterDownloadUrl = posterUrl,
+                                    posterHeaders = headers,
+                                    posterAllowPrivateLan = allowLan,
+                                )
                             } else {
-                                config
+                                val configForRule = if (ruleUserUuid.isBlank() && config.activeHomeUserUuid.isNotBlank()) {
+                                    config.copy(activeHomeUserUuid = "")
+                                } else {
+                                    config
+                                }
+                                transcodeDownloader.enqueue(
+                                    downloadId = downloadId,
+                                    profileId = rule.profileId,
+                                    item = fullEp,
+                                    mode = mode,
+                                    baseUrl = cleanBase,
+                                    token = ruleToken,
+                                    plexServerMachineId = serverMachineId,
+                                    plexUserUuid = ruleUserUuid,
+                                    effectiveSection = fullEp.librarySectionTitle.takeIf { it.isNotBlank() },
+                                    effectiveRating = fullEp.contentRating.takeIf { it.isNotBlank() },
+                                )
+                                markSmartOwnedIfNotManual(downloadsDir, downloadId, ruleKey, fileSystem)
+                                transcodeDownloader.downloadTranscoded(
+                                    downloadId = downloadId,
+                                    item = fullEp,
+                                    mode = mode,
+                                    config = configForRule,
+                                    baseUrl = cleanBase,
+                                    routeTier = routeTier,
+                                    userUuid = ruleUserUuid.takeIf { it.isNotBlank() },
+                                    wifiOnly = rule.wifiOnly,
+                                    maxStorageBytes = maxStorageBytes,
+                                    tokenOverride = ruleToken,
+                                )
                             }
-                            transcodeDownloader.enqueue(
-                                downloadId = downloadId,
-                                profileId = rule.profileId,
-                                item = fullEp,
-                                mode = mode,
-                                baseUrl = cleanBase,
-                                token = ruleToken,
-                                plexServerMachineId = serverMachineId,
-                                plexUserUuid = ruleUserUuid,
-                                effectiveSection = fullEp.librarySectionTitle.takeIf { it.isNotBlank() },
-                                effectiveRating = fullEp.contentRating.takeIf { it.isNotBlank() },
-                            )
-                            markSmartOwnedIfNotManual(downloadsDir, downloadId, ruleKey, fileSystem)
-                            transcodeDownloader.downloadTranscoded(
-                                downloadId = downloadId,
-                                item = fullEp,
-                                mode = mode,
-                                config = configForRule,
-                                baseUrl = cleanBase,
-                                routeTier = routeTier,
-                                userUuid = ruleUserUuid.takeIf { it.isNotBlank() },
-                                wifiOnly = rule.wifiOnly,
-                                maxStorageBytes = maxStorageBytes,
-                                tokenOverride = ruleToken,
-                            )
                         }
                     } finally {
                         onTransferStateChanged?.invoke(downloadId, null)
+                    }
+                    if (result == null) {
+                        ruleStopped = true
+                        return@withClaim
                     }
 
                     when (result.status) {
@@ -356,7 +378,7 @@ class PlexSmartDownloadManager(
                         }
                     }
                 }
-                if (quotaBreak || wifiBreak) break
+                if (quotaBreak || wifiBreak || ruleStopped) break
             }
         }
 
@@ -366,6 +388,63 @@ class PlexSmartDownloadManager(
             skippedWifi = skippedWifi,
             skippedQuota = skippedQuota,
         )
+    }
+
+    /** An edited rule also ends here. Saving it starts a new evaluation with the new settings. */
+    private suspend fun isRuleCurrent(rule: PlexDownloadRuleEntity): Boolean {
+        val stored = db.plexDownloadRuleDao()
+            .getByKey(rule.profileId, rule.serverMachineId, rule.seriesRatingKey) ?: return false
+        return stored.enabled &&
+            stored.downloadMode == rule.downloadMode &&
+            stored.wifiOnly == rule.wifiOnly &&
+            stored.keepNextUnwatchedCount == rule.keepNextUnwatchedCount
+    }
+
+    /**
+     * Runs [transfer] and stops only it when [rule] is deleted or disabled, so the evaluation can go on
+     * with the other rules. Returns null when the rule stopped it.
+     */
+    private suspend fun transferWhileRuleEnabled(
+        rule: PlexDownloadRuleEntity,
+        downloadId: String,
+        transfer: suspend () -> VodDownloadEntity,
+    ): VodDownloadEntity? = coroutineScope {
+        val stoppedByRule = CompletableDeferred<Unit>()
+        val running = async { transfer() }
+        val watcher = launch {
+            db.plexDownloadRuleDao().observeForProfile(rule.profileId).first { rules ->
+                rules.none {
+                    it.enabled &&
+                        it.serverMachineId == rule.serverMachineId &&
+                        it.seriesRatingKey == rule.seriesRatingKey
+                }
+            }
+            stoppedByRule.complete(Unit)
+            running.cancel()
+        }
+        try {
+            running.await()
+        } catch (c: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (!stoppedByRule.isCompleted) throw c
+            // Cancelling between enqueue and engine startup leaves the row QUEUED.
+            val row = db.vodDownloadDao().getById(downloadId)
+            if (row != null &&
+                (row.status == VodDownloadEntity.STATUS_QUEUED || row.status == VodDownloadEntity.STATUS_DOWNLOADING)
+            ) {
+                db.vodDownloadDao().updateProgress(
+                    downloadId = downloadId,
+                    bytesDownloaded = row.bytesDownloaded,
+                    totalBytes = row.totalBytes,
+                    status = VodDownloadEntity.STATUS_PAUSED,
+                    errorDetail = "",
+                    updatedAtEpochMs = Clock.System.now().toEpochMilliseconds(),
+                )
+            }
+            null
+        } finally {
+            watcher.cancel()
+        }
     }
 
     private fun estimateDownloadBytes(

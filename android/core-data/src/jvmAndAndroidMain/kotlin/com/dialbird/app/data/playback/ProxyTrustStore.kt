@@ -9,6 +9,7 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import java.io.IOException
 import java.net.InetAddress
+import java.net.Proxy
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
@@ -160,6 +161,8 @@ internal object ProxyTrustStore {
     }
 
     fun defaultClient(cookieJar: okhttp3.CookieJar = PlaybackProxyCookieJar()): OkHttpClient = applyTo(OkHttpClient.Builder())
+        // The socket guards below judge the connected peer, which must be the origin and not a system proxy.
+        .proxy(Proxy.NO_PROXY)
         .dns(guardedDns)
         .cookieJar(cookieJar)
         .addNetworkInterceptor(IptvHttpClient.SocketZoneGuardInterceptor(defaultAllowPrivateLan = false))

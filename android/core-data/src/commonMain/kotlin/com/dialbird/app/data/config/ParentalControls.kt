@@ -1,6 +1,7 @@
 package com.dialbird.app.data.config
 
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.mapping.ChannelFeedKeys
 import com.dialbird.app.data.platformElapsedRealtimeMs
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
@@ -37,7 +38,7 @@ data class ParentRules(
     }
     private val feedIds: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         if (channels.isEmpty()) emptySet()
-        else channels.mapNotNullTo(HashSet()) { if (it.startsWith("feed:")) it.removePrefix("feed:") else null }
+        else channels.mapNotNullTo(HashSet()) { if (it.startsWith(FEED_LOCK_PREFIX)) it.removePrefix(FEED_LOCK_PREFIX) else null }
     }
     private val adultCacheLock = SynchronizedObject()
     private val adultGroupCache = HashMap<String, Boolean>()
@@ -59,12 +60,60 @@ data class ParentRules(
     fun blocks(id: String, group: String, identity: String): Boolean {
         if (!restricted) return false
         if (id in channels ||
-            (identity.isNotEmpty() && identity in feedIds) ||
+            isFeedLocked(identity) ||
             (group.isNotBlank() && foldedGroups.isNotEmpty() && group.trim().lowercase() in foldedGroups)
         ) {
             return true
         }
         return blockAdult && isAdultGroupCached(group)
+    }
+
+    /** A lock stored without a country suffix covers every country's copy of that feed. */
+    private fun isFeedLocked(identity: String): Boolean {
+        if (identity.isEmpty() || feedIds.isEmpty()) return false
+        if (identity in feedIds) return true
+        val unsuffixed = ChannelFeedKeys.withoutRegion(identity) ?: return false
+        return unsuffixed in feedIds
+    }
+
+    /** Lock state shown for [channel]; [idsByCanonicalKey] lists the catalog's channel IDs per canonical key. */
+    fun isChannelLocked(channel: ChannelEntity, idsByCanonicalKey: Map<String, Set<String>>): Boolean =
+        channel.channelId in channels || isFeedLocked(channel.canonicalKey) ||
+            (channel.canonicalKey.isNotEmpty() && idsByCanonicalKey[channel.canonicalKey].orEmpty().any { it in channels })
+
+    /**
+     * Adds or clears the lock on [channel] and its copies. Clearing a lock stored without a country suffix
+     * must not silently open another country's station, so the other feeds it covered get their own locks.
+     */
+    fun toggleChannelLock(channel: ChannelEntity, idsByCanonicalKey: Map<String, Set<String>>): ParentRules {
+        val key = channel.canonicalKey
+        if (!isChannelLocked(channel, idsByCanonicalKey)) {
+            val added = if (key.isEmpty()) setOf(channel.channelId) else setOf(FEED_LOCK_PREFIX + key, channel.channelId)
+            return copy(channels = channels + added)
+        }
+        val next = channels.toMutableSet()
+        next.remove(channel.channelId)
+        if (key.isNotEmpty()) {
+            next.remove(FEED_LOCK_PREFIX + key)
+            next.removeAll(idsByCanonicalKey[key].orEmpty())
+            val unsuffixed = ChannelFeedKeys.withoutRegion(key)
+            val shared = unsuffixed ?: key
+            if (shared in feedIds) {
+                next.remove(FEED_LOCK_PREFIX + shared)
+                for ((otherKey, ids) in idsByCanonicalKey) {
+                    if (otherKey == key) continue
+                    if (otherKey == shared) {
+                        // Restoring the unsuffixed lock would lock this channel again.
+                        next.addAll(ids)
+                    } else if (ChannelFeedKeys.withoutRegion(otherKey) == shared &&
+                        (unsuffixed != null || ids.any { it in channels })
+                    ) {
+                        next.add(FEED_LOCK_PREFIX + otherKey)
+                    }
+                }
+            }
+        }
+        return copy(channels = next)
     }
 
     fun allows(channel: ChannelEntity): Boolean {
@@ -79,6 +128,7 @@ data class ParentRules(
 
     companion object {
         private const val MAX_ADULT_GROUP_CACHE_ENTRIES = 4096
+        private const val FEED_LOCK_PREFIX = "feed:"
     }
 }
 

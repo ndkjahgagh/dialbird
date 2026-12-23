@@ -33,7 +33,12 @@ internal data class EpgSyncOutcome(
     val unmatchedChannelCount: Int = 0,
     val epgConfigured: Boolean = false,
     val emptyFeedReturned: Boolean = false,
-)
+    /** New rows were published. [keptCount] alone cannot tell, because a failure reports the retained rows. */
+    val committedNewPrograms: Boolean = false,
+) {
+    /** One broken secondary feed must not keep a source permanently due. */
+    val guideAdvanced: Boolean get() = errorMessage.isBlank() || committedNewPrograms
+}
 
 /**
  * Coordinates per-URL origin-zone EPG security policy (`P0-08`), O(1)-RAM scope hashing (`P2-21`),
@@ -108,6 +113,14 @@ internal object EpgSyncCoordinator {
         }
         ambiguous.forEach(aliases::remove)
         return aliases
+    }
+
+    /** XMLTV channel IDs that name a channel only within feeds belonging to its own source. */
+    internal fun sourceLocalGuideIds(channels: List<ChannelGuideAliasRow>): Map<String, String> = buildMap {
+        for (channel in channels) {
+            val id = channel.sourceLocalId.trim().lowercase()
+            if (id.isNotEmpty()) put(id, channel.tvgIdLower)
+        }
     }
 
     internal fun guideFallbackTargets(channels: List<ChannelGuideAliasRow>): List<XmltvFallbackTarget> {
@@ -199,6 +212,7 @@ internal object EpgSyncCoordinator {
                     lastModified = source.epgLastModified,
                     parsedRawCount = totalInserted,
                     epgConfigured = true,
+                    committedNewPrograms = true,
                 )
             } else {
                 db.epgProgramDao().deleteStagingBySource(stagingId)
@@ -238,6 +252,7 @@ internal object EpgSyncCoordinator {
         activeTvgIdsLower: Set<String>,
         displayNameToTvgIdLower: Map<String, String>,
         fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
+        sourceLocalIds: Map<String, String>,
         maxCatchupDays: Int,
         preferredXtreamDnsIndex: Int = 0,
         retryOnTransientAbort: suspend (maxRetries: Int, block: suspend () -> Unit) -> Unit,
@@ -319,6 +334,7 @@ internal object EpgSyncCoordinator {
                         batchSize = 500,
                         fallbackCharsetName = resp.charsetName,
                         fallbackTargets = fallbackTargets,
+                        sourceLocalIds = sourceLocalIds,
                         deferCatchupPublication = true,
                     ) { batch ->
                         db.epgProgramDao().insertStagingBatch(
@@ -540,6 +556,7 @@ internal object EpgSyncCoordinator {
                     ?: if (emptyXmltvFeedCount > 0 && existingCount > 0) emptyXmltvPreservedMessage() else ""
                 EpgSyncOutcome(
                     keptCount = totalKept,
+                    committedNewPrograms = true,
                     etag = if (partialSuccess) source.epgEtag else latestEtag,
                     lastModified = if (partialSuccess) source.epgLastModified else latestLastMod,
                     errorMessage = warnMsg,

@@ -14,7 +14,6 @@ import okio.IOException
  * duplicates timeline/scrobble reconciliation logic.
  */
 object PlexOfflineOutboxSyncer {
-    private const val SCROBBLE_THRESHOLD_RATIO = 0.90
     private const val TARGETS_PER_FLUSH = 200
     const val MAX_RETRY_ATTEMPTS = 10
     const val MAX_TRANSIENT_AGE_MS = 30L * 24L * 60L * 60L * 1000L
@@ -181,9 +180,8 @@ object PlexOfflineOutboxSyncer {
                     durationMs = entry.durationMs,
                     deviceName = deviceName,
                 )
-                val shouldScrobble = entry.markedWatched ||
-                    (entry.durationMs > 0L && entry.positionMs >= (entry.durationMs * SCROBBLE_THRESHOLD_RATIO).toLong())
-                if (shouldScrobble) {
+                // The user's watched threshold was already applied when the row was queued.
+                if (entry.markedWatched) {
                     plexClient.scrobble(
                         baseUrl = baseUrl,
                         token = token,

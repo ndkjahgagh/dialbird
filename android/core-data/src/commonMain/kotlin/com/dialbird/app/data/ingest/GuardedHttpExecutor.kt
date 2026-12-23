@@ -17,6 +17,14 @@ object GuardedHttpExecutor {
     internal fun rejectsForwardedBody(sameOrigin: Boolean, preserveMethod: Boolean, hasBody: Boolean): Boolean =
         !sameOrigin && preserveMethod && hasBody
 
+    /** Method for the next hop. Only 307/308 keep a method other than GET/HEAD. */
+    @Throws(IOException::class)
+    internal fun redirectedMethod(method: String, statusCode: Int, rejectMethodRewrite: Boolean): String {
+        if (statusCode == 307 || statusCode == 308 || method == "GET" || method == "HEAD") return method
+        if (rejectMethodRewrite) throw HttpMethodRewriteException(statusCode)
+        return "GET"
+    }
+
     data class GuardedHopContext(
         val currentUrl: ParsedHttpUrl,
         val method: String,

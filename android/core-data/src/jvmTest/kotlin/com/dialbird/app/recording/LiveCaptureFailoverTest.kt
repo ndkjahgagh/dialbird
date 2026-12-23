@@ -504,6 +504,246 @@ class LiveCaptureFailoverTest {
         assertEquals(1, zeroAttempts)
     }
 
+    private fun tsSegment(fill: Int) = ByteArray(188 * 3) { if (it % 188 == 0) 0x47 else fill.toByte() }
+
+    private fun mediaPlaylist(sequences: LongRange, type: String = "", ended: Boolean = false, query: String = "") =
+        buildString {
+            append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n")
+            if (type.isNotEmpty()) append("#EXT-X-PLAYLIST-TYPE:$type\n")
+            append("#EXT-X-MEDIA-SEQUENCE:${sequences.first}\n")
+            for (seq in sequences) append("#EXTINF:2.0,\ns$seq.ts$query\n")
+            if (ended) append("#EXT-X-ENDLIST\n")
+        }.encodeToByteArray()
+
+    private fun segmentNumber(path: String) = path.removePrefix("/s").removeSuffix(".ts").toInt()
+
+    @Test
+    fun permanentlyMissingSegmentOnEventPlaylistIsSkippedInsteadOfBlockingLaterOnes() {
+        for (external in listOf(false, true)) {
+            for (missingBody in listOf(404 to ByteArray(0), 200 to ByteArray(0))) {
+                val clock = VirtualClock()
+                val dir = scratch.newFolder()
+                val sink = java.io.ByteArrayOutputStream()
+                var polls = 0
+                lateinit var capture: LiveCapture
+                capture = clock.attach(
+                    LiveCapture(
+                        dir = dir,
+                        request = request("primary", "guide.m3u8"),
+                        endMs = clock.wallMs + 100_000L,
+                        client = fakeClient { _, path ->
+                            when (path) {
+                                "/guide.m3u8" -> 200 to mediaPlaylist(if (++polls == 1) 1L..1L else 1L..5L, "EVENT")
+                                "/s2.ts" -> missingBody
+                                else -> 200 to tsSegment(segmentNumber(path))
+                            }
+                        },
+                        outputStreamFactory = if (external) ({ sink }) else null,
+                        onBytesWritten = { if (it >= 4L * 188 * 3) capture.stop() },
+                    ),
+                )
+
+                assertTrue(capture.run().isNotBlank())
+                val expected = listOf(1, 3, 4, 5).map(::tsSegment)
+                if (external) {
+                    assertTrue(expected.reduce { a, b -> a + b }.contentEquals(sink.toByteArray()))
+                } else {
+                    expected.forEachIndexed { index, bytes ->
+                        assertTrue(bytes.contentEquals(dir.resolve("index-$index.ts").readBytes()))
+                    }
+                    val lines = dir.resolve("index.m3u8").readLines()
+                    assertTrue(lines.indexOf("#EXT-X-DISCONTINUITY") in lines.indexOf("index-0.ts")..lines.indexOf("index-1.ts"))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun providerWideSegmentOutageDoesNotSkipSegmentsThatRecover() {
+        val clock = VirtualClock()
+        val dir = scratch.newFolder()
+        var polls = 0
+        var failuresLeft = 14
+        lateinit var capture: LiveCapture
+        capture = clock.attach(
+            LiveCapture(
+                dir = dir,
+                request = request("primary", "guide.m3u8"),
+                endMs = clock.wallMs + 110_000L,
+                client = fakeClient { _, path ->
+                    when {
+                        path == "/guide.m3u8" -> 200 to mediaPlaylist(if (++polls == 1) 1L..1L else 1L..5L, "EVENT")
+                        path != "/s1.ts" && failuresLeft-- > 0 -> 503 to ByteArray(0)
+                        else -> 200 to tsSegment(segmentNumber(path))
+                    }
+                },
+                onBytesWritten = { if (it >= 5L * 188 * 3) capture.stop() },
+            ),
+        )
+
+        capture.run()
+        for (seq in 1..5) {
+            assertTrue(tsSegment(seq).contentEquals(dir.resolve("index-${seq - 1}.ts").readBytes()))
+        }
+    }
+
+    @Test
+    fun laggingCdnEdgeNeitherRepeatsSegmentsNorMarksTheRecordingPartial() {
+        val clock = VirtualClock()
+        val dir = scratch.newFolder()
+        val windows = listOf(95L..100L, 94L..99L, 96L..101L)
+        var polls = 0
+        val requested = mutableListOf<Int>()
+        val endMs = clock.wallMs + 60_000L
+        val capture = clock.attach(
+            LiveCapture(
+                dir = dir,
+                request = request("primary", "guide.m3u8"),
+                endMs = endMs,
+                client = fakeClient { _, path ->
+                    if (path == "/guide.m3u8") {
+                        200 to mediaPlaylist(windows[minOf(polls++, windows.lastIndex)])
+                    } else {
+                        requested += segmentNumber(path)
+                        200 to tsSegment(segmentNumber(path))
+                    }
+                },
+                onBytesWritten = { if (it >= 2L * 188 * 3) clock.wallMs = endMs },
+            ),
+        )
+
+        assertEquals("", capture.run())
+        assertEquals(listOf(100, 101), requested)
+        assertTrue("#EXT-X-DISCONTINUITY" !in dir.resolve("index.m3u8").readLines())
+    }
+
+    @Test
+    fun reopeningOntoALaggingEdgeWaitsInsteadOfRecordingTheWindowAgain() {
+        val clock = VirtualClock()
+        var polls = 0
+        val requested = mutableListOf<Int>()
+        lateinit var capture: LiveCapture
+        capture = clock.attach(
+            LiveCapture(
+                dir = scratch.newFolder(),
+                request = request("primary", "guide.m3u8"),
+                endMs = clock.wallMs + 60_000L,
+                client = fakeClient { _, path ->
+                    if (path == "/guide.m3u8") {
+                        when (++polls) {
+                            1 -> 200 to mediaPlaylist(95L..100L)
+                            in 2..4 -> 503 to ByteArray(0)
+                            5, 6 -> 200 to mediaPlaylist(94L..99L)
+                            else -> 200 to mediaPlaylist(96L..101L)
+                        }
+                    } else {
+                        requested += segmentNumber(path)
+                        200 to tsSegment(segmentNumber(path))
+                    }
+                },
+                onBytesWritten = { if (it >= 2L * 188 * 3) capture.stop() },
+            ),
+        )
+
+        capture.run()
+        assertEquals(listOf(100, 101), requested)
+    }
+
+    @Test
+    fun sequenceRestartKeepsRecordingTheNewWindow() {
+        val clock = VirtualClock()
+        val windows = listOf(95L..100L, 0L..1L, 0L..2L)
+        var polls = 0
+        val requested = mutableListOf<Int>()
+        lateinit var capture: LiveCapture
+        capture = clock.attach(
+            LiveCapture(
+                dir = scratch.newFolder(),
+                request = request("primary", "guide.m3u8"),
+                endMs = clock.wallMs + 60_000L,
+                client = fakeClient { _, path ->
+                    if (path == "/guide.m3u8") {
+                        200 to mediaPlaylist(windows[minOf(polls++, windows.lastIndex)])
+                    } else {
+                        requested += segmentNumber(path)
+                        200 to tsSegment(segmentNumber(path))
+                    }
+                },
+                onBytesWritten = { if (it >= 3L * 188 * 3) capture.stop() },
+            ),
+        )
+
+        assertTrue(capture.run().isNotBlank())
+        assertEquals(listOf(100, 1, 2), requested)
+    }
+
+    @Test
+    fun packagerRestartAfterAnEarlyEndListContinuesTheRecording() {
+        val clock = VirtualClock()
+        var polls = 0
+        val requested = mutableListOf<Int>()
+        lateinit var capture: LiveCapture
+        capture = clock.attach(
+            LiveCapture(
+                dir = scratch.newFolder(),
+                request = request("primary", "guide.m3u8"),
+                endMs = clock.wallMs + 9_600_000L,
+                client = fakeClient { _, path ->
+                    if (path == "/guide.m3u8") {
+                        when (++polls) {
+                            1 -> 200 to mediaPlaylist(599L..600L, ended = true)
+                            2 -> 404 to ByteArray(0)
+                            else -> 200 to mediaPlaylist(0L..1L)
+                        }
+                    } else {
+                        requested += segmentNumber(path)
+                        200 to tsSegment(segmentNumber(path))
+                    }
+                },
+                onBytesWritten = { if (it >= 4L * 188 * 3) capture.stop() },
+            ),
+        )
+
+        assertTrue(capture.run().isNotBlank())
+        assertEquals(listOf(599, 600, 0, 1), requested)
+    }
+
+    @Test
+    fun permanentEarlyEndListIsReportedPartialWithoutRepeatingMedia() {
+        for (withBackup in listOf(false, true)) {
+            val clock = VirtualClock()
+            val startedMs = clock.wallMs
+            val backups = listOfNotNull(request("backup", "guide.m3u8").takeIf { withBackup }).iterator()
+            val polls = mutableMapOf<String, Int>()
+            val requested = mutableListOf<Int>()
+            val capture = clock.attach(
+                LiveCapture(
+                    dir = scratch.newFolder(),
+                    request = request("primary", "guide.m3u8"),
+                    endMs = startedMs + 9_600_000L,
+                    client = fakeClient { host, path ->
+                        if (path == "/guide.m3u8") {
+                            val poll = (polls[host] ?: 0) + 1
+                            polls[host] = poll
+                            // Signed URLs rotate on every fetch and must not pass for new media.
+                            200 to mediaPlaylist(40L..42L, ended = true, query = "?sig=$host$poll")
+                        } else {
+                            requested += segmentNumber(path)
+                            200 to tsSegment(segmentNumber(path))
+                        }
+                    },
+                    backupRequestProvider = { if (backups.hasNext()) backups.next() else null },
+                ),
+            )
+
+            assertTrue(capture.run().isNotBlank())
+            assertEquals(listOf(40, 41, 42), requested)
+            assertTrue("polls=$polls", polls.values.all { it <= 5 })
+            assertEquals(withBackup, "backup.example.invalid" in polls)
+            assertTrue(clock.wallMs - startedMs < 120_000L)
+        }
+    }
+
     private fun request(host: String, path: String = "recording.ts") =
         ResolvedPlaybackRequest("https://$host.example.invalid/$path", "Dialbird test")
 

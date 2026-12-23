@@ -277,6 +277,10 @@ class UserSyncRepository(
         }
     }
 
+    /** When this device last deleted the item, or 0. A later save must be newer or the next sync drops it. */
+    fun progressDeletedAtMs(profileId: String, itemKey: String): Long =
+        loadTombstones().progressTombstones[scopedKey(profileId, itemKey)] ?: 0L
+
     fun recordProfileChange(profileId: String, deleted: Boolean, timestampMs: Long = nowMs()) {
         updateTombstones { cur ->
             val known = maxOf(cur.profileUpdatedAt[profileId] ?: 0L, cur.profileTombstones[profileId] ?: 0L)
@@ -951,7 +955,8 @@ class UserSyncRepository(
             }
             for (w in localRows.watchProgress) {
                 if (w.itemType == "dispatcharr_dvr" || w.itemKey.startsWith("dispatcharr_dvr:")) continue
-                if (w.deleted && (w.profileId to w.itemKey) !in mergedProgMap) {
+                val key = w.profileId to w.itemKey
+                if (w.deleted && key in currentProgMap && key !in mergedProgMap) {
                     db.playbackProgressDao().deleteByKey(w.itemKey, w.profileId)
                 }
             }
@@ -1085,13 +1090,6 @@ class UserSyncRepository(
             }
         }
 
-        // Only purge accepted tombstones after all protection checks and a successful commit.
-        // A rollback must never delete media and an interrupted sync must not strand it.
-        if (purgeProfileDownloads != null && downloadsToPurge.isNotEmpty()) {
-            withContext(NonCancellable) {
-                for (pid in downloadsToPurge) purgeProfileDownloads.invoke(pid)
-            }
-        }
         if (removedFiles.isNotEmpty()) {
             val retainedPaths = HashSet<String>()
             for (dl in db.vodDownloadDao().getAll()) {
@@ -1274,6 +1272,24 @@ class UserSyncRepository(
                 }
             }
         }
+
+        // Only purge accepted tombstones after all protection checks and a successful commit.
+        // A rollback must never delete media and an interrupted sync must not strand it.
+        // Media that cannot be removed now keeps its download rows, and the profile tombstone
+        // brings it back here on the next sync, so it must not fail the rest of this one.
+        if (purgeProfileDownloads != null && downloadsToPurge.isNotEmpty()) {
+            withContext(NonCancellable) {
+                for (pid in downloadsToPurge) {
+                    try {
+                        purgeProfileDownloads.invoke(pid)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Exception) {
+                        continue
+                    }
+                }
+            }
+        }
     }
 
     suspend fun syncNow(
@@ -1379,11 +1395,11 @@ class UserSyncRepository(
                                         pendingConfirmation = reviewRequired(merged, remoteEnvelope)
                                         if (pendingConfirmation != null) return@withExclusiveIndexLockSession true
                                         lastAttemptedPayload = merged
-                                        val encodedMerged = syncPayloadJson.encodeToString(merged)
-                                        val encryptedEnvelope = keySession?.let {
-                                            ConfigBackupCodec.encryptCompressedBackupJsonWithKey(encodedMerged, it, config.syncPassphrase)
-                                        } ?: ConfigBackupCodec.encryptCompressedBackupJson(encodedMerged, config.syncPassphrase)
-                                        ConfigBackupCodec.requireBackupEnvelopeSize(encryptedEnvelope)
+                                        val encryptedEnvelope = encryptWithinSizeLimit(merged) { encoded ->
+                                            keySession?.let {
+                                                ConfigBackupCodec.encryptCompressedBackupJsonWithKey(encoded, it, config.syncPassphrase)
+                                            } ?: ConfigBackupCodec.encryptCompressedBackupJson(encoded, config.syncPassphrase)
+                                        }
                                         check(approvedReview == null || isApprovalCurrent()) {
                                             "Profile approval expired before upload."
                                         }
@@ -1453,14 +1469,14 @@ class UserSyncRepository(
                         reviewRequired(merged, remoteEnvelope)?.let { return@withLock it }
                         lastAttemptedPayload = merged
 
-                        val encodedMerged = syncPayloadJson.encodeToString(merged)
-                        keySession?.let {
-                            ConfigBackupCodec.encryptCompressedBackupJsonWithKey(encodedMerged, it, config.syncPassphrase)
-                        } ?: ConfigBackupCodec.encryptCompressedBackupJson(encodedMerged, config.syncPassphrase)
+                        encryptWithinSizeLimit(merged) { encoded ->
+                            keySession?.let {
+                                ConfigBackupCodec.encryptCompressedBackupJsonWithKey(encoded, it, config.syncPassphrase)
+                            } ?: ConfigBackupCodec.encryptCompressedBackupJson(encoded, config.syncPassphrase)
+                        }
                     } finally {
                         keySession?.close()
                     }
-                    ConfigBackupCodec.requireBackupEnvelopeSize(encryptedEnvelope)
                     val merged = lastAttemptedPayload!!
 
                     try {
@@ -1725,6 +1741,43 @@ class UserSyncRepository(
             prettyPrint = false
         }
 
+        /**
+         * Encrypts [payload], dropping its oldest tombstones only when it would otherwise exceed the
+         * envelope limit. The caller still applies the full payload locally.
+         */
+        internal fun encryptWithinSizeLimit(payload: UserSyncPayload, encrypt: (String) -> String): String {
+            var candidate = payload
+            var maxDeleted = MAX_UNSYNCED_TOMBSTONE_ENTRIES
+            while (true) {
+                try {
+                    return encrypt(syncPayloadJson.encodeToString(candidate)).also { ConfigBackupCodec.requireBackupEnvelopeSize(it) }
+                } catch (e: BackupValidationException) {
+                    if (e.code != BackupValidationError.TOO_LARGE) throw e
+                    val rejected = candidate
+                    while (candidate == rejected) {
+                        if (maxDeleted <= MAX_FAVORITE_TOMBSTONES) throw e
+                        maxDeleted /= 2
+                        candidate = limitTombstones(rejected, maxDeleted)
+                    }
+                }
+            }
+        }
+
+        private fun limitTombstones(payload: UserSyncPayload, maxDeleted: Int, cutoffMs: Long = 0L): UserSyncPayload {
+            fun cap(minimum: Int) = maxOf(minimum, maxDeleted)
+            val limited = payload.copy(
+                profiles = compactDeletedItems(payload.profiles, { it.deleted }, { it.updatedAtEpochMs }, cap(MAX_PROFILE_TOMBSTONES), cutoffMs),
+                favorites = compactDeletedItems(payload.favorites, { it.deleted }, { it.updatedAtEpochMs }, cap(MAX_FAVORITE_TOMBSTONES), cutoffMs),
+                watchProgress = compactDeletedItems(payload.watchProgress, { it.deleted }, { it.updatedAtEpochMs }, cap(MAX_PROGRESS_TOMBSTONES), cutoffMs),
+                channelPrefs = compactDeletedItems(payload.channelPrefs, { it.deleted }, { it.updatedAtEpochMs }, cap(MAX_CHANNEL_PREF_TIMESTAMPS), cutoffMs),
+                groupPrefs = compactDeletedItems(payload.groupPrefs, { it.deleted }, { it.updatedAtEpochMs }, cap(MAX_GROUP_PREF_TIMESTAMPS), cutoffMs),
+                vodWatchlist = compactDeletedItems(payload.vodWatchlist, { it.deleted }, { it.updatedAtEpochMs }, cap(MAX_PROFILE_TOMBSTONES), cutoffMs),
+                followedProgrammes = compactDeletedItems(payload.followedProgrammes, { it.deleted }, { it.updatedAtEpochMs }, cap(MAX_PROFILE_TOMBSTONES), cutoffMs),
+            )
+            val used = limited.referencedChannels()
+            return limited.copy(channelKeys = limited.channelKeys.filterKeys { it in used })
+        }
+
         internal fun describeOversizedSyncPayload(payload: UserSyncPayload): String {
             val collections = listOf(
                 "channel customizations" to payload.channelPrefs.size,
@@ -1972,24 +2025,26 @@ class UserSyncRepository(
                 schemaVersion = maxOf(local.schemaVersion, aligned.schemaVersion),
                 exportedAtEpochMs = mergedAtMs,
                 deviceId = if (aligned.exportedAtEpochMs > local.exportedAtEpochMs) aligned.deviceId else local.deviceId,
-                profiles = compactDeletedItems(mergedProfiles, { it.deleted }, { it.updatedAtEpochMs }, MAX_PROFILE_TOMBSTONES, tombstoneCutoffMs),
-                favorites = compactDeletedItems(mergedFavorites, { it.deleted }, { it.updatedAtEpochMs }, MAX_FAVORITE_TOMBSTONES, tombstoneCutoffMs),
-                watchProgress = compactDeletedItems(mergedProgress.filter {
+                profiles = mergedProfiles,
+                favorites = mergedFavorites,
+                watchProgress = mergedProgress.filter {
                     it.deleted || it.updatedAtEpochMs >= mergedAtMs - 30L * 86_400_000L
-                }, { it.deleted }, { it.updatedAtEpochMs }, MAX_PROGRESS_TOMBSTONES, tombstoneCutoffMs),
-                channelPrefs = compactDeletedItems(mergedChannelPrefs, { it.deleted }, { it.updatedAtEpochMs }, MAX_CHANNEL_PREF_TIMESTAMPS, tombstoneCutoffMs),
-                groupPrefs = compactDeletedItems(mergedGroupPrefs, { it.deleted }, { it.updatedAtEpochMs }, MAX_GROUP_PREF_TIMESTAMPS, tombstoneCutoffMs),
+                },
+                channelPrefs = mergedChannelPrefs,
+                groupPrefs = mergedGroupPrefs,
                 uxSettings = mergedUxSettings,
-                vodWatchlist = compactDeletedItems(mergedWatchlist, { it.deleted }, { it.updatedAtEpochMs }, MAX_PROFILE_TOMBSTONES, tombstoneCutoffMs),
-                followedProgrammes = compactDeletedItems(mergedFollowed, { it.deleted }, { it.updatedAtEpochMs }, MAX_PROFILE_TOMBSTONES, tombstoneCutoffMs),
+                vodWatchlist = mergedWatchlist,
+                followedProgrammes = mergedFollowed,
                 speedTestHistory = mergedSpeedHistory,
                 speedTestClearedAtEpochMs = speedClear,
                 enabledAppModules = mergedModules,
                 enabledAppModulesUpdatedAtEpochMs = if (mergedModules != null) mergedModulesUpdatedAt else 0L,
                 sourceKeys = aligned.sourceKeys + local.sourceKeys,
+                channelKeys = aligned.channelKeys + local.channelKeys,
             )
-            val used = result.referencedChannels()
-            return result.copy(channelKeys = (aligned.channelKeys + local.channelKeys).filterKeys { it in used })
+            // Dropping a deletion here brings the row back from any device that still has it, so the
+            // small local bookkeeping caps must not apply. The TTL bounds how long they accumulate.
+            return limitTombstones(result, MAX_UNSYNCED_TOMBSTONE_ENTRIES, tombstoneCutoffMs)
         }
 
         private inline fun <T> compactDeletedItems(
