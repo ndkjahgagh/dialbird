@@ -108,6 +108,8 @@ data class SlotErrorEvent(
     val isTransientTransportError: Boolean = false,
     /** Primary HTTP 200 ended with zero body bytes. Never infer this from a parser error alone. */
     val emptyHttpResponse: Boolean = false,
+    /** A second player also failed to start a file whose format or codec the first one could not handle. */
+    val isUnplayableInEveryPlayer: Boolean = false,
 )
 
 interface PlaybackEngineListener {

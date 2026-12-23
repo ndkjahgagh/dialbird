@@ -454,6 +454,44 @@ class V330AndroidFeaturesTest {
     }
 
     @Test
+    fun fileThatNeitherPlayerCanStartIsReportedAsSuch() = runBlocking {
+        val unplayable = SlotErrorEvent(rawErrorCode = 3003, isUnrecognizedFormat = true)
+        val plain = SlotErrorEvent()
+        suspend fun reported(cause: SlotErrorEvent, second: SlotErrorEvent, live: Boolean = false, shown: Boolean = false): Boolean {
+            val media3 = FakeBackendEngine("Media3")
+            val mpv = FakeBackendEngine("libmpv")
+            val dual = AndroidDualPlaybackEngine(media3, mpv, mainImmediate = UnconfinedTestDispatcher())
+            val events = mutableListOf<SlotErrorEvent>()
+            dual.addListener(object : PlaybackEngineListener {
+                override fun onSlotError(slotId: Int, event: SlotErrorEvent) {
+                    events += event
+                }
+            })
+            try {
+                dual.acquireSlot(0).open(
+                    ResolvedPlaybackRequest("https://media.example.com/film.mkv", "test", allowPrivateLan = true),
+                    SlotPlaybackConfig(channelId = "film", isLive = live),
+                )
+                media3.emitSlotError(0, cause)
+                assertEquals(1, mpv.openedCount)
+                if (shown) mpv.emitVideoStart(0, 2)
+                mpv.emitSlotError(0, second)
+                return events.single().isUnplayableInEveryPlayer
+            } finally {
+                dual.detach()
+            }
+        }
+        assertTrue(reported(unplayable, plain))
+        assertTrue(reported(SlotErrorEvent(rawErrorCode = 4005, isDecoderFailure = true), plain))
+        assertFalse(reported(SlotErrorEvent(isDecoderFailure = true, isCodecResourceExhausted = true), plain))
+        assertFalse(reported(unplayable, plain, live = true))
+        assertFalse(reported(unplayable, plain, shown = true))
+        for (status in listOf(401, 403, 404, 500)) assertFalse(reported(unplayable, plain.copy(httpStatusCode = status)))
+        assertFalse(reported(unplayable, plain.copy(isTransientTransportError = true)))
+        assertFalse(reported(unplayable, plain.copy(errorCode = PlaybackErrorCode.TRANSPORT_BLOCKED, transportErrorMessage = "")))
+    }
+
+    @Test
     fun dualPlaybackEngineDoesNotFallbackOnHttp4xxOrDrmErrorsAndEmitsErrorsFlow() = runBlocking {
         val dispatcher = UnconfinedTestDispatcher()
         val fakeMedia3 = FakeBackendEngine("Media3")

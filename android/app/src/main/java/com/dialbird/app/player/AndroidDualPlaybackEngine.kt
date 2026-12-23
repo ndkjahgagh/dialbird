@@ -230,7 +230,8 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
     private val activeSlotEngines = LinkedHashMap<Int, DualEngineRoutingPolicy.EngineTarget>()
     private val lastRequests = LinkedHashMap<Int, ResolvedPlaybackRequest>()
     private val lastConfigs = LinkedHashMap<Int, SlotPlaybackConfig>()
-    private val fallbackAttemptedSlots = HashSet<Int>()
+    /** Slots that fell back to libmpv, and whether Media3 could not handle the file itself. */
+    private val fallbackAttemptedSlots = HashMap<Int, Boolean>()
     private val fallbackJobs = LinkedHashMap<Int, Job>()
     private val slotOpenGen = AtomicLong(0L)
     private val slotGenerations = LinkedHashMap<Int, Long>()
@@ -517,7 +518,7 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
             if (!allowed || req == null || cfg == null) {
                 return false
             }
-            fallbackAttemptedSlots.add(slotId)
+            fallbackAttemptedSlots[slotId] = !event.isCodecResourceExhausted && event.errorCode != PlaybackErrorCode.CODEC_EXHAUSTED
             val priorPrepGen = maxOf(slotLastPrepGen[slotId] ?: 0L, media3.slots.value[slotId]?.prepGen ?: 0L)
             slotFallbackPrepGenOffset[slotId] = priorPrepGen + 1L
             activeSlotEngines[slotId] = DualEngineRoutingPolicy.EngineTarget.LIBMPV
@@ -643,6 +644,7 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
 
         override fun onPlayWhenReadyChanged(slotId: Int, playWhenReady: Boolean) {
             if (!isOwnerForSlot(slotId)) return
+            rebuildUnifiedSlots()
             listeners.forEach { it.onPlayWhenReadyChanged(slotId, playWhenReady) }
         }
 
@@ -697,9 +699,22 @@ class AndroidDualPlaybackEngine @JvmOverloads constructor(
             ) {
                 return
             }
-            _errors.tryEmit(event)
-            listeners.forEach { it.onSlotError(slotId, event) }
+            val reported = if (sourceTarget == DualEngineRoutingPolicy.EngineTarget.LIBMPV && failedInBothPlayers(slotId, event)) {
+                event.copy(isUnplayableInEveryPlayer = true)
+            } else {
+                event
+            }
+            _errors.tryEmit(reported)
+            listeners.forEach { it.onSlotError(slotId, reported) }
         }
+
+        /** Failures that have a cause outside the file, or that follow a first picture, do not count. */
+        private fun failedInBothPlayers(slotId: Int, event: SlotErrorEvent): Boolean =
+            event.errorCode == PlaybackErrorCode.UNAVAILABLE && event.httpStatusCode == null &&
+                event.transportErrorMessage == null && !event.isTransientTransportError && !event.emptyHttpResponse &&
+                !event.isDrmUnsupported && !event.isEngineUnavailable &&
+                mpv.slots.value[slotId]?.firstFrameRendered != true &&
+                synchronized(stateLock) { fallbackAttemptedSlots[slotId] == true && lastConfigs[slotId]?.isLive == false }
     }
 
     private inner class DualSlotHandle(
