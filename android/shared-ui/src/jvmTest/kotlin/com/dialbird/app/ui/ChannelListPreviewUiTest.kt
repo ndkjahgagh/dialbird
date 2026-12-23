@@ -30,8 +30,11 @@ import androidx.compose.ui.unit.dp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.ui.browse.AllChannelsScreen
 import com.dialbird.app.ui.browse.FavoritesScreen
+import com.dialbird.app.ui.guide.ProgramDetailHost
 import com.dialbird.app.ui.guide.TvGuideScreen
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
@@ -42,6 +45,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalTestApi::class)
@@ -501,6 +505,63 @@ class ChannelListPreviewUiTest {
             waitForIdle()
             assertNull(engine.slots.value[0])
             onNode(hasText("Bravo News") and isFocusable()).assertIsFocused()
+        }
+    }
+
+    @Test
+    fun programmeDetailsStartOverIgnoresTheSavedPositionAndFollowsTheReplayLock() = runComposeUiTest {
+        val nowSec = System.currentTimeMillis() / 1000L
+        val channel = ChannelEntity(
+            channelId = "ch-1", sourceId = "src-ui", streamRef = "https://example.invalid/1.ts", title = "Alpha Sports",
+            visibility = "visible", hasCatchup = true, catchupDays = 3, catchupType = "append", catchupSource = "?utc={utc}",
+        )
+        val program = EpgProgramEntity(
+            sourceId = "src-ui", tvgIdLower = "ch-1", title = "Evening Match",
+            startEpochSec = nowSec - 1_800L, endEpochSec = nowSec + 1_800L,
+        )
+        val saved = PlaybackProgressEntity(
+            itemKey = "catchup:ch-1:${program.startEpochSec}", itemType = "catchup",
+            itemId = "ch-1:${program.startEpochSec}", title = program.title,
+            positionMs = 600_000L, durationMs = 3_600_000L, updatedAtEpochMs = nowSec * 1000L,
+        )
+        withTestDialbirdStore(
+            channels = listOf(channel),
+            startForeground = true,
+            markFirstFrameRendered = true,
+            seedDb = { it.playbackProgressDao().upsert(saved) },
+        ) { store, engine ->
+            waitUntil(timeoutMillis = 5_000) { saved.itemKey in store.uiState.value.progressByKey }
+            val allowCatchup = mutableStateOf(false)
+            val open = mutableStateOf(true)
+            setContent {
+                CompositionLocalProvider(LocalIsTvDevice provides false) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        if (open.value) {
+                            ProgramDetailHost(
+                                channel = channel,
+                                program = program,
+                                state = store.uiState.value,
+                                viewModel = store,
+                                nowSec = nowSec,
+                                activeTimeZone = TimeZone.getTimeZone("UTC"),
+                                allowCatchup = allowCatchup.value,
+                                requestNotifyPermission = {},
+                                onRecord = {},
+                                onWatchLive = {},
+                                onOpenChannelOptions = {},
+                                onDismiss = { open.value = false },
+                            )
+                        }
+                    }
+                }
+            }
+            onNodeWithText("Evening Match").assertExists()
+            onNodeWithText("Start Over (Catch-Up)").assertDoesNotExist()
+            runOnIdle { allowCatchup.value = true }
+            onNodeWithText("Start Over (Catch-Up)").performClick()
+            waitUntil(timeoutMillis = 5_000) { engine.openedConfigs.isNotEmpty() }
+            assertFalse(open.value)
+            assertTrue("Start over must not resume", (engine.openedConfigs.single().startPositionMs ?: 0L) <= 0L)
         }
     }
 }

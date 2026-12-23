@@ -1180,16 +1180,12 @@ private fun RecoveryActionPill(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun PlayerRecoveryCard(
+private fun rememberRecoveryPlan(
     viewModel: DialbirdStore,
     state: MainUiState,
     sp: ActivePlaybackState,
-    retryFocusRequester: FocusRequester,
-    onOpenRecoveryOptions: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
+): Pair<PlaybackFailureCategory, RecoveryActionPlan> {
     val isRecordingHandoff = sp.errorCode == PlaybackErrorCode.RECORDING_HANDOFF
     val failureCategory = remember(sp.errorCode, sp.lastFailureHttpCode, sp.isDecoderFailure) {
         PlaybackRecoveryPolicy.classifyFailure(
@@ -1209,7 +1205,7 @@ internal fun PlayerRecoveryCard(
     }
     val hasAlternateLiveFeed = sp.isLiveStream && sp.feedOptions.size > 1
     val canDownloadVod = sp.isIptvVodPlayback && !sp.isOfflinePlayback && sp.errorMessage != null && !state.isMutationRestricted
-    val plan = remember(isRecordingHandoff, failureCategory, offerSwDecode, hasAlternateLiveFeed, canDownloadVod) {
+    return failureCategory to remember(isRecordingHandoff, failureCategory, offerSwDecode, hasAlternateLiveFeed, canDownloadVod) {
         resolveRecoveryActionPlan(
             isRecordingHandoff = isRecordingHandoff,
             failureCategory = failureCategory,
@@ -1218,6 +1214,19 @@ internal fun PlayerRecoveryCard(
             canDownloadVod = canDownloadVod,
         )
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PlayerRecoveryCard(
+    viewModel: DialbirdStore,
+    state: MainUiState,
+    sp: ActivePlaybackState,
+    retryFocusRequester: FocusRequester,
+    onOpenRecoveryOptions: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val (failureCategory, plan) = rememberRecoveryPlan(viewModel, state, sp)
     val recoveryHint = remember(failureCategory, sp.lastFailureHttpCode) {
         PlaybackRecoveryPolicy.resolveRecoveryHint(
             category = failureCategory,
@@ -1296,36 +1305,9 @@ internal fun PlayerRecoveryOptionsDialog(
     onRequestExternalPlayer: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val isRecordingHandoff = sp.errorCode == PlaybackErrorCode.RECORDING_HANDOFF
     val allowExternal = sp.errorCode != PlaybackErrorCode.TRANSPORT_BLOCKED &&
         !state.effectiveParentRules.restricted && !state.isMutationRestricted
-    val failureCategory = remember(sp.errorCode, sp.lastFailureHttpCode, sp.isDecoderFailure) {
-        PlaybackRecoveryPolicy.classifyFailure(
-            errorCode = sp.errorCode,
-            httpStatusCode = sp.lastFailureHttpCode,
-            isDecoderFailure = sp.isDecoderFailure,
-        )
-    }
-    val offerSwDecode = remember(
-        sp.errorCode,
-        sp.lastFailureHttpCode,
-        sp.isDecoderFailure,
-        sp.videoDecoderOverride,
-        state.videoDecoderMode,
-    ) {
-        viewModel.canOfferSoftwareDecodingForCurrentError()
-    }
-    val hasAlternateLiveFeed = sp.isLiveStream && sp.feedOptions.size > 1
-    val canDownloadVod = sp.isIptvVodPlayback && !sp.isOfflinePlayback && sp.errorMessage != null && !state.isMutationRestricted
-    val plan = remember(isRecordingHandoff, failureCategory, offerSwDecode, hasAlternateLiveFeed, canDownloadVod) {
-        resolveRecoveryActionPlan(
-            isRecordingHandoff = isRecordingHandoff,
-            failureCategory = failureCategory,
-            offerSoftwareDecode = offerSwDecode,
-            hasAlternateLiveFeed = hasAlternateLiveFeed,
-            canDownloadVod = canDownloadVod,
-        )
-    }
+    val (_, plan) = rememberRecoveryPlan(viewModel, state, sp)
     val firstFocus = remember { FocusRequester() }
     CompositionLocalProvider(
         LocalDialbirdColors provides CinemaGlassDarkPalette,

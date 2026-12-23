@@ -36,6 +36,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -68,7 +69,6 @@ import kotlinx.coroutines.delay
 import org.jetbrains.compose.resources.stringResource
 import java.util.TimeZone
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChannelGuideRow(
     channel: ChannelEntity,
@@ -149,7 +149,21 @@ fun ChannelGuideRow(
                     it
                 }
             }
-        val previewRailColor = palette.liveGreen
+        val previewRail = Modifier
+            .fillMaxWidth()
+            .drawBehind {
+                if (isPreviewing) {
+                    val rw = 3.dp.toPx()
+                    val rx = if (isRtl) size.width - rw else 0f
+                    drawRect(palette.liveGreen, Offset(rx, 0f), Size(rw, size.height))
+                }
+            }
+        val nowTitle = nowProg?.title?.takeIf { it.isNotBlank() } ?: stringResource(Res.string.guide_live_broadcast_title)
+        val nowTitleColor = if (nowProg != null) DialbirdWhite else DialbirdTextMuted
+        val timedProg = nowProg?.takeIf { it.endEpochSec > it.startEpochSec }
+        val nextLabel = nextProg?.let {
+            stringResource(Res.string.guide_next_program, formatEpochClock(it.startEpochSec, activeTimeZone, use24Hour, activeLocale), it.title)
+        }
         val channelOptionsLabel = stringResource(Res.string.guide_channel_options)
         DialbirdDoubleRingCard(
             modifier = cardMod,
@@ -160,16 +174,7 @@ fun ChannelGuideRow(
         ) {
             if (isPhoneCompact) {
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .drawBehind {
-                            if (isPreviewing) {
-                                val rw = 3.dp.toPx()
-                                val rx = if (isRtl) size.width - rw else 0f
-                                drawRect(previewRailColor, Offset(rx, 0f), Size(rw, size.height))
-                            }
-                        }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = previewRail.padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Row(
@@ -178,95 +183,41 @@ fun ChannelGuideRow(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         ChannelBadgeOrLogo(channel = channel, size = 36.dp)
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                channel.channelNumber?.let { num ->
-                                    Text(
-                                        text = num.toString(),
-                                        color = if (isPreviewing) DialbirdAccentText else DialbirdTextMuted,
-                                        style = TabularTextStyle,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                    )
-                                }
-                                Text(
-                                    text = channel.title,
-                                    color = if (isPreviewing) DialbirdAccentText else DialbirdWhite,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                )
-                                if (isFavorite) {
-                                    DialbirdFavoriteStarGlyph(filled = true, tint = DialbirdAccentText, size = 13.dp)
-                                }
-                            }
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp),
-                                itemVerticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                if (isPreviewing) {
-                                    Box(Modifier.width(6.dp).height(6.dp).clip(CircleShape).background(DialbirdLiveGreen))
-                                }
-                                Text(DialbirdStringMappers.localizedBucketLabel(channel.bucket), color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (isNowPlaying) DialbirdMetadataTag(stringResource(Res.string.guide_now_playing_badge), DialbirdLiveGreen)
-                                if (verifiedBadge != null) DialbirdMetadataTag(verifiedBadge, DialbirdLiveGreen)
-                                else if (channel.heightPx > 0) DialbirdMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier), DialbirdAccentText)
-                                if (channel.hasCatchup) DialbirdMetadataTag(stringResource(Res.string.common_catchup), DialbirdLiveGreen)
-                                if (isUnhealthy) DialbirdMetadataTag(stringResource(Res.string.common_offline), DialbirdRose)
-                            }
-                        }
+                        ChannelIdentity(
+                            channel = channel,
+                            isPreviewing = isPreviewing,
+                            isFavorite = isFavorite,
+                            isNowPlaying = isNowPlaying,
+                            verifiedBadge = verifiedBadge,
+                            isUnhealthy = isUnhealthy,
+                            titleWeight = FontWeight.Bold,
+                            starSize = 13.dp,
+                            badgeSpacing = 5.dp,
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                     Text(
-                        text = nowProg?.title?.takeIf { it.isNotBlank() } ?: stringResource(Res.string.guide_live_broadcast_title),
-                        color = if (nowProg != null) DialbirdWhite else DialbirdTextMuted,
+                        text = nowTitle,
+                        color = nowTitleColor,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (nowProg != null && nowProg.endEpochSec > nowProg.startEpochSec) {
-                        Row(
+                    if (timedProg != null) {
+                        ProgramProgress(
+                            program = timedProg,
+                            timeRangeLabel = timeRangeLabel,
+                            nowSecState = nowSecState,
+                            fallbackNowSec = effectiveNowSec,
+                            isRtl = isRtl,
+                            spacing = 8.dp,
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            val trackColor = palette.cardDivider
-                            val fillColor = palette.accentText
-                            Spacer(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(3.dp)
-                                    .drawBehind {
-                                        val cur = nowSecState?.value ?: effectiveNowSec
-                                        val dur = (nowProg.endEpochSec - nowProg.startEpochSec).coerceAtLeast(1L).toFloat()
-                                        val frac = ((cur - nowProg.startEpochSec).toFloat() / dur).coerceIn(0f, 1f)
-                                        val r = CornerRadius(size.height / 2f)
-                                        drawRoundRect(trackColor, cornerRadius = r)
-                                        val fw = size.width * frac
-                                        if (fw > 0f) {
-                                            val left = if (isRtl) size.width - fw else 0f
-                                            drawRoundRect(fillColor, Offset(left, 0f), Size(fw, size.height), r)
-                                        }
-                                    },
-                            )
-                            if (timeRangeLabel.isNotEmpty()) {
-                                Text(
-                                    text = timeRangeLabel,
-                                    color = DialbirdTextSubtle,
-                                    style = TabularTextStyle,
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
+                        )
                     }
-                    if (nextProg != null) {
+                    if (nextLabel != null) {
                         Text(
-                            text = stringResource(Res.string.guide_next_program, formatEpochClock(nextProg.startEpochSec, activeTimeZone, use24Hour, activeLocale), nextProg.title),
+                            text = nextLabel,
                             color = DialbirdTextMuted,
                             fontSize = 11.sp,
                             maxLines = 1,
@@ -276,114 +227,51 @@ fun ChannelGuideRow(
                 }
             } else {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .drawBehind {
-                            if (isPreviewing) {
-                                val rw = 3.dp.toPx()
-                                val rx = if (isRtl) size.width - rw else 0f
-                                drawRect(previewRailColor, Offset(rx, 0f), Size(rw, size.height))
-                            }
-                        }
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    modifier = previewRail.padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ChannelBadgeOrLogo(channel = channel, size = 44.dp)
                     Spacer(modifier = Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(0.36f).widthIn(min = 160.dp, max = 270.dp)) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            channel.channelNumber?.let { num ->
-                                Text(
-                                    text = num.toString(),
-                                    color = if (isPreviewing) DialbirdAccentText else DialbirdTextMuted,
-                                    style = TabularTextStyle,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                )
-                            }
-                            Text(
-                                text = channel.title,
-                                color = if (isPreviewing) DialbirdAccentText else DialbirdWhite,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
-                            if (isFavorite) {
-                                DialbirdFavoriteStarGlyph(filled = true, tint = DialbirdAccentText, size = 14.dp)
-                            }
-                        }
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(3.dp),
-                            itemVerticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (isPreviewing) {
-                                Box(Modifier.width(6.dp).height(6.dp).clip(CircleShape).background(DialbirdLiveGreen))
-                            }
-                            Text(DialbirdStringMappers.localizedBucketLabel(channel.bucket), color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (isNowPlaying) DialbirdMetadataTag(stringResource(Res.string.guide_now_playing_badge), DialbirdLiveGreen)
-                            if (verifiedBadge != null) DialbirdMetadataTag(verifiedBadge, DialbirdLiveGreen)
-                            else if (channel.heightPx > 0) DialbirdMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier), DialbirdAccentText)
-                            if (channel.hasCatchup) DialbirdMetadataTag(stringResource(Res.string.common_catchup), DialbirdLiveGreen)
-                            if (isUnhealthy) DialbirdMetadataTag(stringResource(Res.string.common_offline), DialbirdRose)
-                        }
-                    }
+                    ChannelIdentity(
+                        channel = channel,
+                        isPreviewing = isPreviewing,
+                        isFavorite = isFavorite,
+                        isNowPlaying = isNowPlaying,
+                        verifiedBadge = verifiedBadge,
+                        isUnhealthy = isUnhealthy,
+                        titleWeight = FontWeight.SemiBold,
+                        starSize = 14.dp,
+                        badgeSpacing = 6.dp,
+                        modifier = Modifier.weight(0.36f).widthIn(min = 160.dp, max = 270.dp),
+                    )
                     Spacer(modifier = Modifier.width(12.dp))
                     Spacer(modifier = Modifier.width(1.dp).height(36.dp).background(DialbirdCardDivider.copy(alpha = 0.65f)))
                     Spacer(modifier = Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(0.64f)) {
                         Text(
-                            text = nowProg?.title?.takeIf { it.isNotBlank() } ?: stringResource(Res.string.guide_live_broadcast_title),
-                            color = if (nowProg != null) DialbirdWhite else DialbirdTextMuted,
+                            text = nowTitle,
+                            color = nowTitleColor,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (nowProg != null && nowProg.endEpochSec > nowProg.startEpochSec) {
+                        if (timedProg != null) {
                             Spacer(modifier = Modifier.height(5.dp))
-                            Row(
+                            ProgramProgress(
+                                program = timedProg,
+                                timeRangeLabel = timeRangeLabel,
+                                nowSecState = nowSecState,
+                                fallbackNowSec = effectiveNowSec,
+                                isRtl = isRtl,
+                                spacing = 10.dp,
                                 modifier = Modifier.fillMaxWidth(0.88f),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                val trackColor = palette.cardDivider
-                                val fillColor = palette.accentText
-                                Spacer(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(3.dp)
-                                        .drawBehind {
-                                            val cur = nowSecState?.value ?: effectiveNowSec
-                                            val dur = (nowProg.endEpochSec - nowProg.startEpochSec).coerceAtLeast(1L).toFloat()
-                                            val frac = ((cur - nowProg.startEpochSec).toFloat() / dur).coerceIn(0f, 1f)
-                                            val r = CornerRadius(size.height / 2f)
-                                            drawRoundRect(trackColor, cornerRadius = r)
-                                            val fw = size.width * frac
-                                            if (fw > 0f) {
-                                                val left = if (isRtl) size.width - fw else 0f
-                                                drawRoundRect(fillColor, Offset(left, 0f), Size(fw, size.height), r)
-                                            }
-                                        },
-                                )
-                                if (timeRangeLabel.isNotEmpty()) {
-                                    Text(
-                                        text = timeRangeLabel,
-                                        color = DialbirdTextSubtle,
-                                        style = TabularTextStyle,
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
+                            )
                             Spacer(modifier = Modifier.height(4.dp))
                         }
-                        if (nextProg != null) {
+                        if (nextLabel != null) {
                             Text(
-                                text = stringResource(Res.string.guide_next_program, formatEpochClock(nextProg.startEpochSec, activeTimeZone, use24Hour, activeLocale), nextProg.title),
+                                text = nextLabel,
                                 color = DialbirdTextMuted,
                                 fontSize = 12.sp,
                                 maxLines = 1,
@@ -405,6 +293,110 @@ fun ChannelGuideRow(
                 DialbirdActionPill("⋮", maxLines = 1, contentDescription = channelOptionsDesc, onClick = onLongClick)
             }
             if (onToggleFavorite != null) DialbirdFavoritePill(isFavorite = isFavorite, onClick = onToggleFavorite)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChannelIdentity(
+    channel: ChannelEntity,
+    isPreviewing: Boolean,
+    isFavorite: Boolean,
+    isNowPlaying: Boolean,
+    verifiedBadge: String?,
+    isUnhealthy: Boolean,
+    titleWeight: FontWeight,
+    starSize: Dp,
+    badgeSpacing: Dp,
+    modifier: Modifier,
+) {
+    Column(modifier = modifier) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            channel.channelNumber?.let { num ->
+                Text(
+                    text = num.toString(),
+                    color = if (isPreviewing) DialbirdAccentText else DialbirdTextMuted,
+                    style = TabularTextStyle,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+            Text(
+                text = channel.title,
+                color = if (isPreviewing) DialbirdAccentText else DialbirdWhite,
+                fontSize = 14.sp,
+                fontWeight = titleWeight,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (isFavorite) {
+                DialbirdFavoriteStarGlyph(filled = true, tint = DialbirdAccentText, size = starSize)
+            }
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(badgeSpacing),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (isPreviewing) {
+                Box(Modifier.width(6.dp).height(6.dp).clip(CircleShape).background(DialbirdLiveGreen))
+            }
+            Text(DialbirdStringMappers.localizedBucketLabel(channel.bucket), color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (isNowPlaying) DialbirdMetadataTag(stringResource(Res.string.guide_now_playing_badge), DialbirdLiveGreen)
+            if (verifiedBadge != null) DialbirdMetadataTag(verifiedBadge, DialbirdLiveGreen)
+            else if (channel.heightPx > 0) DialbirdMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier), DialbirdAccentText)
+            if (channel.hasCatchup) DialbirdMetadataTag(stringResource(Res.string.common_catchup), DialbirdLiveGreen)
+            if (isUnhealthy) DialbirdMetadataTag(stringResource(Res.string.common_offline), DialbirdRose)
+        }
+    }
+}
+
+/** Reads [nowSecState] only while drawing, so a clock tick redraws the bar without recomposing the row. */
+@Composable
+private fun ProgramProgress(
+    program: EpgProgramEntity,
+    timeRangeLabel: String,
+    nowSecState: State<Long>?,
+    fallbackNowSec: Long,
+    isRtl: Boolean,
+    spacing: Dp,
+    modifier: Modifier,
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(spacing),
+    ) {
+        val trackColor = LocalDialbirdColors.current.cardDivider
+        val fillColor = LocalDialbirdColors.current.accentText
+        Spacer(
+            modifier = Modifier
+                .weight(1f)
+                .height(3.dp)
+                .drawBehind {
+                    val cur = nowSecState?.value ?: fallbackNowSec
+                    val dur = (program.endEpochSec - program.startEpochSec).coerceAtLeast(1L).toFloat()
+                    val frac = ((cur - program.startEpochSec).toFloat() / dur).coerceIn(0f, 1f)
+                    val r = CornerRadius(size.height / 2f)
+                    drawRoundRect(trackColor, cornerRadius = r)
+                    val fw = size.width * frac
+                    if (fw > 0f) {
+                        val left = if (isRtl) size.width - fw else 0f
+                        drawRoundRect(fillColor, Offset(left, 0f), Size(fw, size.height), r)
+                    }
+                },
+        )
+        if (timeRangeLabel.isNotEmpty()) {
+            Text(
+                text = timeRangeLabel,
+                color = DialbirdTextSubtle,
+                style = TabularTextStyle,
+                fontSize = 11.sp,
+                maxLines = 1,
+            )
         }
     }
 }

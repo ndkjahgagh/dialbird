@@ -1300,101 +1300,24 @@ fun TvGuideScreen(
             !canDirectArchive &&
             prog.endEpochSec <= nowSecState.value &&
             isProgramSyntheticCatchupEligible(ch, prog, nowSecState.value, state.catchupCapableSourceIds)
-        val isFollowed = prog.title.isNotBlank() && state.followedProgrammes.any { rule ->
-            !rule.deleted &&
-                rule.titleQuery.equals(prog.title.trim(), ignoreCase = true) &&
-                (rule.channelId.isNullOrBlank() || rule.channelId == ch.channelId)
-        }
-        ProgramDetailDialog(
+        ProgramDetailHost(
             channel = ch,
             program = prog,
+            state = state,
+            viewModel = viewModel,
             nowSec = nowSecState.value,
             activeTimeZone = activeTimeZone,
-            use24Hour = state.use24HourTime,
-            reminders = state.reminders,
-            recordings = if (state.enabledModules.effectiveDvr) state.recordings else emptyList(),
-            dispatcharrRecordings = if (state.enabledModules.effectiveDvr) state.dispatcharrRecordings else emptyList(),
-            onManageLocal = { item ->
-                if (item.status == com.dialbird.app.recording.Recording.ACTIVE) viewModel.stopRecording(item)
-                else viewModel.removeRecording(item)
-            },
-            onManageServer = if (state.dispatcharrDvrPrivilegesBySource[ch.sourceId] == com.dialbird.app.data.ingest.DispatcharrDvrPrivilege.MANAGE) {
-                { item ->
-                    if (item.status == com.dialbird.app.data.ingest.DispatcharrRecordingStatus.RECORDING) viewModel.stopDispatcharrRecording(item)
-                    else viewModel.deleteDispatcharrRecording(item)
-                }
-            } else null,
-            onViewRecording = {
-                detailTarget = null
-                if (state.enabledModules.effectiveDvr) viewModel.selectSection(NavSection.RECORDINGS)
-            },
-            showAsInspector = state.isTvDevice,
             allowCatchup = allowCatchup,
-            isSyntheticCatchupEligible = syntheticCatchupEligible,
-            isFollowedProgramme = isFollowed,
-            canRecord = state.enabledModules.effectiveDvr && canMutate,
-            canFollowProgramme = canMutate,
-            canManageReminders = canMutate,
-            onRecord = {
-                if (!state.isMutationRestricted && state.enabledModules.effectiveDvr) {
-                    detailTarget = null
-                    recordingTarget = ch to prog
-                }
-            },
+            requestNotifyPermission = requestNotifyPermission,
+            onRecord = { recordingTarget = ch to prog },
             onWatchLive = {
-                detailTarget = null
                 viewModel.openChannelInSinglePlayer(ch, guideProgramStartSec = if (state.tvGuideGridMode) prog.startEpochSec else null)
             },
-            onPlayCatchup = {
-                detailTarget = null
-                viewModel.openCatchupProgram(ch, prog)
-            },
-            onStartOver = {
-                detailTarget = null
-                viewModel.openCatchupProgram(ch, prog, startOver = true)
-            },
-            onSaveCatchup = if (canSaveArchive) {
-                {
-                    detailTarget = null
-                    viewModel.saveCatchup(ch, prog)
-                }
-            } else {
-                null
-            },
-            onPlaySyntheticCatchup = {
-                detailTarget = null
-                viewModel.playSyntheticCatchup(ch, prog)
-            },
-            onToggleFollowProgramme = {
-                if (!state.isMutationRestricted) {
-                    viewModel.toggleFollowProgramme(
-                        title = prog.title,
-                        channelId = ch.channelId,
-                        channelName = ch.title,
-                    )
-                }
-            },
-            onToggleReminder = { rem ->
-                if (!state.isMutationRestricted) {
-                    if (rem != null) {
-                        viewModel.cancelReminder(rem.reminderId)
-                    } else {
-                        requestNotifyPermission()
-                        viewModel.scheduleReminder(
-                            title = prog.title,
-                            subtitle = ch.title,
-                            channelId = ch.channelId,
-                            gameId = "",
-                            triggerEpochSec = prog.startEpochSec,
-                        )
-                    }
-                }
-            },
-            onOpenChannelOptions = {
-                detailTarget = null
-                contextChannel = ch
-            },
+            onOpenChannelOptions = { contextChannel = ch },
             onDismiss = { detailTarget = null },
+            showAsInspector = state.isTvDevice,
+            isSyntheticCatchupEligible = syntheticCatchupEligible,
+            canSaveCatchup = canSaveArchive,
         )
     }
 

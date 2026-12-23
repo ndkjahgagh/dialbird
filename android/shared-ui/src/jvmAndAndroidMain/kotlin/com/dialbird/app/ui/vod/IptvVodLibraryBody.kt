@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -94,7 +95,7 @@ internal fun filterIptvVodItemsByPerson(
 }
 
 @OptIn(ExperimentalFoundationApi::class)
-private class TvVodGridBringIntoViewSpec(
+internal class TvPosterGridBringIntoViewSpec(
     private val bottomClearancePx: Float,
 ) : BringIntoViewSpec {
     override fun calculateScrollDistance(
@@ -110,6 +111,97 @@ private class TvVodGridBringIntoViewSpec(
             offset < 0f -> offset
             trailingEdge > maxBottom -> trailingEdge - maxBottom
             else -> 0f
+        }
+    }
+}
+
+/** Search field with Search and Clear pills. [up] and [down] are read on each focus move, never while composing. */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+internal fun RowScope.LibrarySearchControls(
+    draft: String,
+    query: String,
+    onDraft: (String) -> Unit,
+    onSubmit: (String) -> Unit,
+    fieldFocusRequester: FocusRequester,
+    up: () -> FocusRequester,
+    down: () -> FocusRequester,
+    fieldStart: FocusRequester = FocusRequester.Cancel,
+) {
+    val showClear = draft.isNotBlank() || query.isNotBlank()
+    ClubhouseTextField(
+        value = draft,
+        onValueChange = onDraft,
+        onSearch = { onSubmit(draft) },
+        singleLine = true,
+        placeholder = { Text(stringResource(Res.string.vod_search_placeholder), color = DialbirdTextMuted, fontSize = 13.sp) },
+        modifier = Modifier
+            .weight(1f)
+            .focusRequester(fieldFocusRequester)
+            .focusProperties {
+                start = fieldStart
+                this.up = up()
+                this.down = down()
+            },
+    )
+    DialbirdActionPill(
+        label = stringResource(Res.string.common_search),
+        accentTint = DialbirdGold,
+        selected = draft.isNotBlank(),
+        modifier = Modifier.focusProperties {
+            this.up = up()
+            end = if (showClear) FocusRequester.Default else FocusRequester.Cancel
+        },
+        onClick = { onSubmit(draft) },
+    )
+    if (showClear) {
+        DialbirdActionPill(
+            label = stringResource(Res.string.common_clear),
+            modifier = Modifier.focusProperties {
+                this.up = up()
+                end = FocusRequester.Cancel
+            },
+            onClick = {
+                onDraft("")
+                onSubmit("")
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun VodKindTabs(
+    selectedKind: VodKind,
+    onSelect: (VodKind) -> Unit,
+    moviesFocusRequester: FocusRequester,
+    moviesStart: FocusRequester,
+    seriesEnd: FocusRequester,
+    up: () -> FocusRequester,
+    down: () -> FocusRequester,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier.selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (kind in listOf(VodKind.MOVIE, VodKind.SERIES)) {
+            val isMovies = kind == VodKind.MOVIE
+            DialbirdActionPill(
+                label = stringResource(if (isMovies) Res.string.vod_movies else Res.string.vod_series),
+                selected = selectedKind == kind,
+                selectable = true,
+                role = Role.Tab,
+                accentTint = DialbirdGold,
+                focusRequester = moviesFocusRequester.takeIf { isMovies },
+                modifier = Modifier.focusProperties {
+                    if (isMovies) start = moviesStart else end = seriesEnd
+                    this.up = up()
+                    this.down = down()
+                },
+                onClick = { onSelect(kind) },
+            )
         }
     }
 }
@@ -137,7 +229,6 @@ internal fun IptvVodLibraryBody(
     FocusLibrarySearch(searchFieldFocusRequester)
     val categoryRowFocusRequester = remember { FocusRequester() }
     val gridEntryFocusRequester = remember { FocusRequester() }
-    val showClearPill = searchDraft.isNotBlank() || vod.searchQuery.isNotBlank()
     val uniqueCategories = remember(vod.categories) {
         vod.categories.distinctBy { "${it.id}:${it.kind.name}" }
     }
@@ -148,8 +239,16 @@ internal fun IptvVodLibraryBody(
     val hasGridItems = !(vod.isLoadingItems && vod.items.isEmpty()) && visibleVodItems.isNotEmpty()
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(if (state.isTvDevice) 6.dp else 10.dp)) {
-        // AND-04: On TV/wide screens, combine Movies/Series toggles and Search onto one compact row
-        // so the poster grid and its 2-line titles stay unclipped at 1080p 320 dpi.
+        val headerFocus = { upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default }
+        val bodyEntry = {
+            when {
+                hasCategories -> categoryRowFocusRequester
+                vod.errorMessage == null && hasGridItems -> gridEntryFocusRequester
+                else -> FocusRequester.Default
+            }
+        }
+        // On TV and wide screens the tabs and search share one row, so the poster grid and its 2-line titles
+        // stay unclipped at 1080p 320 dpi. Compact phones at 200% font scale need a search row of their own.
         if (!isPhoneCompact) {
             Row(
                 modifier = Modifier
@@ -158,176 +257,52 @@ internal fun IptvVodLibraryBody(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier.selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.vod_movies),
-                        selected = vod.selectedKind == VodKind.MOVIE,
-                        selectable = true,
-                        role = Role.Tab,
-                        accentTint = DialbirdGold,
-                        focusRequester = resolvedKindRequester,
-                        modifier = Modifier.focusProperties {
-                            start = navigationFocusRequester ?: FocusRequester.Cancel
-                            up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
-                            down = when {
-                                hasCategories -> categoryRowFocusRequester
-                                vod.errorMessage == null && hasGridItems -> gridEntryFocusRequester
-                                else -> FocusRequester.Default
-                            }
-                        },
-                        onClick = { viewModel.selectIptvVodKind(VodKind.MOVIE) },
-                    )
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.vod_series),
-                        selected = vod.selectedKind == VodKind.SERIES,
-                        selectable = true,
-                        role = Role.Tab,
-                        accentTint = DialbirdGold,
-                        modifier = Modifier.focusProperties {
-                            up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
-                            down = when {
-                                hasCategories -> categoryRowFocusRequester
-                                vod.errorMessage == null && hasGridItems -> gridEntryFocusRequester
-                                else -> FocusRequester.Default
-                            }
-                        },
-                        onClick = { viewModel.selectIptvVodKind(VodKind.SERIES) },
-                    )
-                }
-                ClubhouseTextField(
-                    value = searchDraft,
-                    onValueChange = { searchDraft = it },
-                    onSearch = { viewModel.updateIptvVodSearchQuery(searchDraft) },
-                    singleLine = true,
-                    placeholder = { Text(stringResource(Res.string.vod_search_placeholder), color = DialbirdTextMuted, fontSize = 13.sp) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .focusRequester(searchFieldFocusRequester)
-                        .focusProperties {
-                            up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
-                            down = when {
-                                hasCategories -> categoryRowFocusRequester
-                                vod.errorMessage == null && hasGridItems -> gridEntryFocusRequester
-                                else -> FocusRequester.Default
-                            }
-                        },
+                VodKindTabs(
+                    selectedKind = vod.selectedKind,
+                    onSelect = viewModel::selectIptvVodKind,
+                    moviesFocusRequester = resolvedKindRequester,
+                    moviesStart = navigationFocusRequester ?: FocusRequester.Cancel,
+                    seriesEnd = FocusRequester.Default,
+                    up = headerFocus,
+                    down = bodyEntry,
                 )
-                DialbirdActionPill(
-                    label = stringResource(Res.string.common_search),
-                    accentTint = DialbirdGold,
-                    selected = searchDraft.isNotBlank(),
-                    modifier = Modifier.focusProperties {
-                        up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
-                        end = if (showClearPill) FocusRequester.Default else FocusRequester.Cancel
-                    },
-                    onClick = { viewModel.updateIptvVodSearchQuery(searchDraft) },
+                LibrarySearchControls(
+                    draft = searchDraft,
+                    query = vod.searchQuery,
+                    onDraft = { searchDraft = it },
+                    onSubmit = viewModel::updateIptvVodSearchQuery,
+                    fieldFocusRequester = searchFieldFocusRequester,
+                    up = headerFocus,
+                    down = bodyEntry,
+                    fieldStart = FocusRequester.Default,
                 )
-                if (showClearPill) {
-                    DialbirdActionPill(
-                        label = stringResource(Res.string.common_clear),
-                        modifier = Modifier.focusProperties {
-                            up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
-                            end = FocusRequester.Cancel
-                        },
-                        onClick = {
-                            searchDraft = ""
-                            viewModel.updateIptvVodSearchQuery("")
-                        },
-                    )
-                }
             }
         } else {
-        // Row 1: Movies / Series toggle (keeps DPAD_UP routing to source header/refresh and DPAD_DOWN to search cleanly).
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .selectableGroup()
-                .focusGroup(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            DialbirdActionPill(
-                label = stringResource(Res.string.vod_movies),
-                selected = vod.selectedKind == VodKind.MOVIE,
-                selectable = true,
-                role = Role.Tab,
-                accentTint = DialbirdGold,
-                focusRequester = resolvedKindRequester,
-                modifier = Modifier.focusProperties {
-                    start = navigationFocusRequester ?: FocusRequester.Default
-                    up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
-                    down = searchFieldFocusRequester
-                },
-                onClick = { viewModel.selectIptvVodKind(VodKind.MOVIE) },
+            VodKindTabs(
+                selectedKind = vod.selectedKind,
+                onSelect = viewModel::selectIptvVodKind,
+                moviesFocusRequester = resolvedKindRequester,
+                moviesStart = navigationFocusRequester ?: FocusRequester.Default,
+                seriesEnd = FocusRequester.Cancel,
+                up = headerFocus,
+                down = { searchFieldFocusRequester },
+                modifier = Modifier.fillMaxWidth().focusGroup(),
             )
-            DialbirdActionPill(
-                label = stringResource(Res.string.vod_series),
-                selected = vod.selectedKind == VodKind.SERIES,
-                selectable = true,
-                role = Role.Tab,
-                accentTint = DialbirdGold,
-                modifier = Modifier.focusProperties {
-                    end = FocusRequester.Cancel
-                    up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
-                    down = searchFieldFocusRequester
-                },
-                onClick = { viewModel.selectIptvVodKind(VodKind.SERIES) },
-            )
-        }
-
-        // Row 2: Dedicated search bar so compact phones / 200% font scale never crush search to 0dp.
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ClubhouseTextField(
-                value = searchDraft,
-                onValueChange = { searchDraft = it },
-                onSearch = { viewModel.updateIptvVodSearchQuery(searchDraft) },
-                singleLine = true,
-                placeholder = { Text(stringResource(Res.string.vod_search_placeholder), color = DialbirdTextMuted, fontSize = 13.sp) },
-                modifier = Modifier
-                    .weight(1f)
-                    .focusRequester(searchFieldFocusRequester)
-                    .focusProperties {
-                        start = FocusRequester.Cancel
-                        up = resolvedKindRequester
-                        down = when {
-                            hasCategories -> categoryRowFocusRequester
-                            vod.errorMessage == null && hasGridItems -> gridEntryFocusRequester
-                            else -> FocusRequester.Default
-                        }
-                    },
-            )
-            DialbirdActionPill(
-                label = stringResource(Res.string.common_search),
-                accentTint = DialbirdGold,
-                selected = searchDraft.isNotBlank(),
-                modifier = Modifier.focusProperties {
-                    up = resolvedKindRequester
-                    end = if (showClearPill) FocusRequester.Default else FocusRequester.Cancel
-                },
-                onClick = { viewModel.updateIptvVodSearchQuery(searchDraft) },
-            )
-            if (showClearPill) {
-                DialbirdActionPill(
-                    label = stringResource(Res.string.common_clear),
-                    modifier = Modifier.focusProperties {
-                        up = resolvedKindRequester
-                        end = FocusRequester.Cancel
-                    },
-                    onClick = {
-                        searchDraft = ""
-                        viewModel.updateIptvVodSearchQuery("")
-                    },
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LibrarySearchControls(
+                    draft = searchDraft,
+                    query = vod.searchQuery,
+                    onDraft = { searchDraft = it },
+                    onSubmit = viewModel::updateIptvVodSearchQuery,
+                    fieldFocusRequester = searchFieldFocusRequester,
+                    up = { resolvedKindRequester },
+                    down = bodyEntry,
                 )
             }
-        }
         }
 
         // Lazy Category Chips
@@ -433,7 +408,7 @@ internal fun IptvVodLibraryBody(
                 val tvBottomClearancePx = with(LocalDensity.current) { 24.dp.toPx() }
                 val defaultBringIntoViewSpec = LocalBringIntoViewSpec.current
                 val gridBringIntoViewSpec = remember(state.isTvDevice, tvBottomClearancePx, defaultBringIntoViewSpec) {
-                    if (state.isTvDevice) TvVodGridBringIntoViewSpec(tvBottomClearancePx) else defaultBringIntoViewSpec
+                    if (state.isTvDevice) TvPosterGridBringIntoViewSpec(tvBottomClearancePx) else defaultBringIntoViewSpec
                 }
                 CompositionLocalProvider(LocalBringIntoViewSpec provides gridBringIntoViewSpec) {
                 LazyVerticalGrid(

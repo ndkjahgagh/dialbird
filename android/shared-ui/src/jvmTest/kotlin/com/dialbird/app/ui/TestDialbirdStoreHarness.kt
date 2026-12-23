@@ -56,6 +56,7 @@ internal class RecordingStubPlaybackEngine(
     private val maxMultiViewSlots: Int = 2,
 ) : PlaybackEngine {
     val openedChannelIds = CopyOnWriteArrayList<String>()
+    val openedConfigs = CopyOnWriteArrayList<SlotPlaybackConfig>()
     private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
     private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
     override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
@@ -63,6 +64,7 @@ internal class RecordingStubPlaybackEngine(
     override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
         override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
             openedChannelIds.add(config.channelId)
+            openedConfigs.add(config)
             _slots.update { cur ->
                 cur + (
                     slotId to PlayerSlotState(

@@ -4,7 +4,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -63,7 +62,6 @@ import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.ui.TvFocusRestoreScope
 import com.dialbird.app.ui.desktopTvDpadFocusFallback
-import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.DialbirdAccentText
@@ -114,27 +112,6 @@ internal fun filterJellyfinItemsByPerson(
             personFilterQuery = personFilterQuery,
             tmdbMetadataByKey = tmdbMetadataByKey,
         )
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-private class TvJellyfinGridBringIntoViewSpec(
-    private val bottomClearancePx: Float,
-) : BringIntoViewSpec {
-    override fun calculateScrollDistance(
-        offset: Float,
-        size: Float,
-        containerSize: Float,
-    ): Float {
-        if (containerSize <= 0f || size <= 0f) return 0f
-        if (size >= containerSize) return offset
-        val maxBottom = (containerSize - bottomClearancePx).coerceAtLeast(size)
-        val trailingEdge = offset + size
-        return when {
-            offset < 0f -> offset
-            trailingEdge > maxBottom -> trailingEdge - maxBottom
-            else -> 0f
-        }
     }
 }
 
@@ -229,7 +206,6 @@ internal fun JellyfinLibraryBody(
     } else {
         !(jf.isLoadingItems && jf.browseItems.isEmpty()) && visibleBrowseItems.isNotEmpty()
     }
-    val showClearPill = searchDraft.isNotBlank() || jf.searchQuery.isNotBlank()
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(if (state.isTvDevice) 8.dp else 10.dp)) {
         // Folder views + quality selector row
@@ -310,48 +286,21 @@ internal fun JellyfinLibraryBody(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ClubhouseTextField(
-                value = searchDraft,
-                onValueChange = { searchDraft = it },
-                onSearch = { viewModel.updateJellyfinSearchQuery(searchDraft) },
-                singleLine = true,
-                placeholder = { Text(stringResource(Res.string.vod_search_placeholder), color = DialbirdTextMuted, fontSize = 13.sp) },
-                modifier = Modifier
-                    .weight(1f)
-                    .focusRequester(searchFieldFocusRequester)
-                    .focusProperties {
-                        start = FocusRequester.Cancel
-                        up = viewFocusReturn.resolve() ?: resolvedViewRowRequester
-                        down = if (jf.homeError == null && artworkHealth.bannerState == null && hasPosterBody) {
-                            bodyContentEntryRequester
-                        } else {
-                            FocusRequester.Default
-                        }
-                    },
-            )
-            DialbirdActionPill(
-                label = stringResource(Res.string.common_search),
-                accentTint = DialbirdGold,
-                selected = searchDraft.isNotBlank(),
-                modifier = Modifier.focusProperties {
-                    up = viewFocusReturn.resolve() ?: resolvedViewRowRequester
-                    end = if (showClearPill) FocusRequester.Default else FocusRequester.Cancel
+            LibrarySearchControls(
+                draft = searchDraft,
+                query = jf.searchQuery,
+                onDraft = { searchDraft = it },
+                onSubmit = viewModel::updateJellyfinSearchQuery,
+                fieldFocusRequester = searchFieldFocusRequester,
+                up = { viewFocusReturn.resolve() ?: resolvedViewRowRequester },
+                down = {
+                    if (jf.homeError == null && artworkHealth.bannerState == null && hasPosterBody) {
+                        bodyContentEntryRequester
+                    } else {
+                        FocusRequester.Default
+                    }
                 },
-                onClick = { viewModel.updateJellyfinSearchQuery(searchDraft) },
             )
-            if (showClearPill) {
-                DialbirdActionPill(
-                    label = stringResource(Res.string.common_clear),
-                    modifier = Modifier.focusProperties {
-                        up = viewFocusReturn.resolve() ?: resolvedViewRowRequester
-                        end = FocusRequester.Cancel
-                    },
-                    onClick = {
-                        searchDraft = ""
-                        viewModel.updateJellyfinSearchQuery("")
-                    },
-                )
-            }
         }
 
         jf.homeError?.let { err ->
@@ -571,7 +520,7 @@ internal fun JellyfinLibraryBody(
                 val tvBottomClearancePx = with(LocalDensity.current) { 24.dp.toPx() }
                 val defaultBringIntoViewSpec = LocalBringIntoViewSpec.current
                 val gridBringIntoViewSpec = remember(state.isTvDevice, tvBottomClearancePx, defaultBringIntoViewSpec) {
-                    if (state.isTvDevice) TvJellyfinGridBringIntoViewSpec(tvBottomClearancePx) else defaultBringIntoViewSpec
+                    if (state.isTvDevice) TvPosterGridBringIntoViewSpec(tvBottomClearancePx) else defaultBringIntoViewSpec
                 }
                 BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     val gridSpacing = 10.dp
