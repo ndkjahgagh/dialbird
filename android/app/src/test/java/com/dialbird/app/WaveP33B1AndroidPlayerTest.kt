@@ -105,6 +105,37 @@ class WaveP33B1AndroidPlayerTest {
     }
 
     @Test
+    fun jellyfinTunersNeverUseLibMpv() {
+        fun config(preference: PlaybackEnginePreference) = SlotPlaybackConfig(
+            channelId = "ch_1",
+            isLive = true,
+            engineConfig = PlayerEngineConfig(playbackEnginePreference = preference),
+        )
+        val tuner = ResolvedPlaybackRequest("jellyfin:a1", "agent", resolvePortalLinkSuspend = { error("not opened") })
+        val portal = tuner.copy(url = "stalker:1")
+        val compatibility = config(PlaybackEnginePreference.COMPATIBILITY)
+        fun first(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) =
+            DualEngineRoutingPolicy.selectInitialEngine(0, false, request, config)
+        assertEquals(DualEngineRoutingPolicy.EngineTarget.MEDIA3, first(tuner, compatibility))
+        assertEquals(
+            DualEngineRoutingPolicy.EngineTarget.MEDIA3,
+            first(tuner.copy(preferredEngine = PlaybackEnginePreference.COMPATIBILITY), config(PlaybackEnginePreference.AUTO)),
+        )
+        assertEquals(DualEngineRoutingPolicy.EngineTarget.LIBMPV, first(portal, compatibility))
+
+        fun fallsBack(request: ResolvedPlaybackRequest) = DualEngineRoutingPolicy.shouldAutoFallbackToLibMpv(
+            slotId = 0,
+            isMultiView = false,
+            request = request,
+            config = config(PlaybackEnginePreference.AUTO),
+            event = SlotErrorEvent(errorCode = PlaybackErrorCode.UNSUPPORTED, isDecoderFailure = true),
+            alreadyAttemptedFallback = false,
+        )
+        assertFalse(fallsBack(tuner))
+        assertTrue(fallsBack(portal))
+    }
+
+    @Test
     fun m04_m05_dualEngineRoutingKeepsAuthHeadersAndPublicManifestsOnMedia3() {
         val autoCfg = SlotPlaybackConfig(
             channelId = "ch_1",

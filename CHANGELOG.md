@@ -12,7 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - The TV guide keeps up to 7 days when at most 750 guide channels are in use and the device has enough memory. Day buttons appear as far as the guide reaches. Automatic recordings are still booked about two and a half days ahead.
 - Stalker sources have optional fields for a serial number, two device IDs and a signature. They are sent only when filled in and are hidden in logs.
-- Channels from the TV tuners of your Jellyfin server can be shown with your other channels. The switch is in the Jellyfin settings and is off at first. A tuner is given back when you stop watching. These channels cannot be recorded, cast or opened in an external player.
+- Channels from the TV tuners of your Jellyfin server can be shown with your other channels. The switch is in the Jellyfin settings and is off at first. A tuner is given back when you stop watching. These channels cannot be recorded, cast or opened in an external player. On Android they never use the compatibility player.
 
 ## [3.7.0] - 2026-12-23 (`versionCode 370`)
 

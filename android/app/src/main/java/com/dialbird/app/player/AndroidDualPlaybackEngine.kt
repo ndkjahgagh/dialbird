@@ -1,6 +1,7 @@
 package com.dialbird.app.player
 
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
@@ -94,9 +95,13 @@ object DualEngineRoutingPolicy {
     private const val MEDIA3_ERROR_CODE_PARSING_CONTAINER_MALFORMED = 3001
     private const val MEDIA3_ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED = 3004
 
-    internal fun requiresScopedHeaders(request: ResolvedPlaybackRequest): Boolean =
-        (request.url.trim().startsWith("http://", true) || request.url.trim().startsWith("https://", true)) &&
+    /** A Jellyfin tuner address gets its sign-in header only after an engine has been chosen. */
+    internal fun requiresScopedHeaders(request: ResolvedPlaybackRequest): Boolean {
+        val url = request.url.trim()
+        if (url.startsWith(StreamUrlResolver.JELLYFIN_LIVE_SCHEME)) return true
+        return (url.startsWith("http://", true) || url.startsWith("https://", true)) &&
             MpvStreamSecurity.hasNonSafeRedirectHeaders(request.headers)
+    }
 
     internal fun canAutoRoute(request: ResolvedPlaybackRequest, live: Boolean): Boolean {
         if (requiresScopedHeaders(request)) return false
