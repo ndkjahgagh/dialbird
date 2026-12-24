@@ -155,6 +155,7 @@ internal object EpgSyncCoordinator {
         ids: Set<String>,
         displayNameToTvgLower: Map<String, String>,
         fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
+        catchupDaysById: Map<String, Int> = emptyMap(),
     ): String {
         val hashingSink = HashingSink.sha256(blackholeSink())
         hashingSink.buffer().use { sink ->
@@ -162,10 +163,18 @@ internal object EpgSyncCoordinator {
                 sink.writeUtf8(s)
                 sink.writeByte(0)
             }
-            add("v2-fallback")
+            add("v3-a7-overlap")
             add(url)
             add(day.toString())
-            add(catchupDays.toString())
+            if (catchupDaysById.isEmpty()) {
+                add(catchupDays.toString())
+            } else {
+                add("per-id")
+                catchupDaysById.entries.sortedBy { it.key }.forEach { (id, days) ->
+                    add(id)
+                    add(days.toString())
+                }
+            }
             ids.sorted().forEach(::add)
             displayNameToTvgLower.entries.sortedBy { it.key }.forEach { (name, id) ->
                 add(name)
@@ -257,6 +266,8 @@ internal object EpgSyncCoordinator {
         maxCatchupDays: Int,
         futureHours: Int,
         preferredXtreamDnsIndex: Int = 0,
+        catchupDaysById: Map<String, Int> = emptyMap(),
+        lowMemoryDevice: Boolean = false,
         retryOnTransientAbort: suspend (maxRetries: Int, block: suspend () -> Unit) -> Unit,
         providerError: (Throwable, SourceSecrets) -> String,
         emptyXmltvPreservedMessage: () -> String,
@@ -301,6 +312,7 @@ internal object EpgSyncCoordinator {
                 ids = activeTvgIdsLower,
                 displayNameToTvgLower = displayNameToTvgIdLower,
                 fallbackTargets = fallbackTargets,
+                catchupDaysById = catchupDaysById,
             ) + ":retention=$futureHours"
             val scope = if (singleFeed) requestScope else ""
             // Several feeds: the scope, then a "key, ETag, Last-Modified" line for each feed.
@@ -350,6 +362,9 @@ internal object EpgSyncCoordinator {
                         sourceLocalIds = sourceLocalIds,
                         deferCatchupPublication = true,
                         lanOrigin = lanPin,
+                        catchupDaysById = catchupDaysById,
+                        nowEpochSec = nowSec,
+                        lowMemory = lowMemoryDevice,
                     ) { batch ->
                         db.stageAgainstLive(source.id, targetStaging, batch, same, feedKey)
                     }

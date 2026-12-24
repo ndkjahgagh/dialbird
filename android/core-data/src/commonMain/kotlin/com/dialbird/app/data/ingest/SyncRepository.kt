@@ -445,7 +445,12 @@ class SyncRepository(
             }
 
             // Collect union of active tvgIds & guide aliases via lightweight projection (D-M6)
-            val (aliasRows, activeTvgIdsLower, maxCatchupDays, futureHours) = loadActiveGuideContext()
+            val guideCtx = loadActiveGuideContext()
+            val aliasRows = guideCtx.aliasRows
+            val activeTvgIdsLower = guideCtx.activeTvgIdsLower
+            val maxCatchupDays = guideCtx.maxCatchupDays
+            val futureHours = guideCtx.futureHours
+            val catchupDaysById = guideCtx.catchupDaysById
             val aliasesBySource = aliasRows.groupBy { it.sourceId }
 
             // Pass 2: Atomic EPG streaming sync with conditional 304 caching (iterate all safe discovered URLs)
@@ -476,6 +481,7 @@ class SyncRepository(
                         maxCatchupDays = maxCatchupDays,
                         futureHours = futureHours,
                         preferredXtreamDnsIndex = metaInfo.preferredXtreamDnsIndex,
+                        catchupDaysById = catchupDaysById,
                     )
                 }
                 val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
@@ -504,6 +510,8 @@ class SyncRepository(
                 val maxEndEpochSec = if (epgSucceeded) {
                     db.epgProgramDao().maxEndEpochSecForSource(updatedSrc.id)
                 } else null
+                val matchedCount = db.channelDao().countVisibleChannelsWithGuideForSource(updatedSrc.id)
+                val mergedCount = db.channelDao().countStandbyForSource(updatedSrc.id)
                 effectiveGuideHealthStore.recordGuideResult(
                     sourceId = updatedSrc.id,
                     sourceName = updatedSrc.name,
@@ -516,12 +524,16 @@ class SyncRepository(
                     emptyFeedReturned = epgOutcome.emptyFeedReturned,
                     errorMessage = epgOutcome.errorMessage,
                     maxProgramEndEpochSec = maxEndEpochSec,
+                    matchedChannels = matchedCount,
+                    guideChannels = visCount,
+                    mergedChannels = mergedCount,
                 )
                 if (epgSucceeded) onGuideFinished(updatedSrc.id)
             }
 
             val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
-            pruneExpiredEpgInBatches(nowSec - 14L * 86_400L)
+            pruneExpiredEpgByChannel(nowSec, catchupDaysById)
+            refreshSuggestedOffsetsLocked(nowSec)
             // A scheduled refresh can cover the entire catalog. All three deletes are global,
             // so check actual successful sources, including any disabled or newly added sources.
             if (failCount == 0 && okCount > 0 && !suppressOrphanPrune && !pruneCandidates.isNullOrEmpty() &&
@@ -634,8 +646,9 @@ class SyncRepository(
             }
 
             val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
-            pruneExpiredEpgInBatches(nowSec - 14L * 86_400L)
+            pruneExpiredEpgByChannel(nowSec, guideCtx.catchupDaysById)
             if (okCount > 0) {
+                refreshSuggestedOffsetsLocked(nowSec)
                 DialbirdDatabase.runWalMaintenance(db, truncate = true)
             }
             SyncSummary(
@@ -933,6 +946,7 @@ class SyncRepository(
                         sourceLocalIds = EpgSyncCoordinator.sourceLocalGuideIds(srcRows),
                         maxCatchupDays = maxCatchupDays,
                         futureHours = futureHours,
+                        catchupDaysById = guideCtx.catchupDaysById,
                     )
                 }
 
@@ -960,6 +974,8 @@ class SyncRepository(
                 val maxEndEpochSec = if (epgSucceeded) {
                     db.epgProgramDao().maxEndEpochSecForSource(src.id)
                 } else null
+                val matchedCount = db.channelDao().countVisibleChannelsWithGuideForSource(src.id)
+                val mergedCount = db.channelDao().countStandbyForSource(src.id)
                 effectiveGuideHealthStore.recordGuideResult(
                     sourceId = src.id,
                     sourceName = src.name,
@@ -972,6 +988,9 @@ class SyncRepository(
                     emptyFeedReturned = epgOutcome.emptyFeedReturned,
                     errorMessage = epgOutcome.errorMessage,
                     maxProgramEndEpochSec = maxEndEpochSec,
+                    matchedChannels = matchedCount,
+                    guideChannels = visCount,
+                    mergedChannels = mergedCount,
                 )
                 return epgOutcome
     }
@@ -1033,7 +1052,11 @@ class SyncRepository(
                 serverTimezone = plRes.updatedSource.serverTimezone,
             )
 
-            val (aliasRows, activeTvgIdsLower, maxCatchupDays, futureHours) = loadActiveGuideContext()
+            val guideCtx = loadActiveGuideContext()
+            val aliasRows = guideCtx.aliasRows
+            val activeTvgIdsLower = guideCtx.activeTvgIdsLower
+            val maxCatchupDays = guideCtx.maxCatchupDays
+            val futureHours = guideCtx.futureHours
             val srcAliasRows = aliasRows.filter { it.sourceId == source.id }
             val displayMap = guideAliases(srcAliasRows)
             val fallbackTargets = guideFallbackTargets(srcAliasRows)
@@ -1060,6 +1083,7 @@ class SyncRepository(
                     maxCatchupDays = maxCatchupDays,
                     futureHours = futureHours,
                     preferredXtreamDnsIndex = plRes.preferredXtreamDnsIndex,
+                    catchupDaysById = guideCtx.catchupDaysById,
                 )
             }
 
@@ -1069,10 +1093,11 @@ class SyncRepository(
                 .map { it.trim().trimEnd('.') }
                 .filter(String::isNotEmpty)
                 .joinToString(". ")
+            val singleVisCount = db.channelDao().countVisibleForSource(source.id)
             db.playlistSourceDao().updateSyncMeta(
                 id = source.id,
                 epochSec = if (epgOutcome.guideAdvanced) nowSec else plRes.updatedSource.lastSyncEpochSec,
-                channelCount = db.channelDao().countVisibleForSource(source.id),
+                channelCount = singleVisCount,
                 epgCount = if (epgOutcome.guideAdvanced) epgOutcome.keptCount else plRes.updatedSource.lastSyncEpgCount,
                 error = warning,
                 maxConnections = plRes.updatedSource.maxConnections,
@@ -1086,6 +1111,8 @@ class SyncRepository(
             val maxEndEpochSec = if (epgSucceeded) {
                 db.epgProgramDao().maxEndEpochSecForSource(source.id)
             } else null
+            val matchedCount = db.channelDao().countVisibleChannelsWithGuideForSource(source.id)
+            val mergedCount = db.channelDao().countStandbyForSource(source.id)
             effectiveGuideHealthStore.recordGuideResult(
                 sourceId = source.id,
                 sourceName = source.name,
@@ -1098,6 +1125,9 @@ class SyncRepository(
                 emptyFeedReturned = epgOutcome.emptyFeedReturned,
                 errorMessage = epgOutcome.errorMessage,
                 maxProgramEndEpochSec = maxEndEpochSec,
+                matchedChannels = matchedCount,
+                guideChannels = singleVisCount,
+                mergedChannels = mergedCount,
             )
             return SingleSourceOutcome(playlistError = null, warning = warning.ifBlank { null })
         }
@@ -1282,6 +1312,14 @@ class SyncRepository(
         if (changes.isNotEmpty()) {
             catalogChangesPending = true
             db.channelDao().updateVisibilityPairs(changes)
+        }
+        // A6: Keep stored visible channel counts accurate for every enabled source after dedup.
+        val visibleCounts = db.channelDao().countVisibleGroupedBySource().associate { it.sourceId to it.count }
+        for ((srcId, src) in sources) {
+            val actual = visibleCounts[srcId] ?: 0
+            if (src.lastSyncChannelCount != actual) {
+                db.playlistSourceDao().updateChannelCount(srcId, actual)
+            }
         }
         if (publish) {
             catalogChangesPending = false
@@ -1536,6 +1574,7 @@ class SyncRepository(
         maxCatchupDays: Int,
         futureHours: Int,
         preferredXtreamDnsIndex: Int = 0,
+        catchupDaysById: Map<String, Int> = emptyMap(),
     ): EpgSyncOutcome = if (source.sourceType == SourceType.JELLYFIN_LIVE.name && epgUrls.isEmpty()) {
         syncJellyfinGuideLocked(source, futureHours)
     } else EpgSyncCoordinator.syncEpgForSourceLocked(
@@ -1553,6 +1592,8 @@ class SyncRepository(
         maxCatchupDays = maxCatchupDays,
         futureHours = futureHours,
         preferredXtreamDnsIndex = preferredXtreamDnsIndex,
+        catchupDaysById = catchupDaysById,
+        lowMemoryDevice = lowMemoryDevice,
         retryOnTransientAbort = { maxRetries, block -> retryOnTransientStreamAbort(maxRetries, block) },
         providerError = ::providerError,
         emptyXmltvPreservedMessage = {
@@ -1600,7 +1641,12 @@ class SyncRepository(
             SyncRequests.run {
                 // Hydrate active secrets for cold background WorkManager runs (P1-45).
                 runCatching { refreshActiveConfiguredSecrets() }
-                val (aliasRows, activeTvgIdsLower, maxCatchupDays, futureHours) = loadActiveGuideContext()
+                val guideCtx = loadActiveGuideContext()
+                val aliasRows = guideCtx.aliasRows
+                val activeTvgIdsLower = guideCtx.activeTvgIdsLower
+                val maxCatchupDays = guideCtx.maxCatchupDays
+                val futureHours = guideCtx.futureHours
+                val catchupDaysById = guideCtx.catchupDaysById
                 val displayNameToTvgIdLower = guideAliases(aliasRows)
                 val fallbackTargets = guideFallbackTargets(aliasRows)
                 val ua = StreamUrlResolver.sanitizeHeaderValue(globalDefaultUserAgent)
@@ -1652,6 +1698,7 @@ class SyncRepository(
                         ids = activeTvgIdsLower,
                         displayNameToTvgLower = displayNameToTvgIdLower,
                         fallbackTargets = fallbackTargets,
+                        catchupDaysById = catchupDaysById,
                     ) + ":retention=$futureHours"
                     val feedKey = GuideFeedKeys.forSource(src.id, listOf(url)).getValue(url)
                     val saved = readExtraEpgScope(src.id).split('\n')
@@ -1699,6 +1746,9 @@ class SyncRepository(
                                             fallbackTargets = fallbackTargets,
                                             deferCatchupPublication = true,
                                             lanOrigin = lanPin,
+                                            catchupDaysById = catchupDaysById,
+                                            nowEpochSec = nowSec,
+                                            lowMemory = lowMemoryDevice,
                                         ) { batch ->
                                             db.stageAgainstLive(src.id, stagingId, batch, same, feedKey)
                                         }
@@ -1777,26 +1827,83 @@ class SyncRepository(
         }
     }
 
+    /** A7: Shrink past guide rows per effective guide ID without hitting SQLite's 999 variable limit. */
+    private suspend fun pruneExpiredEpgByChannel(nowSec: Long, catchupDaysById: Map<String, Int>) {
+        pruneExpiredEpgInBatches(nowSec - 14L * 86_400L)
+        val defaultCutoff = nowSec - 86_400L - 14L * 3600L
+        val oldIds = db.epgProgramDao().getDistinctTvgIdsOlderThan(defaultCutoff)
+        if (oldIds.isEmpty()) return
+        val groupedByDays = HashMap<Int, MutableList<String>>()
+        for (id in oldIds) {
+            val days = (catchupDaysById[id] ?: 1).coerceIn(1, 14)
+            if (days < 14) groupedByDays.getOrPut(days) { ArrayList() }.add(id)
+        }
+        for ((days, ids) in groupedByDays) {
+            val cutoff = nowSec - (days * 86_400L) - 14L * 3600L
+            for (batch in ids.chunked(450)) {
+                db.epgProgramDao().deleteExpiredForTvgIds(cutoff, batch)
+                kotlinx.coroutines.yield()
+            }
+        }
+    }
+
+    /** A9: Compare shared guide IDs across enabled sources and record advisory offset suggestions. */
+    private suspend fun refreshSuggestedOffsetsLocked(nowSec: Long) {
+        val enabled = db.playlistSourceDao().getEnabled()
+        if (enabled.size < 3) {
+            for (src in enabled) effectiveGuideHealthStore.recordSuggestedOffset(src.id, 0)
+            return
+        }
+        val samples = db.epgProgramDao().getSampledProgramStartsForSources(
+            sourceIds = enabled.map { it.id },
+            fromSec = nowSec - 6L * 3600L,
+            toSec = nowSec + 30L * 3600L,
+            limit = 12_000,
+        )
+        val suggested = GuideOffsetSuggester.suggestOffsets(samples)
+        for (src in enabled) {
+            val suggestion = if (src.epgOffsetMinutes == 0) (suggested[src.id] ?: 0) else 0
+            effectiveGuideHealthStore.recordSuggestedOffset(src.id, suggestion)
+        }
+    }
+
     private data class ActiveGuideContext(
         val aliasRows: List<ChannelGuideAliasRow>,
         val activeTvgIdsLower: Set<String>,
         val maxCatchupDays: Int,
         /** How far ahead guides are kept, before the margin for time offsets. */
         val futureHours: Int,
+        /** A7: Effective guide ID -> max catch-up retention days (1..14). */
+        val catchupDaysById: Map<String, Int> = emptyMap(),
     )
 
     private suspend fun loadActiveGuideContext(): ActiveGuideContext {
         val aliasRows = db.channelDao().getEnabledGuideAliasRows()
-        val customTvgIds = db.channelPrefDao().getAll().mapNotNull { pref ->
-            pref.customEpgTvgId.trim().lowercase().takeIf { it.isNotEmpty() }
+        val prefsByChannel = HashMap<String, String>()
+        val customTvgIds = ArrayList<String>()
+        for (pref in db.channelPrefDao().getAll()) {
+            val custom = pref.customEpgTvgId.trim().lowercase()
+            if (custom.isNotEmpty()) {
+                prefsByChannel[pref.channelId] = custom
+                customTvgIds.add(custom)
+            }
         }
         val activeTvgIdsLower = (aliasRows.asSequence()
             .map { it.tvgIdLower }
             .filter { it.isNotEmpty() } + customTvgIds.asSequence())
             .toSet()
+        val catchupDaysById = HashMap<String, Int>()
+        for (row in aliasRows) {
+            val days = row.catchupDays.coerceIn(0, 14)
+            if (days <= 0) continue
+            val effId = prefsByChannel[row.channelId] ?: row.tvgIdLower
+            if (effId.isEmpty()) continue
+            val cur = catchupDaysById[effId] ?: 0
+            if (days > cur) catchupDaysById[effId] = days
+        }
         val maxCatchupDays = aliasRows.maxOfOrNull { it.catchupDays }?.coerceIn(0, 14) ?: 0
         val futureHours = if (!lowMemoryDevice && activeTvgIdsLower.size <= MAX_WEEK_GUIDE_IDS) 168 else 48
-        return ActiveGuideContext(aliasRows, activeTvgIdsLower, maxCatchupDays, futureHours)
+        return ActiveGuideContext(aliasRows, activeTvgIdsLower, maxCatchupDays, futureHours, catchupDaysById)
     }
 
     internal fun appendRedactedDetail(base: String, error: Throwable, secrets: SourceSecrets): String {

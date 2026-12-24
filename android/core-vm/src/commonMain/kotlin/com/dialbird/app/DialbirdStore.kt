@@ -1113,7 +1113,7 @@ class DialbirdStore(
         sourceId: String? = null,
         minScore: Double = 0.7,
         channelId: String? = null,
-    ): List<com.dialbird.app.data.mapping.FuzzyEpgRemapper.ProposedMapping> =
+    ): List<com.dialbird.app.data.mapping.EffectiveGuideIdResolver.ProposedMapping> =
         epgGuide.previewFuzzyEpgRemap(sourceId, minScore, channelId)
     fun getSourceFilterDsl(sourceId: String): String = sync.sourceFilterExpression(sourceId)
     fun getUdpxyBaseUrl(): String = prefs.getString(SyncRepository.PREF_UDPXY_BASE_URL).orEmpty()

@@ -534,8 +534,16 @@ class PeriodicSyncWorker(
                         if (seen.add(ch.channelId)) add(ch)
                     }
                 }
+                val availableGuideIds = db.epgProgramDao().getActiveDistinctTvgIds(nowSec - 1800L).toHashSet()
+                val effGuideIds = com.dialbird.app.data.mapping.EffectiveGuideIdResolver.resolveAll(
+                    channels = rawChannels,
+                    channelPrefs = channelPrefs,
+                    availableTvgIds = availableGuideIds,
+                    sourceTypeById = enabledSources.associate { it.id to it.sourceType },
+                )
                 val tvgIds = topForEpg.mapNotNull { ch ->
                     (channelPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+                        ?: effGuideIds[ch.channelId]?.takeIf { it.isNotEmpty() }
                         ?: ch.tvgIdLower.takeIf { it.isNotEmpty() })
                 }.distinct()
                 val epgMap = if (tvgIds.isNotEmpty()) {
@@ -554,6 +562,7 @@ class PeriodicSyncWorker(
                         channelPrefs = channelPrefs,
                         sourcesById = enabledSources.associateBy { it.id },
                         nowEpochSec = nowSec,
+                        effectiveGuideIds = effGuideIds,
                     )
                 } else {
                     emptyMap()

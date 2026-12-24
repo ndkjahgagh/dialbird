@@ -49,6 +49,14 @@ data class SourceGuideHealthEntry(
     val lastHorizonAdvanceEpochSec: Long = 0L,
     /** Entries in a much shorter playlist that was held back. A second one of this size is accepted. */
     val heldReadCount: Int = 0,
+    /** A6: Visible channels in this source that currently have programmes from any enabled feed (-1 = unknown). */
+    val matchedChannels: Int = -1,
+    /** A6: Total visible channels in this source at the time [matchedChannels] was counted (-1 = unknown). */
+    val guideChannels: Int = -1,
+    /** A6: Standby channels in this source merged into another provider (-1 = unknown). */
+    val mergedChannels: Int = -1,
+    /** A9: Suggested EPG offset (minutes, non-zero only when >=50 shared ids & >=80% agreement & >=2 agreeing peers). */
+    val suggestedEpgOffsetMinutes: Int = 0,
 )
 
 data class GuideHealthSummary(
@@ -212,7 +220,8 @@ object GuideHealthPolicy {
             }
             val hasPlaylistErr = failingOrStale.any { src ->
                 val pErr = entriesBySourceId[src.id]?.lastPlaylistError?.trim().orEmpty()
-                pErr.isNotEmpty() || (src.lastSyncChannelCount == 0 && src.lastSyncError.isNotBlank())
+                // A6: Use lastSyncReadCount (not visible count) so a fully-merged source is never marked failed.
+                pErr.isNotEmpty() || (src.lastSyncReadCount == 0 && src.lastSyncError.isNotBlank())
             }
             return GuideHealthSummary(
                 status = GuideHealthStatus.GUIDE_STALE,
@@ -400,6 +409,9 @@ class GuideHealthStore(
         errorMessage: String,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
         maxProgramEndEpochSec: Long? = null,
+        matchedChannels: Int = -1,
+        guideChannels: Int = -1,
+        mergedChannels: Int = -1,
     ) {
         if (sourceId.isBlank()) return
         synchronized(lock) {
@@ -431,7 +443,23 @@ class GuideHealthStore(
                 consecutiveFailures = if (cleanErr.isEmpty()) 0 else (prev.consecutiveFailures + 1).coerceAtMost(6),
                 maxProgramEndEpochSec = nextMaxEnd,
                 lastHorizonAdvanceEpochSec = nextAdvanceSec,
+                matchedChannels = if (matchedChannels >= 0) matchedChannels else prev.matchedChannels,
+                guideChannels = if (guideChannels >= 0) guideChannels else prev.guideChannels,
+                mergedChannels = if (mergedChannels >= 0) mergedChannels else prev.mergedChannels,
             )
+            trimLocked()
+            persistLocked()
+        }
+    }
+
+    /** A9: Persist or clear the suggested EPG offset (minutes) without touching user settings. */
+    fun recordSuggestedOffset(sourceId: String, suggestedMinutes: Int) {
+        if (sourceId.isBlank()) return
+        synchronized(lock) {
+            ensureLoadedLocked()
+            val prev = entries[sourceId] ?: SourceGuideHealthEntry(sourceId = sourceId)
+            if (prev.suggestedEpgOffsetMinutes == suggestedMinutes) return
+            entries[sourceId] = prev.copy(suggestedEpgOffsetMinutes = suggestedMinutes)
             trimLocked()
             persistLocked()
         }

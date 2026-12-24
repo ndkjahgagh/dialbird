@@ -28,8 +28,8 @@ import com.dialbird.app.data.ingest.GuideHealthPolicy
 import com.dialbird.app.sports.GuideSummaryCache
 import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.data.db.FtsQuerySanitizer
+import com.dialbird.app.data.mapping.EffectiveGuideIdResolver
 import com.dialbird.app.data.mapping.SmartChannelMapper
-import com.dialbird.app.data.mapping.FuzzyEpgRemapper
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.sports.ProviderEvents
 import com.dialbird.app.sports.SportsChannelMatcher
@@ -199,13 +199,18 @@ internal class EpgGuideCoordinator(
                 ?: state.buckets.firstOrNull { it.isNotBlank() }
                 ?: state.visibleChannels.firstOrNull()?.bucket?.takeIf { it.isNotBlank() }
             val safeChPrefs = store.parentalSession.sanitizeChannelPrefsForParental(state.channelPrefs, effParent)
+            val resolvedEffectiveIds = ensureEffectiveGuideIds(state, safeChPrefs, enabledSources)
             val epgChannels = state.visibleChannels.filterTo(ArrayList(state.visibleChannels.size)) { ch ->
-                ch.tvgIdLower.isNotEmpty() || !safeChPrefs[ch.channelId]?.customEpgTvgId.isNullOrBlank()
+                ch.tvgIdLower.isNotEmpty() ||
+                    !resolvedEffectiveIds[ch.channelId].isNullOrEmpty() ||
+                    !safeChPrefs[ch.channelId]?.customEpgTvgId.isNullOrBlank()
             }.also { list ->
                 val seen = list.mapTo(HashSet(list.size)) { it.channelId }
                 for (ch in state.allEnabledChannels) {
                     if (ch.channelId in prioritySummaryIds && ch.channelId !in seen &&
-                        (ch.tvgIdLower.isNotEmpty() || !safeChPrefs[ch.channelId]?.customEpgTvgId.isNullOrBlank())
+                        (ch.tvgIdLower.isNotEmpty() ||
+                            !resolvedEffectiveIds[ch.channelId].isNullOrEmpty() ||
+                            !safeChPrefs[ch.channelId]?.customEpgTvgId.isNullOrBlank())
                     ) {
                         list.add(ch)
                         seen.add(ch.channelId)
@@ -219,7 +224,9 @@ internal class EpgGuideCoordinator(
             }
             fun channelSig(ch: ChannelEntity): Long {
                 val pref = safeChPrefs[ch.channelId]
-                val effTvg = pref?.customEpgTvgId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: ch.tvgIdLower
+                val effTvg = pref?.customEpgTvgId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    ?: resolvedEffectiveIds[ch.channelId]?.takeIf { it.isNotEmpty() }
+                    ?: ch.tvgIdLower
                 val offMin = (pref?.epgOffsetMinutes ?: 0) + ch.tvgShiftMinutes
                 val h1 = (effTvg.hashCode() * 31 + ch.sourceId.hashCode()).toLong()
                 return (h1 shl 20) xor (offMin.toLong() and 0xFFFFFL)
@@ -788,9 +795,11 @@ internal class EpgGuideCoordinator(
             ?: 0
         var maxChOff = 0
         val tvgs = LinkedHashSet<String>(channels.size)
+        val effIds = st.effectiveGuideIds
         for (ch in channels) {
             val pref = safeChPrefs[ch.channelId]
             val effTvg = pref?.customEpgTvgId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                ?: effIds[ch.channelId]?.takeIf { it.isNotEmpty() }
                 ?: ch.tvgIdLower
             if (effTvg.isNotEmpty()) tvgs.add(effTvg)
             val off = abs((pref?.epgOffsetMinutes ?: 0) + ch.tvgShiftMinutes)
@@ -836,6 +845,7 @@ internal class EpgGuideCoordinator(
                 sourcesById = allSourcesById,
                 windowStartSec = windowStartSec,
                 windowEndSec = windowEndSec,
+                effectiveGuideIds = effIds,
             )
         }
         val effParent = st.effectiveParentRules
@@ -1138,11 +1148,12 @@ internal class EpgGuideCoordinator(
     private fun buildChannelByTvgIndex(
         channels: List<ChannelEntity>,
         safeChPrefs: Map<String, ChannelPrefEntity>,
+        effectiveGuideIds: Map<String, String> = store.uiStateHolder.value.effectiveGuideIds,
     ): Map<String, List<ChannelEntity>> {
         val chByTvg = HashMap<String, MutableList<ChannelEntity>>()
         for (ch in channels) {
             val customTvg = safeChPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase().orEmpty()
-            val effTvg = customTvg.ifEmpty { ch.tvgIdLower }
+            val effTvg = customTvg.ifEmpty { effectiveGuideIds[ch.channelId]?.ifEmpty { ch.tvgIdLower } ?: ch.tvgIdLower }
             if (effTvg.isNotEmpty()) chByTvg.getOrPut(effTvg) { mutableListOf() }.add(ch)
         }
         return chByTvg
@@ -1376,12 +1387,36 @@ internal class EpgGuideCoordinator(
         }
     }
 
-    /** Dry-run fuzzy EPG auto-remap preview (excludes Dispatcharr; fail-closed under parental/PIN restriction). */
+    private suspend fun ensureEffectiveGuideIds(
+        state: MainUiState,
+        safeChPrefs: Map<String, ChannelPrefEntity>,
+        enabledSources: List<PlaylistSourceEntity>,
+    ): Map<String, String> {
+        val nowSec = store.storePlatform.currentTimeMs() / 1000L
+        val availableIds = runSuspendCatching {
+            store.db.epgProgramDao().getActiveDistinctTvgIds(nowSec - 24L * 3600L).toHashSet()
+        }.getOrDefault(emptySet())
+        val resolved = EffectiveGuideIdResolver.resolveAll(
+            channels = state.allEnabledChannels.ifEmpty { state.visibleChannels },
+            channelPrefs = safeChPrefs,
+            availableTvgIds = availableIds,
+            sourceTypeById = enabledSources.associate { it.id to it.sourceType },
+            parentRules = state.effectiveParentRules,
+        )
+        if (resolved != state.effectiveGuideIds) {
+            store.uiStateHolder.update { cur ->
+                if (cur.activeProfile.id == state.activeProfile.id) cur.copy(effectiveGuideIds = resolved) else cur
+            }
+        }
+        return resolved
+    }
+
+    /** Dry-run A3 guide auto-remap preview (excludes Dispatcharr; fail-closed under parental/PIN restriction). */
     suspend fun previewFuzzyEpgRemap(
         sourceId: String? = null,
-        minScore: Double = 0.7,
+        @Suppress("UNUSED_PARAMETER") minScore: Double = 0.7,
         channelId: String? = null,
-    ): List<FuzzyEpgRemapper.ProposedMapping> = withContext(store.ioDispatcher) {
+    ): List<EffectiveGuideIdResolver.ProposedMapping> = withContext(store.ioDispatcher) {
         val st = store.uiStateHolder.value
         if (st.isMutationRestricted || st.effectiveParentRules.restricted || st.isProfileSelectionRequired) {
             return@withContext emptyList()
@@ -1396,16 +1431,12 @@ internal class EpgGuideCoordinator(
                 st.channelPrefs[ch.channelId]?.customEpgTvgId.isNullOrBlank()
         }.map { it.channelId to it.title }.toList()
         if (unmapped.isEmpty()) return@withContext emptyList()
-        // A picker requests one channel. Search by a distinctive token instead of limiting
-        // its candidates to the alphabetically first 200 guide IDs.
-        val query = unmapped.singleOrNull()?.second?.let {
-            FuzzyEpgRemapper.normalizeForMatch(it).split(' ').maxByOrNull { token -> token.length }
-        }.orEmpty()
+        val nowSec = store.storePlatform.currentTimeMs() / 1000L
         val candidates = runSuspendCatching {
-            store.db.epgProgramDao().searchDistinctEpgChannels(query, 200)
-        }.getOrDefault(emptyList()).filterNot { it.tvgId.startsWith("dialbird-name:") }.map { it.tvgId to it.tvgId }
+            store.db.epgProgramDao().getActiveDistinctTvgIds(nowSec - 24L * 3600L)
+        }.getOrDefault(emptyList()).filterNot { it.startsWith("dialbird-name:") }.map { it to it }
         ensureActive()
-        val proposals = FuzzyEpgRemapper.dryRun(unmapped, candidates, minScore = minScore)
+        val proposals = EffectiveGuideIdResolver.suggestMappings(unmapped, candidates)
         val current = store.uiStateHolder.value
         if (current.activeProfile.id != st.activeProfile.id || current.isMutationRestricted ||
             current.effectiveParentRules.restricted || current.isProfileSelectionRequired

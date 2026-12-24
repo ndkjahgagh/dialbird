@@ -339,6 +339,7 @@ internal class FollowAndWatchlistDelegate(
                 }
                 for (ch in candidates) {
                     val tvgKey = st.channelPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                        ?: st.effectiveGuideIds[ch.channelId]?.takeIf { it.isNotEmpty() }
                         ?: ch.tvgIdLower
                     if (tvgKey.isEmpty()) continue
                     val winningSrc = winningSourceByChannelId[ch.channelId]

@@ -129,6 +129,10 @@ interface PlaylistSourceDao {
     @Query("UPDATE playlist_sources SET lineupDigest = '' WHERE id = :id")
     suspend fun clearLineupDigest(id: String)
 
+    /** A6: Update only the deduplicated visible channel count without touching metadata or validators. */
+    @Query("UPDATE playlist_sources SET lastSyncChannelCount = :channelCount WHERE id = :id")
+    suspend fun updateChannelCount(id: String, channelCount: Int)
+
     @Query(
         "UPDATE playlist_sources SET lastSyncEpochSec = :epochSec, lastSyncChannelCount = :channelCount, " +
             "lastSyncEpgCount = :epgCount, lastSyncError = :error, maxConnections = :maxConnections, " +
@@ -185,6 +189,17 @@ data class ChannelGuideAliasRow(
     val visibility: String = "visible",
     /** Provider's own number for a channel without a guide ID. Meaningful only in that source's feeds. */
     val sourceLocalId: String = "",
+    /** A7: Owning channel ID so customEpgTvgId mappings carry catch-up retention days. */
+    val channelId: String = "",
+)
+
+data class SourceCountRow(val sourceId: String, val count: Int)
+
+data class ProgramOffsetSampleRow(
+    val sourceId: String,
+    val tvgIdLower: String,
+    val title: String,
+    val startEpochSec: Long,
 )
 
 data class DedupRow(
@@ -222,6 +237,30 @@ interface ChannelDao {
 
     @Query("SELECT COUNT(*) FROM channels WHERE sourceId = :sourceId AND visibility = 'visible'")
     suspend fun countVisibleForSource(sourceId: String): Int
+
+    @Query("SELECT COUNT(*) FROM channels WHERE sourceId = :sourceId AND visibility = 'standby'")
+    suspend fun countStandbyForSource(sourceId: String): Int
+
+    /** A6: Visible channel counts grouped per enabled source in one pass. */
+    @Query(
+        "SELECT c.sourceId AS sourceId, COUNT(*) AS count FROM channels c " +
+            "INNER JOIN playlist_sources s ON c.sourceId = s.id " +
+            "WHERE s.enabled = 1 AND c.visibility = 'visible' GROUP BY c.sourceId"
+    )
+    suspend fun countVisibleGroupedBySource(): List<SourceCountRow>
+
+    /** A6: Count of visible channels in [sourceId] that have at least one programme from any enabled feed or extra guide. */
+    @Query(
+        "SELECT COUNT(*) FROM channels c " +
+            "LEFT JOIN channel_prefs p ON c.channelId = p.channelId " +
+            "WHERE c.sourceId = :sourceId AND c.visibility = 'visible' AND EXISTS (" +
+            "SELECT 1 FROM epg_programs e " +
+            "WHERE e.tvgIdLower = COALESCE(NULLIF(LOWER(TRIM(p.customEpgTvgId)), ''), c.tvgIdLower) " +
+            "AND (e.sourceId IN (SELECT id FROM playlist_sources WHERE enabled = 1) " +
+            "OR e.sourceId IN (SELECT id FROM extra_epg_sources WHERE enabled = 1))" +
+            ")"
+    )
+    suspend fun countVisibleChannelsWithGuideForSource(sourceId: String): Int
 
     @Query("DELETE FROM channels_staging WHERE sourceId = :sourceId AND visibility = 'import_fallback'")
     suspend fun discardStagingFallback(sourceId: String)
@@ -416,7 +455,7 @@ interface ChannelDao {
 
     @Query(
         "SELECT c.sourceId, c.tvgIdLower, c.title, c.tvgName, CASE WHEN c.hasCatchup AND c.catchupDays <= 0 THEN 14 ELSE c.catchupDays END AS catchupDays, c.rawGroup, c.visibility, " +
-            "CASE WHEN c.tvgIdLower LIKE 'dialbird-name:%' THEN c.tvgId ELSE '' END AS sourceLocalId FROM channels c " +
+            "CASE WHEN c.tvgIdLower LIKE 'dialbird-name:%' THEN c.tvgId ELSE '' END AS sourceLocalId, c.channelId FROM channels c " +
             "INNER JOIN playlist_sources s ON c.sourceId = s.id WHERE s.enabled = 1"
     )
     suspend fun getEnabledGuideAliasRows(): List<ChannelGuideAliasRow>
@@ -1145,6 +1184,30 @@ interface EpgProgramDao {
             ")"
     )
     suspend fun pruneExpiredChunk(cutoffSec: Long, batchSize: Int = 2000): Int
+
+    /** A3: Distinct guide IDs with programmes ending at or after [minEndSec]. */
+    @Query("SELECT DISTINCT tvgIdLower FROM epg_programs WHERE endEpochSec >= :minEndSec")
+    suspend fun getActiveDistinctTvgIds(minEndSec: Long): List<String>
+
+    /** A7: Distinct guide IDs that still have programmes ending before [defaultCutoffSec]. */
+    @Query("SELECT DISTINCT tvgIdLower FROM epg_programs WHERE endEpochSec < :defaultCutoffSec")
+    suspend fun getDistinctTvgIdsOlderThan(defaultCutoffSec: Long): List<String>
+
+    @Query("DELETE FROM epg_programs WHERE endEpochSec < :cutoffSec AND tvgIdLower IN (:tvgIds)")
+    suspend fun deleteExpiredForTvgIds(cutoffSec: Long, tvgIds: List<String>): Int
+
+    /** A9: Sample up to [limit] programme rows within `[fromSec, toSec]` for cross-provider offset comparison. */
+    @Query(
+        "SELECT sourceId, tvgIdLower, title, startEpochSec FROM epg_programs " +
+            "WHERE sourceId IN (:sourceIds) AND startEpochSec BETWEEN :fromSec AND :toSec " +
+            "ORDER BY tvgIdLower ASC, startEpochSec ASC LIMIT :limit"
+    )
+    suspend fun getSampledProgramStartsForSources(
+        sourceIds: List<String>,
+        fromSec: Long,
+        toSec: Long,
+        limit: Int = 12_000,
+    ): List<ProgramOffsetSampleRow>
 }
 
 @Dao

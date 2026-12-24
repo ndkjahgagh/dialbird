@@ -653,6 +653,10 @@ data class MainUiState(
     val catalogRevision: Long = 0L,
     val epgRevision: Long = 0L,
     val epgSummaryEpochSec: Long = 0L,
+    /** X2-03: Bumped whenever source enabled/priority/offset or channel guide-mapping changes. */
+    val guideMappingRevision: Int = 0,
+    /** A3: Unified resolved guide ID per channel (manual > own > copy > call sign+network > country+name). */
+    val effectiveGuideIds: Map<String, String> = emptyMap(),
     val isHostWindowVisible: Boolean = true,
     val sources: List<PlaylistSourceEntity> = emptyList(),
     val visibleChannels: List<ChannelEntity> = emptyList(),

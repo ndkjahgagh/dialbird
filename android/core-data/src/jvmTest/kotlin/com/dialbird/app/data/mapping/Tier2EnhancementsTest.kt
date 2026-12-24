@@ -78,7 +78,7 @@ class Tier2EnhancementsTest {
 
     @Test
     fun fuzzyGuideSuggestionsRespectUnicodeAndWithholdAmbiguousMatches() {
-        fun suggest(title: String, vararg ids: String) = FuzzyEpgRemapper.dryRun(
+        fun suggest(title: String, vararg ids: String) = EffectiveGuideIdResolver.suggestMappings(
             listOf("channel" to title), ids.map { it to it },
         ).singleOrNull()?.suggestedTvgId
         assertEquals("espn.us", suggest("US ESPN HD", "espn.us"))
@@ -87,11 +87,14 @@ class Tier2EnhancementsTest {
         assertNull(suggest("Kids East", "kids.west"))
         assertNull(suggest("With Music", "with.movies"))
         assertNull(suggest("ESPN", "espn.us", "espn.ca"))
+        // P26-06 / P26-07: Reject arbitrary 4-letter K/W words and cross-country matches.
+        assertNull(suggest("UK| Discovery", "discovery.us"))
+        assertNull(suggest("Keep Music", "keep.movies"))
     }
 
     @Test
     fun fuzzyEpgRemapperMatchesExactCallsignAndJaccard() {
-        val proposed = FuzzyEpgRemapper.dryRun(
+        val proposed = EffectiveGuideIdResolver.suggestMappings(
             unmappedChannels = listOf(
                 "c1" to "US ESPN HD",
                 "c2" to "DFW WFAA Local News",

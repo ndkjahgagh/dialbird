@@ -21,6 +21,7 @@ object GuideSummaryCache {
         sourcesById: Map<String, PlaylistSourceEntity>,
         windowStartSec: Long? = null,
         windowEndSec: Long? = null,
+        effectiveGuideIds: Map<String, String> = emptyMap(),
     ): Map<String, List<EpgProgramEntity>> {
         if (channels.isEmpty() || programs.isEmpty()) return emptyMap()
         val bySourceAndTvg = HashMap<Pair<String, String>, MutableList<EpgProgramEntity>>()
@@ -48,6 +49,7 @@ object GuideSummaryCache {
         for (ch in channels) {
             val pref = channelPrefs[ch.channelId]
             val effTvg = pref?.customEpgTvgId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                ?: effectiveGuideIds[ch.channelId]?.takeIf { it.isNotEmpty() }
                 ?: ch.tvgIdLower
             if (effTvg.isEmpty()) continue
             val rawProgs = bySourceAndTvg[ch.sourceId to effTvg] ?: byTvg[effTvg] ?: continue
@@ -76,6 +78,7 @@ object GuideSummaryCache {
         channelPrefs: Map<String, ChannelPrefEntity>,
         sourcesById: Map<String, PlaylistSourceEntity>,
         nowEpochSec: Long,
+        effectiveGuideIds: Map<String, String> = emptyMap(),
     ): Map<String, List<EpgProgramEntity>> {
         val resolved = resolveProgramsByChannel(
             channels = channels,
@@ -84,6 +87,7 @@ object GuideSummaryCache {
             sourcesById = sourcesById,
             windowStartSec = nowEpochSec,
             windowEndSec = nowEpochSec + SEARCH_HORIZON,
+            effectiveGuideIds = effectiveGuideIds,
         )
         if (resolved.isEmpty()) return emptyMap()
         val out = LinkedHashMap<String, List<EpgProgramEntity>>(resolved.size)
@@ -106,6 +110,7 @@ object GuideSummaryCache {
         availableTvgSources: List<com.dialbird.app.data.db.TvgSourcePair>,
         channelPrefs: Map<String, ChannelPrefEntity>,
         sourcesById: Map<String, PlaylistSourceEntity>,
+        effectiveGuideIds: Map<String, String> = emptyMap(),
     ): Map<String, String> {
         if (channels.isEmpty() || availableTvgSources.isEmpty()) return emptyMap()
         val hasSourceAndTvg = HashSet<Pair<String, String>>(availableTvgSources.size)
@@ -123,7 +128,9 @@ object GuideSummaryCache {
         val out = HashMap<String, String>(channels.size)
         for (ch in channels) {
             val effTvg = channelPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase()
-                ?.takeIf { it.isNotEmpty() } ?: ch.tvgIdLower
+                ?.takeIf { it.isNotEmpty() }
+                ?: effectiveGuideIds[ch.channelId]?.takeIf { it.isNotEmpty() }
+                ?: ch.tvgIdLower
             if (effTvg.isEmpty()) continue
             val winner = if ((ch.sourceId to effTvg) in hasSourceAndTvg) {
                 ch.sourceId

@@ -1717,6 +1717,8 @@ internal class CatalogProjectionCoordinator(
         if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
         val clamped = offsetMinutes.coerceIn(-720, 720)
         updateChannelPrefAsync(channelId) { it.copy(epgOffsetMinutes = clamped) }
+        store.sports.invalidateMatchCache()
+        store.uiStateHolder.update { it.copy(guideMappingRevision = it.guideMappingRevision + 1) }
         store.showToast(store.str(VmStringKey.ERR_CHANNEL_EPG_OFFSET_SET, clamped))
     }
 
@@ -1755,6 +1757,8 @@ internal class CatalogProjectionCoordinator(
         if (store.uiStateHolder.value.isMutationRestricted || !store.parentalSession.allowsChannelIdWithPrefs(channelId)) return
         val clean = customTvgId.trim()
         updateChannelPrefAsync(channelId) { it.copy(customEpgTvgId = clean) }
+        store.sports.invalidateMatchCache()
+        store.uiStateHolder.update { it.copy(guideMappingRevision = it.guideMappingRevision + 1) }
         store.showToast(
             if (clean.isEmpty()) {
                 store.str(VmStringKey.ERR_CHANNEL_EPG_ID_RESET)

@@ -146,6 +146,9 @@ object XmltvStreamParser {
         deferCatchupPublication: Boolean = false,
         canonicalSourceId: String? = null,
         lanOrigin: LanArtworkOriginPolicy.Pin? = null,
+        catchupDaysById: Map<String, Int> = emptyMap(),
+        nowEpochSec: Long = 0L,
+        lowMemory: Boolean = false,
         onBatch: suspend (List<EpgProgramEntity>) -> Unit,
     ): XmltvParseStats {
         if (activeTvgIdsLower.isEmpty() && displayNameToTvgIdLower.isEmpty() && fallbackTargets.isEmpty()) {
@@ -165,6 +168,9 @@ object XmltvStreamParser {
             explicitCanonicalSourceId = canonicalSourceId,
             lanOrigin = lanOrigin,
             sourceLocalIds = sourceLocalIds,
+            catchupDaysById = catchupDaysById,
+            nowEpochSec = nowEpochSec,
+            lowMemory = lowMemory,
         )
         state.deferCatchupPublication = deferCatchupPublication
         return state.parseAllAsync { emitBatch -> onBatch(emitBatch) }
@@ -184,7 +190,57 @@ object XmltvStreamParser {
         explicitCanonicalSourceId: String? = null,
         private val lanOrigin: LanArtworkOriginPolicy.Pin? = null,
         sourceLocalIds: Map<String, String> = emptyMap(),
+        private val catchupDaysById: Map<String, Int> = emptyMap(),
+        private val nowEpochSec: Long = 0L,
+        lowMemory: Boolean = false,
     ) {
+        /** A7: Compact per-target overlap resolver (same spelling clips filler/skips dup starts; other spelling fills gaps only). */
+        private class TargetSlots(val firstRawSpelling: String) {
+            var starts = LongArray(8)
+            var ends = LongArray(8)
+            var count = 0
+            var heldRow: EpgProgramEntity? = null
+
+            fun hasStart(start: Long): Boolean {
+                for (i in 0 until count) if (starts[i] == start) return true
+                return false
+            }
+
+            fun overlapsAny(start: Long, end: Long): Boolean {
+                for (i in 0 until count) {
+                    if (starts[i] < end && ends[i] > start) return true
+                }
+                return false
+            }
+
+            fun isMostlyCovered(start: Long, end: Long): Boolean {
+                val dur = end - start
+                if (dur <= 0L) return true
+                var covered = 0L
+                for (i in 0 until count) {
+                    val os = maxOf(starts[i], start)
+                    val oe = minOf(ends[i], end)
+                    if (oe > os) covered += (oe - os)
+                }
+                return covered * 2L >= dur
+            }
+
+            fun record(start: Long, end: Long) {
+                if (count == starts.size) {
+                    starts = starts.copyOf(count * 2)
+                    ends = ends.copyOf(count * 2)
+                }
+                starts[count] = start
+                ends[count] = end
+                count++
+            }
+        }
+
+        private val maxTrackedSlots = if (lowMemory) 100_000 else 350_000
+        private var trackedSlots = 0
+        private val targetSlotsById = HashMap<String, TargetSlots>()
+        private var curRawChanId = ""
+        private val pendingRawSpellings = HashMap<String, String>()
         private val pendingBatches = ArrayDeque<List<EpgProgramEntity>>()
         private val batch = ArrayList<EpgProgramEntity>(batchSize)
         private var kept = 0
@@ -282,29 +338,111 @@ object XmltvStreamParser {
         private fun pendingCatchupKey(channelIdLower: String, template: EpgProgramEntity): String =
             "$channelIdLower|${template.startEpochSec}|${template.title}"
 
+        private fun emitDeduplicatedRow(row: EpgProgramEntity, rawSpelling: String): Boolean {
+            val target = row.tvgIdLower
+            val tracker = targetSlotsById[target] ?: if (trackedSlots < maxTrackedSlots) {
+                TargetSlots(rawSpelling).also { targetSlotsById[target] = it }
+            } else {
+                emitRow(row)
+                return true
+            }
+            val sameSpelling = rawSpelling == tracker.firstRawSpelling
+            val held = tracker.heldRow
+            if (sameSpelling) {
+                if (tracker.hasStart(row.startEpochSec) || (held != null && row.startEpochSec == held.startEpochSec)) {
+                    skipped++
+                    return false
+                }
+                if (held != null && row.startEpochSec > held.startEpochSec) {
+                    val clippedEnd = if (held.endEpochSec > row.startEpochSec) row.startEpochSec else held.endEpochSec
+                    if (clippedEnd > held.startEpochSec) {
+                        val finalized = if (clippedEnd == held.endEpochSec) held else held.copy(endEpochSec = clippedEnd)
+                        if (tracker.count > 0 && tracker.starts[tracker.count - 1] == held.startEpochSec) {
+                            tracker.ends[tracker.count - 1] = clippedEnd
+                        }
+                        emitRow(finalized)
+                    }
+                    tracker.heldRow = row
+                    if (trackedSlots < maxTrackedSlots) {
+                        tracker.record(row.startEpochSec, row.endEpochSec)
+                        trackedSlots++
+                    }
+                    return true
+                }
+                if (held != null && row.startEpochSec < held.startEpochSec) {
+                    // Out-of-order row: skip if mostly covered by an already-kept slot.
+                    if (tracker.isMostlyCovered(row.startEpochSec, row.endEpochSec)) {
+                        skipped++
+                        return false
+                    }
+                    if (trackedSlots < maxTrackedSlots) {
+                        tracker.record(row.startEpochSec, row.endEpochSec)
+                        trackedSlots++
+                    }
+                    emitRow(row)
+                    return true
+                }
+                tracker.heldRow = row
+                if (trackedSlots < maxTrackedSlots) {
+                    tracker.record(row.startEpochSec, row.endEpochSec)
+                    trackedSlots++
+                }
+                return true
+            } else {
+                if (tracker.overlapsAny(row.startEpochSec, row.endEpochSec) ||
+                    (held != null && held.startEpochSec < row.endEpochSec && held.endEpochSec > row.startEpochSec)
+                ) {
+                    skipped++
+                    return false
+                }
+                if (trackedSlots < maxTrackedSlots) {
+                    tracker.record(row.startEpochSec, row.endEpochSec)
+                    trackedSlots++
+                }
+                emitRow(row)
+                return true
+            }
+        }
+
         private fun queueProgramme(
             template: EpgProgramEntity,
             targets: List<String>,
             catchupId: String = "",
+            rawSpelling: String = curRawChanId,
         ) {
             val cleanCatchupId = UrlSecurityPolicy.sanitizeHeaderValue(catchupId.ifEmpty { template.catchupId }).take(256)
             for (targetTvg in targets) {
                 if (kept >= MAX_KEPT_PROGRAMMES_PER_FEED) {
                     throw XmltvLimitExceededException("XMLTV feed exceeded $MAX_KEPT_PROGRAMMES_PER_FEED kept programmes limit")
                 }
+                // A7: Per-channel past guide window (only when catchupDaysById & nowEpochSec supplied).
+                if (nowEpochSec > 0L && catchupDaysById.isNotEmpty() && template.endEpochSec > template.startEpochSec) {
+                    val days = (catchupDaysById[targetTvg] ?: 1).coerceIn(1, 14)
+                    val minEnd = nowEpochSec - (days * 86_400L) - 14L * 3600L
+                    if (template.endEpochSec <= minEnd) {
+                        skipped++
+                        continue
+                    }
+                }
                 val row = template.copy(tvgIdLower = targetTvg, catchupId = cleanCatchupId)
                 val previous = openRows[targetTvg]
+                var stored = false
                 if (previous != null && row.startEpochSec > previous.startEpochSec) {
                     openRows.remove(targetTvg)
-                    emitRow(previous.copy(endEpochSec = minOf(row.startEpochSec, previous.startEpochSec + 86_400)))
+                    emitDeduplicatedRow(
+                        previous.copy(endEpochSec = minOf(row.startEpochSec, previous.startEpochSec + 86_400)),
+                        rawSpelling,
+                    )
                 }
                 if (row.endEpochSec > row.startEpochSec) {
-                    emitRow(row)
+                    stored = emitDeduplicatedRow(row, rawSpelling)
                 } else if (targetTvg in openRows || openRows.size >= 8192) {
-                    emitRow(row.copy(endEpochSec = row.startEpochSec + 3600))
+                    stored = emitDeduplicatedRow(row.copy(endEpochSec = row.startEpochSec + 3600), rawSpelling)
                 } else {
                     openRows[targetTvg] = row
+                    stored = true
                 }
+                if (!stored) continue
                 if (cleanCatchupId.isNotEmpty()) {
                     if (catchupIdsByProgramKey.size < 50_000) {
                         catchupIdsByProgramKey[programCatchupKey(canonicalSourceId, targetTvg, template.startEpochSec)] = cleanCatchupId
@@ -354,7 +492,9 @@ object XmltvStreamParser {
                     readingDisplayName = false
                     parsedRaw++
                     aliasIndex.finalizeAliases()
-                    val chAttr = attrChannel?.trim()?.lowercase().orEmpty()
+                    val chRaw = attrChannel?.trim().orEmpty()
+                    val chAttr = chRaw.lowercase()
+                    curRawChanId = chRaw
                     val targets = if (chAttr.isEmpty()) null else aliasIndex.targetsForProgramme(chAttr)
                     val pendingChannelId = if (
                         targets.isNullOrEmpty() &&
@@ -509,8 +649,10 @@ object XmltvStreamParser {
                                 unmatchedChannel += held.size
                             } else {
                                 for (template in held) {
-                                    val cid = pendingCatchupIds.remove(pendingCatchupKey(curChanIdLower, template)).orEmpty()
-                                    queueProgramme(template, targets, cid)
+                                    val pk = pendingCatchupKey(curChanIdLower, template)
+                                    val cid = pendingCatchupIds.remove(pk).orEmpty()
+                                    val rawSpell = pendingRawSpellings.remove(pk) ?: curChanIdLower
+                                    queueProgramme(template, targets, cid, rawSpell)
                                 }
                             }
                         }
@@ -555,8 +697,10 @@ object XmltvStreamParser {
                                 !pendingProgrammes.add(curPendingChannelId, template)
                             ) {
                                 skipped++
-                            } else if (curCatchupId.isNotEmpty()) {
-                                pendingCatchupIds[pendingCatchupKey(curPendingChannelId, template)] = curCatchupId
+                            } else {
+                                val pk = pendingCatchupKey(curPendingChannelId, template)
+                                pendingRawSpellings[pk] = curRawChanId
+                                if (curCatchupId.isNotEmpty()) pendingCatchupIds[pk] = curCatchupId
                             }
                         } else {
                             skipped++
@@ -649,8 +793,14 @@ object XmltvStreamParser {
 
         private fun finishAndStats(): XmltvParseStats {
             if (invalidStarts > 0 && validStarts == 0) throw okio.IOException("Invalid XMLTV programme timestamps")
-            for (row in openRows.values) emitRow(row.copy(endEpochSec = row.startEpochSec + 3600))
+            for (row in openRows.values) emitDeduplicatedRow(row.copy(endEpochSec = row.startEpochSec + 3600), row.tvgIdLower)
             openRows.clear()
+            for (tracker in targetSlotsById.values) {
+                tracker.heldRow?.let { emitRow(it) }
+                tracker.heldRow = null
+            }
+            targetSlotsById.clear()
+            pendingRawSpellings.clear()
             pendingCatchupIds.clear()
             val orphanedUnmatched = pendingProgrammes.clearAndCount()
             skipped += orphanedUnmatched
