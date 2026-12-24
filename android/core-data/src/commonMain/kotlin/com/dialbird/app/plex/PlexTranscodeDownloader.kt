@@ -480,7 +480,8 @@ class PlexTranscodeDownloader(
         val initialPartBytesForQuota = fileSystem.metadataOrNull(partPath)?.size?.coerceAtLeast(0L) ?: 0L
         ConcurrentDownloadCoordinator.registerActiveQuotaPaths(dirKey, transferKey, ownPaths, initialPartBytesForQuota)
 
-        try {
+        // The compiler copies a finally block to every exit of its try, so the many exits live in their own function.
+        suspend fun transfer(): VodDownloadEntity = try {
             val existingCkpt = readCheckpoint(ckptPath)
             val existingPartSize = if (fileSystem.exists(partPath)) {
                 (fileSystem.metadata(partPath).size ?: 0L).coerceAtLeast(0L)
@@ -1061,6 +1062,10 @@ class PlexTranscodeDownloader(
                 runSuspendCatching { dao.upsert(failed) }
             }
             return failed
+        }
+
+        return try {
+            transfer()
         } finally {
             closePartSink()
             try {
