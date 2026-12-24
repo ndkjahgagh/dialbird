@@ -424,6 +424,8 @@ internal class JellyfinAuthDelegate(
             val replaced = retired
             if (saved != null && replaced != null) {
                 withContext(ctx.mainImmediate) { closeRetiredPlayback(replaced) }
+            }
+            if (saved != null && replaced?.config?.isConfigured == true) {
                 // The old account stays signed in on its server, so signing in does not wait for this.
                 ctx.scope.launch { ctx.host.closeLiveTv() }
             } else if (saved != null) {

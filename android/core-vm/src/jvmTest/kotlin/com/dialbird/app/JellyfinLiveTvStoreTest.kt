@@ -224,6 +224,20 @@ class JellyfinLiveTvStoreTest {
     }
 
     @Test
+    fun theFirstSignInKeepsLiveTvOnAndAnotherUserTurnsItOff() = test { store, _, _, _ ->
+        // A restored backup can have the source without an account.
+        store.jellyfinSecretStore.setJellyfinConfig(JellyfinConfig())
+        store.signInJellyfinWithPassword(account.serverUrl, "viewer", "test-only")
+        assertTrue(awaitCondition(10_000L) { "/LiveTv/Channels token-user" in calls && !store.uiState.value.isSyncing }, "loaded")
+        assertTrue(store.uiState.value.jellyfinLiveTvEnabled)
+        assertEquals(2, store.uiState.value.visibleChannels.size)
+
+        signedInUser = "other"
+        store.signInJellyfinWithPassword(account.serverUrl, "viewer", "test-only")
+        assertTrue(awaitCondition(10_000L) { !store.uiState.value.jellyfinLiveTvEnabled }, "off")
+    }
+
+    @Test
     fun signingOutReturnsTheTunerBeforeTheTokenIsGivenUp() = test { store, engine, one, _ ->
         store.openChannelInSinglePlayer(one)
         engine.materializeLast(0, one)
