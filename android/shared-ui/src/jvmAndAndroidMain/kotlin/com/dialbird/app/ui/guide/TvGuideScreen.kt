@@ -396,7 +396,7 @@ fun TvGuideScreen(
                         }
                     },
                     secondaryActionLabel = if (state.isTvDevice) stringResource(Res.string.guide_add_source_settings) else null,
-                    onSecondaryAction = { viewModel.selectSection(NavSection.SETTINGS) },
+                    onSecondaryAction = { viewModel.openSourcesInSettings() },
                 )
             }
         }

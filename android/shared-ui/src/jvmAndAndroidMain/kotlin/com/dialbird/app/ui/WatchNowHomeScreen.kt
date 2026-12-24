@@ -851,7 +851,7 @@ fun WatchNowHomeScreen(
                     DialbirdActionPill(
                         label = stringResource(if (hasEnabledSource) Res.string.nav_tv_guide else Res.string.guide_add_source),
                         modifier = Modifier.assignEntryFocusIfFirst("guide"),
-                        onClick = { viewModel.selectSection(if (hasEnabledSource) NavSection.TV_GUIDE else NavSection.SETTINGS) },
+                        onClick = { if (hasEnabledSource) viewModel.selectSection(NavSection.TV_GUIDE) else viewModel.openSourcesInSettings() },
                     )
                 }
             }

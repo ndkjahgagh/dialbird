@@ -6,6 +6,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
@@ -19,6 +20,7 @@ import com.dialbird.app.NavSection
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.ProvidePlatformBackHost
+import com.dialbird.app.ui.WatchNowHomeScreen
 import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.settings.SettingsScreen
 import com.dialbird.app.ui.theme.CinemaGlassDarkPalette
@@ -34,33 +36,41 @@ import java.util.TimeZone
 class GuideAddSourceTest {
 
     @Test
-    fun addSourceOnThePhoneGuideOpensTheSourcesSection() = runComposeUiTest {
-        withTestDialbirdStore(channels = emptyList(), isTvDevice = false, initialSection = NavSection.TV_GUIDE) { store, _ ->
+    fun addSourceOnThePhoneGuideOpensTheSourcesSection() = opensSources("Add source", NavSection.TV_GUIDE, isTv = false)
+
+    @Test
+    fun addSourceOnTheTvGuideOpensTheSourcesSection() = opensSources("Add Source in Settings", NavSection.TV_GUIDE, isTv = true)
+
+    @Test
+    fun addSourceOnHomeOpensTheSourcesSection() = opensSources("Add source", NavSection.HOME, isTv = true)
+
+    private fun opensSources(button: String, from: NavSection, isTv: Boolean) = runComposeUiTest {
+        withTestDialbirdStore(channels = emptyList(), isTvDevice = isTv, initialSection = from) { store, _ ->
             setContent {
                 val state by store.uiState.collectAsStateMultiplatform()
                 CompositionLocalProvider(
-                    LocalIsTvDevice provides false,
+                    LocalIsTvDevice provides isTv,
                     LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
                 ) {
                     DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         ProvidePlatformBackHost {
-                            Box(Modifier.size(380.dp, 700.dp)) {
+                            Box(if (isTv) Modifier.size(960.dp, 540.dp) else Modifier.size(380.dp, 700.dp)) {
                                 if (state.activeSection == NavSection.SETTINGS) {
-                                    SettingsScreen(state, store, isPhoneCompact = true)
+                                    SettingsScreen(state, store, isPhoneCompact = !isTv)
                                 } else {
-                                    TvGuideScreen(
-                                        state.copy(sources = emptyList(), visibleChannels = emptyList(), hasLoadedCatalog = true),
-                                        store,
-                                        TimeZone.getTimeZone("UTC"),
-                                        isPhoneCompact = true,
-                                    )
+                                    val empty = state.copy(sources = emptyList(), visibleChannels = emptyList(), hasLoadedCatalog = true)
+                                    if (from == NavSection.HOME) {
+                                        WatchNowHomeScreen(empty, store, remember { FocusRequester() })
+                                    } else {
+                                        TvGuideScreen(empty, store, TimeZone.getTimeZone("UTC"), isPhoneCompact = !isTv)
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            onNodeWithText("Add source").performClick()
+            onNodeWithText(button).performClick()
             waitUntil(timeoutMillis = 5_000) { store.uiState.value.activeSection == NavSection.SETTINGS }
             waitForIdle()
             onNodeWithText("Paste or import M3U").assertIsDisplayed()
