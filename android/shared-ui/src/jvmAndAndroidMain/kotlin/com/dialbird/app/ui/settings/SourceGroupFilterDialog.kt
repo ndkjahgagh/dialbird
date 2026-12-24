@@ -146,11 +146,6 @@ fun SourceGroupFilterDialog(
             color = DialbirdTextMuted,
             fontSize = 13.sp,
         )
-        Text(
-            text = stringResource(Res.string.source_groups_true_state_hint),
-            color = DialbirdTextMuted,
-            fontSize = 12.sp,
-        )
         if (exceedsGroupLimit) {
             Text(
                 text = stringResource(Res.string.source_groups_limit, SourceGroupFilter.MAX_ALLOWED_GROUPS, selectedKeys.size),
@@ -194,7 +189,14 @@ fun SourceGroupFilterDialog(
             }
         }
         when {
-            loading -> Text(stringResource(Res.string.source_groups_loading), color = DialbirdTextMuted, fontSize = 13.sp)
+            loading -> {
+                Text(stringResource(Res.string.source_groups_loading), color = DialbirdTextMuted, fontSize = 13.sp)
+                Text(
+                    text = stringResource(Res.string.source_groups_true_state_hint),
+                    color = DialbirdTextMuted,
+                    fontSize = 12.sp,
+                )
+            }
             !loaded -> {
                 Text(
                     loadError ?: stringResource(Res.string.source_groups_empty),
@@ -206,8 +208,20 @@ fun SourceGroupFilterDialog(
                     select(saved.keys.toSet())
                     attempt++
                 }
+                Text(
+                    text = stringResource(Res.string.source_groups_true_state_hint),
+                    color = DialbirdTextMuted,
+                    fontSize = 12.sp,
+                )
             }
-            filtered.isEmpty() -> Text(stringResource(Res.string.source_groups_empty), color = DialbirdTextMuted, fontSize = 13.sp)
+            filtered.isEmpty() -> {
+                Text(stringResource(Res.string.source_groups_empty), color = DialbirdTextMuted, fontSize = 13.sp)
+                Text(
+                    text = stringResource(Res.string.source_groups_true_state_hint),
+                    color = DialbirdTextMuted,
+                    fontSize = 12.sp,
+                )
+            }
             else -> {
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 320.dp),
@@ -239,6 +253,13 @@ fun SourceGroupFilterDialog(
                                 },
                             )
                         }
+                    }
+                    item(key = "source_groups_true_state_hint", contentType = "hint") {
+                        Text(
+                            text = stringResource(Res.string.source_groups_true_state_hint),
+                            color = DialbirdTextMuted,
+                            fontSize = 12.sp,
+                        )
                     }
                 }
             }

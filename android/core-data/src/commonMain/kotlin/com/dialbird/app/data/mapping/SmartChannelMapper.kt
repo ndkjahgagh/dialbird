@@ -1648,6 +1648,11 @@ object SmartChannelMapper {
         marketMatcher: CompiledMarketMatcher,
     ): ChannelEntity? {
         if (isDispatcharrSource(source) || isDispatcharrRow(ch)) return null
+        if (ch.canonicalKey.isNotEmpty()) {
+            val prevKey = legacyCanonicalKey380(ch)
+            val matches380 = ch.canonicalKey == prevKey || ChannelFeedKeys.withoutRegion(prevKey) == ch.canonicalKey
+            if (!matches380) return null
+        }
         val mode = ClassificationMode.fromString(source.classificationMode)
         val affiliateLookup = ch.bucket in AFFILIATE_BUCKETS || mode == ClassificationMode.CURATED_PASSTHROUGH
         val cs = if (affiliateLookup) {

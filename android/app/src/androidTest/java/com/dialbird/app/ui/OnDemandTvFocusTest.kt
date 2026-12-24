@@ -101,6 +101,16 @@ class OnDemandTvFocusTest {
         }
     }
 
+    private fun focusedLabel(): String {
+        val nodes = compose.onAllNodes(isFocused(), useUnmergedTree = false).fetchSemanticsNodes()
+        if (nodes.isEmpty()) return "<NONE>"
+        return nodes.joinToString(" | ") { node ->
+            val text = node.config.getOrNull(SemanticsProperties.Text)?.joinToString("/") { it.text }.orEmpty()
+            val desc = node.config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString("/").orEmpty()
+            listOf(text, desc).filter { it.isNotEmpty() }.joinToString(" ")
+        }
+    }
+
     private fun onRailNode(label: String) =
         compose.onNode(
             (hasText(label) or hasContentDescription(label)) and
@@ -855,17 +865,21 @@ class OnDemandTvFocusTest {
         // Step down through filter bar / spotlight into TimelineProgramCell row 1
         var reachedRow1 = false
         for (i in 1..8) {
-            if (pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 220L).contains("Channel 1")) {
+            pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 220L)
+            if (focusedLabel().contains("Channel 1")) {
                 reachedRow1 = true
                 break
             }
         }
         assertTrue("Expected to reach Channel 1 timeline row", reachedRow1)
-        val row2 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 260L)
+        pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 260L)
+        val row2 = focusedLabel()
         assertTrue("Expected Channel 2 on DOWN, got: $row2", row2.contains("Channel 2"))
-        val row3 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 260L)
+        pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 260L)
+        val row3 = focusedLabel()
         assertTrue("Expected Channel 3 on DOWN#2, got: $row3", row3.contains("Channel 3"))
-        val backRow2 = pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 260L)
+        pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 260L)
+        val backRow2 = focusedLabel()
         assertTrue("Expected Channel 2 on UP, got: $backRow2", backRow2.contains("Channel 2"))
     }
 
@@ -907,14 +921,17 @@ class OnDemandTvFocusTest {
 
         var reachedRow1 = false
         for (i in 1..8) {
-            if (pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 150L).contains("Auto Channel 1")) {
+            pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 150L)
+            if (focusedLabel().contains("Auto Channel 1")) {
                 reachedRow1 = true
                 break
             }
         }
         assertTrue("Expected to reach Auto Channel 1 row", reachedRow1)
-        assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 120L).contains("Auto Channel 2"))
-        val row3 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 120L)
+        pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 120L)
+        assertTrue(focusedLabel().contains("Auto Channel 2"))
+        pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 120L)
+        val row3 = focusedLabel()
         assertTrue("Expected Auto Channel 3 on rapid scroll, got: $row3", row3.contains("Auto Channel 3"))
         // Rapid scroll (< 750ms dwell) must not have triggered preview on transient channels 1 or 2.
         assertNull("Rapid scroll must debounce preview before 750ms dwell", vm.uiState.value.guidePreviewChannelId)
@@ -922,7 +939,7 @@ class OnDemandTvFocusTest {
         // Positive control proves the real foreground preview path was eligible after dwell.
         compose.waitUntil(timeoutMillis = 4_000L) { vm.uiState.value.guidePreviewChannelId == "ch_auto_3" }
         compose.waitForIdle()
-        assertTrue("Expected Auto Channel 3 to keep focus after dwell settle, got: ${focusedText()}", focusedText().contains("Auto Channel 3"))
+        assertTrue("Expected Auto Channel 3 to keep focus after dwell settle, got: ${focusedLabel()}", focusedLabel().contains("Auto Channel 3"))
     }
 
     @Test

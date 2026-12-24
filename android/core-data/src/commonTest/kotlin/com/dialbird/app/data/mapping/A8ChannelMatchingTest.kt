@@ -5,6 +5,7 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DedupRow
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.sports.UserMarketPrefs
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -153,5 +154,40 @@ class A8ChannelMatchingTest {
         assertTrue(rules.isChannelLocked(ch, mapOf(ch.canonicalKey to setOf(ch.channelId))))
         val cleared = rules.toggleChannelLock(ch, mapOf(ch.canonicalKey to setOf(ch.channelId)))
         assertFalse(cleared.isChannelLocked(ch, mapOf(ch.canonicalKey to setOf(ch.channelId))))
+    }
+
+    @Test
+    fun recomputeStoredRowIdentityUpgrades380AndEmptyKeysWithoutOverwritingCustomKeys() {
+        val source = PlaylistSourceEntity("s1", "S1", "M3U_PLAYLIST", ClassificationMode.CURATED_PASSTHROUGH.name, 10)
+        val matcher = SmartChannelMapper.compileMarketMatcher(UserMarketPrefs())
+
+        val legacy380 = ChannelEntity(
+            channelId = "ch1",
+            sourceId = "s1",
+            streamRef = "r1",
+            title = "Nova S HD",
+            rawGroup = "EU | Entertainment",
+            bucket = "Entertainment",
+            canonicalKey = "lin:NOVA",
+        )
+        assertEquals("lin:NOVA S", SmartChannelMapper.recomputeStoredRowIdentity(source, legacy380, matcher)?.canonicalKey)
+
+        val emptyKey = legacy380.copy(canonicalKey = "")
+        assertEquals("lin:NOVA S", SmartChannelMapper.recomputeStoredRowIdentity(source, emptyKey, matcher)?.canonicalKey)
+
+        val regionlessLegacy = ChannelEntity(
+            channelId = "ch2",
+            sourceId = "s1",
+            streamRef = "r2",
+            title = "FR: W9",
+            rawGroup = "INT | France",
+            bucket = "Live TV",
+            canonicalKey = "lin:FR W9",
+        )
+        assertEquals("lin:FR W9@FR", SmartChannelMapper.legacyCanonicalKey380(regionlessLegacy))
+        assertEquals("lin:W9@FR", SmartChannelMapper.recomputeStoredRowIdentity(source, regionlessLegacy, matcher)?.canonicalKey)
+
+        val synthetic = legacy380.copy(canonicalKey = "rec-test-123")
+        assertNull(SmartChannelMapper.recomputeStoredRowIdentity(source, synthetic, matcher))
     }
 }
