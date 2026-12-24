@@ -931,6 +931,11 @@ data class MainUiState(
     val isPipAvailable: Boolean
         get() = supportsHandheldPip && !cast.isConnectingOrConnected
 
+    /** Whether this profile may cast what plays from [sourceId] or open it in another player. */
+    fun allowsHandoff(sourceId: String): Boolean =
+        !isMutationRestricted && !effectiveParentRules.restricted && !SourceType.playsOnlyInApp(sourceId)
+
+    /** A backup restored by 3.7.0, which does not know this type, leaves the row as an M3U playlist. */
     val jellyfinLiveTvEnabled: Boolean
         get() = sources.any {
             it.id == SourceType.JELLYFIN_LIVE_SOURCE_ID && it.sourceType == SourceType.JELLYFIN_LIVE.name && it.enabled

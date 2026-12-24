@@ -2051,7 +2051,7 @@ fun PlayerScreen(
                     statsForNerdsEnabled = state.showStatsForNerds,
                     showFormatBadges = state.showFormatBadges,
                     subUseMargins = state.subUseMargins,
-                    allowExternalPlayer = sp.errorCode != PlaybackErrorCode.TRANSPORT_BLOCKED && !state.effectiveParentRules.restricted && !state.isMutationRestricted,
+                    allowExternalPlayer = sp.errorCode != PlaybackErrorCode.TRANSPORT_BLOCKED && state.allowsHandoff(sp.activeSourceId),
                     aspectLabel = stringResource(sp.aspectMode.labelRes()),
                     pictureAdjustments = state.pictureAdjustments,
                     pictureCompareOriginal = state.pictureCompareOriginal,

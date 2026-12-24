@@ -100,10 +100,10 @@ internal fun BrowseChannelContextMenuHost(
         onEditGrouping = if (restricted || state.channelGroupingProfileId != state.activeProfile.id) null
             else ({ edit -> viewModel.editChannelGrouping(state.activeProfile.id, edit) }),
         onSetBackupChannelId = if (restricted) null else ({ backupId -> viewModel.setChannelBackupChannelId(channel.channelId, backupId) }),
-        onCastChannel = if (!restricted && !state.effectiveParentRules.restricted && !state.isTvDevice && state.cast.isSupported && castChannel != null) ({
+        onCastChannel = if (state.allowsHandoff(channel.sourceId) && !state.isTvDevice && state.cast.isSupported && castChannel != null) ({
             castChannel(channel)
         }) else null,
-        onOpenExternal = if (restricted || state.effectiveParentRules.restricted) null else ({
+        onOpenExternal = if (!state.allowsHandoff(channel.sourceId)) null else ({
             platformUi.openChannelInExternalPlayer(viewModel, channel)
         }),
         onDismiss = onDismiss,

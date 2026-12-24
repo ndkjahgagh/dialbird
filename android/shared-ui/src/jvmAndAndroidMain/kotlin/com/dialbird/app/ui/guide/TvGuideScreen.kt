@@ -1452,8 +1452,8 @@ fun TvGuideScreen(
                 { edit -> viewModel.editChannelGrouping(state.activeProfile.id, edit) }
             },
             onSetBackupChannelId = if (restricted) null else ({ backupId -> viewModel.setChannelBackupChannelId(ch.channelId, backupId) }),
-            onCastChannel = if (!restricted && !state.effectiveParentRules.restricted && !state.isTvDevice && state.cast.isSupported && castChannel != null) ({ castChannel(ch) }) else null,
-            onOpenExternal = if (restricted || state.effectiveParentRules.restricted) null else ({ platformUi.openChannelInExternalPlayer(viewModel, ch) }),
+            onCastChannel = if (state.allowsHandoff(ch.sourceId) && !state.isTvDevice && state.cast.isSupported && castChannel != null) ({ castChannel(ch) }) else null,
+            onOpenExternal = if (!state.allowsHandoff(ch.sourceId)) null else ({ platformUi.openChannelInExternalPlayer(viewModel, ch) }),
             onDismiss = { contextChannel = null },
         )
     }

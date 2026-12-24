@@ -90,6 +90,7 @@ import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.jellyfin.MediaSegmentType
@@ -597,7 +598,8 @@ internal fun PlayerTopOsdHeader(
                         activeLocale = activeLocale,
                     )
                 }
-                if (!state.isTvDevice && state.cast.isSupported && showCastPicker != null && castUi != null) {
+                val offerCast = state.cast.isConnectingOrConnected || !SourceType.playsOnlyInApp(sp.activeSourceId)
+                if (!state.isTvDevice && state.cast.isSupported && offerCast && showCastPicker != null && castUi != null) {
                     castUi.ToolbarBadge(
                         castState = state.cast,
                         onClick = {
@@ -1305,8 +1307,7 @@ internal fun PlayerRecoveryOptionsDialog(
     onRequestExternalPlayer: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val allowExternal = sp.errorCode != PlaybackErrorCode.TRANSPORT_BLOCKED &&
-        !state.effectiveParentRules.restricted && !state.isMutationRestricted
+    val allowExternal = sp.errorCode != PlaybackErrorCode.TRANSPORT_BLOCKED && state.allowsHandoff(sp.activeSourceId)
     val (_, plan) = rememberRecoveryPlan(viewModel, state, sp)
     val firstFocus = remember { FocusRequester() }
     CompositionLocalProvider(
