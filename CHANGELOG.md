@@ -10,15 +10,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- When no saved address of your Plex server answers, Dialbird asks Plex for its current addresses and uses a direct one if it can. Plex Relay is the last resort. It is labelled, limited to about 1.2 Mbps video at 720p, never saved, and cannot be used for downloads.
+- When no saved address of your Plex server answers, Dialbird asks Plex for its current addresses and uses a direct one if it can. Plex Relay is the last resort. It is labelled, limited to about 1.2 Mbps video at 720p, never saved, and cannot be used for downloads. While it is in use, Dialbird keeps looking for a direct address.
 
 ### Changed
 
-- A live channel that was playing and then stalls is reconnected once by itself before Dialbird asks. When live rewind is on and you are watching behind live, it still asks first, so you keep your place.
+- A live channel that was playing and then stalls is reconnected once by itself before Dialbird asks. When live rewind is on and you have rewound or paused, it still asks first, so you keep your place.
 
 ### Fixed
 
-- "Add source" on the empty phone guide opens the Sources section of Settings instead of App Features.
+- "Add source" on the empty guide and on Home opens the Sources section of Settings instead of App Features.
 
 ## [3.7.0] - 2026-12-23 (`versionCode 370`)
 
