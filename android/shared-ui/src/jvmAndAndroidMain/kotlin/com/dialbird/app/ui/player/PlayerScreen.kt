@@ -52,6 +52,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -1034,9 +1038,16 @@ fun PlayerScreen(
                     if (isDown) {
                         bumpOsdTimer()
 
-                        if (!state.isTvDevice && sp.isLiveStream && ev.key == Key.F) {
-                            if (repeatCount == 0) executeRemoteAction(RemoteKeyAction.ALTERNATE_FEEDS, RemoteKeyAction.NONE)
-                            return@onPreviewKeyEvent true
+                        if (!state.isTvDevice && ev.key == Key.F && !ev.isCtrlPressed && !ev.isAltPressed && !ev.isMetaPressed) {
+                            if (ev.isShiftPressed) {
+                                if (sp.isLiveStream) {
+                                    if (repeatCount == 0) executeRemoteAction(RemoteKeyAction.ALTERNATE_FEEDS, RemoteKeyAction.NONE)
+                                    return@onPreviewKeyEvent true
+                                }
+                            } else if (toggleFullscreen != null) {
+                                if (repeatCount == 0) toggleFullscreen()
+                                return@onPreviewKeyEvent true
+                            }
                         }
 
                         when {
@@ -1171,7 +1182,7 @@ fun PlayerScreen(
                                         viewModel.seekRelativeSinglePlayer(-15_000L)
                                         lastTapSeekLabel = seekMinus15Label
                                         showOsd = true
-                                    } else if (isRtl == state.isTvDevice) {
+                                    } else if (isRtl) {
                                         showMiniGuide = true
                                     } else {
                                         showRecentStrip = true
@@ -1188,7 +1199,7 @@ fun PlayerScreen(
                                         viewModel.seekRelativeSinglePlayer(15_000L)
                                         lastTapSeekLabel = seekPlus15Label
                                         showOsd = true
-                                    } else if (isRtl != state.isTvDevice) {
+                                    } else if (!isRtl) {
                                         showMiniGuide = true
                                     } else {
                                         showRecentStrip = true

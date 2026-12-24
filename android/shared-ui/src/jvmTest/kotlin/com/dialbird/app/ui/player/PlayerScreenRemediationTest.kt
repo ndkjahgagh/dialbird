@@ -30,6 +30,7 @@ import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.test.withKeyDown
 import androidx.compose.ui.unit.dp
 import coil3.compose.LocalPlatformContext
 import coil3.request.CachePolicy
@@ -74,6 +75,7 @@ import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.LocalPlatformSubtitleOverlay
 import com.dialbird.app.ui.LocalPlatformVideoSurface
+import com.dialbird.app.ui.LocalToggleFullscreen
 import com.dialbird.app.ui.PlatformFoldingState
 import com.dialbird.app.ui.PlatformUiBridge
 import com.dialbird.app.ui.ProvidePlatformBackHost
@@ -99,11 +101,13 @@ import com.dialbird.shared.ui.generated.resources.common_ms_plus_short
 import com.dialbird.shared.ui.generated.resources.common_pause
 import com.dialbird.shared.ui.generated.resources.common_play
 import com.dialbird.shared.ui.generated.resources.common_reset
+import com.dialbird.shared.ui.generated.resources.err_no_backup_feed
 import com.dialbird.shared.ui.generated.resources.guide_column_channel
 import com.dialbird.shared.ui.generated.resources.player_chapters_button
 import com.dialbird.shared.ui.generated.resources.player_episodes_adjacent_title
 import com.dialbird.shared.ui.generated.resources.player_go_back_to
 import com.dialbird.shared.ui.generated.resources.player_mini_guide
+import com.dialbird.shared.ui.generated.resources.player_recent_channels
 import com.dialbird.shared.ui.generated.resources.player_record
 import com.dialbird.shared.ui.generated.resources.player_skip_intro
 import com.dialbird.shared.ui.generated.resources.player_sleep_timer
@@ -1493,6 +1497,70 @@ class PlayerScreenRemediationTest {
             openFromOsdPill(label)
             closeDialog()
             osdPill(label).assertIsFocused()
+        }
+    }
+
+    @Test
+    fun desktopLiveKeysMatchTvDirectionAndBindFToFullscreen() = runComposeUiTest {
+        createStoreFixture().use { fixture ->
+            openCatchupChannel(fixture)
+            val miniGuideTitle = runBlocking { getString(Res.string.player_mini_guide) }
+            val recentTitle = runBlocking { getString(Res.string.player_recent_channels) }
+            val noBackupToast = runBlocking { getString(Res.string.err_no_backup_feed) }
+            var fullscreenToggles = 0
+            setContent {
+                val st by fixture.store.uiState.collectAsStateMultiplatform()
+                val bridge = remember { object : PlatformUiBridge {} }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides false,
+                    LocalDialbirdPlatformUi provides bridge,
+                    LocalToggleFullscreen provides { fullscreenToggles++ },
+                ) {
+                    DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                        ProvidePlatformBackHost {
+                            Box(Modifier.size(1280.dp, 720.dp).dialbirdPlatformBackDispatch()) {
+                                PlayerScreen(
+                                    viewModel = fixture.store,
+                                    state = st.copy(isTvDevice = false),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            settlePlayer()
+            mainClock.advanceTimeBy(7_500L)
+            waitForIdle()
+            mainClock.advanceTimeBy(120L)
+            waitForIdle()
+
+            onNode(isFocused()).performKeyInput { pressKey(Key.DirectionRight) }
+            settlePlayer()
+            onNodeWithText(miniGuideTitle).assertIsDisplayed()
+
+            onNode(isFocused()).performKeyInput { pressKey(Key.Escape) }
+            settlePlayer()
+            assertTrue(onAllNodesWithText(miniGuideTitle).fetchSemanticsNodes().isEmpty())
+
+            onNode(isFocused()).performKeyInput { pressKey(Key.DirectionLeft) }
+            settlePlayer()
+            onNodeWithText(recentTitle).assertIsDisplayed()
+
+            onNode(isFocused()).performKeyInput { pressKey(Key.Escape) }
+            settlePlayer()
+            assertTrue(onAllNodesWithText(recentTitle).fetchSemanticsNodes().isEmpty())
+
+            onNode(isFocused()).performKeyInput { pressKey(Key.F) }
+            settlePlayer()
+            assertEquals(1, fullscreenToggles)
+            assertTrue(fixture.store.toastState.value?.message != noBackupToast)
+
+            onNode(isFocused()).performKeyInput {
+                withKeyDown(Key.ShiftLeft) { pressKey(Key.F) }
+            }
+            settlePlayer()
+            assertEquals(1, fullscreenToggles)
+            assertEquals(noBackupToast, fixture.store.toastState.value?.message)
         }
     }
 }
