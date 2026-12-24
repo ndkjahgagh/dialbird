@@ -1970,7 +1970,7 @@ class IptvPlayerPool(
                         notifySlotError(slot.slotIndex, PlaybackErrorCode.TRANSPORT_BLOCKED, msg)
                         onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.TRANSPORT_BLOCKED, msg)
                     } else {
-                        val msg = localized.getString(IptvPlayerErrorClassifier.openFailureText(request))
+                        val msg = localized.getString(R.string.err_portal_open_channel)
                         notifySlotError(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
                         onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
                     }

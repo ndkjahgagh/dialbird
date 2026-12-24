@@ -8,9 +8,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
-import com.dialbird.app.R
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
-import com.dialbird.app.data.config.StreamUrlResolver
 import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.smbj.common.SMBRuntimeException
 import java.io.IOException
@@ -297,12 +295,4 @@ internal object IptvPlayerErrorClassifier {
             com.dialbird.app.data.ingest.SyncRequests.run { request.materializeAsync() }
         }
     }
-
-    /** What to tell the viewer when [materializePortalRequest] got no address for [request]. */
-    internal fun openFailureText(request: ResolvedPlaybackRequest): Int =
-        if (request.url.startsWith(StreamUrlResolver.JELLYFIN_LIVE_SCHEME)) {
-            R.string.err_jellyfin_open_channel
-        } else {
-            R.string.err_portal_open_channel
-        }
 }

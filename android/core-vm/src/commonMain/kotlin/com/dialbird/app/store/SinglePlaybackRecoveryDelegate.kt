@@ -1106,7 +1106,13 @@ internal class SinglePlaybackRecoveryDelegate(
             PlaybackRecoveryHint.DECODER,
             PlaybackRecoveryHint.NETWORK,
             PlaybackRecoveryHint.NONE,
-            -> store.str(VmStringKey.ERR_CHANNEL_COULD_NOT_PLAY)
+            -> store.str(
+                if (store.jellyfinLiveTuner.couldNotOpen(slotIndex)) {
+                    VmStringKey.ERR_JELLYFIN_OPEN_CHANNEL
+                } else {
+                    VmStringKey.ERR_CHANNEL_COULD_NOT_PLAY
+                },
+            )
         }
         val isUnrecognizedFormat = event.isUnrecognizedFormat
         val isAudioErr = event.isAudioDecoderError

@@ -133268,6 +133268,119 @@
         }
       }
     },
+    "err_jellyfin_open_channel": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin could not open this channel. All its tuners may be in use."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin no pudo abrir este canal. Puede que todos sus sintonizadores estén en uso."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin 无法打开此频道。它的调谐器可能都在使用中。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin यह चैनल नहीं खोल सका। हो सकता है कि उसके सभी ट्यूनर इस्तेमाल में हों।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تعذر على Jellyfin فتح هذه القناة. ربما تكون جميع موالفاته قيد الاستخدام."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O Jellyfin não conseguiu abrir este canal. Todos os sintonizadores dele podem estar em uso."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin n'a pas pu ouvrir cette chaîne. Tous ses tuners sont peut-être déjà utilisés."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin konnte diesen Sender nicht öffnen. Möglicherweise sind alle Tuner belegt."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin non è riuscito ad aprire questo canale. Tutti i suoi sintonizzatori potrebbero essere in uso."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin kon deze zender niet openen. Mogelijk zijn alle tuners in gebruik."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin nie mógł otworzyć tego kanału. Być może wszystkie jego tunery są zajęte."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin bu kanalı açamadı. Tüm alıcıları kullanımda olabilir."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin はこのチャンネルを開けませんでした。チューナーがすべて使用中の可能性があります。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin에서 이 채널을 열 수 없습니다. 튜너가 모두 사용 중일 수 있습니다."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin не зміг відкрити цей канал. Можливо, усі його тюнери зайняті."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin kunde inte öppna kanalen. Alla dess mottagare kan vara upptagna."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Το Jellyfin δεν μπόρεσε να ανοίξει αυτό το κανάλι. Ίσως χρησιμοποιούνται όλοι οι δέκτες του."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin не смог открыть этот канал. Возможно, все его тюнеры заняты."
+          }
+        }
+      }
+    },
     "err_recording_jellyfin_live": {
       "extractionState": "manual",
       "localizations": {

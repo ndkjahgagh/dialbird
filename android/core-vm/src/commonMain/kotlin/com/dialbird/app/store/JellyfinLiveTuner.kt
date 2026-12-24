@@ -20,7 +20,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -74,13 +76,21 @@ internal class JellyfinLiveTuner(
     /** The channel in each slot whose original stream failed to play. Its next attempt asks for a conversion. */
     private val failedDirect = HashMap<Int, String>()
 
+    /** The channel in each slot that the server gave no stream for. Players read it on their own threads. */
+    private val unopened = MutableStateFlow<Map<Int, String>>(emptyMap())
+
+    /** True when [slotId] shows a channel that failed because the server did not open a tuner for it. */
+    fun couldNotOpen(slotId: Int): Boolean = unopened.value[slotId].let { it != null && it == slots.value[slotId]?.channelId }
+
     /** Attaches the tuner to a request that is about to open in [slotId]. Other requests are returned unchanged. */
-    fun prepare(slotId: Int, channelId: String, request: ResolvedPlaybackRequest): ResolvedPlaybackRequest =
-        if (request.url.startsWith(StreamUrlResolver.JELLYFIN_LIVE_SCHEME)) {
+    fun prepare(slotId: Int, channelId: String, request: ResolvedPlaybackRequest): ResolvedPlaybackRequest {
+        unopened.update { it - slotId }
+        return if (request.url.startsWith(StreamUrlResolver.JELLYFIN_LIVE_SCHEME)) {
             request.copy(resolvePortalLinkSuspend = { open(slotId, channelId, request) })
         } else {
             request
         }
+    }
 
     fun tiles(tiles: TilePlayback): TilePlayback = object : TilePlayback by tiles {
         override fun playStream(
@@ -125,6 +135,7 @@ internal class JellyfinLiveTuner(
         } catch (failure: Throwable) {
             // Nobody received the stream: the caller has gone, or the reply cannot be played.
             tuner?.let { scope.launch { close(it) } }
+            if (failure !is CancellationException) unopened.update { it + (slotId to channelId) }
             throw failure
         }
     }

@@ -137,13 +137,6 @@ class WaveP33B1AndroidPlayerTest {
     }
 
     @Test
-    fun aTunerThatCannotBeOpenedIsNotReportedAsAPortal() {
-        fun text(url: String) = IptvPlayerErrorClassifier.openFailureText(ResolvedPlaybackRequest(url, "agent"))
-        assertEquals(R.string.err_jellyfin_open_channel, text("jellyfin:a1"))
-        assertEquals(R.string.err_portal_open_channel, text("stalker:1"))
-    }
-
-    @Test
     fun m04_m05_dualEngineRoutingKeepsAuthHeadersAndPublicManifestsOnMedia3() {
         val autoCfg = SlotPlaybackConfig(
             channelId = "ch_1",

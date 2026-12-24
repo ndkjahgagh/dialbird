@@ -790,8 +790,13 @@ internal class SinglePlaybackCoordinator(
         }
 
         override fun onStreamUnavailable(slotId: Int, errorCode: PlaybackErrorCode, message: String) {
+            val noTuner = errorCode == PlaybackErrorCode.UNAVAILABLE && store.jellyfinLiveTuner.couldNotOpen(slotId)
             store.jobs.launchTracked(store.parentScope, store.mainImmediate) {
-                handleStreamUnavailable(slotId, errorCode, message)
+                handleStreamUnavailable(
+                    slotId,
+                    errorCode,
+                    if (noTuner) store.str(VmStringKey.ERR_JELLYFIN_OPEN_CHANNEL) else message,
+                )
             }
         }
 

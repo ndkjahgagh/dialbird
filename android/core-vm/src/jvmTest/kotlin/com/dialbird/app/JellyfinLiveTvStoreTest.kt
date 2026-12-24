@@ -8,8 +8,11 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.StreamFormat
+import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.api.SlotErrorEvent
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.store.JellyfinLiveTuner
 import com.dialbird.app.vm.core.VmStringKey
@@ -32,6 +35,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 class JellyfinLiveTvStoreTest {
     private val calls = CopyOnWriteArrayList<String>()
     @Volatile private var signedInUser = "user"
+    @Volatile private var tunersBusy = false
     private val http = IptvHttpClient(
         OkHttpClient.Builder()
             .dns(object : Dns {
@@ -54,7 +58,8 @@ class JellyfinLiveTvStoreTest {
                             "SupportsDirectPlay":true,"MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264"}]}]}"""
                     else -> "{}"
                 }
-                Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                val busy = tunersBusy && path.endsWith("/PlaybackInfo")
+                Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(if (busy) 500 else 200).message("OK")
                     .body(reply.toResponseBody("application/json".toMediaType())).build()
             }
             .build(),
@@ -191,6 +196,57 @@ class JellyfinLiveTvStoreTest {
             reload()
             url = engine.reopened(0, one, opens)
         }
+    }
+
+    /** Opens the last request as an engine does and reports its failure the way [report] does. */
+    private suspend fun StoreTestPlaybackEngine.failToOpen(slot: Int, channel: ChannelEntity, report: (PlaybackEngineListener) -> Unit) {
+        assertTrue(awaitCondition { openCalls.lastOrNull { it.slotId == slot }?.config?.channelId == channel.channelId }, "opened")
+        assertTrue(runCatching { openCalls.last { it.slotId == slot }.request.materializeAsync() }.isFailure)
+        seedSlotState(slots.value.getValue(slot).copy(status = SlotPlaybackStatus.ERROR, errorCode = PlaybackErrorCode.UNAVAILABLE))
+        listeners.forEach(report)
+    }
+
+    /** Desktop and Apple devices report a slot error, Android an unavailable stream with a text of its own. */
+    private fun failureReports(slot: Int, message: String) = listOf<(PlaybackEngineListener) -> Unit>(
+        { it.onSlotError(slot, SlotErrorEvent(errorCode = PlaybackErrorCode.UNAVAILABLE, localizedMessage = message)) },
+        { it.onStreamUnavailable(slot, PlaybackErrorCode.UNAVAILABLE, message) },
+    )
+
+    @Test
+    fun aTunerThatCannotBeOpenedIsNotReportedAsAPortal() = test { store, engine, one, _ ->
+        val expected = store.str(VmStringKey.ERR_JELLYFIN_OPEN_CHANNEL)
+        for ((index, report) in failureReports(0, "portal text").withIndex()) {
+            tunersBusy = true
+            store.openChannelInSinglePlayer(one)
+            engine.failToOpen(0, one, report)
+            assertTrue(awaitCondition { store.uiState.value.singlePlayer.errorMessage != null }, "failed $index")
+            assertEquals(expected, store.uiState.value.singlePlayer.errorMessage, "report $index")
+
+            // A stream that did open and then fails is not a busy tuner.
+            tunersBusy = false
+            val opens = engine.openCalls.size
+            store.retryCurrentStream()
+            assertTrue(awaitCondition(6_000L) { engine.openCalls.size > opens }, "retry $index")
+            engine.materializeLast(0, one)
+            engine.listeners.forEach { it.onStreamUnavailable(0, PlaybackErrorCode.UNAVAILABLE, "portal text") }
+            assertTrue(awaitCondition { store.uiState.value.singlePlayer.errorMessage == "portal text" }, "played $index")
+            store.closeSinglePlayer()
+            assertTrue(awaitCondition { !store.uiState.value.singlePlayer.isSinglePlayerOpen }, "closed $index")
+        }
+    }
+
+    @Test
+    fun aMultiViewTileSaysThatNoTunerCouldBeOpened() = test { store, engine, one, _ ->
+        store.sync.saveSourceAndSync(store.uiState.value.sources.single().copy(maxConnections = 2), SourceSecrets())
+        assertTrue(awaitCondition(10_000L) { store.uiState.value.multiViewBudget.isMultiViewSupported && !store.uiState.value.isSyncing })
+        store.mutableUiState.update { it.copy(activeSection = NavSection.MULTI_VIEW) }
+        tunersBusy = true
+        store.assignMultiViewChannels(listOf(one))
+        assertTrue(awaitCondition { engine.openCalls.any { it.config.channelId == one.channelId } })
+        val slot = engine.openCalls.last().slotId
+        engine.failToOpen(slot, one, failureReports(slot, "portal text").first())
+        assertTrue(awaitCondition { store.uiState.value.multiView.tileErrors.isNotEmpty() }, "failed")
+        assertEquals(listOf(store.str(VmStringKey.ERR_JELLYFIN_OPEN_CHANNEL)), store.uiState.value.multiView.tileErrors.values.toList())
     }
 
     @Test

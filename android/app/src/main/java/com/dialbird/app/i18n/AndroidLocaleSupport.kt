@@ -243,6 +243,7 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.ERR_CHANNEL_AUDIO_OFFSET_MS -> R.string.err_channel_audio_offset_ms
     VmStringKey.ERR_CHANNEL_AUDIO_SET -> R.string.err_channel_audio_set
     VmStringKey.ERR_CHANNEL_COULD_NOT_PLAY -> R.string.err_channel_could_not_play
+    VmStringKey.ERR_JELLYFIN_OPEN_CHANNEL -> R.string.err_jellyfin_open_channel
     VmStringKey.ERR_CHANNEL_DECODER_SET -> R.string.err_channel_decoder_set
     VmStringKey.ERR_CHANNEL_EPG_ID_ASSIGNED -> R.string.err_channel_epg_id_assigned
     VmStringKey.ERR_CHANNEL_EPG_ID_RESET -> R.string.err_channel_epg_id_reset
