@@ -376,7 +376,7 @@ internal class AutoDvrDelegate(
             val maxChOff = (chPrefs.values.maxOfOrNull { abs(it.epgOffsetMinutes) } ?: 0) +
                 (channels.maxOfOrNull { abs(it.tvgShiftMinutes) } ?: 0)
             val padSec = ((maxSrcOff + maxChOff).coerceAtMost(24 * 60)) * 60L
-            val windowEndSec = nowSec + 7L * 86_400L
+            val windowEndSec = nowSec + AutoDvrRuleEvaluator.MAX_BOOKING_LEAD_SEC
 
             val teamAliases = HashMap<String, List<String>>()
             for (team in ctx.db.myTeamDao().getAll()) {

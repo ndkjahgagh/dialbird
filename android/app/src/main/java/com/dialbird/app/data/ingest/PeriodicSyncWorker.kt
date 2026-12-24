@@ -402,7 +402,7 @@ class PeriodicSyncWorker(
                         kotlin.math.abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L)
                     } ?: 0L) + (channels.maxOfOrNull { kotlin.math.abs(it.tvgShiftMinutes.toLong()) } ?: 0L)
                     val padSec = (maxSrcOff + maxChOff).coerceAtMost(24L * 60L) * 60L
-                    val windowEndSec = nowSec + 7L * 86_400L
+                    val windowEndSec = nowSec + AutoDvrRuleEvaluator.MAX_BOOKING_LEAD_SEC
                     val teamAliases = HashMap<String, List<String>>()
                     for (team in db.myTeamDao().getAll()) {
                         val aliases = runCatching { workerJson.decodeFromString<List<String>>(team.aliasesJson) }
