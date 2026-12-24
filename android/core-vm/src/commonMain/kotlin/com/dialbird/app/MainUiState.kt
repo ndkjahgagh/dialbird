@@ -657,6 +657,8 @@ data class MainUiState(
     val guideMappingRevision: Int = 0,
     /** A3: Unified resolved guide ID per channel (manual > own > copy > call sign+network > country+name). */
     val effectiveGuideIds: Map<String, String> = emptyMap(),
+    /** F6: When enabled, hides episode stills and summaries for unstarted episodes. */
+    val hideUnstartedEpisodeSpoilers: Boolean = false,
     val isHostWindowVisible: Boolean = true,
     val sources: List<PlaylistSourceEntity> = emptyList(),
     val visibleChannels: List<ChannelEntity> = emptyList(),

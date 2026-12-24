@@ -1028,9 +1028,9 @@ internal class HttpRangeTransferEngine(
                 }
             }
         } catch (t: Throwable) {
-            if (t is CancellationException || ConcurrentDownloadCoordinator.isPauseOrCancelRequested(transferKey)) {
-                for (path in created) runCatching { fileSystem.delete(path, mustExist = false) }
-            }
+            // P09-04: Always delete untracked newly-created sidecars/poster files on any failure before rethrowing;
+            // the row only receives these paths in the final atomic commit.
+            for (path in created) runCatching { fileSystem.delete(path, mustExist = false) }
             throw t
         }
     }

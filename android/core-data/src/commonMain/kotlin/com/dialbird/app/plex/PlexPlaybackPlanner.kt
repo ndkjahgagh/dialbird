@@ -26,6 +26,31 @@ import okio.IOException
  * 5. `CONTROLLED_TRANSCODE` (client-side subtitles unless an explicitly selected forced track
  *    is allowed by policy and the server confirms a burn decision)
  */
+/**
+ * P08-03: Single shared mapping from Plex subtitle streams to sidecar metadata, preserving
+ * hearing-impaired flags, `languageTag` fallback, and `title` fallback across playback and downloads.
+ */
+internal fun PlexMediaPart.toOfflineSidecarSubtitles(
+    baseUrl: String,
+    token: String = "",
+): List<PlexExternalSubtitle> =
+    streams
+        .filter { it.isSubtitle && it.key.isNotBlank() }
+        .map { st ->
+            PlexExternalSubtitle(
+                streamId = st.id,
+                language = st.language,
+                languageCode = st.languageCode.ifBlank { st.languageTag },
+                displayTitle = st.displayTitle.ifBlank { st.extendedDisplayTitle }.ifBlank { st.title }
+                    .ifBlank { st.language.ifBlank { st.codec.uppercase() } },
+                codec = st.codec,
+                url = PlexClient.buildSubtitleStreamUrl(baseUrl, st.key, token, codec = st.codec),
+                isDefault = st.default,
+                isForced = st.forced,
+                isHearingImpaired = st.hearingImpaired,
+            )
+        }
+
 class PlexPlaybackPlanner(
     private val transcodeDecisionFetcher: suspend (decisionUrl: String, headers: Map<String, String>, allowPrivateLan: Boolean) -> PlexTranscodeDecision,
 ) {
@@ -385,23 +410,7 @@ class PlexPlaybackPlanner(
         baseUrl: String,
         part: PlexMediaPart,
         token: String,
-    ): List<PlexExternalSubtitle> =
-        part.streams
-            .filter { it.isSubtitle && it.key.isNotBlank() }
-            .map { st ->
-                PlexExternalSubtitle(
-                    streamId = st.id,
-                    language = st.language,
-                    languageCode = st.languageCode.ifBlank { st.languageTag },
-                    displayTitle = st.displayTitle.ifBlank { st.extendedDisplayTitle }.ifBlank { st.title }
-                        .ifBlank { st.language.ifBlank { st.codec.uppercase() } },
-                    codec = st.codec,
-                    url = PlexClient.buildSubtitleStreamUrl(baseUrl, st.key, token, codec = st.codec),
-                    isDefault = st.default,
-                    isForced = st.forced,
-                    isHearingImpaired = st.hearingImpaired,
-                )
-            }
+    ): List<PlexExternalSubtitle> = part.toOfflineSidecarSubtitles(baseUrl = baseUrl, token = token)
 
     companion object {
         const val DEFAULT_TRANSCODE_BITRATE_KBPS = 12_000

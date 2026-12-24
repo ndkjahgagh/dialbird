@@ -118,6 +118,7 @@ internal fun VodDownloadsBody(
     retryGeneration: Int = 0,
     entryFocusRequester: FocusRequester? = null,
     upFocusRequester: FocusRequester? = null,
+    onChoosePlexProfile: (() -> Unit)? = null,
     onPause: (String) -> Unit,
     onResume: (String) -> Unit,
     onPlayOffline: (String) -> Unit,
@@ -150,13 +151,32 @@ internal fun VodDownloadsBody(
         )
     }
 
+    val showPlexProfileHint = state?.plex?.isConfigured == true && state.plex.homeSessionLocked && onChoosePlexProfile != null
     if (uniqueDownloads.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Box(modifier = Modifier.widthIn(max = 520.dp)) {
-                DialbirdInfoCard(
-                    title = stringResource(Res.string.vod_downloads_empty_title),
-                    body = stringResource(Res.string.vod_downloads_empty_body),
-                )
+            Column(
+                modifier = Modifier.widthIn(max = 520.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                if (showPlexProfileHint) {
+                    DialbirdInfoCard(
+                        title = stringResource(Res.string.plex_choose_profile),
+                        body = stringResource(Res.string.plex_downloads_unlock_hint),
+                    )
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.plex_choose_profile),
+                        selected = true,
+                        accentTint = DialbirdGold,
+                        modifier = if (entryFocusRequester != null) Modifier.focusRequester(entryFocusRequester) else Modifier,
+                        onClick = { onChoosePlexProfile?.invoke() },
+                    )
+                } else {
+                    DialbirdInfoCard(
+                        title = stringResource(Res.string.vod_downloads_empty_title),
+                        body = stringResource(Res.string.vod_downloads_empty_body),
+                    )
+                }
             }
         }
         return
@@ -184,6 +204,25 @@ internal fun VodDownloadsBody(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
+        if (showPlexProfileHint) {
+            item(key = "plex_downloads_unlock_hint", contentType = "plex_unlock_hint") {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    DialbirdInfoCard(
+                        title = stringResource(Res.string.plex_choose_profile),
+                        body = stringResource(Res.string.plex_downloads_unlock_hint),
+                    )
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.plex_choose_profile),
+                        selected = true,
+                        accentTint = DialbirdGold,
+                        onClick = { onChoosePlexProfile?.invoke() },
+                    )
+                }
+            }
+        }
         if (state != null && directoryBytes != null && (totalUsedBytes > 0L || storageCapGb > 0)) {
             item(key = "vod_downloads_quota_summary", contentType = "vod_downloads_quota") {
                 val capLabel = if (storageCapGb > 0) "$storageCapGb GB" else stringResource(Res.string.settings_offline_max_storage_unlimited)

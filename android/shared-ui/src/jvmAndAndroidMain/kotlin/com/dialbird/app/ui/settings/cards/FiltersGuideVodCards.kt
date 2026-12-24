@@ -500,6 +500,13 @@ internal fun OnDemandSettingsCard(
             onCheckedChange = viewModel::setIntroDbEnabled,
         )
 
+        SettingToggleRow(
+            title = stringResource(Res.string.settings_hide_episode_spoilers_title),
+            subtitle = stringResource(Res.string.settings_hide_episode_spoilers_subtitle),
+            checked = state.hideUnstartedEpisodeSpoilers,
+            onCheckedChange = viewModel::setHideUnstartedEpisodeSpoilers,
+        )
+
         // M222: Offline download storage cap (0 = Unlimited, synced with plex_offline_max_storage_gb).
         if (state.enabledModules.hasAnyVod || state.vodDownloads.isNotEmpty()) {
             OptionChipGroup(

@@ -23,6 +23,7 @@ import com.dialbird.app.data.platformUsableSpaceBytes
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.plex.PlexClient
+import com.dialbird.app.plex.toOfflineSidecarSubtitles
 import com.dialbird.app.plex.PlexExternalSubtitle
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaVersion
@@ -297,21 +298,7 @@ class VodDownloadManager(
             part != null &&
             baseUrl.isNotBlank()
         ) {
-            val sidecars = part.streams
-                .filter { it.isSubtitle && it.key.isNotBlank() }
-                .map { st ->
-                    PlexExternalSubtitle(
-                        streamId = st.id,
-                        language = st.language,
-                        languageCode = st.languageCode,
-                        displayTitle = st.displayTitle.ifBlank { st.extendedDisplayTitle }
-                            .ifBlank { st.language.ifBlank { st.codec.uppercase() } },
-                        codec = st.codec,
-                        url = PlexClient.buildSubtitleStreamUrl(baseUrl, st.key, token = "", codec = st.codec),
-                        isDefault = st.default,
-                        isForced = st.forced,
-                    )
-                }
+            val sidecars = part.toOfflineSidecarSubtitles(baseUrl = baseUrl, token = "")
             runCatching { OfflineSidecarFetcher.plexJson.encodeToString(sidecars) }.getOrDefault("[]")
         } else {
             sanitizeSubtitleSidecarsJson(subtitleSidecarsJson.ifBlank { "[]" })

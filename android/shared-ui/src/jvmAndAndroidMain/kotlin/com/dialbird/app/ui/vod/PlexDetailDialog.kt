@@ -51,12 +51,31 @@ import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.db.PlexDownloadRuleEntity
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID
+import com.dialbird.app.plex.PlexClient
+import com.dialbird.app.plex.PlexDownloadSizing
 import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.plex.PlexMediaStream
 import com.dialbird.app.plex.PlexPartSpan
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdChevronGlyph
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.AlertDialog
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import com.dialbird.app.ui.settings.followEditorFocus
 import com.dialbird.app.ui.theme.DialbirdAccentText
+import com.dialbird.app.ui.theme.DialbirdBorderSubtle
+import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdCardSurface
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdShapeCard
+import kotlinx.coroutines.launch
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
 import com.dialbird.app.ui.theme.DialbirdGold
@@ -95,6 +114,7 @@ internal fun PlexDetailDialog(
         automaticSubtitles: Boolean,
     ) -> Unit,
     onDownload: (PlexMediaItem, PlexDownloadMode) -> Unit,
+    onToggleWatched: (suspend (PlexMediaItem, Boolean) -> Boolean)? = null,
     onToggleSmartRule: (PlexDownloadRuleEntity?, Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -143,6 +163,10 @@ internal fun PlexDetailDialog(
     }
     var showPlaybackOptions by remember(item.ratingKey) { mutableStateOf(false) }
     var showDownloadQualities by remember(playableTarget?.ratingKey) { mutableStateOf(false) }
+    var confirmMarkWatchedTarget by remember(item.ratingKey) { mutableStateOf<Pair<PlexMediaItem, Boolean>?>(null) }
+    var markWatchedBusy by remember(item.ratingKey) { mutableStateOf(false) }
+    var markWatchedFailed by remember(item.ratingKey) { mutableStateOf(false) }
+    val actionScope = rememberCoroutineScope()
     val primaryActionFocus = remember { FocusRequester() }
     val listState = rememberLazyListState()
     val drillFocus = remember { FocusRequester() }
@@ -266,7 +290,17 @@ internal fun PlexDetailDialog(
                                 DialbirdMetadataTag(text = badge, tint = DialbirdAccentText)
                             }
                         }
-                        if (item.summary.isNotBlank()) {
+                        val hideHeaderSummary = state.hideUnstartedEpisodeSpoilers &&
+                            item.type.equals("episode", ignoreCase = true) &&
+                            !item.isWatched &&
+                            item.viewOffsetMs <= 0L
+                        if (hideHeaderSummary) {
+                            Text(
+                                text = stringResource(Res.string.vod_episode_spoiler_hidden),
+                                color = DialbirdTextMuted,
+                                fontSize = 13.sp,
+                            )
+                        } else if (item.summary.isNotBlank()) {
                             Text(
                                 text = item.summary,
                                 color = DialbirdTextMuted,
@@ -508,6 +542,56 @@ internal fun PlexDetailDialog(
                 }
             }
 
+            // B5: Mark as watched / unwatched button outside playableTarget block so shows/seasons work too.
+            val canToggleWatched = onToggleWatched != null && !state.isMutationRestricted && !plex.homeSessionLocked
+            if (canToggleWatched) {
+                item(key = "plex_detail_watched_toggle") {
+                    val currentItem = plex.detailItem?.takeIf { it.ratingKey == item.ratingKey } ?: item
+                    val targetWatched = !currentItem.isWatched
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            DialbirdActionPill(
+                                label = stringResource(
+                                    if (targetWatched) Res.string.vod_mark_watched else Res.string.vod_mark_unwatched,
+                                ),
+                                selected = currentItem.isWatched,
+                                accentTint = DialbirdLiveGreen,
+                                enabled = !markWatchedBusy,
+                                onClick = {
+                                    markWatchedFailed = false
+                                    if (isShowOrSeason) {
+                                        confirmMarkWatchedTarget = currentItem to targetWatched
+                                    } else {
+                                        markWatchedBusy = true
+                                        actionScope.launch {
+                                            val ok = onToggleWatched.invoke(currentItem, targetWatched)
+                                            markWatchedBusy = false
+                                            markWatchedFailed = !ok
+                                        }
+                                    }
+                                },
+                            )
+                            if (isShowOrSeason && currentItem.unwatchedCount > 0) {
+                                DialbirdMetadataTag(
+                                    text = stringResource(Res.string.plex_unwatched_count, currentItem.unwatchedCount),
+                                    tint = DialbirdGold,
+                                )
+                            }
+                        }
+                        if (markWatchedFailed) {
+                            Text(
+                                text = stringResource(Res.string.vod_mark_watched_failed),
+                                color = DialbirdRose,
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+                }
+            }
+
             // Offline Download Actions & Smart Rule (M84: hide downloads for multi-part split Plex items)
             val downloadTarget = playableTarget?.takeIf {
                 !state.isMutationRestricted &&
@@ -560,31 +644,55 @@ internal fun PlexDetailDialog(
                             }
                         }
                         if (downloadTarget != null && showDownloadQualities) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                DialbirdActionPill(
-                                    label = stringResource(Res.string.plex_download_original),
-                                    onClick = {
-                                        showDownloadQualities = false
-                                        onDownload(downloadTarget, PlexDownloadMode.ORIGINAL)
-                                    },
+                            val modes = remember(downloadTarget.ratingKey, downloadTarget.primaryPart?.id) {
+                                PlexDownloadSizing.selectableModes(
+                                    item = downloadTarget,
+                                    part = downloadTarget.primaryPart,
+                                    canDirectPlayOriginal = true,
                                 )
-                                DialbirdActionPill(
-                                    label = stringResource(Res.string.plex_download_qsv_1080p),
-                                    onClick = {
-                                        showDownloadQualities = false
-                                        onDownload(downloadTarget, PlexDownloadMode.TRANSCODED_1080P_8M)
-                                    },
-                                )
-                                DialbirdActionPill(
-                                    label = stringResource(Res.string.plex_download_qsv_720p),
-                                    onClick = {
-                                        showDownloadQualities = false
-                                        onDownload(downloadTarget, PlexDownloadMode.TRANSCODED_720P_4M)
-                                    },
-                                )
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                                    val boxMaxWidth = maxWidth
+                                    val boxMaxHeight = maxHeight
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        modes.forEach { mode ->
+                                            val baseLabel = stringResource(plexDownloadModeLabelRes(mode))
+                                            val estBytes = PlexDownloadSizing.estimateDownloadBytes(
+                                                item = downloadTarget,
+                                                part = downloadTarget.primaryPart,
+                                                mode = mode,
+                                            )
+                                            val pillLabel = if (estBytes > 0L) {
+                                                stringResource(
+                                                    Res.string.plex_download_estimated_size,
+                                                    baseLabel,
+                                                    formatBytesHumanReadable(estBytes),
+                                                )
+                                            } else {
+                                                baseLabel
+                                            }
+                                            DialbirdActionPill(
+                                                label = pillLabel,
+                                                modifier = Modifier.followEditorFocus(boxMaxWidth, boxMaxHeight),
+                                                onClick = {
+                                                    showDownloadQualities = false
+                                                    onDownload(downloadTarget, mode)
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                                if (modes.any { it != PlexDownloadMode.ORIGINAL }) {
+                                    Text(
+                                        text = stringResource(Res.string.plex_download_conversion_warning),
+                                        color = DialbirdTextMuted,
+                                        fontSize = 11.sp,
+                                    )
+                                }
                             }
                         }
                     }
@@ -642,22 +750,103 @@ internal fun PlexDetailDialog(
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            val prefix = when {
-                                child.type.equals("episode", ignoreCase = true) && child.index != null -> "${child.index}. "
-                                else -> ""
+                            val isEp = child.type.equals("episode", ignoreCase = true)
+                            val hideEpSpoiler = state.hideUnstartedEpisodeSpoilers &&
+                                isEp &&
+                                !child.isWatched &&
+                                child.viewOffsetMs <= 0L
+                            if (isEp) {
+                                val epArtPath = if (hideEpSpoiler) "" else child.thumb.ifBlank { child.art }
+                                val epArtUrl = remember(plex.activeBaseUrl, epArtPath) {
+                                    if (plex.activeBaseUrl.isBlank() || epArtPath.isBlank()) ""
+                                    else PlexClient.buildImageUrl(plex.activeBaseUrl, epArtPath, "", 256, 144)
+                                }
+                                val epArtKey = remember(plex.artworkScope, plex.artworkProfileId, plex.activeHomeUserUuid, plex.serverMachineId, plex.sessionRevision, child.ratingKey, epArtPath) {
+                                    PlexOwnership.artwork(plex, child, epArtPath, "epstill:256x144")
+                                }
+                                val epProgress = if (child.durationMs > 0L && child.viewOffsetMs > 0L && !child.isWatched) {
+                                    (child.viewOffsetMs.toFloat() / child.durationMs.toFloat()).coerceIn(0f, 1f)
+                                } else 0f
+                                Box(
+                                    modifier = Modifier
+                                        .width(96.dp)
+                                        .aspectRatio(16f / 9f)
+                                        .clip(DialbirdShapeCard),
+                                ) {
+                                    VodPosterArtwork(
+                                        title = child.title,
+                                        posterUrl = epArtUrl,
+                                        imageLoader = imageLoader,
+                                        retryGeneration = retryGeneration,
+                                        decodeWidthPx = 256,
+                                        decodeHeightPx = 144,
+                                        cacheKey = epArtKey,
+                                        isJellyfinArtwork = false,
+                                        modifier = Modifier.matchParentSize(),
+                                    )
+                                    if (epProgress > 0.01f) {
+                                        val trackColor = DialbirdCardDivider
+                                        val fillColor = DialbirdLiveGreen
+                                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomStart)
+                                                    .fillMaxWidth()
+                                                    .height(3.dp)
+                                                    .drawBehind {
+                                                        drawRect(trackColor)
+                                                        drawRect(fillColor, size = Size(size.width * epProgress, size.height))
+                                                    },
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                            Text(
-                                text = "$prefix${child.title}",
-                                color = DialbirdWhite,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            Column(
                                 modifier = Modifier.weight(1f),
-                            )
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                val prefix = when {
+                                    isEp && child.index != null -> "${child.index}. "
+                                    else -> ""
+                                }
+                                Text(
+                                    text = "$prefix${child.title}",
+                                    color = DialbirdWhite,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (hideEpSpoiler) {
+                                    Text(
+                                        text = stringResource(Res.string.vod_episode_spoiler_hidden),
+                                        color = DialbirdTextMuted,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                } else if (isEp && child.summary.isNotBlank()) {
+                                    Text(
+                                        text = child.summary,
+                                        color = DialbirdTextMuted,
+                                        fontSize = 11.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            if (child.type.equals("season", ignoreCase = true) && child.unwatchedCount > 0) {
+                                DialbirdMetadataTag(
+                                    text = stringResource(Res.string.plex_unwatched_count, child.unwatchedCount),
+                                    tint = DialbirdGold,
+                                )
+                            } else if (child.isWatched) {
+                                DialbirdMetadataTag("✓", DialbirdLiveGreen)
+                            }
                             val durMin = (child.durationMs / 60_000L).takeIf { it > 0L }
                             if (durMin != null) {
                                 Text(text = stringResource(Res.string.common_minutes_short, durMin.toInt()), color = DialbirdTextMuted, fontSize = 12.sp)
@@ -667,6 +856,74 @@ internal fun PlexDetailDialog(
                 }
             }
         }
+    }
+
+    confirmMarkWatchedTarget?.let { (target, watched) ->
+        val showRuleWarning = watched && existingRule?.enabled == true && existingRule.autoDeleteWatchedAndSynced
+        AlertDialog(
+            onDismissRequest = { if (!markWatchedBusy) confirmMarkWatchedTarget = null },
+            title = {
+                Text(
+                    stringResource(
+                        if (watched) Res.string.vod_mark_all_watched_title else Res.string.vod_mark_all_unwatched_title,
+                    ),
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(Res.string.vod_mark_all_confirm_body, target.title))
+                    if (showRuleWarning) {
+                        Text(
+                            stringResource(Res.string.vod_mark_watched_smart_rule_warning),
+                            color = DialbirdGold,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                DialbirdActionPill(
+                    label = stringResource(
+                        if (watched) Res.string.vod_mark_watched else Res.string.vod_mark_unwatched,
+                    ),
+                    selected = true,
+                    accentTint = DialbirdLiveGreen,
+                    enabled = !markWatchedBusy,
+                    onClick = {
+                        confirmMarkWatchedTarget = null
+                        markWatchedBusy = true
+                        actionScope.launch {
+                            val ok = onToggleWatched?.invoke(target, watched) == true
+                            markWatchedBusy = false
+                            markWatchedFailed = !ok
+                        }
+                    },
+                )
+            },
+            dismissButton = {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_cancel),
+                    enabled = !markWatchedBusy,
+                    onClick = { confirmMarkWatchedTarget = null },
+                )
+            },
+        )
+    }
+}
+
+private fun plexDownloadModeLabelRes(mode: PlexDownloadMode) = when (mode) {
+    PlexDownloadMode.ORIGINAL -> Res.string.plex_download_original
+    PlexDownloadMode.TRANSCODED_1080P_8M -> Res.string.plex_download_qsv_1080p
+    PlexDownloadMode.TRANSCODED_720P_4M -> Res.string.plex_download_qsv_720p
+    PlexDownloadMode.TRANSCODED_480P_2M -> Res.string.plex_download_480p
+}
+
+private fun formatBytesHumanReadable(bytes: Long): String {
+    val mb = bytes / (1024.0 * 1024.0)
+    return if (mb >= 1024.0) {
+        String.format(Locale.US, "%.1f GB", mb / 1024.0)
+    } else {
+        String.format(Locale.US, "%.0f MB", mb.coerceAtLeast(1.0))
     }
 }
 

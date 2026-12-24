@@ -690,6 +690,14 @@ class JellyfinClient(
         synchronized(cacheLock) { itemCache.remove(itemCacheKey(config, itemId)) }
     }
 
+    /** B5: Mark a Jellyfin movie, episode, season, or series as unwatched. */
+    suspend fun markUnplayedAsync(config: JellyfinConfig, itemId: String, deviceName: String = "Dialbird") {
+        val base = normalizeServerUrl(config.serverUrl)
+        val url = "$base/Users/${urlEncodeFormUtf8(config.userId)}/PlayedItems/${urlEncodeFormUtf8(itemId)}"
+        executeJsonAsync("DELETE", url, base, config.accessToken, config.deviceId, deviceName)
+        synchronized(cacheLock) { itemCache.remove(itemCacheKey(config, itemId)) }
+    }
+
     suspend fun stopActiveTranscodeAsync(
         config: JellyfinConfig,
         playSessionId: String,
@@ -1853,6 +1861,12 @@ class JellyfinClient(
                 albumPrimaryTag.isNotBlank() -> Triple("Primary", albumPrimaryTag, albumId.ifBlank { id })
                 else -> Triple("Primary", "", if (isEpisode && seriesId.isNotBlank()) seriesId else id)
             }
+            val resolvedBackdropTag = backdropTag.ifBlank { parentBackdropTag }
+            val resolvedBackdropItemId = when {
+                backdropTag.isNotBlank() -> id
+                parentBackdropTag.isNotBlank() -> parentBackdropTargetId
+                else -> ""
+            }
             return JellyfinItem(
                 id = id,
                 name = name,
@@ -1867,7 +1881,11 @@ class JellyfinClient(
                 primaryImageTag = resolvedPrimaryTag,
                 primaryImageItemId = resolvedPrimaryItemId,
                 primaryImageType = resolvedPrimaryType,
-                backdropImageTag = backdropTag,
+                backdropImageTag = resolvedBackdropTag,
+                backdropImageItemId = resolvedBackdropItemId,
+                episodeStillImageTag = if (isEpisode) ownPrimaryTag else "",
+                unwatchedItemCount = userData?.intOrNull("UnplayedItemCount"),
+                childCount = obj.intOrNull("ChildCount"),
                 seriesId = seriesId,
                 seriesName = obj.str("SeriesName"),
                 seasonId = seasonId,

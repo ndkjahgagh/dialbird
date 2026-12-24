@@ -498,6 +498,9 @@ internal fun VodPosterCardBase(
     isJellyfinArtwork: Boolean = cacheKey?.startsWith("jf4:") == true,
     landscape: Boolean = false,
     remainingMs: Long? = null,
+    showWatchedTick: Boolean = false,
+    showNextUpBadge: Boolean = false,
+    badgeText: String? = null,
     onClick: () -> Unit,
 ) {
     val isTv = LocalIsTvDevice.current
@@ -557,23 +560,70 @@ internal fun VodPosterCardBase(
                     isJellyfinArtwork = isJellyfinArtwork,
                     modifier = Modifier.fillMaxSize(),
                 )
-                if (isInWatchlist) {
-                    Box(
+                if (isInWatchlist || showNextUpBadge || !badgeText.isNullOrBlank()) {
+                    Row(
                         modifier = Modifier
                             .align(Alignment.TopStart)
+                            .padding(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (isInWatchlist) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(VodRatingBadgeShape)
+                                    .background(VodScrimBadgeFill)
+                                    .padding(horizontal = 5.dp, vertical = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                BookmarkRibbonGlyph(
+                                    tint = CinemaGlassDarkPalette.accent,
+                                    size = 12.dp,
+                                )
+                            }
+                        }
+                        if (showNextUpBadge) {
+                            Text(
+                                text = stringResource(Res.string.vod_next_up_badge),
+                                color = CinemaGlassDarkPalette.overlayText,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .clip(VodRatingBadgeShape)
+                                    .background(VodScrimBadgeFill)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        } else if (!badgeText.isNullOrBlank()) {
+                            Text(
+                                text = badgeText,
+                                color = CinemaGlassDarkPalette.overlayText,
+                                style = TabularTextStyle,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .clip(VodRatingBadgeShape)
+                                    .background(VodScrimBadgeFill)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+                if (showWatchedTick) {
+                    Text(
+                        text = "✓",
+                        color = CinemaGlassDarkPalette.accent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
                             .padding(6.dp)
                             .clip(VodRatingBadgeShape)
                             .background(VodScrimBadgeFill)
-                            .padding(horizontal = 5.dp, vertical = 4.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        BookmarkRibbonGlyph(
-                            tint = CinemaGlassDarkPalette.accent,
-                            size = 12.dp,
-                        )
-                    }
-                }
-                if (!isTv && rating.isNotBlank()) {
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                } else if (!isTv && rating.isNotBlank()) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)

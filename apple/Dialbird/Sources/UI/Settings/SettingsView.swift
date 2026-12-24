@@ -1085,6 +1085,15 @@ struct SettingsView: View {
                     ))
                     .foregroundStyle(theme.textPrimary)
 
+                    Toggle(model.loc("settings_hide_episode_spoilers_title"), isOn: Binding(
+                        get: { st.hideUnstartedEpisodeSpoilers },
+                        set: { model.store.setHideUnstartedEpisodeSpoilers(enabled: $0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    Text(model.loc("settings_hide_episode_spoilers_subtitle"))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+
                     #if !os(tvOS)
                     Toggle(model.loc("settings_bg_audio_title"), isOn: Binding(
                         get: { st.bgAudioEnabled },

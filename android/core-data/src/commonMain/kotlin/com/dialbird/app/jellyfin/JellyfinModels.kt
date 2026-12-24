@@ -52,6 +52,13 @@ data class JellyfinItem(
     val primaryImageItemId: String = "",
     val primaryImageType: String = "Primary",
     val backdropImageTag: String = "",
+    /** F2: Owning item ID of [backdropImageTag] (own ID when present, else parent/series ID). */
+    val backdropImageItemId: String = "",
+    /** F2: Episode's own still image tag (`ImageTags.Primary` on an Episode) for wide cards and episode lists. */
+    val episodeStillImageTag: String = "",
+    /** F4: Unwatched child count reported by Jellyfin UserData for shows/seasons. */
+    val unwatchedItemCount: Int? = null,
+    val childCount: Int? = null,
     val seriesId: String = "",
     val seriesName: String = "",
     val seasonId: String = "",

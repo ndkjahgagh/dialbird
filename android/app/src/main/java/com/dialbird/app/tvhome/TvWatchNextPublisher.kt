@@ -512,6 +512,7 @@ internal object TvWatchNextPublisher {
         posterUriStrings: List<String>,
         activeHomeUserUuid: String,
         activeProfileId: String,
+        hideUnstartedEpisodeSpoilers: Boolean = false,
     ): String {
         val md = java.security.MessageDigest.getInstance("SHA-256")
         fun feed(s: String) {
@@ -521,6 +522,7 @@ internal object TvWatchNextPublisher {
         feed(serverId)
         feed(activeHomeUserUuid.trim())
         feed(activeProfileId)
+        feed(if (hideUnstartedEpisodeSpoilers) "spoiler:hide" else "spoiler:show")
         items.forEachIndexed { idx, item ->
             feed(idx.toString())
             feed(item.ratingKey)
@@ -529,7 +531,8 @@ internal object TvWatchNextPublisher {
             feed(item.grandparentTitle)
             feed(item.parentIndex?.toString().orEmpty())
             feed(item.index?.toString().orEmpty())
-            feed(item.summary.ifBlank { item.librarySectionTitle })
+            val hideEp = hideUnstartedEpisodeSpoilers && isPlexEpisodeItem(item) && item.viewOffsetMs <= 0L
+            feed(if (hideEp) item.librarySectionTitle else item.summary.ifBlank { item.librarySectionTitle })
             feed(item.viewOffsetMs.toString())
             feed(item.durationMs.toString())
             feed(item.lastViewedAt.toString())
@@ -574,6 +577,7 @@ internal object TvWatchNextPublisher {
                 ?: ""
             val serverId = plexConfig.serverMachineId.ifBlank { "default" }
             val fallbackPoster = TvPosterCache.defaultBannerUri(appContext)
+            val hideSpoilers = prefs.getBoolean("hide_unstarted_episode_spoilers", false)
             val preResolvedPosters: Map<String, Uri> = if (preAuthorized) {
                 LanArtworkOriginPolicy.updateFromPlexConfig(plexConfig)
                 val dismissedPre = TvHomeDismissalStore.readDismissedMap(
@@ -590,7 +594,16 @@ internal object TvWatchNextPublisher {
                 )
                 val artworkUrls = if (plexBase.isNotBlank()) {
                     eligiblePre.mapNotNull { item ->
-                        val rawThumb = item.thumb.ifBlank { item.grandparentThumb }.ifBlank { item.art }
+                        val isEp = isPlexEpisodeItem(item)
+                        val rawThumb = if (isEp) {
+                            if (hideSpoilers && item.viewOffsetMs <= 0L) {
+                                item.grandparentArt.ifBlank { item.grandparentThumb }
+                            } else {
+                                item.thumb.ifBlank { item.grandparentArt }.ifBlank { item.art }.ifBlank { item.grandparentThumb }
+                            }
+                        } else {
+                            item.art.ifBlank { item.thumb }.ifBlank { item.grandparentThumb }
+                        }
                         if (rawThumb.isBlank()) null else PlexClient.buildImageUrl(plexBase, rawThumb, token = "")
                     }
                 } else {
@@ -660,7 +673,16 @@ internal object TvWatchNextPublisher {
                         } else {
                             item.title
                         }
-                        val rawThumb = item.thumb.ifBlank { item.grandparentThumb }.ifBlank { item.art }
+                        val hideThisEp = hideSpoilers && isEpisode && item.viewOffsetMs <= 0L
+                        val rawThumb = if (isEpisode) {
+                            if (hideThisEp) {
+                                item.grandparentArt.ifBlank { item.grandparentThumb }
+                            } else {
+                                item.thumb.ifBlank { item.grandparentArt }.ifBlank { item.art }.ifBlank { item.grandparentThumb }
+                            }
+                        } else {
+                            item.art.ifBlank { item.thumb }.ifBlank { item.grandparentThumb }
+                        }
                         val redactedPosterUrl = if (plexBase.isNotBlank() && rawThumb.isNotBlank()) {
                             PlexClient.buildImageUrl(plexBase, rawThumb, token = "")
                         } else {
@@ -689,7 +711,7 @@ internal object TvWatchNextPublisher {
                             .setWatchNextType(watchNextType)
                             .setLastEngagementTimeUtcMillis(engagementMs)
                             .setTitle(title)
-                            .setDescription(item.summary.ifBlank { item.librarySectionTitle })
+                            .setDescription(if (hideThisEp) item.librarySectionTitle else item.summary.ifBlank { item.librarySectionTitle })
                             .setPosterArtUri(posterUri)
                             .setPosterArtAspectRatio(TvContractCompat.PreviewPrograms.ASPECT_RATIO_16_9)
                             .setIntentUri(TvDeepLinkParser.plexDeepLink(serverId, item.ratingKey))
@@ -715,6 +737,7 @@ internal object TvWatchNextPublisher {
                         posterUriStrings = posterUriStrings,
                         activeHomeUserUuid = plexConfig.activeHomeUserUuid,
                         activeProfileId = activeProfile?.id.orEmpty(),
+                        hideUnstartedEpisodeSpoilers = hideSpoilers,
                     )
                     if (scopedHash == lastPlexWatchNextHash) return@runSuspendCatching
 

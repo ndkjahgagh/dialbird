@@ -635,6 +635,107 @@ class PlexController(
         timelineDelegate.executeShutdownStopSnapshot(snapshot)
     }
 
+    /**
+     * B5: Mark a Plex movie, episode, season, or show as watched or unwatched.
+     * Flushes waiting offline progress first, sends the new mark, retires leftover outbox rows
+     * (including older offline watched marks so Unwatched sticks), clears local download positions,
+     * and updates visible Plex lists in place.
+     */
+    suspend fun setItemWatched(item: PlexMediaItem, watched: Boolean): Boolean {
+        val st = ui.value
+        if (!st.enabledModules.plex || st.isMutationRestricted || st.plex.homeSessionLocked) return false
+        val key = item.ratingKey.trim()
+        if (key.isEmpty()) return false
+        val nowMs = clock()
+        // 1. Flush any waiting offline progress first so older offline events cannot overwrite this mark later.
+        runCatching { timelineDelegate.flushOfflineProgressOutbox() }
+        val cfg = kotlinx.coroutines.withContext(ioDispatcher) {
+            runCatching { secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
+        }
+        if (!cfg.isConfigured || ctx.isPlexSessionLocked(cfg, ui.value)) return false
+        val token = cfg.effectiveTokenForUser(cfg.activeHomeUserUuid)
+        if (token.isBlank()) return false
+        val ep = ctx.activeEndpoint ?: endpointRouter.raceEndpoints(forceRefresh = false) ?: return false
+        val client = ctx.getOrCreateClient()
+        val ok = try {
+            kotlinx.coroutines.withContext(ioDispatcher) {
+                if (watched) {
+                    client.scrobble(ep.baseUrl, token, cfg.clientIdentifier, key)
+                } else {
+                    client.unscrobble(ep.baseUrl, token, cfg.clientIdentifier, key)
+                }
+                val serverId = cfg.serverMachineId.trim().ifBlank { ep.machineIdentifier.trim() }
+                val userUuid = cfg.activeHomeUserUuid.trim()
+                val db = dbProvider()
+                db.plexOfflineProgressOutboxDao().retireAllForItem(
+                    plexUserUuid = userUuid,
+                    serverMachineId = serverId,
+                    ratingKey = key,
+                    upToEpochMs = nowMs,
+                    syncedAtEpochMs = nowMs,
+                )
+                val profileId = ui.value.activeProfile.id
+                db.playbackProgressDao().deleteByKey("plex:$key", profileId)
+                val matchingDls = db.vodDownloadDao().getForProfile(profileId).filter {
+                    it.sourceId == "plex" && it.itemId == key
+                }
+                for (dl in matchingDls) {
+                    db.playbackProgressDao().deleteByKey("vod_download:${dl.downloadId}", profileId)
+                }
+            }
+            true
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            false
+        }
+        if (!ok) return false
+
+        val isTargetContainer = item.type.equals("show", true) || item.type.equals("season", true)
+        fun updateItem(it: PlexMediaItem): PlexMediaItem {
+            val isDirect = it.ratingKey == key
+            val isChild = isTargetContainer && (it.parentRatingKey == key || it.grandparentRatingKey == key)
+            if (!isDirect && !isChild) return it
+            val isContainer = (it.type.equals("show", true) || it.type.equals("season", true)) && it.leafCount > 0
+            return if (isContainer) {
+                it.copy(
+                    viewCount = if (watched) maxOf(1, it.viewCount) else 0,
+                    viewOffsetMs = 0L,
+                    viewedLeafCount = if (watched) it.leafCount else 0,
+                )
+            } else {
+                it.copy(
+                    viewCount = if (watched) maxOf(1, it.viewCount) else 0,
+                    viewOffsetMs = 0L,
+                )
+            }
+        }
+        kotlinx.coroutines.withContext(mainImmediate) {
+            ui.update { cur ->
+                val p = cur.plex
+                val nextHubs = p.hubs.map { hub ->
+                    if (!watched && hub.hubIdentifier == com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID) {
+                        hub.copy(items = hub.items.map(::updateItem))
+                    } else if (watched && hub.hubIdentifier == com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID) {
+                        hub.copy(items = hub.items.filterNot { it.ratingKey == key })
+                    } else {
+                        hub.copy(items = hub.items.map(::updateItem))
+                    }
+                }
+                cur.copy(
+                    plex = p.copy(
+                        hubs = nextHubs,
+                        sectionItems = p.sectionItems.map(::updateItem),
+                        searchResults = p.searchResults.map(::updateItem),
+                        detailItem = p.detailItem?.let(::updateItem),
+                        detailChildren = p.detailChildren.map(::updateItem),
+                    ),
+                )
+            }
+        }
+        return true
+    }
+
     private val lastShutdownJob = kotlinx.atomicfu.atomic<kotlinx.coroutines.Job?>(null)
 
     internal suspend fun awaitShutdownStop() {

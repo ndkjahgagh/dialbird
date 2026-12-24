@@ -451,14 +451,12 @@ class PlexSmartDownloadManager(
         item: PlexMediaItem,
         part: PlexMediaPart,
         mode: PlexDownloadMode,
-    ): Long {
-        if (mode == PlexDownloadMode.ORIGINAL) return part.sizeBytes.coerceAtLeast(0L)
-        val durMs = item.durationMs.takeIf { it > 0L } ?: part.durationMs
-        if (durMs <= 0L || mode.bitrateKbps <= 0) return 0L
-        // Conservative 80% floor of (durationMs * bitrateKbps / 8) so clearly over-quota transcodes
-        // are skipped without spinning up a server QSV session while allowing borderline fits.
-        return ((durMs * mode.bitrateKbps.toLong()) / 8L) * 4L / 5L
-    }
+    ): Long = PlexDownloadSizing.estimateDownloadBytes(
+        item = item,
+        part = part,
+        mode = mode,
+        conservativeFloorForRules = true,
+    )
 
     private suspend fun resolveRuleAuth(
         config: PlexConfig,

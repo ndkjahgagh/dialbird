@@ -2387,4 +2387,20 @@
     <string name="err_database_unavailable">Banco de dados indisponível. Verifique o armazenamento do dispositivo.</string>
     <string name="err_catchup_probe_failed">Não foi possível verificar a disponibilidade da reprise.</string>
     <string name="err_channel_diagnostics_no_samples">Nenhuma amostra de reprodução. Reproduza este canal primeiro.</string>
+    <string name="plex_download_480p">Economia 480p</string>
+    <string name="plex_download_estimated_size">%1$s (~%2$s)</string>
+    <string name="plex_download_conversion_warning">Conversões pausadas ou interrompidas recomeçam do início e não mantêm legendas embutidas.</string>
+    <string name="vod_mark_watched">Marcar como assistido</string>
+    <string name="vod_mark_unwatched">Marcar como não assistido</string>
+    <string name="vod_mark_all_watched_title">Marcar tudo como assistido?</string>
+    <string name="vod_mark_all_unwatched_title">Marcar tudo como não assistido?</string>
+    <string name="vod_mark_all_confirm_body">Isso atualiza o status de exibição de %1$s no seu servidor.</string>
+    <string name="vod_mark_watched_smart_rule_warning">Uma regra de download inteligente ativa pode excluir episódios baixados após marcá-los como assistidos.</string>
+    <string name="vod_mark_watched_failed">Não foi possível atualizar o status de exibição.</string>
+    <string name="plex_downloads_unlock_hint">Escolha seu perfil do Plex para ver e gerenciar downloads offline.</string>
+    <string name="plex_unwatched_count">%1$d não assistidos</string>
+    <string name="settings_hide_episode_spoilers_title">Ocultar spoilers de episódios não iniciados</string>
+    <string name="settings_hide_episode_spoilers_subtitle">Oculta imagens e resumos de episódios não iniciados no Início, no launcher e nos detalhes.</string>
+    <string name="vod_episode_spoiler_hidden">Resumo oculto até você começar a assistir.</string>
+    <string name="vod_next_up_badge">A seguir</string>
 </resources>

@@ -224,6 +224,8 @@ internal fun VodEpisodeCard(
     existingDownload: VodDownloadEntity?,
     canDownload: Boolean,
     primaryPlayFocusRequester: FocusRequester? = null,
+    thumbnailContent: (@Composable () -> Unit)? = null,
+    hideOverview: Boolean = false,
     onPlay: (startOver: Boolean) -> Unit,
     onDownload: () -> Unit,
 ) {
@@ -238,41 +240,63 @@ internal fun VodEpisodeCard(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.Top,
         ) {
-            Text(
-                text = title,
-                color = DialbirdWhite,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            if (thumbnailContent != null) {
+                thumbnailContent()
+            }
+            Column(
                 modifier = Modifier.weight(1f),
-            )
-            if (durationMinutes != null && durationMinutes > 0) {
-                Text(
-                    text = stringResource(Res.string.common_minutes_short, durationMinutes),
-                    color = DialbirdTextMuted,
-                    style = TabularTextStyle,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                )
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = title,
+                        color = DialbirdWhite,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (durationMinutes != null && durationMinutes > 0) {
+                        Text(
+                            text = stringResource(Res.string.common_minutes_short, durationMinutes),
+                            color = DialbirdTextMuted,
+                            style = TabularTextStyle,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                        )
+                    }
+                    if (watched) {
+                        DialbirdMetadataTag("✓ " + stringResource(Res.string.vod_watched), DialbirdLiveGreen)
+                    } else if (hasResume) {
+                        DialbirdMetadataTag(stringResource(Res.string.vod_resume), DialbirdAccentText)
+                    }
+                }
+                if (hideOverview) {
+                    Text(
+                        text = stringResource(Res.string.vod_episode_spoiler_hidden),
+                        color = DialbirdTextMuted,
+                        fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else if (overview.isNotBlank()) {
+                    Text(
+                        text = overview,
+                        color = DialbirdTextMuted,
+                        fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
-            if (watched) {
-                DialbirdMetadataTag(stringResource(Res.string.vod_watched), DialbirdLiveGreen)
-            } else if (hasResume) {
-                DialbirdMetadataTag(stringResource(Res.string.vod_resume), DialbirdAccentText)
-            }
-        }
-        if (overview.isNotBlank()) {
-            Text(
-                text = overview,
-                color = DialbirdTextMuted,
-                fontSize = 12.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
         if (progressFraction > 0.01f && !watched) {
             val barTrack = DialbirdCardDivider

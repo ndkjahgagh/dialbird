@@ -5,9 +5,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.AlertDialog
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.draw.clip
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdShapeCard
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.selection.selectableGroup
@@ -82,6 +90,9 @@ internal fun JellyfinDetailDialog(
     downloads: List<VodDownloadEntity> = emptyList(),
     canDownloadItem: (JellyfinItem) -> Boolean = { true },
     isInWatchlist: Boolean = false,
+    hideUnstartedEpisodeSpoilers: Boolean = false,
+    canToggleWatched: Boolean = false,
+    onToggleWatched: (suspend (JellyfinItem, Boolean) -> Boolean)? = null,
     onToggleWatchlist: () -> Unit = {},
     onSelectSeason: (String) -> Unit,
     onPlayItem: (JellyfinItem, JellyfinItem?, List<JellyfinItem>, Boolean) -> Unit,
@@ -92,6 +103,10 @@ internal fun JellyfinDetailDialog(
     val isSeries = item.type.equals("Series", ignoreCase = true)
     val distinctSeasons = remember(seasons) { seasons.distinctBy { it.id } }
     val distinctEpisodes = remember(episodes) { episodes.distinctBy { it.id } }
+    var confirmMarkWatched by remember(item.id) { mutableStateOf<Pair<JellyfinItem, Boolean>?>(null) }
+    var markWatchedBusy by remember(item.id) { mutableStateOf(false) }
+    var markWatchedFailed by remember(item.id) { mutableStateOf(false) }
+    val actionScope = rememberCoroutineScope()
     val primaryActionFocus = remember { FocusRequester() }
     val seasonRowState = rememberLazyListState()
     val effectiveSeasonId = remember(distinctSeasons, selectedSeasonId) {
@@ -206,6 +221,10 @@ internal fun JellyfinDetailDialog(
                     item.communityRating?.let { add(String.format(Locale.US, "★ %.1f", it) to DialbirdAccentText) }
                     durationLabel?.let { add(it to DialbirdLiveGreen) }
                 }
+                val hideHeaderOverview = hideUnstartedEpisodeSpoilers &&
+                    item.type.equals("Episode", ignoreCase = true) &&
+                    !item.played &&
+                    item.resumePositionMs <= 0L
                 VodDetailHeroHeader(
                     title = item.name,
                     posterUrl = heroPosterUrl,
@@ -217,13 +236,59 @@ internal fun JellyfinDetailDialog(
                     isJellyfinArtwork = true,
                     tags = tags,
                     genreText = item.genres.joinToString(" · "),
-                    overview = item.overview,
+                    overview = if (hideHeaderOverview) stringResource(Res.string.vod_episode_spoiler_hidden) else item.overview,
                     isSeries = isSeries,
                     tmdbMeta = tmdbMeta,
                     isInWatchlist = isInWatchlist,
                     onToggleWatchlist = onToggleWatchlist,
                     onFilterPerson = onFilterPerson,
                 )
+            }
+            if (canToggleWatched && onToggleWatched != null) {
+                item(key = "jf_mark_watched") {
+                    val targetWatched = !item.played
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            DialbirdActionPill(
+                                label = stringResource(
+                                    if (targetWatched) Res.string.vod_mark_watched else Res.string.vod_mark_unwatched,
+                                ),
+                                selected = item.played,
+                                accentTint = DialbirdLiveGreen,
+                                enabled = !markWatchedBusy,
+                                onClick = {
+                                    markWatchedFailed = false
+                                    if (isSeries) {
+                                        confirmMarkWatched = item to targetWatched
+                                    } else {
+                                        markWatchedBusy = true
+                                        actionScope.launch {
+                                            val ok = onToggleWatched(item, targetWatched)
+                                            markWatchedBusy = false
+                                            markWatchedFailed = !ok
+                                        }
+                                    }
+                                },
+                            )
+                            if (isSeries && (item.unwatchedItemCount ?: 0) > 0) {
+                                DialbirdMetadataTag(
+                                    text = stringResource(Res.string.plex_unwatched_count, item.unwatchedItemCount ?: 0),
+                                    tint = DialbirdGold,
+                                )
+                            }
+                        }
+                        if (markWatchedFailed) {
+                            Text(
+                                text = stringResource(Res.string.vod_mark_watched_failed),
+                                color = DialbirdRose,
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+                }
             }
             if (isSeries) {
                 if (distinctSeasons.isNotEmpty()) {
@@ -233,8 +298,13 @@ internal fun JellyfinDetailDialog(
                                 val isPrimarySeason = season.id == effectiveSeasonId
                                 val isFirstSeason = idx == 0
                                 val isLastSeason = idx == distinctSeasons.lastIndex
+                                val seasonLabel = if ((season.unwatchedItemCount ?: 0) > 0) {
+                                    "${season.name} (${season.unwatchedItemCount})"
+                                } else {
+                                    season.name
+                                }
                                 DialbirdActionPill(
-                                    label = season.name,
+                                    label = seasonLabel,
                                     selected = isPrimarySeason,
                                     selectable = true,
                                     accentTint = DialbirdGold,
@@ -265,6 +335,17 @@ internal fun JellyfinDetailDialog(
                         val epFrac = if (ep.durationMs > 0L && hasResume) {
                             (ep.resumePositionMs.toFloat() / ep.durationMs.toFloat()).coerceIn(0f, 1f)
                         } else 0f
+                        val hideEpSpoiler = hideUnstartedEpisodeSpoilers && !ep.played && ep.resumePositionMs <= 0L
+                        val epStillUrl = remember(serverUrl, ep.id, ep.episodeStillImageTag, hideEpSpoiler) {
+                            if (hideEpSpoiler || imageLoader == null || ep.episodeStillImageTag.isBlank()) ""
+                            else JellyfinClient.buildItemImageUrl(
+                                serverUrl = serverUrl,
+                                itemId = ep.id,
+                                imageType = "Primary",
+                                tag = ep.episodeStillImageTag,
+                                maxWidth = 256,
+                            )
+                        }
                         VodEpisodeCard(
                             title = "$epCode${ep.name}",
                             durationMinutes = if (ep.durationMs > 0L) (ep.durationMs / 60_000L).toInt().coerceAtLeast(1) else null,
@@ -275,6 +356,25 @@ internal fun JellyfinDetailDialog(
                             existingDownload = downloadsByItem[ep.id],
                             canDownload = canDownloadItem(ep),
                             primaryPlayFocusRequester = if (distinctSeasons.isEmpty() && idx == 0) primaryActionFocus else null,
+                            thumbnailContent = {
+                                VodPosterArtwork(
+                                    title = ep.name,
+                                    posterUrl = epStillUrl,
+                                    imageLoader = imageLoader,
+                                    retryGeneration = retryGeneration,
+                                    decodeWidthPx = 256,
+                                    decodeHeightPx = 144,
+                                    cacheKey = if (ep.episodeStillImageTag.isNotBlank() && !hideEpSpoiler) {
+                                        "jf4:$cacheAccountKey:${ep.id}:Primary:${ep.episodeStillImageTag}:256"
+                                    } else null,
+                                    isJellyfinArtwork = true,
+                                    modifier = Modifier
+                                        .width(96.dp)
+                                        .aspectRatio(16f / 9f)
+                                        .clip(DialbirdShapeCard),
+                                )
+                            },
+                            hideOverview = hideEpSpoiler,
                             onPlay = { startOver -> onPlayItem(ep, nextEp, distinctEpisodes, startOver) },
                             onDownload = { onDownloadItem(ep) },
                         )
@@ -282,6 +382,44 @@ internal fun JellyfinDetailDialog(
                 }
             }
         }
+    }
+
+    confirmMarkWatched?.let { (target, watched) ->
+        AlertDialog(
+            onDismissRequest = { if (!markWatchedBusy) confirmMarkWatched = null },
+            title = {
+                Text(
+                    stringResource(
+                        if (watched) Res.string.vod_mark_all_watched_title else Res.string.vod_mark_all_unwatched_title,
+                    ),
+                )
+            },
+            text = { Text(stringResource(Res.string.vod_mark_all_confirm_body, target.name)) },
+            confirmButton = {
+                DialbirdActionPill(
+                    label = stringResource(if (watched) Res.string.vod_mark_watched else Res.string.vod_mark_unwatched),
+                    selected = true,
+                    accentTint = DialbirdLiveGreen,
+                    enabled = !markWatchedBusy,
+                    onClick = {
+                        confirmMarkWatched = null
+                        markWatchedBusy = true
+                        actionScope.launch {
+                            val ok = onToggleWatched?.invoke(target, watched) == true
+                            markWatchedBusy = false
+                            markWatchedFailed = !ok
+                        }
+                    },
+                )
+            },
+            dismissButton = {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_cancel),
+                    enabled = !markWatchedBusy,
+                    onClick = { confirmMarkWatched = null },
+                )
+            },
+        )
     }
 }
 
@@ -297,6 +435,9 @@ internal fun IptvVodDetailDialog(
     downloads: List<VodDownloadEntity> = emptyList(),
     canDownload: Boolean = true,
     isInWatchlist: Boolean = false,
+    hideUnstartedEpisodeSpoilers: Boolean = false,
+    canToggleWatched: Boolean = false,
+    onToggleWatched: (suspend (JellyfinItem, Boolean) -> Boolean)? = null,
     onToggleWatchlist: () -> Unit = {},
     onPlayMovie: (startOver: Boolean) -> Unit,
     onPlayEpisode: (VodEpisodeItem, VodEpisodeItem?, List<VodEpisodeItem>, Boolean) -> Unit,

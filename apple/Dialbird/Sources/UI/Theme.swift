@@ -574,6 +574,8 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
     let urlString: String
     var contentMode: ContentMode = .fill
     var attachMediaServerAuth: Bool = true
+    /// F1/F2: Match decoded pixel budget to card shape so wide cards and banners stay sharp on Apple TV.
+    var maxPixelSize: Int = 640
     @ViewBuilder let placeholder: () -> Placeholder
 
     @State private var loadedImage: UIImage?
@@ -581,7 +583,7 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
 
     var body: some View {
         let epochSnapshot = attachMediaServerAuth ? ApplePlexArtworkAuthStore.shared.currentEpoch : 0
-        let taskKey = "\(attachMediaServerAuth)-\(epochSnapshot)-\(urlString)"
+        let taskKey = "\(attachMediaServerAuth)-\(epochSnapshot)-\(maxPixelSize)-\(urlString)"
         Group {
             if let loadedImage {
                 let img = Image(uiImage: loadedImage).resizable()
@@ -614,18 +616,20 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
             return
         }
 
+        let pixelCap = max(320, maxPixelSize)
+        let cacheKey = "\(trimmed)#\(pixelCap)"
         if attachMediaServerAuth {
             if expectedEpoch != ApplePlexArtworkAuthStore.shared.currentEpoch {
                 loadedImage = nil
                 attemptedKey = ""
                 return
             }
-            if let cached = ApplePlexArtworkAuthStore.shared.cachedImage(forUrl: trimmed, epoch: expectedEpoch) {
+            if let cached = ApplePlexArtworkAuthStore.shared.cachedImage(forUrl: cacheKey, epoch: expectedEpoch) {
                 loadedImage = cached
                 attemptedKey = taskKey
                 return
             }
-        } else if let cached = ApplePlexArtworkAuthStore.shared.cachedPublicImage(forUrl: trimmed) {
+        } else if let cached = ApplePlexArtworkAuthStore.shared.cachedPublicImage(forUrl: cacheKey) {
             loadedImage = cached
             attemptedKey = taskKey
             return
@@ -665,7 +669,7 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
                     kCGImageSourceShouldCacheImmediately: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 640
+                    kCGImageSourceThumbnailMaxPixelSize: pixelCap
                 ]
                 if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
                     return UIImage(cgImage: cg)
@@ -682,9 +686,9 @@ struct DialbirdAsyncImage<Placeholder: View>: View {
                 loadedImage = nil
                 return
             }
-            ApplePlexArtworkAuthStore.shared.storeCachedImage(uiImg, forUrl: trimmed, epoch: expectedEpoch)
+            ApplePlexArtworkAuthStore.shared.storeCachedImage(uiImg, forUrl: cacheKey, epoch: expectedEpoch)
         } else {
-            ApplePlexArtworkAuthStore.shared.storeCachedPublicImage(uiImg, forUrl: trimmed)
+            ApplePlexArtworkAuthStore.shared.storeCachedPublicImage(uiImg, forUrl: cacheKey)
         }
         loadedImage = uiImg
     }

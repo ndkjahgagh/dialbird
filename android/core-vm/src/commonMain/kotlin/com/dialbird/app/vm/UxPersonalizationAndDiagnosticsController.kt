@@ -192,6 +192,8 @@ class UxPersonalizationAndDiagnosticsController(
 
     fun setIntroDbEnabled(enabled: Boolean) = uxPrefs.setIntroDbEnabled(enabled)
 
+    fun setHideUnstartedEpisodeSpoilers(enabled: Boolean) = uxPrefs.setHideUnstartedEpisodeSpoilers(enabled)
+
     fun reloadUxAndProfilePrefs(profileId: String) {
         uxPrefs.reloadUxAndProfilePrefs(profileId)
         // This is also the post-sync and backup restore path. Profile projection

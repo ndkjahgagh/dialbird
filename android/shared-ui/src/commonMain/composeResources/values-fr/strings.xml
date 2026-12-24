@@ -2387,4 +2387,20 @@
     <string name="err_database_unavailable">Base de données indisponible. Vérifiez le stockage de l’appareil.</string>
     <string name="err_catchup_probe_failed">Impossible de vérifier la disponibilité du replay.</string>
     <string name="err_channel_diagnostics_no_samples">Aucun échantillon de lecture. Lancez d’abord cette chaîne.</string>
+    <string name="plex_download_480p">Économie d'espace 480p</string>
+    <string name="plex_download_estimated_size">%1$s (~%2$s)</string>
+    <string name="plex_download_conversion_warning">Les conversions mises en pause ou interrompues repartent du début et ne conservent pas les sous-titres intégrés.</string>
+    <string name="vod_mark_watched">Marquer comme vu</string>
+    <string name="vod_mark_unwatched">Marquer comme non vu</string>
+    <string name="vod_mark_all_watched_title">Tout marquer comme vu ?</string>
+    <string name="vod_mark_all_unwatched_title">Tout marquer comme non vu ?</string>
+    <string name="vod_mark_all_confirm_body">Ceci met à jour l'état de visionnage de %1$s sur votre serveur.</string>
+    <string name="vod_mark_watched_smart_rule_warning">Une règle de téléchargement intelligent active peut supprimer les épisodes téléchargés une fois marqués comme vus.</string>
+    <string name="vod_mark_watched_failed">Impossible de mettre à jour l'état de visionnage.</string>
+    <string name="plex_downloads_unlock_hint">Choisissez votre profil Plex pour afficher et gérer les téléchargements hors ligne.</string>
+    <string name="plex_unwatched_count">%1$d non vus</string>
+    <string name="settings_hide_episode_spoilers_title">Masquer les spoilers des épisodes non commencés</string>
+    <string name="settings_hide_episode_spoilers_subtitle">Masque les images et résumés des épisodes non commencés dans Accueil, le lanceur et les détails.</string>
+    <string name="vod_episode_spoiler_hidden">Résumé masqué jusqu'au début de la lecture.</string>
+    <string name="vod_next_up_badge">À suivre</string>
 </resources>

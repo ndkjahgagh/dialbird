@@ -222,7 +222,14 @@ data class PlexMediaItem(
     /** Plex reports playback activity as Unix seconds, not playback offsets. */
     val lastViewedAt: Long = 0L,
 ) {
-    val isWatched: Boolean get() = viewCount > 0 && viewOffsetMs <= 0L
+    val isWatched: Boolean
+        get() = if ((type.equals("show", ignoreCase = true) || type.equals("season", ignoreCase = true)) && leafCount > 0) {
+            viewedLeafCount >= leafCount
+        } else {
+            viewCount > 0 && viewOffsetMs <= 0L
+        }
+    val unwatchedCount: Int
+        get() = if (leafCount > 0) (leafCount - viewedLeafCount).coerceAtLeast(0) else 0
     val primaryMedia: PlexMediaVersion? get() = media.firstOrNull { it.selected } ?: media.firstOrNull()
     val primaryPart: PlexMediaPart? get() = primaryMedia?.startPart
 

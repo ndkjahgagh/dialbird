@@ -190,21 +190,7 @@ class PlexTranscodeDownloader(
             part != null &&
             baseUrl.isNotBlank()
         ) {
-            val sidecars = part.streams
-                .filter { it.isSubtitle && it.key.isNotBlank() }
-                .map { st ->
-                    PlexExternalSubtitle(
-                        streamId = st.id,
-                        language = st.language,
-                        languageCode = st.languageCode,
-                        displayTitle = st.displayTitle.ifBlank { st.extendedDisplayTitle }
-                            .ifBlank { st.language.ifBlank { st.codec.uppercase() } },
-                        codec = st.codec,
-                        url = PlexClient.buildSubtitleStreamUrl(baseUrl, st.key, token = "", codec = st.codec),
-                        isDefault = st.default,
-                        isForced = st.forced,
-                    )
-                }
+            val sidecars = part.toOfflineSidecarSubtitles(baseUrl = baseUrl, token = "")
             runCatching { plexJson.encodeToString(sidecars) }.getOrDefault("[]")
         } else {
             VodDownloadManager.sanitizeSubtitleSidecarsJson(subtitleSidecarsJson.ifBlank { "[]" })
@@ -1745,21 +1731,9 @@ class PlexTranscodeDownloader(
 
             val part = item.primaryPart
             if (part != null && cleanBase.isNotBlank()) {
-                val streams = part.streams.filter { it.isSubtitle && it.key.isNotBlank() }
-                if (streams.isNotEmpty()) {
-                    val rebuilt = streams.map { st ->
-                        localByStreamId[st.id] ?: PlexExternalSubtitle(
-                            streamId = st.id,
-                            language = st.language,
-                            languageCode = st.languageCode,
-                            displayTitle = st.displayTitle.ifBlank { st.extendedDisplayTitle }
-                                .ifBlank { st.language.ifBlank { st.codec.uppercase() } },
-                            codec = st.codec,
-                            url = PlexClient.buildSubtitleStreamUrl(cleanBase, st.key, token = "", codec = st.codec),
-                            isDefault = st.default,
-                            isForced = st.forced,
-                        )
-                    }
+                val built = part.toOfflineSidecarSubtitles(baseUrl = cleanBase, token = "")
+                if (built.isNotEmpty()) {
+                    val rebuilt = built.map { sub -> localByStreamId[sub.streamId] ?: sub }
                     return runCatching { plexJson.encodeToString(rebuilt) }.getOrDefault(entry.subtitleSidecarsJson)
                 }
             }

@@ -704,17 +704,19 @@ internal class PlexAuthAndHomeDelegate(
         }
     }
 
+    private enum class HomeSwitchOutcome { SUCCESS, TRANSPORT_FAILURE, REJECTED }
+
     suspend fun switchHomeUser(userUuid: String, pin: String? = null): Boolean =
-        switchHomeUserInternal(userUuid = userUuid, pin = pin, showErrorFeedback = true)
+        switchHomeUserInternal(userUuid = userUuid, pin = pin, showErrorFeedback = true) == HomeSwitchOutcome.SUCCESS
 
     private suspend fun switchHomeUserInternal(
         userUuid: String,
         pin: String? = null,
         showErrorFeedback: Boolean = true,
         profileBindingSwitch: Boolean = false,
-    ): Boolean {
+    ): HomeSwitchOutcome {
         val cleanUuid = userUuid.trim()
-        if (cleanUuid.isEmpty() || !ctx.isPlexModuleEnabled()) return false
+        if (cleanUuid.isEmpty() || !ctx.isPlexModuleEnabled()) return HomeSwitchOutcome.REJECTED
         val gateProfileId = ctx.ui.value.activeProfile.id
         val profileGeneration = ctx.profileSwitchGen.get()
         fun switchAllowed(): Boolean {
@@ -728,7 +730,7 @@ internal class PlexAuthAndHomeDelegate(
             if (showErrorFeedback) {
                 withContext(ctx.mainImmediate) { ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED)) }
             }
-            return false
+            return HomeSwitchOutcome.REJECTED
         }
         val sessionGen = ctx.plexSessionGen.get()
         val plexClient = ctx.getOrCreateClient()
@@ -791,15 +793,16 @@ internal class PlexAuthAndHomeDelegate(
             }
             switchRes.getOrElse { err ->
                 if (err is CancellationException) throw err
-                if (showErrorFeedback) {
+                val isTransport = PlexEndpointRouter.isTransportFailure(err)
+                if (showErrorFeedback || !isTransport) {
                     withContext(ctx.mainImmediate) {
                         val msg = ctx.scrubErrorMessage(err.message, VmStringKey.PLEX_ERR_HOME_SWITCH_FAILED)
                         ctx.ui.update { cur -> cur.copy(plex = cur.plex.copy(isBusy = false, errorMessage = msg)) }
                         ctx.showToast(msg)
                     }
                 }
-                return false
-            } ?: return false
+                return if (isTransport) HomeSwitchOutcome.TRANSPORT_FAILURE else HomeSwitchOutcome.REJECTED
+            } ?: return HomeSwitchOutcome.REJECTED
         } finally {
             withContext(NonCancellable + ctx.mainImmediate) {
                 ctx.ui.update { cur ->
@@ -837,15 +840,15 @@ internal class PlexAuthAndHomeDelegate(
             }
             true
         }
-        if (!published) return false
+        if (!published) return HomeSwitchOutcome.REJECTED
         if (ctx.activeEndpoint == null) {
             router.raceEndpoints(forceRefresh = false)
         }
-        if (!stillCurrent()) return false
+        if (!stillCurrent()) return HomeSwitchOutcome.REJECTED
         if (ctx.activeEndpoint != null) {
             onLoadHomeHubs(true)
         }
-        return true
+        return HomeSwitchOutcome.SUCCESS
     }
 
     /**
@@ -1118,15 +1121,17 @@ internal class PlexAuthAndHomeDelegate(
             ?.value
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
-        val switchedOnline = switchHomeUserInternal(
+        val switchOutcome = switchHomeUserInternal(
             userUuid = targetHomeUuid,
             pin = null,
             showErrorFeedback = cachedOfflineToken == null,
             profileBindingSwitch = true,
         )
-        if (!switchedOnline) {
+        if (switchOutcome != HomeSwitchOutcome.SUCCESS) {
             if (isProfileSwitchSuperseded() || ctx.plexSessionGen.get() != expectedSessionGen) return
-            if (cachedOfflineToken != null) {
+            // P12-01: Only fall back to the cached Home token on offline/transport failures,
+            // never when Plex explicitly rejects the switch online.
+            if (cachedOfflineToken != null && switchOutcome == HomeSwitchOutcome.TRANSPORT_FAILURE) {
                 val cachedUpdated = withContext(NonCancellable + ctx.ioDispatcher) {
                     ctx.configMutex.withLock {
                         if (isProfileSwitchSuperseded() || ctx.plexSessionGen.get() != expectedSessionGen) {

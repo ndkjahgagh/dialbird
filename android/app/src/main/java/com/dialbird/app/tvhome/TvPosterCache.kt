@@ -40,8 +40,9 @@ internal object TvPosterCache {
     private const val POSTER_FAILURE_TTL_MS = 6L * 60L * 60L * 1000L
     private const val MAX_POSTER_DOWNLOAD_BYTES = 2L * 1024L * 1024L
     private const val MAX_ENCODED_POSTER_BYTES = 512L * 1024L
-    private const val MAX_POSTER_WIDTH = 256
-    private const val MAX_POSTER_HEIGHT = 256
+    // F7: Keep Android TV Home cards sharp (16:9 wide backgrounds/stills) instead of 256 px thumbnails.
+    private const val MAX_POSTER_WIDTH = 640
+    private const val MAX_POSTER_HEIGHT = 360
     private const val MAX_CACHED_POSTERS = 160
     private const val MAX_POSTER_CACHE_TOTAL_BYTES = 8L * 1024L * 1024L
 

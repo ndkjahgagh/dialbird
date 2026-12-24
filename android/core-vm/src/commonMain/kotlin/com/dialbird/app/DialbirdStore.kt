@@ -486,6 +486,7 @@ class DialbirdStore(
                 vodWatchlist = initialWatchlist,
                 followedProgrammes = initialFollowed,
                 introDbEnabled = prefs.getBoolean("introdb_enabled", false),
+                hideUnstartedEpisodeSpoilers = prefs.getBoolean("hide_unstarted_episode_spoilers", false),
                 jellyfinSkipMode = prefs.getString("jellyfin_skip_mode", null)?.let { raw ->
                     JellyfinSkipSegmentMode.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) }
                 } ?: JellyfinSkipSegmentMode.PROMPT,
@@ -2115,6 +2116,14 @@ class DialbirdStore(
         plexController.search(query)
     }
 
+    @Throws(Exception::class)
+    suspend fun setJellyfinItemWatched(item: JellyfinItem, watched: Boolean): Boolean =
+        jellyfin.setItemWatched(item, watched)
+
+    @Throws(Exception::class)
+    suspend fun setPlexItemWatched(item: PlexMediaItem, watched: Boolean): Boolean =
+        plexController.setItemWatched(item, watched)
+
     fun enqueuePlexDownload(
         item: PlexMediaItem,
         mode: PlexDownloadMode = PlexDownloadMode.ORIGINAL,
@@ -2352,6 +2361,7 @@ class DialbirdStore(
     fun setSimpleTvMode(enabled: Boolean) = uxPersonalization.setSimpleTvMode(enabled)
     fun setRewindOnResumeSec(seconds: Int) = uxPersonalization.setRewindOnResumeSec(seconds)
     fun setWatchedThresholdPercent(percent: Int) = uxPersonalization.setWatchedThresholdPercent(percent)
+    fun setHideUnstartedEpisodeSpoilers(enabled: Boolean) = uxPersonalization.setHideUnstartedEpisodeSpoilers(enabled)
     fun setDohSettings(enabled: Boolean, provider: DohProvider) = uxPersonalization.setDohSettings(enabled, provider)
     fun setDohSettings(enabled: Boolean, providerId: String) = uxPersonalization.setDohSettings(enabled, providerId)
     fun setIntroDbEnabled(enabled: Boolean) = uxPersonalization.setIntroDbEnabled(enabled)

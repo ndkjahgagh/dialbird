@@ -414,6 +414,69 @@ class JellyfinController(
     }
 
     /**
+     * B5: Mark a Jellyfin movie, episode, season, or series as watched or unwatched,
+     * clear any local resume position, and update visible lists in place.
+     */
+    suspend fun setItemWatched(item: JellyfinItem, watched: Boolean): Boolean {
+        val st = ui.value
+        if (!st.enabledModules.jellyfin || st.isMutationRestricted) return false
+        val id = item.id.trim()
+        if (id.isEmpty()) return false
+        val cfg = kotlinx.coroutines.withContext(ioDispatcher) {
+            runCatching { secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
+        }
+        if (!cfg.isConfigured) return false
+        val client = ctx.getOrCreateJellyfinClient()
+        val ok = try {
+            kotlinx.coroutines.withContext(ioDispatcher) {
+                if (watched) {
+                    client.markPlayedAsync(cfg, id)
+                } else {
+                    client.markUnplayedAsync(cfg, id)
+                }
+                dbProvider?.invoke()?.playbackProgressDao()?.deleteByKey("jellyfin:$id", ui.value.activeProfile.id)
+            }
+            true
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            false
+        }
+        if (!ok) return false
+
+        val isContainer = item.type.equals("Series", ignoreCase = true) || item.type.equals("Season", ignoreCase = true)
+        fun updateItem(it: JellyfinItem): JellyfinItem {
+            val isDirect = it.id == id
+            val isChild = isContainer && (it.seriesId == id || it.seasonId == id)
+            if (!isDirect && !isChild) return it
+            return it.copy(
+                played = watched,
+                playbackPositionTicks = 0L,
+                unwatchedItemCount = if (it.unwatchedItemCount != null) {
+                    if (watched) 0 else (it.childCount ?: it.unwatchedItemCount)
+                } else null,
+            )
+        }
+        kotlinx.coroutines.withContext(mainImmediate) {
+            ui.update { cur ->
+                val jf = cur.jellyfin
+                cur.copy(
+                    jellyfin = jf.copy(
+                        resumeItems = if (watched) jf.resumeItems.filterNot { it.id == id || (isContainer && (it.seriesId == id || it.seasonId == id)) } else jf.resumeItems.map(::updateItem),
+                        nextUpItems = if (watched) jf.nextUpItems.filterNot { it.id == id || (isContainer && (it.seriesId == id || it.seasonId == id)) } else jf.nextUpItems.map(::updateItem),
+                        latestItems = jf.latestItems.map(::updateItem),
+                        browseItems = jf.browseItems.map(::updateItem),
+                        selectedDetailItem = jf.selectedDetailItem?.let(::updateItem),
+                        detailSeasons = jf.detailSeasons.map(::updateItem),
+                        detailEpisodes = jf.detailEpisodes.map(::updateItem),
+                    ),
+                )
+            }
+        }
+        return true
+    }
+
+    /**
      * The Jellyfin part of MainViewModel.onCleared, flushing any final stopped report on a
      * non-cancelled shutdown scope so cancelling `viewModelScope` never drops remote stops.
      */

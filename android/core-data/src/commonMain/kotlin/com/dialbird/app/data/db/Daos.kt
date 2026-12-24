@@ -1802,6 +1802,20 @@ interface PlexOfflineProgressOutboxDao {
         syncedAtEpochMs: Long,
     )
 
+    /** B5: Retire all waiting outbox rows (both progress and watched marks) superseded by an explicit watched/unwatched toggle. */
+    @Query(
+        "UPDATE plex_offline_progress_outbox SET syncedAtEpochMs = :syncedAtEpochMs, lastError = '' " +
+            "WHERE plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
+            "AND updatedAtEpochMs <= :upToEpochMs AND syncedAtEpochMs IS NULL"
+    )
+    suspend fun retireAllForItem(
+        plexUserUuid: String,
+        serverMachineId: String,
+        ratingKey: String,
+        upToEpochMs: Long,
+        syncedAtEpochMs: Long,
+    )
+
     @Transaction
     suspend fun upsertIfNewer(entity: PlexOfflineProgressOutboxEntity): Boolean {
         val existing = getByKey(

@@ -1478,7 +1478,7 @@ internal class SinglePlaybackMediaPipelines(
                             hasNextEpisode = resolvedNextEpisode != null,
                             nextEpisodeTitle = resolvedNextEpisode?.title.orEmpty(),
                             adjacentEpisodes = adjacentEps,
-                            activeEpisodeId = if (initialQueue.isNotEmpty()) resolvedItem.ratingKey else "",
+                            activeEpisodeId = if (allowedQueue.isNotEmpty()) resolvedItem.ratingKey else "",
                             isBuffering = true,
                             errorCode = PlaybackErrorCode.NONE,
                             isPaused = paused,

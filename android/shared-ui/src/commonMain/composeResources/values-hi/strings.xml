@@ -2351,4 +2351,20 @@
     <string name="err_database_unavailable">डेटाबेस उपलब्ध नहीं है। डिवाइस का स्टोरेज जाँचें।</string>
     <string name="err_catchup_probe_failed">कैच-अप की उपलब्धता जाँची नहीं जा सकी।</string>
     <string name="err_channel_diagnostics_no_samples">प्लेबैक के नमूने नहीं मिले। पहले इस चैनल को चलाएँ।</string>
+    <string name="plex_download_480p">स्पेस-सेवर 480p</string>
+    <string name="plex_download_estimated_size">%1$s (~%2$s)</string>
+    <string name="plex_download_conversion_warning">रोके गए या बाधित कन्वर्ज़न शुरू से दोबारा चलते हैं और एम्बेडेड उपशीर्षक नहीं रखते।</string>
+    <string name="vod_mark_watched">देखा हुआ चिह्नित करें</string>
+    <string name="vod_mark_unwatched">अनदेखा चिह्नित करें</string>
+    <string name="vod_mark_all_watched_title">सभी को देखा हुआ चिह्नित करें?</string>
+    <string name="vod_mark_all_unwatched_title">सभी को अनदेखा चिह्नित करें?</string>
+    <string name="vod_mark_all_confirm_body">यह आपके सर्वर पर %1$s की देखी गई स्थिति को अपडेट करेगा।</string>
+    <string name="vod_mark_watched_smart_rule_warning">सक्रिय स्मार्ट डाउनलोड नियम देखे गए के रूप में चिह्नित करने के बाद डाउनलोड किए गए एपिसोड हटा सकता है।</string>
+    <string name="vod_mark_watched_failed">देखी गई स्थिति अपडेट नहीं की जा सकी।</string>
+    <string name="plex_downloads_unlock_hint">ऑफ़लाइन डाउनलोड देखने और प्रबंधित करने के लिए अपनी Plex प्रोफ़ाइल चुनें।</string>
+    <string name="plex_unwatched_count">%1$d अनदेखे</string>
+    <string name="settings_hide_episode_spoilers_title">शुरू न हुए एपिसोड के स्पॉइलर छिपाएँ</string>
+    <string name="settings_hide_episode_spoilers_subtitle">होम, लॉन्चर पंक्तियों और विवरण में शुरू न किए गए एपिसोड की तस्वीरें और सारांश छिपाएँ।</string>
+    <string name="vod_episode_spoiler_hidden">जब तक आप देखना शुरू नहीं करते, सारांश छिपा रहेगा।</string>
+    <string name="vod_next_up_badge">अगला</string>
 </resources>

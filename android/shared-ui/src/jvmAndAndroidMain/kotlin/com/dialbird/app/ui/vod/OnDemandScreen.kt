@@ -577,6 +577,13 @@ fun OnDemandScreen(
                 retryGeneration = artworkRetryGen,
                 entryFocusRequester = if (headerTakesEntry) bodyEntryRequester else (contentEntryFocusRequester ?: bodyEntryRequester),
                 upFocusRequester = if (headerTakesEntry) primarySourceFocus else refreshFocusRequester,
+                onChoosePlexProfile = if (showPlex) {
+                    {
+                        userSelectedDownloads = false
+                        watchlistTabSelected = false
+                        viewModel.selectOnDemandSource("plex")
+                    }
+                } else null,
                 onPause = viewModel::pauseVodDownload,
                 onResume = viewModel::resumeVodDownload,
                 onPlayOffline = viewModel::playOfflineDownload,
@@ -665,6 +672,9 @@ fun OnDemandScreen(
             onDownload = { targetItem, dlMode ->
                 viewModel.enqueuePlexDownload(targetItem, dlMode)
             },
+            onToggleWatched = { targetItem, watched ->
+                viewModel.setPlexItemWatched(targetItem, watched)
+            },
             onToggleSmartRule = { rule, enable ->
                 vodActionScope.launch {
                     if (enable && rule != null) {
@@ -738,6 +748,9 @@ fun OnDemandScreen(
                 )
             },
             isInWatchlist = jfInWatchlist,
+            hideUnstartedEpisodeSpoilers = state.hideUnstartedEpisodeSpoilers,
+            canToggleWatched = !state.isMutationRestricted,
+            onToggleWatched = { targetItem, watched -> viewModel.setJellyfinItemWatched(targetItem, watched) },
             onToggleWatchlist = { viewModel.toggleJellyfinWatchlist(detailItem, jfWatchlistPoster) },
             onSelectSeason = viewModel::selectJellyfinSeason,
             onPlayItem = { targetItem, nextEp, queue, startOver ->

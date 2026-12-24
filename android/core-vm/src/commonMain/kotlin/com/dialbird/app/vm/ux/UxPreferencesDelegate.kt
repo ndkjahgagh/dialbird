@@ -279,6 +279,15 @@ internal class UxPreferencesDelegate(
         }
     }
 
+    fun setHideUnstartedEpisodeSpoilers(enabled: Boolean) {
+        if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) {
+            ctx.showToast(ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+            return
+        }
+        ctx.prefs.edit { putBoolean("hide_unstarted_episode_spoilers", enabled) }
+        ctx.ui.update { cur -> cur.copy(hideUnstartedEpisodeSpoilers = enabled) }
+    }
+
     fun reloadUxAndProfilePrefs(profileId: String) {
         val cleanPid = profileId.trim().ifEmpty { UserProfileEntity.DEFAULT_ID }
         val ux = UxPreferencesStore.readUxSettings(ctx.prefs)

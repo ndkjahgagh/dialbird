@@ -122,10 +122,21 @@ fun PlexPosterCard(
     retryGeneration: Int = 0,
     seriesFirst: Boolean = false,
     landscape: Boolean = false,
+    isContinueWatching: Boolean = false,
+    hideUnstartedEpisodeSpoilers: Boolean = false,
     onClick: () -> Unit,
 ) {
     val wide = landscape
-    val path = item.shelfArtworkPath(wide)
+    val hideEpStill = hideUnstartedEpisodeSpoilers &&
+        item.type.equals("episode", ignoreCase = true) &&
+        !item.isWatched &&
+        item.viewOffsetMs <= 0L
+    val path = if (hideEpStill) {
+        if (wide) item.grandparentArt.ifBlank { item.grandparentThumb }.ifBlank { item.parentThumb }
+        else item.parentThumb.ifBlank { item.grandparentThumb }
+    } else {
+        item.shelfArtworkPath(wide)
+    }
     val artworkKey = remember(
         plex.artworkScope,
         plex.artworkProfileId,
@@ -138,16 +149,16 @@ fun PlexPosterCard(
     ) {
         PlexOwnership.artwork(plex, item, path, if (wide) "landscape:640x360:448x252" else "poster:400x600:280x420")
     }
-    val posterUrl = remember(plex.activeBaseUrl, path, wide) {
+    val posterUrl = remember(plex.activeBaseUrl, path, wide, hideEpStill) {
         when {
-            !wide -> plexItemArtworkUrl(plex, item)
+            !wide && !hideEpStill -> plexItemArtworkUrl(plex, item)
             plex.activeBaseUrl.isBlank() || path.isBlank() -> ""
             else -> PlexClient.buildImageUrl(
                 baseUrl = plex.activeBaseUrl,
                 thumbOrArtPath = path,
                 token = "",
-                maxWidth = 640,
-                maxHeight = 360,
+                maxWidth = if (wide) 640 else 400,
+                maxHeight = if (wide) 360 else 600,
             )
         }
     }
@@ -164,7 +175,15 @@ fun PlexPosterCard(
             else -> item.year?.toString().orEmpty()
         }
     }
-    val progress = remember(item.viewOffsetMs, item.durationMs, item.viewCount) {
+    val isContainer = item.type.equals("show", ignoreCase = true) || item.type.equals("season", ignoreCase = true)
+    val unwatchedBadge = if (isContainer && item.unwatchedCount > 0) {
+        stringResource(Res.string.plex_unwatched_count, item.unwatchedCount)
+    } else null
+    val showNextUp = isContinueWatching &&
+        item.type.equals("episode", ignoreCase = true) &&
+        !item.isWatched &&
+        item.viewOffsetMs <= 0L
+    val progress = remember(item.viewOffsetMs, item.durationMs, item.viewCount, item.leafCount, item.viewedLeafCount, item.type) {
         when {
             item.durationMs > 0L && item.viewOffsetMs > 0L ->
                 (item.viewOffsetMs.toFloat() / item.durationMs.toFloat()).coerceIn(0f, 1f)
@@ -182,11 +201,14 @@ fun PlexPosterCard(
         rating = ratingText,
         posterUrl = posterUrl,
         imageLoader = imageLoader,
-        progressFraction = progress,
+        progressFraction = if (item.isWatched) 0f else progress,
         retryGeneration = retryGeneration,
         cacheKey = artworkKey,
         landscape = wide,
         remainingMs = remainingPlaybackMs(item.durationMs, item.viewOffsetMs),
+        showWatchedTick = item.isWatched,
+        showNextUpBadge = showNextUp,
+        badgeText = unwatchedBadge,
         decodeWidthPx = if (wide) 448 else 280,
         decodeHeightPx = if (wide) 252 else 420,
         isJellyfinArtwork = false,

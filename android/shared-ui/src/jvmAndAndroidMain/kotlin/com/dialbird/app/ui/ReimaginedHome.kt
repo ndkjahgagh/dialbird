@@ -324,18 +324,40 @@ private fun HomeTile.resolveArtworkUrlAndCache(
     h: Int,
 ): Pair<String, String?> = when {
     plex != null -> {
-        val path = plex.art.ifBlank { plex.grandparentArt }.ifBlank { plex.thumb }
+        val hideEpStill = state.hideUnstartedEpisodeSpoilers &&
+            plex.type.equals("episode", ignoreCase = true) &&
+            !plex.isWatched &&
+            plex.viewOffsetMs <= 0L
+        val path = if (hideEpStill) {
+            plex.grandparentArt.ifBlank { plex.grandparentThumb }.ifBlank { plex.parentThumb }
+        } else {
+            plex.art.ifBlank { plex.grandparentArt }.ifBlank { plex.thumb }
+        }
         PlexClient.buildImageUrl(state.plex.activeBaseUrl, path, "", w, h) to
             PlexOwnership.artwork(state.plex, plex, path, "home:${w}x$h")
     }
     jellyfin != null && jfLoader != null -> {
         val server = state.jellyfin.serverUrl
-        val art = if (jellyfin.backdropImageTag.isNotBlank()) {
-            JellyfinClient.buildItemImageUrl(
-                serverUrl = server, itemId = jellyfin.id, imageType = "Backdrop",
+        val isEp = jellyfin.type.equals("Episode", ignoreCase = true)
+        val hideEpStill = state.hideUnstartedEpisodeSpoilers &&
+            isEp &&
+            !jellyfin.played &&
+            jellyfin.resumePositionMs <= 0L
+        val art = when {
+            !hideEpStill && isEp && jellyfin.episodeStillImageTag.isNotBlank() -> JellyfinClient.buildItemImageUrl(
+                serverUrl = server, itemId = jellyfin.id, imageType = "Primary",
+                tag = jellyfin.episodeStillImageTag, maxWidth = w,
+            )
+            jellyfin.backdropImageTag.isNotBlank() -> JellyfinClient.buildItemImageUrl(
+                serverUrl = server, itemId = jellyfin.backdropImageItemId.ifBlank { jellyfin.id }, imageType = "Backdrop",
                 tag = jellyfin.backdropImageTag, maxWidth = w,
             )
-        } else jellyfinWatchlistPosterUrl(server, jellyfin)
+            hideEpStill && jellyfin.seriesId.isNotBlank() -> JellyfinClient.buildItemImageUrl(
+                serverUrl = server, itemId = jellyfin.seriesId, imageType = "Primary",
+                tag = "", maxWidth = w, allowTagless = true,
+            )
+            else -> jellyfinWatchlistPosterUrl(server, jellyfin)
+        }
         art to "jf4:home:${server.hashCode()}:${state.jellyfin.username.hashCode()}:${state.jellyfin.sessionRevision}:${art.hashCode()}:$w"
     }
     else -> program?.iconUrl?.takeIf {
@@ -419,7 +441,15 @@ private fun HomeFeature(
         val timeRange = LocaleFormatters.bidiWrap("$start – $end", rtl)
         listOf(timeRange, program.subtitle.ifBlank { program.category }).filter(String::isNotBlank).joinToString(" · ")
     } else tile.subtitle
-    val synopsis = (program?.description ?: tile.plex?.summary ?: tile.jellyfin?.overview).orEmpty()
+    val hideSpoilerSynopsis = state.hideUnstartedEpisodeSpoilers && (
+        (tile.plex?.let { it.type.equals("episode", true) && !it.isWatched && it.viewOffsetMs <= 0L } == true) ||
+            (tile.jellyfin?.let { it.type.equals("Episode", true) && !it.played && it.resumePositionMs <= 0L } == true)
+        )
+    val synopsis = if (hideSpoilerSynopsis) {
+        ""
+    } else {
+        (program?.description ?: tile.plex?.summary ?: tile.jellyfin?.overview).orEmpty()
+    }
     val nav = LocalTopNavigation.current
     val primary = stringResource(when {
         live -> Res.string.guide_watch_live

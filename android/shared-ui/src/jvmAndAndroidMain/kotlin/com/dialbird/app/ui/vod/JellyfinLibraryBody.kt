@@ -388,6 +388,7 @@ internal fun JellyfinLibraryBody(
                             retryGeneration = retryGeneration,
                             isTvDevice = state.isTvDevice,
                             isPhoneCompact = isPhoneCompact,
+                            hideUnstartedEpisodeSpoilers = state.hideUnstartedEpisodeSpoilers,
                             focusRestore = focusRestore,
                             shelfKeyPrefix = "jf_resume",
                             rowEntryFocusRequester = if (firstShelfKey == "jf_resume") bodyContentEntryRequester else null,
@@ -414,6 +415,7 @@ internal fun JellyfinLibraryBody(
                             retryGeneration = retryGeneration,
                             isTvDevice = state.isTvDevice,
                             isPhoneCompact = isPhoneCompact,
+                            hideUnstartedEpisodeSpoilers = state.hideUnstartedEpisodeSpoilers,
                             focusRestore = focusRestore,
                             shelfKeyPrefix = "jf_nextup",
                             rowEntryFocusRequester = if (firstShelfKey == "jf_nextup") bodyContentEntryRequester else null,
@@ -440,6 +442,7 @@ internal fun JellyfinLibraryBody(
                             retryGeneration = retryGeneration,
                             isTvDevice = state.isTvDevice,
                             isPhoneCompact = isPhoneCompact,
+                            hideUnstartedEpisodeSpoilers = state.hideUnstartedEpisodeSpoilers,
                             focusRestore = focusRestore,
                             shelfKeyPrefix = "jf_latest",
                             rowEntryFocusRequester = if (firstShelfKey == "jf_latest") bodyContentEntryRequester else null,
@@ -607,6 +610,7 @@ private fun JellyfinShelfRow(
     retryGeneration: Int,
     isTvDevice: Boolean,
     isPhoneCompact: Boolean,
+    hideUnstartedEpisodeSpoilers: Boolean = false,
     focusRestore: TvFocusRestoreScope,
     shelfKeyPrefix: String,
     rowEntryFocusRequester: FocusRequester? = null,
@@ -645,6 +649,8 @@ private fun JellyfinShelfRow(
                 JellyfinPosterCard(
                     item = item,
                     landscape = wide,
+                    isNextUpShelf = shelfKeyPrefix == "jf_nextup",
+                    hideUnstartedEpisodeSpoilers = hideUnstartedEpisodeSpoilers,
                     serverUrl = serverUrl,
                     cacheAccountKey = cacheAccountKey,
                     imageLoader = imageLoader,
@@ -698,25 +704,38 @@ fun JellyfinPosterCard(
     onToggleWatchlist: (() -> Unit)? = null,
     onPosterTerminalResult: ((String, Boolean, String?, String?) -> Unit)? = null,
     landscape: Boolean = false,
+    isNextUpShelf: Boolean = false,
+    hideUnstartedEpisodeSpoilers: Boolean = false,
     onClick: () -> Unit,
 ) {
     val wide = landscape
     val imageWidth = if (wide) 448 else 280
-    // VP2-01: Landscape resume cards should request Backdrop artwork rather than cropping 2:3 Primary posters.
-    val useBackdrop = wide && item.backdropImageTag.isNotBlank()
-    val targetId = if (useBackdrop) {
-        item.id
-    } else {
-        item.primaryImageItemId.ifBlank {
-            if (item.type.equals("Episode", true) && item.primaryImageTag.isBlank() && item.seriesId.isNotBlank()) {
-                item.seriesId
-            } else {
-                item.id
-            }
+    // F2 / VP2-01: Landscape episode cards prefer the episode's own still; other wide cards prefer Backdrop
+    // using the backdrop's owning item ID (own ID or parent/series ID).
+    val isEp = item.type.equals("Episode", ignoreCase = true)
+    val hideEpStill = hideUnstartedEpisodeSpoilers && isEp && !item.played && item.resumePositionMs <= 0L
+    val useEpStill = wide && isEp && !hideEpStill && item.episodeStillImageTag.isNotBlank()
+    val useBackdrop = wide && !useEpStill && item.backdropImageTag.isNotBlank()
+    val targetId = when {
+        useEpStill -> item.id
+        useBackdrop -> item.backdropImageItemId.ifBlank { item.id }
+        hideEpStill && item.seriesId.isNotBlank() -> item.seriesId
+        else -> item.primaryImageItemId.ifBlank {
+            if (isEp && item.primaryImageTag.isBlank() && item.seriesId.isNotBlank()) item.seriesId else item.id
         }
     }
-    val imageType = if (useBackdrop) "Backdrop" else item.primaryImageType.ifBlank { "Primary" }
-    val imageTag = if (useBackdrop) item.backdropImageTag else item.primaryImageTag
+    val imageType = when {
+        useEpStill -> "Primary"
+        useBackdrop -> "Backdrop"
+        hideEpStill -> "Primary"
+        else -> item.primaryImageType.ifBlank { "Primary" }
+    }
+    val imageTag = when {
+        useEpStill -> item.episodeStillImageTag
+        useBackdrop -> item.backdropImageTag
+        hideEpStill -> ""
+        else -> item.primaryImageTag
+    }
     val imageUrl = remember(serverUrl, targetId, imageType, imageTag, imageWidth) {
         JellyfinClient.buildItemImageUrl(
             serverUrl = serverUrl,
@@ -774,6 +793,10 @@ fun JellyfinPosterCard(
         else -> ""
     }
 
+    val isContainer = item.type.equals("Series", true) || item.type.equals("Season", true)
+    val unwatchedBadge = if (isContainer && (item.unwatchedItemCount ?: 0) > 0) {
+        stringResource(Res.string.plex_unwatched_count, item.unwatchedItemCount ?: 0)
+    } else null
     VodPosterCardBase(
         title = item.name,
         subtitle = subtitle,
@@ -783,9 +806,12 @@ fun JellyfinPosterCard(
         forceJpgUrl = if (imageLoader != null) forceJpgUrl else "",
         imageLoader = imageLoader,
         retryGeneration = retryGeneration,
-        progressFraction = progressFrac,
+        progressFraction = if (item.played) 0f else progressFrac,
         landscape = wide,
         remainingMs = remainingPlaybackMs(item.durationMs, item.resumePositionMs),
+        showWatchedTick = item.played,
+        showNextUpBadge = isNextUpShelf && isEp && !item.played && item.resumePositionMs <= 0L,
+        badgeText = unwatchedBadge,
         decodeWidthPx = imageWidth,
         decodeHeightPx = if (wide) 252 else 420,
         cacheKey = stableCacheKey,

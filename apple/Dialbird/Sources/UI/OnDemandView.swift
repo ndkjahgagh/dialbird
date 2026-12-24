@@ -158,6 +158,8 @@ struct OnDemandView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
     @State private var pendingDelete: VodDownloadEntity?
+    @State private var confirmJellyfinWatched: (item: JellyfinItem, watched: Bool)?
+    @State private var jellyfinWatchedBusy = false
     @State private var iptvSeasonPick: IptvSeasonPick?
 
     var body: some View {
@@ -1039,7 +1041,13 @@ struct OnDemandView: View {
                     }
 
                     let overviewText = item.overview.isEmpty ? (meta?.overview ?? "") : item.overview
-                    if !overviewText.isEmpty {
+                    let hideHeaderSpoiler = st.hideUnstartedEpisodeSpoilers
+                        && item.type.caseInsensitiveCompare("Episode") == .orderedSame
+                        && !item.played
+                        && item.resumePositionMs <= 0
+                    if hideHeaderSpoiler {
+                        Text(model.loc("vod_episode_spoiler_hidden")).font(DialbirdTheme.font(13)).foregroundStyle(.secondary)
+                    } else if !overviewText.isEmpty {
                         Text(overviewText).font(DialbirdTheme.font(13)).foregroundStyle(.secondary)
                     }
 
@@ -1047,29 +1055,58 @@ struct OnDemandView: View {
                         model.store.dismissJellyfinDetail()
                     }
 
-                    let inJfWatchlist = model.store.isInJellyfinWatchlist(item: item)
-                    Button {
-                        _ = model.store.toggleJellyfinWatchlist(
-                            item: item,
-                            posterUrl: jellyfinPosterUrl(for: item, serverUrl: st.jellyfin.serverUrl)
-                        )
-                    } label: {
-                        Label(
-                            model.loc(inJfWatchlist ? "vod_watchlist_remove" : "vod_watchlist_add"),
-                            systemImage: inJfWatchlist ? "bookmark.fill" : "bookmark"
-                        )
+                    HStack(spacing: 10) {
+                        let inJfWatchlist = model.store.isInJellyfinWatchlist(item: item)
+                        Button {
+                            _ = model.store.toggleJellyfinWatchlist(
+                                item: item,
+                                posterUrl: jellyfinPosterUrl(for: item, serverUrl: st.jellyfin.serverUrl)
+                            )
+                        } label: {
+                            Label(
+                                model.loc(inJfWatchlist ? "vod_watchlist_remove" : "vod_watchlist_add"),
+                                systemImage: inJfWatchlist ? "bookmark.fill" : "bookmark"
+                            )
+                        }
+                        .buttonStyle(.bordered)
+
+                        if !st.isMutationRestricted {
+                            let targetWatched = !item.played
+                            Button {
+                                if item.type == "Series" {
+                                    confirmJellyfinWatched = (item: item, watched: targetWatched)
+                                } else {
+                                    jellyfinWatchedBusy = true
+                                    Task {
+                                        let ok = (try? await model.store.setJellyfinItemWatched(item: item, watched: targetWatched))?.boolValue == true
+                                        jellyfinWatchedBusy = false
+                                        if !ok {
+                                            model.store.showToast(msg: model.loc("vod_mark_watched_failed"), action: nil)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Label(
+                                    model.loc(targetWatched ? "vod_mark_watched" : "vod_mark_unwatched"),
+                                    systemImage: targetWatched ? "checkmark.circle" : "circle"
+                                )
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(jellyfinWatchedBusy)
+                        }
                     }
-                    .buttonStyle(.bordered)
 
                     if item.type == "Series" {
                         if !jf.detailSeasons.isEmpty {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack {
                                     ForEach(jf.detailSeasons, id: \.id) { season in
+                                        let unwatched = season.unwatchedItemCount?.intValue ?? 0
+                                        let seasonTitle = unwatched > 0 ? "\(season.name) (\(unwatched))" : season.name
                                         Button {
                                             model.store.selectJellyfinSeason(seasonId: season.id)
                                         } label: {
-                                            DialbirdPill(title: season.name, isSelected: jf.selectedSeasonId == season.id)
+                                            DialbirdPill(title: seasonTitle, isSelected: jf.selectedSeasonId == season.id)
                                         }
                                         .buttonStyle(.dialbirdPillFocus)
                                     }
@@ -1077,6 +1114,7 @@ struct OnDemandView: View {
                             }
                         }
                         ForEach(Array(jf.detailEpisodes.enumerated()), id: \.offset) { idx, ep in
+                            let hideEpSpoiler = st.hideUnstartedEpisodeSpoilers && !ep.played && ep.resumePositionMs <= 0
                             HStack(spacing: 8) {
                                 Button {
                                     let nextEp = (idx + 1 < jf.detailEpisodes.count) ? jf.detailEpisodes[idx + 1] : nil
@@ -1091,8 +1129,19 @@ struct OnDemandView: View {
                                     )
                                 } label: {
                                     HStack {
-                                        Text(ep.name)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(ep.name)
+                                            if hideEpSpoiler {
+                                                Text(model.loc("vod_episode_spoiler_hidden"))
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
                                         Spacer()
+                                        if ep.played {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(theme.accent)
+                                        }
                                         Image(systemName: "play.circle")
                                     }
                                     .padding(.vertical, 6)
@@ -1117,6 +1166,20 @@ struct OnDemandView: View {
                                 )
                             }
                             .buttonStyle(.borderedProminent)
+                            if item.resumePositionMs >= 5_000 {
+                                Button(model.loc("vod_play_from_start")) {
+                                    model.store.dismissJellyfinDetail()
+                                    model.store.openJellyfinPlayback(
+                                        item: item,
+                                        nextEpisode: nil,
+                                        episodeQueue: [],
+                                        startOver: true,
+                                        forceTranscode: false,
+                                        overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
+                                    )
+                                }
+                                .buttonStyle(.bordered)
+                            }
                             downloadButton(sourceId: "jellyfin", itemId: item.id) {
                                 model.enqueueJellyfinDownload(item: item)
                             }
@@ -1134,6 +1197,32 @@ struct OnDemandView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_close")) { model.store.dismissJellyfinDetail() }
+                }
+            }
+            .alert(
+                model.loc((confirmJellyfinWatched?.watched ?? true) ? "vod_mark_all_watched_title" : "vod_mark_all_unwatched_title"),
+                isPresented: Binding(
+                    get: { confirmJellyfinWatched != nil },
+                    set: { if !$0 { confirmJellyfinWatched = nil } }
+                )
+            ) {
+                Button(model.loc("common_cancel"), role: .cancel) { confirmJellyfinWatched = nil }
+                if let pending = confirmJellyfinWatched {
+                    Button(model.loc(pending.watched ? "vod_mark_watched" : "vod_mark_unwatched")) {
+                        confirmJellyfinWatched = nil
+                        jellyfinWatchedBusy = true
+                        Task {
+                            let ok = (try? await model.store.setJellyfinItemWatched(item: pending.item, watched: pending.watched))?.boolValue == true
+                            jellyfinWatchedBusy = false
+                            if !ok {
+                                model.store.showToast(msg: model.loc("vod_mark_watched_failed"), action: nil)
+                            }
+                        }
+                    }
+                }
+            } message: {
+                if let pending = confirmJellyfinWatched {
+                    Text(model.loc("vod_mark_all_confirm_body", pending.item.name))
                 }
             }
         }

@@ -874,6 +874,7 @@ internal fun PlexLibraryBody(
                     imageLoader = imageLoader,
                     state = state,
                     retryGeneration = retryGeneration,
+                    onChoosePlexProfile = { showLocalDownloads = false },
                     onPause = viewModel::pauseVodDownload,
                     onResume = viewModel::resumeVodDownload,
                     onPlayOffline = viewModel::playOfflineDownload,
@@ -894,6 +895,7 @@ internal fun PlexLibraryBody(
                     retryGeneration = retryGeneration,
                     focusRestore = focusRestore,
                     hasMore = false,
+                    hideUnstartedEpisodeSpoilers = state.hideUnstartedEpisodeSpoilers,
                     onLoadMore = {},
                     onItemClick = ::openItem,
                 )
@@ -907,6 +909,7 @@ internal fun PlexLibraryBody(
                         retryGeneration = retryGeneration,
                         focusRestore = focusRestore,
                         hasMore = plex.sectionHasMore,
+                        hideUnstartedEpisodeSpoilers = state.hideUnstartedEpisodeSpoilers,
                         onLoadMore = { viewModel.loadPlexSectionItems(route, offset = plex.sectionNextOffset) },
                         onItemClick = ::openItem,
                         restoreRatingKey = restoreCollection,
@@ -938,6 +941,7 @@ internal fun PlexLibraryBody(
                             imageLoader = imageLoader,
                             retryGeneration = retryGeneration,
                             focusRestore = focusRestore,
+                            hideUnstartedEpisodeSpoilers = state.hideUnstartedEpisodeSpoilers,
                             onItemClick = ::openItem,
                         )
                     }
@@ -954,6 +958,7 @@ private fun PlexHubRow(
     imageLoader: ImageLoader,
     retryGeneration: Int,
     focusRestore: TvFocusRestoreScope,
+    hideUnstartedEpisodeSpoilers: Boolean,
     onItemClick: (PlexMediaItem) -> Unit,
 ) {
     val hubKey = hub.shelfKey()
@@ -990,6 +995,8 @@ private fun PlexHubRow(
                     retryGeneration = retryGeneration,
                     seriesFirst = hub.isViewingActivity(),
                     landscape = landscape,
+                    isContinueWatching = landscape,
+                    hideUnstartedEpisodeSpoilers = hideUnstartedEpisodeSpoilers,
                     modifier = Modifier
                         .width(cardWidth)
                         .focusRequester(focusRestore.rememberRequester(focusKey)),
@@ -1011,6 +1018,7 @@ private fun PlexItemsGrid(
     retryGeneration: Int,
     focusRestore: TvFocusRestoreScope,
     hasMore: Boolean,
+    hideUnstartedEpisodeSpoilers: Boolean,
     onLoadMore: () -> Unit,
     onItemClick: (PlexMediaItem) -> Unit,
     restoreRatingKey: String? = null,
@@ -1083,6 +1091,7 @@ private fun PlexItemsGrid(
                 plex = plex,
                 imageLoader = imageLoader,
                 retryGeneration = retryGeneration,
+                hideUnstartedEpisodeSpoilers = hideUnstartedEpisodeSpoilers,
                 modifier = Modifier.focusRequester(focusRestore.rememberRequester(focusKey(item))),
                 onClick = {
                     focusRestore.mark(focusKey(item))
