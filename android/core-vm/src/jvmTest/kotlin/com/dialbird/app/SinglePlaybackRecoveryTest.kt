@@ -420,10 +420,16 @@ class SinglePlaybackRecoveryTest {
     private fun DialbirdStore.stallShown() = uiState.value.singlePlayer.stallDetected
 
     /** Plays [channel] for a moment, then leaves it buffering past the stall limit. */
-    private suspend fun playThenStall(store: DialbirdStore, engine: StoreTestPlaybackEngine, channel: ChannelEntity) {
+    private suspend fun playThenStall(
+        store: DialbirdStore,
+        engine: StoreTestPlaybackEngine,
+        channel: ChannelEntity,
+        watch: suspend () -> Unit = {},
+    ) {
         tune(store, engine, channel)
-        engine.emitFirstFrame()
+        engine.emitFirstFrame { it.copy(isSeekable = true) }
         delay(50L)
+        watch()
         engine.emitStatus(0, SlotPlaybackStatus.BUFFERING)
     }
 
@@ -477,19 +483,48 @@ class SinglePlaybackRecoveryTest {
 
     @Test
     fun stallBehindTheLiveEdgeAsksInsteadOfLosingThePosition() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
-        val news = channel("one", 101)
-        val sport = channel("two", 102)
-        seed(store, db, secrets, listOf(news, sport))
+        val channels = listOf(channel("one", 101), channel("two", 102), channel("three", 103))
+        seed(store, db, secrets, channels)
         store.singlePlayback.stallLimitMs = 200L
         store.setLiveTimeshiftSeconds(300)
-        engine.slotLiveOffsets[0] = 60_000L
-        playThenStall(store, engine, news)
+        engine.ownsCapacityLeaseFlag = true
+        engine.slotPositions[0] = 100_000L
+        engine.slotLiveOffsets[0] = 20_000L
+        playThenStall(store, engine, channels[0]) { store.seekRelativeSinglePlayer(-30_000L) }
         assertTrue(awaitCondition { store.stallShown() })
         assertEquals(1, engine.openCalls.size)
 
-        engine.slotLiveOffsets[0] = 0L
-        playThenStall(store, engine, sport)
-        assertTrue(awaitCondition { engine.openCalls.size == 3 })
+        playThenStall(store, engine, channels[1]) { store.seekToSinglePlayer(30_000L) }
+        assertTrue(awaitCondition { store.stallShown() })
+        assertEquals(2, engine.openCalls.size)
+
+        playThenStall(store, engine, channels[2]) {
+            store.pauseSinglePlayerIfPlaying()
+            delay(50L)
+            store.resumeSinglePlayerIfPaused()
+            delay(50L)
+        }
+        assertTrue(awaitCondition { store.stallShown() })
+        assertEquals(3, engine.openCalls.size)
+
+        store.jumpToLiveEdge()
+        assertTrue(awaitCondition { engine.openCalls.size == 4 })
+        engine.emitFirstFrame()
+        delay(50L)
+        engine.emitStatus(0, SlotPlaybackStatus.BUFFERING)
+        assertTrue("Back at the live edge", awaitCondition { engine.openCalls.size == 5 })
+        assertFalse(store.stallShown())
+    }
+
+    @Test
+    fun stallAtTheLiveEdgeOfASegmentedStreamReconnectsWithLiveRewindOn() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val news = channel("one", 101)
+        seed(store, db, secrets, listOf(news))
+        store.singlePlayback.stallLimitMs = 200L
+        store.setLiveTimeshiftSeconds(300)
+        engine.slotLiveOffsets[0] = 20_000L
+        playThenStall(store, engine, news)
+        assertTrue(awaitCondition { engine.openCalls.size == 2 })
         assertFalse(store.stallShown())
     }
 

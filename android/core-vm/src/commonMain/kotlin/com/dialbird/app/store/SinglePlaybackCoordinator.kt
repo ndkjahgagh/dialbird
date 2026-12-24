@@ -155,6 +155,9 @@ internal class SinglePlaybackCoordinator(
 
     /** A stalled live channel is reconnected once without asking. Sustained play allows it again. */
     private var stallReconnectUsed = false
+
+    /** The viewer rewound or paused live since it was last opened or moved to the live edge. */
+    private var leftLiveEdge = false
     // M157: Bounded background live audio reload counter (reset on sustained play / foreground / target change).
     @Volatile internal var backgroundLiveAudioReloadCount: Int = 0
     // M186: Connectivity gate state while slot 0 waits for device network to return without poisoning feed health.
@@ -449,6 +452,7 @@ internal class SinglePlaybackCoordinator(
             slot0AwaitingOpen = false
             nonLiveFinished = false
             soughtAfterEndMs = null
+            leftLiveEdge = false
             val liveSlot = store.slotState0Internal()
             slot0OpenedBackend = liveSlot?.activeEngineBackend.orEmpty()
                 .takeIf { request.preferredEngine == PlaybackEnginePreference.AUTO }.orEmpty()
@@ -673,6 +677,8 @@ internal class SinglePlaybackCoordinator(
                 }
                 if (!playWhenReady) {
                     store.jobs.cancel(SettingsCoordinator.JOB_STALL_WATCHDOG)
+                    // Without live rewind, playing again jumps to the live edge.
+                    if (!store.hostLifecycle.pausedByAfrResync && store.uiStateHolder.value.liveTimeshiftSec > 0) leftLiveEdge = true
                 }
                 val plexTarget = store.activeTarget as? ActivePlaybackTarget.PlexItemTarget
                 if (plexTarget != null) {
@@ -890,10 +896,13 @@ internal class SinglePlaybackCoordinator(
         }
     }
 
-    /** Reconnecting returns to the live edge, so a viewer who is watching further back is asked first. */
+    /**
+     * Reconnecting returns to the live edge, so a viewer who is watching further back is asked first. The engine's
+     * live offset cannot tell: at the live edge of an HLS channel it is already several segments.
+     */
     private fun mayReconnectStalledLive(slot: PlayerSlotState): Boolean {
         val state = store.uiStateHolder.value
-        val behindLive = state.liveTimeshiftSec > 0 && getLiveBehindOffsetMs() >= LIVE_BEHIND_MS
+        val behindLive = state.liveTimeshiftSec > 0 && leftLiveEdge
         val recovering = waitingForConnectivitySlot0 || listOf(
             SettingsCoordinator.JOB_TUNE_DEADLINE,
             SettingsCoordinator.JOB_ERROR_RECOVERY,
@@ -3136,6 +3145,7 @@ internal class SinglePlaybackCoordinator(
             if ((liveEdgeMs - target) <= 1_500L) {
                 jumpToLiveEdgeSinglePlayer()
             } else if (!requireSeekable || state0.isSeekable) {
+                if (target < (slot0.currentPositionMs() ?: Long.MAX_VALUE)) leftLiveEdge = true
                 slot0.seekTo(target)
             }
             return
@@ -3193,6 +3203,7 @@ internal class SinglePlaybackCoordinator(
             if (deltaMs > 0L && (liveEdgeMs - target) <= 1_500L) {
                 jumpToLiveEdgeSinglePlayer()
             } else {
+                if (deltaMs < 0L) leftLiveEdge = true
                 slot0.seekTo(target)
             }
             return
@@ -3237,7 +3248,10 @@ internal class SinglePlaybackCoordinator(
         val slot0 = store.slot0HandleInternal()
         if (!slot0.jumpToLiveEdge()) {
             retryCurrentStream(resumePlayback = true)
-        } else if (sp.isPaused) {
+            return
+        }
+        leftLiveEdge = false
+        if (sp.isPaused) {
             slot0.play()
             store.uiStateHolder.update { cur -> cur.copy(singlePlayer = cur.singlePlayer.copy(isPaused = false)) }
         }
@@ -3856,7 +3870,6 @@ internal class SinglePlaybackCoordinator(
 
     companion object {
         internal const val ZAP_IDLE_WINDOW_MS = 350L
-        private const val LIVE_BEHIND_MS = 4_000L
         internal const val ZAP_RAPID_DEBOUNCE_MS = 130L
         internal const val ZAP_QUIET_WINDOW_MS = 1_500L
     }
