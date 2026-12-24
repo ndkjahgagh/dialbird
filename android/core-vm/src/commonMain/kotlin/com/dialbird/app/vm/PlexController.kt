@@ -247,7 +247,7 @@ class PlexController(
         // An unlocked Home session belongs to its generation, so the same user keeps both.
         if (!identityChanged) return
         ctx.interactiveHomeSession = null
-        ctx.plexSessionGen.incrementAndGet()
+        ctx.nextPlexSession()
     }
 
     /** Main thread, before the restored account is shown and initialized. */
@@ -578,7 +578,7 @@ class PlexController(
         ctx.clearTrackedPartAndStreamSelections()
         ctx.interactiveHomeSession = null
         ctx.plexAuthAttemptGen.incrementAndGet()
-        ctx.plexSessionGen.incrementAndGet()
+        ctx.nextPlexSession()
         ctx.plexBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
         ctx.activeEndpoint = null
         ctx.loadedHomeRevision.set(ctx.homeRevision.get())

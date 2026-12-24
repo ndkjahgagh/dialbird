@@ -19,7 +19,6 @@ import com.dialbird.app.plex.observeRemoteStops
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.app.vm.core.VmStringKey
-import com.dialbird.app.vm.hasConfiguredBaseUrl
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.VodDownloadManager
 import kotlinx.coroutines.CancellationException
@@ -186,7 +185,7 @@ internal class PlexLibraryDelegate(
             var retry = SSE_INITIAL_RETRY_MS
             while (isActive && stillVisible()) {
                 val cfg = runSuspendCatching { ctx.secretStore.getPlexConfig() }.getOrNull() ?: break
-                if (!cfg.hasConfiguredBaseUrl(endpoint.baseUrl) || ctx.isPlexSessionLocked(cfg) ||
+                if (!ctx.isUsableRoute(cfg, endpoint.baseUrl) || ctx.isPlexSessionLocked(cfg) ||
                     cfg.activeHomeUserUuid != initial.plex.activeHomeUserUuid ||
                     cfg.serverMachineId != endpoint.machineIdentifier || !stillVisible()
                 ) {

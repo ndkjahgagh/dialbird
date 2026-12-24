@@ -2,7 +2,9 @@ package com.dialbird.app.vm.plex
 
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexEndpointProbeResult
 import com.dialbird.app.plex.PlexEndpointRacer
 import com.dialbird.app.vm.hasConfiguredBaseUrl
@@ -15,10 +17,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
 
 /**
- * Handles Plex endpoint racing (`LAN_SMB -> LAN_HTTP -> TAILSCALE -> WAN`), active route tracking,
+ * Handles Plex endpoint racing (`LAN_SMB -> LAN_HTTP -> TAILSCALE -> WAN`, then the addresses Plex lists now,
+ * `RELAY` last), active route tracking,
  * network-change re-racing, and reachability resolution for library/playback/outbox delegates.
  */
 internal class PlexEndpointRouter(
@@ -27,6 +31,10 @@ internal class PlexEndpointRouter(
     private var raceJob: Job? = null
     @Volatile
     private var lastSuccessfulProbeMs: Long = 0L
+
+    /** The session and time of the last directory lookup that led nowhere. */
+    @Volatile
+    private var failedDirectoryRace: Pair<Long, Long>? = null
 
     fun cancelAllJobs() {
         raceJob?.cancel()
@@ -118,7 +126,7 @@ internal class PlexEndpointRouter(
             return null
         }
         if (!forceRefresh) {
-            ctx.activeEndpoint?.takeIf { cfg.hasConfiguredBaseUrl(it.baseUrl) }?.let { return it }
+            ctx.activeEndpoint?.takeIf { ctx.isUsableRoute(cfg, it.baseUrl) }?.let { return it }
         }
 
         val effectiveSamplePath = sampleServerFilePath?.trim()?.takeIf { it.isNotEmpty() }
@@ -139,7 +147,7 @@ internal class PlexEndpointRouter(
                         config = cfg,
                         token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers || cfg.homeSessionLocked),
                         sampleServerFilePath = effectiveSamplePath,
-                    )
+                    ) ?: raceDirectory(cfg, sessionGen, racer, plexClient)
                 }.getOrNull()
             }
             ctx.activeProbe = operation
@@ -181,6 +189,41 @@ internal class PlexEndpointRouter(
         return winner.takeIf { ctx.networkEpoch.get() == epoch && ctx.plexSessionGen.get() == sessionGen }
     }
 
+    /**
+     * No stored address answered. Plex's directory may list a newer direct one, and only when none of those answers
+     * is relay tried. Every candidate must prove it is the stored server before a token is sent to it, and the
+     * result stays in memory.
+     */
+    private suspend fun raceDirectory(
+        cfg: PlexConfig,
+        sessionGen: Long,
+        racer: PlexEndpointRacer,
+        client: PlexClient,
+    ): PlexEndpointProbeResult? {
+        val machineId = cfg.serverMachineId.trim()
+        val failed = failedDirectoryRace
+        if (machineId.isEmpty() ||
+            failed != null && failed.first == sessionGen && ctx.clock() - failed.second in 0 until DIRECTORY_RETRY_MS
+        ) {
+            return null
+        }
+        suspend fun race(lan: List<String>, tailscale: List<String>, wan: List<String>) = racer.raceBestEndpoint(
+            cfg.copy(lanBaseUrls = lan, tailscaleBaseUrls = tailscale, wanBaseUrls = wan, allowSmbDirectPath = false),
+            token = "",
+        )
+        val found = withTimeoutOrNull(DIRECTORY_RACE_TIMEOUT_MS) {
+            runSuspendCatching { client.fetchServerRoutes(cfg.accountToken, cfg.clientIdentifier, machineId) }.getOrNull()?.let { server ->
+                race(
+                    lan = server.lanBaseUrls.filterNot(cfg::hasConfiguredBaseUrl),
+                    tailscale = server.tailscaleBaseUrls.filterNot(cfg::hasConfiguredBaseUrl),
+                    wan = server.wanBaseUrls.filterNot(cfg::hasConfiguredBaseUrl),
+                ) ?: race(emptyList(), emptyList(), server.relayBaseUrls)?.copy(tier = PlexRouteTier.RELAY)
+            }
+        }
+        failedDirectoryRace = if (found == null) sessionGen to ctx.clock() else null
+        return found?.copy(fromDirectory = true)
+    }
+
     suspend fun requireReachableEndpoint(): Pair<PlexConfig, PlexEndpointProbeResult>? {
         val generation = ctx.plexSessionGen.get()
         val cfg = withContext(ctx.ioDispatcher) {
@@ -195,6 +238,7 @@ internal class PlexEndpointRouter(
                 withContext(ctx.mainImmediate) {
                     val current = ctx.ui.value
                     if (generation == ctx.plexSessionGen.get() && !current.plex.homeSessionLocked && ctx.isPlexSessionLocked(cfg, current)) {
+                        ctx.activeProbe?.cancel()
                         ctx.platform.clearPlexArtworkAuth()
                         ctx.ui.update { with(ctx) { it.lockPlexHome() } }
                         ctx.platform.publishWatchNext(emptyList(), cfg)
@@ -205,7 +249,7 @@ internal class PlexEndpointRouter(
         }
         val ep = ctx.activeEndpoint ?: raceEndpoints(forceRefresh = false)
         return if (ep != null && generation == ctx.plexSessionGen.get() && !ctx.isPlexSessionLocked(cfg) &&
-            cfg.hasConfiguredBaseUrl(ep.baseUrl)
+            ctx.isUsableRoute(cfg, ep.baseUrl)
         ) {
             cfg to ep
         } else {
@@ -223,6 +267,7 @@ internal class PlexEndpointRouter(
         ctx.activeProbe?.cancel()
         ctx.activeEndpoint = null
         lastSuccessfulProbeMs = 0L
+        failedDirectoryRace = null
         if (!ctx.ui.value.enabledModules.plex) return
         if (ctx.ui.value.plex.homeSessionLocked) {
             // H36: If locked only because the Home roster has not been hydrated yet (offline cold start), retry hydration.
@@ -289,6 +334,10 @@ internal class PlexEndpointRouter(
 
     companion object {
         private const val FOREGROUND_ROUTE_STALE_MS = 3L * 60_000L
+        private const val DIRECTORY_RETRY_MS = 15_000L
+
+        /** Playback waits behind this lookup, and the request to Plex alone may take 30 seconds. */
+        private const val DIRECTORY_RACE_TIMEOUT_MS = 12_000L
 
         // OkHttp, Ktor and NSURLSession agree only on these words.
         private fun isTimeout(err: Throwable): Boolean = generateSequence(err) { it.cause }.take(8).any { cause ->

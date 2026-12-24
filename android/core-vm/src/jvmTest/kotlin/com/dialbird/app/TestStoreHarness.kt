@@ -23,6 +23,7 @@ import com.dialbird.app.vm.core.CastStoreOps
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.JvmDvrPlatform
 import com.dialbird.app.vm.core.LanPlatform
+import com.dialbird.app.vm.core.PlexPlatform
 import com.dialbird.app.vm.core.StorePlatformHost
 import com.dialbird.app.vm.core.VodDownloadPlatformHost
 import kotlinx.coroutines.CoroutineScope
@@ -281,6 +282,7 @@ internal fun runIsolatedStoreTest(
     dvrPlatform: DvrPlatform? = null,
     lanPlatform: LanPlatform? = null,
     vodDownloadPlatform: VodDownloadPlatformHost? = null,
+    plexPlatform: PlexPlatform? = null,
     castBridgeFactory: (CastStoreOps) -> CastBridge = { CastBridge.NoOp },
     autoStartStartupLoads: Boolean = false,
     sourceSyncPlatform: com.dialbird.app.vm.core.SourceSyncPlatform? = null,
@@ -331,6 +333,7 @@ internal fun runIsolatedStoreTest(
             dvrPlatform = dvrPlatform ?: JvmDvrPlatform(prefs),
             lanPlatform = lanPlatform,
             vodDownloadPlatform = vodDownloadPlatform,
+            plexPlatform = plexPlatform,
             httpClient = httpClient ?: offlineHttp,
             castBridgeFactory = castBridgeFactory,
             ioDispatcher = Dispatchers.IO,

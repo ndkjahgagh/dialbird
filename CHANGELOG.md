@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- When no saved address of your Plex server answers, Dialbird asks Plex for its current addresses and uses a direct one if it can. Plex Relay is the last resort. It is labelled, limited to about 1.2 Mbps video at 720p, never saved, and cannot be used for downloads.
+
 ### Changed
 
 - A live channel that was playing and then stalls is reconnected once by itself before Dialbird asks. When live rewind is on and you are watching behind live, it still asks first, so you keep your place.

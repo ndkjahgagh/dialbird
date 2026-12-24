@@ -86,6 +86,10 @@ internal class PlexControllerContext(
 
     val plexCredentialGen = VmAtomicLong(0L)
     val plexSessionGen = VmAtomicLong(0L)
+
+    /** A route race belongs to the session it started in, so it ends here too. */
+    fun nextPlexSession(): Long = plexSessionGen.incrementAndGet().also { activeProbe?.cancel() }
+
     val homeLoadSeq = VmAtomicLong(0L)
     val browseLoadSeq = VmAtomicLong(0L)
     val detailLoadSeq = VmAtomicLong(0L)
@@ -201,6 +205,13 @@ internal class PlexControllerContext(
     fun serverMachineId(cfg: PlexConfig): String =
         cfg.serverMachineId.trim().ifBlank { activeEndpoint?.machineIdentifier?.trim().orEmpty() }
 
+    /** A stored address, or the one in use when Plex's directory supplied it and this very server answered there. */
+    fun isUsableRoute(cfg: PlexConfig, url: String): Boolean = cfg.hasConfiguredBaseUrl(url) ||
+        activeEndpoint?.let {
+            it.fromDirectory && it.baseUrl == url.trim().trimEnd('/') &&
+                it.machineIdentifier.equals(cfg.serverMachineId.trim(), ignoreCase = true)
+        } == true
+
     fun plexConfigToUiState(cfg: PlexConfig, prev: PlexUiState = PlexUiState()): PlexUiState =
         prev.copy(
             accountScope = PlexOwnership.account(cfg),
@@ -287,7 +298,7 @@ internal class PlexControllerContext(
             platform.clearPlexArtworkAuth()
             return
         }
-        val candidateUrl = baseUrl?.trim()?.takeIf { cfg.hasConfiguredBaseUrl(it) }
+        val candidateUrl = baseUrl?.trim()?.takeIf { isUsableRoute(cfg, it) }
             ?: cfg.lanBaseUrls.firstOrNull()
             ?: cfg.tailscaleBaseUrls.firstOrNull()
             ?: cfg.wanBaseUrls.firstOrNull()
@@ -358,7 +369,7 @@ internal class PlexControllerContext(
             }
             withContext(mainImmediate) {
                 if (plexSessionGen.get() != expectedSession || !isPlexModuleEnabled()) return@withContext
-                plexSessionGen.incrementAndGet()
+                nextPlexSession()
                 homeRevision.incrementAndGet()
                 plexClientInstance?.clearCache()
                 clearTrackedPartAndStreamSelections()

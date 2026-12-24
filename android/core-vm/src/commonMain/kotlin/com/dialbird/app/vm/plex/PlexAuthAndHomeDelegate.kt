@@ -198,7 +198,7 @@ internal class PlexAuthAndHomeDelegate(
             withContext(ctx.mainImmediate) {
                 if (session.generation != ctx.plexSessionGen.get()) return@withContext
                 ctx.interactiveHomeSession = null
-                ctx.plexSessionGen.incrementAndGet()
+                ctx.nextPlexSession()
                 ctx.platform.clearPlexArtworkAuth()
                 // M19: Clear previous account's Plex Continue Watching rows from the Android TV launcher.
                 ctx.platform.publishWatchNext(emptyList(), PlexConfig())
@@ -485,7 +485,7 @@ internal class PlexAuthAndHomeDelegate(
                             val committedCredGen = ctx.plexCredentialGen.incrementAndGet()
                             ctx.interactiveHomeSession = PlexControllerContext.InteractiveHomeSession(
                                 requestingProfile,
-                                ctx.plexSessionGen.incrementAndGet(),
+                                ctx.nextPlexSession(),
                                 updated.serverMachineId,
                                 updated.activeHomeUserUuid,
                             )
@@ -777,7 +777,7 @@ internal class PlexAuthAndHomeDelegate(
                         if (!saveCredentials(next)) return@withLock null
                         ctx.host.refreshActiveConfiguredSecrets()
                         ctx.plexCredentialGen.incrementAndGet()
-                        val committed = ctx.plexSessionGen.incrementAndGet()
+                        val committed = ctx.nextPlexSession()
                         ctx.interactiveHomeSession = if (profileBindingSwitch) null else PlexControllerContext.InteractiveHomeSession(
                             gateProfileId,
                             committed,
@@ -979,7 +979,7 @@ internal class PlexAuthAndHomeDelegate(
                     }
                     val tokenOk = nextCfg.effectiveTokenForUser(cleanOwnerUuid, strict = nextCfg.hasTrackedHomeUsers).isNotBlank()
                     if (!tokenOk) return@withLock null
-                    val expectedSessionGen = ctx.plexSessionGen.incrementAndGet()
+                    val expectedSessionGen = ctx.nextPlexSession()
                     nextCfg to expectedSessionGen
                 }
             }
@@ -1063,7 +1063,7 @@ internal class PlexAuthAndHomeDelegate(
                 if (nextCleared != latest) {
                     if (!saveCredentials(nextCleared)) {
                         // A profile change must still revoke the previous user's access.
-                        ctx.plexSessionGen.incrementAndGet()
+                        ctx.nextPlexSession()
                         withContext(ctx.mainImmediate) {
                             ctx.platform.clearPlexArtworkAuth()
                             ctx.ui.update { with(ctx) { it.lockPlexHome() } }
@@ -1073,7 +1073,7 @@ internal class PlexAuthAndHomeDelegate(
                     ctx.host.refreshActiveConfiguredSecrets()
                     ctx.plexCredentialGen.incrementAndGet()
                 }
-                val expectedSessionGen = ctx.plexSessionGen.incrementAndGet()
+                val expectedSessionGen = ctx.nextPlexSession()
                 nextCleared to expectedSessionGen
             }
         } ?: return
@@ -1148,7 +1148,7 @@ internal class PlexAuthAndHomeDelegate(
                         if (!saveCredentials(nextCfg)) return@withLock null
                         ctx.host.refreshActiveConfiguredSecrets()
                         ctx.plexCredentialGen.incrementAndGet()
-                        ctx.plexSessionGen.incrementAndGet()
+                        ctx.nextPlexSession()
                         nextCfg
                     }
                 } ?: return
@@ -1364,7 +1364,7 @@ internal class PlexAuthAndHomeDelegate(
                 } else {
                     ctx.interactiveHomeSession?.takeIf { ctx.hasInteractiveSession(prev, ctx.ui.value) }
                 }
-                val newGen = ctx.plexSessionGen.incrementAndGet()
+                val newGen = ctx.nextPlexSession()
                 ctx.interactiveHomeSession = preservedSession?.copy(generation = newGen)
                 updated to resetIdentityAndRoutes
             }
@@ -1454,7 +1454,7 @@ internal class PlexAuthAndHomeDelegate(
                                 cur.activeHomeUserUuid == next.activeHomeUserUuid && !next.homeSessionLocked &&
                                 cur.effectiveTokenForUser(strict = true) == next.effectiveTokenForUser(strict = true)
                         }
-                        val generation = ctx.plexSessionGen.incrementAndGet()
+                        val generation = ctx.nextPlexSession()
                         ctx.interactiveHomeSession = grant?.copy(generation = generation)
                     }
                 }
@@ -1667,7 +1667,7 @@ internal class PlexAuthAndHomeDelegate(
                             if (res.isSuccess) {
                                 ctx.interactiveHomeSession = null
                                 ctx.plexCredentialGen.incrementAndGet()
-                                ctx.plexSessionGen.incrementAndGet()
+                                ctx.nextPlexSession()
                                 ctx.plexAuthAttemptGen.incrementAndGet()
                                 ctx.host.refreshActiveConfiguredSecrets()
                             }

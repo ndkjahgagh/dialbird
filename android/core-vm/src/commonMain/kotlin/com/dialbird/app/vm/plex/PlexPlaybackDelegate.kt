@@ -26,7 +26,6 @@ import com.dialbird.app.plex.PlexSessionOwner
 import com.dialbird.app.vm.ControllerAccessPolicy
 import com.dialbird.app.vm.PlexController
 import com.dialbird.app.vm.core.VmStringKey
-import com.dialbird.app.vm.hasConfiguredBaseUrl
 import com.dialbird.app.vod.OfflineDownloadMetadataCodec
 import com.dialbird.app.vod.VodDownloadManager
 import kotlinx.atomicfu.locks.synchronized
@@ -107,7 +106,7 @@ internal class PlexPlaybackDelegate(
         check(
             canFindSubtitles(item) && cfg.ownerUserUuid == cfg.activeHomeUserUuid &&
                 cfg.serverMachineId.isNotBlank() && ep.machineIdentifier.equals(cfg.serverMachineId, true) &&
-                cfg.hasConfiguredBaseUrl(ep.baseUrl) && !ctx.isPlexSessionLocked(cfg) &&
+                ctx.isUsableRoute(cfg, ep.baseUrl) && !ctx.isPlexSessionLocked(cfg) &&
                 PlexOwnership.account(cfg) == ctx.ui.value.plex.accountScope,
         )
         val token = cfg.effectiveTokenForUser(strict = true)
@@ -400,7 +399,7 @@ internal class PlexPlaybackDelegate(
             throw IllegalStateException(ctx.str(VmStringKey.PLEX_NOT_CONNECTED))
         }
         val initialRoute = (ctx.activeEndpoint ?: router.raceEndpoints(forceRefresh = false))
-            ?.takeIf { cfg.hasConfiguredBaseUrl(it.baseUrl) }
+            ?.takeIf { ctx.isUsableRoute(cfg, it.baseUrl) }
             ?: throw IllegalStateException(ctx.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE))
         val token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
         if (token.isBlank()) {
@@ -488,7 +487,9 @@ internal class PlexPlaybackDelegate(
                 }
             }
         }
+        // The share login goes only to an address the user signed in with, not to one from Plex's directory.
         val effectiveRoute = if (baseRoute.tier == PlexRouteTier.LAN_HTTP &&
+            !baseRoute.fromDirectory &&
             cfg.allowSmbDirectPath &&
             targetPart != null &&
             targetPart.file.isNotBlank()

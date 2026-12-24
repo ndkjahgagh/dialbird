@@ -157,7 +157,7 @@ internal class PlexTimelineAndOutboxDelegate(
         val terminatedToastMessage: String? = withContext(ctx.ioDispatcher) {
             val cfg = runCatching { ctx.secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
             if (!cfg.isConfigured) return@withContext null
-            val ep = ctx.activeEndpoint?.takeIf { cfg.hasConfiguredBaseUrl(it.baseUrl) }
+            val ep = ctx.activeEndpoint?.takeIf { ctx.isUsableRoute(cfg, it.baseUrl) }
             val plexClient = ctx.getOrCreateClient()
             var termMessage: String? = null
 
@@ -407,7 +407,7 @@ internal class PlexTimelineAndOutboxDelegate(
         val state = ctx.ui.value
         if (!cfg.isConfigured || !ctx.isPlexModuleEnabled(state) || ctx.isPlexSessionLocked(cfg, state)) return 0
         val ep = ctx.activeEndpoint ?: router.raceEndpoints(forceRefresh = false) ?: return 0
-        if (!cfg.hasConfiguredBaseUrl(ep.baseUrl) || ctx.isPlexSessionLocked(cfg, ctx.ui.value)) return 0
+        if (!ctx.isUsableRoute(cfg, ep.baseUrl) || ctx.isPlexSessionLocked(cfg, ctx.ui.value)) return 0
         val configuredServerId = cfg.serverMachineId.trim()
         val endpointServerId = ep.machineIdentifier.trim()
         if (configuredServerId.isNotEmpty() && endpointServerId.isNotEmpty() && configuredServerId != endpointServerId) {
@@ -460,7 +460,7 @@ internal class PlexTimelineAndOutboxDelegate(
         val reachedThreshold = dur > 0L && (safePos * 100.0 >= dur.toDouble() * thresholdPercent)
         // Keep a session's token paired with its original server, including while disconnecting.
         val capturedBase = plan.apiBaseUrl.takeIf { it.isNotBlank() && plan.token.isNotBlank() }
-        val resolvedBaseUrl = capturedBase ?: fallbackBaseUrl.takeIf { cfg.hasConfiguredBaseUrl(it) }
+        val resolvedBaseUrl = capturedBase ?: fallbackBaseUrl.takeIf { ctx.isUsableRoute(cfg, it) }
         ctx.plexReportMutex.withLock {
             if (plan.sessionIdentifier.isNotBlank()) {
                 if (plan.sessionIdentifier in stoppedSessions) return@withLock
@@ -556,7 +556,7 @@ internal class PlexTimelineAndOutboxDelegate(
         val prevTranscode = ctx.takeActiveTranscodeSession(null)
         ctx.plexClientInstance = null
         ctx.plexBackgroundResumePosMs = PlaybackConstants.TIME_UNSET
-        ctx.plexSessionGen.incrementAndGet()
+        ctx.nextPlexSession()
         ctx.plexAuthAttemptGen.incrementAndGet()
         cancelOtherJobs()
         stopTimelineHeartbeat()
