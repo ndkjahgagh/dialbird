@@ -21,6 +21,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- When a recording is refused, the reason is shown beside the buttons. On a TV it was out of sight below the window.
+- After a jump to another day, the TV guide shows which day it is.
 - "Add source" on the empty guide and on Home opens the Sources section of Settings instead of App Features.
 - On Apple devices, a portal channel that could not be opened now shows an error. In Multi-View it can no longer end the app.
 

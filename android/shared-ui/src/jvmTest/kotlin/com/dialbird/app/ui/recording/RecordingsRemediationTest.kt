@@ -15,11 +15,14 @@ import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasSetTextAction
@@ -31,6 +34,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runComposeUiTest
+import androidx.compose.ui.test.runDesktopComposeUiTest
 import androidx.compose.ui.unit.dp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.data.config.CommercialSkipMode
@@ -525,6 +529,59 @@ class RecordingsRemediationTest {
             harness.cleanup()
         }
     }
+
+    @Test
+    fun aRefusedRecordingIsExplainedInViewOnATvSizedScreen() = recordDialogOnATv(sourceId = "src-1") {
+        onNodeWithText("Record now").performClick()
+        waitForIdle()
+        onNodeWithText("This programme has ended.").assertIsDisplayed()
+    }
+
+    @Test
+    fun aJellyfinChannelSaysItCannotBeRecordedBeforeAnythingIsPressed() =
+        recordDialogOnATv(sourceId = SourceType.JELLYFIN_LIVE_SOURCE_ID) {
+            onNodeWithText("cannot record channels from Jellyfin", substring = true).assertIsDisplayed()
+            onNodeWithText("Record now").assertIsNotEnabled()
+            onNodeWithText("Cancel").assertIsDisplayed().assertIsEnabled()
+        }
+
+    @OptIn(ExperimentalTestApi::class)
+    private fun recordDialogOnATv(sourceId: String, check: ComposeUiTest.() -> Unit) =
+        runDesktopComposeUiTest(width = 960, height = 420) {
+            val channel = ChannelEntity(
+                channelId = "ch-tv-1",
+                sourceId = sourceId,
+                streamRef = "https://example.invalid/live/1.m3u8",
+                title = "News 1",
+                visibility = "visible",
+            )
+            val harness = createStoreHarness { _, _ -> }
+            try {
+                val nowSec = System.currentTimeMillis() / 1000L
+                setContent {
+                    CompositionLocalProvider(
+                        LocalIsTvDevice provides true,
+                        LocalDialbirdPlatformUi provides remember { object : PlatformUiBridge {} },
+                    ) {
+                        DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
+                            RecordDialog(
+                                channel = channel,
+                                programTitle = "Ended Show",
+                                startSec = nowSec - 3600L,
+                                endSec = nowSec - 30L,
+                                zone = TimeZone.getTimeZone("UTC"),
+                                viewModel = harness.store,
+                                onDismiss = {},
+                            )
+                        }
+                    }
+                }
+                waitForIdle()
+                check()
+            } finally {
+                harness.cleanup()
+            }
+        }
 
     // ==================== P1-13: Dispatcharr Bookmark Preservation on Failed Seek ====================
 

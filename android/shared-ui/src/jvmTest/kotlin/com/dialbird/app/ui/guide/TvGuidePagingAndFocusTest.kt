@@ -10,6 +10,7 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
@@ -73,6 +74,10 @@ import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.withTestDialbirdStore
 import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.vm.core.StorePlatformHost
+import com.dialbird.shared.ui.generated.resources.common_now
+import com.dialbird.shared.ui.generated.resources.common_tomorrow
+import com.dialbird.shared.ui.generated.resources.guide_date_time
+import com.dialbird.shared.ui.generated.resources.guide_column_channel
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -517,6 +522,42 @@ class TvGuidePagingAndFocusTest {
                 onAllNodes(guideCell("Alpha Hour 0")).fetchSemanticsNodes().isEmpty() &&
                     onAllNodes(guideCell("Alpha Hour") and isFocused()).fetchSemanticsNodes().isNotEmpty()
             }
+        }
+    }
+
+    @Test
+    fun theTvGuideHeaderNamesTheDayAfterAJumpAndReturnsToTheColumnTitleNow() {
+        val utc = ZoneId.of("UTC")
+        val slotFloor = GuideTimeGrid.localSlotFloorSec(System.currentTimeMillis() / 1000L, utc)
+        val tomorrow = slotFloor + 86_400L
+        withTvGuide(
+            gridMode = true,
+            programs = listOf(
+                sampleProgram("Alpha Today", slotFloor, slotFloor + 3_600L, sourceId = "src-ui"),
+                sampleProgram("Alpha Tomorrow", tomorrow, tomorrow + 3_600L, sourceId = "src-ui"),
+            ),
+        ) {
+            val columnTitle = runBlocking { getString(Res.string.guide_column_channel) }
+            val pickerLabel = runBlocking { getString(Res.string.guide_date_time) }
+            val tomorrowLabel = runBlocking { getString(Res.string.common_tomorrow) }
+            val nowLabel = runBlocking { getString(Res.string.common_now) }
+            val day = LocaleFormatters.formatDayDate(tomorrow * 1000L, utc, Locale.ENGLISH)
+            awaitNode(guideCell("Alpha Today"))
+            onNodeWithText(columnTitle).assertExists()
+
+            onNode(hasText(pickerLabel) and isFocusable()).performClick()
+            awaitNode(isDialog())
+            onNode(hasText(tomorrowLabel) and isFocusable()).performClick()
+            awaitNode(guideCell("Alpha Tomorrow"))
+            waitForIdle()
+            onAllNodes(isDialog()).assertCountEquals(0)
+            onNodeWithText(day).assertExists()
+            onNodeWithText(columnTitle).assertDoesNotExist()
+
+            onAllNodes(hasText(nowLabel) and isFocusable()).onFirst().performClick()
+            awaitNode(guideCell("Alpha Today"))
+            onNodeWithText(columnTitle).assertExists()
+            onNodeWithText(day).assertDoesNotExist()
         }
     }
 

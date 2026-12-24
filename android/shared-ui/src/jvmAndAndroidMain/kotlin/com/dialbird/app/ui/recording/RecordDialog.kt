@@ -41,6 +41,7 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.recording.RecordingTarget
 import com.dialbird.app.ui.AdaptiveDialogScaffold
@@ -55,6 +56,7 @@ import com.dialbird.app.ui.rememberPlatformExactAlarmSettingsLauncher
 import com.dialbird.app.ui.rememberPlatformNotificationPermissionRequester
 import com.dialbird.app.ui.theme.*
 import com.dialbird.shared.ui.generated.resources.*
+import com.dialbird.shared.ui.generated.resources.err_recording_jellyfin_live
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -236,6 +238,11 @@ fun RecordDialog(
     val errFutureTime = stringResource(Res.string.recordings_err_future_time)
     val errProgrammeEnded = stringResource(Res.string.recordings_programme_ended)
     val errDurationRange = stringResource(Res.string.recordings_err_duration_range)
+    val notRecordable = if (channel.sourceId == SourceType.JELLYFIN_LIVE_SOURCE_ID) {
+        stringResource(Res.string.err_recording_jellyfin_live)
+    } else {
+        null
+    }
     val errRecordFailed = stringResource(Res.string.common_error_prefix, stringResource(Res.string.recordings_status_failed))
     val grantExactAlarm = rememberPlatformExactAlarmSettingsLauncher(
         onReturned = { exact = platformUi.hasExactAlarmPermission() },
@@ -263,102 +270,153 @@ fun RecordDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         maxWidth = 560.dp,
         dismissEnabled = !busy,
-        initialFocusRequester = if (confirmPreemption) first else primary,
+        initialFocusRequester = if (confirmPreemption || notRecordable != null) first else primary,
         footer = {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                DialbirdActionPill(
-                    stringResource(if (confirmPreemption && !followCapture) Res.string.recordings_keep_watching else Res.string.common_cancel),
-                    focusRequester = first,
-                    enabled = !busy,
-                    onClick = onDismiss,
-                )
-                // UI-P1-18: Keep Schedule actionable when exact-alarm permission is missing so tapping it
-                // directly opens Android's exact-alarm grant screen instead of silently disabling.
-                DialbirdActionPill(
-                    stringResource(
-                        when {
-                            !targetingServer && timed && !exact && PlatformSystemInfo.sdkInt >= 31 -> Res.string.recordings_allow_scheduled
-                            timed -> Res.string.recordings_schedule_action
-                            followCapture -> Res.string.recordings_record_now
-                            confirmPreemption -> Res.string.recordings_stop_and_record
-                            else -> Res.string.recordings_record_now
-                        }
-                    ),
-                    focusRequester = primary,
-                    selected = true,
-                    enabled = !busy,
-                ) {
-                    if (!targetingServer && timed && !exact && PlatformSystemInfo.sdkInt >= 31) {
-                        grantExactAlarm()
-                        return@DialbirdActionPill
-                    }
-                    val now = System.currentTimeMillis()
-                    val window = validateRecordWindow(
-                        fromGuide = fromGuide,
-                        timed = timed,
-                        nowMs = now,
-                        guideStartSec = startSec,
-                        guideEndSec = endSec,
-                        customStartMs = startMs,
-                        durationMinutesText = minutes,
+            // Beside the buttons, because the end of the scrolling part is out of sight on a TV.
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                (notRecordable ?: error)?.let {
+                    Text(
+                        it,
+                        color = DialbirdRose,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
-                    val validWindow = when (window) {
-                        is RecordWindowResult.Valid -> window
-                        RecordWindowResult.ErrFutureTime -> {
-                            error = errFutureTime
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DialbirdActionPill(
+                        stringResource(if (confirmPreemption && !followCapture) Res.string.recordings_keep_watching else Res.string.common_cancel),
+                        focusRequester = first,
+                        enabled = !busy,
+                        onClick = onDismiss,
+                    )
+                    // UI-P1-18: Keep Schedule actionable when exact-alarm permission is missing so tapping it
+                    // directly opens Android's exact-alarm grant screen instead of silently disabling.
+                    DialbirdActionPill(
+                        stringResource(
+                            when {
+                                !targetingServer && timed && !exact && PlatformSystemInfo.sdkInt >= 31 -> Res.string.recordings_allow_scheduled
+                                timed -> Res.string.recordings_schedule_action
+                                followCapture -> Res.string.recordings_record_now
+                                confirmPreemption -> Res.string.recordings_stop_and_record
+                                else -> Res.string.recordings_record_now
+                            }
+                        ),
+                        focusRequester = primary,
+                        selected = true,
+                        enabled = !busy && notRecordable == null,
+                    ) {
+                        if (!targetingServer && timed && !exact && PlatformSystemInfo.sdkInt >= 31) {
+                            grantExactAlarm()
                             return@DialbirdActionPill
                         }
-                        RecordWindowResult.ErrProgrammeEnded -> {
-                            error = errProgrammeEnded
+                        val now = System.currentTimeMillis()
+                        val window = validateRecordWindow(
+                            fromGuide = fromGuide,
+                            timed = timed,
+                            nowMs = now,
+                            guideStartSec = startSec,
+                            guideEndSec = endSec,
+                            customStartMs = startMs,
+                            durationMinutesText = minutes,
+                        )
+                        val validWindow = when (window) {
+                            is RecordWindowResult.Valid -> window
+                            RecordWindowResult.ErrFutureTime -> {
+                                error = errFutureTime
+                                return@DialbirdActionPill
+                            }
+                            RecordWindowResult.ErrProgrammeEnded -> {
+                                error = errProgrammeEnded
+                                return@DialbirdActionPill
+                            }
+                            RecordWindowResult.ErrDurationRange -> {
+                                error = errDurationRange
+                                return@DialbirdActionPill
+                            }
+                        }
+                        val ms = validWindow.startMs
+                        val until = validWindow.endMs
+                        if (followCapture && canFollow && ms <= now) {
+                            if (!viewModel.canRecordAndWatch(channel, desktop)) {
+                                error = followUnavailable
+                                return@DialbirdActionPill
+                            }
+                            busy = true
+                            error = null
+                            scope.launch {
+                                val failure = try {
+                                    val priorToast = viewModel.toastState.value
+                                    val priorRecIds = viewModel.uiState.value.recordings.mapTo(HashSet()) { it.id }
+                                    viewModel.recordAndWatch(
+                                        channel = channel,
+                                        title = title.trim(),
+                                        startMs = ms,
+                                        endMs = until,
+                                        postPadding = postPaddingMin,
+                                        desktop = desktop,
+                                        unavailableMessage = followUnavailable,
+                                    )
+                                    val settled = withTimeoutOrNull(1_500L) {
+                                        combine(viewModel.uiState, viewModel.toastState) { st, toast -> st to toast }
+                                            .first { (st, toast) ->
+                                                val hasNewRec = st.recordings.any {
+                                                    it.id !in priorRecIds && it.channelId == channel.channelId
+                                                }
+                                                val handedOff = !st.singlePlayer.isSinglePlayerOpen &&
+                                                    st.activeSection == NavSection.RECORDINGS
+                                                hasNewRec || handedOff || (toast != null && toast !== priorToast)
+                                            }
+                                    }
+                                    val curState = settled?.first ?: viewModel.uiState.value
+                                    val curToast = settled?.second ?: viewModel.toastState.value
+                                    val started = curState.recordings.any {
+                                        it.id !in priorRecIds && it.channelId == channel.channelId
+                                    } || (!curState.singlePlayer.isSinglePlayerOpen && curState.activeSection == NavSection.RECORDINGS)
+                                    when {
+                                        started -> null
+                                        curToast != null && curToast !== priorToast -> curToast.message
+                                        else -> followUnavailable
+                                    }
+                                } catch (c: CancellationException) {
+                                    throw c
+                                } catch (t: Throwable) {
+                                    t.message?.takeIf { it.isNotBlank() } ?: errRecordFailed
+                                } finally {
+                                    busy = false
+                                }
+                                if (failure == null) {
+                                    onDismiss()
+                                } else {
+                                    error = failure
+                                }
+                            }
                             return@DialbirdActionPill
                         }
-                        RecordWindowResult.ErrDurationRange -> {
-                            error = errDurationRange
-                            return@DialbirdActionPill
-                        }
-                    }
-                    val ms = validWindow.startMs
-                    val until = validWindow.endMs
-                    if (followCapture && canFollow && ms <= now) {
-                        if (!viewModel.canRecordAndWatch(channel, desktop)) {
-                            error = followUnavailable
+                        val localStart = if (timed || fromGuide) maxOf(now, ms - prePaddingMin * 60_000L) else ms
+                        if (!targetingServer && localStart <= now && !confirmPreemption && viewModel.recordingWillInterruptViewing(channel)) {
+                            confirmPreemption = true
                             return@DialbirdActionPill
                         }
                         busy = true
-                        error = null
                         scope.launch {
-                            val failure = try {
-                                val priorToast = viewModel.toastState.value
-                                val priorRecIds = viewModel.uiState.value.recordings.mapTo(HashSet()) { it.id }
-                                viewModel.recordAndWatch(
-                                    channel = channel,
-                                    title = title.trim(),
-                                    startMs = ms,
-                                    endMs = until,
-                                    postPadding = postPaddingMin,
-                                    desktop = desktop,
-                                    unavailableMessage = followUnavailable,
-                                )
-                                val settled = withTimeoutOrNull(1_500L) {
-                                    combine(viewModel.uiState, viewModel.toastState) { st, toast -> st to toast }
-                                        .first { (st, toast) ->
-                                            val hasNewRec = st.recordings.any {
-                                                it.id !in priorRecIds && it.channelId == channel.channelId
-                                            }
-                                            val handedOff = !st.singlePlayer.isSinglePlayerOpen &&
-                                                st.activeSection == NavSection.RECORDINGS
-                                            hasNewRec || handedOff || (toast != null && toast !== priorToast)
-                                        }
-                                }
-                                val curState = settled?.first ?: viewModel.uiState.value
-                                val curToast = settled?.second ?: viewModel.toastState.value
-                                val started = curState.recordings.any {
-                                    it.id !in priorRecIds && it.channelId == channel.channelId
-                                } || (!curState.singlePlayer.isSinglePlayerOpen && curState.activeSection == NavSection.RECORDINGS)
-                                when {
-                                    started -> null
-                                    curToast != null && curToast !== priorToast -> curToast.message
-                                    else -> followUnavailable
+                            error = try {
+                                if (targetingServer) {
+                                    viewModel.scheduleDispatcharrRecording(
+                                        channel = channel,
+                                        title = title.trim(),
+                                        startMs = ms,
+                                        endMs = until,
+                                        prePaddingMin = if (timed || fromGuide) prePaddingMin else 0,
+                                        postPaddingMin = postPaddingMin,
+                                    )
+                                } else {
+                                    viewModel.addRecording(
+                                        channel = channel,
+                                        title = title.trim(),
+                                        startMs = ms,
+                                        endMs = until,
+                                        prePaddingMin = if (timed || fromGuide) prePaddingMin else 0,
+                                        postPaddingMin = postPaddingMin,
+                                    )
                                 }
                             } catch (c: CancellationException) {
                                 throw c
@@ -367,49 +425,8 @@ fun RecordDialog(
                             } finally {
                                 busy = false
                             }
-                            if (failure == null) {
-                                onDismiss()
-                            } else {
-                                error = failure
-                            }
+                            if (error == null) onDismiss()
                         }
-                        return@DialbirdActionPill
-                    }
-                    val localStart = if (timed || fromGuide) maxOf(now, ms - prePaddingMin * 60_000L) else ms
-                    if (!targetingServer && localStart <= now && !confirmPreemption && viewModel.recordingWillInterruptViewing(channel)) {
-                        confirmPreemption = true
-                        return@DialbirdActionPill
-                    }
-                    busy = true
-                    scope.launch {
-                        error = try {
-                            if (targetingServer) {
-                                viewModel.scheduleDispatcharrRecording(
-                                    channel = channel,
-                                    title = title.trim(),
-                                    startMs = ms,
-                                    endMs = until,
-                                    prePaddingMin = if (timed || fromGuide) prePaddingMin else 0,
-                                    postPaddingMin = postPaddingMin,
-                                )
-                            } else {
-                                viewModel.addRecording(
-                                    channel = channel,
-                                    title = title.trim(),
-                                    startMs = ms,
-                                    endMs = until,
-                                    prePaddingMin = if (timed || fromGuide) prePaddingMin else 0,
-                                    postPaddingMin = postPaddingMin,
-                                )
-                            }
-                        } catch (c: CancellationException) {
-                            throw c
-                        } catch (t: Throwable) {
-                            t.message?.takeIf { it.isNotBlank() } ?: errRecordFailed
-                        } finally {
-                            busy = false
-                        }
-                        if (error == null) onDismiss()
                     }
                 }
             }
@@ -632,13 +649,6 @@ fun RecordDialog(
                         notifyPromptCount++
                     }
                 }
-            }
-            error?.let {
-                Text(
-                    it,
-                    color = DialbirdRose,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                )
             }
         }
         LaunchedEffect(confirmPreemption) {

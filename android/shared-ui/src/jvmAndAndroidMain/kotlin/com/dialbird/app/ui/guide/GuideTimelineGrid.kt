@@ -963,7 +963,15 @@ internal fun VirtualizedTimelineEpgView(
                 Box(
                     modifier = Modifier.width(channelColWidth).padding(horizontal = 12.dp, vertical = if (state.isTvDevice) 2.dp else 6.dp),
                 ) {
-                    Text(stringResource(Res.string.guide_column_channel), color = DialbirdTextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    // On TV the date controls close after a jump, so the header has to say which day is shown.
+                    val shownDay = activeDayDateLabel.takeIf { state.isTvDevice && it.isNotEmpty() }
+                    Text(
+                        text = shownDay ?: stringResource(Res.string.guide_column_channel),
+                        color = if (shownDay != null) DialbirdAccentText else DialbirdTextMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
                 }
                 Row(
                     modifier = Modifier
