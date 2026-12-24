@@ -232,6 +232,9 @@ interface ChannelDao {
     )
     suspend fun restoreUnmatchedStagingGroups(sourceId: String, groups: List<String>): Int
 
+    @Query("UPDATE channels_staging SET visibility = 'visible', bucket = rawGroup WHERE sourceId = :sourceId AND visibility IN ('import_fallback', 'hidden_pool')")
+    suspend fun restoreStagingFallbackAndHiddenPool(sourceId: String): Int
+
     @Query("UPDATE channels_staging SET visibility = 'visible', bucket = rawGroup WHERE sourceId = :sourceId")
     suspend fun keepStagingOriginalGroups(sourceId: String): Int
 

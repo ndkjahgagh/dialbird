@@ -40,6 +40,10 @@ data class ParentRules(
         if (channels.isEmpty()) emptySet()
         else channels.mapNotNullTo(HashSet()) { if (it.startsWith(FEED_LOCK_PREFIX)) it.removePrefix(FEED_LOCK_PREFIX) else null }
     }
+    private val exactFeedIds: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (channels.isEmpty()) emptySet()
+        else channels.mapNotNullTo(HashSet()) { if (it.startsWith(EXACT_FEED_LOCK_PREFIX)) it.removePrefix(EXACT_FEED_LOCK_PREFIX) else null }
+    }
     private val adultCacheLock = SynchronizedObject()
     private val adultGroupCache = HashMap<String, Boolean>()
 
@@ -68,10 +72,10 @@ data class ParentRules(
         return blockAdult && isAdultGroupCached(group)
     }
 
-    /** A lock stored without a country suffix covers every country's copy of that feed. */
+    /** A legacy unsuffixed `feed:` lock covers every country's copy of that feed; `efeed:` matches only the exact key (P06-01). */
     private fun isFeedLocked(identity: String): Boolean {
-        if (identity.isEmpty() || feedIds.isEmpty()) return false
-        if (identity in feedIds) return true
+        if (identity.isEmpty() || (feedIds.isEmpty() && exactFeedIds.isEmpty())) return false
+        if (identity in exactFeedIds || identity in feedIds) return true
         val unsuffixed = ChannelFeedKeys.withoutRegion(identity) ?: return false
         return unsuffixed in feedIds
     }
@@ -88,13 +92,20 @@ data class ParentRules(
     fun toggleChannelLock(channel: ChannelEntity, idsByCanonicalKey: Map<String, Set<String>>): ParentRules {
         val key = channel.canonicalKey
         if (!isChannelLocked(channel, idsByCanonicalKey)) {
-            val added = if (key.isEmpty()) setOf(channel.channelId) else setOf(FEED_LOCK_PREFIX + key, channel.channelId)
+            val added = if (key.isEmpty()) {
+                setOf(channel.channelId)
+            } else {
+                // P06-01: Write exact-feed prefix for untagged stations so locking untagged never locks UK/IE copies.
+                val prefix = if (ChannelFeedKeys.withoutRegion(key) == null) EXACT_FEED_LOCK_PREFIX else FEED_LOCK_PREFIX
+                setOf(prefix + key, channel.channelId)
+            }
             return copy(channels = channels + added)
         }
         val next = channels.toMutableSet()
         next.remove(channel.channelId)
         if (key.isNotEmpty()) {
             next.remove(FEED_LOCK_PREFIX + key)
+            next.remove(EXACT_FEED_LOCK_PREFIX + key)
             next.removeAll(idsByCanonicalKey[key].orEmpty())
             val unsuffixed = ChannelFeedKeys.withoutRegion(key)
             val shared = unsuffixed ?: key
@@ -105,9 +116,8 @@ data class ParentRules(
                     if (otherKey == shared) {
                         // Restoring the unsuffixed lock would lock this channel again.
                         next.addAll(ids)
-                    } else if (ChannelFeedKeys.withoutRegion(otherKey) == shared &&
-                        (unsuffixed != null || ids.any { it in channels })
-                    ) {
+                    } else if (ChannelFeedKeys.withoutRegion(otherKey) == shared) {
+                        // P06-01: Always preserve every other regional feed covered by a legacy unsuffixed lock.
                         next.add(FEED_LOCK_PREFIX + otherKey)
                     }
                 }
@@ -129,6 +139,7 @@ data class ParentRules(
     companion object {
         private const val MAX_ADULT_GROUP_CACHE_ENTRIES = 4096
         private const val FEED_LOCK_PREFIX = "feed:"
+        private const val EXACT_FEED_LOCK_PREFIX = "efeed:"
     }
 }
 

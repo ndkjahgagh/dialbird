@@ -67,7 +67,7 @@ internal class DvrStreamRequestResolver(
             }
         }
         if (title.isEmpty()) return null
-        val enabled = dao.getAllEnabledChannels().filter { it.sourceId == rec.sourceId }
+        val enabled = dao.getBySource(rec.sourceId)
         val exact = enabled.filter { it.title.trim().equals(title, ignoreCase = true) }
         val matches = exact.ifEmpty {
             val target = normalizeChannelTitle(title)
@@ -131,11 +131,10 @@ internal class DvrStreamRequestResolver(
         val enabledSources = db.playlistSourceDao().getEnabled()
         val enabledById = enabledSources.associateBy { it.id }
         val sourceTypeBySourceId = enabledSources.associate { it.id to it.sourceType }
-        val channelPrefsById = db.channelPrefDao().getAll().associateBy { it.channelId }
         val seenPeerIds = HashSet<String>().apply { add(channel.channelId) }
         val peers = ArrayList<Pair<ChannelEntity, PlaylistSourceEntity>>(4)
 
-        val explicitId = channelPrefsById[channel.channelId]?.backupChannelId?.trim()
+        val explicitId = db.channelPrefDao().getById(channel.channelId)?.backupChannelId?.trim()
         if (!explicitId.isNullOrEmpty() && seenPeerIds.add(explicitId)) {
             val explicitCh = db.channelDao().getById(explicitId)
             val explicitSrc = explicitCh?.let { enabledById[it.sourceId] }

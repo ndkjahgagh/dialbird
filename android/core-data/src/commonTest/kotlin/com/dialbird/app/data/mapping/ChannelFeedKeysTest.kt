@@ -66,7 +66,7 @@ class ChannelFeedKeysTest {
         assertEquals(emptySet(), all.channels)
 
         val fromUntagged = rules("feed:lin:BBC ONE", "uk").toggleChannelLock(untagged, ids)
-        assertEquals(setOf("uk", "uk-copy"), fromUntagged.lockedIds())
+        assertEquals(setOf("uk", "uk-copy", "ie"), fromUntagged.lockedIds())
     }
 
     @Test

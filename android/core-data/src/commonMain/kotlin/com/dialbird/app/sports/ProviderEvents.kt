@@ -79,7 +79,7 @@ object ProviderEvents {
         fun add(channel: ChannelEntity, title: String, guide: EpgProgramEntity?) {
             val name = title.replace(prefix, "").replace(quality, "").trim()
             if (!SmartChannelMapper.isNamedProviderEvent(name)) return
-            if (guide != null && SmartChannelMapper.isGuideFiller(name)) return
+            if (guide != null && (SmartChannelMapper.isGuideFiller(name) || SmartChannelMapper.isGuideFiller(guide.subtitle))) return
             val start = guide?.startEpochSec ?: 0L
             val completed = guide != null && guide.endEpochSec <= now
             val catchup = guide != null && completed && StreamUrlResolver.isCatchupAvailable(channel, guide, now)

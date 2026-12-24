@@ -9,6 +9,7 @@ object StorageMaintenancePolicy {
     enum class VacuumEligibility {
         ELIGIBLE,
         INSUFFICIENT_FREE_SPACE,
+        INSUFFICIENT_MEMORY,
         BELOW_SUGGESTION_THRESHOLD,
     }
 
@@ -38,14 +39,25 @@ object StorageMaintenancePolicy {
                 (usableDiskBytes < 0L || usableDiskBytes >= databaseBytes)
     }
 
+    /**
+     * P07-03: Dialbird opens SQLite with `PRAGMA temp_store = MEMORY` (and bundled SQLite uses
+     * `TEMP_STORE=3`), so `VACUUM` buffers its temporary copy in RAM rather than on disk.
+     * Callers that know free/available heap memory pass [availableRamBytes] to avoid OOM kills on TV sticks.
+     */
     fun evaluateVacuumEligibility(
         databaseBytes: Long,
         freelistBytes: Long,
         usableDiskBytes: Long,
         force: Boolean = false,
+        availableRamBytes: Long = -1L,
     ): VacuumEligibility {
-        if (usableDiskBytes in 0L until databaseBytes.coerceAtLeast(0L)) {
+        val dbBytes = databaseBytes.coerceAtLeast(0L)
+        if (usableDiskBytes in 0L until dbBytes) {
             return VacuumEligibility.INSUFFICIENT_FREE_SPACE
+        }
+        val expectedCompactBytes = (dbBytes - freelistBytes.coerceAtLeast(0L)).coerceAtLeast(0L)
+        if (availableRamBytes in 0L until expectedCompactBytes) {
+            return VacuumEligibility.INSUFFICIENT_MEMORY
         }
         if (!force && freelistBytes < SUGGEST_VACUUM_RECLAIMABLE_BYTES) {
             return VacuumEligibility.BELOW_SUGGESTION_THRESHOLD

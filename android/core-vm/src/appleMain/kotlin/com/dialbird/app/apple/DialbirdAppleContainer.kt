@@ -1105,6 +1105,7 @@ class AppleStorePlatformHost(
             }
         },
         guideHealthStore = GuideHealthStore(storagePath = "$baseDir/${GuideHealthStore.FILE_NAME}".toPath()),
+        extraEpgScopePrefs = prefs,
     )
 
     private val startupCatalogFile = "$baseDir/cache/${StartupCatalogCache.FILE_NAME}"

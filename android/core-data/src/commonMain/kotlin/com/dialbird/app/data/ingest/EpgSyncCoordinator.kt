@@ -328,7 +328,12 @@ internal object EpgSyncCoordinator {
                 targetStaging: String,
                 promoteToParentStaging: Boolean,
                 feedKey: Long,
+                feedUrl: String,
+                allowPrivateLan: Boolean,
             ): XmltvParseStats {
+                val lanPin = if (allowPrivateLan) {
+                    feedUrl.toParsedHttpUrlOrNull()?.let { LanArtworkOriginPolicy.pinOf(it.host, it.port) }
+                } else null
                 val same = UnchangedRows()
                 val stats = condRes.response.use { resp ->
                     XmltvStreamParser.parseAndStreamBatchesAsync(
@@ -344,6 +349,7 @@ internal object EpgSyncCoordinator {
                         fallbackTargets = fallbackTargets,
                         sourceLocalIds = sourceLocalIds,
                         deferCatchupPublication = true,
+                        lanOrigin = lanPin,
                     ) { batch ->
                         db.stageAgainstLive(source.id, targetStaging, batch, same, feedKey)
                     }
@@ -465,7 +471,14 @@ internal object EpgSyncCoordinator {
                                     succeededFeedKeys.add(feedKey)
                                 }
                                 is ConditionalBufferedResult.Modified -> {
-                                    val stats = ingestModifiedFeed(condRes, targetStaging, promoteToParentStaging, feedKey)
+                                    val stats = ingestModifiedFeed(
+                                        condRes,
+                                        targetStaging,
+                                        promoteToParentStaging,
+                                        feedKey,
+                                        feedUrl = candidateUrl,
+                                        allowPrivateLan = zonePolicy.allowPrivateLan,
+                                    )
                                     val kept = if (commitSingleFeed) {
                                         commitStagedEpgLocked(stats.programsKept)
                                     } else {

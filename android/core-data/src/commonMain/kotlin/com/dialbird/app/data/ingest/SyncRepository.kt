@@ -22,6 +22,7 @@ import com.dialbird.app.data.db.stageAgainstLive
 import com.dialbird.app.data.db.UnchangedRows
 import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.mapping.SmartChannelMapper
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.platformIoDispatcher
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.recording.ProviderQuota
@@ -1060,6 +1061,7 @@ class SyncRepository(
             }
             if (removedProgress.isNotEmpty()) onProgressRemoved(removedProgress)
             secretProvider.deleteSecrets(sourceId)
+            StalkerPortal.invalidateSharedSession(sourceId)
             // Purge deleted credentials & LAN artwork origin pins from in-memory resolver immediately (P1-45).
             runCatching { refreshActiveConfiguredSecrets() }
             DialbirdDatabase.runWalMaintenance(db, truncate = true)
@@ -1590,6 +1592,9 @@ class SyncRepository(
                                 is ConditionalBufferedResult.Modified -> {
                                     val same = UnchangedRows()
                                     val unchanged = mapOf(feedKey to same)
+                                    val lanPin = if (zonePolicy.allowPrivateLan) {
+                                        url.toParsedHttpUrlOrNull()?.let { LanArtworkOriginPolicy.pinOf(it.host, it.port) }
+                                    } else null
                                     val stats = condRes.response.use { resp ->
                                         db.epgProgramDao().deleteStagingBySource(stagingId)
                                         XmltvStreamParser.parseAndStreamBatchesAsync(
@@ -1604,6 +1609,7 @@ class SyncRepository(
                                             fallbackCharsetName = resp.charsetName,
                                             fallbackTargets = fallbackTargets,
                                             deferCatchupPublication = true,
+                                            lanOrigin = lanPin,
                                         ) { batch ->
                                             db.stageAgainstLive(src.id, stagingId, batch, same, feedKey)
                                         }

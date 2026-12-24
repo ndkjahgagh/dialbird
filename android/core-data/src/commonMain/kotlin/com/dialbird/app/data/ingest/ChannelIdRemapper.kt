@@ -298,7 +298,13 @@ internal object ChannelIdRemapper {
             for ((rec, targetId) in recsToRemap) {
                 val occupant = db.recordingDao().findBySlot(targetId, rec.startMs)
                 if (occupant != null && occupant.id != rec.id) {
-                    db.recordingDao().deleteIdle(rec.id)
+                    // X4-03: Replace stale Failed/Skipped/Dismissed occupants instead of dropping a valid Scheduled booking.
+                    if (occupant.status in setOf("Failed", "Skipped", "Dismissed")) {
+                        db.recordingDao().deleteIdle(occupant.id)
+                        db.recordingDao().updateScheduledChannelId(rec.id, targetId)
+                    } else {
+                        db.recordingDao().deleteIdle(rec.id)
+                    }
                 } else {
                     db.recordingDao().updateScheduledChannelId(rec.id, targetId)
                 }

@@ -63,6 +63,9 @@ internal class PlaylistIngestContext(
     var rawCount: Int = 0
     var visibleCount: Int = 0
         private set
+    /** Visible linear channels outside `Live Events` — event-only imports must still trigger Smart fallback (A4). */
+    var nonEventVisibleCount: Int = 0
+        private set
     var fallbackNotice: String = ""
     val seenIds = HashSet<String>()
 
@@ -95,6 +98,7 @@ internal class PlaylistIngestContext(
         hiddenSavedIds.clear()
         rawCount = 0
         visibleCount = 0
+        nonEventVisibleCount = 0
         parsedBeforeFilter = 0
         fallbackNotice = ""
         adjusted = false
@@ -116,7 +120,10 @@ internal class PlaylistIngestContext(
 
     /** Stages [row]. [plain] is the same channel before sealing, which gives equal text a different value each time. */
     suspend fun stage(row: ChannelEntity, plain: ChannelEntity = row) {
-        if (row.visibility == "visible") visibleCount++
+        if (row.visibility == "visible") {
+            visibleCount++
+            if (row.bucket != "Live Events") nonEventVisibleCount++
+        }
         lineupText.writeUtf8(row.channelId).writeUtf8(plain.toString()).writeUtf8("\n")
         batch.add(row.toStaging(stagingId))
         if (batch.size >= 500) flush()
@@ -230,7 +237,7 @@ internal class PlaylistIngestContext(
 
         // Smart rejection is not evidence that a provider removed a channel. Keep only
         // saved IDs in memory, and never claim an M3U ID or persist a rejected stream.
-        val fallback = visibleCount == 0 || allowedGroupKeys.isNotEmpty()
+        val fallback = nonEventVisibleCount == 0 || allowedGroupKeys.isNotEmpty()
         val tracking = !pruneCandidates.isNullOrEmpty()
         val trackM3u = m3u != null && (tracking || m3u.hasInstalledRows)
         val original = if (fallback || trackM3u) originalMapper(candidate) else null
@@ -256,7 +263,7 @@ internal class PlaylistIngestContext(
     }
 
     suspend fun finishGroups() {
-        if (visibleCount > 0) {
+        if (nonEventVisibleCount > 0) {
             // Apply the existing empty-lineup fallback per explicit group. A smart match in
             // another group must not hide a whole selected market, or revive rejected peers.
             // A line-up that is still only noted needed no such change when it was stored.
@@ -269,7 +276,9 @@ internal class PlaylistIngestContext(
             return
         }
         adjusted = true
-        val count = db.channelDao().keepStagingOriginalGroups(stagingId)
+        // Keep Live Events rows in Live Events while rescuing only import_fallback and hidden_pool rows (A4).
+        val rescued = db.channelDao().restoreStagingFallbackAndHiddenPool(stagingId)
+        val count = visibleCount + rescued
         // Only treat zero-channel outcomes as a sync warning; graceful fallback to original groups is informational, not an error.
         fallbackNotice = when {
             count > 0 -> ""
@@ -277,6 +286,7 @@ internal class PlaylistIngestContext(
             else -> ""
         }
         visibleCount = count
+        nonEventVisibleCount += rescued
     }
 
     val authenticated: suspend (XtreamAccountInfo) -> Unit = { account ->
