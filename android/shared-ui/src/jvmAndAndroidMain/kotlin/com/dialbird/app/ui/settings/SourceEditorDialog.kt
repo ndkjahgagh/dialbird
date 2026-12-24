@@ -108,6 +108,7 @@ import kotlinx.datetime.toJavaLocalDate
 import kotlinx.datetime.toKotlinLocalDate
 import kotlinx.datetime.toKotlinTimeZone
 import kotlinx.datetime.toLocalDateTime
+import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getPluralString
 import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.stringResource
@@ -1557,47 +1558,40 @@ fun SourceEditorDialog(
                     }
                 }
 
-                suspend fun prepareSource(chooseGroups: Boolean) {
+                /** Submits the source or opens its group picker. Returns the message to show if a field is refused. */
+                suspend fun prepareSource(chooseGroups: Boolean): StringResource? {
                     val trimmedName = name.trim()
                     if (trimmedName.isEmpty()) {
-                        validationError = getString(Res.string.source_err_enter_name)
-                        return
+                        return Res.string.source_err_enter_name
                     }
                     if (sourceType == SourceType.XTREAM) {
                         val base = StreamUrlResolver.normalizeXtreamBaseUrl(xtreamBase)
                         if (!StreamUrlResolver.isSafeHttpUrl(base) || xtreamUser.isBlank() || xtreamPass.isBlank()) {
-                            validationError = getString(Res.string.source_err_xtream_fields)
-                            return
+                            return Res.string.source_err_xtream_fields
                         }
                         val mirrorCandidates = parseXtreamMirrorInputs(xtreamMirrors)
                         if (mirrorCandidates.any { !StreamUrlResolver.isSafeHttpUrl(it) }) {
-                            validationError = getString(Res.string.source_err_xtream_backup)
-                            return
+                            return Res.string.source_err_xtream_backup
                         }
                         if (xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim())) {
-                            validationError = getString(Res.string.source_err_xmltv_http)
-                            return
+                            return Res.string.source_err_xmltv_http
                         }
                     } else if (sourceType == SourceType.STALKER) {
                         if (runCatching { StalkerPortal.endpoints(portalUrl) }.isFailure || !StalkerPortal.validMac(portalMac.trim())) {
-                            validationError = getString(Res.string.source_err_stalker_fields)
-                            return
+                            return Res.string.source_err_stalker_fields
                         }
                         if (portalUser.isBlank() != portalPassword.isBlank() ||
                             (xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim()))
                         ) {
-                            validationError = getString(Res.string.source_err_stalker_optional)
-                            return
+                            return Res.string.source_err_stalker_optional
                         }
                     } else if (sourceType == SourceType.HDHOMERUN) {
                         val cleanHdhr = HdHomeRunClient.normalizeBase(hdhomerunHost)
                         if (cleanHdhr.isEmpty() || !HdHomeRunClient.isValidLanBase(cleanHdhr)) {
-                            validationError = getString(Res.string.source_hdhr_err_lan_host)
-                            return
+                            return Res.string.source_hdhr_err_lan_host
                         }
                         if (xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim())) {
-                            validationError = getString(Res.string.source_err_xmltv_http)
-                            return
+                            return Res.string.source_err_xmltv_http
                         }
                         val probe = onProbeHdHomeRun
                         if (probe != null && !hdhrSaveProbeDone && !hdhrLooksLikeDispatcharr &&
@@ -1605,11 +1599,10 @@ fun SourceEditorDialog(
                         ) {
                             hdhrSaveProbeDone = true
                             val info = runSuspendCatching { probe(cleanHdhr) }.getOrNull()
-                            if (cleanHdhr != HdHomeRunClient.normalizeBase(hdhomerunHost)) return
+                            if (cleanHdhr != HdHomeRunClient.normalizeBase(hdhomerunHost)) return null
                             if (info != null && DispatcharrUrls.looksLikeDispatcharr(info.friendlyName)) {
                                 hdhrLooksLikeDispatcharr = true
-                                validationError = getString(Res.string.source_hdhr_dispatcharr_hint)
-                                return
+                                return Res.string.source_hdhr_dispatcharr_hint
                             }
                         }
                     } else if (sourceType == SourceType.DISPATCHARR) {
@@ -1623,42 +1616,35 @@ fun SourceEditorDialog(
                             apiToken = effectiveDispatcharrToken,
                         )
                         if (dspError != null) {
-                            validationError = getString(dspError)
-                            return
+                            return dspError
                         }
                     } else if (sourceType != SourceType.JELLYFIN_LIVE) {
                         val playlistRef = playlistUrl.trim()
                         val localDocument = selectedDocument == playlistRef ||
                             withContext(Dispatchers.IO) { platformUi.hasPersistedReadPermission(playlistRef) }
                         if (!localDocument && !StreamUrlResolver.isSafeHttpUrl(playlistUrl.trim())) {
-                            validationError = getString(Res.string.source_err_m3u_url)
-                            return
+                            return Res.string.source_err_m3u_url
                         }
                         if (xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim())) {
-                            validationError = getString(Res.string.source_err_xmltv_http)
-                            return
+                            return Res.string.source_err_xmltv_http
                         }
                         val sanitizedHeaderVal = StreamUrlResolver.sanitizeHeaderValue(authHeaderValue)
                         if (authHeaderValue.isNotBlank() && sanitizedHeaderVal.isEmpty()) {
-                            validationError = getString(Res.string.source_err_header_value)
-                            return
+                            return Res.string.source_err_header_value
                         }
                         if (authHeaderName.isNotBlank() && !StreamUrlResolver.isValidCustomHeaderName(authHeaderName.trim())) {
-                            validationError = getString(Res.string.source_err_header_name)
-                            return
+                            return Res.string.source_err_header_name
                         }
                     }
                     val cleanFilter = if (sourceType == SourceType.DISPATCHARR) "" else filterExpression.trim()
                     if (!SourceFilterDsl.isValid(cleanFilter)) {
                         showAdvanced = true
-                        validationError = getString(Res.string.source_err_filter)
-                        return
+                        return Res.string.source_err_filter
                     }
                     val trimmedOffset = epgOffset.trim()
                     val parsedOffset = if (trimmedOffset.isEmpty()) 0 else trimmedOffset.toIntOrNull()
                     if (parsedOffset == null || parsedOffset !in -720..720) {
-                        validationError = getString(Res.string.source_err_epg_offset)
-                        return
+                        return Res.string.source_err_epg_offset
                     }
                     val clampedOffset = parsedOffset
                     val trimmedCatchupOffset = catchupOffset.trim()
@@ -1668,8 +1654,7 @@ fun SourceEditorDialog(
                         trimmedCatchupOffset.toIntOrNull()
                     }
                     if (parsedCatchupOffset == null || parsedCatchupOffset !in -720..720) {
-                        validationError = getString(Res.string.source_err_catchup_offset)
-                        return
+                        return Res.string.source_err_catchup_offset
                     }
                     val clampedCatchupOffset = parsedCatchupOffset
                     val trimmedExpiry = manualExpiryDate.trim()
@@ -1677,10 +1662,7 @@ fun SourceEditorDialog(
                         null
                     } else {
                         SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(trimmedExpiry, activeZoneId.toKotlinTimeZone())
-                            ?: run {
-                                validationError = getString(Res.string.source_err_expiry_date)
-                                return
-                            }
+                            ?: return Res.string.source_err_expiry_date
                     }
                     val trimmedPlaylistRef = playlistUrl.trim()
                     val chosenDocument = when {
@@ -1692,8 +1674,7 @@ fun SourceEditorDialog(
                     if (chosenDocument != null) {
                         val docUri: String = chosenDocument
                         if (!withContext(Dispatchers.IO) { platformUi.takePersistableReadPermission(docUri) }) {
-                            validationError = getString(Res.string.source_err_doc_permission)
-                            return
+                            return Res.string.source_err_doc_permission
                         }
                     }
                     val id = existing?.id ?: "src_${UUID.randomUUID().toString().take(8)}"
@@ -1732,10 +1713,7 @@ fun SourceEditorDialog(
                             apiUser = dispatcharrApiUser,
                             apiPass = dispatcharrApiPass,
                             apiToken = effectiveDispatcharrToken,
-                        ) ?: run {
-                            validationError = getString(Res.string.source_dispatcharr_err_url)
-                            return
-                        }
+                        ) ?: return Res.string.source_dispatcharr_err_url
                     } else {
                         null
                     }
@@ -1788,6 +1766,7 @@ fun SourceEditorDialog(
                     } else {
                         submit(entity, secrets, clampedCatchupOffset, cleanFilter)
                     }
+                    return null
                 }
 
                 fun attemptSave(chooseGroups: Boolean) {
@@ -1801,7 +1780,7 @@ fun SourceEditorDialog(
                     preparing = true
                     editorScope.launch {
                         try {
-                            prepareSource(chooseGroups)
+                            prepareSource(chooseGroups)?.let { validationError = getString(it) }
                         } finally {
                             preparing = false
                         }
