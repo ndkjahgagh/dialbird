@@ -2428,25 +2428,28 @@ internal class SinglePlaybackCoordinator(
         singlePlayerBackupDnsIndex = backupDnsIndex
         slot0ActiveSourceId = channel.sourceId
         val baseReq = liveRequestAtDnsIndex(channel, backupDnsIndex, preparingSinglePlayer = true)
+        // A tuner gives a new address each time it is opened, in a format the server chooses.
+        val isTuner = baseReq?.url?.startsWith(StreamUrlResolver.JELLYFIN_LIVE_SCHEME) == true
+        val keptUrl = overrideUrl?.takeIf { it.isNotBlank() && !isTuner }
         val cached = if (baseReq != null && channel.drmScheme.isBlank()) {
             store.streamFormatHintCache.get(channel.channelId)?.takeIf { it.sourceId == channel.sourceId }
         } else null
         val hint = cached?.takeIf {
-            it.format != StreamFormat.AUTO && forcedFormat == StreamFormat.AUTO && overrideUrl.isNullOrBlank()
+            !isTuner && it.format != StreamFormat.AUTO && forcedFormat == StreamFormat.AUTO && keptUrl == null
         }
         val hintedEngine = cached?.engine?.takeIf {
             it != PlaybackEnginePreference.AUTO && baseReq?.preferredEngine == PlaybackEnginePreference.AUTO
         }
-        val effFormat = hint?.format ?: forcedFormat
+        val effFormat = if (isTuner) StreamFormat.AUTO else hint?.format ?: forcedFormat
         val hintedAltUrl = if (hint?.flipXtreamUrl == true && baseReq != null) {
             StreamUrlResolver.alternateXtreamLiveUrl(baseReq.url)
         } else null
         if (hint != null || hintedEngine != null) {
             slot0UsedFormatHintChannelId = channel.channelId
         }
-        if (overrideUrl.isNullOrBlank()) slot0FormatFlipUsedAltUrl = !hintedAltUrl.isNullOrBlank()
+        if (keptUrl == null) slot0FormatFlipUsedAltUrl = !hintedAltUrl.isNullOrBlank()
         val req = when {
-            baseReq != null && !overrideUrl.isNullOrBlank() -> baseReq.copy(url = overrideUrl)
+            baseReq != null && keptUrl != null -> baseReq.copy(url = keptUrl)
             baseReq != null && !hintedAltUrl.isNullOrBlank() -> baseReq.copy(url = hintedAltUrl)
             else -> baseReq
         }?.let { if (hintedEngine != null) it.copy(preferredEngine = hintedEngine) else it }

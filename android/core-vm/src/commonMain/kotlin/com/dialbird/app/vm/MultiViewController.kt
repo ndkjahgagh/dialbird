@@ -1330,6 +1330,8 @@ class MultiViewController(
             }
             return
         }
+        // A tuner gives a new address each time it is opened, in a format the server chooses.
+        val isTuner = baseReq.url.startsWith(StreamUrlResolver.JELLYFIN_LIVE_SCHEME)
         if (resetRecovery) {
             retriedChannels.remove(ch.channelId)
             flippedUrlsByTile.remove(tileIndex)
@@ -1349,6 +1351,7 @@ class MultiViewController(
             val prevUrl = prevSlot?.currentStreamUrl.orEmpty()
             val prevFormat = prevSlot?.currentFormat ?: StreamFormat.AUTO
             when {
+                isTuner -> flippedUrlsByTile.remove(tileIndex)
                 !overrideUrl.isNullOrBlank() -> {
                     flippedUrlsByTile[tileIndex] = overrideUrl
                     tileFormatFlipAltUrl[tileIndex] = true
@@ -1365,7 +1368,7 @@ class MultiViewController(
             }
         }
         if (transportRetry && prevSlot != null) playerPool.stopStream(prevSlot)
-        val hint = if (resetRecovery && forcedFormat == StreamFormat.AUTO && overrideUrl.isNullOrBlank() && ch.drmScheme.isBlank()) {
+        val hint = if (!isTuner && resetRecovery && forcedFormat == StreamFormat.AUTO && overrideUrl.isNullOrBlank() && ch.drmScheme.isBlank()) {
             streamFormatHintCache?.get(ch.channelId)?.takeIf { it.sourceId == ch.sourceId && it.format != StreamFormat.AUTO }
         } else null
         val hintedAltUrl = if (hint?.flipXtreamUrl == true) {
@@ -1400,7 +1403,7 @@ class MultiViewController(
             slot = slot,
             channelId = ch.channelId,
             request = req,
-            forcedFormat = if (resetRecovery) (hint?.format ?: StreamFormat.AUTO) else forcedFormat,
+            forcedFormat = if (resetRecovery || isTuner) (hint?.format ?: StreamFormat.AUTO) else forcedFormat,
             isLive = true,
         )
         if (resetRecovery) focusMultiViewTile(ui.value.multiView.focusedTileIndex)

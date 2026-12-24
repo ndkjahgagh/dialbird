@@ -8,6 +8,8 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.player.StreamFormat
+import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.store.JellyfinLiveTuner
 import com.dialbird.app.vm.core.VmStringKey
@@ -29,6 +31,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 
 class JellyfinLiveTvStoreTest {
     private val calls = CopyOnWriteArrayList<String>()
+    @Volatile private var signedInUser = "user"
     private val http = IptvHttpClient(
         OkHttpClient.Builder()
             .dns(object : Dns {
@@ -43,6 +46,8 @@ class JellyfinLiveTvStoreTest {
                 val reply = when {
                     path == "/LiveTv/Channels" ->
                         """{"Items":[{"Id":"a","Name":"One","ChannelNumber":"1"},{"Id":"b","Name":"Two","ChannelNumber":"2"}],"TotalRecordCount":2}"""
+                    path == "/Users/AuthenticateByName" ->
+                        """{"User":{"Id":"$signedInUser","Name":"viewer"},"AccessToken":"token-$signedInUser","ServerId":"server"}"""
                     path == "/LiveTv/Programs" -> """{"Items":[]}"""
                     path.endsWith("/PlaybackInfo") ->
                         """{"PlaySessionId":"s-$item","MediaSources":[{"Id":"ms","Container":"ts","LiveStreamId":"live-$item",
@@ -129,6 +134,39 @@ class JellyfinLiveTvStoreTest {
         assertEquals(2, opened().size)
     }
 
+    /** What an engine reports once it plays [url] after trying the channel's other format. */
+    private fun PlayerSlotState.flipped(url: String) = copy(
+        currentStreamUrl = url, format = StreamFormat.HLS, formatFlipAttempted = true, firstFrameRendered = true,
+    )
+
+    /** Waits for the open after [before] ones, and checks that it asks the server for a stream of its own choice. */
+    private suspend fun StoreTestPlaybackEngine.reopened(slot: Int, channel: ChannelEntity, before: Int): String {
+        assertTrue(awaitCondition(6_000L) { openCalls.size > before }, "reopened")
+        assertEquals(StreamFormat.AUTO, openCalls.last().config.forcedFormat)
+        val asked = opened().size
+        return materializeLast(slot, channel).also { assertEquals(asked + 1, opened().size) }
+    }
+
+    @Test
+    fun everyReloadInFullScreenOpensATunerAgain() = test { store, engine, one, _ ->
+        store.singlePlayback.stallLimitMs = 200L
+        store.openChannelInSinglePlayer(one)
+        var url = engine.materializeLast(0, one)
+        val reloads = listOf<Pair<String, () -> Unit>>(
+            "stall" to { engine.emitStatus(0, SlotPlaybackStatus.BUFFERING) },
+            "end" to { engine.emitStreamEnded(0) },
+            "retry" to { store.retryCurrentStream() },
+        )
+        for ((name, reload) in reloads) {
+            engine.emitFirstFrame { it.flipped(url) }
+            assertTrue(awaitCondition { store.streamFormatHintCache.get(one.channelId)?.format == StreamFormat.HLS }, name)
+            delay(50L)
+            val opens = engine.openCalls.size
+            reload()
+            url = engine.reopened(0, one, opens)
+        }
+    }
+
     @Test
     fun theGuidePreviewReturnsItsTuner() = test { store, engine, one, _ ->
         store.mutableUiState.update { it.copy(activeSection = NavSection.TV_GUIDE, previewInGuide = true) }
@@ -165,6 +203,24 @@ class JellyfinLiveTvStoreTest {
         engine.materializeLast(slot, one)
         store.releaseMultiViewPlayers()
         assertTrue(awaitCondition(6_000L) { closed().size == 1 })
+    }
+
+    @Test
+    fun everyReloadOfAMultiViewTileOpensATunerAgain() = test { store, engine, one, _ ->
+        store.sync.saveSourceAndSync(store.uiState.value.sources.single().copy(maxConnections = 2), SourceSecrets())
+        assertTrue(awaitCondition(10_000L) { store.uiState.value.multiViewBudget.isMultiViewSupported && !store.uiState.value.isSyncing })
+        store.mutableUiState.update { it.copy(activeSection = NavSection.MULTI_VIEW) }
+        store.assignMultiViewChannels(listOf(one))
+        assertTrue(awaitCondition { engine.openCalls.any { it.config.channelId == one.channelId } })
+        val slot = engine.openCalls.last().slotId
+        var url = engine.materializeLast(slot, one)
+        store.streamFormatHintCache.put(one.channelId, one.sourceId, StreamFormat.HLS, flipXtreamUrl = false)
+        for (reload in listOf({ engine.emitStreamEnded(slot) }, { store.retryMultiViewTile(slot) })) {
+            engine.seedSlotState(engine.slots.value.getValue(slot).flipped(url))
+            val opens = engine.openCalls.size
+            reload()
+            url = engine.reopened(slot, one, opens)
+        }
     }
 
     @Test
