@@ -91,6 +91,7 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.ReminderEntity
+import com.dialbird.app.data.ingest.GuideHealthStore
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.player.VerifiedStreamStatsFormatter
 import com.dialbird.app.player.api.SlotPlaybackStatus
@@ -841,13 +842,24 @@ internal fun VirtualizedTimelineEpgView(
         val nowLabel = stringResource(Res.string.common_now)
         val tomorrowLabel = stringResource(Res.string.common_tomorrow)
         // D-58: day pills jump by local calendar days (same local time of day; 23 h / 25 h across DST).
-        val dayJumps = remember(jumpMinus2dLabel, yesterdayLabel, nowLabel, tomorrowLabel, slotFloorSec, guideZoneId) {
+        val guideEndSec = remember(state.guideHealthBySource, state.sources, state.extraEpgSources) {
+            val guides = state.sources.filter { it.enabled }.map { it.id } +
+                state.extraEpgSources.filter { it.enabled }.mapNotNull { GuideHealthStore.extraEpgKey(it.id) }
+            guides.maxOfOrNull { state.guideHealthBySource[it]?.maxProgramEndEpochSec ?: 0L } ?: 0L
+        }
+        val dayJumps = remember(
+            jumpMinus2dLabel, yesterdayLabel, nowLabel, tomorrowLabel, slotFloorSec, guideZoneId, guideEndSec, activeLocale,
+        ) {
             listOf(
                 GuideDayJumpOption(-2, GuideTimeGrid.dayJumpStep(slotFloorSec, guideZoneId, -2).coerceIn(MIN_GUIDE_STEP_OFFSET, MAX_GUIDE_STEP_OFFSET), jumpMinus2dLabel),
                 GuideDayJumpOption(-1, GuideTimeGrid.dayJumpStep(slotFloorSec, guideZoneId, -1).coerceIn(MIN_GUIDE_STEP_OFFSET, MAX_GUIDE_STEP_OFFSET), yesterdayLabel),
                 GuideDayJumpOption(0, 0, nowLabel),
                 GuideDayJumpOption(1, GuideTimeGrid.dayJumpStep(slotFloorSec, guideZoneId, 1).coerceIn(MIN_GUIDE_STEP_OFFSET, MAX_GUIDE_STEP_OFFSET), tomorrowLabel),
-            )
+            ) + GuideTimeGrid.laterDays(slotFloorSec, guideZoneId, guideEndSec).map { day ->
+                val step = GuideTimeGrid.dayJumpStep(slotFloorSec, guideZoneId, day)
+                val dayMs = (slotFloorSec + step * GuideTimeGrid.SLOT_SEC) * 1000L
+                GuideDayJumpOption(day, step, LocaleFormatters.formatDayDate(dayMs, guideZoneId, activeLocale))
+            }
         }
         val earlier2hDesc = stringResource(Res.string.a11y_earlier_2h)
         val later2hDesc = stringResource(Res.string.a11y_later_2h)

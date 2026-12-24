@@ -29,6 +29,10 @@ internal object GuideTimeGrid {
         return Math.floorDiv(target.toEpochSecond() - slotFloorSec, SLOT_SEC).toInt()
     }
 
+    /** The days from the day after tomorrow on that a guide ending at [guideEndSec] still covers. */
+    fun laterDays(slotFloorSec: Long, zone: ZoneId, guideEndSec: Long): List<Int> =
+        (2..6).filter { slotFloorSec + dayJumpStep(slotFloorSec, zone, it) * SLOT_SEC < guideEndSec }
+
     /**
      * Keeps a paged (non-"Now") window anchored to the same absolute start when the slot floor advances
      * from [previousFloorSec] to [newFloorSec]; the live "Now" window (offset 0) keeps following the clock.
