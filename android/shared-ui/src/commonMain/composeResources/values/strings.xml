@@ -2391,4 +2391,7 @@
     <string name="source_epg_offset_suggestion">Listings look %1$d min off. Apply this guide offset?</string>
     <string name="source_epg_offset_apply">Apply</string>
     <string name="source_epg_offset_dismiss">Dismiss</string>
+    <string name="settings_vacuum_memory">Not enough free memory to compact the database safely. Close other apps and try again.</string>
+    <string name="guide_all_sources_disabled_title">All providers are turned off</string>
+    <string name="guide_all_sources_disabled_body">Turn on a provider in Settings to show channels and guide listings.</string>
 </resources>

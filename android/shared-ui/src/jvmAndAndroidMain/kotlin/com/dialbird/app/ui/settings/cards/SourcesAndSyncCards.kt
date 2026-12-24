@@ -28,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
@@ -509,19 +510,25 @@ private fun DefaultUserAgentSection(
                 onSaveUserAgent(presetUa)
             },
         )
+        val saveUaFocus = remember { FocusRequester() }
         ClubhouseTextField(
             value = userAgentDraft,
             onValueChange = { userAgentDraft = it },
             label = { Text(stringResource(Res.string.settings_default_ua_label)) },
             singleLine = true,
             forceLtr = true,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().focusProperties { down = saveUaFocus },
         )
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            DialbirdActionPill(stringResource(Res.string.settings_save_ua), selected = true, accentTint = DialbirdGold) {
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_save_ua),
+                selected = true,
+                accentTint = DialbirdGold,
+                focusRequester = saveUaFocus,
+            ) {
                 onSaveUserAgent(userAgentDraft)
             }
             DialbirdActionPill(stringResource(Res.string.common_reset_default)) {

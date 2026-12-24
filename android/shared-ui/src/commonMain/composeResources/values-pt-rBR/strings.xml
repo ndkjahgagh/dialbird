@@ -2413,4 +2413,7 @@
     <string name="source_epg_offset_suggestion">Os horários parecem deslocados em %1$d min. Aplicar este ajuste?</string>
     <string name="source_epg_offset_apply">Aplicar</string>
     <string name="source_epg_offset_dismiss">Dispensar</string>
+    <string name="settings_vacuum_memory">Memória livre insuficiente para compactar o banco de dados com segurança. Feche outros apps e tente novamente.</string>
+    <string name="guide_all_sources_disabled_title">Todos os provedores estão desativados</string>
+    <string name="guide_all_sources_disabled_body">Ative um provedor nas Configurações para mostrar canais e a programação.</string>
 </resources>

@@ -331,6 +331,7 @@ class GuideRefreshProgressTest {
         feeds["/extra.xml"] = Feed(guide(programme("Extra", now, now + 3_600)), lastModified = "Tue, 01 Dec 2026 10:00:00 GMT")
         repo.syncAllEnabledSources()
         val extra = listOf(ExtraEpgInput(id = "extra", name = "Extra", epgUrl = "https://guide.example.com/extra.xml"))
+        db.extraEpgSourceDao().upsert(com.dialbird.app.data.db.ExtraEpgSourceEntity(id = "extra", name = "Extra", epgUrl = "https://guide.example.com/extra.xml", enabled = true))
         assertEquals(1, repo.syncExtraEpgSources(extra).single().programCount)
         val revision = SyncRepository.epgRevision.value
         answers.clear()
@@ -352,6 +353,7 @@ class GuideRefreshProgressTest {
         repo.syncAllEnabledSources()
         val revision = SyncRepository.epgRevision.value
         val extras = listOf("one", "two").map { ExtraEpgInput(id = it, name = it, epgUrl = "https://guide.example.com/$it.xml") }
+        for (e in extras) db.extraEpgSourceDao().upsert(com.dialbird.app.data.db.ExtraEpgSourceEntity(id = e.id, name = e.name, epgUrl = e.epgUrl, enabled = true))
         coroutineScope {
             val refresh = launch(start = CoroutineStart.LAZY) { repo.syncExtraEpgSources(extras) }
             onFeed = { if (it == "/two.xml") refresh.cancel() }
@@ -396,6 +398,7 @@ class GuideRefreshProgressTest {
         feeds["/a.xml"] = Feed(weekGuide)
         feeds["/extra.xml"] = Feed(weekGuide)
         val extra = listOf(ExtraEpgInput(id = "extra", name = "Extra", epgUrl = "https://guide.example.com/extra.xml"))
+        db.extraEpgSourceDao().upsert(com.dialbird.app.data.db.ExtraEpgSourceEntity(id = "extra", name = "Extra", epgUrl = "https://guide.example.com/extra.xml", enabled = true))
         suspend fun counts(wanted: Int): List<Int> {
             db.wantGuideIds(wanted)
             repo.syncEpgOnlyEnabledSources()
@@ -414,6 +417,7 @@ class GuideRefreshProgressTest {
         feeds["/a.xml"] = Feed(weekGuide, etag = "\"a1\"")
         feeds["/extra.xml"] = Feed(weekGuide, etag = "\"e1\"")
         val extra = listOf(ExtraEpgInput(id = "week", name = "Extra", epgUrl = "https://guide.example.com/extra.xml", etag = "\"e1\""))
+        db.extraEpgSourceDao().upsert(com.dialbird.app.data.db.ExtraEpgSourceEntity(id = "week", name = "Extra", epgUrl = "https://guide.example.com/extra.xml", enabled = true))
         val small = SyncRepository(
             db = db, secretProvider = secrets, httpClient = client("https://guide.example.com/a.xml"), lowMemoryDevice = true,
         )

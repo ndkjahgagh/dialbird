@@ -1315,15 +1315,10 @@ struct PlayerOverlayView: View {
                             get: { currentPlexMode },
                             set: { newMode in
                                 model.setPlexPreferredPlaybackMode(newMode)
-                                if let pt = plexTarget {
+                                if plexTarget != nil {
                                     showTracksSheet = false
-                                    model.openPlexPlayback(
-                                        item: pt.item,
-                                        nextEpisode: pt.nextEpisode,
-                                        episodeQueue: pt.episodeQueue,
-                                        modeOverride: newMode,
-                                        overrideStartPositionMs: max(0, currentPosMs)
-                                    )
+                                    // P20-09: Keep playback position, tracks, and selected part across mode switches.
+                                    model.store.changeActivePlexPlaybackMode(mode: newMode)
                                 }
                             }
                         )) {

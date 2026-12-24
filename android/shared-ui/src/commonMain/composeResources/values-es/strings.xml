@@ -2413,4 +2413,7 @@
     <string name="source_epg_offset_suggestion">La guía parece desfasada %1$d min. ¿Aplicar este ajuste?</string>
     <string name="source_epg_offset_apply">Aplicar</string>
     <string name="source_epg_offset_dismiss">Descartar</string>
+    <string name="settings_vacuum_memory">No hay suficiente memoria libre para compactar la base de datos de forma segura. Cierra otras apps e inténtalo de nuevo.</string>
+    <string name="guide_all_sources_disabled_title">Todos los proveedores están desactivados</string>
+    <string name="guide_all_sources_disabled_body">Activa un proveedor en Ajustes para mostrar canales y la guía.</string>
 </resources>

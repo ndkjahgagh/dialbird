@@ -382,6 +382,19 @@ fun TvGuideScreen(
         }
         return
     }
+    if (state.sources.isNotEmpty() && state.sources.none { it.enabled } && state.visibleChannels.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(modifier = Modifier.widthIn(max = 640.dp)) {
+                DialbirdInfoCard(
+                    title = stringResource(Res.string.guide_all_sources_disabled_title),
+                    body = stringResource(Res.string.guide_all_sources_disabled_body),
+                    actionLabel = stringResource(Res.string.common_open_settings),
+                    onAction = { viewModel.openSourcesInSettings() },
+                )
+            }
+        }
+        return
+    }
     if (state.sources.isEmpty() && state.visibleChannels.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Box(modifier = Modifier.widthIn(max = 640.dp)) {

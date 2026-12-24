@@ -152,9 +152,14 @@ fun SportsScreen(
     val nowSecState = rememberEpgNowBucketSecState()
     val replaysLocked = state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays
     // An empty result and a pending projection have different tab/focus semantics.
-    val projectionKey = remember(state.visibleChannels, state.sources, state.effectiveParentRules, state.providerEvents) { Any() }
-    val projection by androidx.compose.runtime.key(projectionKey) {
-        produceState<Pair<Map<String, ChannelEntity>, List<GameEventItem>>?>(initialValue = null) {
+    // P16-01: Key teardown only on rules/profile so catalog or event updates never flicker or drop TV focus.
+    val projection by androidx.compose.runtime.key(state.effectiveParentRules, state.activeProfile.id) {
+        produceState<Pair<Map<String, ChannelEntity>, List<GameEventItem>>?>(
+            initialValue = null,
+            state.visibleChannels,
+            state.sources,
+            state.providerEvents,
+        ) {
             value = withContext(Dispatchers.Default) {
                 val enabledSourceIds = state.sources.filter { it.enabled }.mapTo(HashSet()) { it.id }
                 val channels = state.visibleChannels

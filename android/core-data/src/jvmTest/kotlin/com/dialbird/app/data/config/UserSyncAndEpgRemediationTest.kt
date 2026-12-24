@@ -371,6 +371,7 @@ class UserSyncAndEpgRemediationTest {
                     .build(),
             )
             val extraRepo = SyncRepository(db, secrets, httpClient = extraClient)
+            db.extraEpgSourceDao().upsert(com.dialbird.app.data.db.ExtraEpgSourceEntity(id = "extra-1", name = "Extra", epgUrl = extraUrl, enabled = true))
             val extraResults = extraRepo.syncExtraEpgSources(listOf(ExtraEpgInput("extra-1", "Extra", extraUrl)))
             assertEquals(1, extraResults.size)
             assertNull(extraResults.single().error)

@@ -400,7 +400,7 @@ fun SettingsScreen(
     LaunchedEffect(pendingJump, state.enabledModules, targets, passthrough, isAndroidPlatform, isTouchMode) {
         val target = pendingJump ?: return@LaunchedEffect
         val cardIndex = target.cardId.gridIndex
-        val arrived = target.available(state.enabledModules, passthrough, isAndroidPlatform) && withTimeoutOrNull(900L) {
+        val arrived = target.available(state.enabledModules, passthrough, isAndroidPlatform) && withTimeoutOrNull(4_000L) {
             gridState.scrollToItem(cardIndex)
             snapshotFlow { gridState.layoutInfo.visibleItemsInfo.any { it.index == cardIndex } }.first { it }
             withFrameNanos { }

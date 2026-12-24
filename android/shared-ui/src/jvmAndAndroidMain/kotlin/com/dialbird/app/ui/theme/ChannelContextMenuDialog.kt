@@ -32,6 +32,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
@@ -243,19 +245,25 @@ fun ChannelContextMenuDialog(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val saveNameFocus = remember { FocusRequester() }
                     ClubhouseTextField(
                         value = customTitleDraft,
                         onValueChange = { customTitleDraft = it },
                         label = { Text(stringResource(Res.string.guide_ctx_custom_channel_name)) },
                         placeholder = { Text(channel.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().focusProperties { down = saveNameFocus },
                     )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        DialbirdActionPill(stringResource(Res.string.guide_ctx_save_name), selected = true, accentTint = DialbirdGold) {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.guide_ctx_save_name),
+                            selected = true,
+                            accentTint = DialbirdGold,
+                            focusRequester = saveNameFocus,
+                        ) {
                             val trimmed = customTitleDraft.trim()
                             onRenameChannel(trimmed.ifEmpty { null })
                         }
@@ -315,12 +323,15 @@ fun ChannelContextMenuDialog(
                             }
                         }
                     }
+                    val assignGroupFocus = remember { FocusRequester() }
                     ClubhouseTextField(
                         value = customGroupDraft,
                         onValueChange = { customGroupDraft = it },
                         label = { Text(stringResource(Res.string.guide_ctx_custom_group_name)) },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().focusProperties {
+                            if (customGroupDraft.isNotBlank()) down = assignGroupFocus
+                        },
                     )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -331,6 +342,7 @@ fun ChannelContextMenuDialog(
                             selected = customGroupDraft.isNotBlank(),
                             accentTint = DialbirdGold,
                             enabled = customGroupDraft.isNotBlank(),
+                            focusRequester = assignGroupFocus,
                         ) {
                             val trimmed = customGroupDraft.trim()
                             onAssignCustomGroup(trimmed.ifEmpty { null })

@@ -86,6 +86,7 @@ class GuideRefreshOldSqliteTest {
             assertTrue(SyncRepository.epgRevision.value > revision)
 
             val extra = listOf(ExtraEpgInput(id = "extra", name = "Extra", epgUrl = "https://fixture.example/extra"))
+            db.extraEpgSourceDao().upsert(com.dialbird.app.data.db.ExtraEpgSourceEntity(id = "extra", name = "Extra", epgUrl = "https://fixture.example/extra", enabled = true))
             suspend fun refreshExtra() = repo.syncExtraEpgSources(extra).single().also { assertNull(it.error) }.programCount
             assertEquals(800, refreshExtra())
             revision = SyncRepository.epgRevision.value

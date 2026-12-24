@@ -242,6 +242,11 @@ class SyncRepository(
     /** A9: Clear any stored offset suggestion for [sourceId] after accepting or dismissing it. */
     fun clearSuggestedOffset(sourceId: String) = effectiveGuideHealthStore.recordSuggestedOffset(sourceId, 0)
 
+    /** X2-01: Remove health metadata for a deleted extra XMLTV source. */
+    fun removeExtraEpgHealth(extraEpgId: String) {
+        GuideHealthStore.extraEpgKey(extraEpgId)?.let(effectiveGuideHealthStore::removeSource)
+    }
+
     fun recordExtraEpgOutcome(extraEpgId: String, sourceName: String, attemptEpochSec: Long, errorMessage: String?) {
         effectiveGuideHealthStore.recordExtraEpgOutcome(extraEpgId, sourceName, attemptEpochSec, errorMessage)
     }
@@ -1662,6 +1667,9 @@ class SyncRepository(
                 var anyPublished = false
 
                 for (src in sources) {
+                    // X2-01: Skip extra guides deleted or disabled while playlists were refreshing.
+                    val storedExtra = db.extraEpgSourceDao().getById(src.id)
+                    if (storedExtra == null || !storedExtra.enabled) continue
                     val existingCount = db.epgProgramDao().countForSource(src.id)
                     val url = src.epgUrl.trim()
                     // Explicit user-configured extra EPG: pin private LAN hosts strictly to lanOnly + rootOriginHost,

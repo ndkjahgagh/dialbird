@@ -2521,4 +2521,7 @@
     <string name="source_epg_offset_suggestion">تبدو الجداول منحرفة بمقدار %1$d دقيقة. هل تريد تطبيق هذا الإزاحة؟</string>
     <string name="source_epg_offset_apply">تطبيق</string>
     <string name="source_epg_offset_dismiss">تجاهل</string>
+    <string name="settings_vacuum_memory">لا توجد ذاكرة حرة كافية لضغط قاعدة البيانات بأمان. أغلق التطبيقات الأخرى وأعد المحاولة.</string>
+    <string name="guide_all_sources_disabled_title">تم إيقاف تشغيل جميع المزوّدين</string>
+    <string name="guide_all_sources_disabled_body">فعّل أحد المزوّدين في الإعدادات لعرض القنوات وجدول البرامج.</string>
 </resources>

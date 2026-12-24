@@ -577,6 +577,7 @@ internal fun TmdbTokenSettingsSection(
             color = DialbirdTextMuted,
             fontSize = 12.sp,
         )
+        val saveTmdbFocus = remember { FocusRequester() }
         ClubhouseTextField(
             value = tokenDraft,
             onValueChange = { tokenDraft = it },
@@ -590,6 +591,7 @@ internal fun TmdbTokenSettingsSection(
             ),
             modifier = Modifier
                 .fillMaxWidth()
+                .focusProperties { if (tokenDraft.trim().isNotEmpty()) down = saveTmdbFocus }
                 .then(if (searchTmdbFocus != null) Modifier.focusRequester(searchTmdbFocus) else Modifier),
         )
         FlowRow(
@@ -601,6 +603,7 @@ internal fun TmdbTokenSettingsSection(
                 selected = true,
                 accentTint = DialbirdGold,
                 enabled = tokenDraft.trim().isNotEmpty(),
+                focusRequester = saveTmdbFocus,
                 onClick = {
                     onSaveToken(tokenDraft.trim())
                     tokenDraft = ""

@@ -884,6 +884,7 @@ class UserSyncRepository(
                     }
                 }
                 for (key in preSyncActiveFavKeys) {
+                    if (key.first in effectiveDeleteSet) continue
                     if (key !in currentFavMap) {
                         val scoped = scopedKey(key.first, key.second)
                         val localDelTs = latestTombstonesBeforeTx.favoriteTombstones[scoped] ?: 0L
@@ -910,6 +911,7 @@ class UserSyncRepository(
                     .filterNot { it.deleted }
                     .mapTo(HashSet()) { it.profileId to it.itemKey }
                 for (key in preSyncActiveProgKeys) {
+                    if (key.first in effectiveDeleteSet) continue
                     if (key !in currentProgMap) {
                         val scoped = scopedKey(key.first, key.second)
                         val localDelTs = latestTombstonesBeforeTx.progressTombstones[scoped] ?: 0L

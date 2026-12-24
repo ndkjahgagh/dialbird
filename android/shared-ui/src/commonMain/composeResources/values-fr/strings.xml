@@ -2413,4 +2413,7 @@
     <string name="source_epg_offset_suggestion">Les horaires semblent décalés de %1$d min. Appliquer ce décalage ?</string>
     <string name="source_epg_offset_apply">Appliquer</string>
     <string name="source_epg_offset_dismiss">Ignorer</string>
+    <string name="settings_vacuum_memory">Mémoire libre insuffisante pour compacter la base de données en toute sécurité. Fermez d'autres applications et réessayez.</string>
+    <string name="guide_all_sources_disabled_title">Tous les fournisseurs sont désactivés</string>
+    <string name="guide_all_sources_disabled_body">Activez un fournisseur dans Paramètres pour afficher les chaînes et le guide.</string>
 </resources>

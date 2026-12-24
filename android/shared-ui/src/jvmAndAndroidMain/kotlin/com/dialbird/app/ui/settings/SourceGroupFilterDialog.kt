@@ -230,7 +230,13 @@ fun SourceGroupFilterDialog(
                                 .fillMaxWidth()
                                 .let { if (isFirstRow) it.focusRequester(listEntryFocus) else it },
                         ) {
-                            select(if (isSelected) selectedKeys - key else selectedKeys + key)
+                            select(
+                                when {
+                                    importAll -> available.keys - key
+                                    isSelected -> selectedKeys - key
+                                    else -> selectedKeys + key
+                                },
+                            )
                         }
                     }
                 }

@@ -2377,4 +2377,7 @@
     <string name="source_epg_offset_suggestion">कार्यक्रम समय %1$d मिनट अलग दिखते हैं। क्या यह गाइड ऑफ़सेट लागू करें?</string>
     <string name="source_epg_offset_apply">लागू करें</string>
     <string name="source_epg_offset_dismiss">ख़ारिज करें</string>
+    <string name="settings_vacuum_memory">डेटाबेस को सुरक्षित रूप से कॉम्पैक्ट करने के लिए पर्याप्त खाली मेमोरी नहीं है। अन्य ऐप बंद करके फिर से प्रयास करें।</string>
+    <string name="guide_all_sources_disabled_title">सभी प्रदाता बंद हैं</string>
+    <string name="guide_all_sources_disabled_body">चैनल और गाइड सूची दिखाने के लिए सेटिंग्स में कोई प्रदाता चालू करें।</string>
 </resources>

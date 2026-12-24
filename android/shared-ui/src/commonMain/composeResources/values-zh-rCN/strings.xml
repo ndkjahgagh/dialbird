@@ -2341,4 +2341,7 @@
     <string name="source_epg_offset_suggestion">节目时间似乎偏移了 %1$d 分钟。是否应用此偏移？</string>
     <string name="source_epg_offset_apply">应用</string>
     <string name="source_epg_offset_dismiss">忽略</string>
+    <string name="settings_vacuum_memory">可用内存不足，无法安全压缩数据库。请关闭其他应用后重试。</string>
+    <string name="guide_all_sources_disabled_title">所有源均已关闭</string>
+    <string name="guide_all_sources_disabled_body">请在设置中启用至少一个源以显示频道和节目表。</string>
 </resources>

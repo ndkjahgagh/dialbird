@@ -120,9 +120,8 @@ internal fun StorageMaintenanceSection(
                     val message = when (onCompact()) {
                         VacuumEligibility.ELIGIBLE -> Res.string.settings_vacuum_done
                         VacuumEligibility.BELOW_SUGGESTION_THRESHOLD -> Res.string.settings_vacuum_small
-                        VacuumEligibility.INSUFFICIENT_FREE_SPACE,
-                        VacuumEligibility.INSUFFICIENT_MEMORY,
-                        -> Res.string.settings_vacuum_space
+                        VacuumEligibility.INSUFFICIENT_FREE_SPACE -> Res.string.settings_vacuum_space
+                        VacuumEligibility.INSUFFICIENT_MEMORY -> Res.string.settings_vacuum_memory
                         null -> Res.string.settings_vacuum_busy
                     }
                     refreshShownBreakdown()
@@ -131,7 +130,8 @@ internal fun StorageMaintenanceSection(
             },
         )
     }
-    status?.let {
+    // P14-05: Show a loading message while Measure, Clean, or Compact is running.
+    (status ?: Res.string.common_loading.takeIf { busy })?.let {
         Text(
             text = stringResource(it),
             color = DialbirdTextMuted,

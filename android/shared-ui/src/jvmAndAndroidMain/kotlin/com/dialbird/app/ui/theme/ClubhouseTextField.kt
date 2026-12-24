@@ -156,22 +156,30 @@ fun ClubhouseTextField(
     var hasFocus by remember { mutableStateOf(false) }
     val keyState = remember { ClubhouseFieldKeyState() }
     var textFieldValue by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
+    var lastEmittedValue by remember { mutableStateOf(value) }
+    var lastExternalValue by remember { mutableStateOf(value) }
 
-    // UI-P2-06: Synchronize external value updates outside composition, placing caret at end of new text.
+    // Sync genuine external updates without clobbering newer bursts when our own async echo arrives late.
     LaunchedEffect(value) {
-        if (textFieldValue.text != value) {
+        val isEchoOfOwnEdit = value == lastEmittedValue
+        val isExternalChange = value != lastExternalValue && !isEchoOfOwnEdit
+        lastExternalValue = value
+        if (isExternalChange && textFieldValue.text != value) {
             textFieldValue = TextFieldValue(text = value, selection = TextRange(value.length))
+            lastEmittedValue = value
         }
     }
-    // Re-sync after one frame if the caller rejected/filtered an edit so internal TextFieldValue
-    // never stays permanently out of sync without breaking async StateFlow-backed fields.
+    // Re-sync after two idle frames only if the caller genuinely rejected/filtered the edit (no newer keystroke).
     LaunchedEffect(textFieldValue.text, value) {
-        if (textFieldValue.text != value) {
+        val pendingText = textFieldValue.text
+        if (pendingText != value) {
             withFrameNanos { }
-            if (textFieldValue.text != value) {
+            withFrameNanos { }
+            if (textFieldValue.text == pendingText && value != pendingText && value == lastExternalValue) {
                 val selStart = textFieldValue.selection.start.coerceIn(0, value.length)
                 val selEnd = textFieldValue.selection.end.coerceIn(0, value.length)
                 textFieldValue = TextFieldValue(text = value, selection = TextRange(selStart, selEnd))
+                lastEmittedValue = value
             }
         }
     }
@@ -182,17 +190,8 @@ fun ClubhouseTextField(
         }
     }
 
-    val displayedValue = if (textFieldValue.text == value) {
-        textFieldValue
-    } else {
-        TextFieldValue(
-            text = value,
-            selection = TextRange(
-                textFieldValue.selection.start.coerceIn(0, value.length),
-                textFieldValue.selection.end.coerceIn(0, value.length),
-            ),
-        )
-    }
+    // Keep the newest typed buffer visible across frames so fast typing/deleting never drops characters.
+    val displayedValue = textFieldValue
 
     val density = LocalDensity.current
     val imeInsets = WindowInsets.ime
@@ -338,10 +337,14 @@ fun ClubhouseTextField(
                             if (ev.type == KeyEventType.KeyDown && enabled) {
                                 editing = true
                                 keyState.imeRequestedThisEdit = true
-                                if (displayedValue.text.isNotEmpty()) {
-                                    val next = browseBackspace(displayedValue)
+                                if (textFieldValue.text.isNotEmpty()) {
+                                    val next = browseBackspace(textFieldValue)
+                                    val changed = next.text != textFieldValue.text
                                     textFieldValue = next
-                                    if (next.text != displayedValue.text) onValueChange(next.text)
+                                    if (changed) {
+                                        lastEmittedValue = next.text
+                                        onValueChange(next.text)
+                                    }
                                 }
                                 true
                             } else {
@@ -359,8 +362,9 @@ fun ClubhouseTextField(
                                         false
                                     }
                                     is DialbirdKeyCharResult.Printable -> {
-                                        val nextText = displayedValue.text + kcRes.text
+                                        val nextText = textFieldValue.text + kcRes.text
                                         textFieldValue = TextFieldValue(nextText, TextRange(nextText.length))
+                                        lastEmittedValue = nextText
                                         onValueChange(nextText)
                                         keyState.imeRequestedThisEdit = true
                                         editing = true
@@ -541,9 +545,12 @@ fun ClubhouseTextField(
     OutlinedTextField(
         value = displayedValue,
         onValueChange = { next ->
-            val textChanged = next.text != displayedValue.text
+            val textChanged = next.text != textFieldValue.text
             textFieldValue = next
-            if (textChanged) onValueChange(next.text)
+            if (textChanged) {
+                lastEmittedValue = next.text
+                onValueChange(next.text)
+            }
         },
         modifier = modifier.then(errorSemanticsMod).then(tvBehavior).then(searchKeys),
         enabled = enabled,

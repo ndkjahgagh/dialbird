@@ -1029,6 +1029,7 @@ class SourceSyncController(
                     db.epgProgramDao().deleteStagingBySource("${id}__staging")
                 }
                 db.extraEpgSourceDao().deleteById(id)
+                syncRepository.removeExtraEpgHealth(id)
                 SyncRepository.invalidateGuideProjection()
                 secretStore.deleteExtraEpgUrl(id)
                 refreshActiveConfiguredSecrets()

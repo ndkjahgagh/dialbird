@@ -476,6 +476,9 @@ internal fun GuideProgramSearchDialog(
                             modifier = Modifier.onPreviewKeyEvent { event ->
                                 if (event.type != KeyEventType.KeyDown || !event.isDpadDownKey()) {
                                     false
+                                } else if (tab == selectedTab && hasSearchError && keys.isEmpty()) {
+                                    // P15-02: Let normal D-pad Down reach the Retry button on search failure.
+                                    false
                                 } else {
                                     activate()
                                     true

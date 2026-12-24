@@ -228,7 +228,8 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         _slots.update { cur ->
             val prev = cur[slotId]
             val sameChannel = prev != null && prev.channelId == config.channelId
-            val next = (prev ?: PlayerSlotState(slotId = slotId)).copy(
+            // P13-04: Never carry stale tracks/HDR/seekable flags across channel or title switches.
+            val next = (if (sameChannel) prev else PlayerSlotState(slotId = slotId)).copy(
                 slotId = slotId,
                 channelId = config.channelId,
                 isLive = config.isLive,
