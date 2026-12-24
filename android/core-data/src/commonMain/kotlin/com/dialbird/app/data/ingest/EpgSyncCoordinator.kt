@@ -254,6 +254,7 @@ internal object EpgSyncCoordinator {
         fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
         sourceLocalIds: Map<String, String>,
         maxCatchupDays: Int,
+        futureHours: Int,
         preferredXtreamDnsIndex: Int = 0,
         retryOnTransientAbort: suspend (maxRetries: Int, block: suspend () -> Unit) -> Unit,
         providerError: (Throwable, SourceSecrets) -> String,
@@ -281,7 +282,7 @@ internal object EpgSyncCoordinator {
 
         val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
         val winStart = nowSec - (maxCatchupDays.coerceAtLeast(1) * 86_400L) - 14L * 3600L
-        val winEnd = nowSec + 48L * 3600L + 14L * 3600L
+        val winEnd = nowSec + futureHours * 3600L + 14L * 3600L
         val stagingId = "${source.id}__staging"
         val feedStagingId = "${source.id}__staging_feed"
         val keys = GuideFeedKeys.forSource(source.id, epgUrls)
@@ -299,7 +300,7 @@ internal object EpgSyncCoordinator {
                 ids = activeTvgIdsLower,
                 displayNameToTvgLower = displayNameToTvgIdLower,
                 fallbackTargets = fallbackTargets,
-            )
+            ) + ":retention=$futureHours"
             val scope = if (singleFeed) requestScope else ""
             // Several feeds: the scope, then a "key, ETag, Last-Modified" line for each feed.
             val savedFeeds = if (singleFeed) emptyList() else readFeedValidators().split('\n')

@@ -9,6 +9,8 @@ import com.dialbird.app.data.config.AndroidSharedPreferencesStore
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.i18n.AppLocaleContext
+import com.dialbird.app.player.DeviceMemoryTier
+import com.dialbird.app.player.DeviceProfile
 import okio.BufferedSource
 import okio.buffer
 import okio.source
@@ -59,6 +61,7 @@ fun SyncRepository(
                 }
             }
         },
+        lowMemoryDevice = appCtx != null && DeviceProfile.tier(appCtx) == DeviceMemoryTier.LOW,
     )
 }
 
