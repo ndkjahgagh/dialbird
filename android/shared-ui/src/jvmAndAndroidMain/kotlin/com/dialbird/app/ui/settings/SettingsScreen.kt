@@ -464,6 +464,30 @@ fun SettingsScreen(
                 }
             }
 
+            fun jumpToCategory(cardId: SettingsCardId) {
+                val targetIndex = cardId.gridIndex
+                // P2-12: Cancel any in-flight category jump before starting a new one.
+                activeJumpJob?.cancel()
+                requestedCategory = cardId
+                activeJumpJob = jumpScope.launch {
+                    gridState.animateScrollToItem(targetIndex)
+                    withTimeoutOrNull(450L) {
+                        snapshotFlow {
+                            gridState.layoutInfo.visibleItemsInfo.any { it.index == targetIndex }
+                        }.first { it }
+                    }
+                    delay(32L)
+                    runCatching { cardAnchorRequesters[cardId]?.requestFocus() }
+                }
+            }
+
+            LaunchedEffect(state.pendingOpenSources) {
+                if (state.pendingOpenSources) {
+                    viewModel.consumePendingOpenSources()
+                    jumpToCategory(SettingsCardId.SOURCES)
+                }
+            }
+
             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 LazyRow(
                     modifier = Modifier.fillMaxWidth().focusGroup().selectableGroup(),
@@ -493,19 +517,7 @@ fun SettingsScreen(
                                 }
                             },
                         ) {
-                            // P2-12: Cancel any in-flight category jump before starting a new one.
-                            activeJumpJob?.cancel()
-                            requestedCategory = cardId
-                            activeJumpJob = jumpScope.launch {
-                                gridState.animateScrollToItem(targetIndex)
-                                withTimeoutOrNull(450L) {
-                                    snapshotFlow {
-                                        gridState.layoutInfo.visibleItemsInfo.any { it.index == targetIndex }
-                                    }.first { it }
-                                }
-                                delay(32L)
-                                runCatching { cardAnchorRequesters[cardId]?.requestFocus() }
-                            }
+                            jumpToCategory(cardId)
                         }
                     }
                 }

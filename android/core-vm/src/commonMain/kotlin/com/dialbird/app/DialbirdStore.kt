@@ -826,6 +826,7 @@ class DialbirdStore(
                 activeSection = effectiveSection,
                 pendingDirectoryFocusRestore = false,
                 pendingContentFocusRestore = false,
+                pendingOpenSources = false,
             )
         }
         if (effectiveSection == NavSection.MULTI_VIEW) {
@@ -841,6 +842,15 @@ class DialbirdStore(
         } else {
             sports.stopLiveTicker()
         }
+    }
+
+    fun openSourcesInSettings() {
+        selectSection(NavSection.SETTINGS)
+        uiStateHolder.update { it.copy(pendingOpenSources = true) }
+    }
+
+    fun consumePendingOpenSources() {
+        uiStateHolder.update { it.copy(pendingOpenSources = false) }
     }
 
     fun selectSportsSubTab(tab: SportsSubTab) {

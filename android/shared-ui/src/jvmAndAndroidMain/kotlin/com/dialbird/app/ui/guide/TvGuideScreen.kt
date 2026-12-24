@@ -388,8 +388,12 @@ fun TvGuideScreen(
                     body = stringResource(Res.string.guide_connect_body),
                     actionLabel = stringResource(if (state.isTvDevice) Res.string.guide_setup_from_phone_qr else Res.string.guide_add_source),
                     onAction = {
-                        viewModel.selectSection(NavSection.SETTINGS)
-                        if (state.isTvDevice) viewModel.startLanOnboarding()
+                        if (state.isTvDevice) {
+                            viewModel.selectSection(NavSection.SETTINGS)
+                            viewModel.startLanOnboarding()
+                        } else {
+                            viewModel.openSourcesInSettings()
+                        }
                     },
                     secondaryActionLabel = if (state.isTvDevice) stringResource(Res.string.guide_add_source_settings) else null,
                     onSecondaryAction = { viewModel.selectSection(NavSection.SETTINGS) },

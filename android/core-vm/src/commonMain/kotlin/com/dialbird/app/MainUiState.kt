@@ -764,6 +764,8 @@ data class MainUiState(
     val dvrPrePaddingMin: Int = 0,
     val dvrPostPaddingMin: Int = 15,
     val pendingOpenRecordingId: String? = null,
+    /** Settings scrolls to its Sources section once when it opens. */
+    val pendingOpenSources: Boolean = false,
     val continueWatching: List<PlaybackProgressEntity> = emptyList(),
     val progressByKey: Map<String, PlaybackProgressEntity> = emptyMap(),
     val liveTimeshiftSec: Int = 0,
