@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- A live channel that was playing and then stalls is reconnected once by itself before Dialbird asks. When live rewind is on and you are watching behind live, it still asks first, so you keep your place.
+
+### Fixed
+
+- "Add source" on the empty phone guide opens the Sources section of Settings instead of App Features.
+
 ## [3.7.0] - 2026-12-23 (`versionCode 370`)
 
 The local database moves to Room schema `v19`. Existing data is kept, but 3.6.6 and earlier cannot open an upgraded database. Each M3U playlist is downloaded in full once after the update.
