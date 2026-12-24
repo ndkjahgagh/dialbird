@@ -749,6 +749,31 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
         teardown(syncMain: false)
     }
 
+    override func beginResolving(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
+        stateLock.lock()
+        openGeneration &+= 1
+        stateLock.unlock()
+        // currentConfig stays: openResolvedStream compares its channel to decide whether track choices are kept.
+        engine?.beginOrUpdateSlotOpening(slotId: slotId, config: config, streamUrl: request.url)
+        detachCurrentStream()
+    }
+
+    override func reportResolveFailure() {
+        engine?.emitSlotError(
+            slotId: slotId,
+            errorCode: .unavailable,
+            localizedMessage: engine?.playbackMessage("err_channel_could_not_play"),
+            httpStatusCode: nil,
+            transportErrorMessage: nil,
+            isBehindLiveWindow: false,
+            isUnrecognizedFormat: false,
+            isAudioDecoderError: false,
+            isDecoderFailure: false,
+            isCodecResourceExhausted: false,
+            retryAfterHeader: nil
+        )
+    }
+
     override func openResolvedStream(resolved: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
         let rawHeaders = buildRequestHeaders(resolved: resolved)
         let (headers, headerFallback) = ApplePlexSmbPlaybackPlanner.extractOutboundHeadersAndFallback(from: rawHeaders)

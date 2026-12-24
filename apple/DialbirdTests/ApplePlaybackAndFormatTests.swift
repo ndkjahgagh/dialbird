@@ -1234,6 +1234,39 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
     }
 
     @MainActor
+    func testPortalLookupEndsTheOldStreamAndReportsAFailureForTheNewChannel() throws {
+        let engine = ApplePlaybackEngine()
+        defer { engine.releaseSlot(slotId: 0) }
+        let slot = try XCTUnwrap(engine.acquireSlot(slotId: 0) as? ApplePlayerSlotHandle)
+        let player = RecordingPlayer()
+        player.replaceCurrentItem(with: AVPlayerItem(url: URL(fileURLWithPath: "/dev/null")))
+        slot.avPlayer = player
+        let config = livePlaybackConfig()
+        engine.beginOrUpdateSlotOpening(slotId: 0, config: config, streamUrl: "https://cdn.example.invalid/old.ts")
+        engine.updateSlotFirstFrame(slotId: 0, streamUrl: "https://cdn.example.invalid/old.ts")
+        let oldGeneration = slot.currentOpenGeneration()
+        let oldPrepGen = try XCTUnwrap(engine.slotState(slotId: 0)).prepGen
+        let request = AppleModelBuilders.shared.makePlaybackRequest(
+            url: "portal:fixture", userAgent: "", headers: [:], allowPrivateLan: false
+        )
+
+        slot.beginResolving(request: request, config: config)
+        XCTAssertFalse(slot.isCurrentGeneration(oldGeneration))
+        XCTAssertNil(player.currentItem)
+        XCTAssertTrue(slot.currentAvPlayerRef() === player, "The player is kept for the next stream")
+        let opening = try XCTUnwrap(engine.slotState(slotId: 0))
+        XCTAssertGreaterThan(opening.prepGen, oldPrepGen)
+        XCTAssertEqual(opening.status, .buffering)
+        XCTAssertTrue(opening.isConnecting)
+        XCTAssertFalse(opening.firstFrameRendered)
+
+        slot.reportResolveFailure()
+        XCTAssertEqual(engine.slotState(slotId: 0)?.status, .error)
+        XCTAssertEqual(engine.slotState(slotId: 0)?.errorCode, .unavailable)
+        XCTAssertEqual(engine.slotState(slotId: 0)?.channelId, config.channelId)
+    }
+
+    @MainActor
     func testLastFileTimesStayReadableAfterMpvUnloadsTheFile() throws {
         let engine = ApplePlaybackEngine()
         defer { engine.releaseSlot(slotId: 0) }

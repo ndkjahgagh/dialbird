@@ -22,6 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - "Add source" on the empty guide and on Home opens the Sources section of Settings instead of App Features.
+- On Apple devices, a portal channel that could not be opened now shows an error. In Multi-View it can no longer end the app.
 
 ## [3.7.0] - 2026-12-23 (`versionCode 370`)
 
