@@ -1688,25 +1688,46 @@ fun verifyNoMissingDesktopClasses(packagedJars: List<File>, originalJars: List<F
     }
 }
 
-/** Writes each removable jar of [jars] to [outputDir] without its unreachable classes. Class files are never rewritten. */
-fun removeUnreachableDesktopClasses(
+// Only the Kotlin compiler and kotlin-reflect read these, and no package has either.
+val kotlinCompilerMetadata = Regex(".+\\.kotlin_(module|builtins)")
+val libraryApacheLicense = Regex("META-INF/(androidx|org/jetbrains)/.+/LICENSE\\.txt")
+
+/** The words of a licence text in [jar], or null if it has none at [path]. Copies differ in indentation. */
+fun licenseWords(jar: File, path: String): List<String>? = ZipFile(jar).use { zip ->
+    zip.getEntry(path)?.let { entry -> zip.getInputStream(entry).bufferedReader().use { it.readText() } }
+        ?.split(Regex("\\s+"))?.filter { it.isNotEmpty() }
+}
+
+/**
+ * Writes each removable jar of [jars] to [outputDir] without its unreachable classes, Kotlin compiler metadata and
+ * copies of the Apache licence, which must match the full text in [appJar]. Class files are never rewritten.
+ */
+fun removeUnusedDesktopEntries(
     jars: List<File>,
+    appJar: File,
     isRemovable: (File) -> Boolean,
     outputDir: File,
     workDir: File,
     removedClassesReport: File,
 ) {
     val unreachable = unreachableDesktopClasses(jars, isRemovable)
+    val packagedLicense = licenseWords(appJar, "licenses/Apache-2.0.txt")
     var bytesBefore = 0L
     var bytesAfter = 0L
     for (jar in jars.filter(isRemovable)) {
         val names = ZipFile(jar).use { zip -> zip.entries().asSequence().map { it.name }.toList() }
-        val dropped = names.filterTo(HashSet()) { isRemovableDesktopClass(it) && desktopClassName(it) in unreachable }
+        val licenses = names.filter { libraryApacheLicense.matches(it) }
+        licenses.firstOrNull { licenseWords(jar, it) != packagedLicense }?.let {
+            throw GradleException("REFUSING TO PACKAGE: $it in ${jar.name} is not the Apache-2.0.txt in ${appJar.name}")
+        }
+        val dropped = names.filterTo(licenses.toHashSet()) {
+            kotlinCompilerMetadata.matches(it) || isRemovableDesktopClass(it) && desktopClassName(it) in unreachable
+        }
         val repacked = File(workDir, jar.name)
         if (dropped.isEmpty()) {
             jar.copyTo(repacked, overwrite = true)
         } else {
-            require(names.none { jarSignatureEntry.matches(it) }) { "${jar.name} is signed; removing classes would break it" }
+            require(names.none { jarSignatureEntry.matches(it) }) { "${jar.name} is signed; removing entries would break it" }
             repackDesktopJar(jar, repacked, { it in dropped }, emptyMap())
         }
         bytesBefore += jar.length()
@@ -1715,7 +1736,7 @@ fun removeUnreachableDesktopClasses(
     }
     removedClassesReport.parentFile.mkdirs()
     removedClassesReport.writeText(unreachable.sorted().joinToString("\n", postfix = "\n"))
-    logger.lifecycle("Removed ${unreachable.size} unreachable classes: $bytesBefore -> $bytesAfter bytes; see $removedClassesReport")
+    logger.lifecycle("Removed ${unreachable.size} unreachable classes and unread metadata: $bytesBefore -> $bytesAfter bytes; see $removedClassesReport")
 }
 
 val desktopRuntimeJars: FileCollection = files(configurations.runtimeClasspath)
@@ -1732,7 +1753,7 @@ val trimmedDesktopJarsDir = layout.buildDirectory.dir("trimmed-runtime-jars")
 val skikoSymbolsDir = layout.buildDirectory.dir("native-symbols/skiko")
 val trimDesktopRuntimeJars = tasks.register("trimDesktopRuntimeJars") {
     group = "build"
-    description = "Repacks third-party runtime jars without native libraries and classes this package cannot use."
+    description = "Repacks third-party runtime jars without native libraries, classes, metadata and licence copies this package does not need."
     inputs.files(desktopRuntimeJars, desktopAppJar)
     inputs.files(repackagedDesktopJars)
     inputs.property("targetOs", desktopHostOs.name)
@@ -1762,8 +1783,9 @@ val trimDesktopRuntimeJars = tasks.register("trimDesktopRuntimeJars") {
         require(repackaged.map { it.name }.toSet().size == repackaged.size) { "Two desktop runtime jars share a file name" }
         val removable = repackaged.map { it.name }.filterNot { keepsAllDesktopClasses(it) }.toSet()
         val appJar = desktopAppJar.get().asFile
-        removeUnreachableDesktopClasses(
+        removeUnusedDesktopEntries(
             jars = resolved.map { if (it in sources.values) File(outputDir, it.name) else it } + appJar,
+            appJar = appJar,
             isRemovable = { it.name in removable },
             outputDir = outputDir,
             workDir = temporaryDir,
