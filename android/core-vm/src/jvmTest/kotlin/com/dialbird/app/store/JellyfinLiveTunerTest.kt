@@ -342,8 +342,8 @@ class JellyfinLiveTunerTest {
         val f = Fixture(this)
         f.server.closeMs = 1_000L
         f.play(0, "a")
-        f.slots.value = emptyMap()
-        f.pass(JellyfinLiveTuner.IDLE_GRACE_MS + 1L)
+        f.tuner.closeAll()
+        runCurrent()
         assertEquals("close a-1 token-a", f.server.log.last())
         val before = testScheduler.currentTime
         f.play(1, "b")
