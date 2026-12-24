@@ -914,6 +914,19 @@ class SourceSyncControllerTest {
     }
 
     @Test
+    fun theLiveTvSwitchDoesNotReadCredentialsOnTheCallersThread() = runTest(dispatcher) {
+        var reads = 0
+        val provider = object : com.dialbird.app.data.config.SourceSecretProvider by InMemorySecretStore() {
+            override fun getSecrets(sourceId: String): SourceSecrets = SourceSecrets().also { reads++ }
+        }
+        val e = env(provider = provider)
+        e.c.setJellyfinLiveTvEnabled(true)
+        assertEquals(0, reads)
+        runCurrent()
+        assertTrue(reads > 0)
+    }
+
+    @Test
     fun unreadableExtraGuideRetainsCachedMetadataAndReportsFailure() = runTest(dispatcher) {
         val dir = Files.createTempDirectory("dialbird-extra-guide").toFile()
         val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))

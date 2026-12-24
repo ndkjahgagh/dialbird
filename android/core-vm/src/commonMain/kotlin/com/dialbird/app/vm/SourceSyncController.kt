@@ -1659,13 +1659,16 @@ class SourceSyncController(
             maxConnections = 1,
             includeSportsReplayVod = false,
         )
-        saveSourceAndSync(source, runCatching { secretStore.getSecrets(source.id) }.getOrDefault(SourceSecrets()))
+        scope.launch {
+            val secrets = withContext(ioDispatcher) {
+                runCatching { secretStore.getSecrets(source.id) }.getOrDefault(SourceSecrets())
+            }
+            saveSourceAndSync(source, secrets)
+        }
     }
 
     fun refreshJellyfinLiveTv() {
-        if (ui.value.sources.any { it.id == SourceType.JELLYFIN_LIVE_SOURCE_ID && it.enabled }) {
-            syncSingleSource(SourceType.JELLYFIN_LIVE_SOURCE_ID)
-        }
+        if (ui.value.jellyfinLiveTvEnabled) syncSingleSource(SourceType.JELLYFIN_LIVE_SOURCE_ID)
     }
 
     internal fun targetMatchesSource(target: ActivePlaybackTarget?, sourceId: String): Boolean = when (target) {
