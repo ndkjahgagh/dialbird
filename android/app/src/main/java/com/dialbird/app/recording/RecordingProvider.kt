@@ -6,6 +6,7 @@ import com.dialbird.app.data.db.ChannelDao
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.mapping.ChannelFeedKeys
+import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.player.MultiViewBudgetPolicy
 
 /** Stream numbers are provider-local. Keep the primary account fixed across admission, tuning and mirrors. */
@@ -59,10 +60,20 @@ internal suspend fun resolveRecordingChannel(
     }
     // The DAO puts the booked provider first. A whole page of blocked peers is
     // not evidence that every matching station is unavailable.
+    val bookedNet = if (feed.startsWith("cs:") && booking.channelTitle.isNotBlank()) {
+        SmartChannelMapper.detectSubchannelNetwork(booking.channelTitle)
+    } else ""
     var offset = 0
     while (true) {
         val page = replacements(offset)
-        val candidates = page.filter { it.canonicalKey == feed && it.sourceId in enabled }
+        val candidates = page.filter { cand ->
+            if (cand.canonicalKey != feed || cand.sourceId !in enabled) return@filter false
+            if (bookedNet.isNotEmpty()) {
+                val candNet = SmartChannelMapper.detectSubchannelNetwork(cand.title)
+                if (candNet.isNotEmpty() && candNet != bookedNet) return@filter false
+            }
+            true
+        }
         val match = candidates.firstOrNull { it.sourceId == booking.sourceId && allowed(it) }
             ?: candidates.firstOrNull { it.sourceId != booking.sourceId && allowed(it) }
         if (match != null || page.size < RECORDING_FEED_PAGE_SIZE) return match
@@ -74,9 +85,20 @@ internal suspend fun ChannelDao.recordingBackupCandidates(
     feed: String,
     excludeSourceId: String,
     limit: Int,
+    targetTitle: String = "",
 ): List<ChannelEntity> {
     val ids = getBackupCandidateIdsByCanonicalKey(feed, excludeSourceId, limit)
     val rows = getByIds(ids).associateBy { it.channelId }
+    val targetNet = if (feed.startsWith("cs:") && targetTitle.isNotBlank()) {
+        SmartChannelMapper.detectSubchannelNetwork(targetTitle)
+    } else ""
     // Recheck the rows in case another sync ran between the indexed lookup and hydration.
-    return ids.mapNotNull { rows[it] }.filter { it.canonicalKey == feed && it.sourceId != excludeSourceId }
+    return ids.mapNotNull { rows[it] }.filter { cand ->
+        if (cand.canonicalKey != feed || cand.sourceId == excludeSourceId) return@filter false
+        if (targetNet.isNotEmpty()) {
+            val candNet = SmartChannelMapper.detectSubchannelNetwork(cand.title)
+            if (candNet.isNotEmpty() && candNet != targetNet) return@filter false
+        }
+        true
+    }
 }

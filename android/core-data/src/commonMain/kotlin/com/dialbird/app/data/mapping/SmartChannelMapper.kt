@@ -239,7 +239,25 @@ object SmartChannelMapper {
         "|EN| PREMIER LEAGUE UHD/HD",
     ).map(::normGroupKey).toSet()
 
-    private val CALL_SIGN_RE = Regex("""\b([KW][A-Z]{2,3})(?:\d{1,2})?(?:-TV|-DT|-CD|-LP|-D\d+)?\b""")
+    private val CALL_SIGN_RE = Regex("""\b([KW][A-Z]{2,3})(?:\d{1,2})?(?:-TV|-DT\d*|-CD\d*|-LD\d*|-LP|-D\d+)?\b""")
+    private val PAREN_CALL_SIGN_RE = Regex("""\(\s*([KW][A-Z]{2,3})(?:\d{1,2})?(?:-TV|-DT\d*|-CD\d*|-LD\d*|-LP|-D\d+)?\s*\)""")
+    private val DIGITAL_SUBCHANNEL_RE = Regex("""-(?:DT|CD|LD|D)(\d+)$""")
+    private val KNOWN_3LETTER_CALLSIGNS = setOf(
+        "KSL", "KYW", "WGN", "WLS", "WMA", "WOR", "WMC", "WWJ", "WJZ", "WSB", "WRC", "WHO", "KGO", "WBB", "WPV",
+    )
+    private val KNOWN_WORD_CALLSIGNS = setOf("WISH", "KING", "KISS", "WINS", "WAVE", "WOLF", "WEEK", "WHO", "WIRE")
+    private val CALL_SIGN_CH_NUM_RE = Regex("""\b(?:CH\.?\s*)?\d{1,2}\b""")
+    private val SUBCHANNEL_NET_TOKENS = listOf(
+        "TELEMUNDO", "UNIVISION", "UNIMAS", "METV", "MYTV", "ION", "ABC", "CBS", "NBC", "FOX", "CW", "PBS",
+    )
+    private val SUBCHANNEL_NET_RE = Regex(
+        """\b(?:${SUBCHANNEL_NET_TOKENS.joinToString("|")})\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val EVENT_TIME_WORD_RE = Regex(
+        """^(?:\d{1,2}(?::\d{2})?(?:am|pm)?|noon|midnight|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)$""",
+        RegexOption.IGNORE_CASE,
+    )
     private val KNOWN_ALL_AFFILIATE_CALLSIGNS = setOf(
         "KDFW", "KXAS", "WFAA", "KTVT", "KERA", "KDAF", "KTXA", "KDFI", "KMPX", "KFWD", "KAZD", "KFAA",
         "KHOU", "KRIV", "KTRK", "KPRC", "KIAH", "KTXH", "KUHT",
@@ -266,17 +284,40 @@ object SmartChannelMapper {
     )
     private val TRAILING_LANG_ES_RE = Regex("""\s+ES(?:\s*\(|$)""")
     private val DIVIDER_PLACEHOLDER_RE = Regex(
-        """(?:#{2,}|✦\s*✦|NO\s+EVENT\s+STREAMING|2098-12-31|\bOFFLINE\b|\bSERVICE\s+INFORMATION\b|\bNO\s+(?:SCHEDULED\s+)?EVENT\b|\(\s*EVENTS?\s+ONLY\s*\)|\[\s*EVENTS?\s+ONLY\s*\]|\(\s*ONLY\s+ON\s+LIVE\s*\)|^[A-Z0-9+/&\s-]+\|\s*\d+\s*-\s*$)""",
+        """(?:#{2,}|✦\s*✦|NO\s+EVENT\s+STREAMING|2098-12-31|\bOFFLINE\b|\bSERVICE\s+INFORMATION\b|\bNO\s+(?:SCHEDULED\s+)?EVENT\b|\(\s*EVENTS?\s+ONLY\s*\)|\[\s*EVENTS?\s+ONLY\s*\]|\(\s*ONLY\s+ON\s+LIVE\s*\)|^[A-Z0-9+/&\s-]+\|\s*(?:\d+|4K|UHD|FHD|HD|SD|HEVC|RAW)\s*-\s*$)""",
         RegexOption.IGNORE_CASE,
     )
+
+    private fun isNonAsciiBmpSymbol(c: Char): Boolean =
+        c.code > 127 && !c.isLetterOrDigit() && !c.isWhitespace() && !c.isHighSurrogate() && !c.isLowSurrogate()
+
+    internal fun isDividerOrPlaceholder(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        if (DIVIDER_PLACEHOLDER_RE.containsMatchIn(trimmed)) return true
+        val afterCountry = CountryChannelFilter.stripLeadingCountryPrefix(trimmed)
+        val core = afterCountry.trimStart().trimEnd { it.isWhitespace() || it in ",.!?:;-|" }
+        if (core.length < 4) return false
+        var lead = 0
+        while (lead < core.length && isNonAsciiBmpSymbol(core[lead])) lead++
+        if (lead < 2) return false
+        var trail = 0
+        var i = core.length - 1
+        while (i >= lead && isNonAsciiBmpSymbol(core[i])) {
+            trail++
+            i--
+        }
+        return trail >= 2
+    }
+
     private val CALL_SIGN_STOPLIST = setOf(
         "WEST", "KIDS", "WEAR", "WILD", "WORK",
         "WHAT", "WHEN", "WITH", "WELL", "WILL", "WOOD", "WALL", "WORD",
-        "KEEP", "KISS", "KNOW", "WAS", "KIM", "WOO",
+        "KEEP", "KISS", "KNOW", "WAS", "KIM", "WOO", "WIFI",
         "WNBA", "WWE", "WTA", "WEC", "WPT", "KBO", "WIFE", "WISE", "WINE",
     )
     private val CONTEXT_CALL_SIGNS = setOf("WEEK", "WHO", "WOLF", "WAVE", "WRC", "KING", "WIRE", "WINS")
-    private val CALL_SIGN_NET_CTX_RE = Regex("""\b(?:ABC|CBS|FOX|NBC|CW|PBS|MYNETWORK)\b""", RegexOption.IGNORE_CASE)
+    private val CALL_SIGN_NET_CTX_RE = Regex("""\b(?:ABC|CBS|FOX|NBC|CW|PBS|MYNETWORK|MYTV|METV|TELEMUNDO|ION|UNIMAS|UNIVISION)\b""", RegexOption.IGNORE_CASE)
     private val MIXED_SPORTS_NETWORKS = setOf(
         "ESPN", "ESPN2", "ESPNU", "ESPNEWS", "SEC NETWORK", "ACC NETWORK",
         "BIG TEN", "BTN", "FS1", "FS2", "NFL REDZONE", "NFL NETWORK",
@@ -340,7 +381,7 @@ object SmartChannelMapper {
         "NBA TV", "MLB NETWORK", "NHL NETWORK", "TNT SPORTS", "TNT", "TBS", "TRUTV", "USA NETWORK",
         "GOLF CHANNEL", "CBS SPORTS", "CBSSN", "NBC SPORTS", "NBCSN", "FOX ONE", "VICTORY+", "DISNEY+",
         "PEACOCK", "PARAMOUNT+", "PRIME VIDEO", "AMAZON", "SKY SPORTS", "DAZN",
-        "FOX", "CBS", "NBC", "ABC", "CW", "PBS", "ESPN",
+        "FOX", "CBS", "NBC", "ABC", "CW", "PBS", "TELEMUNDO", "UNIVISION", "UNIMAS", "METV", "MYTV", "ION", "ESPN",
     )
     private val NETWORK_PRIORITY: Map<String, Int> = NETWORK_TOKENS.withIndex().associate { it.value to it.index }
     private val NETWORK_ALIASES = mapOf(
@@ -377,18 +418,50 @@ object SmartChannelMapper {
         RegexOption.IGNORE_CASE,
     )
     private val TRAILING_VARIANT_TAG_RE = Regex("""\(\s*(?:S|P|B|BK|BACKUP|\d+)\s*\)""", RegexOption.IGNORE_CASE)
+    private val PRE_NOISE_PHRASE_RE = Regex("""\b(?:(?:60|50|30|25)\s*FPS|BACK[\s-]*UP)\b""", RegexOption.IGNORE_CASE)
     private val QUALITY_NOISE_WORDS = setOf(
-        "RAW", "60FPS", "30FPS", "25FPS", "50FPS", "PAL", "FPS", "60", "30", "FHD", "UHD", "4K",
+        "RAW", "60FPS", "30FPS", "25FPS", "50FPS", "FPS", "FHD", "UHD", "4K",
         "3840P", "2160P", "1080P", "720P", "480P", "HD", "SD", "HDTV", "HEVC", "H265", "H264",
-        "VIP", "BACKUP", "BACK", "UP", "CHANNEL", "NETWORK", "A1", "A2", "A3", "B1", "B2",
-        "US", "USA", "S", "THE", "NATIONAL", "NATL",
+        "VIP", "BACKUP", "CHANNEL", "NETWORK",
+        "US", "USA", "THE", "NATIONAL", "NATL",
     )
     private val QUALITY_ONLY_WORDS = setOf(
-        "RAW", "60FPS", "30FPS", "25FPS", "50FPS", "PAL", "FPS", "60", "30", "FHD", "UHD", "4K",
+        "RAW", "60FPS", "30FPS", "25FPS", "50FPS", "FPS", "FHD", "UHD", "4K",
         "3840P", "2160P", "1080P", "720P", "480P", "HD", "SD", "HDTV", "HEVC", "H265", "H264",
-        "VIP", "BACKUP", "BACK", "UP", "A1", "A2", "A3", "B1", "B2",
+        "VIP", "BACKUP",
     )
     private val TIMESHIFT_PLUS_RE = Regex("""(?<=\s)\+\s*(\d{1,2})\b""")
+
+    /** All `plus*` markers in a space-separated normalized key or token set (`P26-02`/`P26-03`). */
+    fun plusMarkers(normalizedKey: String): Set<String> =
+        if (normalizedKey.isEmpty()) emptySet()
+        else normalizedKey.split(' ').filterTo(HashSet()) { it.startsWith("plus") }
+
+    fun plusMarkers(tokens: Set<String>): Set<String> =
+        tokens.filterTo(HashSet()) { it.startsWith("plus") }
+
+    fun detectSubchannelNetwork(title: String): String =
+        SUBCHANNEL_NET_RE.find(normalizeProviderText(title))?.value?.uppercase().orEmpty()
+
+    /** True when two channels sharing a `cs:` key do not name conflicting broadcast networks. */
+    fun networksCompatibleForSameCallSign(target: ChannelEntity, candidate: ChannelEntity): Boolean {
+        if (!target.canonicalKey.startsWith("cs:") || !candidate.canonicalKey.startsWith("cs:")) return true
+        val tNet = detectSubchannelNetwork(target.title)
+        val cNet = detectSubchannelNetwork(candidate.title)
+        return tNet.isEmpty() || cNet.isEmpty() || tNet == cNet
+    }
+
+    internal fun stripLinearPrefixLayers(cleaned: String): String {
+        var cur = cleaned
+        repeat(3) {
+            val afterLinear = LINEAR_PREFIX_RE.replace(cur, "")
+            val afterCountry = CountryChannelFilter.stripLeadingCountryPrefix(afterLinear)
+            val next = afterCountry.trimStart()
+            if (next == cur) return cur
+            cur = next
+        }
+        return cur
+    }
     private val UNAMBIGUOUS_NATIONAL_NETS = setOf(
         "ESPN", "ESPN2", "ESPNU", "ESPNEWS", "SEC NETWORK", "ACC NETWORK", "BTN",
         "FS1", "FS2", "NFL REDZONE", "NFL NETWORK", "NBA TV", "MLB NETWORK", "NHL NETWORK",
@@ -705,6 +778,7 @@ object SmartChannelMapper {
                 }
             }
             val candidates = matched ?: return ""
+            val titleUp = normalizeProviderText(title).uppercase()
             if (candidates.size > 1) candidates.sortBy { it.orderIndex }
             for (metro in candidates) {
                 for ((netRe, signMatchers, firstSign) in metro.networkMatchers) {
@@ -712,12 +786,19 @@ object SmartChannelMapper {
                         if (csRe.containsMatchIn(combo)) return cs
                     }
                     if (netRe.containsMatchIn(combo)) {
-                        return firstSign
+                        val hasDifferentExplicitSign = CALL_SIGN_RE.findAll(titleUp).any { m ->
+                            val cand = m.groupValues[1]
+                            cand !in CALL_SIGN_STOPLIST &&
+                                (cand !in CONTEXT_CALL_SIGNS || "($cand)" in titleUp) &&
+                                signMatchers.none { (cs, _) -> cs == cand }
+                        }
+                        if (!hasDifferentExplicitSign) return firstSign
                     }
                 }
             }
             return ""
         }
+        val titleUp = normalizeProviderText(title).uppercase()
         for (metro in precompiled) {
             val cityRe = metro.cityRegex ?: continue
             if (!cityRe.containsMatchIn(combo)) continue
@@ -726,23 +807,60 @@ object SmartChannelMapper {
                     if (csRe.containsMatchIn(combo)) return cs
                 }
                 if (netRe.containsMatchIn(combo)) {
-                    return firstSign
+                    val hasDifferentExplicitSign = CALL_SIGN_RE.findAll(titleUp).any { m ->
+                        val cand = m.groupValues[1]
+                        cand !in CALL_SIGN_STOPLIST &&
+                            (cand !in CONTEXT_CALL_SIGNS || "($cand)" in titleUp) &&
+                            signMatchers.none { (cs, _) -> cs == cand }
+                    }
+                    if (!hasDifferentExplicitSign) return firstSign
                 }
             }
         }
         return ""
     }
 
+    private fun extractParenCallSign(title: String): String {
+        val norm = normalizeProviderText(title).uppercase()
+        for (m in PAREN_CALL_SIGN_RE.findAll(norm)) {
+            val cand = m.groupValues[1]
+            if (cand in CALL_SIGN_STOPLIST) continue
+            if (cand.length == 3 &&
+                cand !in KNOWN_ALL_AFFILIATE_CALLSIGNS &&
+                cand !in CONTEXT_CALL_SIGNS &&
+                cand !in KNOWN_3LETTER_CALLSIGNS
+            ) continue
+            return cand
+        }
+        return ""
+    }
+
+    internal fun resolveCallSign(
+        title: String,
+        tvgName: String,
+        rawGroup: String,
+        allowAmbiguous: Boolean,
+        marketMatcher: CompiledMarketMatcher?,
+    ): String {
+        extractParenCallSign(title).takeIf { it.isNotEmpty() }?.let { return it }
+        extractCallSign(title, tvgName, allowAmbiguous = allowAmbiguous).takeIf { it.isNotEmpty() }?.let { return it }
+        return inferLocalCallSign(title, rawGroup, marketMatcher)
+    }
+
     fun extractCallSign(title: String, tvgName: String, allowAmbiguous: Boolean = true): String {
         val combined = normalizeProviderText("$title $tvgName").uppercase()
         val hasNetCtx = CALL_SIGN_NET_CTX_RE.containsMatchIn(combined)
+        val hasChNum = CALL_SIGN_CH_NUM_RE.containsMatchIn(combined)
         for (m in CALL_SIGN_RE.findAll(combined)) {
             val cand = m.groupValues[1]
-            if (cand in KNOWN_ALL_AFFILIATE_CALLSIGNS) return cand
-            if (cand in CALL_SIGN_STOPLIST) continue
             val isParen = "($cand)" in combined
+            if (cand in KNOWN_ALL_AFFILIATE_CALLSIGNS) {
+                if (cand !in KNOWN_WORD_CALLSIGNS || allowAmbiguous || isParen || hasNetCtx || hasChNum) return cand
+                continue
+            }
+            if (cand in CALL_SIGN_STOPLIST) continue
             if (cand in CONTEXT_CALL_SIGNS && !(isParen || hasNetCtx)) continue
-            if (!allowAmbiguous && !(isParen || hasNetCtx)) continue
+            if (!allowAmbiguous && !(isParen || hasNetCtx || hasChNum)) continue
             return cand
         }
         return ""
@@ -833,6 +951,13 @@ object SmartChannelMapper {
         for (m in namedEventMatchupSep.findAll(title)) {
             val rightIdx = m.range.last + 1
             if (rightIdx >= title.length || !title[rightIdx].isLetterOrDigit()) continue
+            val sep = m.value.trim().lowercase()
+            if (sep == "at") {
+                var rEnd = rightIdx
+                while (rEnd < title.length && (title[rEnd].isLetterOrDigit() || title[rEnd] == ':')) rEnd++
+                val rightTok = title.substring(rightIdx, rEnd)
+                if (EVENT_TIME_WORD_RE.matches(rightTok)) continue
+            }
             val leftEnd = m.range.first - 1
             if (leftEnd < 0) continue
             var i = leftEnd
@@ -868,7 +993,7 @@ object SmartChannelMapper {
     ): Boolean {
         val t = titleClean.trim()
         if (t.isEmpty()) return false
-        if (SPANISH_NOISE_RE.containsMatchIn(t) || TRAILING_LANG_ES_RE.containsMatchIn(t) || DIVIDER_PLACEHOLDER_RE.containsMatchIn(t)) {
+        if (SPANISH_NOISE_RE.containsMatchIn(t) || TRAILING_LANG_ES_RE.containsMatchIn(t) || isDividerOrPlaceholder(t)) {
             return false
         }
         if (ENDED_EVENT_RE.containsMatchIn(t) || EMPTY_EVENT_PHRASE_RE.containsMatchIn(t) ||
@@ -977,7 +1102,7 @@ object SmartChannelMapper {
         val combinedUp = combined.uppercase()
 
         if (mode == ClassificationMode.CURATED_PASSTHROUGH) {
-            if (DIVIDER_PLACEHOLDER_RE.containsMatchIn(titleClean)) {
+            if (isDividerOrPlaceholder(titleClean)) {
                 return ClassificationOutcome("dropped", "Dropped")
             }
             val effectiveBucket = grpClean.ifBlank { "Live TV" }
@@ -992,8 +1117,8 @@ object SmartChannelMapper {
         ) {
             return ClassificationOutcome("dropped", "Dropped")
         }
-        if (DIVIDER_PLACEHOLDER_RE.containsMatchIn(titleClean) ||
-            (tvgClean.isNotEmpty() && DIVIDER_PLACEHOLDER_RE.containsMatchIn(tvgClean))
+        if (isDividerOrPlaceholder(titleClean) ||
+            (tvgClean.isNotEmpty() && isDividerOrPlaceholder(tvgClean))
         ) {
             if (grpNorm !in EVENT_3840P_GROUPS_NORM && grpBase !in EVENT_3840P_GROUPS_NORM) {
                 return ClassificationOutcome("dropped", "Dropped")
@@ -1153,6 +1278,60 @@ object SmartChannelMapper {
      * Source-agnostic canonical key pair `(primaryCanonicalKey, secondaryNetworkKey)` enabling
      * deduplication AND cross-source failover linking between enabled playlists and providers.
      */
+    private val LEGACY_LINEAR_PREFIX_RE = Regex(
+        """^(?:\|(?:US-[PSB]|CA-P|UK\.VIP|USA|US|UK|CA|EN)\|\s*|(?:US-[PSB]|CA-P|UK\.VIP|SLING|PRIME|USA|US|TV|UK|CA|EN|4K|NOW)\s*(?:\||:|-\s)\s*)+""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val LEGACY_QUALITY_NOISE_WORDS = setOf(
+        "RAW", "60FPS", "30FPS", "25FPS", "50FPS", "PAL", "FPS", "60", "30", "FHD", "UHD", "4K",
+        "3840P", "2160P", "1080P", "720P", "480P", "HD", "SD", "HDTV", "HEVC", "H265", "H264",
+        "VIP", "BACKUP", "BACK", "UP", "CHANNEL", "NETWORK", "A1", "A2", "A3", "B1", "B2",
+        "US", "USA", "S", "THE", "NATIONAL", "NATL",
+    )
+    private val LEGACY_QUALITY_ONLY_WORDS = setOf(
+        "RAW", "60FPS", "30FPS", "25FPS", "50FPS", "PAL", "FPS", "60", "30", "FHD", "UHD", "4K",
+        "3840P", "2160P", "1080P", "720P", "480P", "HD", "SD", "HDTV", "HEVC", "H265", "H264",
+        "VIP", "BACKUP", "BACK", "UP", "A1", "A2", "A3", "B1", "B2",
+    )
+    private val LEGACY_CALL_SIGN_RE = Regex("""\b([KW][A-Z]{2,3})(?:\d{1,2})?(?:-TV|-DT|-CD|-LP|-D\d+)?\b""")
+
+    /**
+     * Computes the canonical key that Dialbird 3.8.0 produced for [ch], so bookings, parental locks,
+     * and companion schedules created before 3.8.1's A8 key cleanup still recognise the same channel.
+     */
+    internal fun legacyCanonicalKey380(ch: ChannelEntity): String {
+        if (isDispatcharrRow(ch)) return ch.canonicalKey
+        val country = CountryChannelFilter.detectFromTitle(ch.title)
+            ?: CountryChannelFilter.detectFromGroupLegacy380(ch.rawGroup)
+        val region = country?.takeUnless { it == "US" }?.let { "@$it" }.orEmpty()
+        val cs = ch.callSign.trim().uppercase()
+        val isAffiliateEligibleBucket = ch.bucket in AFFILIATE_BUCKETS || ch.bucket !in BUCKET_ORDER || ch.bucket == "Live TV"
+        if (cs.isNotEmpty() && isAffiliateEligibleBucket) {
+            val digital = LEGACY_CALL_SIGN_RE.findAll(ch.title.uppercase()).firstOrNull {
+                it.groupValues[1] == cs && it.value.substringAfterLast("-D", "").toIntOrNull() != null
+            }?.value?.substringAfterLast("-D")
+            return if (digital == null) "cs:$cs$region" else "cs:$cs-D$digital$region"
+        }
+        var cleaned = LEGACY_LINEAR_PREFIX_RE.replace(normalizeProviderText(ch.title).uppercase(), "")
+        cleaned = TRAILING_VARIANT_TAG_RE.replace(cleaned, " ")
+        cleaned = normalizeCanonicalNetworkAliases(cleaned)
+        cleaned = TIMESHIFT_PLUS_RE.replace(cleaned, " PLUS$1 ").replace("+", " PLUS ")
+        val rawWords = UnicodeTextUtils.splitAlnum(cleaned)
+        val filteredWords = rawWords.filter { it !in LEGACY_QUALITY_NOISE_WORDS }
+        val effectiveWords = if (filteredWords.any { w -> w.any(Char::isLetter) }) {
+            filteredWords
+        } else {
+            rawWords.filter { it !in LEGACY_QUALITY_ONLY_WORDS }.ifEmpty { rawWords }
+        }
+        val linTok = effectiveWords.joinToString(" ")
+        val primaryKey = when {
+            linTok.isEmpty() -> "id:${ch.channelId}"
+            ch.bucket == "Live Events" -> "ev:$linTok"
+            else -> "lin:$linTok"
+        }
+        return primaryKey + region
+    }
+
     fun canonicalChannelIdentity(
         channelId: String,
         title: String,
@@ -1164,35 +1343,46 @@ object SmartChannelMapper {
         marketMatcher: CompiledMarketMatcher? = null,
         callSignAlreadyInferred: Boolean = false,
     ): Pair<String, String> {
-        val country = CountryChannelFilter.detectFromTitle(title) ?: CountryChannelFilter.detectFromGroup(rawGroup)
+        val hasTitleTag = CountryChannelFilter.hasLeadingPrefixTag(title)
+        val country = CountryChannelFilter.detectFromTitle(title)
+            ?: if (!hasTitleTag) CountryChannelFilter.detectFromGroup(rawGroup) else null
         // Preserve existing keys for untagged and US feeds, distinguish explicit foreign markets.
         val region = country?.takeUnless { it == "US" }?.let { "@$it" }.orEmpty()
         var cs = callSign.trim().uppercase()
         val isAffiliateEligibleBucket = bucket in AFFILIATE_BUCKETS || bucket !in BUCKET_ORDER || bucket == "Live TV"
         if (cs.isEmpty() && isAffiliateEligibleBucket && !callSignAlreadyInferred) {
-            cs = inferLocalCallSign(title, rawGroup, marketMatcher)
+            cs = resolveCallSign(title = title, tvgName = "", rawGroup = rawGroup, allowAmbiguous = false, marketMatcher = marketMatcher)
         }
         if (cs.isNotEmpty() && isAffiliateEligibleBucket) {
-            val digital = CALL_SIGN_RE.findAll(title.uppercase()).firstOrNull {
-                it.groupValues[1] == cs && it.value.substringAfterLast("-D", "").toIntOrNull() != null
-            }?.value?.substringAfterLast("-D")
+            val titleUp = normalizeProviderText(title).uppercase()
+            val digital = CALL_SIGN_RE.findAll(titleUp).firstOrNull { m ->
+                m.groupValues[1] == cs && DIGITAL_SUBCHANNEL_RE.containsMatchIn(m.value)
+            }?.value?.let { DIGITAL_SUBCHANNEL_RE.find(it)?.groupValues?.get(1) }
             return (if (digital == null) "cs:$cs$region" else "cs:$cs-D$digital$region") to ""
         }
 
-        var cleaned = LINEAR_PREFIX_RE.replace(normalizeProviderText(title).uppercase(), "")
+        var cleaned = stripLinearPrefixLayers(normalizeProviderText(title).uppercase())
         cleaned = TRAILING_VARIANT_TAG_RE.replace(cleaned, " ")
+        cleaned = PRE_NOISE_PHRASE_RE.replace(cleaned, " ")
         cleaned = normalizeCanonicalNetworkAliases(cleaned)
         cleaned = TIMESHIFT_PLUS_RE.replace(cleaned, " PLUS$1 ").replace("+", " PLUS ")
-        val rawWords = UnicodeTextUtils.splitAlnum(cleaned)
+        val rawWordsAll = UnicodeTextUtils.splitAlnum(cleaned)
+        val rawWords = if (country != null && rawWordsAll.size > 1 &&
+            (rawWordsAll[0] == country || (country == "UK" && rawWordsAll[0] == "GB"))
+        ) {
+            rawWordsAll.drop(1)
+        } else {
+            rawWordsAll
+        }
         val filteredWords = rawWords.filter { it !in QUALITY_NOISE_WORDS }
         // Fallback to quality-stripped raw tokens when noise stripping leaves no letters
         // (e.g. "USA Network HD" or "Channel 4 HD") so distinct networks never collapse (M70).
-        val effectiveWords = if (filteredWords.any { w -> w.any(Char::isLetter) }) {
+        val effectiveWords = (if (filteredWords.any { w -> w.any(Char::isLetter) }) {
             filteredWords
         } else {
             rawWords.filter { it !in QUALITY_ONLY_WORDS }.ifEmpty { rawWords }
-        }
-        val linTok = effectiveWords.joinToString(" ")
+        }).map { if (it == "SPORTS") "SPORT" else it }
+        val linTok = UnicodeTextUtils.collapseLetterDigitGap(effectiveWords.joinToString(" "))
         val primaryKey = when {
             linTok.isEmpty() -> "id:$channelId"
             bucket == "Live Events" -> "ev:$linTok"
@@ -1268,17 +1458,16 @@ object SmartChannelMapper {
 
         val channelId = makeDeterministicChannelId(source.id, cand.identityKey.ifBlank { cand.streamRef })
         val affiliateLookup = outcome.bucket in AFFILIATE_BUCKETS || mode == ClassificationMode.CURATED_PASSTHROUGH
-        var cs = if (affiliateLookup) {
-            extractCallSign(
-                title = title,
-                tvgName = tvgName,
-                allowAmbiguous = (mode == ClassificationMode.RAW_PROVIDER_SMART_FILTER && outcome.bucket in AFFILIATE_BUCKETS),
-            )
+        val cs = if (affiliateLookup) {
+            val allowAmb = mode == ClassificationMode.RAW_PROVIDER_SMART_FILTER && outcome.bucket in AFFILIATE_BUCKETS
+            extractParenCallSign(title).ifEmpty {
+                extractCallSign(title = title, tvgName = tvgName, allowAmbiguous = allowAmb)
+            }.ifEmpty {
+                inferLocalCallSign(title, grp, marketMatcher)
+            }
         } else {
-            ""
-        }
-        if (cs.isEmpty() && affiliateLookup) {
-            cs = inferLocalCallSign(title, grp, marketMatcher)
+            // A8: Still extract explicit paren/unambiguous call signs for smart-filtered linear rows outside affiliate buckets.
+            resolveCallSign(title = title, tvgName = "", rawGroup = grp, allowAmbiguous = false, marketMatcher = null)
         }
         val net = detectNetwork(grp, title, tvgName)
         val (fpsTier, heightPx) = detectQualityMetrics(title, tvgName, groupTitle = grp)
@@ -1430,6 +1619,43 @@ object SmartChannelMapper {
         )
     }
 
+    /** A8: Recomputes `(callSign, network, canonicalKey, secondaryNetworkKey)` for an already-stored non-Dispatcharr row. */
+    fun recomputeStoredRowIdentity(
+        source: PlaylistSourceEntity,
+        ch: ChannelEntity,
+        marketMatcher: CompiledMarketMatcher,
+    ): ChannelEntity? {
+        if (isDispatcharrSource(source) || isDispatcharrRow(ch)) return null
+        val mode = ClassificationMode.fromString(source.classificationMode)
+        val affiliateLookup = ch.bucket in AFFILIATE_BUCKETS || mode == ClassificationMode.CURATED_PASSTHROUGH
+        val cs = if (affiliateLookup) {
+            val allowAmb = mode == ClassificationMode.RAW_PROVIDER_SMART_FILTER && ch.bucket in AFFILIATE_BUCKETS
+            extractParenCallSign(ch.title).ifEmpty {
+                extractCallSign(title = ch.title, tvgName = ch.tvgName, allowAmbiguous = allowAmb)
+            }.ifEmpty {
+                inferLocalCallSign(ch.title, ch.rawGroup, marketMatcher)
+            }
+        } else {
+            resolveCallSign(title = ch.title, tvgName = "", rawGroup = ch.rawGroup, allowAmbiguous = false, marketMatcher = null)
+        }
+        val net = detectNetwork(ch.rawGroup, ch.title, ch.tvgName)
+        val (canonKey, secNetKey) = canonicalChannelIdentity(
+            channelId = ch.channelId,
+            title = ch.title,
+            rawGroup = ch.rawGroup,
+            bucket = ch.bucket,
+            visibility = ch.visibility,
+            callSign = cs,
+            network = net,
+            marketMatcher = marketMatcher,
+            callSignAlreadyInferred = affiliateLookup,
+        )
+        if (cs == ch.callSign && net == ch.network && canonKey == ch.canonicalKey && secNetKey == ch.secondaryNetworkKey) {
+            return null
+        }
+        return ch.copy(callSign = cs, network = net, canonicalKey = canonKey, secondaryNetworkKey = secNetKey)
+    }
+
     /**
      * Re-evaluates Local TV / Regional TV / Hidden US Affiliates visibility & bucket
      * on existing channels when the user updates their chosen Markets/Regions in Onboarding or Settings.
@@ -1447,8 +1673,10 @@ object SmartChannelMapper {
         val changed = mutableListOf<ChannelEntity>()
         for (ch in channels) {
             if (ch.bucket !in AFFILIATE_BUCKETS) continue
-            val cs = ch.callSign.ifBlank { extractCallSign(ch.title, ch.tvgName) }
-                .ifBlank { inferLocalCallSign(ch.title, ch.rawGroup, matcher) }
+            val cs = extractParenCallSign(ch.title)
+                .ifEmpty { ch.callSign }
+                .ifEmpty { extractCallSign(ch.title, ch.tvgName, allowAmbiguous = false) }
+                .ifEmpty { inferLocalCallSign(ch.title, ch.rawGroup, matcher) }
             val nextOutcome = classifyAffiliate(cs, matcher, allowUnconfiguredFallback = true)
                 ?: ClassificationOutcome("hidden_pool", "Hidden US Affiliates")
             val normalizedVis = if (nextOutcome.visibility == "visible") "visible" else nextOutcome.visibility
@@ -1505,6 +1733,43 @@ object SmartChannelMapper {
     private fun dedupKey(key: String, visibility: String, bucket: String): String? =
         if ((visibility == "visible" || visibility == "standby") && bucket != "Live Events") key else null
 
+    /** A8: Split `cs:` keys when rows explicitly name different broadcast networks (untitled rows join the station's main network). */
+    private fun <T : Any> buildDedupGroupKeys(
+        rows: List<T>,
+        canonicalKeyOf: (T) -> String,
+        titleOf: (T) -> String,
+        visibilityOf: (T) -> String,
+        bucketOf: (T) -> String,
+    ): List<String?> {
+        val rawKeys = ArrayList<String?>(rows.size)
+        val csIndicesByKey = HashMap<String, MutableList<Int>>()
+        for (i in rows.indices) {
+            val row = rows[i]
+            val dk = dedupKey(canonicalKeyOf(row), visibilityOf(row), bucketOf(row))
+            rawKeys.add(dk)
+            if (dk != null && dk.startsWith("cs:")) {
+                csIndicesByKey.getOrPut(dk) { ArrayList(2) }.add(i)
+            }
+        }
+        for ((baseKey, indices) in csIndicesByKey) {
+            if (indices.size < 2) continue
+            val netCounts = HashMap<String, Int>()
+            val rowNets = Array(indices.size) { "" }
+            for (k in indices.indices) {
+                val net = detectSubchannelNetwork(titleOf(rows[indices[k]]))
+                rowNets[k] = net
+                if (net.isNotEmpty()) netCounts[net] = (netCounts[net] ?: 0) + 1
+            }
+            if (netCounts.size < 2) continue
+            val mainNet = netCounts.entries.maxByOrNull { it.value }!!.key
+            for (k in indices.indices) {
+                val effNet = rowNets[k].ifEmpty { mainNet }
+                rawKeys[indices[k]] = "$baseKey|$effNet"
+            }
+        }
+        return rawKeys
+    }
+
     private fun resolveDedupTargetVisibility(
         channelId: String,
         sourceId: String,
@@ -1537,20 +1802,24 @@ object SmartChannelMapper {
         preferredIds: Set<String> = emptySet(),
     ): List<ChannelEntity> {
         if (channels.isEmpty()) return emptyList()
-        val winnersByCanon = dedupWinners(
-            channels,
-            compareBy<ChannelEntity>(
-                { if (it.channelId in preferredIds) 0 else 1 },
-                { sourcesById[it.sourceId]?.priority ?: 100 },
-                { -it.fpsTier },
-                { -it.heightPx },
-                { it.channelNumber ?: Int.MAX_VALUE },
-                { it.title.uppercase() },
-            ),
-        ) { dedupKey(it.canonicalKey, it.visibility, it.bucket) }
-        return channels.map { ch ->
-            val key = dedupKey(ch.canonicalKey, ch.visibility, ch.bucket)
-            val winner = key?.let(winnersByCanon::get)
+        val groupKeys = buildDedupGroupKeys(channels, { it.canonicalKey }, { it.title }, { it.visibility }, { it.bucket })
+        val rank = compareBy<ChannelEntity>(
+            { if (it.channelId in preferredIds) 0 else 1 },
+            { sourcesById[it.sourceId]?.priority ?: 100 },
+            { -it.fpsTier },
+            { -it.heightPx },
+            { it.channelNumber ?: Int.MAX_VALUE },
+            { it.title.uppercase() },
+        )
+        val winnersByKey = HashMap<String, ChannelEntity>()
+        for (i in channels.indices) {
+            val key = groupKeys[i] ?: continue
+            val row = channels[i]
+            val current = winnersByKey[key]
+            if (current == null || rank.compare(row, current) < 0) winnersByKey[key] = row
+        }
+        return channels.mapIndexed { i, ch ->
+            val winner = groupKeys[i]?.let(winnersByKey::get)
             val nextVis = resolveDedupTargetVisibility(
                 ch.channelId, ch.sourceId, ch.visibility, winner?.channelId, winner?.sourceId, sourcesById,
             )
@@ -1586,21 +1855,26 @@ object SmartChannelMapper {
         preferredIds: Set<String> = emptySet(),
     ): List<Pair<String, String>> {
         if (rows.isEmpty()) return emptyList()
-        val winnersByCanon = dedupWinners(
-            rows,
-            compareBy<DedupRow>(
-                { if (it.channelId in preferredIds) 0 else 1 },
-                { sourcesById[it.sourceId]?.priority ?: 100 },
-                { -it.fpsTier },
-                { -it.heightPx },
-                { it.channelNumber ?: Int.MAX_VALUE },
-                { it.title.uppercase() },
-            ),
-        ) { dedupKey(it.canonicalKey, it.visibility, it.bucket) }
+        val groupKeys = buildDedupGroupKeys(rows, { it.canonicalKey }, { it.title }, { it.visibility }, { it.bucket })
+        val rank = compareBy<DedupRow>(
+            { if (it.channelId in preferredIds) 0 else 1 },
+            { sourcesById[it.sourceId]?.priority ?: 100 },
+            { -it.fpsTier },
+            { -it.heightPx },
+            { it.channelNumber ?: Int.MAX_VALUE },
+            { it.title.uppercase() },
+        )
+        val winnersByKey = HashMap<String, DedupRow>()
+        for (i in rows.indices) {
+            val key = groupKeys[i] ?: continue
+            val row = rows[i]
+            val current = winnersByKey[key]
+            if (current == null || rank.compare(row, current) < 0) winnersByKey[key] = row
+        }
         val out = ArrayList<Pair<String, String>>()
-        for (row in rows) {
-            val key = dedupKey(row.canonicalKey, row.visibility, row.bucket)
-            val winner = key?.let(winnersByCanon::get)
+        for (i in rows.indices) {
+            val row = rows[i]
+            val winner = groupKeys[i]?.let(winnersByKey::get)
             val nextVis = resolveDedupTargetVisibility(
                 row.channelId, row.sourceId, row.visibility, winner?.channelId, winner?.sourceId, sourcesById,
             )
@@ -1706,7 +1980,11 @@ object SmartChannelMapper {
                 var tail = text.substring(idxSep + 1)
                 while (tail.isNotEmpty() && tail.last().isDigit()) tail = tail.dropLast(1)
                 if (tail.length in 2..3) {
-                    CountryChannelFilter.countryCodeForAlias(tail.uppercase())?.let { return it }
+                    val tailUp = tail.uppercase()
+                    val allowSepCountry = tail == tailUp || CountryChannelFilter.isSpaceSafeCountryToken(tailUp, tailUp)
+                    if (allowSepCountry) {
+                        CountryChannelFilter.countryCodeForAlias(tailUp)?.let { return it }
+                    }
                 }
             }
         }
@@ -1854,13 +2132,16 @@ object SmartChannelMapper {
         val netSameSrc = mutableListOf<ChannelEntity>()
         val netAltSrc = mutableListOf<ChannelEntity>()
 
+        val targetPlus = plusMarkers(targetCopyKey)
         for (cand in filtered) {
             val isExact = cand.canonicalKey.isNotEmpty() && cand.canonicalKey == target.canonicalKey
             val sameSrc = cand.sourceId == target.sourceId
-            // A base feed and its + subscription or time-shift variant are not interchangeable.
-            if (!isExact && ("plus" in targetCopyKey.split(' ')) !=
-                ("plus" in normalizeCopyFallbackKey(cand.title).split(' '))) continue
-            val isCopy = !isExact && targetCopyKey.isNotEmpty() && normalizeCopyFallbackKey(cand.title) == targetCopyKey
+            // A8: Never fail over between conflicting broadcast networks sharing a call sign.
+            if (!networksCompatibleForSameCallSign(target, cand)) continue
+            // P26-03: A base feed and its + subscription or +1/+2 time-shift variant are not interchangeable.
+            val candCopyKey = normalizeCopyFallbackKey(cand.title)
+            if (!isExact && plusMarkers(candCopyKey) != targetPlus) continue
+            val isCopy = !isExact && targetCopyKey.isNotEmpty() && candCopyKey == targetCopyKey
             val isNet = !isExact && !isCopy &&
                 target.secondaryNetworkKey.isNotEmpty() &&
                 cand.secondaryNetworkKey == target.secondaryNetworkKey

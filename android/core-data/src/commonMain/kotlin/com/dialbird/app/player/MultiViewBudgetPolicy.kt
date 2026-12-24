@@ -165,9 +165,15 @@ object MultiViewBudgetPolicy {
             // the requested feeds fit and we never scan the rest of the playlist.
             if (totalUsed >= deviceLimit) break
             if (req.canonicalKey.isEmpty() && req.secondaryNetworkKey.isEmpty()) continue
+            val reqPlus = SmartChannelMapper.plusMarkers(SmartChannelMapper.normalizeCopyFallbackKey(req.title))
             val peer = allEnabledChannels.firstOrNull { cand ->
-                ((req.canonicalKey.isNotEmpty() && cand.canonicalKey == req.canonicalKey) ||
-                    (req.secondaryNetworkKey.isNotEmpty() && cand.secondaryNetworkKey == req.secondaryNetworkKey)) &&
+                val exactMatch = req.canonicalKey.isNotEmpty() && cand.canonicalKey == req.canonicalKey
+                val netMatch = !exactMatch &&
+                    req.secondaryNetworkKey.isNotEmpty() &&
+                    cand.secondaryNetworkKey == req.secondaryNetworkKey &&
+                    SmartChannelMapper.plusMarkers(SmartChannelMapper.normalizeCopyFallbackKey(cand.title)) == reqPlus
+                (exactMatch || netMatch) &&
+                    SmartChannelMapper.networksCompatibleForSameCallSign(req, cand) &&
                     cand.channelId !in usedChannelIds &&
                     (cand.canonicalKey.isEmpty() || cand.canonicalKey !in usedCanonicalKeys) &&
                     hasRoom(cand.sourceId) && peerAllowed(cand)

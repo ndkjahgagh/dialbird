@@ -224,7 +224,8 @@ class WaveP31A2RemediationTest {
             channelId = "c3", title = "Channel 4 HD", rawGroup = "UK", bucket = "UK",
             visibility = "visible", callSign = "", network = "",
         ).first
-        assertEquals("lin:CHANNEL 4@UK", ch4)
+        // A8 collapses the letter-digit gap ("Channel 4" == "Channel4", "TV 8" == "TV8").
+        assertEquals("lin:CHANNEL4@UK", ch4)
 
         val usaNet = SmartChannelMapper.canonicalChannelIdentity(
             channelId = "c4", title = "USA Network HD", rawGroup = "US", bucket = "US Entertainment",

@@ -251,6 +251,75 @@ class SyncRepository(
         publishCatalogChangesLocked()
     }
 
+    /**
+     * A8: One-time batched recompute of stored canonical keys across all non-Dispatcharr sources.
+     * Leaves the old list visible (never deletes rows), clears `lineupDigest` only for sources that
+     * had identity changes or newly-detected divider/empty-slot rows, and stamps [PREF_CHANNEL_KEY_VERSION].
+     */
+    suspend fun recomputeStoredChannelKeysIfNeeded(
+        marketPrefs: UserMarketPrefs = UserMarketPrefs(),
+    ): Int = globalSyncMutex.withLock {
+        recomputeStoredChannelKeysLocked(marketPrefs)
+    }
+
+    private suspend fun recomputeStoredChannelKeysLocked(marketPrefs: UserMarketPrefs): Int {
+        if (userPrefs.getString(PREF_CHANNEL_KEY_VERSION) == CHANNEL_KEY_FORMULA_VERSION) return 0
+        val sources = db.playlistSourceDao().getAll()
+        if (sources.isEmpty()) {
+            userPrefs.edit { putString(PREF_CHANNEL_KEY_VERSION, CHANNEL_KEY_FORMULA_VERSION) }
+            return 0
+        }
+        val matcher = SmartChannelMapper.compileMarketMatcher(marketPrefs)
+        var totalChanged = 0
+        val digestsToClear = ArrayList<String>()
+        for (src in sources) {
+            if (SmartChannelMapper.isDispatcharrSource(src)) continue
+            val rows = db.channelDao().getBySource(src.id)
+            if (rows.isEmpty()) continue
+            val updates = ArrayList<com.dialbird.app.data.db.ChannelEntity>()
+            var hasNewDivider = false
+            for (ch in rows) {
+                if (!hasNewDivider && SmartChannelMapper.isDividerOrPlaceholder(ch.title)) {
+                    hasNewDivider = true
+                }
+                val next = SmartChannelMapper.recomputeStoredRowIdentity(src, ch, matcher)
+                if (next != null) updates.add(next)
+            }
+            if (updates.isNotEmpty() || hasNewDivider) {
+                digestsToClear.add(src.id)
+            }
+            if (updates.isNotEmpty()) {
+                for (batch in updates.chunked(500)) {
+                    db.runInWriteTransaction {
+                        for (u in batch) {
+                            db.channelDao().updateChannelIdentity(
+                                channelId = u.channelId,
+                                callSign = u.callSign,
+                                network = u.network,
+                                canonicalKey = u.canonicalKey,
+                                secondaryNetworkKey = u.secondaryNetworkKey,
+                            )
+                        }
+                    }
+                }
+                totalChanged += updates.size
+            }
+        }
+        if (digestsToClear.isNotEmpty() || totalChanged > 0) {
+            db.runInWriteTransaction {
+                for (srcId in digestsToClear) {
+                    db.playlistSourceDao().clearLineupDigest(srcId)
+                }
+                if (totalChanged > 0) {
+                    deduplicateLocked(publish = false)
+                }
+            }
+            if (totalChanged > 0) publishCatalogChangesLocked()
+        }
+        userPrefs.edit { putString(PREF_CHANNEL_KEY_VERSION, CHANNEL_KEY_FORMULA_VERSION) }
+        return totalChanged
+    }
+
     suspend fun syncAllEnabledSources(
         globalDefaultUserAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         marketPrefs: UserMarketPrefs = UserMarketPrefs(),
@@ -263,6 +332,7 @@ class SyncRepository(
             try {
                 recoverPendingDeletions()
                 refreshActiveConfiguredSecrets()
+                recomputeStoredChannelKeysLocked(marketPrefs)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 return@run SyncSummary(
@@ -1812,6 +1882,8 @@ class SyncRepository(
     companion object {
         const val PREF_SOURCE_FILTER_DSL_JSON = "source_filter_dsl_json"
         const val PREF_UDPXY_BASE_URL = "network_udpxy_base_url"
+        const val PREF_CHANNEL_KEY_VERSION = "channel_key_formula_version"
+        const val CHANNEL_KEY_FORMULA_VERSION = "3.8.1-a8"
         /** A guide wanted for at most this many ids is kept for a week, so its size stays bounded. */
         internal const val MAX_WEEK_GUIDE_IDS = 750
         private val WHITESPACE_RE = Regex("""\s+""")

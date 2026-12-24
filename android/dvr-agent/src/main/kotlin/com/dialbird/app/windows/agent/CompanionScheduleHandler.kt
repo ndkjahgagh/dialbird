@@ -9,6 +9,7 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.desktop.DesktopCredentialStore
+import com.dialbird.app.data.mapping.ChannelFeedKeys
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.player.MultiViewBudgetPolicy
@@ -1132,6 +1133,10 @@ internal class CompanionScheduleHandler(
         val feed = body.feedKey.trim()
         if (feed.isNotEmpty()) {
             channelDao.getFirstEnabledByCanonicalKey(feed)?.let { return it }
+            // A8: Match a 3.8.0 feed key sent by an unrefreshed companion client against recomputed rows.
+            val enabledRows = channelDao.getAllEnabledChannels()
+            enabledRows.firstOrNull { it.sourceId == body.sourceId && ChannelFeedKeys.matchesLegacyOrCurrent(it, feed) }?.let { return it }
+            enabledRows.firstOrNull { ChannelFeedKeys.matchesLegacyOrCurrent(it, feed) }?.let { return it }
         }
         val tvg = body.tvgId.trim().lowercase(Locale.ROOT)
         if (tvg.isNotEmpty()) {

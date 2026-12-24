@@ -81,9 +81,16 @@ data class ParentRules(
     }
 
     /** Lock state shown for [channel]; [idsByCanonicalKey] lists the catalog's channel IDs per canonical key. */
-    fun isChannelLocked(channel: ChannelEntity, idsByCanonicalKey: Map<String, Set<String>>): Boolean =
-        channel.channelId in channels || isFeedLocked(channel.canonicalKey) ||
-            (channel.canonicalKey.isNotEmpty() && idsByCanonicalKey[channel.canonicalKey].orEmpty().any { it in channels })
+    fun isChannelLocked(channel: ChannelEntity, idsByCanonicalKey: Map<String, Set<String>>): Boolean {
+        if (channel.channelId in channels || isFeedLocked(channel.canonicalKey)) return true
+        if ((feedIds.isNotEmpty() || exactFeedIds.isNotEmpty()) && isLegacyFeedLocked(channel)) return true
+        return channel.canonicalKey.isNotEmpty() && idsByCanonicalKey[channel.canonicalKey].orEmpty().any { it in channels }
+    }
+
+    private fun isLegacyFeedLocked(channel: ChannelEntity): Boolean {
+        val prev = ChannelFeedKeys.previousCanonicalKey(channel)
+        return prev != channel.canonicalKey && isFeedLocked(prev)
+    }
 
     /**
      * Adds or clears the lock on [channel] and its copies. Clearing a lock stored without a country suffix
@@ -103,16 +110,24 @@ data class ParentRules(
         }
         val next = channels.toMutableSet()
         next.remove(channel.channelId)
+        val keysToClear = LinkedHashSet<String>()
         if (key.isNotEmpty()) {
-            next.remove(FEED_LOCK_PREFIX + key)
-            next.remove(EXACT_FEED_LOCK_PREFIX + key)
+            keysToClear.add(key)
             next.removeAll(idsByCanonicalKey[key].orEmpty())
-            val unsuffixed = ChannelFeedKeys.withoutRegion(key)
-            val shared = unsuffixed ?: key
+        }
+        if (feedIds.isNotEmpty() || exactFeedIds.isNotEmpty()) {
+            val prev = ChannelFeedKeys.previousCanonicalKey(channel)
+            if (prev.isNotEmpty() && prev != key) keysToClear.add(prev)
+        }
+        for (clearKey in keysToClear) {
+            next.remove(FEED_LOCK_PREFIX + clearKey)
+            next.remove(EXACT_FEED_LOCK_PREFIX + clearKey)
+            val unsuffixed = ChannelFeedKeys.withoutRegion(clearKey)
+            val shared = unsuffixed ?: clearKey
             if (shared in feedIds) {
                 next.remove(FEED_LOCK_PREFIX + shared)
                 for ((otherKey, ids) in idsByCanonicalKey) {
-                    if (otherKey == key) continue
+                    if (otherKey == clearKey || otherKey == key) continue
                     if (otherKey == shared) {
                         // Restoring the unsuffixed lock would lock this channel again.
                         next.addAll(ids)
@@ -128,6 +143,9 @@ data class ParentRules(
 
     fun allows(channel: ChannelEntity): Boolean {
         if (blocks(channel.channelId, channel.bucket, channel.canonicalKey)) return false
+        if (restricted && (feedIds.isNotEmpty() || exactFeedIds.isNotEmpty()) && isLegacyFeedLocked(channel)) {
+            return false
+        }
         if (restricted && blockAdult &&
             (channel.isAdult || isAdultGroupCached(channel.rawGroup) || ParentalGate.isAdultCategory(channel.title))
         ) {

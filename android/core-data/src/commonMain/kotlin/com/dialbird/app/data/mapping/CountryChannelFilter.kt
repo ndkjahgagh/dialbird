@@ -235,6 +235,7 @@ object CountryChannelFilter {
         "COLOMBIA" to "CO",
         "CHILE" to "CL",
         "INDIA" to "IN",
+        "PAKISTAN" to "PK",
         "BELGIUM" to "BE",
         "SWITZERLAND" to "CH",
         "AUSTRIA" to "AT",
@@ -347,12 +348,50 @@ object CountryChannelFilter {
             .map { it.key to it.value }
     }
 
-    fun detectFromGroup(rawGroup: String): String? {
+    private val REGIONAL_GROUP_PREFIXES: Set<String> = setOf("INT", "EU", "AM", "AS", "AF")
+    private val GENERIC_NON_COUNTRY_TAGS: Set<String> = setOf(
+        "4K", "UHD", "FHD", "HD", "SD", "HQ", "RAW", "VIP", "HEVC",
+        "60FPS", "50FPS", "30FPS", "1080P", "720P", "2160P", "3840P",
+        "EN", "ENG", "EU", "NA", "PPV", "LIVE", "NEXT", "PRIME", "SLING", "NOW", "TV",
+    )
+
+    private fun skipRegionalGroupPrefix(rawGroup: String): String? {
+        val trimmed = rawGroup.trimStart()
+        val n = trimmed.length
+        var start = 0
+        while (start < n && !trimmed[start].isLetterOrDigit()) start++
+        var end = start
+        while (end < n && trimmed[end].isLetter()) end++
+        val token = if (end in (start + 2)..(start + 3)) trimmed.substring(start, end).uppercase() else return null
+        if (token !in REGIONAL_GROUP_PREFIXES) return null
+        var sep = end
+        while (sep < n && trimmed[sep] == ' ') sep++
+        if (sep >= n || (trimmed[sep] != '|' && trimmed[sep] != ':')) return null
+        val rest = trimmed.substring(sep + 1).trimStart { it.isWhitespace() || it == '|' || it == ':' }
+        return rest
+    }
+
+    /** True when [rawTitle] carries a leading prefix tag (known country or unknown like `SW|`, `DSTV:`), excluding tier/quality prefixes. */
+    fun hasLeadingPrefixTag(rawTitle: String): Boolean {
+        val trimmed = rawTitle.trimStart()
+        if (trimmed.isEmpty()) return false
+        if (leadingFlagEmojiEndIndex(trimmed) > 0) return true
+        val delimIdx = trimmed.indexOfAny(charArrayOf('|', ':'))
+        if (delimIdx in 2..6) {
+            val head = trimmed.substring(0, delimIdx).trim()
+            if (head.isNotEmpty() && head.all { it.isLetterOrDigit() || it == '-' || it == '.' }) {
+                if (head.uppercase() !in GENERIC_NON_COUNTRY_TAGS) return true
+            }
+        }
+        return stripLeadingCountryPrefix(trimmed) != trimmed
+    }
+
+    /** 3.8.0 group country detection preserved for [ChannelFeedKeys] previous-key matching. */
+    internal fun detectFromGroupLegacy380(rawGroup: String): String? {
         val trimmed = rawGroup.trim()
         if (trimmed.isEmpty()) return null
         detectLeadingFlagEmoji(trimmed)?.let { return it }
         extractLeadingPrefixCode(trimmed, allowSpaceDelimiter = true)?.let { return it }
-        // Check full country names after stripping leading non-letter decorators (e.g. "★ UNITED STATES | SPORTS")
         val upper = stripLeadingDecorators(trimmed).uppercase()
         for ((name, code) in GROUP_FULL_NAME_PREFIXES) {
             if (upper.startsWith(name)) {
@@ -363,6 +402,30 @@ object CountryChannelFilter {
             }
         }
         return null
+    }
+
+    fun detectFromGroup(rawGroup: String): String? {
+        val trimmed = rawGroup.trim()
+        if (trimmed.isEmpty()) return null
+        detectLeadingFlagEmoji(trimmed)?.let { return it }
+        val afterRegion = skipRegionalGroupPrefix(trimmed)
+        if (afterRegion != null) {
+            if (afterRegion.isEmpty()) return null
+            detectLeadingFlagEmoji(afterRegion)?.let { return it }
+            extractLeadingPrefixCode(afterRegion, allowSpaceDelimiter = true)?.let { return it }
+            val upper = stripLeadingDecorators(afterRegion).uppercase()
+            for ((name, code) in GROUP_FULL_NAME_PREFIXES) {
+                if (upper.startsWith(name)) {
+                    val nextIdx = name.length
+                    if (nextIdx == upper.length || !upper[nextIdx].isLetterOrDigit()) {
+                        return code
+                    }
+                }
+            }
+            // Never fall back to AS (American Samoa) or AF (Afghanistan) when a regional prefix has no country.
+            return null
+        }
+        return detectFromGroupLegacy380(trimmed)
     }
 
     fun detectFromTitle(rawTitle: String): String? {

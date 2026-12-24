@@ -10,6 +10,7 @@ import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.ingest.DispatcharrFailoverPolicy
 import com.dialbird.app.data.mapping.ChannelFeedKeys
+import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.recording.CaptureError
@@ -58,10 +59,14 @@ internal class DvrStreamRequestResolver(
 
         // An ID can be recycled between booking and air time. Never rescue a different feed by title.
         if (feed.isNotEmpty()) {
+            val bookedNet = if (feed.startsWith("cs:") && title.isNotEmpty()) SmartChannelMapper.detectSubchannelNetwork(title) else ""
             var offset = 0
             while (true) {
                 val page = dao.getRecordingFeedCandidates(feed, rec.sourceId, 32, offset)
-                page.firstOrNull { allowed(it) }?.let { return it }
+                page.firstOrNull { cand ->
+                    val candNet = if (bookedNet.isNotEmpty()) SmartChannelMapper.detectSubchannelNetwork(cand.title) else ""
+                    (bookedNet.isEmpty() || candNet.isEmpty() || candNet == bookedNet) && allowed(cand)
+                }?.let { return it }
                 if (page.size < 32) return null
                 offset += page.size
             }
@@ -161,6 +166,7 @@ internal class DvrStreamRequestResolver(
                     val peer = candidatesById[cid] ?: continue
                     val peerSrc = enabledById[peer.sourceId] ?: continue
                     if (!DispatcharrFailoverPolicy.isRedundantHop(channel, peer, sourceTypeBySourceId) &&
+                        SmartChannelMapper.networksCompatibleForSameCallSign(channel, peer) &&
                         policy.allowsChannel(peer) &&
                         seenPeerIds.add(peer.channelId)
                     ) {

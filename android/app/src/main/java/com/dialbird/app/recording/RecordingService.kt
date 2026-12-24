@@ -509,6 +509,7 @@ class RecordingService : Service() {
                         feed = channel.canonicalKey,
                         excludeSourceId = channel.sourceId,
                         limit = 16,
+                        targetTitle = channel.title,
                     ).filter { it.channelId !in seenBackupIds && policy.allowsChannel(it) }
                         .take(2)
                     for (peer in canonicalPeers) {

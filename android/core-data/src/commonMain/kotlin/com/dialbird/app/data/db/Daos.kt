@@ -462,6 +462,19 @@ interface ChannelDao {
     @Query("UPDATE channels SET visibility = :visibility WHERE channelId IN (:ids)")
     suspend fun updateVisibilityForIdsChunk(visibility: String, ids: List<String>)
 
+    /** A8: Recomputed identity columns only, keeping visibility/custom/bookmark state intact. */
+    @Query(
+        "UPDATE channels SET callSign = :callSign, network = :network, canonicalKey = :canonicalKey, " +
+            "secondaryNetworkKey = :secondaryNetworkKey WHERE channelId = :channelId"
+    )
+    suspend fun updateChannelIdentity(
+        channelId: String,
+        callSign: String,
+        network: String,
+        canonicalKey: String,
+        secondaryNetworkKey: String,
+    )
+
     @Transaction
     suspend fun updateVisibilityPairs(changes: List<Pair<String, String>>) {
         if (changes.isEmpty()) return
