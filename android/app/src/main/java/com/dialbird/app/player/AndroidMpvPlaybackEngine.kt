@@ -2979,7 +2979,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                             PlaybackErrorCode.UNAVAILABLE
                         }
                         val msg = localized.getString(
-                            if (transportErr != null) R.string.err_provider_requires_https else R.string.err_portal_open_channel,
+                            if (transportErr != null) R.string.err_provider_requires_https else IptvPlayerErrorClassifier.openFailureText(request),
                         )
                         failActiveHolder(holder, code, msg)
                         return@launch

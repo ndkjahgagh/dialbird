@@ -1327,6 +1327,7 @@
     <string name="err_prev_stream_closing">لا يزال البث السابق قيد الإغلاق. حاول مجددًا.</string>
     <string name="err_provider_requires_https">يتطلب طلب المزوّد هذا بروتوكول HTTPS لحماية بيانات الاعتماد</string>
     <string name="err_portal_open_channel">تعذر على البوابة فتح هذه القناة. تحقق من تسجيل جهازك وأعد المحاولة.</string>
+    <string name="err_jellyfin_open_channel">تعذر على Jellyfin فتح هذه القناة. ربما تكون جميع موالفاته قيد الاستخدام.</string>
     <string name="err_multiview_requires_two">يتطلب العرض المتعدد اتصالين متزامنين بالمصدر على الأقل</string>
     <string name="err_multiview_fewer_sports">يتوفر أقل من قناتين رياضيتين مؤهلتين</string>
     <string name="err_multiview_disabled_single">تم تعطيل العرض المتعدد للمصدر ذي الاتصال الواحد</string>

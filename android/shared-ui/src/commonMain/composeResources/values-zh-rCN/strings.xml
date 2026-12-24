@@ -1212,6 +1212,7 @@
     <string name="err_prev_stream_closing">上一个视频流仍在关闭中，请稍后重试。</string>
     <string name="err_provider_requires_https">此服务商请求需要使用 HTTPS 以保护凭据</string>
     <string name="err_portal_open_channel">门户无法打开此频道。请检查您的设备注册信息后重试。</string>
+    <string name="err_jellyfin_open_channel">Jellyfin 无法打开此频道。它的调谐器可能都在使用中。</string>
     <string name="err_multiview_requires_two">多画面需要至少 2 个并发播放源连接</string>
     <string name="err_multiview_fewer_sports">可用的体育频道不足两个</string>
     <string name="err_multiview_disabled_single">单连接播放源已禁用多画面功能</string>

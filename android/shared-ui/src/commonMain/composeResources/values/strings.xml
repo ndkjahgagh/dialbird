@@ -1249,6 +1249,7 @@
     <string name="err_prev_stream_closing">The previous stream is still closing. Try again.</string>
     <string name="err_provider_requires_https">This provider request requires HTTPS to protect credentials</string>
     <string name="err_portal_open_channel">The portal could not open this channel. Check your device registration and retry.</string>
+    <string name="err_jellyfin_open_channel">Jellyfin could not open this channel. All its tuners may be in use.</string>
     <string name="err_multiview_requires_two">Multi-View requires &gt;= 2 concurrent source connections</string>
     <string name="err_multiview_fewer_sports">Fewer than two eligible sports channels are available</string>
     <string name="err_multiview_disabled_single">Multi-View disabled for single-connection source</string>

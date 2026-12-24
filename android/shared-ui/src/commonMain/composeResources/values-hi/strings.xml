@@ -1235,6 +1235,7 @@
     <string name="err_prev_stream_closing">पिछली स्ट्रीम अभी बंद हो रही है। पुनः प्रयास करें।</string>
     <string name="err_provider_requires_https">क्रेडेंशियल सुरक्षित रखने के लिए इस प्रदाता अनुरोध हेतु HTTPS आवश्यक है</string>
     <string name="err_portal_open_channel">पोर्टल यह चैनल नहीं खोल सका। अपना डिवाइस पंजीकरण जाँचें और पुनः प्रयास करें।</string>
+    <string name="err_jellyfin_open_channel">Jellyfin यह चैनल नहीं खोल सका। हो सकता है कि उसके सभी ट्यूनर इस्तेमाल में हों।</string>
     <string name="err_multiview_requires_two">मल्टी-व्यू के लिए &gt;= 2 समवर्ती स्रोत कनेक्शन आवश्यक हैं</string>
     <string name="err_multiview_fewer_sports">दो से कम पात्र खेल चैनल उपलब्ध हैं</string>
     <string name="err_multiview_disabled_single">सिंगल-कनेक्शन स्रोत के लिए मल्टी-व्यू अक्षम है</string>

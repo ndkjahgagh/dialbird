@@ -1258,6 +1258,7 @@
     <string name="err_prev_stream_closing">O stream anterior ainda está sendo encerrado. Tente novamente.</string>
     <string name="err_provider_requires_https">Esta solicitação do provedor exige HTTPS para proteger as credenciais</string>
     <string name="err_portal_open_channel">O portal não conseguiu abrir este canal. Verifique o registro do dispositivo e tente novamente.</string>
+    <string name="err_jellyfin_open_channel">O Jellyfin não conseguiu abrir este canal. Todos os sintonizadores dele podem estar em uso.</string>
     <string name="err_multiview_requires_two">A Multitela exige &gt;= 2 conexões simultâneas na fonte</string>
     <string name="err_multiview_fewer_sports">Há menos de dois canais de esportes elegíveis disponíveis</string>
     <string name="err_multiview_disabled_single">Multitela desativada para fonte com conexão única</string>

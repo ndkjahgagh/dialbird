@@ -27,6 +27,7 @@ import com.dialbird.app.player.DialbirdMediaSourceFactory
 import com.dialbird.app.player.DialbirdRenderersFactory
 import com.dialbird.app.player.DrmScheme
 import com.dialbird.app.player.DualEngineRoutingPolicy
+import com.dialbird.app.player.IptvPlayerErrorClassifier
 import com.dialbird.app.player.MpvOptionsBuilder
 import com.dialbird.app.player.MpvStreamSecurity
 import com.dialbird.app.player.PlaybackEnginePreference
@@ -133,6 +134,13 @@ class WaveP33B1AndroidPlayerTest {
         )
         assertFalse(fallsBack(tuner))
         assertTrue(fallsBack(portal))
+    }
+
+    @Test
+    fun aTunerThatCannotBeOpenedIsNotReportedAsAPortal() {
+        fun text(url: String) = IptvPlayerErrorClassifier.openFailureText(ResolvedPlaybackRequest(url, "agent"))
+        assertEquals(R.string.err_jellyfin_open_channel, text("jellyfin:a1"))
+        assertEquals(R.string.err_portal_open_channel, text("stalker:1"))
     }
 
     @Test

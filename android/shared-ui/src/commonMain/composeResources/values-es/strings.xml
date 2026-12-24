@@ -1258,6 +1258,7 @@
     <string name="err_prev_stream_closing">La transmisión anterior aún se está cerrando. Intenta de nuevo.</string>
     <string name="err_provider_requires_https">Esta solicitud del proveedor requiere HTTPS para proteger credenciales</string>
     <string name="err_portal_open_channel">El portal no pudo abrir este canal. Revisa el registro de tu dispositivo y reintenta.</string>
+    <string name="err_jellyfin_open_channel">Jellyfin no pudo abrir este canal. Puede que todos sus sintonizadores estén en uso.</string>
     <string name="err_multiview_requires_two">Multivista requiere &gt;= 2 conexiones simultáneas de fuente</string>
     <string name="err_multiview_fewer_sports">Hay menos de dos canales deportivos elegibles disponibles</string>
     <string name="err_multiview_disabled_single">Multivista deshabilitado para fuente de una sola conexión</string>

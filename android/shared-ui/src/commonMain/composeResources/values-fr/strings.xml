@@ -1258,6 +1258,7 @@
     <string name="err_prev_stream_closing">Le flux précédent est encore en cours de fermeture. Réessayez.</string>
     <string name="err_provider_requires_https">Cette requête fournisseur exige HTTPS pour protéger les identifiants</string>
     <string name="err_portal_open_channel">Le portail n'a pas pu ouvrir cette chaîne. Vérifiez l'enregistrement de votre appareil et réessayez.</string>
+    <string name="err_jellyfin_open_channel">Jellyfin n'a pas pu ouvrir cette chaîne. Tous ses tuners sont peut-être déjà utilisés.</string>
     <string name="err_multiview_requires_two">Le multi-vues exige &gt;= 2 connexions source simultanées</string>
     <string name="err_multiview_fewer_sports">Moins de deux chaînes sportives éligibles sont disponibles</string>
     <string name="err_multiview_disabled_single">Multi-vues désactivé pour une source à connexion unique</string>
