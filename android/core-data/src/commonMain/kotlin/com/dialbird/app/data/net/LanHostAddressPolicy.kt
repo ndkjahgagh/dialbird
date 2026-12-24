@@ -239,7 +239,11 @@ object LanHostAddressPolicy {
         return null
     }
 
-    /** DNS-rebinding-safe `*.plex.direct` URL rewriter for libmpv/FFmpeg: the pinned URL and its TLS verify host. */
+    /**
+     * DNS-rebinding-safe `*.plex.direct` URL rewriter for libmpv/FFmpeg: the pinned URL and its TLS verify host.
+     * A public address keeps its name, because an IP literal is sent without a TLS server name and a relay may
+     * need it. The playback proxy resolves such a name to the address written in it.
+     */
     fun rewritePlexDirectForMpv(url: String): Pair<String, String?> {
         val trimmed = url.trim()
         val schemeSep = trimmed.indexOf("://")
@@ -272,6 +276,7 @@ object LanHostAddressPolicy {
             }
         }
 
+        if (!isPlexDirectPrivateHost(host)) return url to null
         val ipBytes = parsePlexDirectIpBytes(host) ?: return url to null
         val ipLiteral = formatIpBytesLiteral(ipBytes) ?: return url to null
         val rewritten = "$scheme://$ipLiteral$portSuffix$tail"

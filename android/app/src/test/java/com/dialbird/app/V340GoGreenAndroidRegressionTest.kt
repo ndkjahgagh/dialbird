@@ -419,6 +419,18 @@ class V340GoGreenAndroidRegressionTest {
             subtitleHttpClient = mockSubClient,
         )
         assertEquals(listOf("https://192.168.1.50:32400/library/streams/9.srt"), validated.map { it.url })
+
+        // A Plex stream takes subtitles only from its own server, also on a public address without private headers.
+        val plexSub = validSub.copy(url = "https://203-0-113-20.abc.plex.direct:32400/library/streams/9.srt")
+        assertEquals(
+            listOf(plexSub.url),
+            AndroidMpvPlaybackEngine.validateExternalSubtitles(
+                subtitles = listOf(plexSub, validSub.copy(url = "https://203.0.113.50/other.srt")),
+                mainRequest = ResolvedPlaybackRequest(url = "https://203-0-113-20.abc.plex.direct:32400/a.mkv", userAgent = "Dialbird/3.4"),
+                mainIsVerifiedLocal = false,
+                subtitleHttpClient = mockSubClient.newBuilder().dns { listOf(java.net.InetAddress.getByName("203.0.113.20")) }.build(),
+            ).map { it.url },
+        )
     }
 
     @Test

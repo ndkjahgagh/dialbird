@@ -145,12 +145,12 @@ internal object MpvOptionsBuilder {
             url.toHttpUrlOrNull()?.let { MpvStreamSecurity.isSameOrigin(mainOrigin, it) } == true
         val privateHeaders = StreamUrlResolver.hasPrivateHeaders(mainRequest.headers) ||
             MpvStreamSecurity.hasSensitiveAuthHeaders(mainRequest.headers)
-        val mainVerifyHost = LanHostAddressPolicy.rewritePlexDirectForMpv(mainRequest.url).second
+        val mainIsPlexDirect = mainOrigin != null && LanHostAddressPolicy.parsePlexDirectIpBytes(mainOrigin.host) != null
         val hasGlobalRequestHeaders = mainRequest.headers.any { (k, _) ->
             !k.equals("User-Agent", ignoreCase = true) &&
                 !k.equals(IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true)
         }
-        val requireSameOrigin = privateHeaders || hasGlobalRequestHeaders || !mainVerifyHost.isNullOrBlank()
+        val requireSameOrigin = privateHeaders || hasGlobalRequestHeaders || mainIsPlexDirect
         for (sub in subtitles) {
             val sameOrigin = sharesOrigin(sub.url)
             val isVerifiedLocalSub = mainIsVerifiedLocal && isVerifiedLocalFile(sub.url)

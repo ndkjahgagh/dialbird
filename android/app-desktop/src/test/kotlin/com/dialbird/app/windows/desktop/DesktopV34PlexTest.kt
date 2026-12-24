@@ -227,6 +227,10 @@ class DesktopV34PlexTest {
         val (regularOut, regularVerifyHost) = LibMpvPlaybackEngine.rewritePlexDirectForMpv(regularUrl)
         assertEquals(regularUrl, regularOut)
         assertNull(regularVerifyHost)
+
+        // A public server or relay may choose the server by TLS name, which an IP literal would drop.
+        val publicUrl = "https://203-0-113-20.abcd1234ef.plex.direct:8443/video/:/transcode/universal/start.m3u8"
+        assertEquals(publicUrl to null, LibMpvPlaybackEngine.rewritePlexDirectForMpv(publicUrl))
     }
 
     @Test
