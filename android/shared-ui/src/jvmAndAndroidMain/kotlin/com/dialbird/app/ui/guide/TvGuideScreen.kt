@@ -127,7 +127,7 @@ import java.util.TimeZone
 
 internal val GUIDE_TALL_SCRIPT_LANGS = setOf("hi", "ar")
 internal const val MIN_GUIDE_STEP_OFFSET = -144
-internal const val MAX_GUIDE_STEP_OFFSET = 96
+internal const val MAX_GUIDE_STEP_OFFSET = 336
 
 internal val GuideBarShape = RoundedCornerShape(CinemaTokens.RadiusControl)
 internal val GuideTimeHeaderShape = RoundedCornerShape(CinemaTokens.RadiusGuideCell)

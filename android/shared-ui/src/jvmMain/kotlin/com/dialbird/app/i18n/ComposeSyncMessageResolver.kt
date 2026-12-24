@@ -36,6 +36,8 @@ fun SyncStringKey.toComposeResource(): StringResource? = when (this) {
     SyncStringKey.ERR_EPG_URL_SAFE -> Res.string.err_sync_epg_url_safe
     SyncStringKey.ERR_DISPATCHARR_AUTH -> Res.string.err_sync_dispatcharr_auth
     SyncStringKey.ERR_DISPATCHARR_PROFILE -> Res.string.err_sync_dispatcharr_profile
+    SyncStringKey.ERR_JELLYFIN_SIGN_IN -> Res.string.err_sync_jellyfin_sign_in
+    SyncStringKey.ERR_JELLYFIN_GUIDE_UNAVAILABLE -> Res.string.err_sync_jellyfin_guide_unavailable
     SyncStringKey.ERR_NOT_DISPATCHARR -> Res.string.source_dispatcharr_err_not_dispatcharr
     SyncStringKey.ERR_PROVIDER_TIMEOUT -> Res.string.err_sync_provider_timeout
     SyncStringKey.ERR_PROVIDER_CONNECT -> Res.string.err_sync_provider_connect

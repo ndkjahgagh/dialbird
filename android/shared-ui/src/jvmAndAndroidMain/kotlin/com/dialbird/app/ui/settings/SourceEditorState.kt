@@ -61,6 +61,7 @@ import org.jetbrains.compose.resources.stringResource
 import java.time.ZoneId
 import java.util.Locale
 
+/** Jellyfin live TV is not here: it is added with its own switch, and its channels come from the signed-in server. */
 internal val SOURCE_EDITOR_TYPES = listOf(
     SourceType.DISPATCHARR,
     SourceType.XTREAM,
@@ -71,7 +72,7 @@ internal val SOURCE_EDITOR_TYPES = listOf(
 
 /** Catch-up offset applies to provider types with catch-up archives (not OTA tuners or Dispatcharr). */
 internal fun sourceHasCatchupOffset(type: SourceType): Boolean =
-    type != SourceType.HDHOMERUN && type != SourceType.DISPATCHARR
+    type != SourceType.HDHOMERUN && type != SourceType.DISPATCHARR && type != SourceType.JELLYFIN_LIVE
 
 internal val SOURCE_PRIORITY_OPTIONS = listOf(0, 10, 20, 30)
 internal val SourceDialogShape = RoundedCornerShape(16.dp)
@@ -89,6 +90,7 @@ internal fun defaultSourceNameRes(type: SourceType): StringResource = when (type
     SourceType.M3U_PLAYLIST -> Res.string.source_default_name_m3u
     SourceType.HDHOMERUN -> Res.string.source_default_name_hdhomerun
     SourceType.DISPATCHARR -> Res.string.source_default_name_dispatcharr
+    SourceType.JELLYFIN_LIVE -> Res.string.source_type_jellyfin_live
 }
 
 @Composable

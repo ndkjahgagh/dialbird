@@ -3,6 +3,7 @@ package com.dialbird.app.data.ingest
 import androidx.room.useReaderConnection
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.EpgProgramEntity
@@ -19,6 +20,7 @@ import java.time.format.DateTimeFormatter
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineStart
@@ -374,5 +376,77 @@ class GuideRefreshProgressTest {
         }
         assertEquals(1, commit())
         assertEquals(0, commit())
+    }
+
+    /** Makes the guide wanted for [count] ids: the playlist's own one and ids that the user picked by hand. */
+    private suspend fun DialbirdDatabase.wantGuideIds(count: Int) {
+        for (pref in channelPrefDao().getAll()) channelPrefDao().upsert(pref.copy(customEpgTvgId = ""))
+        for (i in 1 until count) channelPrefDao().upsert(ChannelPrefEntity(channelId = "own$i", customEpgTvgId = "Own.$i"))
+    }
+
+    private val day6 = now + 6 * 86_400
+    private val weekGuide = guide(
+        programme("Today", now, now + 3_600),
+        programme("Day 2", now + 50 * 3_600, now + 51 * 3_600),
+        programme("Day 6", day6, day6 + 3_600),
+    )
+
+    @Test
+    fun aWeekIsKeptOnlyForAFewChannels() = withRepo("https://guide.example.com/a.xml") { db, repo ->
+        feeds["/a.xml"] = Feed(weekGuide)
+        feeds["/extra.xml"] = Feed(weekGuide)
+        val extra = listOf(ExtraEpgInput(id = "extra", name = "Extra", epgUrl = "https://guide.example.com/extra.xml"))
+        suspend fun counts(wanted: Int): List<Int> {
+            db.wantGuideIds(wanted)
+            repo.syncEpgOnlyEnabledSources()
+            repo.syncExtraEpgSources(extra)
+            return listOf(source.id, "extra").map { db.epgProgramDao().countForSource(it) }
+        }
+        repo.syncAllEnabledSources()
+        assertEquals(listOf(3, 3), counts(750))
+        assertEquals(day6 + 3_600, repo.readGuideHealthSnapshot().getValue("extra:extra").maxProgramEndEpochSec)
+        assertEquals(listOf(2, 2), counts(751))
+        assertEquals(listOf(3, 3), counts(750))
+    }
+
+    @Test
+    fun anUnchangedGuideIsReadAgainWhenItsLengthChanges() = withRepo("https://guide.example.com/a.xml") { db, roomy ->
+        feeds["/a.xml"] = Feed(weekGuide, etag = "\"a1\"")
+        feeds["/extra.xml"] = Feed(weekGuide, etag = "\"e1\"")
+        val extra = listOf(ExtraEpgInput(id = "week", name = "Extra", epgUrl = "https://guide.example.com/extra.xml", etag = "\"e1\""))
+        val small = SyncRepository(
+            db = db, secretProvider = secrets, httpClient = client("https://guide.example.com/a.xml"), lowMemoryDevice = true,
+        )
+        suspend fun SyncRepository.refresh(): List<Int> {
+            answers.clear()
+            syncEpgOnlyEnabledSources()
+            syncExtraEpgSources(extra)
+            return listOf(source.id, "week").map { db.epgProgramDao().countForSource(it) }
+        }
+        roomy.syncAllEnabledSources()
+        assertEquals(listOf(3, 3), roomy.refresh())
+        assertEquals(listOf(3, 3), roomy.refresh())
+        assertEquals(listOf("/a.xml 304", "/extra.xml 304"), answers)
+        assertEquals(listOf(2, 2), small.refresh())
+        assertEquals(listOf("/a.xml 200", "/extra.xml 200"), answers)
+        assertEquals(listOf(3, 3), roomy.refresh())
+    }
+
+    @Test
+    fun aGuideThatGrowsOnceAWeekIsNotReportedAsFrozen() = withRepo("https://guide.example.com/a.xml") { db, _ ->
+        feeds["/a.xml"] = Feed(weekGuide)
+        val store = GuideHealthStore(storagePath = null)
+        store.recordGuideResult(
+            sourceId = source.id, sourceName = source.name, attemptEpochSec = now - 3 * 86_400, succeeded = true, epgConfigured = true,
+            programsParsedRaw = 3, programsUnmatchedChannel = 0, programsKept = 3, emptyFeedReturned = false, errorMessage = "",
+            maxProgramEndEpochSec = day6 + 3_600,
+        )
+        assertTrue(GuideHealthPolicy.isHorizonFrozen(store.snapshot().getValue(source.id), now))
+        SyncRepository(
+            db = db, secretProvider = secrets, httpClient = client("https://guide.example.com/a.xml"), guideHealthStore = store,
+        ).syncAllEnabledSources()
+        val entry = store.snapshot().getValue(source.id)
+        assertEquals(day6 + 3_600, entry.maxProgramEndEpochSec)
+        assertFalse(GuideHealthPolicy.isHorizonFrozen(entry, now))
     }
 }

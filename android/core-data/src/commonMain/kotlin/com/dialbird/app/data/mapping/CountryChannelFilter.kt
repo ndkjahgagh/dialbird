@@ -298,8 +298,8 @@ object CountryChannelFilter {
         hasGroupCountry: Boolean = false,
     ): Boolean {
         if (!config.isActive) return true
-        // Local OTA antenna channels (HDHomeRun) always belong to the user's own country.
-        if (sourceType == SourceType.HDHOMERUN.name) return true
+        // Channels of the user's own tuner always belong to the user's own country.
+        if (sourceType == SourceType.HDHOMERUN.name || sourceType == SourceType.JELLYFIN_LIVE.name) return true
         // Dispatcharr is the single source of truth for its lineup; never country-filter it.
         if (sourceType == SourceType.DISPATCHARR.name) return true
         val detected = if (hasGroupCountry) {

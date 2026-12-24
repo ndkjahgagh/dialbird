@@ -60,6 +60,7 @@ internal class UserSyncIdentity(
                 SourceType.STALKER -> listOf(portalUrl, portalMac.uppercase(), portalUser)
                 SourceType.M3U_PLAYLIST -> listOf(playlistUrl, exportHeaderName, exportHeaderValue)
                 SourceType.HDHOMERUN -> listOf(hdhomerunHost)
+                SourceType.JELLYFIN_LIVE -> return@mapNotNull null
             }
         }
         val raw = fields.first().trim().ifBlank { return@mapNotNull null }

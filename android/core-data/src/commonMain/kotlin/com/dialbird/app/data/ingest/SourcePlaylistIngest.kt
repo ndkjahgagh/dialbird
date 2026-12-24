@@ -470,11 +470,11 @@ internal class SourcePlaylistIngest(
             replayWarning = msg(SyncStringKey.ERR_PORTAL_REPLAYS_UNAVAILABLE, "Portal replay catalog unavailable. Existing sports replays retained.")
         }
         val inlineGuideOutcome = if (secured.epgUrl.isBlank()) {
-            EpgSyncCoordinator.syncStalkerInlineGuideLocked(
+            EpgSyncCoordinator.syncInlineGuideLocked(
                 db = db,
                 source = source,
-                portal = portal,
-                epgIds = epgIds,
+                read = { stagingId, onBatch -> portal.guideStreamingAsync(stagingId, epgIds, batchSize = 500, onBatch = onBatch) },
+                onFailure = { StalkerPortal.invalidateSharedSession(source.id) },
                 unavailableMessage = {
                     msg(
                         SyncStringKey.ERR_PORTAL_GUIDE_UNAVAILABLE,
@@ -897,6 +897,30 @@ internal class SourcePlaylistIngest(
             newPlaylistEtag = source.playlistEtag,
             newPlaylistLastMod = source.playlistLastModified,
             newServerTz = source.serverTimezone,
+            visibleCount = ctx.visibleCount,
+        )
+    }
+
+    suspend fun syncJellyfinLive(ctx: PlaylistIngestContext, channels: List<MappedChannelCandidate>): SourcePlaylistOutcome {
+        ctx.staging {
+            for (cand in channels) {
+                val ent = ctx.mapChannel(cand)
+                if (ent != null && ctx.seenIds.add(ent.channelId)) ctx.stage(ent)
+            }
+            ctx.commit {
+                ctx.guardEmptyCatalogOverwrite()
+                ctx.finishGroups()
+                val renumbered = ctx.renumberedChannels()
+                ctx.replaceChannels()
+                ctx.remapped = remapChannelIdsLocked(renumbered)
+            }
+        }
+        return SourcePlaylistOutcome(
+            effectiveMaxConn = ctx.configuredMax,
+            accountExpiry = null,
+            newPlaylistEtag = "",
+            newPlaylistLastMod = "",
+            newServerTz = "",
             visibleCount = ctx.visibleCount,
         )
     }

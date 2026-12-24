@@ -1081,6 +1081,14 @@ struct LiveGuideView: View {
                     }
                     .buttonStyle(.dialbirdPillFocus)
 
+                    Button {
+                        cancelReplayReturn()
+                        setGridOffset(offset + 48, nowSec: nowSec, geometry: geometry)
+                    } label: {
+                        DialbirdPill(title: model.loc("guide_time_jump_plus_1d"), icon: "chevron.right.2")
+                    }
+                    .buttonStyle(.dialbirdPillFocus)
+
                     Spacer()
 
                     Text(DialbirdTimeFormatter.formatDateAndTime(epochMs: windowStart * 1000, use24Hour: st.use24HourTime, timeZone: tz, locale: model.activeLocale))

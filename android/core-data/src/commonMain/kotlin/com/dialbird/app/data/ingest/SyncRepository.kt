@@ -2,6 +2,7 @@
 
 import com.dialbird.app.data.SynchronizedHashMap
 import com.dialbird.app.data.config.CredentialRedactor
+import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.LocalPlaylistReference
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.SourceSecretProvider
@@ -19,8 +20,10 @@ import com.dialbird.app.data.db.runWithDeferredFtsRebuild
 import com.dialbird.app.data.db.commitStagedGuide
 import com.dialbird.app.data.db.stageAgainstLive
 import com.dialbird.app.data.db.UnchangedRows
+import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.platformIoDispatcher
+import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.sports.UserMarketPrefs
 import kotlinx.coroutines.CancellationException
@@ -77,6 +80,8 @@ enum class SyncStringKey {
     ERR_DISPATCHARR_AUTH,
     ERR_DISPATCHARR_PROFILE,
     ERR_NOT_DISPATCHARR,
+    ERR_JELLYFIN_SIGN_IN,
+    ERR_JELLYFIN_GUIDE_UNAVAILABLE,
     ERR_PROVIDER_TIMEOUT,
     ERR_PROVIDER_CONNECT,
     ERR_PROVIDER_HOST,
@@ -135,6 +140,7 @@ class SyncRepository(
     private val messageResolver: SyncMessageResolver? = null,
     private val userPrefs: PreferencesStore = com.dialbird.app.data.config.InMemoryPreferencesStore(),
     private val replaceReminderAlarms: (Map<String, com.dialbird.app.data.db.ReminderEntity>) -> Unit = {},
+    private val lowMemoryDevice: Boolean = false,
 ) {
     private val effectiveGuideHealthStore: GuideHealthStore = guideHealthStore ?: GuideHealthStore()
 
@@ -148,6 +154,7 @@ class SyncRepository(
     private val xtreamClient = XtreamClient(httpClient)
     private val hdHomeRunClient = HdHomeRunClient(httpClient)
     private val dispatcharrClient = DispatcharrClient(httpClient)
+    private val jellyfinClient = JellyfinClient(httpClient)
     private val playlistIngest = SourcePlaylistIngest(
         db = db,
         secretProvider = secretProvider,
@@ -354,7 +361,7 @@ class SyncRepository(
             }
 
             // Collect union of active tvgIds & guide aliases via lightweight projection (D-M6)
-            val (aliasRows, activeTvgIdsLower, maxCatchupDays) = loadActiveGuideContext()
+            val (aliasRows, activeTvgIdsLower, maxCatchupDays, futureHours) = loadActiveGuideContext()
             val aliasesBySource = aliasRows.groupBy { it.sourceId }
 
             // Pass 2: Atomic EPG streaming sync with conditional 304 caching (iterate all safe discovered URLs)
@@ -382,6 +389,7 @@ class SyncRepository(
                         fallbackTargets = guideFallbackTargets(srcRows),
                         sourceLocalIds = EpgSyncCoordinator.sourceLocalGuideIds(srcRows),
                         maxCatchupDays = maxCatchupDays,
+                        futureHours = futureHours,
                         preferredXtreamDnsIndex = metaInfo.preferredXtreamDnsIndex,
                     )
                 }
@@ -423,6 +431,7 @@ class SyncRepository(
                     emptyFeedReturned = epgOutcome.emptyFeedReturned,
                     errorMessage = epgOutcome.errorMessage,
                     maxProgramEndEpochSec = maxEndEpochSec,
+                    healthyEndEpochSec = nowSec + GuideHealthPolicy.HEALTHY_HORIZON_SEC,
                 )
             }
 
@@ -756,7 +765,7 @@ class SyncRepository(
         globalDefaultUserAgent: String,
         guideCtx: ActiveGuideContext,
     ): EpgSyncOutcome {
-                val (aliasRows, activeTvgIdsLower, maxCatchupDays) = guideCtx
+                val (aliasRows, activeTvgIdsLower, maxCatchupDays, futureHours) = guideCtx
                 val aliasesBySource = mapOf(src.id to aliasRows.filter { it.sourceId == src.id })
                 val secrets = try {
                     secretProvider.getSecrets(src.id)
@@ -795,11 +804,11 @@ class SyncRepository(
                                 epgIds[rawId] = guideId
                             }
                         }
-                        EpgSyncCoordinator.syncStalkerInlineGuideLocked(
+                        EpgSyncCoordinator.syncInlineGuideLocked(
                             db = db,
                             source = src,
-                            portal = portal,
-                            epgIds = epgIds,
+                            read = { stagingId, onBatch -> portal.guideStreamingAsync(stagingId, epgIds, batchSize = 500, onBatch = onBatch) },
+                            onFailure = { StalkerPortal.invalidateSharedSession(src.id) },
                             unavailableMessage = {
                                 msg(
                                     SyncStringKey.ERR_PORTAL_GUIDE_UNAVAILABLE,
@@ -834,6 +843,7 @@ class SyncRepository(
                         fallbackTargets = guideFallbackTargets(srcRows),
                         sourceLocalIds = EpgSyncCoordinator.sourceLocalGuideIds(srcRows),
                         maxCatchupDays = maxCatchupDays,
+                        futureHours = futureHours,
                     )
                 }
 
@@ -873,6 +883,7 @@ class SyncRepository(
                     emptyFeedReturned = epgOutcome.emptyFeedReturned,
                     errorMessage = epgOutcome.errorMessage,
                     maxProgramEndEpochSec = maxEndEpochSec,
+                    healthyEndEpochSec = nowSec + GuideHealthPolicy.HEALTHY_HORIZON_SEC,
                 )
                 return epgOutcome
     }
@@ -934,7 +945,7 @@ class SyncRepository(
                 serverTimezone = plRes.updatedSource.serverTimezone,
             )
 
-            val (aliasRows, activeTvgIdsLower, maxCatchupDays) = loadActiveGuideContext()
+            val (aliasRows, activeTvgIdsLower, maxCatchupDays, futureHours) = loadActiveGuideContext()
             val srcAliasRows = aliasRows.filter { it.sourceId == source.id }
             val displayMap = guideAliases(srcAliasRows)
             val fallbackTargets = guideFallbackTargets(srcAliasRows)
@@ -959,6 +970,7 @@ class SyncRepository(
                     fallbackTargets = fallbackTargets,
                     sourceLocalIds = EpgSyncCoordinator.sourceLocalGuideIds(srcAliasRows),
                     maxCatchupDays = maxCatchupDays,
+                    futureHours = futureHours,
                     preferredXtreamDnsIndex = plRes.preferredXtreamDnsIndex,
                 )
             }
@@ -998,6 +1010,7 @@ class SyncRepository(
                 emptyFeedReturned = epgOutcome.emptyFeedReturned,
                 errorMessage = epgOutcome.errorMessage,
                 maxProgramEndEpochSec = maxEndEpochSec,
+                healthyEndEpochSec = nowSec + GuideHealthPolicy.HEALTHY_HORIZON_SEC,
             )
             return SingleSourceOutcome(playlistError = null, warning = warning.ifBlank { null })
         }
@@ -1130,6 +1143,7 @@ class SyncRepository(
                         allowPrivateLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.DISPATCHARR, secrets),
                     ) { cand -> tally(cand.rawGroup) }
                 }
+                SourceType.JELLYFIN_LIVE -> fetchJellyfinChannels().forEach { tally(it.rawGroup) }
                 SourceType.M3U_PLAYLIST -> {
                     val url = secrets.playlistUrl.trim()
                     val tokenCtx = StreamUrlResolver.buildRedactionContext(source.id, secrets)
@@ -1284,7 +1298,7 @@ class SyncRepository(
             pruneCandidates?.removeAll(protectedIds)
             val ingestCtx = PlaylistIngestContext(
                 preferenceIds = preferenceIds,
-                savedIds = if (sType == SourceType.XTREAM || sType == SourceType.STALKER) {
+                savedIds = if (sType == SourceType.XTREAM || sType == SourceType.STALKER || sType == SourceType.JELLYFIN_LIVE) {
                     ChannelIdRemapper.collectUserReferencedIds(db) + preferenceIds
                 } else {
                     emptySet()
@@ -1316,6 +1330,7 @@ class SyncRepository(
                 SourceType.M3U_PLAYLIST -> playlistIngest.syncM3u(ingestCtx)
                 SourceType.DISPATCHARR -> playlistIngest.syncDispatcharr(ingestCtx)
                 SourceType.HDHOMERUN -> playlistIngest.syncHdHomeRun(ingestCtx)
+                SourceType.JELLYFIN_LIVE -> playlistIngest.syncJellyfinLive(ingestCtx, fetchJellyfinChannels())
             }
             // Preferences and alarm services are external to Room. Never publish an uncommitted remap.
             val effects = ingestCtx.remapped
@@ -1431,8 +1446,11 @@ class SyncRepository(
         fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
         sourceLocalIds: Map<String, String>,
         maxCatchupDays: Int,
+        futureHours: Int,
         preferredXtreamDnsIndex: Int = 0,
-    ): EpgSyncOutcome = EpgSyncCoordinator.syncEpgForSourceLocked(
+    ): EpgSyncOutcome = if (source.sourceType == SourceType.JELLYFIN_LIVE.name && epgUrls.isEmpty()) {
+        syncJellyfinGuideLocked(source, futureHours)
+    } else EpgSyncCoordinator.syncEpgForSourceLocked(
         db = db,
         secretProvider = secretProvider,
         httpClient = httpClient,
@@ -1445,6 +1463,7 @@ class SyncRepository(
         fallbackTargets = fallbackTargets,
         sourceLocalIds = sourceLocalIds,
         maxCatchupDays = maxCatchupDays,
+        futureHours = futureHours,
         preferredXtreamDnsIndex = preferredXtreamDnsIndex,
         retryOnTransientAbort = { maxRetries, block -> retryOnTransientStreamAbort(maxRetries, block) },
         providerError = ::providerError,
@@ -1455,6 +1474,35 @@ class SyncRepository(
         saveFeedValidators = { saveExtraEpgScope(source.id, it) },
     )
 
+    private fun requireJellyfinConfig(): JellyfinConfig =
+        secretProvider.getJellyfinConfig()?.takeIf { it.isConfigured } ?: throw IOException(jellyfinSignInMessage())
+
+    private fun jellyfinSignInMessage(): String =
+        msg(SyncStringKey.ERR_JELLYFIN_SIGN_IN, "Sign in to Jellyfin with a user who can watch live TV.")
+
+    private suspend fun fetchJellyfinChannels(): List<MappedChannelCandidate> =
+        jellyfinClient.fetchLiveChannelsAsync(requireJellyfinConfig())
+
+    private suspend fun syncJellyfinGuideLocked(source: PlaylistSourceEntity, futureHours: Int): EpgSyncOutcome {
+        val nowSec = Clock.System.now().epochSeconds
+        return EpgSyncCoordinator.syncInlineGuideLocked(
+            db = db,
+            source = source,
+            read = { stagingId, onBatch ->
+                jellyfinClient.fetchLiveProgramsAsync(
+                    config = requireJellyfinConfig(),
+                    channelIds = db.channelDao().getBySource(source.id)
+                        .map { it.streamRef.removePrefix(StreamUrlResolver.JELLYFIN_LIVE_SCHEME) },
+                    fromEpochSec = nowSec,
+                    untilEpochSec = nowSec + futureHours * 3_600L,
+                    sourceId = stagingId,
+                    onBatch = onBatch,
+                )
+            },
+            unavailableMessage = { msg(SyncStringKey.ERR_JELLYFIN_GUIDE_UNAVAILABLE, "Could not read the guide from Jellyfin.") },
+        )
+    }
+
     suspend fun syncExtraEpgSources(
         sources: List<ExtraEpgInput>,
         globalDefaultUserAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
@@ -1464,14 +1512,14 @@ class SyncRepository(
             SyncRequests.run {
                 // Hydrate active secrets for cold background WorkManager runs (P1-45).
                 runCatching { refreshActiveConfiguredSecrets() }
-                val (aliasRows, activeTvgIdsLower, maxCatchupDays) = loadActiveGuideContext()
+                val (aliasRows, activeTvgIdsLower, maxCatchupDays, futureHours) = loadActiveGuideContext()
                 val displayNameToTvgIdLower = guideAliases(aliasRows)
                 val fallbackTargets = guideFallbackTargets(aliasRows)
                 val ua = StreamUrlResolver.sanitizeHeaderValue(globalDefaultUserAgent)
                     .ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
                 val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
                 val winStart = nowSec - (maxCatchupDays.coerceAtLeast(1) * 86_400L) - 14L * 3600L
-                val winEnd = nowSec + EXTRA_EPG_RETENTION_HOURS * 3600L + 14L * 3600L
+                val winEnd = nowSec + futureHours * 3600L + 14L * 3600L
 
                 val results = ArrayList<ExtraEpgResult>(sources.size)
                 var anyPublished = false
@@ -1516,7 +1564,7 @@ class SyncRepository(
                         ids = activeTvgIdsLower,
                         displayNameToTvgLower = displayNameToTvgIdLower,
                         fallbackTargets = fallbackTargets,
-                    ) + ":retention=$EXTRA_EPG_RETENTION_HOURS"
+                    ) + ":retention=$futureHours"
                     val feedKey = GuideFeedKeys.forSource(src.id, listOf(url)).getValue(url)
                     val saved = readExtraEpgScope(src.id).split('\n')
                     val reuseValidators = existingCount > 0 && saved[0] == scope
@@ -1578,6 +1626,9 @@ class SyncRepository(
                                         } || anyPublished
                                         StreamUrlResolver.publishProgrammeIds(src.id, mapOf(feedKey to stats.catchupIdsByProgramKey))
                                         saveExtraEpgScope(src.id, "$scope\n${condRes.lastModified}")
+                                        db.epgProgramDao().maxEndEpochSecForSource(src.id)?.let {
+                                            effectiveGuideHealthStore.recordExtraGuideEnd(src.id, it)
+                                        }
                                         ExtraEpgResult(
                                             id = src.id,
                                             etag = condRes.etag.ifBlank { null },
@@ -1638,6 +1689,8 @@ class SyncRepository(
         val aliasRows: List<ChannelGuideAliasRow>,
         val activeTvgIdsLower: Set<String>,
         val maxCatchupDays: Int,
+        /** How far ahead guides are kept, before the margin for time offsets. */
+        val futureHours: Int,
     )
 
     private suspend fun loadActiveGuideContext(): ActiveGuideContext {
@@ -1650,7 +1703,8 @@ class SyncRepository(
             .filter { it.isNotEmpty() } + customTvgIds.asSequence())
             .toSet()
         val maxCatchupDays = aliasRows.maxOfOrNull { it.catchupDays }?.coerceIn(0, 14) ?: 0
-        return ActiveGuideContext(aliasRows, activeTvgIdsLower, maxCatchupDays)
+        val futureHours = if (!lowMemoryDevice && activeTvgIdsLower.size <= MAX_WEEK_GUIDE_IDS) 168 else 48
+        return ActiveGuideContext(aliasRows, activeTvgIdsLower, maxCatchupDays, futureHours)
     }
 
     internal fun appendRedactedDetail(base: String, error: Throwable, secrets: SourceSecrets): String {
@@ -1697,6 +1751,10 @@ class SyncRepository(
                 msg(SyncStringKey.ERR_NOT_DISPATCHARR, "This address does not look like a Dispatcharr server.")
             else -> StreamUrlResolver.redactSecretsForLog(error.message ?: "HTTP ${error.code}", secrets).take(180)
         }
+        is JellyfinClient.Companion.JellyfinHttpException -> when (error.statusCode) {
+            401, 403 -> jellyfinSignInMessage()
+            else -> error.message ?: "HTTP ${error.statusCode}"
+        }
         else -> when (platformClassifySyncNetworkError(error)) {
             SyncStringKey.ERR_PROVIDER_TIMEOUT ->
                 appendRedactedDetail(
@@ -1732,7 +1790,8 @@ class SyncRepository(
     companion object {
         const val PREF_SOURCE_FILTER_DSL_JSON = "source_filter_dsl_json"
         const val PREF_UDPXY_BASE_URL = "network_udpxy_base_url"
-        private const val EXTRA_EPG_RETENTION_HOURS = 48
+        /** A guide wanted for at most this many ids is kept for a week, so its size stays bounded. */
+        internal const val MAX_WEEK_GUIDE_IDS = 750
         private val WHITESPACE_RE = Regex("""\s+""")
         private val extraEpgScopesFallback = SynchronizedHashMap<String, String>()
         val globalSyncMutex = Mutex()

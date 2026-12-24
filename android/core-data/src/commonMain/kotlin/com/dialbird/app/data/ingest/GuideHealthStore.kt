@@ -74,6 +74,9 @@ object GuideHealthPolicy {
     const val STALE_AGE_SEC: Long = 24L * 3600L
     const val FROZEN_HORIZON_SEC: Long = 48L * 3600L
 
+    /** A guide that still reaches this far is fine, even if its provider adds new days only once a week. */
+    const val HEALTHY_HORIZON_SEC: Long = 62L * 3600L
+
     fun isHorizonFrozen(
         entry: SourceGuideHealthEntry?,
         nowEpochSec: Long = Clock.System.now().toEpochMilliseconds() / 1000L,
@@ -351,6 +354,16 @@ class GuideHealthStore(
         persistLocked()
     }
 
+    fun recordExtraGuideEnd(extraEpgId: String, endEpochSec: Long) {
+        val key = extraEpgKey(extraEpgId) ?: return
+        synchronized(lock) {
+            ensureLoadedLocked()
+            entries[key] = (entries[key] ?: SourceGuideHealthEntry(sourceId = key)).copy(maxProgramEndEpochSec = endEpochSec)
+            trimLocked()
+            persistLocked()
+        }
+    }
+
     fun recordPlaylistFailure(
         sourceId: String,
         sourceName: String,
@@ -387,6 +400,7 @@ class GuideHealthStore(
         errorMessage: String,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
         maxProgramEndEpochSec: Long? = null,
+        healthyEndEpochSec: Long = Long.MAX_VALUE,
     ) {
         if (sourceId.isBlank()) return
         synchronized(lock) {
@@ -397,7 +411,7 @@ class GuideHealthStore(
             val nextMaxEnd = observedMax ?: prev.maxProgramEndEpochSec
             val nextAdvanceSec = when {
                 observedMax == null -> prev.lastHorizonAdvanceEpochSec
-                observedMax != prev.maxProgramEndEpochSec -> attemptEpochSec
+                observedMax != prev.maxProgramEndEpochSec || observedMax >= healthyEndEpochSec -> attemptEpochSec
                 prev.lastHorizonAdvanceEpochSec <= 0L && nextMaxEnd > 0L -> attemptEpochSec
                 else -> prev.lastHorizonAdvanceEpochSec
             }

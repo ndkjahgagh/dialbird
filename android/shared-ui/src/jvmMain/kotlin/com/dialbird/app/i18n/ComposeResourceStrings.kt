@@ -166,6 +166,7 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.ERR_STREAM_TARGET_BLOCKED -> Res.string.err_stream_target_blocked
     VmStringKey.ERR_RATE_LIMIT_RETRYING -> Res.string.err_rate_limit_retrying
     VmStringKey.ERR_RECORDING_HANDOFF -> Res.string.err_recording_handoff
+    VmStringKey.ERR_RECORDING_JELLYFIN_LIVE -> Res.string.err_recording_jellyfin_live
     VmStringKey.ERR_RECORDING_SCHEDULE_FAILED -> Res.string.err_recording_schedule_failed
     VmStringKey.ERR_RECORDING_SCHEDULED -> Res.string.err_recording_scheduled
     VmStringKey.ERR_RECORDING_STARTED -> Res.string.err_recording_started

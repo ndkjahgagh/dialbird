@@ -92,7 +92,12 @@ class StalkerPortal(
                     throw IOException("Portal sign-in was declined")
                 }
             }
-            val profile = callAsync("stb", "get_profile", mapOf("hd" to "1", "stb_type" to "MAG254"), allowReauth = false).asObject()
+            val profile = callAsync(
+                "stb",
+                "get_profile",
+                mapOf("hd" to "1", "stb_type" to "MAG254") + secrets.portalIdentity(),
+                allowReauth = false,
+            ).asObject()
             if (profile.isEmpty() || profile.string("blocked").lowercase() in setOf("1", "true")) {
                 throw IOException("Portal did not authorize this device")
             }
@@ -746,7 +751,8 @@ class StalkerPortal(
         private val sharedSessions = LinkedHashMap<String, Pair<String, StalkerPortal>>()
 
         fun sessionSignature(secrets: SourceSecrets, userAgent: String): String {
-            val raw = "${secrets.portalUrl}\u0000${secrets.portalMac}\u0000${secrets.portalUser}\u0000${secrets.portalPassword}\u0000$userAgent"
+            val raw = "${secrets.portalUrl}\u0000${secrets.portalMac}\u0000${secrets.portalUser}\u0000${secrets.portalPassword}\u0000$userAgent" +
+                secrets.portalIdentity().entries.joinToString("") { "\u0000${it.key}=${it.value}" }
             val digest = PlatformCrypto.sha256(raw.encodeToByteArray())
             val hex = "0123456789abcdef"
             return buildString(digest.size * 2) {

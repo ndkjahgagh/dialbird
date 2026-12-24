@@ -357,6 +357,10 @@ class V343DesktopPlayerHooksTest {
             DesktopExternalPlayer.Block.INVALID_STREAM,
             DesktopExternalPlayer.validateDestination(ResolvedPlaybackRequest(url = "file:///C:/secret.txt", userAgent = ""), dns()),
         )
+        assertEquals(
+            DesktopExternalPlayer.Block.INVALID_STREAM,
+            DesktopExternalPlayer.validateDestination(ResolvedPlaybackRequest(url = "jellyfin:a1", userAgent = "", allowPrivateLan = true), dns()),
+        )
         // D-08 native schemes the desktop engine plays are handed over as-is.
         assertNull(
             DesktopExternalPlayer.validateDestination(ResolvedPlaybackRequest(url = "udp://@239.0.0.1:1234", userAgent = ""), dns()),

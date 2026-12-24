@@ -933,6 +933,10 @@
     <string name="source_field_portal_mac">Registered device MAC</string>
     <string name="source_field_portal_user">Portal username (if required)</string>
     <string name="source_field_portal_password">Portal password</string>
+    <string name="source_field_portal_serial">Serial number (optional)</string>
+    <string name="source_field_portal_device_id">Device ID (optional)</string>
+    <string name="source_field_portal_device_id2">Second device ID (optional)</string>
+    <string name="source_field_portal_signature">Device signature (optional)</string>
     <string name="source_hide_portal_password">Hide portal password</string>
     <string name="source_show_portal_password">Show portal password</string>
     <string name="source_field_xmltv_override">XMLTV override (optional)</string>
@@ -1148,6 +1152,7 @@
     <string name="err_recording_scheduled">Recording scheduled</string>
     <string name="err_recording_started">Recording started</string>
     <string name="err_recording_schedule_failed">Could not schedule this recording.</string>
+    <string name="err_recording_jellyfin_live">Dialbird cannot record channels from Jellyfin. Record them on your Jellyfin server.</string>
     <string name="err_dvr_storage_reset">DVR storage reset to internal</string>
     <string name="err_dvr_folder_invalid">Invalid DVR storage folder</string>
     <string name="err_dvr_folder_not_writable">Selected folder is not writable</string>
@@ -1244,6 +1249,7 @@
     <string name="err_prev_stream_closing">The previous stream is still closing. Try again.</string>
     <string name="err_provider_requires_https">This provider request requires HTTPS to protect credentials</string>
     <string name="err_portal_open_channel">The portal could not open this channel. Check your device registration and retry.</string>
+    <string name="err_jellyfin_open_channel">Jellyfin could not open this channel. All its tuners may be in use.</string>
     <string name="err_multiview_requires_two">Multi-View requires &gt;= 2 concurrent source connections</string>
     <string name="err_multiview_fewer_sports">Fewer than two eligible sports channels are available</string>
     <string name="err_multiview_disabled_single">Multi-View disabled for single-connection source</string>
@@ -1745,6 +1751,7 @@
     <string name="settings_smb_saved_toast">SMB NAS configuration saved</string>
     <!-- Dispatcharr -->
     <string name="source_type_dispatcharr">Dispatcharr</string>
+    <string name="source_type_jellyfin_live">Jellyfin Live TV</string>
     <string name="source_default_name_dispatcharr">Dispatcharr</string>
     <string name="onboarding_add_dispatcharr">Add Dispatcharr</string>
     <string name="source_dispatcharr_description">Connect to your Dispatcharr server. Channels, numbers, names, groups, logos, guide and stream failover are managed in Dispatcharr, and Dialbird follows it automatically.</string>
@@ -1781,6 +1788,8 @@
     <string name="err_sync_dispatcharr_url_invalid">The Dispatcharr server address is missing or invalid. Edit the source.</string>
     <string name="err_sync_dispatcharr_auth">Dispatcharr refused access. Check the XC username and password or its Network Access settings.</string>
     <string name="err_sync_dispatcharr_profile">The Dispatcharr channel profile was not found. Check its name.</string>
+    <string name="err_sync_jellyfin_sign_in">Sign in to Jellyfin with a user who can watch live TV.</string>
+    <string name="err_sync_jellyfin_guide_unavailable">Could not read the guide from Jellyfin.</string>
     <string name="err_backup_unsafe_dispatcharr_url">The backup contains an invalid Dispatcharr server address.</string>
     <!-- v3.2.0 Community & Pro Player Features -->
     <string name="player_loudness_off">Off</string>
@@ -2211,6 +2220,8 @@
     <string name="settings_introdb_title">IntroDB Skip Markers (Opt-In)</string>
     <string name="settings_introdb_subtitle">Opt in to look up crowd-sourced intro timestamps from api.introdb.app for IPTV VOD series.</string>
     <string name="settings_jellyfin_skip_mode_title">Intro &amp; Segment Skip</string>
+    <string name="settings_jellyfin_live_tv_title">Live TV from Jellyfin</string>
+    <string name="settings_jellyfin_live_tv_sub">Adds the TV channels of your server. Each channel you watch uses one of its tuners.</string>
     <string name="settings_jellyfin_skip_off">Off</string>
     <string name="settings_jellyfin_skip_prompt">Prompt</string>
     <string name="settings_jellyfin_skip_auto">Auto-Skip</string>

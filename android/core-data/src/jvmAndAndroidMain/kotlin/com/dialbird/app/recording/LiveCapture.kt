@@ -1723,6 +1723,7 @@ class LiveCapture(
                 }
             }
             for ((peerCh, peerSrc) in peers) {
+                if (peerSrc.sourceType == SourceType.JELLYFIN_LIVE.name) continue
                 val peerDnsCount = if (peerSrc.sourceType == SourceType.XTREAM.name) {
                     StreamUrlResolver.resolveXtreamBaseCandidates(secretsForSource(peerSrc.id)).size.coerceAtLeast(1)
                 } else {

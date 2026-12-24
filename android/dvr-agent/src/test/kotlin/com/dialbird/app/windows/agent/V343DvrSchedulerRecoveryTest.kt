@@ -615,12 +615,13 @@ class V343DvrSchedulerRecoveryTest {
             listOf(ChannelEntity("ch-1", "src-1", "http://example.invalid/1.ts", title = "News", tvgIdLower = "news.tv")),
         )
         val nowSec = System.currentTimeMillis() / 1000L
-        val airings = (1..3).map { day ->
+        // The last one is more than 62 hours away, too early to book.
+        val airings = listOf(20L, 40L, 60L, 80L).map { hours ->
             EpgProgramEntity(
                 sourceId = "src-1",
                 tvgIdLower = "news.tv",
-                startEpochSec = nowSec + day * 86_400L,
-                endEpochSec = nowSec + day * 86_400L + 1_800L,
+                startEpochSec = nowSec + hours * 3_600L,
+                endEpochSec = nowSec + hours * 3_600L + 1_800L,
                 title = "Evening News",
             )
         }
@@ -643,7 +644,7 @@ class V343DvrSchedulerRecoveryTest {
         )
         val result = evaluator.evaluateOnce()
         assertNotNull(result)
-        assertEquals(3, scheduled.size)
+        assertEquals(airings.take(3).map { it.startEpochSec * 1000L }, scheduled.map { it.startMs })
         assertTrue(scheduled.all { it.channelId == "ch-1" && it.title == "Evening News" })
 
         // DVR module off: the daemon does nothing.

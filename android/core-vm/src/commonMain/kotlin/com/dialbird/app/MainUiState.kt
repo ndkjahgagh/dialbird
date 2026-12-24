@@ -931,9 +931,13 @@ data class MainUiState(
     val isPipAvailable: Boolean
         get() = supportsHandheldPip && !cast.isConnectingOrConnected
 
+    val jellyfinLiveTvEnabled: Boolean
+        get() = sources.any { it.id == SourceType.JELLYFIN_LIVE_SOURCE_ID && it.enabled }
+
     val vodCapableSources: List<PlaylistSourceEntity> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         sources.filter {
-            it.enabled && it.sourceType != SourceType.HDHOMERUN.name && it.sourceType != SourceType.DISPATCHARR.name
+            it.enabled && it.sourceType != SourceType.HDHOMERUN.name && it.sourceType != SourceType.DISPATCHARR.name &&
+                it.sourceType != SourceType.JELLYFIN_LIVE.name
         }
     }
 

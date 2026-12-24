@@ -61,6 +61,8 @@ import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.data.ingest.SourceGuideHealthEntry
+import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformUiBridge
@@ -275,6 +277,8 @@ class TvGuidePagingAndFocusTest {
             val slotFloor = GuideTimeGrid.localSlotFloorSec(nowSec, utcZone)
             val yesterdaySlot = slotFloor + GuideTimeGrid.dayJumpStep(slotFloor, utcZone, -1) * GuideTimeGrid.SLOT_SEC
             val tomorrowSlot = slotFloor + GuideTimeGrid.dayJumpStep(slotFloor, utcZone, 1) * GuideTimeGrid.SLOT_SEC
+            val dayFiveSlot = slotFloor + GuideTimeGrid.dayJumpStep(slotFloor, utcZone, 5) * GuideTimeGrid.SLOT_SEC
+            fun dayLabel(slotSec: Long) = LocaleFormatters.formatDayDate(slotSec * 1000L, utcZone, Locale.ENGLISH)
 
             val channel = ChannelEntity(
                 channelId = "ch-1",
@@ -304,6 +308,7 @@ class TvGuidePagingAndFocusTest {
                         sampleProgram("Yesterday Prime Special", yesterdaySlot - 1800L, yesterdaySlot + 5400L),
                         sampleProgram("Today Headline News", slotFloor - 1800L, slotFloor + 5400L),
                         sampleProgram("Tomorrow Morning Briefing", tomorrowSlot - 1800L, tomorrowSlot + 5400L),
+                        sampleProgram("Day Five Special", dayFiveSlot - 1800L, dayFiveSlot + 5400L),
                     ),
                 )
             }
@@ -351,6 +356,7 @@ class TvGuidePagingAndFocusTest {
             setContent {
                 val st by createdStore.uiState.collectAsStateMultiplatform()
                 val bridge = remember { object : PlatformUiBridge {} }
+                val health = SourceGuideHealthEntry(sourceId = "src-guide", maxProgramEndEpochSec = dayFiveSlot + 5400L)
                 CompositionLocalProvider(
                     LocalIsTvDevice provides false,
                     LocalDialbirdPlatformUi provides bridge,
@@ -358,7 +364,7 @@ class TvGuidePagingAndFocusTest {
                     DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.ENGLISH) {
                         Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
                             TvGuideScreen(
-                                state = st,
+                                state = st.copy(guideHealthBySource = mapOf(health.sourceId to health)),
                                 viewModel = createdStore,
                                 activeTimeZone = TimeZone.getTimeZone("UTC"),
                                 isPhoneCompact = false,
@@ -384,6 +390,13 @@ class TvGuidePagingAndFocusTest {
                 onAllNodesWithText("Tomorrow Morning Briefing", substring = true).fetchSemanticsNodes().isNotEmpty()
             }
             onAllNodesWithText("Tomorrow Morning Briefing", substring = true).onFirst().assertIsDisplayed()
+
+            assertTrue(onAllNodesWithText(dayLabel(dayFiveSlot + 86_400L)).fetchSemanticsNodes().isEmpty())
+            onNodeWithText(dayLabel(dayFiveSlot)).performClick()
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodesWithText("Day Five Special", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            onAllNodesWithText("Day Five Special", substring = true).onFirst().assertIsDisplayed()
         } finally {
             store?.onCleared()
             runBlocking {

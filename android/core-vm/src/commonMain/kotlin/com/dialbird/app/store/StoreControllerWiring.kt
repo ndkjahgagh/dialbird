@@ -2,6 +2,7 @@ package com.dialbird.app.store
 
 import com.dialbird.app.*
 import com.dialbird.app.data.config.CaptionStylePrefs
+import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.PlexPlaybackMode
@@ -62,6 +63,7 @@ import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.core.vmIoDispatcher
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodEpisodeItem
 import kotlinx.coroutines.CoroutineScope
@@ -646,6 +648,40 @@ internal fun DialbirdStore.createDvr(): DvrController = DvrController(
 )
 
 
+internal fun DialbirdStore.createJellyfinLiveTuner(): JellyfinLiveTuner {
+    val client = JellyfinClient(httpClient = httpClient)
+    return JellyfinLiveTuner(
+        slots = playbackEngine.slots,
+        server = object : JellyfinLiveServer {
+            override suspend fun open(
+                config: JellyfinConfig,
+                itemId: String,
+                forceTranscode: Boolean,
+                onOpened: (String) -> Unit,
+            ): JellyfinPlaybackPlan = client.fetchPlaybackPlanAsync(
+                config = config,
+                itemId = itemId,
+                forceTranscode = forceTranscode,
+                deviceName = jellyfin.jellyfinDeviceName(),
+                deviceCapabilities = storePlatform.deviceCapabilities(),
+                ffmpegAudioAvailable = playbackEngine.supportsJellyfinFfmpegAudio(),
+                onLiveStreamOpened = onOpened,
+            )
+
+            override suspend fun close(config: JellyfinConfig, liveStreamId: String): Boolean =
+                client.closeLiveStreamAsync(config, liveStreamId, jellyfin.jellyfinDeviceName())
+
+            override suspend fun stopTranscode(config: JellyfinConfig, playSessionId: String) =
+                client.stopActiveTranscodeAsync(config, playSessionId, jellyfin.jellyfinDeviceName())
+        },
+        prefs = prefs,
+        config = { runCatching { jellyfinSecretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig()) },
+        requestFor = { plan -> singlePlayback.mediaPipelines.buildJellyfinPlaybackRequest(plan, usingTranscode = false) },
+        nowMs = storePlatform::currentTimeMs,
+        serial = vmIoDispatcher.limitedParallelism(1),
+    )
+}
+
 internal fun DialbirdStore.createJellyfin(): JellyfinController = JellyfinController(
     parent = parentScope,
     ui = uiStateAccess,
@@ -658,6 +694,11 @@ internal fun DialbirdStore.createJellyfin(): JellyfinController = JellyfinContro
         override fun refreshActiveConfiguredSecrets() = refreshActiveConfiguredSecretsInternal()
         override fun cancelCastCredentialWarning() = castBridge.cancelCastCredentialWarning()
         override fun disconnectCast() = this@createJellyfin.disconnectCast()
+        override suspend fun closeLiveTv() {
+            sync.setJellyfinLiveTvEnabled(false)
+            jellyfinLiveTuner.closeAll().join()
+        }
+        override fun refreshLiveTv() = sync.refreshJellyfinLiveTv()
         override fun openJellyfinPlayback(
             item: JellyfinItem,
             nextEpisode: JellyfinItem?,
@@ -881,7 +922,7 @@ internal fun DialbirdStore.createMultiView(): MultiViewController = MultiViewCon
         override fun refreshActiveConfiguredSecrets() = refreshActiveConfiguredSecretsInternal()
     },
     playback = playbackHost,
-    playerPool = resolvedTilePlayback,
+    playerPool = jellyfinLiveTuner.tiles(resolvedTilePlayback),
     platform = resolvedMultiViewPlatform,
     store = resolvedMultiViewStore,
     secretStore = secretStore,

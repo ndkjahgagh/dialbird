@@ -97,6 +97,14 @@ struct JellyfinAuthSheet: View {
             Form {
                 if jf.isConfigured {
                     Text("\(jf.serverName) · \(jf.username)")
+                    Toggle(model.loc("settings_jellyfin_live_tv_title"), isOn: Binding(
+                        get: { model.uiState.jellyfinLiveTvEnabled },
+                        set: { model.store.setJellyfinLiveTvEnabled(enabled: $0) }
+                    ))
+                    .disabled(model.uiState.isMutationRestricted)
+                    Text(model.loc("settings_jellyfin_live_tv_sub"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Button(model.loc("settings_jellyfin_disconnect_btn"), role: .destructive) {
                         confirmDisconnect = true
                     }

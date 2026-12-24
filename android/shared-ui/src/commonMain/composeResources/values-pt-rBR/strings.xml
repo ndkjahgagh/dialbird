@@ -940,6 +940,10 @@
     <string name="source_field_portal_mac">MAC registrado do dispositivo</string>
     <string name="source_field_portal_user">Usuário do portal (se necessário)</string>
     <string name="source_field_portal_password">Senha do portal</string>
+    <string name="source_field_portal_serial">Número de série (opcional)</string>
+    <string name="source_field_portal_device_id">ID do dispositivo (opcional)</string>
+    <string name="source_field_portal_device_id2">Segundo ID do dispositivo (opcional)</string>
+    <string name="source_field_portal_signature">Assinatura do dispositivo (opcional)</string>
     <string name="source_hide_portal_password">Ocultar senha do portal</string>
     <string name="source_show_portal_password">Mostrar senha do portal</string>
     <string name="source_field_xmltv_override">Substituição XMLTV (opcional)</string>
@@ -1157,6 +1161,7 @@
     <string name="err_recording_scheduled">Gravação agendada</string>
     <string name="err_recording_started">Gravação iniciada</string>
     <string name="err_recording_schedule_failed">Não foi possível agendar esta gravação.</string>
+    <string name="err_recording_jellyfin_live">O Dialbird não pode gravar canais do Jellyfin. Grave-os no seu servidor Jellyfin.</string>
     <string name="err_dvr_storage_reset">Armazenamento DVR restaurado para interno</string>
     <string name="err_dvr_folder_invalid">Pasta de armazenamento DVR inválida</string>
     <string name="err_dvr_folder_not_writable">A pasta selecionada não permite gravação</string>
@@ -1253,6 +1258,7 @@
     <string name="err_prev_stream_closing">O stream anterior ainda está sendo encerrado. Tente novamente.</string>
     <string name="err_provider_requires_https">Esta solicitação do provedor exige HTTPS para proteger as credenciais</string>
     <string name="err_portal_open_channel">O portal não conseguiu abrir este canal. Verifique o registro do dispositivo e tente novamente.</string>
+    <string name="err_jellyfin_open_channel">O Jellyfin não conseguiu abrir este canal. Todos os sintonizadores dele podem estar em uso.</string>
     <string name="err_multiview_requires_two">A Multitela exige &gt;= 2 conexões simultâneas na fonte</string>
     <string name="err_multiview_fewer_sports">Há menos de dois canais de esportes elegíveis disponíveis</string>
     <string name="err_multiview_disabled_single">Multitela desativada para fonte com conexão única</string>
@@ -1759,6 +1765,7 @@
     <string name="settings_smb_saved_toast">Configuração do SMB NAS salva</string>
     <!-- Dispatcharr -->
     <string name="source_type_dispatcharr">Dispatcharr</string>
+    <string name="source_type_jellyfin_live">TV ao vivo do Jellyfin</string>
     <string name="source_default_name_dispatcharr">Dispatcharr</string>
     <string name="onboarding_add_dispatcharr">Adicionar Dispatcharr</string>
     <string name="source_dispatcharr_description">Conecte-se ao seu servidor Dispatcharr. Canais, números, nomes, grupos, logos, guia e failover de streams são gerenciados no Dispatcharr, e o Dialbird acompanha automaticamente.</string>
@@ -1795,6 +1802,8 @@
     <string name="err_sync_dispatcharr_url_invalid">O endereço do servidor Dispatcharr está ausente ou é inválido. Edite a fonte.</string>
     <string name="err_sync_dispatcharr_auth">O Dispatcharr recusou o acesso. Verifique o usuário e a senha XC ou as configurações de acesso à rede dele.</string>
     <string name="err_sync_dispatcharr_profile">O perfil de canais do Dispatcharr não foi encontrado. Verifique o nome.</string>
+    <string name="err_sync_jellyfin_sign_in">Entre no Jellyfin com um usuário que possa assistir à TV ao vivo.</string>
+    <string name="err_sync_jellyfin_guide_unavailable">Não foi possível ler o guia do Jellyfin.</string>
     <string name="err_backup_unsafe_dispatcharr_url">O backup contém um endereço de servidor Dispatcharr inválido.</string>
     <!-- v3.2.0 Community & Pro Player Features -->
     <string name="player_loudness_off">Desativado</string>
@@ -2225,6 +2234,8 @@
     <string name="settings_introdb_title">Marcadores IntroDB (opcional)</string>
     <string name="settings_introdb_subtitle">Ative para consultar marcações colaborativas de abertura em api.introdb.app para séries VOD de IPTV.</string>
     <string name="settings_jellyfin_skip_mode_title">Pular abertura e segmentos</string>
+    <string name="settings_jellyfin_live_tv_title">TV ao vivo do Jellyfin</string>
+    <string name="settings_jellyfin_live_tv_sub">Adiciona os canais de TV do seu servidor. Cada canal que você assiste usa um dos sintonizadores dele.</string>
     <string name="settings_jellyfin_skip_off">Desativado</string>
     <string name="settings_jellyfin_skip_prompt">Perguntar</string>
     <string name="settings_jellyfin_skip_auto">Pular auto.</string>

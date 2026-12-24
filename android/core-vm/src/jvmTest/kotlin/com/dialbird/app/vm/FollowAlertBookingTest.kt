@@ -50,6 +50,9 @@ import kotlin.test.assertTrue
 class FollowAlertBookingTest {
     private val nowSec = 9_000L
 
+    /** The time the controller sees. */
+    private var clockSec = nowSec
+
     private class FakeUi(initial: MainUiState) : UiStateAccess {
         val flow = MutableStateFlow(initial)
         override val value: MainUiState get() = flow.value
@@ -59,6 +62,7 @@ class FollowAlertBookingTest {
     private class AlertHost : UxPersonalizationHost {
         val registered = CopyOnWriteArrayList<String>()
         val cancelled = CopyOnWriteArrayList<String>()
+        val recorded = CopyOnWriteArrayList<Long>()
         override suspend fun registerFollowAlert(entity: ReminderEntity) { registered.add(entity.reminderId) }
         override fun cancelFollowAlert(id: String) { cancelled.add(id) }
         override val activeTarget: ActivePlaybackTarget? = null
@@ -75,7 +79,7 @@ class FollowAlertBookingTest {
             title: String,
             startEpochSec: Long,
             endEpochSec: Long,
-        ): Boolean = false
+        ): Boolean = recorded.add(startEpochSec)
         override fun canAccessRecording(recording: Recording): Boolean = true
         override fun resolveVodCategoryName(item: VodCatalogItem, state: MainUiState): String = item.categoryName
         override fun resolveJellyfinViewName(item: JellyfinItem, state: MainUiState): String = item.libraryViewName
@@ -167,7 +171,7 @@ class FollowAlertBookingTest {
                 strings = KeyTokenStrings,
                 ioDispatcher = Dispatchers.IO,
                 mainImmediate = Dispatchers.Default,
-                nowMs = { nowSec * 1000L },
+                nowMs = { clockSec * 1000L },
                 elapsedMs = { 0L },
                 defaultDispatcher = Dispatchers.Default,
             )
@@ -212,6 +216,26 @@ class FollowAlertBookingTest {
         assertEquals(pending, env.pendingIds())
         assertEquals(201, env.host.registered.size)
         assertEquals(1, env.host.cancelled.size)
+    }
+
+    @Test
+    fun aFollowedProgrammeIsRecordedOnlyOnceItComesWithinTheLead() = withEnv { env ->
+        val near = nowSec + 61 * 3_600L
+        val far = nowSec + 5 * 86_400L
+        env.db.epgProgramDao().insertBatch(listOf(airing("a", near), airing("b", far)))
+        env.ui.update { st ->
+            st.copy(
+                enabledModules = EnabledAppModules(iptvLive = true, dvrRecordings = true),
+                followedProgrammes = st.followedProgrammes.map { it.copy(autoRecord = true) },
+            )
+        }
+        env.evaluate()
+        assertEquals(listOf(alertId("a", near), alertId("b", far)), env.pendingIds())
+        assertEquals(listOf(near), env.host.recorded.toList())
+
+        clockSec = far - 61 * 3_600L
+        env.evaluate()
+        assertEquals(listOf(near, far), env.host.recorded.toList())
     }
 
     @Test

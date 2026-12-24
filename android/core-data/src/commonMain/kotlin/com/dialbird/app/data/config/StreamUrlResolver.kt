@@ -85,6 +85,10 @@ object StreamUrlResolver : StreamUrlResolverBase() {
     const val PLACEHOLDER_XTREAM_PASS = "{XP}"
     const val PLACEHOLDER_BASIC_AUTH = "{BASIC_AUTH}"
     const val DEFAULT_USER_AGENT = UserAgentPresets.DIALBIRD
+    private const val MAX_PORTAL_IDENTITY_CHARS = 256
+
+    /** Address of a Jellyfin tuner channel. It names the item and opens nothing by itself. */
+    const val JELLYFIN_LIVE_SCHEME = "jellyfin:"
     const val PREF_STRICT_HTTPS_CREDENTIALS = "strict_https_credentials"
 
     val PUBLIC_HTTP_HEADERS: Set<String> get() = UrlSecurityPolicy.PUBLIC_HTTP_HEADERS
@@ -398,6 +402,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
             secrets.portalPassword.takeIf { it.length >= 2 }?.let(::add)
             secrets.portalUser.takeIf { it.length >= 2 }?.let(::add)
             secrets.portalMac.takeIf { it.length >= 6 }?.let(::add)
+            secrets.portalIdentity().values.filterTo(this) { it.length >= 2 }
             secrets.exportHeaderValue.takeIf { it.length >= 3 }?.let(::add)
             ctx.playlistToken.takeIf { it.length >= 3 }?.let(::add)
         }
@@ -427,6 +432,8 @@ object StreamUrlResolver : StreamUrlResolverBase() {
     fun isSourceConfiguredOnPrivateLan(sourceType: SourceType, secrets: SourceSecrets): Boolean =
         UrlSecurityPolicy.isSourceConfiguredOnPrivateLan(sourceType, secrets)
 
+    private fun cleanPortalIdentity(raw: String): String = sanitizeHeaderValue(raw).take(MAX_PORTAL_IDENTITY_CHARS)
+
     fun sanitizeSecretsForSourceType(sourceType: SourceType, secrets: SourceSecrets): SourceSecrets =
         when (sourceType) {
             SourceType.M3U_PLAYLIST -> secrets.copy(
@@ -439,6 +446,10 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 portalMac = "",
                 portalUser = "",
                 portalPassword = "",
+                portalSerial = "",
+                portalDeviceId = "",
+                portalDeviceId2 = "",
+                portalSignature = "",
                 hdhomerunHost = "",
                 dispatcharrUrl = "",
                 dispatcharrProfile = "",
@@ -460,6 +471,10 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                     portalMac = "",
                     portalUser = "",
                     portalPassword = "",
+                    portalSerial = "",
+                    portalDeviceId = "",
+                    portalDeviceId2 = "",
+                    portalSignature = "",
                     hdhomerunHost = "",
                     dispatcharrUrl = "",
                     dispatcharrProfile = "",
@@ -469,6 +484,10 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 )
             }
             SourceType.STALKER -> secrets.copy(
+                portalSerial = cleanPortalIdentity(secrets.portalSerial),
+                portalDeviceId = cleanPortalIdentity(secrets.portalDeviceId),
+                portalDeviceId2 = cleanPortalIdentity(secrets.portalDeviceId2),
+                portalSignature = cleanPortalIdentity(secrets.portalSignature),
                 playlistUrl = "",
                 xtreamBaseUrl = "",
                 xtreamBackupBaseUrl = "",
@@ -493,6 +512,10 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 portalMac = "",
                 portalUser = "",
                 portalPassword = "",
+                portalSerial = "",
+                portalDeviceId = "",
+                portalDeviceId2 = "",
+                portalSignature = "",
                 dispatcharrUrl = "",
                 dispatcharrProfile = "",
                 dispatcharrApiUsername = "",
@@ -511,6 +534,12 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 dispatcharrApiUsername = secrets.dispatcharrApiUsername,
                 dispatcharrApiPassword = secrets.dispatcharrApiPassword,
                 dispatcharrApiToken = secrets.dispatcharrApiToken,
+            )
+            SourceType.JELLYFIN_LIVE -> SourceSecrets(
+                streamStorageKey = secrets.streamStorageKey,
+                sharedConnectionAccount = secrets.sharedConnectionAccount,
+                configuredMaxConnections = secrets.configuredMaxConnections,
+                epgCacheScope = secrets.epgCacheScope,
             )
         }
 
@@ -554,6 +583,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         addIfSignificant(secrets.portalUser)
         addIfSignificant(secrets.portalPassword)
         addIfSignificant(secrets.portalMac)
+        secrets.portalIdentity().values.forEach(::addIfSignificant)
         addIfSignificant(secrets.exportHeaderValue)
         addIfSignificant(secrets.dispatcharrApiUsername)
         addIfSignificant(secrets.dispatcharrApiPassword)
@@ -693,7 +723,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                     primaryHttpsSecrets.addAll(dCreds)
                 }
             }
-            val stalkerCreds = listOf(s.portalUser, s.portalPassword, s.portalMac)
+            val stalkerCreds = (listOf(s.portalUser, s.portalPassword, s.portalMac) + s.portalIdentity().values)
                 .map { it.trim() }.filter { it.length >= 3 }
             primaryHttpsSecrets.addAll(stalkerCreds)
         }
@@ -771,6 +801,9 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         LanArtworkOriginPolicy.updateFromSecrets(allSecrets)
         if (plexConfig != null) {
             LanArtworkOriginPolicy.updateFromPlexConfig(plexConfig)
+        }
+        if (jellyfinConfig != null) {
+            LanArtworkOriginPolicy.updateFromJellyfinConfig(jellyfinConfig)
         }
         dispatcharrOriginsRef.value =
             LinkedHashSet<LanArtworkOriginPolicy.Pin>().apply {
@@ -996,7 +1029,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                     "$base/xmltv.php?username=$u&password=$p"
                 }
             }
-            SourceType.STALKER, SourceType.HDHOMERUN, SourceType.DISPATCHARR -> ""
+            SourceType.STALKER, SourceType.HDHOMERUN, SourceType.DISPATCHARR, SourceType.JELLYFIN_LIVE -> ""
             SourceType.M3U_PLAYLIST -> {
                 val allowLan = isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, secrets)
                 secrets.discoveredEpgUrls.firstOrNull {
@@ -1071,6 +1104,10 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 source?.userAgent?.ifBlank { globalDefaultUserAgent } ?: globalDefaultUserAgent
             },
         ).ifBlank { DEFAULT_USER_AGENT }
+        // Only the player's slots can open this address, so nothing else can start a tuner that is never closed.
+        if (source?.sourceType == SourceType.JELLYFIN_LIVE.name) {
+            return ResolvedPlaybackRequest(channel.streamRef.takeIf { it.startsWith(JELLYFIN_LIVE_SCHEME) }.orEmpty(), ua)
+        }
         val allowPrivateLan = source?.sourceType == SourceType.HDHOMERUN.name ||
             (source?.let { isSourceConfiguredOnPrivateLan(SourceType.fromString(it.sourceType), secrets) }
                 ?: isSourceConfiguredOnPrivateLan(secrets))

@@ -424,6 +424,10 @@ internal class JellyfinAuthDelegate(
             val replaced = retired
             if (saved != null && replaced != null) {
                 withContext(ctx.mainImmediate) { closeRetiredPlayback(replaced) }
+                // The old account stays signed in on its server, so signing in does not wait for this.
+                ctx.scope.launch { ctx.host.closeLiveTv() }
+            } else if (saved != null) {
+                withContext(ctx.mainImmediate) { ctx.host.refreshLiveTv() }
             }
             saved
         } ?: throw CancellationException("Jellyfin authentication attempt was cancelled or superseded")
@@ -573,6 +577,8 @@ internal class JellyfinAuthDelegate(
                 existingClient
             }
 
+            // Before the token below is given up, because closing a tuner needs it.
+            ctx.host.closeLiveTv()
             ctx.jellyfinReportMutex.withLock {
                 if (prevCfg.isConfigured) {
                     val logoutClient = clientToClear ?: ctx.clientFactory()

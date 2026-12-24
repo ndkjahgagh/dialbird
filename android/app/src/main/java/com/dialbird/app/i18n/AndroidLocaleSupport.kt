@@ -310,6 +310,7 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.ERR_STREAM_TARGET_BLOCKED -> R.string.err_stream_target_blocked
     VmStringKey.ERR_RATE_LIMIT_RETRYING -> R.string.err_rate_limit_retrying
     VmStringKey.ERR_RECORDING_HANDOFF -> R.string.err_recording_handoff
+    VmStringKey.ERR_RECORDING_JELLYFIN_LIVE -> R.string.err_recording_jellyfin_live
     VmStringKey.ERR_RECORDING_SCHEDULE_FAILED -> R.string.err_recording_schedule_failed
     VmStringKey.ERR_RECORDING_SCHEDULED -> R.string.err_recording_scheduled
     VmStringKey.ERR_RECORDING_STARTED -> R.string.err_recording_started

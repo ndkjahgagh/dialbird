@@ -18,9 +18,11 @@ import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.runComposeUiTest
 import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
@@ -123,6 +125,81 @@ class SourceGroupFilterDialogTest {
         val result = saved.single()
         assertEquals(List(3) { result.id to playlist }, attempts)
         assertEquals(listOf("News"), SourceGroupFilter.parseDisplayGroups(result.includedGroupsJson))
+    }
+
+    @Test
+    fun portalIdentityIsLoadedEditedAndSaved() = runComposeUiTest {
+        val source = PlaylistSourceEntity(
+            id = "portal", name = "Portal", sourceType = SourceType.STALKER.name,
+            classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+        )
+        val stored = SourceSecrets(
+            portalUrl = "https://portal.example.com/c/", portalMac = "00:1A:79:11:22:33",
+            portalSerial = "s1", portalDeviceId = "d1", portalDeviceId2 = "e1", portalSignature = "g1",
+        )
+        val saved = mutableListOf<SourceSecrets>()
+        setContent {
+            CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides object : PlatformUiBridge {}) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
+                    ProvidePlatformBackHost {
+                        SourceEditorDialog(
+                            target = SourceEditorTarget(source, SourceType.STALKER),
+                            secretStore = InMemorySecretStore().apply { setSecrets(source.id, stored) },
+                            onDismiss = { check(saved.isNotEmpty()) { "Changes dropped without asking" } },
+                            onSave = { _, secrets, _, done -> saved.add(secrets); done(true) },
+                            onCatchupOffsetSaved = { _, _ -> },
+                            onLoadDraftGroups = { _, _ -> emptyList() },
+                        )
+                    }
+                }
+            }
+        }
+        fun replace(old: String, new: String) =
+            onNode(hasSetTextAction() and hasText(old)).performScrollTo().performTextReplacement(new)
+        val values = listOf("s1", "d1", "e1", "g1")
+        waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("s1").fetchSemanticsNodes().isNotEmpty() }
+        for (value in values) {
+            // Each value alone is a change that the editor asks about before it closes.
+            replace(value, "new-$value")
+            onNodeWithText(label(Res.string.common_cancel)).performClick()
+            onNodeWithText(label(Res.string.source_keep_editing)).performClick()
+            replace("new-$value", value)
+        }
+        for (value in values) replace(value, " new-$value ")
+        onNodeWithText(label(Res.string.source_save_and_sync)).performClick()
+        waitUntil(timeoutMillis = 5_000) { saved.isNotEmpty() }
+        assertEquals(values.map { "new-$it" }, saved.single().portalIdentity().values.toList())
+    }
+
+    @Test
+    fun theJellyfinTunerSourceIsEditedWithoutAnAddressOrAnotherType() = runComposeUiTest {
+        val source = PlaylistSourceEntity(
+            id = SourceType.JELLYFIN_LIVE_SOURCE_ID, name = "Home TV", sourceType = SourceType.JELLYFIN_LIVE.name,
+            classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name, priority = 100,
+        )
+        val saved = mutableListOf<PlaylistSourceEntity>()
+        setContent {
+            CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides object : PlatformUiBridge {}) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
+                    ProvidePlatformBackHost {
+                        SourceEditorDialog(
+                            target = SourceEditorTarget(source, SourceType.JELLYFIN_LIVE),
+                            secretStore = InMemorySecretStore(),
+                            onDismiss = {},
+                            onSave = { edited, _, _, done -> saved.add(edited); done(true) },
+                            onCatchupOffsetSaved = { _, _ -> },
+                            onLoadDraftGroups = { _, _ -> emptyList() },
+                        )
+                    }
+                }
+            }
+        }
+        onNodeWithText(label(Res.string.source_type_jellyfin_live)).assertExists()
+        onNodeWithText(label(Res.string.source_type_m3u)).assertDoesNotExist()
+        onNode(hasSetTextAction() and hasText("Home TV")).performTextReplacement("Attic")
+        onNodeWithText(label(Res.string.source_save_and_sync)).performClick()
+        waitUntil(timeoutMillis = 5_000) { saved.isNotEmpty() }
+        assertEquals(source.copy(name = "Attic"), saved.single())
     }
 
     private fun ComposeUiTest.showSavedFilter(

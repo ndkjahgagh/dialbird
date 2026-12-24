@@ -447,6 +447,7 @@ internal class FollowAndWatchlistDelegate(
                         ControllerAccessPolicy.allowsDvrMutation(st) &&
                         !effectiveRules.restricted &&
                         prog.endEpochSec > nowEpochSec + 60L &&
+                        prog.startEpochSec < nowEpochSec + AutoDvrRuleEvaluator.MAX_BOOKING_LEAD_SEC &&
                         isSessionStillCurrent() &&
                         synchronized(followedDedupLock) {
                             dedupKey !in scheduledFollowedDvrKeys && inFlightFollowedDvrKeys.add(dedupKey)

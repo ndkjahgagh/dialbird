@@ -35,7 +35,20 @@ data class SourceSecrets(
     val dispatcharrApiToken: String = "",
     /** Explicit user opt-in allowing private-LAN stream/EPG/DRM access from a local `.m3u` file (P0-08). */
     val allowPrivateLanForLocalPlaylist: Boolean = false,
+    /** STALKER: optional box identity from the provider. Sent only when filled in, never made up. */
+    val portalSerial: String = "",
+    val portalDeviceId: String = "",
+    val portalDeviceId2: String = "",
+    val portalSignature: String = "",
 ) {
+    /** The filled-in box identity, by the name a portal knows it by. */
+    fun portalIdentity(): Map<String, String> = mapOf(
+        "sn" to portalSerial,
+        "device_id" to portalDeviceId,
+        "device_id2" to portalDeviceId2,
+        "signature" to portalSignature,
+    ).filterValues { it.isNotBlank() }
+
     override fun toString(): String = "SourceSecrets([redacted])"
 }
 

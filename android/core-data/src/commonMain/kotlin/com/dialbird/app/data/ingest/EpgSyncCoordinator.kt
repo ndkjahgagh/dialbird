@@ -5,6 +5,7 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelGuideAliasRow
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UnchangedRows
@@ -184,21 +185,21 @@ internal object EpgSyncCoordinator {
     }
 
     /**
-     * Shared Stalker portal inline-guide ingestion used by both EPG-only refresh and full
-     * playlist sync (`P3-2`).
+     * Shared ingestion of a guide that comes from the server's own API, used by both EPG-only refresh and full
+     * playlist sync (`P3-2`). [read] hands over rows of the staging source and returns how many there were.
      */
-    internal suspend fun syncStalkerInlineGuideLocked(
+    internal suspend fun syncInlineGuideLocked(
         db: DialbirdDatabase,
         source: PlaylistSourceEntity,
-        portal: StalkerPortal,
-        epgIds: Map<String, String>,
+        read: suspend (stagingId: String, onBatch: suspend (List<EpgProgramEntity>) -> Unit) -> Int,
+        onFailure: () -> Unit = {},
         unavailableMessage: () -> String,
     ): EpgSyncOutcome {
         val stagingId = "${source.id}__staging"
         val unchanged = UnchangedRows()
         return try {
             db.epgProgramDao().deleteStagingBySource(stagingId)
-            val totalInserted = portal.guideStreamingAsync(stagingId, epgIds, batchSize = 500) { chunk ->
+            val totalInserted = read(stagingId) { chunk ->
                 db.stageAgainstLive(source.id, stagingId, chunk, unchanged)
             }
             if (totalInserted > 0) {
@@ -230,7 +231,7 @@ internal object EpgSyncCoordinator {
                 runCatching { db.epgProgramDao().deleteBySource(stagingId) }
             }
             if (e is CancellationException) throw e
-            StalkerPortal.invalidateSharedSession(source.id)
+            onFailure()
             EpgSyncOutcome(
                 keptCount = db.epgProgramDao().countForSource(source.id),
                 etag = source.epgEtag,
@@ -254,6 +255,7 @@ internal object EpgSyncCoordinator {
         fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
         sourceLocalIds: Map<String, String>,
         maxCatchupDays: Int,
+        futureHours: Int,
         preferredXtreamDnsIndex: Int = 0,
         retryOnTransientAbort: suspend (maxRetries: Int, block: suspend () -> Unit) -> Unit,
         providerError: (Throwable, SourceSecrets) -> String,
@@ -281,7 +283,7 @@ internal object EpgSyncCoordinator {
 
         val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
         val winStart = nowSec - (maxCatchupDays.coerceAtLeast(1) * 86_400L) - 14L * 3600L
-        val winEnd = nowSec + 48L * 3600L + 14L * 3600L
+        val winEnd = nowSec + futureHours * 3600L + 14L * 3600L
         val stagingId = "${source.id}__staging"
         val feedStagingId = "${source.id}__staging_feed"
         val keys = GuideFeedKeys.forSource(source.id, epgUrls)
@@ -299,7 +301,7 @@ internal object EpgSyncCoordinator {
                 ids = activeTvgIdsLower,
                 displayNameToTvgLower = displayNameToTvgIdLower,
                 fallbackTargets = fallbackTargets,
-            )
+            ) + ":retention=$futureHours"
             val scope = if (singleFeed) requestScope else ""
             // Several feeds: the scope, then a "key, ETag, Last-Modified" line for each feed.
             val savedFeeds = if (singleFeed) emptyList() else readFeedValidators().split('\n')

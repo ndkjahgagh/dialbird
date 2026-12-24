@@ -97,6 +97,7 @@ import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
+import com.dialbird.app.vm.SourceSyncController
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -218,6 +219,10 @@ fun SourceEditorDialog(
     var portalMac by remember(existingId, presetType) { mutableStateOf(existingSecrets.portalMac) }
     var portalUser by remember(existingId, presetType) { mutableStateOf(existingSecrets.portalUser) }
     var portalPassword by remember(existingId, presetType) { mutableStateOf(existingSecrets.portalPassword) }
+    var portalSerial by remember(existingId, presetType) { mutableStateOf(existingSecrets.portalSerial) }
+    var portalDeviceId by remember(existingId, presetType) { mutableStateOf(existingSecrets.portalDeviceId) }
+    var portalDeviceId2 by remember(existingId, presetType) { mutableStateOf(existingSecrets.portalDeviceId2) }
+    var portalSignature by remember(existingId, presetType) { mutableStateOf(existingSecrets.portalSignature) }
     var xtreamBase by remember(existingId, presetType) { mutableStateOf(existingSecrets.xtreamBaseUrl) }
     var xtreamBackup by remember(existingId, presetType) { mutableStateOf(existingSecrets.xtreamBackupBaseUrl) }
 
@@ -326,6 +331,10 @@ fun SourceEditorDialog(
             portalMac.isNotBlank() ||
             portalUser.isNotBlank() ||
             portalPassword.isNotBlank() ||
+            portalSerial.isNotBlank() ||
+            portalDeviceId.isNotBlank() ||
+            portalDeviceId2.isNotBlank() ||
+            portalSignature.isNotBlank() ||
             xtreamBase.isNotBlank() ||
             xtreamBackup.isNotBlank() ||
             xtreamMirrors.isNotBlank() ||
@@ -365,6 +374,10 @@ fun SourceEditorDialog(
             portalMac != existingSecrets.portalMac ||
             portalUser != existingSecrets.portalUser ||
             portalPassword != existingSecrets.portalPassword ||
+            portalSerial != existingSecrets.portalSerial ||
+            portalDeviceId != existingSecrets.portalDeviceId ||
+            portalDeviceId2 != existingSecrets.portalDeviceId2 ||
+            portalSignature != existingSecrets.portalSignature ||
             xtreamBase != existingSecrets.xtreamBaseUrl ||
             parseXtreamMirrorInputs(xtreamMirrors) != initialMirrorsList ||
             xtreamUser != existingXtreamUser ||
@@ -461,7 +474,8 @@ fun SourceEditorDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    SOURCE_EDITOR_TYPES.forEach { st ->
+                    val types = if (sourceType == SourceType.JELLYFIN_LIVE) listOf(sourceType) else SOURCE_EDITOR_TYPES
+                    types.forEach { st ->
                         val lbl = stringResource(DialbirdStringMappers.sourceTypeLabelRes(st))
                         DialbirdActionPill(
                             lbl,
@@ -677,6 +691,46 @@ fun SourceEditorDialog(
                             selected = showPortalPass,
                             enabled = fieldsEnabled,
                         ) { showPortalPass = !showPortalPass }
+                        SourceTextField(
+                            portalSerial,
+                            { portalSerial = it },
+                            enabled = fieldsEnabled,
+                            modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
+                            singleLine = true,
+                            forceLtr = true,
+                            label = { Text(stringResource(Res.string.source_field_portal_serial)) },
+                            colors = editorFieldColors(),
+                        )
+                        SourceTextField(
+                            portalDeviceId,
+                            { portalDeviceId = it },
+                            enabled = fieldsEnabled,
+                            modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
+                            singleLine = true,
+                            forceLtr = true,
+                            label = { Text(stringResource(Res.string.source_field_portal_device_id)) },
+                            colors = editorFieldColors(),
+                        )
+                        SourceTextField(
+                            portalDeviceId2,
+                            { portalDeviceId2 = it },
+                            enabled = fieldsEnabled,
+                            modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
+                            singleLine = true,
+                            forceLtr = true,
+                            label = { Text(stringResource(Res.string.source_field_portal_device_id2)) },
+                            colors = editorFieldColors(),
+                        )
+                        SourceTextField(
+                            portalSignature,
+                            { portalSignature = it },
+                            enabled = fieldsEnabled,
+                            modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
+                            singleLine = true,
+                            forceLtr = true,
+                            label = { Text(stringResource(Res.string.source_field_portal_signature)) },
+                            colors = editorFieldColors(),
+                        )
                         SourceTextField(
                             xmltvUrl,
                             { xmltvUrl = it },
@@ -984,6 +1038,12 @@ fun SourceEditorDialog(
                         }
                     }
 
+                    SourceType.JELLYFIN_LIVE -> Text(
+                        text = stringResource(Res.string.settings_jellyfin_live_tv_sub),
+                        color = DialbirdTextMuted,
+                        fontSize = 12.sp,
+                    )
+
                     SourceType.HDHOMERUN -> {
                         Text(
                             text = stringResource(Res.string.source_hdhr_description),
@@ -1285,7 +1345,12 @@ fun SourceEditorDialog(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                SOURCE_PRIORITY_OPTIONS.forEach { p ->
+                                val options = if (sourceType == SourceType.JELLYFIN_LIVE) {
+                                    SOURCE_PRIORITY_OPTIONS + SourceSyncController.LOWEST_SOURCE_PRIORITY
+                                } else {
+                                    SOURCE_PRIORITY_OPTIONS
+                                }
+                                options.forEach { p ->
                                     DialbirdActionPill(
                                         "$p",
                                         selected = priority == p,
@@ -1462,6 +1527,7 @@ fun SourceEditorDialog(
                         xmltvUrl.trim().startsWith("http://", ignoreCase = true)
                     SourceType.STALKER, SourceType.HDHOMERUN -> xmltvUrl.trim().startsWith("http://", ignoreCase = true)
                     SourceType.DISPATCHARR -> DispatcharrEditorValidation.shouldWarnCleartext(dispatcharrUrl, dispatcharrUser, dispatcharrPass)
+                    SourceType.JELLYFIN_LIVE -> false
                 }
                 if (hasCleartextHttp || validationError != null) {
                     Column(
@@ -1560,7 +1626,7 @@ fun SourceEditorDialog(
                             validationError = getString(dspError)
                             return
                         }
-                    } else {
+                    } else if (sourceType != SourceType.JELLYFIN_LIVE) {
                         val playlistRef = playlistUrl.trim()
                         val localDocument = selectedDocument == playlistRef ||
                             withContext(Dispatchers.IO) { platformUi.hasPersistedReadPermission(playlistRef) }
@@ -1697,6 +1763,10 @@ fun SourceEditorDialog(
                         portalMac = portalMac.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
                         portalUser = portalUser.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
                         portalPassword = portalPassword.takeIf { sourceType == SourceType.STALKER }.orEmpty(),
+                        portalSerial = portalSerial.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
+                        portalDeviceId = portalDeviceId.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
+                        portalDeviceId2 = portalDeviceId2.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
+                        portalSignature = portalSignature.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
                         sharedConnectionAccount = sharedConnectionAccount.trim(),
                         configuredMaxConnections = maxConnections,
                         playlistUrl = playlistUrl.trim().takeIf { sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),

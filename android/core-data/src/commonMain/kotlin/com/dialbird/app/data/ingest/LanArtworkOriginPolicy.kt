@@ -1,5 +1,6 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.LocalPlaylistReference
 import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.SourceSecrets
@@ -20,8 +21,9 @@ object LanArtworkOriginPolicy : LanArtworkOriginPolicyBase() {
 
     private val lanOriginsRef = atomic<Set<Pin>>(emptySet())
     private val plexLanOriginsRef = atomic<Set<Pin>>(emptySet())
+    private val jellyfinLanOriginsRef = atomic<Set<Pin>>(emptySet())
 
-    fun configuredLanOrigins(): Set<Pin> = lanOriginsRef.value + plexLanOriginsRef.value
+    fun configuredLanOrigins(): Set<Pin> = lanOriginsRef.value + plexLanOriginsRef.value + jellyfinLanOriginsRef.value
 
     fun updateFromSecrets(allSecrets: Collection<SourceSecrets>) {
         lanOriginsRef.value = lanSourceOrigins(allSecrets)
@@ -35,15 +37,23 @@ object LanArtworkOriginPolicy : LanArtworkOriginPolicyBase() {
         }
     }
 
+    fun updateFromJellyfinConfig(jellyfinConfig: JellyfinConfig) {
+        jellyfinLanOriginsRef.value =
+            if (jellyfinConfig.isConfigured) privateLanOrigins(listOf(jellyfinConfig.serverUrl)) else emptySet()
+    }
+
     fun clear() {
         lanOriginsRef.value = emptySet()
         plexLanOriginsRef.value = emptySet()
+        jellyfinLanOriginsRef.value = emptySet()
     }
 
-    fun plexLanOrigins(plexConfig: PlexConfig): Set<Pin> {
+    fun plexLanOrigins(plexConfig: PlexConfig): Set<Pin> =
+        privateLanOrigins(plexConfig.lanBaseUrls + plexConfig.tailscaleBaseUrls + plexConfig.wanBaseUrls)
+
+    private fun privateLanOrigins(baseUrls: List<String>): Set<Pin> {
         val out = LinkedHashSet<Pin>()
-        val candidates = plexConfig.lanBaseUrls + plexConfig.tailscaleBaseUrls + plexConfig.wanBaseUrls
-        for (raw in candidates) {
+        for (raw in baseUrls) {
             val origin = configuredOriginOf(raw) ?: continue
             if (StreamUrlResolver.isSafeHostString(origin.host) && StreamUrlResolver.isPrivateLanHostString(origin.host)) {
                 out.add(origin)

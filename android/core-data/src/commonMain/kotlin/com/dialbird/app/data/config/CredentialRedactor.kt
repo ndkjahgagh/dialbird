@@ -10,7 +10,7 @@ import com.dialbird.app.data.net.urlEncodeFormUtf8
  */
 object CredentialRedactor {
     internal val QUERY_SECRET_RE = Regex(
-        """([?&](?:token|tok|access_token|auth_token|x-plex-token|x-emby-token|x-mediabrowser-token|x-auth-token|apikey|api_key|pass|password|auth|key|secret|jwt|session|session_id|sessionid|sid|sig|signature)=)([^&#\s]+)""",
+        """([?&](?:token|tok|access_token|auth_token|x-plex-token|x-emby-token|x-mediabrowser-token|x-auth-token|apikey|api_key|pass|password|auth|key|secret|jwt|session|session_id|sessionid|sid|sig|signature|sn|device_id2?)=)([^&#\s]+)""",
         RegexOption.IGNORE_CASE,
     )
     private val QUERY_USERNAME_RE = Regex("""([?&]username=)([^&#\s]+)""", RegexOption.IGNORE_CASE)

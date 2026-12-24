@@ -1375,6 +1375,7 @@ class SourceSyncController(
                         SourceType.STALKER -> previous.portalUrl == cleanIncomingSecrets.portalUrl && previous.portalMac == cleanIncomingSecrets.portalMac
                         SourceType.M3U_PLAYLIST -> previous.playlistUrl == cleanIncomingSecrets.playlistUrl
                         SourceType.HDHOMERUN -> previous.hdhomerunHost == cleanIncomingSecrets.hdhomerunHost
+                        SourceType.JELLYFIN_LIVE -> true
                         // Same server, profile and XC account: keep the fingerprint, guide validators and tuner count.
                         SourceType.DISPATCHARR -> previous.dispatcharrUrl == cleanIncomingSecrets.dispatcharrUrl &&
                             previous.dispatcharrProfile == cleanIncomingSecrets.dispatcharrProfile &&
@@ -1635,6 +1636,35 @@ class SourceSyncController(
                     excludeSourceId = if (!enabled) source.id else null,
                 )
             }
+        }
+    }
+
+    fun setJellyfinLiveTvEnabled(enabled: Boolean, serverName: String = "") {
+        val existing = ui.value.sources.firstOrNull { it.id == SourceType.JELLYFIN_LIVE_SOURCE_ID }
+        if (!enabled) {
+            if (existing?.enabled == true) toggleSourceEnabled(existing, enabled = false)
+            return
+        }
+        if (ui.value.isMutationRestricted) {
+            host.openSettings()
+            return
+        }
+        // Tuners are few and shared with others in the home, so any other source of a channel comes first.
+        val source = existing?.copy(enabled = true) ?: PlaylistSourceEntity(
+            id = SourceType.JELLYFIN_LIVE_SOURCE_ID,
+            name = "${serverName.ifBlank { "Jellyfin" }} TV",
+            sourceType = SourceType.JELLYFIN_LIVE.name,
+            classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+            priority = LOWEST_SOURCE_PRIORITY,
+            maxConnections = 1,
+            includeSportsReplayVod = false,
+        )
+        saveSourceAndSync(source, runCatching { secretStore.getSecrets(source.id) }.getOrDefault(SourceSecrets()))
+    }
+
+    fun refreshJellyfinLiveTv() {
+        if (ui.value.sources.any { it.id == SourceType.JELLYFIN_LIVE_SOURCE_ID && it.enabled }) {
+            syncSingleSource(SourceType.JELLYFIN_LIVE_SOURCE_ID)
         }
     }
 
@@ -1934,6 +1964,9 @@ class SourceSyncController(
     companion object {
         internal const val LAUNCH_SYNC_GRACE_MS = 5_000L
         internal const val RECENTS_CACHE_SAVE_DELAY_MS = 60_000L
+
+        /** Sources are used in ascending order, and a backup keeps values up to this one. */
+        const val LOWEST_SOURCE_PRIORITY = 100
     }
 }
 

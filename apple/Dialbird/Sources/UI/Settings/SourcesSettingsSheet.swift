@@ -45,6 +45,32 @@ struct DispatcharrLogin {
     }
 }
 
+/// The optional box identity of a Stalker source.
+struct PortalIdentity {
+    var serial = ""
+    var deviceId = ""
+    var deviceId2 = ""
+    var signature = ""
+
+    init(_ secrets: SourceSecrets? = nil) {
+        guard let secrets else { return }
+        serial = secrets.portalSerial
+        deviceId = secrets.portalDeviceId
+        deviceId2 = secrets.portalDeviceId2
+        signature = secrets.portalSignature
+    }
+
+    func added(to secrets: SourceSecrets) -> SourceSecrets {
+        AppleModelBuilders.shared.withPortalIdentity(
+            secrets: secrets,
+            serial: serial.trimmingCharacters(in: .whitespacesAndNewlines),
+            deviceId: deviceId.trimmingCharacters(in: .whitespacesAndNewlines),
+            deviceId2: deviceId2.trimmingCharacters(in: .whitespacesAndNewlines),
+            signature: signature.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+}
+
 struct SourcesManagerSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -61,6 +87,7 @@ struct SourcesManagerSheet: View {
     @State private var userField = ""
     @State private var passField = ""
     @State private var macField = ""
+    @State private var portalIdentity = PortalIdentity()
     @State private var userAgentField = ""
     @State private var dispatcharrProfileField = ""
     @State private var dispatcharrLogin = DispatcharrLogin()
@@ -133,38 +160,43 @@ struct SourcesManagerSheet: View {
                 }
 
                 Section(editingId == nil ? model.loc("source_editor_add_title") : model.loc("common_edit")) {
-                    Picker(model.loc("source_editor_add_title"), selection: Binding(
-                        get: { type },
-                        set: { next in
-                            guard type != next else { return }
-                            dispatcharrLogin = DispatcharrLogin()
-                            autoConnections = true
-                            userField = ""
-                            passField = ""
-                            if next == .dispatcharr { maxConnections = min(5, maxConnections) }
-                            type = next
+                    // Its channels come from the signed-in Jellyfin server, so it has no type or address to edit.
+                    if type != .jellyfinLive {
+                        Picker(model.loc("source_editor_add_title"), selection: Binding(
+                            get: { type },
+                            set: { next in
+                                guard type != next else { return }
+                                dispatcharrLogin = DispatcharrLogin()
+                                autoConnections = true
+                                userField = ""
+                                passField = ""
+                                if next == .dispatcharr { maxConnections = min(5, maxConnections) }
+                                type = next
+                            }
+                        )) {
+                            Text("Xtream").tag(SourceType.xtream)
+                            Text("M3U").tag(SourceType.m3uPlaylist)
+                            Text("Stalker").tag(SourceType.stalker)
+                            Text("HDHomeRun").tag(SourceType.hdhomerun)
+                            Text("Dispatcharr").tag(SourceType.dispatcharr)
                         }
-                    )) {
-                        Text("Xtream").tag(SourceType.xtream)
-                        Text("M3U").tag(SourceType.m3uPlaylist)
-                        Text("Stalker").tag(SourceType.stalker)
-                        Text("HDHomeRun").tag(SourceType.hdhomerun)
-                        Text("Dispatcharr").tag(SourceType.dispatcharr)
                     }
                     TextField(model.loc("source_field_display_name"), text: $name)
-                    TextField(urlPlaceholder, text: Binding(
-                        get: { urlField },
-                        set: { updated in
-                            // Avoid reusing a stored login on a replacement server.
-                            if type == .dispatcharr, let previous = editingSecrets,
-                               let oldBase = AppleModelBuilders.shared.dispatcharrBase(url: previous.dispatcharrUrl),
-                               AppleModelBuilders.shared.dispatcharrBase(url: urlField) == oldBase,
-                               AppleModelBuilders.shared.dispatcharrBase(url: updated) != oldBase {
-                                dispatcharrLogin = DispatcharrLogin()
+                    if type != .jellyfinLive {
+                        TextField(urlPlaceholder, text: Binding(
+                            get: { urlField },
+                            set: { updated in
+                                // Avoid reusing a stored login on a replacement server.
+                                if type == .dispatcharr, let previous = editingSecrets,
+                                   let oldBase = AppleModelBuilders.shared.dispatcharrBase(url: previous.dispatcharrUrl),
+                                   AppleModelBuilders.shared.dispatcharrBase(url: urlField) == oldBase,
+                                   AppleModelBuilders.shared.dispatcharrBase(url: updated) != oldBase {
+                                    dispatcharrLogin = DispatcharrLogin()
+                                }
+                                urlField = updated
                             }
-                            urlField = updated
-                        }
-                    )).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        )).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
                     if type == .xtream {
                         TextField(model.loc("source_field_backup_url"), text: $backupUrlField).textInputAutocapitalization(.never).autocorrectionDisabled()
                         TextField(
@@ -185,6 +217,14 @@ struct SourcesManagerSheet: View {
                     }
                     if type == .stalker {
                         TextField(model.loc("source_mac_placeholder"), text: $macField).autocorrectionDisabled()
+                        TextField(model.loc("source_field_portal_serial"), text: $portalIdentity.serial)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField(model.loc("source_field_portal_device_id"), text: $portalIdentity.deviceId)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField(model.loc("source_field_portal_device_id2"), text: $portalIdentity.deviceId2)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField(model.loc("source_field_portal_signature"), text: $portalIdentity.signature)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
                     if type == .dispatcharr {
                         TextField(model.loc("source_dispatcharr_profile_label"), text: $dispatcharrProfileField).autocorrectionDisabled()
@@ -200,7 +240,7 @@ struct SourcesManagerSheet: View {
                         TextField(model.loc("source_header_name_label"), text: $exportHeaderNameField).autocorrectionDisabled()
                         SecureField(model.loc("source_header_value_label"), text: $exportHeaderValueField)
                     }
-                    if type != .dispatcharr {
+                    if type != .dispatcharr && type != .jellyfinLive {
                         TextField(model.loc("source_field_epg_url"), text: $epgUrlField).textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
                     TextField(model.loc("source_epg_offset_label"), text: $epgOffsetField)
@@ -485,6 +525,7 @@ struct SourcesManagerSheet: View {
         fallbackUrlsModified = false
         dispatcharrProfileField = sec.dispatcharrProfile
         dispatcharrLogin = DispatcharrLogin(type == .dispatcharr ? sec : nil)
+        portalIdentity = PortalIdentity(type == .stalker ? sec : nil)
         exportHeaderNameField = sec.exportHeaderName
         exportHeaderValueField = sec.exportHeaderValue
         sharedConnectionAccountField = sec.sharedConnectionAccount
@@ -527,6 +568,7 @@ struct SourcesManagerSheet: View {
         editingId = nil
         editingSource = nil
         editingSecrets = nil
+        if type == .jellyfinLive { type = .xtream }
         saveError = nil
         isSaving = false
         name = ""
@@ -540,6 +582,7 @@ struct SourcesManagerSheet: View {
         userField = ""
         passField = ""
         macField = ""
+        portalIdentity = PortalIdentity()
         userAgentField = ""
         dispatcharrProfileField = ""
         dispatcharrLogin = DispatcharrLogin()
@@ -712,7 +755,7 @@ struct SourcesManagerSheet: View {
                 : previousXtream?.xtreamFallbackBaseUrls ?? []
         ) : nil
         let allowExportHeaders = type == .m3uPlaylist
-        let secrets = AppleModelBuilders.shared.makeSourceSecrets(
+        let baseSecrets = AppleModelBuilders.shared.makeSourceSecrets(
             playlistUrl: type == .m3uPlaylist ? cleanUrl : "",
             epgUrl: cleanEpgUrl,
             xtreamBaseUrl: xtreamEndpoints?.primaryBaseUrl ?? "",
@@ -735,6 +778,7 @@ struct SourcesManagerSheet: View {
             sharedConnectionAccount: sharedConnectionAccountField.trimmingCharacters(in: .whitespacesAndNewlines),
             xtreamFallbackBaseUrls: xtreamEndpoints?.fallbackBaseUrls ?? []
         )
+        let secrets = type == .stalker ? portalIdentity.added(to: baseSecrets) : baseSecrets
         saveError = nil
         if chooseGroups && prev == nil && !isDispatcharr {
             groupRequest = SourceGroupRequest(source: src, draftSecrets: secrets, filterExpression: cleanFilter)

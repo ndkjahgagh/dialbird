@@ -1,6 +1,7 @@
 package com.dialbird.app.ui
 
 import com.dialbird.app.ui.guide.GuideTimeGrid
+import com.dialbird.app.ui.guide.MAX_GUIDE_STEP_OFFSET
 import com.dialbird.app.ui.settings.showTunneledPlaybackToggle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -57,6 +58,19 @@ class V343GuideAndSettingsPolishTest {
         assertEquals(-48, GuideTimeGrid.dayJumpStep(plainFloor, ny, -1))
         assertEquals(-96, GuideTimeGrid.dayJumpStep(plainFloor, ny, -2))
         assertEquals(0, GuideTimeGrid.dayJumpStep(plainFloor, ny, 0))
+    }
+
+    @Test
+    fun laterDaysAreOfferedAsFarAsTheGuideReaches() {
+        val ny = ZoneId.of("America/New_York")
+        val floor = GuideTimeGrid.localSlotFloorSec(epoch("America/New_York", 2026, 10, 30, 20, 0), ny)
+        // The clock goes back on 1 November, so every later day is an hour further away.
+        val dayFive = epoch("America/New_York", 2026, 11, 4, 20, 0)
+        assertEquals(emptyList<Int>(), GuideTimeGrid.laterDays(floor, ny, 0L))
+        assertEquals(listOf(2, 3, 4), GuideTimeGrid.laterDays(floor, ny, dayFive))
+        assertEquals(listOf(2, 3, 4, 5), GuideTimeGrid.laterDays(floor, ny, dayFive + 1))
+        assertEquals(listOf(2, 3, 4, 5, 6), GuideTimeGrid.laterDays(floor, ny, dayFive + 9 * 86_400L))
+        assertTrue(GuideTimeGrid.dayJumpStep(floor, ny, 6) <= MAX_GUIDE_STEP_OFFSET)
     }
 
     /** D-58: a paged window keeps its absolute start as the clock crosses slot boundaries; "Now" follows. */

@@ -894,6 +894,10 @@
     <string name="source_field_portal_mac">已注册设备 MAC</string>
     <string name="source_field_portal_user">门户用户名（如需要）</string>
     <string name="source_field_portal_password">门户密码</string>
+    <string name="source_field_portal_serial">序列号（可选）</string>
+    <string name="source_field_portal_device_id">设备 ID（可选）</string>
+    <string name="source_field_portal_device_id2">第二个设备 ID（可选）</string>
+    <string name="source_field_portal_signature">设备签名（可选）</string>
     <string name="source_hide_portal_password">隐藏门户密码</string>
     <string name="source_show_portal_password">显示门户密码</string>
     <string name="source_field_xmltv_override">XMLTV 覆盖地址（可选）</string>
@@ -1111,6 +1115,7 @@
     <string name="err_recording_scheduled">已预约录制</string>
     <string name="err_recording_started">已开始录制</string>
     <string name="err_recording_schedule_failed">无法预约此录制。</string>
+    <string name="err_recording_jellyfin_live">Dialbird 无法录制来自 Jellyfin 的频道。请在您的 Jellyfin 服务器上录制。</string>
     <string name="err_dvr_storage_reset">DVR 存储已重置为内部存储</string>
     <string name="err_dvr_folder_invalid">无效的 DVR 存储文件夹</string>
     <string name="err_dvr_folder_not_writable">所选文件夹不可写入</string>
@@ -1207,6 +1212,7 @@
     <string name="err_prev_stream_closing">上一个视频流仍在关闭中，请稍后重试。</string>
     <string name="err_provider_requires_https">此服务商请求需要使用 HTTPS 以保护凭据</string>
     <string name="err_portal_open_channel">门户无法打开此频道。请检查您的设备注册信息后重试。</string>
+    <string name="err_jellyfin_open_channel">Jellyfin 无法打开此频道。它的调谐器可能都在使用中。</string>
     <string name="err_multiview_requires_two">多画面需要至少 2 个并发播放源连接</string>
     <string name="err_multiview_fewer_sports">可用的体育频道不足两个</string>
     <string name="err_multiview_disabled_single">单连接播放源已禁用多画面功能</string>
@@ -1703,6 +1709,7 @@
     <string name="settings_smb_saved_toast">已保存 SMB NAS 配置</string>
     <!-- Dispatcharr -->
     <string name="source_type_dispatcharr">Dispatcharr</string>
+    <string name="source_type_jellyfin_live">Jellyfin 电视直播</string>
     <string name="source_default_name_dispatcharr">Dispatcharr</string>
     <string name="onboarding_add_dispatcharr">添加 Dispatcharr</string>
     <string name="source_dispatcharr_description">连接到你的 Dispatcharr 服务器。频道、编号、名称、分组、台标、节目指南和直播流故障切换都在 Dispatcharr 中管理，Dialbird 会自动跟随。</string>
@@ -1739,6 +1746,8 @@
     <string name="err_sync_dispatcharr_url_invalid">Dispatcharr 服务器地址缺失或无效。请编辑该来源。</string>
     <string name="err_sync_dispatcharr_auth">Dispatcharr 拒绝访问。请检查 XC 用户名和密码或其网络访问设置。</string>
     <string name="err_sync_dispatcharr_profile">未找到该 Dispatcharr 频道配置。请检查其名称。</string>
+    <string name="err_sync_jellyfin_sign_in">请使用有权观看电视直播的用户登录 Jellyfin。</string>
+    <string name="err_sync_jellyfin_guide_unavailable">无法从 Jellyfin 读取节目单。</string>
     <string name="err_backup_unsafe_dispatcharr_url">备份包含无效的 Dispatcharr 服务器地址。</string>
     <!-- v3.2.0 Community & Pro Player Features -->
     <string name="player_loudness_off">关闭</string>
@@ -2169,6 +2178,8 @@
     <string name="settings_introdb_title">IntroDB 片头跳过标记（可选）</string>
     <string name="settings_introdb_subtitle">启用后将从 api.introdb.app 查询 IPTV 点播剧集的众包片头跳过时间点。</string>
     <string name="settings_jellyfin_skip_mode_title">片头与片段跳过</string>
+    <string name="settings_jellyfin_live_tv_title">来自 Jellyfin 的电视直播</string>
+    <string name="settings_jellyfin_live_tv_sub">添加您服务器上的电视频道。每观看一个频道会占用服务器的一个调谐器。</string>
     <string name="settings_jellyfin_skip_off">关闭</string>
     <string name="settings_jellyfin_skip_prompt">提示</string>
     <string name="settings_jellyfin_skip_auto">自动跳过</string>

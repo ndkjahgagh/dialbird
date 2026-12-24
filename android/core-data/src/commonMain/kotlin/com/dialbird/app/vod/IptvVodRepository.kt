@@ -193,7 +193,7 @@ class IptvVodRepository(
                 val cats = stalkerSessionAsync(source.id, secrets, ua, forceReconnect = forceRefresh).vodCategoriesAsync()
                 cats.map { it.copy(kind = kind) }
             }
-            SourceType.M3U_PLAYLIST, SourceType.HDHOMERUN, SourceType.DISPATCHARR -> emptyList()
+            SourceType.M3U_PLAYLIST, SourceType.HDHOMERUN, SourceType.DISPATCHARR, SourceType.JELLYFIN_LIVE -> emptyList()
         }
         synchronized(lock) {
             if (cacheGenerationLocked(source.id) == generation) categoriesCache[cacheKey] = result
@@ -316,7 +316,7 @@ class IptvVodRepository(
                 }
                 VodCategoryPageResult(items = filtered, hasMore = false, truncated = catalog.truncated)
             }
-            SourceType.HDHOMERUN, SourceType.DISPATCHARR -> VodCategoryPageResult(emptyList())
+            SourceType.HDHOMERUN, SourceType.DISPATCHARR, SourceType.JELLYFIN_LIVE -> VodCategoryPageResult(emptyList())
         }
     }
 
@@ -360,7 +360,7 @@ class IptvVodRepository(
                     VodDetailInfo(item = item)
                 }
             }
-            SourceType.M3U_PLAYLIST, SourceType.HDHOMERUN, SourceType.DISPATCHARR -> VodDetailInfo(item = item)
+            SourceType.M3U_PLAYLIST, SourceType.HDHOMERUN, SourceType.DISPATCHARR, SourceType.JELLYFIN_LIVE -> VodDetailInfo(item = item)
         }
         synchronized(lock) {
             if (cacheGenerationLocked(source.id) == generation) detailCache[cacheKey] = detail
