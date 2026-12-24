@@ -1436,6 +1436,44 @@ class MultiViewControllerTest {
     }
 
     @Test
+    fun tileOpenThatThrowsIsNotAnUncaughtException() = runTest(dispatcher) {
+        val parent = CoroutineScope(SupervisorJob() + dispatcher)
+        val opened = mutableListOf<String>()
+        val engine = object : PlaybackEngine {
+            override val slots: StateFlow<Map<Int, PlayerSlotState>> = MutableStateFlow(emptyMap())
+            override fun acquireSlot(slotId: Int): PlayerSlotHandle = object : PlayerSlotHandle {
+                @Throws(Exception::class)
+                override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
+                    opened += config.channelId
+                    if (config.channelId == "refused") error("no address")
+                }
+                override fun play() = Unit
+                override fun pause() = Unit
+                override fun seekTo(positionMs: Long) = Unit
+                override fun stop() = Unit
+                override fun setVolume(volume: Float) = Unit
+                override fun setPlaybackSpeed(speed: Float) = Unit
+                override fun setAudioDelayMs(delayMs: Long) = Unit
+                override fun setLoudnessMode(mode: com.dialbird.app.player.BroadcastLoudnessMode) = Unit
+                override fun selectTrack(type: com.dialbird.app.player.TrackType, trackId: String?) = Unit
+                override fun setVideoDecoderOverride(mode: com.dialbird.app.player.VideoDecoderMode?) = Unit
+                override fun snapshotDiagnostics() = com.dialbird.app.player.StreamDiagnosticsSnapshot.EMPTY
+            }
+            override fun releaseSlot(slotId: Int) = Unit
+            override fun supportsSoftwareVideoDecoder() = false
+            override fun recommendedMaxMultiViewSlots() = 2
+        }
+        val tiles = PlaybackEngineTilePlayback(engine, parent, mainImmediate = dispatcher)
+        val slot = tiles.getOrCreateSlot(0, isMultiView = true)
+        for (channel in listOf("refused", "next")) {
+            tiles.playStream(slot, channel, ResolvedPlaybackRequest("https://example.invalid/$channel.ts", "UA"))
+            runCurrent()
+        }
+        assertEquals(listOf("refused", "next"), opened)
+        parent.cancel()
+    }
+
+    @Test
     fun releaseMultiViewSlotsCancelsPendingTileHydration() = runTest(dispatcher) {
         val parent = CoroutineScope(SupervisorJob() + dispatcher)
         val gate = kotlinx.coroutines.CompletableDeferred<Unit>()

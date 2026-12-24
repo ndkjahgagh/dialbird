@@ -13,6 +13,7 @@ import com.dialbird.app.data.config.ParentalControlsMessageResolver
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.ingest.DispatcharrUrls
 import com.dialbird.app.data.ingest.HdHomeRunClient
 import com.dialbird.app.data.ingest.StalkerPortal
@@ -49,6 +50,8 @@ import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -133,9 +136,28 @@ abstract class ApplePlayerSlotHandleBase(
 ) : PlayerSlotHandle {
     @Throws(Exception::class)
     final override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
-        val resolved = withContext(Dispatchers.IO) { request.materializeAsync() }
+        if (request.resolvePortalLink != null || request.resolvePortalLinkSuspend != null) {
+            beginResolving(request = request, config = config)
+        }
+        val resolved = withContext(Dispatchers.IO) { runSuspendCatching { request.materializeAsync() } }.getOrElse {
+            currentCoroutineContext().ensureActive()
+            reportResolveFailure()
+            return
+        }
         openResolvedStream(resolved = resolved, config = config)
     }
+
+    /**
+     * Called before a portal is asked for the address. Ends the old stream, so that its late events are ignored, and
+     * marks the slot as opening the new channel, so that a failure is reported for that channel.
+     */
+    protected abstract fun beginResolving(
+        request: ResolvedPlaybackRequest,
+        config: SlotPlaybackConfig,
+    )
+
+    /** Reports a slot error, because the portal gave no address. */
+    protected abstract fun reportResolveFailure()
 
     protected abstract fun openResolvedStream(
         resolved: ResolvedPlaybackRequest,

@@ -19,6 +19,7 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -127,6 +128,9 @@ class PlaybackEngineTilePlayback(
     private val onVideoCapsChanged: ((layout: String, focusedSlotIndex: Int, tileCount: Int, smartScalingEnabled: Boolean) -> Unit)? = null,
 ) : TilePlayback {
 
+    /** An open that fails must not end the app when [scope] has no handler of its own. */
+    private val openExceptionHandler = scope.coroutineContext[CoroutineExceptionHandler]
+        ?: CoroutineExceptionHandler { _, e -> println("Tile open failed: ${e::class.simpleName}") }
     private val slotConfigs = SynchronizedVmMap<Int, PlayerEngineConfig>()
     private val preferExtAudioMap = SynchronizedVmMap<Int, Boolean>()
     private val multiViewSlotFlags = SynchronizedVmMap<Int, Boolean>()
@@ -266,7 +270,7 @@ class PlaybackEngineTilePlayback(
             val gen = nextOpenGen.incrementAndGet()
             slotOpenGens[slotId] = gen
             slotActiveOpen[slotId] = true
-            val created = scope.launch(mainImmediate, start = CoroutineStart.LAZY) {
+            val created = scope.launch(mainImmediate + openExceptionHandler, start = CoroutineStart.LAZY) {
                 try {
                     val stillCurrentBeforeOpen = synchronized(slotOpenLock) { slotOpenGens[slotId] == gen }
                     if (!stillCurrentBeforeOpen) return@launch
