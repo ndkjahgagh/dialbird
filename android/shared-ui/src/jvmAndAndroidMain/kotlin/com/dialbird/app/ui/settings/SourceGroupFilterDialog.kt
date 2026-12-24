@@ -186,9 +186,10 @@ fun SourceGroupFilterDialog(
                 }
                 DialbirdActionPill(
                     stringResource(Res.string.source_groups_deselect_visible),
-                    enabled = filtered.any { it in selectedKeys },
+                    enabled = importAll || filtered.any { it in selectedKeys },
                 ) {
-                    select(selectedKeys - filtered.toSet())
+                    val visibleSet = filtered.toSet()
+                    select(if (importAll) available.keys - visibleSet else selectedKeys - visibleSet)
                 }
             }
         }

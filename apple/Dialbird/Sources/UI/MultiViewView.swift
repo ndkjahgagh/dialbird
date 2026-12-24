@@ -336,6 +336,11 @@ struct MultiViewView: View {
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .zIndex(3)
+                    #if os(tvOS)
+                    .onExitCommand {
+                        model.store.clearTileZoomZeroRebuffer()
+                    }
+                    #endif
                 }
             }
         }
@@ -478,7 +483,10 @@ struct MultiViewView: View {
                         model.store.focusMultiViewTile(tileIndex: Int32(index))
                     } label: {
                         Image(systemName: hasAudio ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                            .foregroundStyle(hasAudio ? dark.liveGreen : dark.overlayTextMuted)
+                            .padding(4)
                     }
+                    .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                     .accessibilityLabel(model.loc(hasAudio ? "multiview_audio_on" : "multiview_muted"))
                     Menu {
                         if isSecondarySlot {
@@ -499,7 +507,10 @@ struct MultiViewView: View {
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
+                            .foregroundStyle(dark.overlayText)
+                            .padding(4)
                     }
+                    .buttonStyle(.dialbirdFocus(cornerRadius: 8))
                     .accessibilityLabel(model.loc("a11y_channel_options_for", displayTitle))
                 }
             }

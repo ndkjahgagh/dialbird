@@ -521,6 +521,10 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         var engineConfig: PlayerEngineConfig = PlayerEngineConfig(),
         var validatedExternalSubtitles: List<com.dialbird.app.player.api.ExternalSubtitleConfig> = emptyList(),
         var activeSmbProxyUrl: String? = null,
+        var pendingSmbFallbackRequest: ResolvedPlaybackRequest? = null,
+        var pendingSmbFallbackConfig: SlotPlaybackConfig? = null,
+        var pendingSmbFallbackResumePosMs: Long = PlaybackConstants.TIME_UNSET,
+        var smbFallbackAttempted: Boolean = false,
         @Volatile var dohSession: MpvDohRouter.Session? = null,
         var closingDohSession: MpvDohRouter.Session? = null,
         var audioStage: AudioPassthroughStage = AudioPassthroughStage.IEC_CARRIER_8CH_192K,
@@ -981,6 +985,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder.providerDrain.begin()
         StreamCapacity.device.release(holder)
         val routedSession = releaseDohSession(holder)
+        holder.pendingSmbFallbackRequest = null
+        holder.pendingSmbFallbackConfig = null
         holder.activeSmbProxyUrl?.let { proxyUrl ->
             holder.activeSmbProxyUrl = null
             revokeSmbLoopbackRoute(proxyUrl)
@@ -1042,6 +1048,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         holder.providerDrain.begin()
         StreamCapacity.device.release(holder)
         val routedSession = releaseDohSession(holder)
+        holder.pendingSmbFallbackRequest = null
+        holder.pendingSmbFallbackConfig = null
         holder.activeSmbProxyUrl?.let { proxyUrl ->
             holder.activeSmbProxyUrl = null
             revokeSmbLoopbackRoute(proxyUrl)
@@ -1960,6 +1968,40 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                                     it.onPlaybackActivityChanged()
                                 }
                             } else {
+                                val fallbackReq = holder.pendingSmbFallbackRequest
+                                val fallbackCfg = holder.pendingSmbFallbackConfig
+                                if (holder.activeSmbProxyUrl != null &&
+                                    !holder.smbFallbackAttempted &&
+                                    fallbackReq != null &&
+                                    fallbackCfg != null &&
+                                    isCurrentOutput(holder)
+                                ) {
+                                    holder.smbFallbackAttempted = true
+                                    holder.pendingSmbFallbackRequest = null
+                                    holder.pendingSmbFallbackConfig = null
+                                    holder.stoppingIntentionally = true
+                                    holder.structuralReuseKey = null
+                                    val staleProxy = holder.activeSmbProxyUrl
+                                    holder.activeSmbProxyUrl = null
+                                    revokeSmbLoopbackRoute(staleProxy)
+                                    val resumePos = if (!holder.isLive) {
+                                        holder.lastKnownPositionMs.takeIf { it > 0L } ?: holder.pendingSmbFallbackResumePosMs
+                                    } else {
+                                        PlaybackConstants.TIME_UNSET
+                                    }
+                                    val nextCfg = fallbackCfg.copy(
+                                        startPositionMs = resumePos.takeIf { it > 0L && it != PlaybackConstants.TIME_UNSET },
+                                        playWhenReady = holder.desiredPlayWhenReady,
+                                    )
+                                    val targetSlotId = holder.slotId
+                                    scope.launch {
+                                        val stillOwner = synchronized(stateLock) { slotHolders[targetSlotId] === holder }
+                                        if (stillOwner && !holder.released) {
+                                            acquireSlot(targetSlotId).open(fallbackReq, nextCfg)
+                                        }
+                                    }
+                                    return@runOnMain
+                                }
                                 holder.isPlaying = false
                                 holder.isBuffering = false
                                 holder.status = SlotPlaybackStatus.ERROR
@@ -3018,6 +3060,28 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         if (!proxyUrl.isNullOrBlank()) {
                             activeSmbProxyUrl = proxyUrl
                             skipExternalRedirectValidation = true
+                            val fallbackHttpUrl = resolved.headers[IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER]
+                                ?.trim()
+                                ?.takeIf { it.isNotEmpty() && MpvStreamSecurity.isHttpOrHttpsUrl(it) }
+                            if (fallbackHttpUrl != null) {
+                                holder.pendingSmbFallbackRequest = resolved.copy(
+                                    url = fallbackHttpUrl,
+                                    headers = resolved.headers - IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER,
+                                    resolvePortalLink = null,
+                                    resolvePortalLinkSuspend = null,
+                                )
+                                holder.pendingSmbFallbackConfig = config
+                                holder.pendingSmbFallbackResumePosMs = if (!holder.isLive) {
+                                    holder.pendingSeekMs.takeIf { it > 0L && it != C.TIME_UNSET && it != PlaybackConstants.TIME_UNSET }
+                                        ?: PlaybackConstants.TIME_UNSET
+                                } else {
+                                    PlaybackConstants.TIME_UNSET
+                                }
+                            } else {
+                                holder.pendingSmbFallbackRequest = null
+                                holder.pendingSmbFallbackConfig = null
+                                holder.pendingSmbFallbackResumePosMs = PlaybackConstants.TIME_UNSET
+                            }
                             playbackRequestForLoad = resolved.copy(
                                 url = proxyUrl,
                                 headers = emptyMap(),
@@ -3042,11 +3106,13 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                         }
                     }
 
+                    val subtitleMainRequest: ResolvedPlaybackRequest
                     val (finalRequest, validatedSubs) = if (skipExternalRedirectValidation) {
                         val subMainRequest = resolveSubtitleValidationRequest(
                             resolved = resolved,
                             playbackRequestForLoad = playbackRequestForLoad,
                         )
+                        subtitleMainRequest = subMainRequest
                         val subs = withContext(Dispatchers.IO) {
                             validateExternalSubtitlesOffMain(
                                 subtitles = config.activeSubtitles,
@@ -3094,10 +3160,12 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                                 return@launch
                             }
                         }
+                        val subMainRequest = MpvStreamSecurity.subtitleRequestAfterRedirects(playbackRequestForLoad, resolvedFinal)
+                        subtitleMainRequest = subMainRequest
                         val subs = withContext(Dispatchers.IO) {
                             validateExternalSubtitlesOffMain(
                                 subtitles = config.activeSubtitles,
-                                mainRequest = MpvStreamSecurity.subtitleRequestAfterRedirects(playbackRequestForLoad, resolvedFinal),
+                                mainRequest = subMainRequest,
                                 mainIsVerifiedLocal = resolvedIsVerifiedLocal,
                             )
                         }
@@ -3128,7 +3196,11 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                     // Keep the logical URL for playback state, and give native code only the routed URL.
                     val routed = withContext(Dispatchers.IO) {
                         com.dialbird.app.data.config.runSuspendCatching {
-                            val session = dohRouter.register(finalRequest, validatedSubs)
+                            val session = dohRouter.register(
+                                request = finalRequest,
+                                subtitles = validatedSubs,
+                                subtitleMainRequest = subtitleMainRequest,
+                            )
                             if (session != null) {
                                 val adopted = synchronized(stateLock) {
                                     if (isActive && !holder.stoppingIntentionally && !holder.isDisposedOrDestroying() &&
@@ -3357,6 +3429,8 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
                 holder.providerDrain.begin()
                 StreamCapacity.device.release(holder)
                 val routedSession = releaseDohSession(holder)
+                holder.pendingSmbFallbackRequest = null
+                holder.pendingSmbFallbackConfig = null
                 holder.activeSmbProxyUrl?.let { proxyUrl ->
                     holder.activeSmbProxyUrl = null
                     revokeSmbLoopbackRoute(proxyUrl)

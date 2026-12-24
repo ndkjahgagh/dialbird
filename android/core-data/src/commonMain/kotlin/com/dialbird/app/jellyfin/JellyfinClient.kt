@@ -205,7 +205,7 @@ class JellyfinClient(
                                 runSuspendCatching {
                                     executeJsonAsync(
                                         "GET",
-                                        "$base/Users/$uid/Items/Resume?ParentId=$encParent&Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                        "$base/Users/$uid/Items/Resume?ParentId=$encParent&Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio,ChildCount&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                                         base,
                                         config.accessToken,
                                         config.deviceId,
@@ -219,7 +219,7 @@ class JellyfinClient(
                                 runSuspendCatching {
                                     executeJsonAsync(
                                         "GET",
-                                        "$base/Shows/NextUp?UserId=$uid&ParentId=$encParent&Limit=20&Fields=Overview,Genres&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                        "$base/Shows/NextUp?UserId=$uid&ParentId=$encParent&Limit=20&Fields=Overview,Genres,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                                         base,
                                         config.accessToken,
                                         config.deviceId,
@@ -233,7 +233,7 @@ class JellyfinClient(
                                 runSuspendCatching {
                                     executeJsonAsync(
                                         "GET",
-                                        "$base/Users/$uid/Items/Latest?ParentId=$encParent&Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                                        "$base/Users/$uid/Items/Latest?ParentId=$encParent&Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                                         base,
                                         config.accessToken,
                                         config.deviceId,
@@ -271,7 +271,7 @@ class JellyfinClient(
                     runSuspendCatching {
                         executeJsonAsync(
                             "GET",
-                            "$base/Users/$uid/Items/Resume?Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                            "$base/Users/$uid/Items/Resume?Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio,ChildCount&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                             base,
                             config.accessToken,
                             config.deviceId,
@@ -285,7 +285,7 @@ class JellyfinClient(
                     runSuspendCatching {
                         executeJsonAsync(
                             "GET",
-                            "$base/Shows/NextUp?UserId=$uid&Limit=20&Fields=Overview,Genres&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                            "$base/Shows/NextUp?UserId=$uid&Limit=20&Fields=Overview,Genres,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                             base,
                             config.accessToken,
                             config.deviceId,
@@ -299,7 +299,7 @@ class JellyfinClient(
                     runSuspendCatching {
                         executeJsonAsync(
                             "GET",
-                            "$base/Users/$uid/Items/Latest?Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                            "$base/Users/$uid/Items/Latest?Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres,DateCreated,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                             base,
                             config.accessToken,
                             config.deviceId,
@@ -348,7 +348,7 @@ class JellyfinClient(
         }
         val qs = buildString {
             append("IncludeItemTypes=").append(includeItemTypes).append("&Recursive=true&SortBy=SortName&SortOrder=Ascending")
-            append("&Fields=Overview,Genres&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb")
+            append("&Fields=Overview,Genres,ChildCount&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb")
             append("&StartIndex=").append(startIndex.coerceAtLeast(0))
             append("&Limit=").append(limit.coerceIn(1, 100))
             if (parentId.isNotBlank() && parentId != "*") {
@@ -370,7 +370,7 @@ class JellyfinClient(
         val sid = urlEncodeFormUtf8(seriesId)
         val raw = executeJsonAsync(
             "GET",
-            "$base/Shows/$sid/Seasons?UserId=$uid&Fields=Overview&EnableUserData=true",
+            "$base/Shows/$sid/Seasons?UserId=$uid&Fields=Overview,ChildCount&EnableUserData=true",
             base,
             config.accessToken,
             config.deviceId,
@@ -391,7 +391,7 @@ class JellyfinClient(
         val seasonParam = if (seasonId.isNotBlank()) "&SeasonId=${urlEncodeFormUtf8(seasonId)}" else ""
         val raw = executeJsonAsync(
             "GET",
-            "$base/Shows/$sid/Episodes?UserId=$uid$seasonParam&Fields=Overview&EnableUserData=true",
+            "$base/Shows/$sid/Episodes?UserId=$uid$seasonParam&Fields=Overview,ChildCount&EnableUserData=true",
             base,
             config.accessToken,
             config.deviceId,

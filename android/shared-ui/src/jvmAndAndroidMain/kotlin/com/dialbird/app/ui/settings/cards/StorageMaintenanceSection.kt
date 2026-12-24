@@ -20,6 +20,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.StorageMaintenancePolicy
 import com.dialbird.app.data.db.StorageMaintenancePolicy.QuickCleanResult
 import com.dialbird.app.data.db.StorageMaintenancePolicy.StorageBreakdown
 import com.dialbird.app.data.db.StorageMaintenancePolicy.VacuumEligibility
@@ -41,6 +43,8 @@ import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
 
+private const val LOW_RAM_CONFIRM_THRESHOLD_BYTES = 128L * 1024L * 1024L
+
 /**
  * Storage use, quick clean and database compaction. Sizes are read only on request because measuring walks every
  * recording and download.
@@ -56,7 +60,9 @@ internal fun StorageMaintenanceSection(
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var confirmingClean by remember { mutableStateOf(false) }
+    var confirmingCompact by remember { mutableStateOf(false) }
     val cleanFocus = remember { FocusRequester() }
+    val compactFocus = remember { FocusRequester() }
     var breakdown by remember { mutableStateOf<StorageBreakdown?>(null) }
     var status by remember { mutableStateOf<StringResource?>(null) }
 
@@ -82,9 +88,42 @@ internal fun StorageMaintenanceSection(
         if (breakdown != null) breakdown = onMeasure()
     }
 
+    fun runCompact() {
+        launchTask(Res.string.settings_vacuum_busy) {
+            val message = when (onCompact()) {
+                VacuumEligibility.ELIGIBLE -> Res.string.settings_vacuum_done
+                VacuumEligibility.BELOW_SUGGESTION_THRESHOLD -> Res.string.settings_vacuum_small
+                VacuumEligibility.INSUFFICIENT_FREE_SPACE -> Res.string.settings_vacuum_space
+                VacuumEligibility.INSUFFICIENT_MEMORY -> Res.string.settings_vacuum_memory
+                null -> Res.string.settings_vacuum_busy
+            }
+            refreshShownBreakdown()
+            message
+        }
+    }
+
+    fun isCompactMemoryTight(): Boolean {
+        val measured = breakdown
+        val availRam = measured?.availableRamBytes?.takeIf { it >= 0L } ?: DialbirdDatabase.availableRamBytes()
+        if (availRam < 0L) return false
+        if (measured == null) return availRam < LOW_RAM_CONFIRM_THRESHOLD_BYTES
+        val required = StorageMaintenancePolicy.requiredVacuumMemoryBytes(measured.databaseBytes, measured.freelistBytes)
+        if (availRam < required) return false
+        val tightThreshold = maxOf(
+            LOW_RAM_CONFIRM_THRESHOLD_BYTES,
+            if (required > Long.MAX_VALUE / 2L) Long.MAX_VALUE else required * 2L,
+        )
+        return availRam < tightThreshold
+    }
+
     RestoreFocusOnOverlayDismiss(
         overlayOpen = confirmingClean,
         restoreTarget = cleanFocus,
+        enabled = LocalIsTvDevice.current,
+    )
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = confirmingCompact,
+        restoreTarget = compactFocus,
         enabled = LocalIsTvDevice.current,
     )
 
@@ -115,17 +154,13 @@ internal fun StorageMaintenanceSection(
         DialbirdActionPill(
             label = stringResource(Res.string.settings_vacuum_action),
             enabled = allowed && !syncing,
+            focusRequester = compactFocus,
             onClick = {
-                launchTask(Res.string.settings_vacuum_busy) {
-                    val message = when (onCompact()) {
-                        VacuumEligibility.ELIGIBLE -> Res.string.settings_vacuum_done
-                        VacuumEligibility.BELOW_SUGGESTION_THRESHOLD -> Res.string.settings_vacuum_small
-                        VacuumEligibility.INSUFFICIENT_FREE_SPACE -> Res.string.settings_vacuum_space
-                        VacuumEligibility.INSUFFICIENT_MEMORY -> Res.string.settings_vacuum_memory
-                        null -> Res.string.settings_vacuum_busy
-                    }
-                    refreshShownBreakdown()
-                    message
+                if (busy) return@DialbirdActionPill
+                if (isCompactMemoryTight()) {
+                    confirmingCompact = true
+                } else {
+                    runCompact()
                 }
             },
         )
@@ -160,6 +195,20 @@ internal fun StorageMaintenanceSection(
                 }
             },
             onDismiss = { confirmingClean = false },
+        )
+    }
+
+    if (confirmingCompact && allowed) {
+        DialbirdConfirmDialog(
+            title = stringResource(Res.string.settings_vacuum_action),
+            body = stringResource(Res.string.settings_vacuum_memory),
+            confirmLabel = stringResource(Res.string.settings_vacuum_action),
+            destructive = false,
+            onConfirm = {
+                confirmingCompact = false
+                runCompact()
+            },
+            onDismiss = { confirmingCompact = false },
         )
     }
 }

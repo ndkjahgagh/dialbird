@@ -15,6 +15,10 @@ internal const val APPLE_DEFAULT_CACHE_SIZE_KB = -32_000
 internal const val APPLE_MMAP_SIZE_BYTES_64BIT = 67_108_864L // 64 MiB
 private const val APPLE_BUSY_TIMEOUT_MS = 10_000
 
+internal actual fun platformAvailableRamBytes(): Long = -1L
+
+internal actual val platformPreferTempStoreFileForVacuum: Boolean = false
+
 @OptIn(ExperimentalForeignApi::class)
 internal fun appleSqliteMmapSizeBytes(): Long =
     if (sizeOf<COpaquePointerVar>() >= 8L) APPLE_MMAP_SIZE_BYTES_64BIT else 0L

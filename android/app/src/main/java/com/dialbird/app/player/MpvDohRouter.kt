@@ -74,24 +74,38 @@ internal class MpvDohRouter(
         request: ResolvedPlaybackRequest,
         subtitles: List<ExternalSubtitleConfig>,
         dohEnabled: Boolean = PublicDohResolver.isEnabled(),
+        subtitleMainRequest: ResolvedPlaybackRequest = request,
     ): Session? {
-        val origin = request.url.toHttpUrlOrNull()
-        fun allowsPrivateLan(url: String): Boolean = request.allowPrivateLan && origin != null &&
-            url.toHttpUrlOrNull()?.let { MpvStreamSecurity.isSameOrigin(origin, it) } == true
+        val subOrigin = subtitleMainRequest.url.toHttpUrlOrNull()
+        val forceProxySubtitles = subtitleMainRequest.url != request.url
+        fun allowsSubtitlePrivateLan(url: String): Boolean = subtitleMainRequest.allowPrivateLan && subOrigin != null &&
+            url.toHttpUrlOrNull()?.let { MpvStreamSecurity.isSameOrigin(subOrigin, it) } == true
         val routeMedia = shouldRoute(request.url, request.allowPrivateLan, dohEnabled)
         val routedSubtitleUrls = subtitles.map { it.url }
-            .filterTo(HashSet<String>()) { shouldRoute(it, allowsPrivateLan(it), dohEnabled) }
+            .filterTo(HashSet<String>()) { subUrl ->
+                shouldRoute(subUrl, allowsSubtitlePrivateLan(subUrl), dohEnabled) ||
+                    (forceProxySubtitles && StreamUrlResolver.isSafeHttpUrl(subUrl) && allowsSubtitlePrivateLan(subUrl))
+            }
         if (!routeMedia && routedSubtitleUrls.isEmpty()) return null
         val proxy = server()
         val registered = ArrayList<String>(1 + subtitles.size)
         try {
-            val userAgent = request.headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
-                ?.value?.takeIf { it.isNotBlank() } ?: request.userAgent
-            // Host, framing and proxy headers must be generated for each individual hop.
-            val headers = request.headers.filterKeys {
-                !it.equals(IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true) &&
-                    it.trim().lowercase() !in reservedHeaders
-            }.mapKeys { (name, _) -> if (name.trim().equals("Referrer", ignoreCase = true)) "Referer" else name }
+            fun sanitizedHeadersFor(req: ResolvedPlaybackRequest): Pair<String, Map<String, String>> {
+                val ua = req.headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+                    ?.value?.takeIf { it.isNotBlank() } ?: req.userAgent
+                // Host, framing and proxy headers must be generated for each individual hop.
+                val sanitized = req.headers.filterKeys {
+                    !it.equals(IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER, ignoreCase = true) &&
+                        it.trim().lowercase() !in reservedHeaders
+                }.mapKeys { (name, _) -> if (name.trim().equals("Referrer", ignoreCase = true)) "Referer" else name }
+                return ua to sanitized
+            }
+            val (userAgent, headers) = sanitizedHeadersFor(request)
+            val (subtitleUserAgent, subtitleHeaders) = if (subtitleMainRequest === request) {
+                userAgent to headers
+            } else {
+                sanitizedHeadersFor(subtitleMainRequest)
+            }
             val primary = if (routeMedia) {
                 proxy.registerSession(
                     targetUrl = request.url,
@@ -115,13 +129,13 @@ internal class MpvDohRouter(
             val routedSubtitles = subtitles.mapNotNull { sub ->
                 if (sub.url !in routedSubtitleUrls) return@mapNotNull sub
                 val target = sub.url.toHttpUrlOrNull() ?: return@mapNotNull null
-                val sameOrigin = origin != null && MpvStreamSecurity.isSameOrigin(origin, target)
+                val sameOrigin = subOrigin != null && MpvStreamSecurity.isSameOrigin(subOrigin, target)
                 val route = try {
                     proxy.registerExternalSubtitleSession(
                         targetUrl = sub.url,
-                        userAgent = userAgent,
-                        headers = if (sameOrigin) headers else emptyMap(),
-                        allowPrivateLan = allowsPrivateLan(sub.url),
+                        userAgent = subtitleUserAgent,
+                        headers = if (sameOrigin) subtitleHeaders else emptyMap(),
+                        allowPrivateLan = allowsSubtitlePrivateLan(sub.url),
                         allowLoopback = false,
                     )
                 } catch (_: IllegalArgumentException) {

@@ -189,6 +189,7 @@ internal fun LazyListScope.reimaginedHomeItems(
     focusFor: (String) -> Modifier,
     canShowVod: Boolean,
     onEntryAttachedChanged: (Boolean) -> Unit = {},
+    resumeHandoffFocus: FocusRequester? = null,
 ) {
     val recordings = if (state.enabledModules.effectiveDvr) {
         state.recordings
@@ -210,11 +211,13 @@ internal fun LazyListScope.reimaginedHomeItems(
                 onDispose { onEntryAttachedChanged(false) }
             }
             val nav = LocalTopNavigation.current
+            val upTarget = resumeHandoffFocus ?: nav
             HomeFeature(
                 hero, state, now, imageLoader, jellyfinLoader,
-                focusFor("hero").focusRequester(entryFocus).focusProperties { up = nav ?: FocusRequester.Default },
+                focusFor("hero").focusRequester(entryFocus).focusProperties { up = upTarget ?: FocusRequester.Default },
                 if (canShowVod) hero.details else null,
                 storeGuide = { store.selectSection(NavSection.TV_GUIDE) },
+                upFocusTarget = upTarget,
             )
         }
     }
@@ -231,6 +234,7 @@ internal fun LazyListScope.reimaginedHomeItems(
         item(key) {
             val palette = LocalDialbirdColors.current
             val nav = LocalTopNavigation.current
+            val upTarget = resumeHandoffFocus ?: nav
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val inset = (maxWidth * .028f - 16.dp).coerceIn(5.dp, 46.dp)
@@ -253,7 +257,7 @@ internal fun LazyListScope.reimaginedHomeItems(
                         if (action != null) {
                             HomeButton(
                                 stringResource(action), false, focusFor("$key:open").widthIn(max = usable * .49f)
-                                    .focusProperties { if (firstRow && nav != null) up = nav },
+                                    .focusProperties { if (firstRow && upTarget != null) up = upTarget },
                                 onClick = open,
                             )
                         }
@@ -275,7 +279,7 @@ internal fun LazyListScope.reimaginedHomeItems(
                                 focusFor("$key:${card.key}")
                                     .then(if (firstItem) Modifier.focusRequester(entryFocus) else Modifier)
                                     .focusProperties {
-                                        if (firstRow && nav != null) up = nav
+                                        if (firstRow && upTarget != null) up = upTarget
                                         if (index == 0) start = FocusRequester.Cancel
                                         if (index == cards.lastIndex) end = FocusRequester.Cancel
                                     },
@@ -425,6 +429,7 @@ private fun HomeFeature(
     modifier: Modifier,
     details: (() -> Unit)?,
     storeGuide: () -> Unit,
+    upFocusTarget: FocusRequester? = null,
 ) {
     val palette = LocalDialbirdColors.current
     val program = tile.program(state, now)
@@ -534,9 +539,10 @@ private fun HomeFeature(
             ) {
                 HomeButton(primary, true, modifier, tile.activate)
                 if (details != null || live) {
+                    val secondaryUp = upFocusTarget ?: nav
                     HomeButton(
                         stringResource(if (live) Res.string.nav_tv_guide else Res.string.common_more), false,
-                        Modifier.focusProperties { if (nav != null) up = nav },
+                        Modifier.focusProperties { if (secondaryUp != null) up = secondaryUp },
                     ) { if (live) storeGuide() else details?.invoke() }
                 }
             }

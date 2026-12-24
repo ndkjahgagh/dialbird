@@ -9,6 +9,7 @@ import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.PlexSmbPathMapping
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.jellyfin.JellyfinMediaSegment
@@ -646,56 +647,127 @@ class PlexController(
         if (!st.enabledModules.plex || st.isMutationRestricted || st.plex.homeSessionLocked) return false
         val key = item.ratingKey.trim()
         if (key.isEmpty()) return false
+        val entryProfileId = st.activeProfile.id
+        val entrySessionGen = ctx.plexSessionGen.get()
+        fun isCurrent(): Boolean {
+            val cur = ui.value
+            return ctx.plexSessionGen.get() == entrySessionGen &&
+                cur.activeProfile.id == entryProfileId &&
+                cur.enabledModules.plex &&
+                !cur.isMutationRestricted &&
+                !cur.plex.homeSessionLocked
+        }
+        val isTargetContainer = item.type.equals("show", true) || item.type.equals("season", true)
+        val loadedChildKeys = if (isTargetContainer) {
+            val p = st.plex
+            buildSet {
+                (p.detailChildren + p.hubs.flatMap { it.items } + p.sectionItems + p.searchResults).forEach { candidate ->
+                    if (candidate.ratingKey.isNotBlank() && (candidate.parentRatingKey == key || candidate.grandparentRatingKey == key)) {
+                        add(candidate.ratingKey)
+                    }
+                }
+            }
+        } else {
+            emptySet()
+        }
         val nowMs = clock()
         // 1. Flush any waiting offline progress first so older offline events cannot overwrite this mark later.
         runCatching { timelineDelegate.flushOfflineProgressOutbox() }
+        if (!isCurrent()) return false
         val cfg = kotlinx.coroutines.withContext(ioDispatcher) {
             runCatching { secretStore.getPlexConfig() }.getOrDefault(PlexConfig())
         }
-        if (!cfg.isConfigured || ctx.isPlexSessionLocked(cfg, ui.value)) return false
+        if (!isCurrent() || !cfg.isConfigured || ctx.isPlexSessionLocked(cfg, ui.value)) return false
         val token = cfg.effectiveTokenForUser(cfg.activeHomeUserUuid)
         if (token.isBlank()) return false
-        val ep = ctx.activeEndpoint ?: endpointRouter.raceEndpoints(forceRefresh = false) ?: return false
+        val ep = endpointRouter.currentRoute() ?: return false
+        if (!isCurrent() || ctx.isPlexSessionLocked(cfg, ui.value)) return false
         val client = ctx.getOrCreateClient()
+        var usedEp: PlexEndpointProbeResult = ep
         val ok = try {
             kotlinx.coroutines.withContext(ioDispatcher) {
-                if (watched) {
-                    client.scrobble(ep.baseUrl, token, cfg.clientIdentifier, key)
-                } else {
-                    client.unscrobble(ep.baseUrl, token, cfg.clientIdentifier, key)
+                if (!isCurrent() || ctx.isPlexSessionLocked(cfg, ui.value)) return@withContext false
+                val (resolvedEp, sent) = endpointRouter.executeWithRouteRetry(ep) { activeEp ->
+                    if (!isCurrent() || ctx.isPlexSessionLocked(cfg, ui.value)) return@executeWithRouteRetry false
+                    if (watched) {
+                        client.scrobble(activeEp.baseUrl, token, cfg.clientIdentifier, key)
+                    } else {
+                        client.unscrobble(activeEp.baseUrl, token, cfg.clientIdentifier, key)
+                    }
+                    true
                 }
-                val serverId = cfg.serverMachineId.trim().ifBlank { ep.machineIdentifier.trim() }
+                if (!sent || !isCurrent()) return@withContext false
+                usedEp = resolvedEp
+                val serverId = cfg.serverMachineId.trim().ifBlank { resolvedEp.machineIdentifier.trim() }
                 val userUuid = cfg.activeHomeUserUuid.trim()
+                val retireCutoffMs = maxOf(clock(), nowMs)
                 val db = dbProvider()
-                db.plexOfflineProgressOutboxDao().retireAllForItem(
-                    plexUserUuid = userUuid,
-                    serverMachineId = serverId,
-                    ratingKey = key,
-                    upToEpochMs = nowMs,
-                    syncedAtEpochMs = nowMs,
-                )
-                val profileId = ui.value.activeProfile.id
-                db.playbackProgressDao().deleteByKey("plex:$key", profileId)
-                val matchingDls = db.vodDownloadDao().getForProfile(profileId).filter {
-                    it.sourceId == "plex" && it.itemId == key
+                val matchingDls = db.vodDownloadDao().getForProfile(entryProfileId).filter { dl ->
+                    if (dl.sourceId != "plex") return@filter false
+                    val matchesScope = (dl.plexServerMachineId.isBlank() || serverId.isBlank() || dl.plexServerMachineId == serverId) &&
+                        (dl.plexUserUuid.isBlank() || userUuid.isBlank() || dl.plexUserUuid == userUuid)
+                    if (!matchesScope) return@filter false
+                    when {
+                        dl.itemId == key -> true
+                        item.type.equals("show", true) && dl.seriesId == key -> true
+                        item.type.equals("season", true) &&
+                            item.parentRatingKey.isNotBlank() &&
+                            item.index != null &&
+                            dl.seriesId == item.parentRatingKey &&
+                            dl.seasonNumber == item.index -> true
+                        else -> false
+                    }
+                }
+                val keysToClean = buildSet {
+                    add(key)
+                    addAll(loadedChildKeys)
+                    matchingDls.forEach { if (it.itemId.isNotBlank()) add(it.itemId) }
+                }
+                val isOwnerOrUnbound = userUuid.isEmpty() ||
+                    !cfg.hasTrackedHomeUsers ||
+                    (cfg.ownerUserUuid.isNotBlank() && userUuid.equals(cfg.ownerUserUuid.trim(), ignoreCase = true))
+                for (rk in keysToClean) {
+                    db.plexOfflineProgressOutboxDao().retireAllForItem(
+                        plexUserUuid = userUuid,
+                        serverMachineId = serverId,
+                        ratingKey = rk,
+                        upToEpochMs = retireCutoffMs,
+                        syncedAtEpochMs = retireCutoffMs,
+                        includeLegacyBlankOwner = isOwnerOrUnbound,
+                    )
+                    db.playbackProgressDao().deleteByKey("plex:$rk", entryProfileId)
                 }
                 for (dl in matchingDls) {
-                    db.playbackProgressDao().deleteByKey("vod_download:${dl.downloadId}", profileId)
+                    db.playbackProgressDao().deleteByKey(PlaybackProgressEntity.buildKey("offline_vod", dl.downloadId), entryProfileId)
                 }
+                true
             }
-            true
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
         } catch (_: Exception) {
             false
         }
-        if (!ok) return false
+        if (!ok || !isCurrent()) return false
 
-        val isTargetContainer = item.type.equals("show", true) || item.type.equals("season", true)
         fun updateItem(it: PlexMediaItem): PlexMediaItem {
             val isDirect = it.ratingKey == key
             val isChild = isTargetContainer && (it.parentRatingKey == key || it.grandparentRatingKey == key)
-            if (!isDirect && !isChild) return it
+            if (!isDirect && !isChild) {
+                val isParentOfEpisode = !isTargetContainer &&
+                    item.isWatched != watched &&
+                    (it.type.equals("show", true) || it.type.equals("season", true)) &&
+                    it.leafCount > 0 &&
+                    (it.ratingKey == item.parentRatingKey || it.ratingKey == item.grandparentRatingKey)
+                return if (isParentOfEpisode) {
+                    val nextViewed = (it.viewedLeafCount + if (watched) 1 else -1).coerceIn(0, it.leafCount)
+                    it.copy(
+                        viewedLeafCount = nextViewed,
+                        viewCount = if (nextViewed >= it.leafCount) maxOf(1, it.viewCount) else 0,
+                    )
+                } else {
+                    it
+                }
+            }
             val isContainer = (it.type.equals("show", true) || it.type.equals("season", true)) && it.leafCount > 0
             return if (isContainer) {
                 it.copy(
@@ -710,18 +782,37 @@ class PlexController(
                 )
             }
         }
+        var continueItems: List<PlexMediaItem> = emptyList()
+        var applied = false
         kotlinx.coroutines.withContext(mainImmediate) {
+            if (!isCurrent()) return@withContext
+            applied = true
             ui.update { cur ->
+                if (ctx.plexSessionGen.get() != entrySessionGen ||
+                    cur.activeProfile.id != entryProfileId ||
+                    !cur.enabledModules.plex ||
+                    cur.isMutationRestricted ||
+                    cur.plex.homeSessionLocked
+                ) {
+                    applied = false
+                    return@update cur
+                }
                 val p = cur.plex
                 val nextHubs = p.hubs.map { hub ->
                     if (!watched && hub.hubIdentifier == com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID) {
                         hub.copy(items = hub.items.map(::updateItem))
                     } else if (watched && hub.hubIdentifier == com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID) {
-                        hub.copy(items = hub.items.filterNot { it.ratingKey == key })
+                        hub.copy(
+                            items = hub.items.filterNot {
+                                it.ratingKey == key || (isTargetContainer && (it.parentRatingKey == key || it.grandparentRatingKey == key))
+                            },
+                        )
                     } else {
                         hub.copy(items = hub.items.map(::updateItem))
                     }
                 }
+                continueItems = nextHubs.firstOrNull { it.hubIdentifier == com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID }
+                    ?.items.orEmpty()
                 cur.copy(
                     plex = p.copy(
                         hubs = nextHubs,
@@ -732,6 +823,12 @@ class PlexController(
                     ),
                 )
             }
+        }
+        if (!applied) return false
+        ctx.homeRevision.incrementAndGet()
+        ctx.platform.publishWatchNext(continueItems, cfg, usedEp.baseUrl)
+        if (watched && ctx.isUsableRoute(cfg, usedEp.baseUrl, forDownload = true)) {
+            ctx.onSmartDownloadSyncRequested?.invoke(cfg, usedEp.baseUrl, usedEp.tier)
         }
         return true
     }

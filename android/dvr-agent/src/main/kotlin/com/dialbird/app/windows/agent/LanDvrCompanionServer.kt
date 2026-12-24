@@ -590,7 +590,7 @@ class LanDvrCompanionServer(
             val queryParams = CompanionHttpCodec.parseQueryParams(req.target.substringAfter('?', ""))
             val isStreamRoute = (req.method == "GET" || req.method == "HEAD") &&
                 pathOnly.startsWith("/api/dvr/recordings/") &&
-                (pathOnly.endsWith("/stream") || "/stream/" in pathOnly || pathOnly.endsWith("/live"))
+                (pathOnly.endsWith("/stream") || "/stream/" in pathOnly)
 
             if (isStreamRoute) {
                 if (!req.authorized) {

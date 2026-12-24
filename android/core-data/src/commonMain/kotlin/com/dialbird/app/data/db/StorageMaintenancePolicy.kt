@@ -5,6 +5,7 @@ package com.dialbird.app.data.db
  */
 object StorageMaintenancePolicy {
     const val SUGGEST_VACUUM_RECLAIMABLE_BYTES = 32L * 1024L * 1024L // 32 MiB
+    const val VACUUM_RAM_HEADROOM_BYTES = 32L * 1024L * 1024L // 32 MiB
 
     enum class VacuumEligibility {
         ELIGIBLE,
@@ -29,6 +30,7 @@ object StorageMaintenancePolicy {
         val offlineDownloadsBytes: Long,
         val recordingsBytes: Long,
         val usableDiskBytes: Long,
+        val availableRamBytes: Long = -1L,
     ) {
         val totalAppManagedBytes: Long
             get() = databaseBytes + walBytes + artworkCacheBytes + playbackCacheBytes +
@@ -37,6 +39,14 @@ object StorageMaintenancePolicy {
         val shouldSuggestVacuum: Boolean
             get() = freelistBytes >= SUGGEST_VACUUM_RECLAIMABLE_BYTES &&
                 (usableDiskBytes < 0L || usableDiskBytes >= databaseBytes)
+    }
+
+    /** Minimum available RAM required before attempting `VACUUM` safely, including safety headroom. */
+    fun requiredVacuumMemoryBytes(databaseBytes: Long, freelistBytes: Long): Long {
+        val dbBytes = databaseBytes.coerceAtLeast(0L)
+        val expectedCompactBytes = (dbBytes - freelistBytes.coerceAtLeast(0L)).coerceAtLeast(0L)
+        val headroom = if (expectedCompactBytes >= SUGGEST_VACUUM_RECLAIMABLE_BYTES) VACUUM_RAM_HEADROOM_BYTES else 0L
+        return if (Long.MAX_VALUE - expectedCompactBytes < headroom) Long.MAX_VALUE else expectedCompactBytes + headroom
     }
 
     /**
@@ -55,8 +65,8 @@ object StorageMaintenancePolicy {
         if (usableDiskBytes in 0L until dbBytes) {
             return VacuumEligibility.INSUFFICIENT_FREE_SPACE
         }
-        val expectedCompactBytes = (dbBytes - freelistBytes.coerceAtLeast(0L)).coerceAtLeast(0L)
-        if (availableRamBytes in 0L until expectedCompactBytes) {
+        val requiredRamBytes = requiredVacuumMemoryBytes(dbBytes, freelistBytes)
+        if (availableRamBytes in 0L until requiredRamBytes) {
             return VacuumEligibility.INSUFFICIENT_MEMORY
         }
         if (!force && freelistBytes < SUGGEST_VACUUM_RECLAIMABLE_BYTES) {

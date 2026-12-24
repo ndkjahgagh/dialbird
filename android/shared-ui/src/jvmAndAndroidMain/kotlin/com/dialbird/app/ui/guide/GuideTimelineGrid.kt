@@ -598,7 +598,14 @@ internal fun VirtualizedTimelineEpgView(
     val guideSources = remember(state.sources) {
         state.sources.filter { it.enabled }.map { Triple(it.id, it.priority, it.epgOffsetMinutes) }
     }
-    val sliceCache = remember(state.epgRevision, guideSources, state.channelPrefs, state.effectiveParentRules, state.activeProfile.id) {
+    val sliceCache = remember(
+        state.epgRevision,
+        state.guideMappingRevision,
+        state.effectiveGuideIds,
+        guideSources,
+        state.effectiveParentRules,
+        state.activeProfile.id,
+    ) {
         GuideWindowSliceCache(maxEntries = 180)
     }
     // Keyed like the loading effect below, so a cancelled load cannot clear the ids of its replacement.
@@ -783,6 +790,7 @@ internal fun VirtualizedTimelineEpgView(
                 onRecordProgram = onRecordProgram,
                 spotlightState = spotlightState,
                 channels = channels,
+                rowIndexById = rowIndexById,
                 activePreview = activePreview,
                 previewAllowed = previewAllowed,
                 guidePreviewChannelId = state.guidePreviewChannelId,
@@ -825,6 +833,7 @@ internal fun VirtualizedTimelineEpgView(
             CompactGuideFocusedSummaryBar(
                 spotlightState = spotlightState,
                 channels = channels,
+                rowIndexById = rowIndexById,
                 lazySliceSlot = lazySliceSlot,
                 epgByChannelId = state.epgByChannelId,
                 nowSecState = nowSecState,
@@ -1650,6 +1659,7 @@ internal fun VirtualizedTimelineEpgView(
 private fun CompactGuideFocusedSummaryBar(
     spotlightState: GuideSpotlightFocusState,
     channels: List<ChannelEntity>,
+    rowIndexById: Map<String, Int>,
     lazySliceSlot: (String) -> MutableState<LoadedGuideSlice?>,
     epgByChannelId: Map<String, List<EpgProgramEntity>>,
     nowSecState: State<Long>,
@@ -1664,7 +1674,9 @@ private fun CompactGuideFocusedSummaryBar(
     val gapStart = if (spotlightState.hoverChannelId != null) spotlightState.hoverGapStartSec else spotlightState.focusedGapStartSec
     val gapEnd = if (spotlightState.hoverChannelId != null) spotlightState.hoverGapEndSec else spotlightState.focusedGapEndSec
     val gapState = if (spotlightState.hoverChannelId != null) spotlightState.hoverGapState else spotlightState.focusedGapState
-    val ch = remember(activeId, channels) { activeId?.let { id -> channels.firstOrNull { it.channelId == id } } } ?: return
+    val ch = remember(activeId, channels, rowIndexById) {
+        activeId?.let { id -> rowIndexById[id]?.let(channels::getOrNull) }
+    } ?: return
     val lazyProgs = lazySliceSlot(ch.channelId).value?.programs
     val prog by remember(ch.channelId, progStart, gapStart, lazyProgs, epgByChannelId[ch.channelId]) {
         derivedStateOf {
@@ -2176,26 +2188,29 @@ private fun TimelineChannelRowVirtualized(
                                     text = verifiedBadge.orEmpty(),
                                     color = DialbirdLiveGreen,
                                     style = TabularTextStyle,
-                                    fontSize = 10.sp,
+                                    fontSize = if (isTv) 12.sp else 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             GuideChannelLine2Badge.QUALITY ->
                                 Text(
                                     text = qualityBadgeLabel.orEmpty(),
                                     color = DialbirdAccentText,
                                     style = TabularTextStyle,
-                                    fontSize = 10.sp,
+                                    fontSize = if (isTv) 12.sp else 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             GuideChannelLine2Badge.CATCHUP ->
                                 Text(
                                     text = stringResource(Res.string.guide_catchup_badge),
                                     color = DialbirdLiveGreen,
-                                    fontSize = 10.sp,
+                                    fontSize = if (isTv) 12.sp else 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             GuideChannelLine2Badge.NONE -> Unit
                         }
@@ -2308,7 +2323,7 @@ private fun TimelineChannelRowVirtualized(
                             }
                         }
                         TimelineProgramCell(
-                            showTimeLeft = designedGrid && !compactGuide,
+                            showTimeLeft = designedGrid && !compactGuide && rowHeight >= 52.dp,
                             inspectorFocus = inspectorFocus,
                             title = if (isContinuedFromEarlier) {
                                 (if (isRtl) "▸ " else "◂ ") + cell.title

@@ -422,29 +422,59 @@ class JellyfinController(
         if (!st.enabledModules.jellyfin || st.isMutationRestricted) return false
         val id = item.id.trim()
         if (id.isEmpty()) return false
+        val entryProfileId = st.activeProfile.id
+        val entrySessionGen = ctx.jellyfinSessionGen.get()
+        fun isCurrent(): Boolean {
+            val cur = ui.value
+            return ctx.jellyfinSessionGen.get() == entrySessionGen &&
+                cur.activeProfile.id == entryProfileId &&
+                cur.enabledModules.jellyfin &&
+                !cur.isMutationRestricted
+        }
+        val isContainer = item.type.equals("Series", ignoreCase = true) || item.type.equals("Season", ignoreCase = true)
+        val loadedChildIds = if (isContainer) {
+            val jf = st.jellyfin
+            buildSet {
+                (jf.resumeItems + jf.nextUpItems + jf.latestItems + jf.browseItems + jf.detailSeasons + jf.detailEpisodes)
+                    .forEach { candidate ->
+                        if (candidate.id.isNotBlank() && (candidate.seriesId == id || candidate.seasonId == id)) {
+                            add(candidate.id)
+                        }
+                    }
+            }
+        } else {
+            emptySet()
+        }
         val cfg = kotlinx.coroutines.withContext(ioDispatcher) {
             runCatching { secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
         }
-        if (!cfg.isConfigured) return false
+        if (!isCurrent() || !cfg.isConfigured) return false
         val client = ctx.getOrCreateJellyfinClient()
         val ok = try {
             kotlinx.coroutines.withContext(ioDispatcher) {
+                if (!isCurrent()) return@withContext false
                 if (watched) {
                     client.markPlayedAsync(cfg, id)
                 } else {
                     client.markUnplayedAsync(cfg, id)
                 }
-                dbProvider?.invoke()?.playbackProgressDao()?.deleteByKey("jellyfin:$id", ui.value.activeProfile.id)
+                if (!isCurrent()) return@withContext false
+                val dao = dbProvider?.invoke()?.playbackProgressDao()
+                if (dao != null) {
+                    dao.deleteByKey("jellyfin:$id", entryProfileId)
+                    for (childId in loadedChildIds) {
+                        dao.deleteByKey("jellyfin:$childId", entryProfileId)
+                    }
+                }
+                true
             }
-            true
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
         } catch (_: Exception) {
             false
         }
-        if (!ok) return false
+        if (!ok || !isCurrent()) return false
 
-        val isContainer = item.type.equals("Series", ignoreCase = true) || item.type.equals("Season", ignoreCase = true)
         fun updateItem(it: JellyfinItem): JellyfinItem {
             val isDirect = it.id == id
             val isChild = isContainer && (it.seriesId == id || it.seasonId == id)
@@ -457,13 +487,32 @@ class JellyfinController(
                 } else null,
             )
         }
+        var applied = false
         kotlinx.coroutines.withContext(mainImmediate) {
+            if (!isCurrent()) return@withContext
+            applied = true
             ui.update { cur ->
+                if (ctx.jellyfinSessionGen.get() != entrySessionGen ||
+                    cur.activeProfile.id != entryProfileId ||
+                    !cur.enabledModules.jellyfin ||
+                    cur.isMutationRestricted
+                ) {
+                    applied = false
+                    return@update cur
+                }
                 val jf = cur.jellyfin
+                val isTargetOrChild: (JellyfinItem) -> Boolean = {
+                    it.id == id || (isContainer && (it.seriesId == id || it.seasonId == id))
+                }
+                val nextResume = if (watched) {
+                    jf.resumeItems.filterNot(isTargetOrChild)
+                } else {
+                    jf.resumeItems.map(::updateItem).filterNot { it.playbackPositionTicks <= 0L && isTargetOrChild(it) }
+                }
                 cur.copy(
                     jellyfin = jf.copy(
-                        resumeItems = if (watched) jf.resumeItems.filterNot { it.id == id || (isContainer && (it.seriesId == id || it.seasonId == id)) } else jf.resumeItems.map(::updateItem),
-                        nextUpItems = if (watched) jf.nextUpItems.filterNot { it.id == id || (isContainer && (it.seriesId == id || it.seasonId == id)) } else jf.nextUpItems.map(::updateItem),
+                        resumeItems = nextResume,
+                        nextUpItems = if (watched) jf.nextUpItems.filterNot(isTargetOrChild) else jf.nextUpItems.map(::updateItem),
                         latestItems = jf.latestItems.map(::updateItem),
                         browseItems = jf.browseItems.map(::updateItem),
                         selectedDetailItem = jf.selectedDetailItem?.let(::updateItem),
@@ -473,7 +522,7 @@ class JellyfinController(
                 )
             }
         }
-        return true
+        return applied
     }
 
     /**

@@ -57,6 +57,8 @@ data class SourceGuideHealthEntry(
     val mergedChannels: Int = -1,
     /** A9: Suggested EPG offset (minutes, non-zero only when >=50 shared ids & >=80% agreement & >=2 agreeing peers). */
     val suggestedEpgOffsetMinutes: Int = 0,
+    /** A9: Suggested EPG offset (minutes) dismissed by the user; suppressed until the suggestion changes. */
+    val dismissedSuggestedEpgOffsetMinutes: Int = 0,
 )
 
 data class GuideHealthSummary(
@@ -459,8 +461,41 @@ class GuideHealthStore(
         synchronized(lock) {
             ensureLoadedLocked()
             val prev = entries[sourceId] ?: SourceGuideHealthEntry(sourceId = sourceId)
-            if (prev.suggestedEpgOffsetMinutes == suggestedMinutes) return
-            entries[sourceId] = prev.copy(suggestedEpgOffsetMinutes = suggestedMinutes)
+            if (suggestedMinutes != 0 && prev.dismissedSuggestedEpgOffsetMinutes == suggestedMinutes) {
+                if (prev.suggestedEpgOffsetMinutes == 0) return
+                entries[sourceId] = prev.copy(suggestedEpgOffsetMinutes = 0)
+                trimLocked()
+                persistLocked()
+                return
+            }
+            val nextDismissed = if (suggestedMinutes == 0 || prev.dismissedSuggestedEpgOffsetMinutes != suggestedMinutes) {
+                0
+            } else {
+                prev.dismissedSuggestedEpgOffsetMinutes
+            }
+            if (prev.suggestedEpgOffsetMinutes == suggestedMinutes &&
+                prev.dismissedSuggestedEpgOffsetMinutes == nextDismissed
+            ) return
+            entries[sourceId] = prev.copy(
+                suggestedEpgOffsetMinutes = suggestedMinutes,
+                dismissedSuggestedEpgOffsetMinutes = nextDismissed,
+            )
+            trimLocked()
+            persistLocked()
+        }
+    }
+
+    /** A9: Dismiss the active suggested EPG offset so unchanged refreshes keep it hidden. */
+    fun dismissSuggestedOffset(sourceId: String) {
+        if (sourceId.isBlank()) return
+        synchronized(lock) {
+            ensureLoadedLocked()
+            val prev = entries[sourceId] ?: return
+            if (prev.suggestedEpgOffsetMinutes == 0) return
+            entries[sourceId] = prev.copy(
+                dismissedSuggestedEpgOffsetMinutes = prev.suggestedEpgOffsetMinutes,
+                suggestedEpgOffsetMinutes = 0,
+            )
             trimLocked()
             persistLocked()
         }

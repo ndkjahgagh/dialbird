@@ -720,6 +720,11 @@ class UserSyncController(
         runCatching { repository.recordGroupPrefsUpdated(groupKeys) }
     }
 
+    fun recordGroupPrefsDeleted(groupKeys: Collection<String>) {
+        if (groupKeys.isEmpty()) return
+        runCatching { repository.recordGroupPrefsDeleted(groupKeys) }
+    }
+
     fun recordChannelPrefsUpdated(channelIds: Collection<String>) {
         if (channelIds.isEmpty()) return
         runCatching { repository.recordChannelPrefsUpdated(channelIds) }

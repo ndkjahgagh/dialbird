@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.draw.clip
 import com.dialbird.app.ui.theme.DialbirdRose
@@ -48,6 +47,7 @@ import com.dialbird.app.data.db.VodMetadataCacheEntity
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.DialbirdConfirmDialog
 import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdGold
@@ -385,40 +385,24 @@ internal fun JellyfinDetailDialog(
     }
 
     confirmMarkWatched?.let { (target, watched) ->
-        AlertDialog(
-            onDismissRequest = { if (!markWatchedBusy) confirmMarkWatched = null },
-            title = {
-                Text(
-                    stringResource(
-                        if (watched) Res.string.vod_mark_all_watched_title else Res.string.vod_mark_all_unwatched_title,
-                    ),
-                )
+        DialbirdConfirmDialog(
+            title = stringResource(
+                if (watched) Res.string.vod_mark_all_watched_title else Res.string.vod_mark_all_unwatched_title,
+            ),
+            body = stringResource(Res.string.vod_mark_all_confirm_body, target.name),
+            confirmLabel = stringResource(if (watched) Res.string.vod_mark_watched else Res.string.vod_mark_unwatched),
+            cancelLabel = stringResource(Res.string.common_cancel),
+            onConfirm = {
+                if (markWatchedBusy) return@DialbirdConfirmDialog
+                confirmMarkWatched = null
+                markWatchedBusy = true
+                actionScope.launch {
+                    val ok = onToggleWatched?.invoke(target, watched) == true
+                    markWatchedBusy = false
+                    markWatchedFailed = !ok
+                }
             },
-            text = { Text(stringResource(Res.string.vod_mark_all_confirm_body, target.name)) },
-            confirmButton = {
-                DialbirdActionPill(
-                    label = stringResource(if (watched) Res.string.vod_mark_watched else Res.string.vod_mark_unwatched),
-                    selected = true,
-                    accentTint = DialbirdLiveGreen,
-                    enabled = !markWatchedBusy,
-                    onClick = {
-                        confirmMarkWatched = null
-                        markWatchedBusy = true
-                        actionScope.launch {
-                            val ok = onToggleWatched?.invoke(target, watched) == true
-                            markWatchedBusy = false
-                            markWatchedFailed = !ok
-                        }
-                    },
-                )
-            },
-            dismissButton = {
-                DialbirdActionPill(
-                    label = stringResource(Res.string.common_cancel),
-                    enabled = !markWatchedBusy,
-                    onClick = { confirmMarkWatched = null },
-                )
-            },
+            onDismiss = { if (!markWatchedBusy) confirmMarkWatched = null },
         )
     }
 }

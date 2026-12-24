@@ -5,6 +5,7 @@ import com.dialbird.app.PlexUiState
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlexOfflineProgressOutboxEntity
@@ -12,15 +13,19 @@ import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.net.ParsedHttpUrl
+import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.plex.PLEX_CONTINUE_WATCHING_HUB_ID
 import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.plex.PlexHub
 import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.runIsolatedStoreTest
+import com.dialbird.app.store.HostLifecycleCoordinator
 import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.PlexPlatform
 import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.db.ChannelEntity
@@ -123,6 +128,7 @@ class Group2bPlexTests {
         plexUi: PlexUiState = PlexUiState(),
         handler: (Request) -> Response,
         nowMs: Long = 1_700_000_050_000L,
+        onSmartDownloadSyncRequested: ((PlexConfig, String, PlexRouteTier) -> Unit)? = null,
         block: suspend (PlexController, FakeUi, InMemorySecretStore, DialbirdDatabase) -> Unit,
     ) = runBlocking {
         val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "g2b-plex-main") }
@@ -161,6 +167,7 @@ class Group2bPlexTests {
                 mainImmediate = main,
                 clock = { nowMs },
                 pinPollIntervalMs = 10L,
+                onSmartDownloadSyncRequested = onSmartDownloadSyncRequested,
             )
             withContext(main) { block(controller, ui, secrets, db) }
         } finally {
@@ -264,7 +271,7 @@ class Group2bPlexTests {
             db.playbackProgressDao().upsert(
                 PlaybackProgressEntity(
                     profileId = UserProfileEntity.DEFAULT_ID,
-                    itemKey = "vod_download:dl-1",
+                    itemKey = PlaybackProgressEntity.buildKey("offline_vod", "dl-1"),
                     itemType = "offline_vod",
                     itemId = "dl-1",
                     title = "Watched Movie",
@@ -278,9 +285,255 @@ class Group2bPlexTests {
             assertTrue(unscrobbleCalled)
             assertTrue(db.plexOfflineProgressOutboxDao().getPending().isEmpty())
             assertNull(db.playbackProgressDao().getByKey("plex:m1", UserProfileEntity.DEFAULT_ID))
-            assertNull(db.playbackProgressDao().getByKey("vod_download:dl-1", UserProfileEntity.DEFAULT_ID))
+            assertNull(db.playbackProgressDao().getByKey(PlaybackProgressEntity.buildKey("offline_vod", "dl-1"), UserProfileEntity.DEFAULT_ID))
             assertEquals(0, ui.value.plex.detailItem?.viewCount)
             assertFalse(ui.value.plex.detailItem?.isWatched == true)
+        }
+    }
+
+    @Test
+    fun pu2_setItemWatchedCancelsBeforeScrobbleWhenProfileChangesDuringFlush() {
+        val baseUrl = "http://192.168.0.50:32400"
+        val nowMs = 1_700_000_050_000L
+        val movie = PlexMediaItem(
+            ratingKey = "m2",
+            key = "/library/metadata/m2",
+            type = "movie",
+            title = "Switch Movie",
+            durationMs = 600_000L,
+            viewCount = 0,
+            librarySectionTitle = "Movies",
+        )
+        val cfg = PlexConfig(
+            enabled = true,
+            accountToken = "tok-owner",
+            serverAccessToken = "tok-owner",
+            serverName = "Den",
+            serverMachineId = "srv-1",
+            ownerUserUuid = "u-owner",
+            activeHomeUserUuid = "u-owner",
+            homeUserTokens = mapOf("u-owner" to "tok-owner"),
+            verifiedSingleUnprotectedOwnerUuid = "u-owner",
+            lanBaseUrls = listOf(baseUrl),
+            clientIdentifier = "client-1",
+        )
+        var scrobbleCalled = false
+        var uiRef: FakeUi? = null
+        withController(
+            config = cfg,
+            plexUi = PlexUiState(detailItem = movie),
+            nowMs = nowMs,
+            handler = { req ->
+                val url = req.url.toString()
+                when {
+                    "/identity" in url -> jsonResponse(req, """{"MediaContainer":{"machineIdentifier":"srv-1","version":"1.41.0"}}""")
+                    "/library/metadata/m2" in url -> jsonResponse(
+                        req,
+                        """{"MediaContainer":{"size":1,"Metadata":[{"ratingKey":"m2","key":"/library/metadata/m2","type":"movie","title":"Switch Movie","duration":600000,"viewCount":0,"viewOffset":0}]}}""",
+                    )
+                    "/:/timeline" in url -> {
+                        uiRef?.update { it.copy(activeProfile = UserProfileEntity(id = "kid", name = "Kid")) }
+                        jsonResponse(req, "{}", code = 500)
+                    }
+                    "/:/scrobble" in url -> {
+                        scrobbleCalled = true
+                        jsonResponse(req, "{}")
+                    }
+                    else -> jsonResponse(req, """{"MediaContainer":{"size":0}}""")
+                }
+            },
+        ) { controller, ui, _, db ->
+            uiRef = ui
+            db.userProfileDao().upsert(UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default"))
+            db.userProfileDao().upsert(UserProfileEntity(id = "kid", name = "Kid"))
+            db.plexOfflineProgressOutboxDao().upsert(
+                PlexOfflineProgressOutboxEntity(
+                    profileId = UserProfileEntity.DEFAULT_ID,
+                    plexUserUuid = "u-owner",
+                    serverMachineId = "srv-1",
+                    ratingKey = "m2",
+                    positionMs = 120_000L,
+                    durationMs = 600_000L,
+                    markedWatched = false,
+                    updatedAtEpochMs = nowMs - 5_000L,
+                ),
+            )
+            db.playbackProgressDao().upsert(
+                PlaybackProgressEntity(
+                    profileId = "kid",
+                    itemKey = "plex:m2",
+                    itemType = "plex",
+                    itemId = "m2",
+                    title = "Switch Movie",
+                    positionMs = 30_000L,
+                    durationMs = 600_000L,
+                    updatedAtEpochMs = nowMs - 1_000L,
+                ),
+            )
+            assertFalse(controller.setItemWatched(movie, watched = true))
+            assertFalse(scrobbleCalled)
+            assertEquals(30_000L, db.playbackProgressDao().getByKey("plex:m2", "kid")?.positionMs)
+        }
+    }
+
+    @Test
+    fun pu3_setItemWatchedOnShowCleansChildOutboxDownloadsAndContinueWatching() {
+        val baseUrl = "http://192.168.0.50:32400"
+        val nowMs = 1_700_000_050_000L
+        val show = PlexMediaItem(
+            ratingKey = "show-1",
+            key = "/library/metadata/show-1",
+            type = "show",
+            title = "Example Show",
+            leafCount = 2,
+            viewedLeafCount = 0,
+            librarySectionTitle = "TV Shows",
+        )
+        val ep1 = PlexMediaItem(
+            ratingKey = "ep-1",
+            key = "/library/metadata/ep-1",
+            type = "episode",
+            title = "Pilot",
+            parentRatingKey = "season-1",
+            grandparentRatingKey = "show-1",
+            parentIndex = 1,
+            index = 1,
+            durationMs = 1_800_000L,
+            viewOffsetMs = 300_000L,
+            librarySectionTitle = "TV Shows",
+        )
+        val cfg = PlexConfig(
+            enabled = true,
+            accountToken = "tok-owner",
+            serverAccessToken = "tok-owner",
+            serverName = "Den",
+            serverMachineId = "srv-1",
+            ownerUserUuid = "u-owner",
+            activeHomeUserUuid = "u-owner",
+            homeUserTokens = mapOf("u-owner" to "tok-owner"),
+            verifiedSingleUnprotectedOwnerUuid = "u-owner",
+            lanBaseUrls = listOf(baseUrl),
+            clientIdentifier = "client-1",
+        )
+        var smartSyncTriggered = false
+        val plexUi = PlexUiState(
+            detailItem = show,
+            detailChildren = listOf(ep1),
+            hubs = listOf(PlexHub(PLEX_CONTINUE_WATCHING_HUB_ID, "Continue", items = listOf(ep1))),
+        )
+        withController(
+            config = cfg,
+            plexUi = plexUi,
+            nowMs = nowMs,
+            onSmartDownloadSyncRequested = { _, _, _ -> smartSyncTriggered = true },
+            handler = { req ->
+                val url = req.url.toString()
+                when {
+                    "/identity" in url -> jsonResponse(req, """{"MediaContainer":{"machineIdentifier":"srv-1","version":"1.41.0"}}""")
+                    "/:/scrobble" in url -> jsonResponse(req, "{}")
+                    else -> jsonResponse(req, """{"MediaContainer":{"size":0}}""")
+                }
+            },
+        ) { controller, ui, _, db ->
+            db.userProfileDao().upsert(UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default"))
+            db.plexOfflineProgressOutboxDao().upsert(
+                PlexOfflineProgressOutboxEntity(
+                    profileId = UserProfileEntity.DEFAULT_ID,
+                    plexUserUuid = "u-owner",
+                    serverMachineId = "srv-1",
+                    ratingKey = "ep-1",
+                    positionMs = 300_000L,
+                    durationMs = 1_800_000L,
+                    markedWatched = false,
+                    updatedAtEpochMs = nowMs - 5_000L,
+                ),
+            )
+            db.playbackProgressDao().upsert(
+                PlaybackProgressEntity(
+                    profileId = UserProfileEntity.DEFAULT_ID,
+                    itemKey = "plex:ep-1",
+                    itemType = "plex",
+                    itemId = "ep-1",
+                    title = "Pilot",
+                    positionMs = 300_000L,
+                    durationMs = 1_800_000L,
+                    updatedAtEpochMs = nowMs - 5_000L,
+                ),
+            )
+            db.vodDownloadDao().upsert(
+                VodDownloadEntity(
+                    downloadId = "dl-ep-1",
+                    profileId = UserProfileEntity.DEFAULT_ID,
+                    sourceId = "plex",
+                    itemKind = "plex_episode",
+                    itemId = "ep-1",
+                    seriesId = "show-1",
+                    seasonNumber = 1,
+                    episodeNumber = 1,
+                    plexServerMachineId = "srv-1",
+                    plexUserUuid = "u-owner",
+                    title = "Pilot",
+                    subtitle = "TV Shows",
+                    streamRef = "plex://ep-1",
+                    localPath = "/tmp/dl-ep-1.mkv",
+                    status = VodDownloadEntity.STATUS_COMPLETED,
+                    updatedAtEpochMs = nowMs - 5_000L,
+                ),
+            )
+            val offlineKey = PlaybackProgressEntity.buildKey("offline_vod", "dl-ep-1")
+            db.playbackProgressDao().upsert(
+                PlaybackProgressEntity(
+                    profileId = UserProfileEntity.DEFAULT_ID,
+                    itemKey = offlineKey,
+                    itemType = "offline_vod",
+                    itemId = "dl-ep-1",
+                    title = "Pilot",
+                    positionMs = 150_000L,
+                    durationMs = 1_800_000L,
+                    updatedAtEpochMs = nowMs - 5_000L,
+                ),
+            )
+
+            assertTrue(controller.setItemWatched(show, watched = true))
+            assertTrue(ui.value.plex.hubs.first().items.isEmpty())
+            assertTrue(db.plexOfflineProgressOutboxDao().getPending().isEmpty())
+            assertNull(db.playbackProgressDao().getByKey("plex:ep-1", UserProfileEntity.DEFAULT_ID))
+            assertNull(db.playbackProgressDao().getByKey(offlineKey, UserProfileEntity.DEFAULT_ID))
+            assertTrue(smartSyncTriggered)
+        }
+    }
+
+    @Test
+    fun rd8_suspendSlot0PreservesPendingOpenOnExistingStoppedSlot() = runIsolatedStoreTest { store, _, engine, _, _, _ ->
+        store.uiStateHolder.update { cur ->
+            cur.copy(
+                singlePlayer = ActivePlaybackState(
+                    isSinglePlayerOpen = true,
+                    isLiveStream = true,
+                    isPaused = false,
+                ),
+            )
+        }
+        engine.seedSlotState(
+            PlayerSlotState(
+                slotId = 0,
+                channelId = "prev-ch",
+                isLive = true,
+                status = SlotPlaybackStatus.ENDED,
+                playWhenReady = false,
+                isPlaying = false,
+                hasMediaItem = true,
+            ),
+        )
+        val pendingOpen = store.jobs.launchKeyed(store.parentScope, HostLifecycleCoordinator.JOB_OPEN_SLOT0) {
+            kotlinx.coroutines.awaitCancellation()
+        }
+        try {
+            assertTrue(store.jobs.isActive(HostLifecycleCoordinator.JOB_OPEN_SLOT0))
+            store.onBackgroundStop()
+            assertTrue(store.hostLifecycle.pausedByBackgroundStop)
+        } finally {
+            pendingOpen.cancel()
         }
     }
 

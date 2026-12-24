@@ -378,9 +378,18 @@ object CountryChannelFilter {
         if (leadingFlagEmojiEndIndex(trimmed) > 0) return true
         val delimIdx = trimmed.indexOfAny(charArrayOf('|', ':'))
         if (delimIdx in 2..6) {
+            val delim = trimmed[delimIdx]
             val head = trimmed.substring(0, delimIdx).trim()
             if (head.isNotEmpty() && head.all { it.isLetterOrDigit() || it == '-' || it == '.' }) {
-                if (head.uppercase() !in GENERIC_NON_COUNTRY_TAGS) return true
+                val headUpper = head.uppercase()
+                if (headUpper !in GENERIC_NON_COUNTRY_TAGS) {
+                    val isTag = if (delim == '|') {
+                        head.any(Char::isLetter)
+                    } else {
+                        resolveDelimitedIsoCode(head, headUpper) != null
+                    }
+                    if (isTag) return true
+                }
             }
         }
         return stripLeadingCountryPrefix(trimmed) != trimmed

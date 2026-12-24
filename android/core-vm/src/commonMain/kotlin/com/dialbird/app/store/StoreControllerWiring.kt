@@ -239,6 +239,7 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
                 catalogProjection.manualFeedGroups = emptyMap()
                 singlePlayback.previousPlayedChannelId = null
                 castBridge.cancelPendingCastLoad()
+                plexController.cancelPendingPlaybackPlan()
                 val outgoingCastTarget = castBridge.activeCastTarget
                 if (activeTarget != null ||
                     singlePlayback.activeOfflineDownload != null ||
@@ -279,6 +280,7 @@ internal fun DialbirdStore.createProfileController(): ProfileController = Profil
             epgGuide.epgIndexGen.incrementAndGet()
             jobs.cancel(ParentalSessionCoordinator.JOB_EPG_RELOAD)
             jobs.cancel(ParentalSessionCoordinator.JOB_SEARCH)
+            plexController.cancelPendingPlaybackPlan()
             cancelPendingPlexDownloadResolveJobsInternal()
             catalogProjection.reloadProfileScopedState(next.id)
             if (uiStateHolder.value.activeProfile != next) return
@@ -856,6 +858,9 @@ internal fun DialbirdStore.createSync(): SourceSyncController = SourceSyncContro
         }
         override fun onGuideHealthUpdated() = this@createSync.refreshGuideHealth()
         override fun recordSyncEvent(completed: Boolean) = storePlatform.recordSyncFeedbackEvent(completed)
+        override fun onSourceSecretsChanged(sourceId: String?) {
+            dvr.invalidateDispatcharrCredentialCache(sourceId)
+        }
     },
     playback = playbackHost,
     platform = resolvedSourceSyncPlatform,

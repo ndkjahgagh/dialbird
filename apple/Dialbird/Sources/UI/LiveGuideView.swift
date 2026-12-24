@@ -368,6 +368,7 @@ struct LiveGuideView: View {
     @State private var showSavedSearchesSheet = false
     @State private var showProviderHealthSheet = false
     @State private var showGroupsSheet = false
+    @State private var showHiddenChannelsSheet = false
     @State private var programSearchSnapshot: AppleGuideProgramSearchSnapshot?
     @State private var inspectedSearchKey: AppleGuideProgramSearchKey?
     @State private var showChannelOptions = false
@@ -425,27 +426,40 @@ struct LiveGuideView: View {
             listKey: searchScopeKey
         )
         let displayed = cachedChannels
-        let eligiblePrograms: [EpgSearchResult] = {
+        let activeSearchSnap: AppleGuideProgramSearchSnapshot? = {
             guard let snap = programSearchSnapshot,
                   snap.key.query == searchTaskKey.query,
                   snap.key.queryRevision == searchTaskKey.queryRevision,
                   snap.key.profileId == st.activeProfile.id,
                   snap.key.rules == st.effectiveParentRules,
                   snap.key.epgRevision == st.epgRevision else {
-                return []
+                return nil
             }
-            return Self.eligibleProgramResults(snap.hits, state: st)
+            return snap
+        }()
+        // SWF-04: Share one lookup table across program + live-now results and reuse cachedChannelIndex first.
+        let searchVisibleById: [String: ChannelEntity] = {
+            guard let snap = activeSearchSnap, (!snap.hits.isEmpty || !snap.liveNowHits.isEmpty) else {
+                return [:]
+            }
+            var wanted = Set<String>()
+            for hit in snap.hits { wanted.insert(hit.channel.channelId) }
+            for hit in snap.liveNowHits { wanted.insert(hit.channel.channelId) }
+            return Self.resolveVisibleChannelsById(
+                wantedIds: wanted,
+                state: st,
+                cachedChannels: cachedChannels,
+                cachedChannelIndex: cachedChannelIndex,
+                cacheCoversAllVisible: searchTaskKey.query.isEmpty && lastFilterKey == filterKey
+            )
+        }()
+        let eligiblePrograms: [EpgSearchResult] = {
+            guard let snap = activeSearchSnap else { return [] }
+            return Self.eligibleProgramResults(snap.hits, state: st, visibleById: searchVisibleById)
         }()
         let eligibleLiveNow: [LiveNowSearchHit] = {
-            guard let snap = programSearchSnapshot,
-                  snap.key.query == searchTaskKey.query,
-                  snap.key.queryRevision == searchTaskKey.queryRevision,
-                  snap.key.profileId == st.activeProfile.id,
-                  snap.key.rules == st.effectiveParentRules,
-                  snap.key.epgRevision == st.epgRevision else {
-                return []
-            }
-            return Self.eligibleLiveNowResults(snap.liveNowHits, state: st)
+            guard let snap = activeSearchSnap else { return [] }
+            return Self.eligibleLiveNowResults(snap.liveNowHits, state: st, visibleById: searchVisibleById)
         }()
         let currentInspection = currentInspectedChannel(
             state: st,
@@ -653,6 +667,7 @@ struct LiveGuideView: View {
             if restricted {
                 showChannelOptions = false
                 showSavedSearchesSheet = false
+                showHiddenChannelsSheet = false
                 activeSavedSearch = nil
             }
         }
@@ -673,6 +688,7 @@ struct LiveGuideView: View {
             showSavedSearchesSheet = false
             showProviderHealthSheet = false
             showChannelOptions = false
+            showHiddenChannelsSheet = false
         }
         .onDisappear {
             focusRestoreTask?.cancel()
@@ -710,6 +726,9 @@ struct LiveGuideView: View {
         }
         .sheet(isPresented: $showGroupsSheet) {
             AppleGroupsSheet()
+        }
+        .sheet(isPresented: $showHiddenChannelsSheet) {
+            AppleHiddenChannelsSheet()
         }
         .task(id: filterKey) {
             let snapshotBox = UncheckedSendable(value: st)
@@ -758,87 +777,35 @@ struct LiveGuideView: View {
 
     @ViewBuilder
     private func guideToolbar(_ st: MainUiState, query: String, displayedCount: Int) -> some View {
+        let hiddenChannelCount = st.channelPrefs.values.reduce(0) { $0 + ($1.hidden ? 1 : 0) }
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                Text(sectionHeading(st.activeSection))
-                    .font(DialbirdTheme.font(22, weight: .bold))
-                    .foregroundStyle(theme.textPrimary)
-
-                Spacer()
-
-                Text("\(displayedCount)")
-                    .font(DialbirdTheme.font(13, weight: .semibold))
-                    .foregroundStyle(theme.accentText)
-
-                if isInspectorSplit && st.activeSection == .tvGuide {
-                    Button {
-                        cancelReplayReturn()
-                        model.store.setTvGuideGridMode(gridMode: !st.tvGuideGridMode)
-                    } label: {
-                        DialbirdPill(
-                            title: st.tvGuideGridMode
-                                ? model.loc("guide_time_grid_mode", fallback: "Time Grid")
-                                : model.loc("guide_list_mode", fallback: "List"),
-                            isSelected: st.tvGuideGridMode,
-                            icon: st.tvGuideGridMode ? "rectangle.grid.1x2" : "list.bullet"
-                        )
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    Text(sectionHeading(st.activeSection))
+                        .font(DialbirdTheme.font(22, weight: .bold))
+                        .foregroundStyle(theme.textPrimary)
+                    Spacer()
+                    Text("\(displayedCount)")
+                        .font(DialbirdTheme.font(13, weight: .semibold))
+                        .foregroundStyle(theme.accentText)
+                    guideToolbarButtons(st, hiddenChannelCount: hiddenChannelCount)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        Text(sectionHeading(st.activeSection))
+                            .font(DialbirdTheme.font(22, weight: .bold))
+                            .foregroundStyle(theme.textPrimary)
+                        Spacer()
+                        Text("\(displayedCount)")
+                            .font(DialbirdTheme.font(13, weight: .semibold))
+                            .foregroundStyle(theme.accentText)
                     }
-                    .buttonStyle(.dialbirdPillFocus)
-                }
-
-                if !st.isMutationRestricted && !st.allEnabledChannels.isEmpty {
-                    Button {
-                        showGroupsSheet = true
-                    } label: {
-                        let grpTitle = st.hiddenGroups.isEmpty
-                            ? model.loc("browse_groups")
-                            : model.loc("browse_groups_hidden_count", Int64(st.hiddenGroups.count))
-                        DialbirdPill(title: grpTitle, isSelected: showGroupsSheet, icon: "line.3.horizontal.decrease.circle")
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            guideToolbarButtons(st, hiddenChannelCount: hiddenChannelCount)
+                        }
                     }
-                    .buttonStyle(.dialbirdPillFocus)
                 }
-
-                if !st.effectiveParentRules.restricted && st.sources.contains(where: { $0.enabled }) {
-                    let healthSummary = providerHealthIndicator(st)
-                    Button {
-                        showProviderHealthSheet = true
-                    } label: {
-                        DialbirdPill(
-                            title: healthSummary.label,
-                            isSelected: healthSummary.hasIssue,
-                            icon: healthSummary.icon
-                        )
-                    }
-                    .buttonStyle(.dialbirdPillFocus)
-                }
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        translucentOverlay.toggle()
-                    }
-                } label: {
-                    DialbirdPill(
-                        title: model.loc("guide_overlay_mode"),
-                        isSelected: translucentOverlay,
-                        icon: "rectangle.on.rectangle.angled"
-                    )
-                }
-                .buttonStyle(.dialbirdPillFocus)
-
-                Button {
-                    keypadDigits = ""
-                    showKeypadSheet = true
-                } label: {
-                    DialbirdPill(title: model.loc("guide_keypad_jump"), icon: "number")
-                }
-                .buttonStyle(.dialbirdPillFocus)
-
-                Button {
-                    model.store.syncEpgOnlyNow()
-                } label: {
-                    DialbirdPill(title: model.loc("common_refresh"), icon: "arrow.clockwise")
-                }
-                .buttonStyle(.dialbirdPillFocus)
             }
 
             HStack(spacing: 10) {
@@ -1603,7 +1570,7 @@ struct LiveGuideView: View {
                 }
 
                 if channels.isEmpty && programMatches.isEmpty && liveNowMatches.isEmpty {
-                    if !hasComputedChannels && !st.visibleChannels.isEmpty {
+                    if !hasComputedChannels && st.visibleChannelCount > 0 {
                         ProgressView()
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 32)
@@ -2355,7 +2322,7 @@ struct LiveGuideView: View {
         return AppleGuideChannelListKey(
             profileId: st.activeProfile.id,
             catalogRevision: st.catalogRevision,
-            channelsCount: st.visibleChannels.count,
+            channelsCount: Int(st.visibleChannelCount),
             favoriteIds: st.favoriteChannelIds,
             section: st.activeSection.name,
             favoritesOnly: st.tvGuideFavoritesOnly,
@@ -2435,17 +2402,54 @@ struct LiveGuideView: View {
         return result
     }
 
+    static func resolveVisibleChannelsById(
+        wantedIds: Set<String>,
+        state st: MainUiState,
+        cachedChannels: [ChannelEntity],
+        cachedChannelIndex: [String: Int],
+        cacheCoversAllVisible: Bool
+    ) -> [String: ChannelEntity] {
+        guard !wantedIds.isEmpty else { return [:] }
+        var visibleById: [String: ChannelEntity] = [:]
+        visibleById.reserveCapacity(wantedIds.count)
+        var missing = Set<String>()
+        for id in wantedIds {
+            if let pos = cachedChannelIndex[id], cachedChannels.indices.contains(pos) {
+                visibleById[id] = cachedChannels[pos]
+            } else if !cacheCoversAllVisible {
+                missing.insert(id)
+            }
+        }
+        guard !missing.isEmpty else { return visibleById }
+        for ch in st.visibleChannels {
+            if missing.contains(ch.channelId), visibleById[ch.channelId] == nil {
+                visibleById[ch.channelId] = ch
+                missing.remove(ch.channelId)
+                if missing.isEmpty { break }
+            }
+        }
+        return visibleById
+    }
+
     static func eligibleLiveNowResults(_ rawResults: [LiveNowSearchHit], state st: MainUiState) -> [LiveNowSearchHit] {
         guard !rawResults.isEmpty else { return [] }
         let wantedIds = Set(rawResults.map { $0.channel.channelId })
-        var visibleById: [String: ChannelEntity] = [:]
-        visibleById.reserveCapacity(wantedIds.count)
-        for ch in st.visibleChannels {
-            if wantedIds.contains(ch.channelId), visibleById[ch.channelId] == nil {
-                visibleById[ch.channelId] = ch
-                if visibleById.count == wantedIds.count { break }
-            }
-        }
+        let visibleById = resolveVisibleChannelsById(
+            wantedIds: wantedIds,
+            state: st,
+            cachedChannels: [],
+            cachedChannelIndex: [:],
+            cacheCoversAllVisible: false
+        )
+        return eligibleLiveNowResults(rawResults, state: st, visibleById: visibleById)
+    }
+
+    static func eligibleLiveNowResults(
+        _ rawResults: [LiveNowSearchHit],
+        state st: MainUiState,
+        visibleById: [String: ChannelEntity]
+    ) -> [LiveNowSearchHit] {
+        guard !rawResults.isEmpty else { return [] }
         let favs: Set<String> = (st.activeSection == .favorites || st.tvGuideFavoritesOnly) ? st.favoriteChannelIds : []
         let prefs: [String: ChannelPrefEntity] = st.selectedBucket != nil ? st.channelPrefs : [:]
         return rawResults.compactMap { hit in
@@ -2484,6 +2488,31 @@ struct LiveGuideView: View {
             selectedBucket: st.selectedBucket,
             channelPrefs: st.selectedBucket != nil ? st.channelPrefs : [:]
         )
+    }
+
+    static func eligibleProgramResults(
+        _ rawResults: [EpgSearchResult],
+        state st: MainUiState,
+        visibleById: [String: ChannelEntity]
+    ) -> [EpgSearchResult] {
+        guard !rawResults.isEmpty else { return [] }
+        let favs: Set<String> = (st.activeSection == .favorites || st.tvGuideFavoritesOnly) ? st.favoriteChannelIds : []
+        let prefs: [String: ChannelPrefEntity] = st.selectedBucket != nil ? st.channelPrefs : [:]
+        return rawResults.compactMap { hit in
+            guard let ch = visibleById[hit.channel.channelId],
+                  ch.sourceId == hit.channel.sourceId,
+                  ch.tvgIdLower == hit.channel.tvgIdLower,
+                  isChannelEligibleForGuideFilters(
+                      ch,
+                      activeSection: st.activeSection,
+                      favoriteChannelIds: favs,
+                      tvGuideFavoritesOnly: st.tvGuideFavoritesOnly,
+                      tvGuideReplaysOnly: st.activeSection == .tvGuide && st.tvGuideReplaysOnly,
+                      selectedBucket: st.selectedBucket,
+                      channelPrefs: prefs
+                  ) else { return nil }
+            return EpgSearchResult(channel: ch, program: hit.program)
+        }
     }
 
     static func eligibleProgramResults(
@@ -2751,6 +2780,92 @@ struct LiveGuideView: View {
             query: inspectedSearchKey == nil ? "" : query,
             index: cachedChannelIndex
         )
+    }
+
+    @ViewBuilder
+    private func guideToolbarButtons(_ st: MainUiState, hiddenChannelCount: Int) -> some View {
+        if isInspectorSplit && st.activeSection == .tvGuide {
+            Button {
+                cancelReplayReturn()
+                model.store.setTvGuideGridMode(gridMode: !st.tvGuideGridMode)
+            } label: {
+                DialbirdPill(
+                    title: st.tvGuideGridMode
+                        ? model.loc("guide_time_grid_mode", fallback: "Time Grid")
+                        : model.loc("guide_list_mode", fallback: "List"),
+                    isSelected: st.tvGuideGridMode,
+                    icon: st.tvGuideGridMode ? "rectangle.grid.1x2" : "list.bullet"
+                )
+            }
+            .buttonStyle(.dialbirdPillFocus)
+        }
+
+        if !st.isMutationRestricted && st.enabledChannelCount > 0 {
+            Button {
+                showGroupsSheet = true
+            } label: {
+                let grpTitle = st.hiddenGroups.isEmpty
+                    ? model.loc("browse_groups")
+                    : model.loc("browse_groups_hidden_count", Int64(st.hiddenGroups.count))
+                DialbirdPill(title: grpTitle, isSelected: showGroupsSheet, icon: "line.3.horizontal.decrease.circle")
+            }
+            .buttonStyle(.dialbirdPillFocus)
+        }
+
+        if !st.isMutationRestricted && hiddenChannelCount > 0 {
+            Button {
+                showHiddenChannelsSheet = true
+            } label: {
+                DialbirdPill(
+                    title: "\(model.loc("common_show")) (\(hiddenChannelCount))",
+                    isSelected: showHiddenChannelsSheet,
+                    icon: "eye.slash"
+                )
+            }
+            .buttonStyle(.dialbirdPillFocus)
+        }
+
+        if !st.effectiveParentRules.restricted && st.sources.contains(where: { $0.enabled }) {
+            let healthSummary = providerHealthIndicator(st)
+            Button {
+                showProviderHealthSheet = true
+            } label: {
+                DialbirdPill(
+                    title: healthSummary.label,
+                    isSelected: healthSummary.hasIssue,
+                    icon: healthSummary.icon
+                )
+            }
+            .buttonStyle(.dialbirdPillFocus)
+        }
+
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                translucentOverlay.toggle()
+            }
+        } label: {
+            DialbirdPill(
+                title: model.loc("guide_overlay_mode"),
+                isSelected: translucentOverlay,
+                icon: "rectangle.on.rectangle.angled"
+            )
+        }
+        .buttonStyle(.dialbirdPillFocus)
+
+        Button {
+            keypadDigits = ""
+            showKeypadSheet = true
+        } label: {
+            DialbirdPill(title: model.loc("guide_keypad_jump"), icon: "number")
+        }
+        .buttonStyle(.dialbirdPillFocus)
+
+        Button {
+            model.store.syncEpgOnlyNow()
+        } label: {
+            DialbirdPill(title: model.loc("common_refresh"), icon: "arrow.clockwise")
+        }
+        .buttonStyle(.dialbirdPillFocus)
     }
 
     private func handleProgramMatchTap(_ displayedHit: EpgSearchResult) {
@@ -3201,31 +3316,31 @@ private struct SavedGuideSearchSheetView: View {
 }
 
 private struct AppleGroupsSheet: View {
+    private struct GroupRow: Identifiable {
+        let name: String
+        let folded: String
+        let count: Int
+        var id: String { name }
+    }
+
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
     @Environment(\.dismiss) private var dismiss
 
     @State private var searchQuery = ""
     @State private var undoSnapshot: [String: GroupPrefEntity]?
+    @State private var cachedRows: [GroupRow] = []
+    @State private var isLoading = true
 
     var body: some View {
         let st = model.uiState
-        let prefs = st.channelPrefs
-        let counts: [String: Int] = {
-            var map: [String: Int] = [:]
-            for ch in st.allEnabledChannels {
-                let raw = prefs[ch.channelId]?.customGroup?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let grp = (raw?.isEmpty == false ? raw! : ch.bucket)
-                if !grp.isEmpty { map[grp, default: 0] += 1 }
-            }
-            return map
-        }()
-        let allNames = counts.keys.sorted()
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filtered = q.isEmpty ? allNames : allNames.filter { $0.localizedCaseInsensitiveContains(q) }
+        let filteredRows = q.isEmpty ? cachedRows : cachedRows.filter { $0.name.localizedCaseInsensitiveContains(q) }
+        let filteredNames = filteredRows.map(\.name)
         let foldedHidden = Set(st.hiddenGroups.map { CatalogSortPolicy.shared.foldGroupKey(raw: $0) })
         let maxPrefs = Int(ConfigBackupCodec.shared.MAX_GROUP_PREFS)
-        let overLimit = st.groupPrefs.count > maxPrefs || (allNames.count > maxPrefs && st.hiddenGroups.count > maxPrefs)
+        let overLimit = st.groupPrefs.count > maxPrefs || (cachedRows.count > maxPrefs && st.hiddenGroups.count > maxPrefs)
+        let cacheKey = "\(st.catalogRevision)|\(st.enabledChannelCount)"
 
         NavigationStack {
             List {
@@ -3235,17 +3350,17 @@ private struct AppleGroupsSheet: View {
                     HStack(spacing: 8) {
                         Button(model.loc("browse_groups_all_on")) {
                             undoSnapshot = st.groupPrefs
-                            model.store.setGroupsHidden(groupKeys: Set(filtered), hidden: false)
+                            model.store.setGroupsHidden(groupKeys: Set(filteredNames), hidden: false)
                         }
                         .buttonStyle(.bordered)
-                        .disabled(filtered.isEmpty || st.isMutationRestricted)
+                        .disabled(filteredNames.isEmpty || st.isMutationRestricted)
 
                         Button(model.loc("browse_groups_all_off")) {
                             undoSnapshot = st.groupPrefs
-                            model.store.setGroupsHidden(groupKeys: Set(filtered), hidden: true)
+                            model.store.setGroupsHidden(groupKeys: Set(filteredNames), hidden: true)
                         }
                         .buttonStyle(.bordered)
-                        .disabled(filtered.isEmpty || st.isMutationRestricted)
+                        .disabled(filteredNames.isEmpty || st.isMutationRestricted)
 
                         Button(model.loc("common_undo")) {
                             if let snap = undoSnapshot {
@@ -3264,23 +3379,27 @@ private struct AppleGroupsSheet: View {
                     }
                 }
                 Section {
-                    ForEach(filtered, id: \.self) { grp in
-                        let isHidden = foldedHidden.contains(CatalogSortPolicy.shared.foldGroupKey(raw: grp))
-                        Toggle(isOn: Binding(
-                            get: { !isHidden },
-                            set: { _ in
-                                undoSnapshot = st.groupPrefs
-                                model.store.toggleGroupHidden(groupKey: grp)
+                    if isLoading && cachedRows.isEmpty {
+                        ProgressView().frame(maxWidth: .infinity)
+                    } else {
+                        ForEach(filteredRows) { row in
+                            let isHidden = foldedHidden.contains(row.folded)
+                            Toggle(isOn: Binding(
+                                get: { !isHidden },
+                                set: { _ in
+                                    undoSnapshot = st.groupPrefs
+                                    model.store.toggleGroupHidden(groupKey: row.name)
+                                }
+                            )) {
+                                HStack {
+                                    Text(row.name)
+                                    Spacer()
+                                    Text("\(row.count)")
+                                        .foregroundStyle(.secondary)
+                                }
                             }
-                        )) {
-                            HStack {
-                                Text(grp)
-                                Spacer()
-                                Text("\(counts[grp] ?? 0)")
-                                    .foregroundStyle(.secondary)
-                            }
+                            .disabled(st.isMutationRestricted)
                         }
-                        .disabled(st.isMutationRestricted)
                     }
                 }
             }
@@ -3289,6 +3408,134 @@ private struct AppleGroupsSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_done")) { dismiss() }
                 }
+            }
+            .task(id: cacheKey) {
+                let snapshotBox = UncheckedSendable(value: st)
+                let worker = Task.detached(priority: .userInitiated) { () -> [GroupRow] in
+                    let prefs = snapshotBox.value.channelPrefs
+                    var map: [String: Int] = [:]
+                    for (idx, ch) in snapshotBox.value.allEnabledChannels.enumerated() {
+                        if (idx & 1023) == 0 && Task.isCancelled { return [] }
+                        let raw = prefs[ch.channelId]?.customGroup?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let grp = (raw?.isEmpty == false ? raw! : ch.bucket)
+                        if !grp.isEmpty { map[grp, default: 0] += 1 }
+                    }
+                    return map.keys.sorted().map { name in
+                        GroupRow(
+                            name: name,
+                            folded: CatalogSortPolicy.shared.foldGroupKey(raw: name),
+                            count: map[name] ?? 0
+                        )
+                    }
+                }
+                let rows = await withTaskCancellationHandler {
+                    await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                guard !Task.isCancelled else { return }
+                cachedRows = rows
+                isLoading = false
+            }
+        }
+    }
+}
+
+private struct AppleHiddenChannelsSheet: View {
+    private struct HiddenRow: Identifiable {
+        let channelId: String
+        let title: String
+        let bucket: String
+        var id: String { channelId }
+    }
+
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var hiddenRows: [HiddenRow] = []
+    @State private var isLoading = true
+
+    var body: some View {
+        let st = model.uiState
+        let cacheKey = "\(st.catalogRevision)|\(st.enabledChannelCount)"
+
+        NavigationStack {
+            List {
+                if !hiddenRows.isEmpty {
+                    Section {
+                        Button(model.loc("guide_show_all_channels")) {
+                            guard !model.uiState.isMutationRestricted else { return }
+                            for row in hiddenRows {
+                                model.store.setChannelHidden(channelId: row.channelId, hidden: false, title: row.title)
+                            }
+                            hiddenRows = []
+                        }
+                        .disabled(st.isMutationRestricted)
+                    }
+                }
+                Section {
+                    if isLoading && hiddenRows.isEmpty {
+                        ProgressView().frame(maxWidth: .infinity)
+                    } else if hiddenRows.isEmpty {
+                        Text(model.loc("guide_no_channels_title"))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(hiddenRows) { row in
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(row.title)
+                                        .foregroundStyle(theme.textPrimary)
+                                    if !row.bucket.isEmpty {
+                                        Text(row.bucket)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Button(model.loc("common_show")) {
+                                    guard !model.uiState.isMutationRestricted else { return }
+                                    model.store.setChannelHidden(channelId: row.channelId, hidden: false, title: row.title)
+                                    hiddenRows.removeAll { $0.channelId == row.channelId }
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(st.isMutationRestricted)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(model.loc("guide_show_all_channels"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_done")) { dismiss() }
+                }
+            }
+            .task(id: cacheKey) {
+                let snapshotBox = UncheckedSendable(value: st)
+                let worker = Task.detached(priority: .userInitiated) { () -> [HiddenRow] in
+                    let prefs = snapshotBox.value.channelPrefs
+                    let hiddenIds = Set(prefs.compactMap { $0.value.hidden ? $0.key : nil })
+                    guard !hiddenIds.isEmpty else { return [] }
+                    var found: [HiddenRow] = []
+                    for (idx, ch) in snapshotBox.value.allEnabledChannels.enumerated() {
+                        if (idx & 1023) == 0 && Task.isCancelled { return [] }
+                        if hiddenIds.contains(ch.channelId) {
+                            let custom = prefs[ch.channelId]?.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let title = (custom?.isEmpty == false ? custom! : ch.title)
+                            found.append(HiddenRow(channelId: ch.channelId, title: title, bucket: ch.bucket))
+                        }
+                    }
+                    return found.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+                }
+                let rows = await withTaskCancellationHandler {
+                    await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                guard !Task.isCancelled else { return }
+                hiddenRows = rows
+                isLoading = false
             }
         }
     }

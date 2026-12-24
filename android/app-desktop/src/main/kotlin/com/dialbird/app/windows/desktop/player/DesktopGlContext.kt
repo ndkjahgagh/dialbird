@@ -46,7 +46,6 @@ interface DesktopGlContext : AutoCloseable {
         const val GL_OUT_OF_MEMORY = 0x0505
         const val GL_TEXTURE_2D = 0x0DE1
         const val GL_UNSIGNED_BYTE = 0x1401
-        const val GL_RGBA = 0x1908
         const val GL_BGRA = 0x80E1
         const val GL_RGBA8 = 0x8058
         const val GL_TEXTURE_MIN_FILTER = 0x2801

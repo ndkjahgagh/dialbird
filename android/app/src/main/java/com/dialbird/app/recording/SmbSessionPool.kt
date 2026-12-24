@@ -226,6 +226,7 @@ class SmbSessionPool(
     fun acquire(routeKey: String, config: SmbDvrConfig, relativePath: String): Lease {
         if (closed.get()) throw IOException("SMB session pool is closed")
         val expiredToClose = ArrayList<SmbReadSession>()
+        val reaperToStop: ScheduledExecutorService?
         var reusedEntry: IdleEntry? = null
         var reusedLease: Lease? = null
         var generationSnapshot: Long
@@ -252,7 +253,9 @@ class SmbSessionPool(
                 inFlightByRoute.getOrPut(routeKey) { HashSet() }.add(lease)
                 reusedLease = lease
             }
+            reaperToStop = stopReaperIfIdleLocked()
         }
+        runCatching { reaperToStop?.shutdown() }
         expiredToClose.forEach { runCatching { it.close() } }
         reusedLease?.let { return it }
         return openFreshAndTrack(routeKey, config, relativePath, generationSnapshot)
@@ -399,17 +402,28 @@ class SmbSessionPool(
         }
     }
 
+    private fun stopReaperIfIdleLocked(): ScheduledExecutorService? {
+        if (totalIdleCount > 0) return null
+        val activeReaper = reaper ?: return null
+        reaper = null
+        return activeReaper
+    }
+
     fun evictExpired(): Int {
         val expired = ArrayList<SmbReadSession>()
+        val reaperToStop: ScheduledExecutorService?
         synchronized(lock) {
             collectExpiredLocked(clockMs(), expired)
+            reaperToStop = stopReaperIfIdleLocked()
         }
+        runCatching { reaperToStop?.shutdown() }
         expired.forEach { runCatching { it.close() } }
         return expired.size
     }
 
     fun evictRoute(routeKey: String) {
         val toClose = ArrayList<SmbReadSession>()
+        val reaperToStop: ScheduledExecutorService?
         synchronized(lock) {
             routeGenerations[routeKey] = (routeGenerations[routeKey] ?: 0L) + 1L
             idleByRoute.remove(routeKey)?.let { deque ->
@@ -422,7 +436,9 @@ class SmbSessionPool(
                 lease.markBroken()
                 toClose.add(lease.session)
             }
+            reaperToStop = stopReaperIfIdleLocked()
         }
+        runCatching { reaperToStop?.shutdown() }
         toClose.forEach { runCatching { it.close() } }
     }
 

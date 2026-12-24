@@ -380,6 +380,8 @@ class Wave7BCoreVmUxFeaturesTest {
                 channelId = "ch-espn",
                 sourceId = "src-1",
                 streamRef = "https://cdn.example.com/live/espn.m3u8",
+                tvgId = "espn",
+                tvgIdLower = "espn",
                 title = "ESPN HD",
                 channelNumber = 206,
             )
@@ -501,17 +503,16 @@ class Wave7BCoreVmUxFeaturesTest {
 
         // Follow-a-Programme + auto-DVR hook
         val nowSec = 1_796_500_000L
-        val epgMap = mapOf(
-            "ch-espn" to listOf(
-                EpgProgramEntity(
-                    sourceId = "src-1",
-                    tvgIdLower = "espn",
-                    startEpochSec = nowSec + 600L,
-                    endEpochSec = nowSec + 4200L,
-                    title = "SportsCenter Live",
-                ),
-            ),
+        val followedProg = EpgProgramEntity(
+            sourceId = "src-1",
+            tvgIdLower = "espn",
+            startEpochSec = nowSec + 600L,
+            endEpochSec = nowSec + 4200L,
+            title = "SportsCenter Live",
         )
+        // Seed Room too so a concurrent startup EPG rebuild cannot wipe epgByChannelId out from under the test.
+        db.epgProgramDao().insertBatch(listOf(followedProg))
+        val epgMap = mapOf("ch-espn" to listOf(followedProg))
         store.mutableUiState.update { it.copy(epgByChannelId = epgMap) }
         val rule = store.toggleFollowProgramme(
             title = "SportsCenter",
@@ -521,9 +522,10 @@ class Wave7BCoreVmUxFeaturesTest {
             autoRecord = true,
         )
         assertNotNull(rule)
-        var waitCycles = 0
-        while (store.uiState.value.upcomingFollowedMatches.isEmpty() && waitCycles++ < 50) {
-            kotlinx.coroutines.delay(15L)
+        kotlinx.coroutines.withTimeout(10_000L) {
+            while (store.uiState.value.upcomingFollowedMatches.isEmpty()) {
+                kotlinx.coroutines.delay(15L)
+            }
         }
         val matches = store.uiState.value.upcomingFollowedMatches
         assertEquals(1, matches.size)

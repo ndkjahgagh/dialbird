@@ -309,7 +309,14 @@ struct OnDemandView: View {
                 Spacer()
                 Button {
                     if activeSourceKey == "plex" {
-                        model.loadPlexHomeHubs(forceRefresh: true)
+                        let route = st.plex.selectedSectionKey
+                        if !st.plex.searchQuery.isEmpty {
+                            model.searchPlex(st.plex.searchQuery)
+                        } else if let route, !route.isEmpty {
+                            model.loadPlexSectionItems(sectionKey: route, offset: 0)
+                        } else {
+                            model.loadPlexHomeHubs(forceRefresh: true)
+                        }
                     } else {
                         model.store.refreshActiveOnDemand()
                     }
@@ -905,35 +912,37 @@ struct OnDemandView: View {
                     }
 
                     if detail.item.kind == .movie {
-                        HStack(spacing: 10) {
-                            Button(model.loc("vod_play_now")) {
-                                model.store.dismissIptvVodDetail()
-                                model.store.openIptvVodPlayback(
-                                    item: detail.item,
-                                    episode: nil,
-                                    nextEpisode: nil,
-                                    episodeQueue: [],
-                                    startOver: false,
-                                    overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
-                                )
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                Button(model.loc("vod_play_now")) {
+                                    model.store.dismissIptvVodDetail()
+                                    model.store.openIptvVodPlayback(
+                                        item: detail.item,
+                                        episode: nil,
+                                        nextEpisode: nil,
+                                        episodeQueue: [],
+                                        startOver: false,
+                                        overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
+                                    )
+                                }
+                                .buttonStyle(.borderedProminent)
+                                Button(model.loc("vod_play_from_start")) {
+                                    model.store.dismissIptvVodDetail()
+                                    model.store.openIptvVodPlayback(
+                                        item: detail.item,
+                                        episode: nil,
+                                        nextEpisode: nil,
+                                        episodeQueue: [],
+                                        startOver: true,
+                                        overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
+                                    )
+                                }
+                                .buttonStyle(.bordered)
+                                downloadButton(sourceId: detail.item.sourceId, itemId: detail.item.id) {
+                                    _ = model.enqueueIptvVodDownload(item: detail.item, episode: nil)
+                                }
+                                .buttonStyle(.bordered)
                             }
-                            .buttonStyle(.borderedProminent)
-                            Button(model.loc("vod_play_from_start")) {
-                                model.store.dismissIptvVodDetail()
-                                model.store.openIptvVodPlayback(
-                                    item: detail.item,
-                                    episode: nil,
-                                    nextEpisode: nil,
-                                    episodeQueue: [],
-                                    startOver: true,
-                                    overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
-                                )
-                            }
-                            .buttonStyle(.bordered)
-                            downloadButton(sourceId: detail.item.sourceId, itemId: detail.item.id) {
-                                _ = model.enqueueIptvVodDownload(item: detail.item, episode: nil)
-                            }
-                            .buttonStyle(.bordered)
                         }
                     } else {
                         if st.iptvVod.isLoadingDetail {
@@ -1153,37 +1162,39 @@ struct OnDemandView: View {
                             }
                         }
                     } else {
-                        HStack(spacing: 10) {
-                            Button(model.loc("vod_play_now")) {
-                                model.store.dismissJellyfinDetail()
-                                model.store.openJellyfinPlayback(
-                                    item: item,
-                                    nextEpisode: nil,
-                                    episodeQueue: [],
-                                    startOver: false,
-                                    forceTranscode: false,
-                                    overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
-                                )
-                            }
-                            .buttonStyle(.borderedProminent)
-                            if item.resumePositionMs >= 5_000 {
-                                Button(model.loc("vod_play_from_start")) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                Button(model.loc("vod_play_now")) {
                                     model.store.dismissJellyfinDetail()
                                     model.store.openJellyfinPlayback(
                                         item: item,
                                         nextEpisode: nil,
                                         episodeQueue: [],
-                                        startOver: true,
+                                        startOver: false,
                                         forceTranscode: false,
                                         overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
                                     )
                                 }
+                                .buttonStyle(.borderedProminent)
+                                if item.resumePositionMs >= 5_000 {
+                                    Button(model.loc("vod_play_from_start")) {
+                                        model.store.dismissJellyfinDetail()
+                                        model.store.openJellyfinPlayback(
+                                            item: item,
+                                            nextEpisode: nil,
+                                            episodeQueue: [],
+                                            startOver: true,
+                                            forceTranscode: false,
+                                            overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
+                                        )
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                                downloadButton(sourceId: "jellyfin", itemId: item.id) {
+                                    model.enqueueJellyfinDownload(item: item)
+                                }
                                 .buttonStyle(.bordered)
                             }
-                            downloadButton(sourceId: "jellyfin", itemId: item.id) {
-                                model.enqueueJellyfinDownload(item: item)
-                            }
-                            .buttonStyle(.bordered)
                         }
                     }
                 }

@@ -422,7 +422,7 @@ internal fun MultiViewGridTile(
                 Text(
                     text = stringResource(Res.string.multiview_tile_error, tileIndex + 1, errorMessage),
                     color = CinemaGlassDarkPalette.overlayErrorText,
-                    fontSize = if (compactInsetError) 10.sp else 11.sp,
+                    fontSize = if (isTv) 12.sp else 11.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = if (compactInsetError) 2 else 3,
                     overflow = TextOverflow.Ellipsis,
@@ -486,7 +486,7 @@ internal fun MultiViewGridTile(
                         text = "${tileIndex + 1}",
                         color = if (isAudioPlaying) DialbirdAccentText else CinemaGlassDarkPalette.pillTextIdle,
                         style = TabularTextStyle,
-                        fontSize = if (isTv && !isPipSecondary) 12.sp else 10.sp,
+                        fontSize = if (isTv) 12.sp else 11.sp,
                         fontWeight = FontWeight.Bold,
                     )
                 }

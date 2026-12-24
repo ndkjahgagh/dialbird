@@ -569,7 +569,7 @@ private fun ChannelListPreviewBanner(
                                 Text(
                                     text = stringResource(Res.string.common_loading),
                                     color = overlayColors.overlayText,
-                                    fontSize = 10.sp,
+                                    fontSize = if (isTv) 12.sp else 11.sp,
                                     maxLines = 1,
                                 )
                             }
@@ -587,7 +587,7 @@ private fun ChannelListPreviewBanner(
                                 Text(
                                     text = stringResource(Res.string.provider_health_unavailable),
                                     color = overlayColors.overlayErrorText,
-                                    fontSize = 10.sp,
+                                    fontSize = if (isTv) 12.sp else 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,

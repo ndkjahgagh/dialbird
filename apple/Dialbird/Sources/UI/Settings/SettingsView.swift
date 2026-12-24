@@ -495,7 +495,7 @@ struct SettingsView: View {
                                 }
                             }
 
-                            if mods.iptvLive && !st.allEnabledChannels.isEmpty {
+                            if mods.iptvLive && st.enabledChannelCount > 0 {
                                 Divider().overlay(theme.cardDivider)
 
                                 actionRow(

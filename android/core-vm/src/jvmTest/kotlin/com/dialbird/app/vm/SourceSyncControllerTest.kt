@@ -300,8 +300,8 @@ class SourceSyncControllerTest {
         val e = env()
         e.c.syncAllSources()
         assertTrue(e.c.isSyncRunning)
-        // A second request while the first is queued is ignored.
-        e.c.syncSingleSource("a")
+        // A second full sync while the first is running is ignored.
+        e.c.syncAllSources()
         runCurrent()
         assertEquals(1, e.repoFactoryCalls())
         assertFalse(e.c.isSyncRunning)
@@ -310,6 +310,20 @@ class SourceSyncControllerTest {
         assertEquals("${VmStringKey.ERR_SYNC_COULD_NOT_FINISH}", e.toasts.state.value?.message)
         assertTrue(e.host.sportsRefreshes.isEmpty())
         assertEquals(0, e.host.dvrEvals)
+    }
+
+    @Test
+    fun queuedSingleSourceDrainsAfterFullSyncFailure() = runTest(dispatcher) {
+        val e = env()
+        e.c.syncAllSources()
+        assertTrue(e.c.isSyncRunning)
+        e.c.syncSingleSource("a")
+        assertTrue("a" in e.c.queuedSyncSourceIds.value)
+        runCurrent()
+        assertEquals(2, e.repoFactoryCalls())
+        assertTrue(e.c.queuedSyncSourceIds.value.isEmpty())
+        assertFalse(e.c.isSyncRunning)
+        assertFalse(e.ui.value.isSyncing)
     }
 
     @Test

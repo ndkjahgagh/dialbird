@@ -350,6 +350,24 @@ class UserSyncRepository(
         }
     }
 
+    fun recordGroupPrefsDeleted(groupKeys: Collection<String>, timestampMs: Long = nowMs()) {
+        if (groupKeys.isEmpty()) return
+        val baseTs = timestampMs.coerceAtLeast(1L)
+        updateTombstones { cur ->
+            val nextTombstones = LinkedHashMap(cur.groupPrefTombstones)
+            val nextUpdated = LinkedHashMap(cur.groupPrefUpdatedAt)
+            for (groupKey in groupKeys) {
+                val known = maxOf(nextUpdated[groupKey] ?: 0L, nextTombstones[groupKey] ?: 0L)
+                nextTombstones[groupKey] = maxOf(baseTs, known + 1L)
+                nextUpdated.remove(groupKey)
+            }
+            cur.copy(
+                groupPrefTombstones = nextTombstones,
+                groupPrefUpdatedAt = nextUpdated,
+            )
+        }
+    }
+
     fun recordChannelPrefsUpdated(channelIds: Collection<String>, timestampMs: Long = nowMs()) {
         if (channelIds.isEmpty()) return
         val baseTs = timestampMs.coerceAtLeast(1L)

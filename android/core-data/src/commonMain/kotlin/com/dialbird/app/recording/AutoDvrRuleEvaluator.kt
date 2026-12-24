@@ -199,6 +199,7 @@ object AutoDvrRuleEvaluator {
         teamAliasesByQuery: Map<String, List<String>>,
         windowStartSec: Long,
         windowEndSec: Long,
+        effectiveGuideIds: Map<String, String> = emptyMap(),
     ): Pair<List<EpgProgramEntity>, Map<String, String>> {
         val activeRules = rules.filter { it.enabled }
         if (activeRules.isEmpty() || channels.isEmpty()) return emptyList<EpgProgramEntity>() to emptyMap()
@@ -206,6 +207,7 @@ object AutoDvrRuleEvaluator {
         val epgDao = db.epgProgramDao()
         fun effectiveTvg(ch: ChannelEntity): String =
             channelPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase().orEmpty()
+                .ifEmpty { effectiveGuideIds[ch.channelId]?.trim()?.lowercase().orEmpty() }
                 .ifEmpty { ch.tvgIdLower.trim().lowercase() }
         val channelsByTvg = channels.groupBy(::effectiveTvg)
         val resolvedTvgs = HashSet<String>()
@@ -220,6 +222,7 @@ object AutoDvrRuleEvaluator {
                     availableTvgSources = epgDao.getAvailableTvgSourcePairs(chunk, windowStartSec),
                     channelPrefs = channelPrefs,
                     sourcesById = allSourcesById,
+                    effectiveGuideIds = effectiveGuideIds,
                 ))
             }
         }
@@ -402,6 +405,7 @@ object AutoDvrRuleEvaluator {
         teamAliasesByQuery: Map<String, List<String>> = emptyMap(),
         winningSourceByChannelId: Map<String, String> = emptyMap(),
         parentAllowsProgram: (ChannelEntity, EpgProgramEntity) -> Boolean = { _, _ -> true },
+        effectiveGuideIds: Map<String, String> = emptyMap(),
     ): AutoDvrSchedulePlan {
         val safeMaxPerRule = maxPerRule.coerceAtLeast(1)
         // A recurring rule follows the clock and needs no search term.
@@ -428,7 +432,9 @@ object AutoDvrRuleEvaluator {
         val effectiveTvgByChannelId = HashMap<String, String>(sortedAllowed.size)
         for (ch in sortedAllowed) {
             val customTvg = channelPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase().orEmpty()
-            val effTvg = customTvg.ifEmpty { ch.tvgIdLower.trim().lowercase() }
+            val effTvg = customTvg
+                .ifEmpty { effectiveGuideIds[ch.channelId]?.trim()?.lowercase().orEmpty() }
+                .ifEmpty { ch.tvgIdLower.trim().lowercase() }
             if (effTvg.isNotEmpty()) {
                 effectiveTvgByChannelId[ch.channelId] = effTvg
                 channelsByTvg.getOrPut(effTvg) { mutableListOf() }.add(ch)
@@ -477,6 +483,7 @@ object AutoDvrRuleEvaluator {
 
         val selected = mutableListOf<AutoDvrProgramCandidate>()
         val trimsByRecordingId = LinkedHashMap<String, ScheduledWindowTrim>()
+        val channelPrefOrder = sortedAllowed.withIndex().associate { it.value.channelId to it.index }
 
         for (rule in activeRules) {
             val query = rule.matchQuery.trim()
@@ -651,7 +658,6 @@ object AutoDvrRuleEvaluator {
                 }
             }
 
-            val channelPrefOrder = sortedAllowed.withIndex().associate { it.value.channelId to it.index }
             val ruleAcceptedWindows = ArrayList<Triple<Long, Long, String>>()
             val ruleUnpinned = rule.channelId.isNullOrBlank()
             if (ruleUnpinned && ruleType == AutoDvrRuleTypes.TEAM) {
@@ -917,6 +923,7 @@ object AutoDvrRuleEvaluator {
         trimFn: (suspend (ScheduledWindowTrim) -> Unit)? = null,
         scheduleWithTrimsFn: (suspend (Recording, Int, Int, List<ScheduledWindowTrim>) -> Unit)? = null,
         parentAllowsProgram: (ChannelEntity, EpgProgramEntity) -> Boolean = { _, _ -> true },
+        effectiveGuideIds: Map<String, String> = emptyMap(),
     ): AutoDvrEvaluationResult {
         val plan = planNewProgramsToSchedule(
             rules = rules,
@@ -931,6 +938,7 @@ object AutoDvrRuleEvaluator {
             parentAllowsProgram = parentAllowsProgram,
             teamAliasesByQuery = teamAliasesByQuery,
             winningSourceByChannelId = winningSourceByChannelId,
+            effectiveGuideIds = effectiveGuideIds,
         )
         val candidates = plan.candidates
         val currentWindowByRecId = HashMap<String, ScheduledWindowTrim>(existingRecordings.size)
@@ -1036,6 +1044,7 @@ object AutoDvrRuleEvaluator {
         fun windowRating(cand: AutoDvrProgramCandidate): String {
             val pref = channelPrefs[cand.channel.channelId]
             val tvg = pref?.customEpgTvgId?.trim()?.lowercase().orEmpty()
+                .ifEmpty { effectiveGuideIds[cand.channel.channelId]?.trim()?.lowercase().orEmpty() }
                 .ifEmpty { cand.channel.tvgIdLower.trim().lowercase() }
             if (tvg.isEmpty()) return ""
             val rows = programsByTvg[tvg].orEmpty()

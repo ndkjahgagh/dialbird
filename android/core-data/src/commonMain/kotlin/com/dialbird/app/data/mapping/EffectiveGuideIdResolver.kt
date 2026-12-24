@@ -17,18 +17,20 @@ object EffectiveGuideIdResolver {
         val channelId: String,
         val channelTitle: String,
         val suggestedTvgId: String,
-        val matchedLabel: String,
         val score: Double,
     )
 
-    private val TIME_SHIFT_RE = Regex("""\b(west|pacific|mountain|\+\s*1|\+\s*2)\b""", RegexOption.IGNORE_CASE)
+    private val TIME_SHIFT_RE = Regex(
+        """(?:\b(west|pacific|mountain)\b|(?:^|[^0-9+])(\+\s*[12])(?!\d))""",
+        RegexOption.IGNORE_CASE,
+    )
     private val GENERIC_COMPACT_STOP = setOf(
         "news", "sports", "sport", "movies", "movie", "kids", "music", "live", "tv", "hd", "fhd",
         "uhd", "4k", "entertainment", "cinema", "local", "channel", "network", "event", "events",
         "radio", "usa", "uk", "canada", "france", "germany", "spain", "italy", "ppv",
     )
     private val LOOP_24_7_RE = Regex("""(?:^|\s)24\s*/\s*7\b""")
-    private val CALL_SIGN_IN_ID_RE = Regex("""([kw][a-z]{3})""")
+    private val CALL_SIGN_IN_ID_RE = Regex("""(?<![a-z])([kw][a-z]{3})(?![a-z])""")
     private val KNOWN_CALLSIGN_STOP = setOf(
         "west", "kids", "king", "kpop", "work", "wild", "week", "wide", "word", "with", "will",
         "well", "wood", "wall", "keep", "kiss", "know", "wear", "what", "when", "wife", "wise", "wine",
@@ -47,7 +49,8 @@ object EffectiveGuideIdResolver {
 
     private fun extractShiftTag(raw: String): String {
         val norm = SmartChannelMapper.normalizeProviderText(raw).lowercase()
-        val m = TIME_SHIFT_RE.find(norm)?.groupValues?.get(1)?.replace(" ", "").orEmpty()
+        val match = TIME_SHIFT_RE.find(norm) ?: return ""
+        val m = match.groupValues[1].ifEmpty { match.groupValues[2] }.replace(" ", "")
         return when (m) {
             "west", "pacific" -> "west"
             "mountain" -> "mountain"
@@ -102,19 +105,23 @@ object EffectiveGuideIdResolver {
         availableTvgIds: Set<String>,
         sourceTypeById: Map<String, String> = emptyMap(),
         parentRules: ParentRules = ParentRules(),
+        blockedGuideIds: Set<String> = emptySet(),
     ): Map<String, String> {
         if (channels.isEmpty()) return emptyMap()
         val result = HashMap<String, String>(channels.size)
         if (availableTvgIds.isEmpty()) {
+            val externalBlocked = if (blockedGuideIds.isEmpty()) emptySet() else {
+                blockedGuideIds.mapTo(HashSet(blockedGuideIds.size)) { it.lowercase() }
+            }
             for (ch in channels) {
                 val manual = channelPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase().orEmpty()
-                result[ch.channelId] = manual.ifEmpty { ch.tvgIdLower }
+                result[ch.channelId] = if (manual.isNotEmpty() && manual !in externalBlocked) manual else ch.tvgIdLower
             }
             return result
         }
 
         // Determine guide IDs belonging exclusively to parental-blocked channels so we never borrow them.
-        val blockedGuideIds: Set<String> = if (!parentRules.restricted) emptySet() else {
+        val localBlockedIds: Set<String> = if (!parentRules.restricted) emptySet() else {
             val allowedIds = HashSet<String>()
             val blockedIds = HashSet<String>()
             for (ch in channels) {
@@ -124,6 +131,17 @@ object EffectiveGuideIdResolver {
             }
             blockedIds - allowedIds
         }
+        val effectiveBlockedGuideIds: Set<String> = if (blockedGuideIds.isEmpty()) {
+            localBlockedIds
+        } else {
+            val merged = HashSet<String>(localBlockedIds.size + blockedGuideIds.size)
+            merged.addAll(localBlockedIds)
+            for (id in blockedGuideIds) {
+                val norm = id.lowercase()
+                if (norm.isNotEmpty()) merged.add(norm)
+            }
+            merged
+        }
 
         // Index copies by canonicalKey that carry a live guide ID.
         val copiesByCanon = HashMap<String, MutableList<ChannelEntity>>()
@@ -131,7 +149,7 @@ object EffectiveGuideIdResolver {
             if (sourceTypeById[ch.sourceId] == SourceType.DISPATCHARR.name) continue
             if (ch.canonicalKey.isBlank()) continue
             val own = ch.tvgIdLower
-            if (own.isNotBlank() && own in availableTvgIds && own !in blockedGuideIds) {
+            if (own.isNotBlank() && own in availableTvgIds && own !in effectiveBlockedGuideIds) {
                 copiesByCanon.getOrPut(ch.canonicalKey) { ArrayList(2) }.add(ch)
             }
         }
@@ -142,7 +160,7 @@ object EffectiveGuideIdResolver {
         val infoById = HashMap<String, CandidateInfo>(availableTvgIds.size)
         for (rawId in availableTvgIds) {
             val id = rawId.lowercase()
-            if (id in blockedGuideIds || id.startsWith("dialbird-name:")) continue
+            if (id in effectiveBlockedGuideIds || id.startsWith("dialbird-name:")) continue
             val info = buildCandidateInfo(id) ?: continue
             infoById[id] = info
             if (info.callSign.isNotEmpty() && info.networkHint.isNotEmpty()) {
@@ -155,7 +173,7 @@ object EffectiveGuideIdResolver {
 
         for (ch in channels) {
             val manual = channelPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase().orEmpty()
-            if (manual.isNotEmpty() && manual !in blockedGuideIds) {
+            if (manual.isNotEmpty() && manual !in effectiveBlockedGuideIds) {
                 result[ch.channelId] = manual
                 continue
             }
@@ -169,8 +187,12 @@ object EffectiveGuideIdResolver {
                 continue
             }
 
+            val chShift = extractShiftTag(ch.title)
             // Rule 3: Borrow from same canonicalKey copy with programmes (same source first; refuse disagreements).
-            val copies = copiesByCanon[ch.canonicalKey]
+            val copies = copiesByCanon[ch.canonicalKey]?.filter { copy ->
+                extractShiftTag(copy.title) == chShift &&
+                    SmartChannelMapper.networksCompatibleForSameCallSign(ch, copy)
+            }
             if (!copies.isNullOrEmpty()) {
                 val sameSrcIds = copies.filter { it.sourceId == ch.sourceId }.mapTo(LinkedHashSet()) { it.tvgIdLower }
                 val allIds = copies.mapTo(LinkedHashSet()) { it.tvgIdLower }
@@ -194,7 +216,6 @@ object EffectiveGuideIdResolver {
                 continue
             }
 
-            val chShift = extractShiftTag(ch.title)
             // Rule 4: US call sign + network match.
             val cs = ch.callSign.trim().uppercase().ifEmpty {
                 SmartChannelMapper.resolveCallSign(ch.title, ch.tvgName, ch.rawGroup, allowAmbiguous = false, marketMatcher = null)
@@ -286,7 +307,7 @@ object EffectiveGuideIdResolver {
                 val distinctIds = hits.map { it.first.first }.distinct()
                 if (distinctIds.size == 1) {
                     val match = hits.first().first
-                    out.add(ProposedMapping(chId, title, match.first, match.second, 1.0))
+                    out.add(ProposedMapping(chId, title, match.first, 1.0))
                     continue
                 }
             }
@@ -298,7 +319,7 @@ object EffectiveGuideIdResolver {
                 val distinctIds = hits.map { it.first.first }.distinct()
                 if (distinctIds.size == 1) {
                     val match = hits.first().first
-                    out.add(ProposedMapping(chId, title, match.first, match.second, 0.95))
+                    out.add(ProposedMapping(chId, title, match.first, 0.95))
                     continue
                 }
             }

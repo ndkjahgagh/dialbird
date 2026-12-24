@@ -336,39 +336,14 @@ struct OnboardingView: View {
             }
 
             if draftModules.iptvLive {
-                HStack(spacing: 10) {
-                    moduleChoiceCard(
-                        title: model.loc("onboarding_modules_sports_title"),
-                        subtitle: model.loc("onboarding_modules_sports_subtitle"),
-                        selected: draftModules.sportsHub,
-                        icon: "sportscourt.fill"
-                    ) {
-                        draftModules = EnabledAppModules(
-                            iptvLive: draftModules.iptvLive,
-                            sportsHub: !draftModules.sportsHub,
-                            dvrRecordings: draftModules.dvrRecordings,
-                            iptvVod: draftModules.iptvVod,
-                            plex: draftModules.plex,
-                            jellyfin: draftModules.jellyfin,
-                            pinPlexRail: draftModules.pinPlexRail
-                        )
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        sportsModuleCard
+                        dvrModuleCard
                     }
-
-                    moduleChoiceCard(
-                        title: model.loc("onboarding_modules_dvr_title"),
-                        subtitle: model.loc("onboarding_modules_dvr_subtitle"),
-                        selected: draftModules.dvrRecordings,
-                        icon: "record.circle"
-                    ) {
-                        draftModules = EnabledAppModules(
-                            iptvLive: draftModules.iptvLive,
-                            sportsHub: draftModules.sportsHub,
-                            dvrRecordings: !draftModules.dvrRecordings,
-                            iptvVod: draftModules.iptvVod,
-                            plex: draftModules.plex,
-                            jellyfin: draftModules.jellyfin,
-                            pinPlexRail: draftModules.pinPlexRail
-                        )
+                    VStack(spacing: 10) {
+                        sportsModuleCard
+                        dvrModuleCard
                     }
                 }
                 .padding(.leading, 14)
@@ -653,6 +628,44 @@ struct OnboardingView: View {
         }
     }
 
+    private var sportsModuleCard: some View {
+        moduleChoiceCard(
+            title: model.loc("onboarding_modules_sports_title"),
+            subtitle: model.loc("onboarding_modules_sports_subtitle"),
+            selected: draftModules.sportsHub,
+            icon: "sportscourt.fill"
+        ) {
+            draftModules = EnabledAppModules(
+                iptvLive: draftModules.iptvLive,
+                sportsHub: !draftModules.sportsHub,
+                dvrRecordings: draftModules.dvrRecordings,
+                iptvVod: draftModules.iptvVod,
+                plex: draftModules.plex,
+                jellyfin: draftModules.jellyfin,
+                pinPlexRail: draftModules.pinPlexRail
+            )
+        }
+    }
+
+    private var dvrModuleCard: some View {
+        moduleChoiceCard(
+            title: model.loc("onboarding_modules_dvr_title"),
+            subtitle: model.loc("onboarding_modules_dvr_subtitle"),
+            selected: draftModules.dvrRecordings,
+            icon: "record.circle"
+        ) {
+            draftModules = EnabledAppModules(
+                iptvLive: draftModules.iptvLive,
+                sportsHub: draftModules.sportsHub,
+                dvrRecordings: !draftModules.dvrRecordings,
+                iptvVod: draftModules.iptvVod,
+                plex: draftModules.plex,
+                jellyfin: draftModules.jellyfin,
+                pinPlexRail: draftModules.pinPlexRail
+            )
+        }
+    }
+
     @ViewBuilder
     private func readyStep(_ st: MainUiState) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -671,7 +684,7 @@ struct OnboardingView: View {
                 Text(model.syncStatusText)
                     .font(DialbirdTheme.font(14))
                     .foregroundStyle(theme.textMuted)
-                Text("\(model.pluralLoc("sources", count: st.sources.count)) · \(model.pluralLoc("channels", count: st.visibleChannels.count))")
+                Text("\(model.pluralLoc("sources", count: st.sources.count)) · \(model.pluralLoc("channels", count: Int(st.visibleChannelCount)))")
                     .font(DialbirdTheme.font(13, weight: .semibold))
                     .foregroundStyle(theme.accentText)
             }

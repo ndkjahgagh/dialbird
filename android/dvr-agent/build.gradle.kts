@@ -18,7 +18,6 @@ dependencies {
     implementation(libs.androidx.sqlite.bundled)
     implementation(libs.okhttp)
     implementation(libs.jna)
-    implementation(libs.jna.platform)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

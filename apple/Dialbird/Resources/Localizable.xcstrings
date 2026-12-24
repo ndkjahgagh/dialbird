@@ -150062,109 +150062,109 @@
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$s (~%2$s)"
+            "value": "%1$@ (~%2$@)"
           }
         }
       }
@@ -150740,109 +150740,109 @@
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "سيؤدي هذا إلى تحديث حالة المشاهدة لـ %1$s على خادمك."
+            "value": "سيؤدي هذا إلى تحديث حالة المشاهدة لـ %1$@ على خادمك."
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dadurch wird der Wiedergabestatus für %1$s auf deinem Server aktualisiert."
+            "value": "Dadurch wird der Wiedergabestatus für %1$@ auf deinem Server aktualisiert."
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Αυτό ενημερώνει την κατάσταση παρακολούθησης για %1$s στον διακομιστή σας."
+            "value": "Αυτό ενημερώνει την κατάσταση παρακολούθησης για %1$@ στον διακομιστή σας."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This updates watched status for %1$s on your server."
+            "value": "This updates watched status for %1$@ on your server."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Esto actualiza el estado de visualización de %1$s en tu servidor."
+            "value": "Esto actualiza el estado de visualización de %1$@ en tu servidor."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ceci met à jour l'état de visionnage de %1$s sur votre serveur."
+            "value": "Ceci met à jour l'état de visionnage de %1$@ sur votre serveur."
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "यह आपके सर्वर पर %1$s की देखी गई स्थिति को अपडेट करेगा।"
+            "value": "यह आपके सर्वर पर %1$@ की देखी गई स्थिति को अपडेट करेगा।"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Questo aggiorna lo stato di visione di %1$s sul server."
+            "value": "Questo aggiorna lo stato di visione di %1$@ sul server."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "サーバー上の %1$s の視聴状態を更新します。"
+            "value": "サーバー上の %1$@ の視聴状態を更新します。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "서버에서 %1$s의 시청 상태를 업데이트합니다."
+            "value": "서버에서 %1$@의 시청 상태를 업데이트합니다."
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hiermee wordt de kijkstatus voor %1$s op je server bijgewerkt."
+            "value": "Hiermee wordt de kijkstatus voor %1$@ op je server bijgewerkt."
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Zaktualizuje to status obejrzenia dla %1$s na serwerze."
+            "value": "Zaktualizuje to status obejrzenia dla %1$@ na serwerze."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Isso atualiza o status de exibição de %1$s no seu servidor."
+            "value": "Isso atualiza o status de exibição de %1$@ no seu servidor."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Это обновит статус просмотра для %1$s на сервере."
+            "value": "Это обновит статус просмотра для %1$@ на сервере."
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Detta uppdaterar tittningsstatus för %1$s på servern."
+            "value": "Detta uppdaterar tittningsstatus för %1$@ på servern."
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bu işlem sunucunuzda %1$s izlenme durumunu günceller."
+            "value": "Bu işlem sunucunuzda %1$@ izlenme durumunu günceller."
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Це оновить статус перегляду для %1$s на сервері."
+            "value": "Це оновить статус перегляду для %1$@ на сервері."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这将在您的服务器上更新“%1$s”的观看状态。"
+            "value": "这将在您的服务器上更新“%1$@”的观看状态。"
           }
         }
       }

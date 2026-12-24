@@ -1295,6 +1295,21 @@ object SmartChannelMapper {
     )
     private val LEGACY_CALL_SIGN_RE = Regex("""\b([KW][A-Z]{2,3})(?:\d{1,2})?(?:-TV|-DT|-CD|-LP|-D\d+)?\b""")
 
+    private fun extractCallSignLegacy380(title: String, tvgName: String, allowAmbiguous: Boolean): String {
+        val combined = normalizeProviderText("$title $tvgName").uppercase()
+        val hasNetCtx = CALL_SIGN_NET_CTX_RE.containsMatchIn(combined)
+        for (m in LEGACY_CALL_SIGN_RE.findAll(combined)) {
+            val cand = m.groupValues[1]
+            if (cand in KNOWN_ALL_AFFILIATE_CALLSIGNS) return cand
+            if (cand in CALL_SIGN_STOPLIST) continue
+            val isParen = "($cand)" in combined
+            if (cand in CONTEXT_CALL_SIGNS && !(isParen || hasNetCtx)) continue
+            if (!allowAmbiguous && !(isParen || hasNetCtx)) continue
+            return cand
+        }
+        return ""
+    }
+
     /**
      * Computes the canonical key that Dialbird 3.8.0 produced for [ch], so bookings, parental locks,
      * and companion schedules created before 3.8.1's A8 key cleanup still recognise the same channel.
@@ -1304,8 +1319,15 @@ object SmartChannelMapper {
         val country = CountryChannelFilter.detectFromTitle(ch.title)
             ?: CountryChannelFilter.detectFromGroupLegacy380(ch.rawGroup)
         val region = country?.takeUnless { it == "US" }?.let { "@$it" }.orEmpty()
-        val cs = ch.callSign.trim().uppercase()
         val isAffiliateEligibleBucket = ch.bucket in AFFILIATE_BUCKETS || ch.bucket !in BUCKET_ORDER || ch.bucket == "Live TV"
+        val cs = if (isAffiliateEligibleBucket) {
+            extractCallSignLegacy380(ch.title, ch.tvgName, allowAmbiguous = ch.bucket in AFFILIATE_BUCKETS)
+                .ifEmpty {
+                    if (ch.bucket in AFFILIATE_BUCKETS) ch.callSign.trim().uppercase() else ""
+                }
+        } else {
+            ""
+        }
         if (cs.isNotEmpty() && isAffiliateEligibleBucket) {
             val digital = LEGACY_CALL_SIGN_RE.findAll(ch.title.uppercase()).firstOrNull {
                 it.groupValues[1] == cs && it.value.substringAfterLast("-D", "").toIntOrNull() != null
@@ -1712,22 +1734,6 @@ object SmartChannelMapper {
             }
         }
         return changed
-    }
-
-    // Only channels with the same key compete. Strictly better replaces the current
-    // winner so an exact tie keeps the first row in provider order, like a stable sort.
-    private inline fun <T : Any> dedupWinners(
-        rows: List<T>,
-        rank: Comparator<T>,
-        eligibleKey: (T) -> String?,
-    ): Map<String, T> {
-        val best = HashMap<String, T>()
-        for (row in rows) {
-            val key = eligibleKey(row) ?: continue
-            val current = best[key]
-            if (current == null || rank.compare(row, current) < 0) best[key] = row
-        }
-        return best
     }
 
     private fun dedupKey(key: String, visibility: String, bucket: String): String? =

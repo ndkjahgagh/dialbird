@@ -23,28 +23,50 @@ enum AppleDispatcharrRefreshSchedule {
         }
     }
 
+    static let staleScheduledPollSeconds: Int64 = 30
+    static let openEndedPollSeconds: Int64 = 60
+
     static func nextRefreshSeconds(entries: [Entry], nowSec: Int64) -> Int64? {
         var best: Int64?
         for row in entries {
-            let boundary: Int64
+            let delay: Int64
             switch row.status {
             case .scheduled:
-                boundary = row.startEpochSec
+                if row.startEpochSec > 0 {
+                    let until = row.startEpochSec - nowSec
+                    if until > 0 {
+                        delay = min(until, 3600) + 3
+                    } else if until >= -120 {
+                        delay = 10
+                    } else if until >= -300 {
+                        delay = 30
+                    } else if row.endEpochSec > 0 && nowSec <= row.endEpochSec + 300 {
+                        // Missed start transition (>300s past start): keep bounded 30s cadence until end + 300s.
+                        delay = staleScheduledPollSeconds
+                    } else {
+                        continue
+                    }
+                } else if row.endEpochSec > 0 && nowSec <= row.endEpochSec + 300 {
+                    delay = staleScheduledPollSeconds
+                } else {
+                    continue
+                }
             case .recording:
-                boundary = row.endEpochSec
+                if row.endEpochSec <= 0 {
+                    delay = openEndedPollSeconds
+                } else {
+                    let until = row.endEpochSec - nowSec
+                    if until > 0 {
+                        delay = min(until, 3600) + 3
+                    } else if until >= -120 {
+                        delay = 10
+                    } else if until >= -300 {
+                        delay = 30
+                    } else {
+                        continue
+                    }
+                }
             case .other:
-                continue
-            }
-            guard boundary > 0 else { continue }
-            let until = boundary - nowSec
-            let delay: Int64
-            if until > 0 {
-                delay = min(until, 3600) + 3
-            } else if until >= -120 {
-                delay = 10
-            } else if until >= -300 {
-                delay = 30
-            } else {
                 continue
             }
             if let currentBest = best {

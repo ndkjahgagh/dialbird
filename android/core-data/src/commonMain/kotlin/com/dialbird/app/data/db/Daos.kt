@@ -220,6 +220,11 @@ data class CatalogPageRow(
     @androidx.room.Embedded val channel: ChannelEntity,
 )
 
+data class ChannelRowPage(
+    val pageKey: Long,
+    @androidx.room.Embedded val channel: ChannelEntity,
+)
+
 private const val CHANNEL_COLUMNS =
     "channelId, streamRef, tvgId, tvgIdLower, tvgName, title, rawGroup, bucket, " +
         "channelNumber, logoUrl, callSign, network, canonicalKey, secondaryNetworkKey, " +
@@ -287,9 +292,6 @@ interface ChannelDao {
 
     @Query("UPDATE channels_staging SET visibility = 'visible', bucket = rawGroup WHERE sourceId = :sourceId AND visibility IN ('import_fallback', 'hidden_pool')")
     suspend fun restoreStagingFallbackAndHiddenPool(sourceId: String): Int
-
-    @Query("UPDATE channels_staging SET visibility = 'visible', bucket = rawGroup WHERE sourceId = :sourceId")
-    suspend fun keepStagingOriginalGroups(sourceId: String): Int
 
     @Query("SELECT channelId, streamRef, tvgId, title, rawGroup FROM channels WHERE sourceId = :sourceId")
     suspend fun storedIdentities(sourceId: String): List<StoredStreamIdentity>
@@ -387,6 +389,9 @@ interface ChannelDao {
 
     @Query("SELECT * FROM channels WHERE sourceId = :sourceId")
     suspend fun getBySource(sourceId: String): List<ChannelEntity>
+
+    @Query("SELECT c.rowid AS pageKey, c.* FROM channels c WHERE c.sourceId = :sourceId AND c.rowid > :after ORDER BY c.rowid ASC LIMIT :limit")
+    suspend fun getSourceChannelsPage(sourceId: String, after: Long, limit: Int): List<ChannelRowPage>
 
     @Query("SELECT EXISTS(SELECT 1 FROM channels WHERE sourceId = :sourceId AND rawGroup COLLATE NOCASE IN ('', 'Uncategorized', '(No group)', '__dialbird_ungrouped__'))")
     suspend fun hasUngroupedChannels(sourceId: String): Boolean
@@ -510,6 +515,14 @@ interface ChannelDao {
         channelId: String,
         callSign: String,
         network: String,
+        canonicalKey: String,
+        secondaryNetworkKey: String,
+    )
+
+    /** A8: Update only non-FTS canonical key columns so SQLite skips channels_fts triggers. */
+    @Query("UPDATE channels SET canonicalKey = :canonicalKey, secondaryNetworkKey = :secondaryNetworkKey WHERE channelId = :channelId")
+    suspend fun updateChannelKeysOnly(
+        channelId: String,
         canonicalKey: String,
         secondaryNetworkKey: String,
     )
@@ -1185,8 +1198,12 @@ interface EpgProgramDao {
     )
     suspend fun pruneExpiredChunk(cutoffSec: Long, batchSize: Int = 2000): Int
 
-    /** A3: Distinct guide IDs with programmes ending at or after [minEndSec]. */
-    @Query("SELECT DISTINCT tvgIdLower FROM epg_programs WHERE endEpochSec >= :minEndSec")
+    /** A3: Distinct guide IDs with programmes ending at or after [minEndSec] from enabled sources only. */
+    @Query(
+        "SELECT DISTINCT tvgIdLower FROM epg_programs WHERE endEpochSec >= :minEndSec " +
+            "AND (sourceId IN (SELECT id FROM playlist_sources WHERE enabled = 1) " +
+            "OR sourceId IN (SELECT id FROM extra_epg_sources WHERE enabled = 1))"
+    )
     suspend fun getActiveDistinctTvgIds(minEndSec: Long): List<String>
 
     /** A7: Distinct guide IDs that still have programmes ending before [defaultCutoffSec]. */
@@ -1811,11 +1828,12 @@ interface PlexOfflineProgressOutboxDao {
         syncedAtEpochMs: Long,
     )
 
-    /** B5: Retire all waiting outbox rows (both progress and watched marks) superseded by an explicit watched/unwatched toggle. */
+    /** B5 / PC-5: Retire active waiting outbox rows (clearing stale watched flags) superseded by an explicit watched/unwatched toggle. */
     @Query(
-        "UPDATE plex_offline_progress_outbox SET syncedAtEpochMs = :syncedAtEpochMs, lastError = '' " +
-            "WHERE plexUserUuid = :plexUserUuid AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
-            "AND updatedAtEpochMs <= :upToEpochMs AND syncedAtEpochMs IS NULL"
+        "UPDATE plex_offline_progress_outbox SET syncedAtEpochMs = :syncedAtEpochMs, markedWatched = 0, lastError = '' " +
+            "WHERE (plexUserUuid = :plexUserUuid OR (:includeLegacyBlankOwner = 1 AND plexUserUuid = '')) " +
+            "AND serverMachineId = :serverMachineId AND ratingKey = :ratingKey " +
+            "AND updatedAtEpochMs <= :upToEpochMs AND syncedAtEpochMs IS NULL AND lastError != 'abandoned'"
     )
     suspend fun retireAllForItem(
         plexUserUuid: String,
@@ -1823,6 +1841,7 @@ interface PlexOfflineProgressOutboxDao {
         ratingKey: String,
         upToEpochMs: Long,
         syncedAtEpochMs: Long,
+        includeLegacyBlankOwner: Boolean = false,
     )
 
     @Transaction

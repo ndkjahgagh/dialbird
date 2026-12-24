@@ -18,6 +18,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -54,7 +55,9 @@ import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.dialbirdSwitchColors
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.shared.ui.generated.resources.*
+import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -95,7 +98,24 @@ internal fun BrowseGroupsAndOrderDialog(
     }
     var searchQuery by remember { mutableStateOf("") }
     var undoSnapshot by remember { mutableStateOf<Map<String, GroupPrefEntity>?>(null) }
-    val localizedLabels = allGroupNames.associateWith { DialbirdStringMappers.localizedBucketLabel(it) }
+    val bucketResByGroup = remember(allGroupNames) {
+        allGroupNames.mapNotNull { grp ->
+            DialbirdStringMappers.bucketLabelRes(grp)?.let { grp to it }
+        }.toMap()
+    }
+    val distinctBucketRes = remember(bucketResByGroup) {
+        bucketResByGroup.values.distinct()
+    }
+    val localizedByRes = HashMap<StringResource, String>(distinctBucketRes.size * 2)
+    for (resId in distinctBucketRes) {
+        localizedByRes[resId] = key(resId) { stringResource(resId) }
+    }
+    val activeLocale = rememberActiveDialbirdLocale()
+    val localizedLabels = remember(allGroupNames, bucketResByGroup, localizedByRes, activeLocale) {
+        allGroupNames.associateWith { grp ->
+            bucketResByGroup[grp]?.let(localizedByRes::get) ?: grp
+        }
+    }
     val filteredGroupNames = remember(allGroupNames, searchQuery, localizedLabels) {
         val q = searchQuery.trim()
         if (q.isEmpty()) allGroupNames
@@ -306,7 +326,7 @@ internal fun BrowseGroupsAndOrderDialog(
                     val isHidden = CatalogSortPolicy.foldGroupKey(grp) in foldedHiddenGroups
                     val totalGroupCount = allGroupCounts[grp] ?: 0
                     val visibleGroupCount = visibleGroupCounts[grp] ?: 0
-                    val grpLabel = DialbirdStringMappers.localizedBucketLabel(grp)
+                    val grpLabel = localizedLabels[grp] ?: grp
                     val reorderDesc = stringResource(Res.string.a11y_reorder_channels_in, grpLabel)
                     val moveUpDesc = stringResource(Res.string.a11y_move_up, grpLabel)
                     val moveDownDesc = stringResource(Res.string.a11y_move_down, grpLabel)

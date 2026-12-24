@@ -156,12 +156,12 @@ struct ParentalSheet: View {
                         }
                     }
 
-                    if !st.allEnabledChannels.isEmpty {
+                    if st.enabledChannelCount > 0 {
                         Section(model.loc("nav_all_channels")) {
                             TextField(model.loc("parental_filter_list"), text: $filterText)
                             let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                             let list: [ChannelEntity] = q.isEmpty
-                                ? Array(st.allEnabledChannels.prefix(60))
+                                ? Array(cachedSearchEntries.prefix(60).map(\.channel))
                                 : Array(cachedSearchEntries.lazy.filter {
                                     $0.lowerTitle.contains(q) || $0.lowerBucket.contains(q)
                                 }.prefix(60).map(\.channel))
@@ -213,7 +213,7 @@ struct ParentalSheet: View {
             .onAppear {
                 ensureSearchIndex(st)
             }
-            .onChange(of: "\(st.catalogRevision)|\(st.allEnabledChannels.count)") { _, _ in
+            .onChange(of: "\(st.catalogRevision)|\(st.enabledChannelCount)") { _, _ in
                 ensureSearchIndex(model.uiState)
             }
         }
@@ -221,7 +221,7 @@ struct ParentalSheet: View {
 
     private func ensureSearchIndex(_ st: MainUiState) {
         let rev = st.catalogRevision
-        let cnt = st.allEnabledChannels.count
+        let cnt = Int(st.enabledChannelCount)
         if cachedSearchRevision == rev && cachedSearchCount == cnt {
             return
         }

@@ -239,8 +239,11 @@ class SyncRepository(
 
     fun guideHealthSnapshot(): Map<String, SourceGuideHealthEntry> = effectiveGuideHealthStore.snapshot()
 
-    /** A9: Clear any stored offset suggestion for [sourceId] after accepting or dismissing it. */
+    /** A9: Clear any stored offset suggestion for [sourceId] after accepting it. */
     fun clearSuggestedOffset(sourceId: String) = effectiveGuideHealthStore.recordSuggestedOffset(sourceId, 0)
+
+    /** A9: Dismiss the current suggested offset for [sourceId] so unchanged refreshes keep it hidden. */
+    fun dismissSuggestedOffset(sourceId: String) = effectiveGuideHealthStore.dismissSuggestedOffset(sourceId)
 
     /** X2-01: Remove health metadata for a deleted extra XMLTV source. */
     fun removeExtraEpgHealth(extraEpgId: String) {
@@ -264,12 +267,6 @@ class SyncRepository(
      * Leaves the old list visible (never deletes rows), clears `lineupDigest` only for sources that
      * had identity changes or newly-detected divider/empty-slot rows, and stamps [PREF_CHANNEL_KEY_VERSION].
      */
-    suspend fun recomputeStoredChannelKeysIfNeeded(
-        marketPrefs: UserMarketPrefs = UserMarketPrefs(),
-    ): Int = globalSyncMutex.withLock {
-        recomputeStoredChannelKeysLocked(marketPrefs)
-    }
-
     private suspend fun recomputeStoredChannelKeysLocked(marketPrefs: UserMarketPrefs): Int {
         if (userPrefs.getString(PREF_CHANNEL_KEY_VERSION) == CHANNEL_KEY_FORMULA_VERSION) return 0
         val sources = db.playlistSourceDao().getAll()
@@ -280,38 +277,66 @@ class SyncRepository(
         val matcher = SmartChannelMapper.compileMarketMatcher(marketPrefs)
         var totalChanged = 0
         val digestsToClear = ArrayList<String>()
+        val ftsUpdates = ArrayList<com.dialbird.app.data.db.ChannelEntity>()
         for (src in sources) {
             if (SmartChannelMapper.isDispatcharrSource(src)) continue
-            val rows = db.channelDao().getBySource(src.id)
-            if (rows.isEmpty()) continue
-            val updates = ArrayList<com.dialbird.app.data.db.ChannelEntity>()
+            var afterRowId = Long.MIN_VALUE
+            var srcChanged = false
             var hasNewDivider = false
-            for (ch in rows) {
-                if (!hasNewDivider && SmartChannelMapper.isDividerOrPlaceholder(ch.title)) {
-                    hasNewDivider = true
-                }
-                val next = SmartChannelMapper.recomputeStoredRowIdentity(src, ch, matcher)
-                if (next != null) updates.add(next)
-            }
-            if (updates.isNotEmpty() || hasNewDivider) {
-                digestsToClear.add(src.id)
-            }
-            if (updates.isNotEmpty()) {
-                for (batch in updates.chunked(500)) {
-                    db.runInWriteTransaction {
-                        for (u in batch) {
-                            db.channelDao().updateChannelIdentity(
-                                channelId = u.channelId,
-                                callSign = u.callSign,
-                                network = u.network,
-                                canonicalKey = u.canonicalKey,
-                                secondaryNetworkKey = u.secondaryNetworkKey,
-                            )
-                        }
+            val keyOnlyBuffer = ArrayList<com.dialbird.app.data.db.ChannelEntity>(500)
+            suspend fun flushKeyOnly() {
+                if (keyOnlyBuffer.isEmpty()) return
+                db.runInWriteTransaction {
+                    for (u in keyOnlyBuffer) {
+                        db.channelDao().updateChannelKeysOnly(
+                            channelId = u.channelId,
+                            canonicalKey = u.canonicalKey,
+                            secondaryNetworkKey = u.secondaryNetworkKey,
+                        )
                     }
                 }
-                totalChanged += updates.size
+                totalChanged += keyOnlyBuffer.size
+                keyOnlyBuffer.clear()
             }
+            while (true) {
+                val page = db.channelDao().getSourceChannelsPage(src.id, afterRowId, 1024)
+                if (page.isEmpty()) break
+                for (row in page) {
+                    val ch = row.channel
+                    if (!hasNewDivider && SmartChannelMapper.isDividerOrPlaceholder(ch.title)) {
+                        hasNewDivider = true
+                    }
+                    val next = SmartChannelMapper.recomputeStoredRowIdentity(src, ch, matcher) ?: continue
+                    srcChanged = true
+                    if (next.callSign == ch.callSign && next.network == ch.network) {
+                        keyOnlyBuffer.add(next)
+                        if (keyOnlyBuffer.size >= 500) flushKeyOnly()
+                    } else {
+                        ftsUpdates.add(next)
+                    }
+                }
+                if (page.size < 1024) break
+                afterRowId = page.last().pageKey
+                kotlinx.coroutines.yield()
+            }
+            flushKeyOnly()
+            if (srcChanged || hasNewDivider) {
+                digestsToClear.add(src.id)
+            }
+        }
+        if (ftsUpdates.isNotEmpty()) {
+            db.runWithDeferredFtsRebuild(deferChannelsFts = true) {
+                for (u in ftsUpdates) {
+                    db.channelDao().updateChannelIdentity(
+                        channelId = u.channelId,
+                        callSign = u.callSign,
+                        network = u.network,
+                        canonicalKey = u.canonicalKey,
+                        secondaryNetworkKey = u.secondaryNetworkKey,
+                    )
+                }
+            }
+            totalChanged += ftsUpdates.size
         }
         if (digestsToClear.isNotEmpty() || totalChanged > 0) {
             db.runInWriteTransaction {
@@ -1347,18 +1372,26 @@ class SyncRepository(
 
     suspend fun reclassifyLocalChannelsForMarkets(marketPrefs: UserMarketPrefs) = globalSyncMutex.withLock {
         withContext(platformIoDispatcher) {
-            db.runWithDeferredFtsRebuild(deferChannelsFts = true) {
-                val sources = db.playlistSourceDao().getAll()
-                for (src in sources) {
-                    val existing = db.channelDao().getBySource(src.id)
-                    if (existing.isEmpty()) continue
-                    val rebound = SmartChannelMapper.reclassifyExistingChannels(src, existing, marketPrefs)
-                    if (rebound.isNotEmpty()) {
-                        db.channelDao().updateReclassifiedChannels(rebound)
-                        db.playlistSourceDao().clearLineupDigest(src.id)
-                    }
+            val sources = db.playlistSourceDao().getAll()
+            val reboundBySource = ArrayList<Pair<String, List<com.dialbird.app.data.db.ChannelEntity>>>()
+            for (src in sources) {
+                val existing = db.channelDao().getBySource(src.id)
+                if (existing.isEmpty()) continue
+                val rebound = SmartChannelMapper.reclassifyExistingChannels(src, existing, marketPrefs)
+                if (rebound.isNotEmpty()) {
+                    reboundBySource.add(src.id to rebound)
                 }
-                deduplicateLocked()
+            }
+            if (reboundBySource.isEmpty()) {
+                db.runInWriteTransaction { deduplicateLocked() }
+            } else {
+                db.runWithDeferredFtsRebuild(deferChannelsFts = true) {
+                    for ((srcId, rebound) in reboundBySource) {
+                        db.channelDao().updateReclassifiedChannels(rebound)
+                        db.playlistSourceDao().clearLineupDigest(srcId)
+                    }
+                    deduplicateLocked()
+                }
             }
         }
     }
@@ -1871,7 +1904,12 @@ class SyncRepository(
             toSec = nowSec + 30L * 3600L,
             limit = 12_000,
         )
-        val suggested = GuideOffsetSuggester.suggestOffsets(samples)
+        val offsetSecBySource = enabled.associate { it.id to it.epgOffsetMinutes * 60L }
+        val adjustedSamples = samples.map { row ->
+            val off = offsetSecBySource[row.sourceId] ?: 0L
+            if (off == 0L) row else row.copy(startEpochSec = row.startEpochSec + off)
+        }
+        val suggested = GuideOffsetSuggester.suggestOffsets(adjustedSamples)
         for (src in enabled) {
             val suggestion = if (src.epgOffsetMinutes == 0) (suggested[src.id] ?: 0) else 0
             effectiveGuideHealthStore.recordSuggestedOffset(src.id, suggestion)

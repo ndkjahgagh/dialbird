@@ -12,6 +12,21 @@ internal const val DESKTOP_DEFAULT_CACHE_SIZE_KB = -64_000
 internal const val DESKTOP_MMAP_SIZE_BYTES_64BIT = 268_435_456L // 256 MiB
 private const val DESKTOP_BUSY_TIMEOUT_MS = 10_000
 
+internal actual fun platformAvailableRamBytes(): Long = runCatching {
+    val osBean = java.lang.management.ManagementFactory.getOperatingSystemMXBean()
+    val sunBean = osBean as? com.sun.management.OperatingSystemMXBean
+    val free = sunBean?.freeMemorySize ?: -1L
+    if (free > 0L) {
+        free
+    } else {
+        val rt = Runtime.getRuntime()
+        val heapHeadroom = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())
+        if (heapHeadroom > 0L) heapHeadroom else -1L
+    }
+}.getOrDefault(-1L)
+
+internal actual val platformPreferTempStoreFileForVacuum: Boolean = false
+
 internal fun is64BitJvmArch(osArch: String = System.getProperty("os.arch").orEmpty()): Boolean {
     val norm = osArch.trim().lowercase()
     return norm.contains("64") || norm == "amd64" || norm == "aarch64" || norm == "arm64"

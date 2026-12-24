@@ -79,9 +79,20 @@ struct WatchNowHomeView: View {
             ? st.vodWatchlist.filter { !$0.deleted }
             : []
         let unifiedCw = st.unifiedContinueWatching
-        // P03: Bridge st.epgByChannelId once per body evaluation instead of per card or per tap closure.
-        let epgByChannel: [String: [EpgProgramEntity]] = (!favoriteChannels.isEmpty || !recentChannels.isEmpty)
-            ? st.epgByChannelId
+        // SWF-01: Bridge only the shortcut channel IDs instead of copying the entire epgByChannelId map.
+        let shortcutIds: [String] = {
+            var seen = Set<String>()
+            var ids: [String] = []
+            for ch in favoriteChannels {
+                if seen.insert(ch.channelId).inserted { ids.append(ch.channelId) }
+            }
+            for ch in recentChannels {
+                if seen.insert(ch.channelId).inserted { ids.append(ch.channelId) }
+            }
+            return ids
+        }()
+        let epgByChannel: [String: [EpgProgramEntity]] = !shortcutIds.isEmpty
+            ? AppleModelBuilders.shared.programsForChannels(state: st, ids: shortcutIds)
             : [:]
 
         ScrollView {
@@ -99,7 +110,7 @@ struct WatchNowHomeView: View {
                 VStack(alignment: .leading, spacing: 22) {
                     headerRow(st)
 
-                    if showIptv && st.visibleChannels.isEmpty && !st.isSyncing {
+                    if showIptv && st.visibleChannelCount == 0 && !st.isSyncing {
                         emptyLibraryPrompt(st)
                     }
 

@@ -254,16 +254,14 @@ internal object DialbirdMediaSourceFactory {
             val host = url.host.lowercase(Locale.US)
             val nowMs = System.currentTimeMillis()
             synchronized(lock) {
+                val list = store.getOrPut(host) { ArrayList() }
                 for (cookie in cookies) {
                     val hosts = store.values.iterator()
                     while (hosts.hasNext()) {
                         val existing = hosts.next()
                         existing.removeAll { it.name == cookie.name && it.domain == cookie.domain && it.path == cookie.path }
-                        if (existing.isEmpty()) hosts.remove()
+                        if (existing.isEmpty() && existing !== list) hosts.remove()
                     }
-                }
-                val list = store.getOrPut(host) { ArrayList() }
-                for (cookie in cookies) {
                     if (cookie.expiresAt > nowMs) {
                         list.add(cookie)
                     }

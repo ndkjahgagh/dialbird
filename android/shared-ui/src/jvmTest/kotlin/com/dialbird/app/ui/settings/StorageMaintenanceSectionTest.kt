@@ -183,4 +183,27 @@ class StorageMaintenanceSectionTest {
             onNodeWithText(label(action)).assertIsNotEnabled()
         }
     }
+
+    @Test
+    fun tightAvailableRamPromptsBeforeCompacting() = runComposeUiTest {
+        var compacts = 0
+        show(
+            onMeasure = {
+                sizes(artwork = 0L).copy(
+                    databaseBytes = 80L * mib,
+                    freelistBytes = 40L * mib,
+                    availableRamBytes = 100L * mib, // >= 72 MiB required, < 144 MiB tight threshold
+                )
+            },
+            onCompact = { compacts++; VacuumEligibility.ELIGIBLE },
+        )
+        onNodeWithText(label(Res.string.settings_storage_measure)).performClick()
+        waitForIdle()
+        onNodeWithText(label(Res.string.settings_vacuum_action)).performClick()
+        waitForIdle()
+        onNodeWithText(label(Res.string.settings_vacuum_memory)).assertIsDisplayed()
+        onNode(hasText(label(Res.string.common_cancel)) and isFocusable()).performClick()
+        waitForIdle()
+        assertEquals(0, compacts)
+    }
 }

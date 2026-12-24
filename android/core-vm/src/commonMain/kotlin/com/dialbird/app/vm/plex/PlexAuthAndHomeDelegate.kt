@@ -111,6 +111,12 @@ internal class PlexAuthAndHomeDelegate(
         ctx.showToast(message)
     }
 
+    private fun cancelPendingPlaybackPlan() {
+        ctx.plexPlaybackPlanGen.incrementAndGet()
+        ctx.plexPlaybackPlanJob?.cancel()
+        ctx.plexPlaybackPlanJob = null
+    }
+
     fun cancelAllJobs() {
         pinAuthJob?.cancel()
         pinAuthJob = null
@@ -813,6 +819,7 @@ internal class PlexAuthAndHomeDelegate(
         fun stillCurrent() = ctx.plexSessionGen.get() == committedSession && ctx.isPlexModuleEnabled() && switchAllowed()
         val published = withContext(ctx.mainImmediate) {
             if (!stillCurrent()) return@withContext false
+            cancelPendingPlaybackPlan()
             onCancelLibraryJobs()
             plexClient.clearCache()
             ctx.clearTrackedPartAndStreamSelections()
@@ -868,6 +875,7 @@ internal class PlexAuthAndHomeDelegate(
     }
 
     suspend fun onAppProfileSwitched(next: UserProfileEntity) {
+        cancelPendingPlaybackPlan()
         if (!ctx.isPlexModuleEnabled()) return
         ctx.interactiveHomeSession = null
         onCancelHomeLoadJob()

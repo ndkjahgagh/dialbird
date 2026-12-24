@@ -648,6 +648,7 @@ internal fun GuideSpotlightBanner(
     onRecordProgram: ((ChannelEntity, EpgProgramEntity) -> Unit)?,
     spotlightState: GuideSpotlightFocusState,
     channels: List<ChannelEntity>,
+    rowIndexById: Map<String, Int>? = null,
     activePreview: ChannelEntity?,
     previewAllowed: Boolean,
     guidePreviewChannelId: String?,
@@ -690,19 +691,26 @@ internal fun GuideSpotlightBanner(
     val displayGapState = if (activeHoverId != null) spotlightState.hoverGapState else spotlightState.focusedGapState
     val focusedRowIdx = spotlightState.focusedRowIndex
 
-    val channelsById = remember(channels) {
-        HashMap<String, ChannelEntity>(channels.size).apply {
-            for (ch in channels) put(ch.channelId, ch)
+    val fallbackChannelsById = remember(channels, rowIndexById) {
+        if (rowIndexById != null) {
+            null
+        } else {
+            HashMap<String, ChannelEntity>(channels.size).apply {
+                for (ch in channels) put(ch.channelId, ch)
+            }
         }
     }
-    val explicitFocused = remember(channels, channelsById, displayChannelId, activeHoverId, focusedRowIdx) {
+    val explicitFocused = remember(channels, rowIndexById, fallbackChannelsById, displayChannelId, activeHoverId, focusedRowIdx) {
+        fun lookup(id: String): ChannelEntity? =
+            if (rowIndexById != null) rowIndexById[id]?.let(channels::getOrNull)
+            else fallbackChannelsById?.get(id)
         if (displayChannelId == null) {
             null
         } else if (activeHoverId != null) {
-            channelsById[activeHoverId]
+            lookup(activeHoverId)
         } else {
             channels.getOrNull(focusedRowIdx)?.takeIf { it.channelId == displayChannelId }
-                ?: channelsById[displayChannelId]
+                ?: lookup(displayChannelId)
         }
     }
     val fCh = explicitFocused ?: activePreview ?: channels.firstOrNull()

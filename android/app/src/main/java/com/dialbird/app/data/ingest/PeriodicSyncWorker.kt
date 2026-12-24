@@ -90,9 +90,8 @@ class PeriodicSyncWorker(
         val isPlaybackBusy = com.dialbird.app.data.sync.PlaybackActivityGate.isPlaybackActiveOrRecent()
         val hasActiveLocalRecording = runSuspendCatching {
             withContext(Dispatchers.IO) {
-                db.recordingDao().getAll().any {
-                    it.status == com.dialbird.app.recording.Recording.ACTIVE &&
-                        it.sourceId != com.dialbird.app.recording.Recording.NAS_SHARED_SOURCE_ID
+                db.recordingDao().pending().any {
+                    it.status == com.dialbird.app.recording.Recording.ACTIVE
                 }
             }
         }.getOrDefault(false)

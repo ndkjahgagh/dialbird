@@ -85,7 +85,6 @@ class LiveCapture(
      * for up to this long without new media before giving up. `0` restores the old give-up-immediately behaviour.
      */
     private val reconnectOutageBudgetMs: Long = DEFAULT_RECONNECT_OUTAGE_BUDGET_MS,
-    private val onTsChunk: ((ByteArray, Int, Int) -> Unit)? = null,
     private val warnThresholdBytes: Long = RecordingDiskSpacePolicy.DEFAULT_WARN_THRESHOLD_BYTES,
     private val stopThresholdBytes: Long = RecordingDiskSpacePolicy.DEFAULT_STOP_THRESHOLD_BYTES,
     private val diskSpaceCheckIntervalMs: Long = RecordingDiskSpacePolicy.POLL_INTERVAL_MS,
@@ -422,7 +421,7 @@ class LiveCapture(
                                 activeSessionMode = "TS"
                                 rotatedOnFailover = false
                                 try {
-                                    copy(body.byteStream(), extOut, checkInternalSpace = false, alignTs188 = true, emitTsToFanOut = true)
+                                    copy(body.byteStream(), extOut, checkInternalSpace = false, alignTs188 = true)
                                 } catch (sinkErr: StorageSinkException) {
                                     if (!running()) throw sinkErr
                                     closeSafOutput()
@@ -441,7 +440,7 @@ class LiveCapture(
                                 partIndex++
                                 val writtenPartBytes = try {
                                     BufferedOutputStream(part.outputStream(), STREAM_BUFFER_BYTES).use {
-                                        copy(body.byteStream(), it, checkInternalSpace = true, alignTs188 = onTsChunk != null, emitTsToFanOut = true)
+                                        copy(body.byteStream(), it, checkInternalSpace = true)
                                     }
                                 } catch (t: Throwable) {
                                     if (part.exists() && part.length() == 0L) {
@@ -1516,7 +1515,6 @@ class LiveCapture(
         reportProgress: Boolean = true,
         alignTs188: Boolean = false,
         feedScte35: Boolean = true,
-        emitTsToFanOut: Boolean = false,
     ): Long {
         var sinceCheck = 0
         var sinceFlush = 0
@@ -1543,7 +1541,6 @@ class LiveCapture(
                     if (tsCarryLen == 188) {
                         output.write(tsCarry, 0, 188)
                         if (feedScte35) scte35Scanner.feed(tsCarry, 0, 188, nowElapsed)
-                        if (emitTsToFanOut) onTsChunk?.invoke(tsCarry, 0, 188)
                         chunkEmitted += 188
                         tsCarryLen = 0
                     }
@@ -1552,7 +1549,6 @@ class LiveCapture(
                 if (alignedLen > 0) {
                     output.write(buffer, pos, alignedLen)
                     if (feedScte35) scte35Scanner.feed(buffer, pos, alignedLen, nowElapsed)
-                    if (emitTsToFanOut) onTsChunk?.invoke(buffer, pos, alignedLen)
                     chunkEmitted += alignedLen
                     pos += alignedLen
                     rem -= alignedLen
@@ -1565,7 +1561,6 @@ class LiveCapture(
             } else {
                 output.write(buffer, 0, n)
                 if (feedScte35) scte35Scanner.feed(buffer, 0, n, nowElapsed)
-                if (emitTsToFanOut) onTsChunk?.invoke(buffer, 0, n)
                 emitted = n
             }
             written += emitted

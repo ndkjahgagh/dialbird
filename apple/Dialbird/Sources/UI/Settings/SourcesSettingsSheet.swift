@@ -150,6 +150,7 @@ struct SourcesManagerSheet: View {
                                         model.store.dismissSuggestedEpgOffset(sourceId: src.id)
                                     }
                                     .buttonStyle(.bordered)
+                                    .disabled(restricted)
                                 }
                             }
                             if !src.lastSyncError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -158,31 +159,33 @@ struct SourcesManagerSheet: View {
                                     .foregroundStyle(.red)
                                     .lineLimit(3)
                             }
-                            HStack(spacing: 10) {
-                                Button(model.loc("common_edit")) {
-                                    beginEditing(src)
-                                }
-                                .buttonStyle(.bordered)
-                                .disabled(restricted)
-                                Button(src.enabled ? model.loc("common_hide") : model.loc("common_show")) {
-                                    guard !model.uiState.isMutationRestricted else { return }
-                                    model.store.toggleSourceEnabled(source: src, enabled: !src.enabled)
-                                }
-                                .buttonStyle(.bordered)
-                                .disabled(restricted)
-                                if src.sourceType != SourceType.dispatcharr.name {
-                                    Button(model.loc("source_groups_filter_btn")) {
-                                        groupRequest = SourceGroupRequest(source: src, draftSecrets: nil)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 10) {
+                                    Button(model.loc("common_edit")) {
+                                        beginEditing(src)
                                     }
                                     .buttonStyle(.bordered)
-                                    .disabled(restricted || isSaving || model.uiState.isSyncing)
+                                    .disabled(restricted)
+                                    Button(src.enabled ? model.loc("common_hide") : model.loc("common_show")) {
+                                        guard !model.uiState.isMutationRestricted else { return }
+                                        model.store.toggleSourceEnabled(source: src, enabled: !src.enabled)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(restricted)
+                                    if src.sourceType != SourceType.dispatcharr.name {
+                                        Button(model.loc("source_groups_filter_btn")) {
+                                            groupRequest = SourceGroupRequest(source: src, draftSecrets: nil)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .disabled(restricted || isSaving || model.uiState.isSyncing)
+                                    }
+                                    Button(model.loc("common_delete"), role: .destructive) {
+                                        guard !model.uiState.isMutationRestricted else { return }
+                                        pendingDelete = src
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(restricted)
                                 }
-                                Button(model.loc("common_delete"), role: .destructive) {
-                                    guard !model.uiState.isMutationRestricted else { return }
-                                    pendingDelete = src
-                                }
-                                .buttonStyle(.bordered)
-                                .disabled(restricted)
                             }
                         }
                     }

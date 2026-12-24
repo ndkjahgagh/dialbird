@@ -1528,7 +1528,7 @@ internal fun PlayerScoreAlertPill(
                         text = alert.leagueLabel,
                         color = PlayerLiveGreen,
                         style = TabularTextStyle,
-                        fontSize = 10.sp,
+                        fontSize = if (state.isTvDevice) 12.sp else 11.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,

@@ -879,6 +879,10 @@ data class MainUiState(
 ) {
     val effectiveParentRules: ParentRules get() = ParentalGate.effectiveRules(parent, activeProfile)
 
+    val visibleChannelCount: Int get() = visibleChannels.size
+
+    val enabledChannelCount: Int get() = allEnabledChannels.size
+
     /** The locked cold-start placeholder (D-17) stays restricted even if a Kids-settings unlock slipped through. */
     val isKidsModeRestricted: Boolean
         get() = activeProfile.isKidsProfile && (!kidsSettingsUnlocked || isProfileSelectionRequired)

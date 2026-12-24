@@ -64,9 +64,6 @@ import javax.swing.JFileChooser
 import javax.swing.SwingUtilities
 import kotlin.math.roundToInt
 
-/** Cross-OS alias for [WindowsPlatformUiBridge]. */
-typealias DesktopPlatformUiBridge = WindowsPlatformUiBridge
-
 internal object Win32WindowStyle {
     private const val DWMWA_USE_IMMERSIVE_DARK_MODE = 20
     private const val DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19

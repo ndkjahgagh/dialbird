@@ -362,6 +362,22 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         forceRefresh: Boolean = false,
         onTokenRefreshed: suspend (String) -> Unit = {},
+    ): List<DispatcharrServerChannel> = fetchServerChannelsWithSession(
+        cfg = cfg,
+        secrets = secrets,
+        userAgent = userAgent,
+        forceRefresh = forceRefresh,
+        onTokenRefreshed = onTokenRefreshed,
+        tokenSession = TokenSession(secrets.dispatcharrApiToken),
+    )
+
+    private suspend fun fetchServerChannelsWithSession(
+        cfg: DispatcharrConfig,
+        secrets: SourceSecrets,
+        userAgent: String,
+        forceRefresh: Boolean,
+        onTokenRefreshed: suspend (String) -> Unit,
+        tokenSession: TokenSession,
     ): List<DispatcharrServerChannel> {
         val nowMs = Clock.System.now().toEpochMilliseconds()
         val cacheKey = DispatcharrUrls.channelsApiUrl(cfg)
@@ -380,6 +396,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             initialUrl = initialUrl,
             userAgent = userAgent,
             onTokenRefreshed = onTokenRefreshed,
+            tokenSession = tokenSession,
         ) { body ->
             out.addAll(parseChannels(body))
         }
@@ -393,6 +410,40 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         return snapshot
     }
 
+    private suspend fun enrichMissingChannelNames(
+        cfg: DispatcharrConfig,
+        secrets: SourceSecrets,
+        recordings: List<DispatcharrServerRecording>,
+        userAgent: String,
+        onTokenRefreshed: suspend (String) -> Unit,
+        tokenSession: TokenSession,
+    ): List<DispatcharrServerRecording> {
+        if (recordings.none { it.channelName.isBlank() && it.channelId > 0 }) return recordings
+        val nameById = try {
+            fetchServerChannelsWithSession(
+                cfg = cfg,
+                secrets = secrets,
+                userAgent = userAgent,
+                forceRefresh = false,
+                onTokenRefreshed = onTokenRefreshed,
+                tokenSession = tokenSession,
+            ).mapNotNull { ch -> ch.name.trim().takeIf { it.isNotEmpty() }?.let { ch.id to it } }.toMap()
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Exception) {
+            return recordings
+        }
+        if (nameById.isEmpty()) return recordings
+        return recordings.map { rec ->
+            if (rec.channelName.isBlank() && rec.channelId > 0) {
+                val resolved = nameById[rec.channelId]
+                if (resolved != null) rec.copy(channelName = resolved) else rec
+            } else {
+                rec
+            }
+        }
+    }
+
     suspend fun fetchRecordingForPlayback(
         cfg: DispatcharrConfig,
         secrets: SourceSecrets,
@@ -400,13 +451,29 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         userAgent: String,
         onTokenRefreshed: suspend (String) -> Unit,
     ): DispatcharrServerRecording? {
+        val tokenSession = TokenSession(secrets.dispatcharrApiToken)
         val body = executeWithAuthRetry(
-            cfg = cfg, secrets = secrets, url = DispatcharrUrls.recordingDetailUrl(cfg, recording.id),
-            method = "GET", jsonBody = null, userAgent = userAgent, onTokenRefreshed = onTokenRefreshed,
+            cfg = cfg,
+            secrets = secrets,
+            url = DispatcharrUrls.recordingDetailUrl(cfg, recording.id),
+            method = "GET",
+            jsonBody = null,
+            userAgent = userAgent,
+            onTokenRefreshed = onTokenRefreshed,
+            tokenSession = tokenSession,
         )
         val obj = json.parseToJsonElement(body) as? JsonObject ?: return null
-        return parseRecordingObject(cfg, obj, recording.sourceId, recording.sourceName)
+        val parsed = parseRecordingObject(cfg, obj, recording.sourceId, recording.sourceName)
             ?.takeIf { it.id == recording.id && it.channelId == recording.channelId && it.startEpochSec == recording.startEpochSec }
+            ?: return null
+        return enrichMissingChannelNames(
+            cfg = cfg,
+            secrets = secrets,
+            recordings = listOf(parsed),
+            userAgent = userAgent,
+            onTokenRefreshed = onTokenRefreshed,
+            tokenSession = tokenSession,
+        ).single()
     }
 
     suspend fun listRecordings(
@@ -446,7 +513,14 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         ) { body ->
             out.addAll(parseRecordings(cfg, body, sourceId = sourceId, sourceName = sourceName))
         }
-        return out
+        return enrichMissingChannelNames(
+            cfg = cfg,
+            secrets = secrets,
+            recordings = out,
+            userAgent = userAgent,
+            onTokenRefreshed = onTokenRefreshed,
+            tokenSession = tokenSession,
+        )
     }
 
     private suspend fun fetchPaginatedPages(

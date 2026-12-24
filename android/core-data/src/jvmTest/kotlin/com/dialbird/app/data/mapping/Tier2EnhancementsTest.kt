@@ -74,6 +74,25 @@ class Tier2EnhancementsTest {
             StorageMaintenancePolicy.VacuumEligibility.ELIGIBLE,
             StorageMaintenancePolicy.evaluateVacuumEligibility(databaseBytes = 100L, freelistBytes = 40L * 1024 * 1024, usableDiskBytes = 1_000L),
         )
+        val mib = 1024L * 1024L
+        assertEquals(
+            StorageMaintenancePolicy.VacuumEligibility.INSUFFICIENT_MEMORY,
+            StorageMaintenancePolicy.evaluateVacuumEligibility(
+                databaseBytes = 80L * mib,
+                freelistBytes = 40L * mib,
+                usableDiskBytes = 500L * mib,
+                availableRamBytes = 60L * mib, // 40 MiB compact + 32 MiB headroom = 72 MiB required
+            ),
+        )
+        assertEquals(
+            StorageMaintenancePolicy.VacuumEligibility.ELIGIBLE,
+            StorageMaintenancePolicy.evaluateVacuumEligibility(
+                databaseBytes = 80L * mib,
+                freelistBytes = 40L * mib,
+                usableDiskBytes = 500L * mib,
+                availableRamBytes = 72L * mib,
+            ),
+        )
     }
 
     @Test

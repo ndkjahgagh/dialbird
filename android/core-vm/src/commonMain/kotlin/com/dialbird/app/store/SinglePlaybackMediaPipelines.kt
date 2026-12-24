@@ -1220,6 +1220,7 @@ internal class SinglePlaybackMediaPipelines(
         preferExtAudio: Boolean = false,
         resumePlayback: Boolean? = null,
         castPartFailure: (() -> Unit)? = null,
+        allowPartSpanRetry: Boolean = true,
     ) {
         val st = store.uiStateHolder.value
         val playbackOwnerProfileId = st.activeProfile.id
@@ -1346,11 +1347,26 @@ internal class SinglePlaybackMediaPipelines(
                 } else {
                     initialQueue
                 }
+                val postQueueState = store.uiStateHolder.value
+                val postQueueEffRules = ParentalGate.effectiveRules(postQueueState.parent, postQueueState.activeProfile)
+                val postQueueEffectiveRating = ParentalGate.effectiveItemRating(effectiveRating, plexParentalRating(item, postQueueState))
+                if (store.plexController.plexPlaybackPlanGen.get() != planGen ||
+                    store.plexController.plexSessionGen.get() != sessionGen ||
+                    postQueueState.activeProfile.id != playbackOwnerProfileId ||
+                    !postQueueState.enabledModules.plex ||
+                    postQueueState.plex.homeSessionLocked ||
+                    (postQueueEffRules.restricted && postQueueEffRules.lockReplays) ||
+                    !ParentalGate.allowsVodCategory(effectiveSection, postQueueEffRules) ||
+                    !ParentalGate.allowsRating(postQueueEffectiveRating, postQueueEffRules) ||
+                    !ProfileController.allowsVodCategory(effectiveSection, postQueueState.activeProfile)
+                ) {
+                    return@launch
+                }
                 val allowedQueue = sourceQueue.filter { ep ->
-                    isPlexEpisodeAllowed(ep, effectiveSection, latestState)
+                    isPlexEpisodeAllowed(ep, effectiveSection, postQueueState)
                 }
                 val resolvedNextEpisode = nextEpisode?.takeIf { ne ->
-                    isPlexEpisodeAllowed(ne, effectiveSection, latestState)
+                    isPlexEpisodeAllowed(ne, effectiveSection, postQueueState)
                 } ?: if (allowedQueue.isNotEmpty()) {
                     val idx = allowedQueue.indexOfFirst { it.ratingKey == resolvedItem.ratingKey }
                     if (idx >= 0) allowedQueue.getOrNull(idx + 1) else null
@@ -1358,13 +1374,13 @@ internal class SinglePlaybackMediaPipelines(
                     null
                 }
                 val targetItem = if (resolvedItem.librarySectionTitle == effectiveSection &&
-                    resolvedItem.contentRating == latestEffectiveRating
+                    resolvedItem.contentRating == postQueueEffectiveRating
                 ) {
                     resolvedItem
                 } else {
                     resolvedItem.copy(
                         librarySectionTitle = effectiveSection,
-                        contentRating = latestEffectiveRating,
+                        contentRating = postQueueEffectiveRating,
                     )
                 }
                 val target = ActivePlaybackTarget.PlexItemTarget(
@@ -1375,11 +1391,11 @@ internal class SinglePlaybackMediaPipelines(
                 )
                 // Planning may take time. Sample the current playback clock and pause state at handoff.
                 val handoff = if (replacingSession != null) {
-                    if (!store.hostLifecycle.isHostForeground || latestState.cast.isConnectingOrConnected) return@launch
+                    if (!store.hostLifecycle.isHostForeground || postQueueState.cast.isConnectingOrConnected) return@launch
                     PlexTrackHandoff.capture(
                         previous = replacingSession,
                         current = store.activeTarget,
-                        player = latestState.singlePlayer,
+                        player = postQueueState.singlePlayer,
                         currentPositionMs = if (store.playbackEngine.hasSlot(0)) {
                             store.slot0HandleInternal().currentPositionMs()?.let(playback::playerTitlePosition)
                         } else null,
@@ -1390,6 +1406,32 @@ internal class SinglePlaybackMediaPipelines(
                 val resumePosMs = exactPosition ?: handoff?.positionMs ?:
                     if (incomplete) PlaybackConstants.TIME_UNSET else startAt(resolvedItem)
                 if (resumePosMs != PlaybackConstants.TIME_UNSET && plan.partSpan?.contains(resumePosMs.coerceAtLeast(0L)) == false) {
+                    if (replacingSession != null && castPartFailure == null && allowPartSpanRetry) {
+                        val retryPosMs = resumePosMs.coerceAtLeast(0L)
+                        candidate?.let { store.plexController.settlePlayback(it, false, null, null) }
+                        candidate = null
+                        planPlexPlayback(
+                            item = targetItem,
+                            nextEpisode = resolvedNextEpisode,
+                            episodeQueue = allowedQueue,
+                            startOver = false,
+                            modeOverride = modeOverride,
+                            overrideStartPositionMs = retryPosMs,
+                            selectedAudioStreamId = selectedAudioStreamId,
+                            selectedSubtitleStreamId = selectedSubtitleStreamId,
+                            replacingSession = replacingSession,
+                            automaticSubtitles = automaticSubtitles,
+                            exactPosition = retryPosMs,
+                            resumeAfterEnd = resumeAfterEnd,
+                            videoDecoderOverride = videoDecoderOverride,
+                            preferExtAudio = preferExtAudio,
+                            resumePlayback = resumePlayback ?: !(handoff?.paused == true),
+                            castPartFailure = null,
+                            allowPartSpanRetry = false,
+                        )
+                    } else {
+                        reportPlanningFailure(item.ratingKey, store.str(VmStringKey.PLEX_ERR_PLAYBACK_FAILED))
+                    }
                     return@launch
                 }
                 val effectivePlayWhenReady = resumePlayback ?: (!(!resumeAfterEnd && handoff?.paused == true))

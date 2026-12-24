@@ -2144,7 +2144,7 @@ class LibMpvPlaybackEngine(
                                 channelId = config.channelId,
                                 isLive = config.isLive,
                                 isMultiView = config.isMultiView,
-                                format = if (config.forcedFormat != StreamFormat.AUTO) config.forcedFormat else guessFormat(resolvedReq.url),
+                                format = if (config.forcedFormat != StreamFormat.AUTO) config.forcedFormat else guessFormat(resolvedReq.url, config.isLive),
                                 status = SlotPlaybackStatus.BUFFERING,
                                 playWhenReady = playWhenReady,
                                 isPlaying = false,
@@ -2246,12 +2246,8 @@ class LibMpvPlaybackEngine(
             }
         }
 
-        private fun guessFormat(url: String): StreamFormat = when {
-            url.contains(".m3u8", ignoreCase = true) -> StreamFormat.HLS
-            url.contains(".mpd", ignoreCase = true) -> StreamFormat.DASH
-            url.contains(".ts", ignoreCase = true) -> StreamFormat.PROGRESSIVE_TS
-            else -> StreamFormat.PROGRESSIVE_GENERIC
-        }
+        private fun guessFormat(url: String, isLive: Boolean = false): StreamFormat =
+            guessStreamFormat(url, isLive)
 
         private fun applyDecoderModeLocked(mpv: Pointer, mode: VideoDecoderMode) {
             val hw = when (mode) {
@@ -3111,6 +3107,20 @@ class LibMpvPlaybackEngine(
 
         fun rewritePlexDirectForMpv(url: String): Pair<String, String?> =
             LanHostAddressPolicy.rewritePlexDirectForMpv(url)
+
+        internal fun guessStreamFormat(url: String, isLive: Boolean = false): StreamFormat {
+            val path = url.substringBefore('#').substringBefore('?').lowercase(Locale.ROOT)
+            val lastSegment = path.substringAfterLast('/')
+            val isExtensionless = lastSegment.isNotEmpty() && '.' !in lastSegment
+            return when {
+                path.endsWith(".m3u8") || path.contains(".m3u8/") -> StreamFormat.HLS
+                path.endsWith(".mpd") || path.contains(".mpd/") -> StreamFormat.DASH
+                path.endsWith(".ts") || path.contains(".ts/") -> StreamFormat.PROGRESSIVE_TS
+                isLive && isExtensionless &&
+                    (path.contains("/proxy/ts/stream/") || path.contains("/live/")) -> StreamFormat.PROGRESSIVE_TS
+                else -> StreamFormat.PROGRESSIVE_GENERIC
+            }
+        }
 
         fun isPlexSmbUri(uriString: String?): Boolean =
             MpvSlotSecurity.isPlexSmbUri(uriString)

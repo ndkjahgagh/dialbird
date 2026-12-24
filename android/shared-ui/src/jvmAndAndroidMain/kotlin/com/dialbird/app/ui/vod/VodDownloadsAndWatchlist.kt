@@ -52,6 +52,7 @@ import com.dialbird.app.ContinueWatchingSource
 import com.dialbird.app.MainUiState
 import com.dialbird.app.UnifiedContinueWatchingItem
 import com.dialbird.app.data.config.VodWatchlistItem
+import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.ui.DialbirdConfirmDialog
@@ -74,6 +75,10 @@ import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.vm.OfflineDownloadPolicy
 import com.dialbird.shared.ui.generated.resources.*
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import org.jetbrains.compose.resources.stringResource
 import java.util.Locale
 
@@ -98,10 +103,41 @@ internal fun formatDownloadBytes(bytes: Long): String {
     }
 }
 
+private fun parseCatchupChannelId(itemId: String): String? = runCatching {
+    (Json.parseToJsonElement(itemId) as? JsonObject)
+        ?.get("channelId")
+        ?.let { (it as? JsonPrimitive)?.contentOrNull }
+        ?.takeIf(String::isNotEmpty)
+}.getOrNull()
+
+internal fun buildCatchupDownloadChannelMap(
+    downloads: List<VodDownloadEntity>,
+    channels: List<ChannelEntity>,
+): Map<String, ChannelEntity>? {
+    if (downloads.isEmpty()) return null
+    var wantedSourcesById: HashMap<String, String>? = null
+    for (dl in downloads) {
+        if (dl.itemKind == com.dialbird.app.vod.VodDownloadManager.CATCHUP) {
+            val channelId = parseCatchupChannelId(dl.itemId) ?: continue
+            val map = wantedSourcesById ?: HashMap<String, String>().also { wantedSourcesById = it }
+            map.putIfAbsent(channelId, dl.sourceId)
+        }
+    }
+    val targets = wantedSourcesById ?: return null
+    val found = HashMap<String, ChannelEntity>(targets.size * 2)
+    for (ch in channels) {
+        if (targets[ch.channelId] == ch.sourceId) {
+            found[ch.channelId] = ch
+            if (found.size == targets.size) break
+        }
+    }
+    return found
+}
+
 internal fun canMutateOfflineDownload(
     dl: VodDownloadEntity,
     state: MainUiState?,
-    channelById: Map<String, com.dialbird.app.data.db.ChannelEntity>? = null,
+    channelById: Map<String, ChannelEntity>? = null,
 ): Boolean = state != null && !state.isMutationRestricted && OfflineDownloadPolicy.canMutate(dl, state, channelById)
 
 internal fun canDeleteOrPauseOfflineDownload(dl: VodDownloadEntity, state: MainUiState?): Boolean =
@@ -126,8 +162,8 @@ internal fun VodDownloadsBody(
 ) {
     val uniqueDownloads = remember(downloads) { downloads.distinctBy { it.downloadId } }
     val catchupChannelById = remember(uniqueDownloads, state?.allEnabledChannels) {
-        if (state != null && uniqueDownloads.any { it.itemKind == com.dialbird.app.vod.VodDownloadManager.CATCHUP }) {
-            state.allEnabledChannels.associateBy { it.channelId }
+        if (state != null) {
+            buildCatchupDownloadChannelMap(uniqueDownloads, state.allEnabledChannels)
         } else {
             null
         }

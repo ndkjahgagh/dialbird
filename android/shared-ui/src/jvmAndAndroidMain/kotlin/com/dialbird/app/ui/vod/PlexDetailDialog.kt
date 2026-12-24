@@ -58,11 +58,11 @@ import com.dialbird.app.plex.PlexMediaStream
 import com.dialbird.app.plex.PlexPartSpan
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdChevronGlyph
+import com.dialbird.app.ui.DialbirdConfirmDialog
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.height
-import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.draw.drawBehind
@@ -133,7 +133,25 @@ internal fun PlexDetailDialog(
     val episodes = remember(visibleChildren) { visibleChildren.filter { it.isPlayableEpisode() } }
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     var refreshed by remember(originalTarget?.ratingKey, plex.sessionRevision) { mutableStateOf<PlexMediaItem?>(null) }
-    val loadedTarget = refreshed ?: originalTarget
+    var refreshedAtWatchedState by remember(originalTarget?.ratingKey, plex.sessionRevision) {
+        mutableStateOf<Triple<Int, Long, Int>?>(null)
+    }
+    val originalWatchedState = originalTarget?.let { Triple(it.viewCount, it.viewOffsetMs, it.viewedLeafCount) }
+    val loadedTarget = refreshed?.let { r ->
+        if (originalTarget != null &&
+            originalTarget.ratingKey == r.ratingKey &&
+            refreshedAtWatchedState != null &&
+            originalWatchedState != refreshedAtWatchedState
+        ) {
+            r.copy(
+                viewCount = originalTarget.viewCount,
+                viewOffsetMs = originalTarget.viewOffsetMs,
+                viewedLeafCount = originalTarget.viewedLeafCount,
+            )
+        } else {
+            r
+        }
+    } ?: originalTarget
     // A reload marks the server's default version again, so the viewer's choice is applied on top of it.
     var chosenPartId by remember(loadedTarget?.ratingKey, plex.sessionRevision) {
         mutableStateOf(loadedTarget?.let { viewModel.plexController.selectedPartIdFor(it.ratingKey) })
@@ -170,17 +188,21 @@ internal fun PlexDetailDialog(
     val primaryActionFocus = remember { FocusRequester() }
     val listState = rememberLazyListState()
     val drillFocus = remember { FocusRequester() }
-    var inSeason by remember(item.ratingKey, plex.sessionRevision) { mutableStateOf(false) }
-    var restoreChildFocus by remember(item.ratingKey, plex.sessionRevision) { mutableStateOf(false) }
-    LaunchedEffect(restoreChildFocus, inSeason, visibleChildren) {
-        if (!restoreChildFocus || visibleChildren.isEmpty()) return@LaunchedEffect
-        if (inSeason != visibleChildren.first().isPlayableEpisode()) return@LaunchedEffect
-        withFrameNanos { }
-        val childStart = listState.layoutInfo.totalItemsCount - visibleChildren.size
-        if (childStart >= 0) listState.scrollToItem(childStart)
-        withFrameNanos { }
-        runCatching { drillFocus.requestFocus() }
-        restoreChildFocus = false
+    val inSeason = item.type.equals("show", ignoreCase = true) &&
+        visibleChildren.isNotEmpty() &&
+        visibleChildren.first().isPlayableEpisode()
+    var pendingDrillIsEpisode by remember(item.ratingKey, plex.sessionRevision) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(pendingDrillIsEpisode, plex.isLoadingDetail, visibleChildren) {
+        val targetIsEpisode = pendingDrillIsEpisode ?: return@LaunchedEffect
+        if (plex.isLoadingDetail) return@LaunchedEffect
+        if (visibleChildren.isNotEmpty() && visibleChildren.first().isPlayableEpisode() == targetIsEpisode) {
+            withFrameNanos { }
+            val childStart = listState.layoutInfo.totalItemsCount - visibleChildren.size
+            if (childStart >= 0) listState.scrollToItem(childStart)
+            withFrameNanos { }
+            runCatching { drillFocus.requestFocus() }
+        }
+        pendingDrillIsEpisode = null
     }
     val hasPrimaryFocusTarget = playableTarget != null || (isShowOrSeason && visibleChildren.isNotEmpty())
 
@@ -318,6 +340,17 @@ internal fun PlexDetailDialog(
                     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(color = DialbirdAccentText)
                     }
+                }
+            }
+            val detailError = plex.errorMessage?.takeIf { !plex.isLoadingDetail && it.isNotBlank() }
+            if (detailError != null) {
+                item(key = "plex_detail_error") {
+                    Text(
+                        text = detailError,
+                        color = DialbirdRose,
+                        fontSize = 12.sp,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
                 }
             }
 
@@ -489,6 +522,7 @@ internal fun PlexDetailDialog(
                         // Stay on the version the subtitle was added to.
                         chosenPartId = targetPartId ?: chosenPartId
                         refreshed = media
+                        refreshedAtWatchedState = originalWatchedState
                         selectedSubId = id
                     }
                 }
@@ -562,7 +596,8 @@ internal fun PlexDetailDialog(
                                 enabled = !markWatchedBusy,
                                 onClick = {
                                     markWatchedFailed = false
-                                    if (isShowOrSeason) {
+                                    val hasAutoDeleteRule = existingRule?.enabled == true && existingRule.autoDeleteWatchedAndSynced
+                                    if (isShowOrSeason || (targetWatched && hasAutoDeleteRule)) {
                                         confirmMarkWatchedTarget = currentItem to targetWatched
                                     } else {
                                         markWatchedBusy = true
@@ -644,7 +679,13 @@ internal fun PlexDetailDialog(
                             }
                         }
                         if (downloadTarget != null && showDownloadQualities) {
-                            val modes = remember(downloadTarget.ratingKey, downloadTarget.primaryPart?.id) {
+                            val modes = remember(
+                                downloadTarget.ratingKey,
+                                downloadTarget.primaryPart?.id,
+                                downloadTarget.primaryPart?.sizeBytes,
+                                downloadTarget.primaryPart?.durationMs,
+                                downloadTarget.durationMs,
+                            ) {
                                 PlexDownloadSizing.selectableModes(
                                     item = downloadTarget,
                                     part = downloadTarget.primaryPart,
@@ -704,8 +745,7 @@ internal fun PlexDetailDialog(
                     DialbirdActionPill(
                         label = stringResource(Res.string.common_back) + " · " + stringResource(Res.string.plex_seasons_heading),
                         onClick = {
-                            inSeason = false
-                            restoreChildFocus = true
+                            pendingDrillIsEpisode = false
                             onLoadChildren(item.ratingKey)
                         },
                     )
@@ -740,8 +780,7 @@ internal fun PlexDetailDialog(
                         },
                         onClick = {
                             if (child.type.equals("season", ignoreCase = true)) {
-                                inSeason = true
-                                restoreChildFocus = true
+                                pendingDrillIsEpisode = true
                                 onLoadChildren(child.ratingKey)
                             } else {
                                 play(child)
@@ -859,54 +898,38 @@ internal fun PlexDetailDialog(
     }
 
     confirmMarkWatchedTarget?.let { (target, watched) ->
+        val targetIsContainer = target.type.equals("show", ignoreCase = true) || target.type.equals("season", ignoreCase = true)
         val showRuleWarning = watched && existingRule?.enabled == true && existingRule.autoDeleteWatchedAndSynced
-        AlertDialog(
-            onDismissRequest = { if (!markWatchedBusy) confirmMarkWatchedTarget = null },
-            title = {
-                Text(
-                    stringResource(
-                        if (watched) Res.string.vod_mark_all_watched_title else Res.string.vod_mark_all_unwatched_title,
-                    ),
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(stringResource(Res.string.vod_mark_all_confirm_body, target.title))
-                    if (showRuleWarning) {
-                        Text(
-                            stringResource(Res.string.vod_mark_watched_smart_rule_warning),
-                            color = DialbirdGold,
-                            fontSize = 12.sp,
-                        )
-                    }
+        val warningText = if (showRuleWarning) stringResource(Res.string.vod_mark_watched_smart_rule_warning) else null
+        val baseBody = if (targetIsContainer) {
+            stringResource(Res.string.vod_mark_all_confirm_body, target.title)
+        } else {
+            target.title
+        }
+        val bodyText = if (warningText != null) "$baseBody\n\n$warningText" else baseBody
+        DialbirdConfirmDialog(
+            title = stringResource(
+                when {
+                    targetIsContainer && watched -> Res.string.vod_mark_all_watched_title
+                    targetIsContainer -> Res.string.vod_mark_all_unwatched_title
+                    watched -> Res.string.vod_mark_watched
+                    else -> Res.string.vod_mark_unwatched
+                },
+            ),
+            body = bodyText,
+            confirmLabel = stringResource(if (watched) Res.string.vod_mark_watched else Res.string.vod_mark_unwatched),
+            cancelLabel = stringResource(Res.string.common_cancel),
+            onConfirm = {
+                if (markWatchedBusy) return@DialbirdConfirmDialog
+                confirmMarkWatchedTarget = null
+                markWatchedBusy = true
+                actionScope.launch {
+                    val ok = onToggleWatched?.invoke(target, watched) == true
+                    markWatchedBusy = false
+                    markWatchedFailed = !ok
                 }
             },
-            confirmButton = {
-                DialbirdActionPill(
-                    label = stringResource(
-                        if (watched) Res.string.vod_mark_watched else Res.string.vod_mark_unwatched,
-                    ),
-                    selected = true,
-                    accentTint = DialbirdLiveGreen,
-                    enabled = !markWatchedBusy,
-                    onClick = {
-                        confirmMarkWatchedTarget = null
-                        markWatchedBusy = true
-                        actionScope.launch {
-                            val ok = onToggleWatched?.invoke(target, watched) == true
-                            markWatchedBusy = false
-                            markWatchedFailed = !ok
-                        }
-                    },
-                )
-            },
-            dismissButton = {
-                DialbirdActionPill(
-                    label = stringResource(Res.string.common_cancel),
-                    enabled = !markWatchedBusy,
-                    onClick = { confirmMarkWatchedTarget = null },
-                )
-            },
+            onDismiss = { if (!markWatchedBusy) confirmMarkWatchedTarget = null },
         )
     }
 }

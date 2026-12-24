@@ -127,7 +127,6 @@ internal object LibMpvNative {
     val LINUX_LIB_NAMES = listOf("libmpv.so.2", "libmpv.so")
 
     // mpv_format
-    const val MPV_FORMAT_NONE = 0
     const val MPV_FORMAT_STRING = 1
     const val MPV_FORMAT_FLAG = 3
     const val MPV_FORMAT_INT64 = 4
@@ -142,7 +141,6 @@ internal object LibMpvNative {
     const val MPV_EVENT_START_FILE = 6
     const val MPV_EVENT_END_FILE = 7
     const val MPV_EVENT_FILE_LOADED = 8
-    const val MPV_EVENT_IDLE = 11
     const val MPV_EVENT_VIDEO_RECONFIG = 17
     const val MPV_EVENT_AUDIO_RECONFIG = 18
     const val MPV_EVENT_SEEK = 20
@@ -151,8 +149,6 @@ internal object LibMpvNative {
 
     // mpv_end_file_reason
     const val MPV_END_FILE_REASON_EOF = 0
-    const val MPV_END_FILE_REASON_STOP = 2
-    const val MPV_END_FILE_REASON_QUIT = 3
     const val MPV_END_FILE_REASON_ERROR = 4
     const val MPV_ERROR_UNKNOWN_FORMAT = -17
 
@@ -163,7 +159,6 @@ internal object LibMpvNative {
     const val MPV_RENDER_PARAM_OPENGL_FBO = 3
     const val MPV_RENDER_PARAM_FLIP_Y = 4
     const val MPV_RENDER_PARAM_ADVANCED_CONTROL = 10
-    const val MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME = 12
     const val MPV_RENDER_PARAM_SW_SIZE = 17
     const val MPV_RENDER_PARAM_SW_FORMAT = 18
     const val MPV_RENDER_PARAM_SW_STRIDE = 19

@@ -134,6 +134,9 @@ fun OnDemandScreen(
     val showJellyfin = mods.jellyfin && state.jellyfin.isConfigured
     val totalSources = (if (showPlex) 1 else 0) + (if (showJellyfin) 1 else 0) + vodSources.size
     val activeWatchlist = remember(state.vodWatchlist) { state.vodWatchlist.filter { !it.deleted } }
+    val catchupChannelById = remember(state.vodDownloads, state.allEnabledChannels) {
+        buildCatchupDownloadChannelMap(state.vodDownloads, state.allEnabledChannels)
+    }
     val accessibleDownloads = remember(
         state.vodDownloads,
         state.parent,
@@ -142,11 +145,11 @@ fun OnDemandScreen(
         state.jellyfin,
         state.sources,
         state.unifiedContinueWatching,
-        state.allEnabledChannels,
+        catchupChannelById,
         state.isProfileSelectionRequired,
     ) {
         state.vodDownloads
-            .filter { dl -> OfflineDownloadPolicy.canAccess(dl, state) }
+            .filter { dl -> OfflineDownloadPolicy.canAccess(dl, state, catchupChannelById) }
             .distinctBy { it.downloadId }
     }
     val showWatchlistTab = !mods.isPlexOnly && (activeWatchlist.isNotEmpty() || state.unifiedContinueWatching.isNotEmpty())

@@ -268,14 +268,25 @@ fun SourceEditorDialog(
     }
 
     var dispatcharrUrl by remember(existingId, presetType) { mutableStateOf(existingSecrets.dispatcharrUrl) }
+    val savedDispatcharrBase = remember(existingId, existingIsDispatcharr, existingSecrets.dispatcharrUrl) {
+        if (existingIsDispatcharr && existingSecrets.dispatcharrUrl.isNotBlank()) {
+            DispatcharrUrls.normalizeBaseUrl(existingSecrets.dispatcharrUrl)?.baseUrl
+                ?: existingSecrets.dispatcharrUrl.trim()
+        } else {
+            null
+        }
+    }
     var dispatcharrProfile by remember(existingId, presetType) { mutableStateOf(existingSecrets.dispatcharrProfile) }
     var dispatcharrUser by remember(existingId, presetType) { mutableStateOf(existingDispatcharrUser) }
     var dispatcharrPass by remember(existingId, presetType) { mutableStateOf(existingDispatcharrPass) }
     var dispatcharrApiUser by remember(existingId, presetType) { mutableStateOf(existingDispatcharrApiUser) }
     var dispatcharrApiPass by remember(existingId, presetType) { mutableStateOf(existingDispatcharrApiPass) }
     var dispatcharrApiToken by remember(existingId, presetType) { mutableStateOf(existingDispatcharrApiToken) }
+    val currentDispatcharrBase = DispatcharrUrls.normalizeBaseUrl(dispatcharrUrl)?.baseUrl
+        ?: dispatcharrUrl.trim()
+    val dispatcharrUrlChanged = savedDispatcharrBase != null && currentDispatcharrBase != savedDispatcharrBase
     val effectiveDispatcharrToken = if (dispatcharrApiToken == existingDispatcharrApiToken &&
-        (dispatcharrApiUser != existingDispatcharrApiUser || dispatcharrApiPass != existingDispatcharrApiPass)
+        (dispatcharrUrlChanged || dispatcharrApiUser != existingDispatcharrApiUser || dispatcharrApiPass != existingDispatcharrApiPass)
     ) "" else dispatcharrApiToken
     var showDispatcharrApiSecrets by remember(existingId, presetType) { mutableStateOf(false) }
     var dispatcharrAutoConnections by remember(existingId, presetType) { mutableStateOf(existingDispatcharrAuto) }
@@ -316,6 +327,28 @@ fun SourceEditorDialog(
     var validationError by remember(existingId, presetType) { mutableStateOf<String?>(null) }
     var showDiscardConfirm by remember(existingId, presetType) { mutableStateOf(false) }
     var showExpiryDatePicker by remember(existingId, presetType) { mutableStateOf(false) }
+
+    fun updateDispatcharrUrl(updated: String) {
+        // Avoid reusing stored XC/API credentials or tokens on a replacement server (DA-6).
+        val oldNorm = DispatcharrUrls.normalizeBaseUrl(dispatcharrUrl)?.baseUrl ?: dispatcharrUrl.trim()
+        val newNorm = DispatcharrUrls.normalizeBaseUrl(updated)?.baseUrl ?: updated.trim()
+        if (savedDispatcharrBase != null && oldNorm == savedDispatcharrBase && newNorm != savedDispatcharrBase) {
+            dispatcharrUser = ""
+            dispatcharrPass = ""
+            dispatcharrApiUser = ""
+            dispatcharrApiPass = ""
+            dispatcharrApiToken = ""
+            showDispatcharrPass = false
+            showDispatcharrApiSecrets = false
+        }
+        dispatcharrUrl = updated
+        dispatcharrScan.cancel()
+        dispatcharrTestJob?.cancel()
+        dispatcharrTestSeq++
+        testingDispatcharr = false
+        dispatcharrTestMessage = null
+        validationError = null
+    }
 
     val manualLimitChanged = (sourceType != SourceType.DISPATCHARR || !dispatcharrAutoConnections) &&
         maxConnections != existingManualLimit
@@ -753,15 +786,7 @@ fun SourceEditorDialog(
                         )
                         SourceTextField(
                             value = dispatcharrUrl,
-                            onValueChange = {
-                                dispatcharrUrl = it
-                                dispatcharrScan.cancel()
-                                dispatcharrTestJob?.cancel()
-                                dispatcharrTestSeq++
-                                testingDispatcharr = false
-                                dispatcharrTestMessage = null
-                                validationError = null
-                            },
+                            onValueChange = ::updateDispatcharrUrl,
                             enabled = fieldsEnabled,
                             label = { Text(stringResource(Res.string.source_dispatcharr_url_label)) },
                             placeholder = {
@@ -1014,13 +1039,7 @@ fun SourceEditorDialog(
                                         accentTint = DialbirdGold,
                                         enabled = fieldsEnabled,
                                     ) {
-                                        dispatcharrUrl = server.baseUrl
-                                        dispatcharrScan.cancel()
-                                        dispatcharrTestJob?.cancel()
-                                        dispatcharrTestSeq++
-                                        testingDispatcharr = false
-                                        dispatcharrTestMessage = null
-                                        validationError = null
+                                        updateDispatcharrUrl(server.baseUrl)
                                     }
                                 }
                             }

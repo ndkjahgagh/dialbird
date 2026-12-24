@@ -123,6 +123,7 @@ import com.dialbird.app.store.SinglePlaybackCoordinator
 import com.dialbird.app.store.StreamFormatHintCache
 import com.dialbird.app.store.UiStateHolder
 import com.dialbird.app.ui.theme.AppThemeMode
+import com.dialbird.app.vm.DispatcharrPlayback
 import com.dialbird.app.vm.DvrController
 import com.dialbird.app.vm.IptvVodController
 import com.dialbird.app.vm.JellyfinController
@@ -1168,6 +1169,7 @@ class DialbirdStore(
                 offlineDownloadsBytes = dirs.offlineDownloadsBytes,
                 recordingsBytes = dirs.recordingsBytes,
                 usableDiskBytes = storePlatform.usableDiskBytes(),
+                availableRamBytes = DialbirdDatabase.availableRamBytes(),
             )
         }
     }
@@ -1199,7 +1201,12 @@ class DialbirdStore(
         if (SyncRepository.hasRunningRecordingsHook()) return null
         if (!SyncRepository.globalSyncMutex.tryLock()) return null
         return try {
-            DialbirdDatabase.runSafeVacuum(db, usableDiskBytes = storePlatform.usableDiskBytes(), force = force)
+            DialbirdDatabase.runSafeVacuum(
+                db = db,
+                usableDiskBytes = storePlatform.usableDiskBytes(),
+                force = force,
+                availableRamBytes = DialbirdDatabase.availableRamBytes(),
+            )
         } finally {
             SyncRepository.globalSyncMutex.unlock()
         }
@@ -1365,6 +1372,20 @@ class DialbirdStore(
     suspend fun resolveDispatcharrRecordingPlayback(
         rec: DispatcharrServerRecording,
     ): Triple<String, Map<String, String>, String>? = dvr.resolveDispatcharrRecordingPlayback(rec)
+    suspend fun openDispatcharrPlayback(
+        rec: DispatcharrServerRecording,
+        profileId: String,
+        restart: Boolean,
+    ): DispatcharrPlayback? = dvr.openDispatcharrPlayback(rec, profileId, restart)
+    fun saveDispatcharrProgress(
+        session: DispatcharrPlayback,
+        positionMs: Long,
+        durationMs: Long,
+        ended: Boolean,
+        restart: Boolean = false,
+    ) = dvr.saveDispatcharrProgress(session, positionMs, durationMs, ended, restart)
+    fun isDispatcharrPlaybackCurrent(session: DispatcharrPlayback): Boolean =
+        dvr.isDispatcharrPlaybackCurrent(session)
     fun addAutoDvrRule(
         label: String,
         ruleType: String,

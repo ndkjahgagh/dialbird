@@ -895,7 +895,7 @@ private fun PopOutMultiViewTileSurface(
             Text(
                 text = if (isAudio) desktopStrings.audioActive else desktopStrings.clickForAudio,
                 color = if (isAudio) videoAccent else Color(0xFF94A8BE),
-                fontSize = 10.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
             )
         }

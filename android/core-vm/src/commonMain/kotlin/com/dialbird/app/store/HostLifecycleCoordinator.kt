@@ -532,9 +532,10 @@ internal class HostLifecycleCoordinator(
         val state0 = store.slotState0Internal()
         val hasSlot0 = store.playbackEngine.hasSlot(0)
         if (hasSlot0 && state0 != null) {
-            pausedByBackgroundStop = (state0.playWhenReady || wasAfrPaused) &&
+            val wantsResume = state0.playWhenReady || wasAfrPaused || (hadPendingOpen && !state.singlePlayer.isPaused)
+            pausedByBackgroundStop = wantsResume &&
                 (state.singlePlayer.errorMessage == null || wasRecovering) &&
-                (state0.status != SlotPlaybackStatus.ENDED || wasRecovering)
+                (state0.status != SlotPlaybackStatus.ENDED || wasRecovering || hadPendingOpen)
             store.slot0HandleInternal().stop(clearItems = false)
         } else if (hadPendingOpen) {
             pausedByBackgroundStop = state.singlePlayer.errorMessage == null || wasRecovering

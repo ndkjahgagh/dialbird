@@ -105,6 +105,38 @@ fun clubhouseFieldColors(): TextFieldColors {
  * - Pressing Back/Escape or IME Done exits Edit Mode back to Browse Mode without dismissing dialogs.
  * - Supports [isError] / [errorMessage] semantics and [editTrigger] (for Ctrl+F hardware shortcut).
  */
+internal class PendingEchoQueue(private val maxSize: Int = DEFAULT_MAX_SIZE) {
+    private val queue = ArrayDeque<String>()
+
+    fun recordEmit(text: String) {
+        while (queue.size >= maxSize) {
+            queue.removeFirst()
+        }
+        queue.addLast(text)
+    }
+
+    /**
+     * Returns true when [incoming] matches a pending local emit in FIFO order, discarding
+     * any earlier coalesced entries so stale echoes cannot later masquerade as external updates.
+     */
+    fun consumeEcho(incoming: String): Boolean {
+        val idx = queue.indexOfFirst { it == incoming }
+        if (idx < 0) return false
+        repeat(idx + 1) { queue.removeFirst() }
+        return true
+    }
+
+    fun clear() {
+        queue.clear()
+    }
+
+    val size: Int get() = queue.size
+
+    companion object {
+        const val DEFAULT_MAX_SIZE = 64
+    }
+}
+
 private class ClubhouseFieldKeyState {
     var imeRequestedThisEdit: Boolean = false
     var imeSeenWhileEditing: Boolean = false
@@ -156,17 +188,19 @@ fun ClubhouseTextField(
     var hasFocus by remember { mutableStateOf(false) }
     val keyState = remember { ClubhouseFieldKeyState() }
     var textFieldValue by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
-    var lastEmittedValue by remember { mutableStateOf(value) }
+    val pendingEchoes = remember { PendingEchoQueue() }
     var lastExternalValue by remember { mutableStateOf(value) }
 
-    // Sync genuine external updates without clobbering newer bursts when our own async echo arrives late.
+    // Sync genuine external updates without clobbering newer bursts when our own async echoes arrive late.
     LaunchedEffect(value) {
-        val isEchoOfOwnEdit = value == lastEmittedValue
+        val isEchoOfOwnEdit = pendingEchoes.consumeEcho(value)
         val isExternalChange = value != lastExternalValue && !isEchoOfOwnEdit
         lastExternalValue = value
-        if (isExternalChange && textFieldValue.text != value) {
-            textFieldValue = TextFieldValue(text = value, selection = TextRange(value.length))
-            lastEmittedValue = value
+        if (isExternalChange) {
+            pendingEchoes.clear()
+            if (textFieldValue.text != value) {
+                textFieldValue = TextFieldValue(text = value, selection = TextRange(value.length))
+            }
         }
     }
     // Re-sync after two idle frames only if the caller genuinely rejected/filtered the edit (no newer keystroke).
@@ -179,7 +213,7 @@ fun ClubhouseTextField(
                 val selStart = textFieldValue.selection.start.coerceIn(0, value.length)
                 val selEnd = textFieldValue.selection.end.coerceIn(0, value.length)
                 textFieldValue = TextFieldValue(text = value, selection = TextRange(selStart, selEnd))
-                lastEmittedValue = value
+                pendingEchoes.clear()
             }
         }
     }
@@ -342,7 +376,7 @@ fun ClubhouseTextField(
                                     val changed = next.text != textFieldValue.text
                                     textFieldValue = next
                                     if (changed) {
-                                        lastEmittedValue = next.text
+                                        pendingEchoes.recordEmit(next.text)
                                         onValueChange(next.text)
                                     }
                                 }
@@ -364,7 +398,7 @@ fun ClubhouseTextField(
                                     is DialbirdKeyCharResult.Printable -> {
                                         val nextText = textFieldValue.text + kcRes.text
                                         textFieldValue = TextFieldValue(nextText, TextRange(nextText.length))
-                                        lastEmittedValue = nextText
+                                        pendingEchoes.recordEmit(nextText)
                                         onValueChange(nextText)
                                         keyState.imeRequestedThisEdit = true
                                         editing = true
@@ -548,7 +582,7 @@ fun ClubhouseTextField(
             val textChanged = next.text != textFieldValue.text
             textFieldValue = next
             if (textChanged) {
-                lastEmittedValue = next.text
+                pendingEchoes.recordEmit(next.text)
                 onValueChange(next.text)
             }
         },

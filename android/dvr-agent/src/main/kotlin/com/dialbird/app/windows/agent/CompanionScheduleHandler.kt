@@ -1136,7 +1136,7 @@ internal class CompanionScheduleHandler(
             // A8: Match a 3.8.0 feed key sent by an unrefreshed companion client against recomputed rows.
             val enabledRows = channelDao.getAllEnabledChannels()
             enabledRows.firstOrNull { it.sourceId == body.sourceId && ChannelFeedKeys.matchesLegacyOrCurrent(it, feed) }?.let { return it }
-            enabledRows.firstOrNull { ChannelFeedKeys.matchesLegacyOrCurrent(it, feed) }?.let { return it }
+            enabledRows.firstOrNull { it.canonicalKey == feed || ChannelFeedKeys.previousCanonicalKey(it) == feed }?.let { return it }
         }
         val tvg = body.tvgId.trim().lowercase(Locale.ROOT)
         if (tvg.isNotEmpty()) {

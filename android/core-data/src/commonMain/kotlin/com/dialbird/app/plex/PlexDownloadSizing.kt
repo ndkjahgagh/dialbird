@@ -28,7 +28,7 @@ object PlexDownloadSizing {
         conservativeFloorForRules: Boolean = false,
     ): Long {
         if (mode == PlexDownloadMode.ORIGINAL) return (part?.sizeBytes ?: 0L).coerceAtLeast(0L)
-        val durMs = item.durationMs.takeIf { it > 0L } ?: (part?.durationMs ?: 0L)
+        val durMs = (part?.durationMs ?: 0L).takeIf { it > 0L } ?: item.durationMs.coerceAtLeast(0L)
         if (durMs <= 0L || mode.bitrateKbps <= 0) return 0L
         val totalKbps = mode.bitrateKbps.toLong() + estimatedAudioBitrateKbps(part).toLong()
         val exactBytes = (durMs * totalKbps) / 8L
@@ -46,8 +46,9 @@ object PlexDownloadSizing {
         canDirectPlayOriginal: Boolean = true,
     ): List<PlexDownloadMode> {
         val originalBytes = estimateDownloadBytes(item, part, PlexDownloadMode.ORIGINAL)
+        val durMs = (part?.durationMs ?: 0L).takeIf { it > 0L } ?: item.durationMs.coerceAtLeast(0L)
         val transcoded = PlexDownloadMode.entries.filter { it != PlexDownloadMode.ORIGINAL }
-        if (originalBytes <= 0L) return PlexDownloadMode.entries
+        if (originalBytes <= 0L || durMs <= 0L) return PlexDownloadMode.entries
         val smaller = transcoded.filter { mode ->
             val est = estimateDownloadBytes(item, part, mode)
             est in 1L until originalBytes

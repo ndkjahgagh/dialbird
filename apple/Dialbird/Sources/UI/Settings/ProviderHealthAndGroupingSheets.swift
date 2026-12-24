@@ -274,7 +274,7 @@ struct ChannelGroupingSheet: View {
         let grouping = st.channelGrouping
         let eligibilityKey = GroupingEligibilityKey(
             catalogRevision: st.catalogRevision,
-            channelCount: st.allEnabledChannels.count,
+            channelCount: Int(st.enabledChannelCount),
             sourceSignature: st.sources.map { "\($0.id)|\($0.enabled)|\($0.sourceType)" },
             grouping: grouping
         )

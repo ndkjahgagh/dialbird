@@ -1,8 +1,6 @@
 package com.dialbird.app.data.config
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.NetworkCapabilities
@@ -73,16 +71,5 @@ actual open class LanOnboardingServerCompanionBase {
             }
         }
         return ifaceIp ?: "127.0.0.1"
-    }
-
-    fun generateQrBitmap(content: String, sizePx: Int = 360): Bitmap? {
-        val qr = LanOnboardingServer.generateQrMatrix(content, sizePx) ?: return null
-        return runCatching {
-            val bits = qr.bits
-            val pixels = IntArray(qr.width * qr.height) { idx ->
-                if (bits[idx]) Color.BLACK else Color.WHITE
-            }
-            Bitmap.createBitmap(pixels, qr.width, qr.height, Bitmap.Config.ARGB_8888)
-        }.getOrNull()
     }
 }

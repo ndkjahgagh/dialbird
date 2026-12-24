@@ -593,19 +593,6 @@ class MainViewModel(
         }
     }
 
-    @Deprecated("Use requestOpenCurrentStreamInExternalPlayer() to avoid passing Activity across IO")
-    fun openCurrentStreamInExternalPlayer(
-        @Suppress("UNUSED_PARAMETER") context: Context,
-        onNotLaunched: () -> Unit = {},
-    ) = requestOpenCurrentStreamInExternalPlayer(onNotLaunched)
-
-    @Deprecated("Use requestOpenChannelInExternalPlayer() to avoid passing Activity across IO")
-    fun openChannelInExternalPlayer(
-        @Suppress("UNUSED_PARAMETER") context: Context,
-        channel: ChannelEntity,
-        onNotLaunched: () -> Unit = {},
-    ) = requestOpenChannelInExternalPlayer(channel, onNotLaunched)
-
     // ==================== ANDROID CAST UI HELPERS ====================
 
     fun showCastPicker(activity: FragmentActivity, isDarkPalette: Boolean) =

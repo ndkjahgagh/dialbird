@@ -97,6 +97,23 @@ internal class EpgGuideCoordinator(
     @Volatile private var searchSupply: SearchSupply? = null
     private val searchSupplyWriteGen = VmAtomicLong(0L)
 
+    // CAT-04: Memoize sparse A3 effectiveGuideIds overrides so unchanged rebuilds skip SQL + full-catalog resolution.
+    private data class EffectiveGuideIdsCacheKey(
+        val epgRev: Long,
+        val writeGen: Long,
+        val catalogRev: Long,
+        val profileId: String,
+        val parentRules: ParentRules,
+        val enabledSourcesSig: List<Pair<String, String>>,
+        val channelCount: Int,
+        val unfilteredCount: Int,
+        val customTvgByChannel: Map<String, String>,
+        val customGroupByChannel: Map<String, String>,
+    )
+    private val effectiveGuideIdsLock = SynchronizedObject()
+    private var cachedEffectiveGuideIdsKey: EffectiveGuideIdsCacheKey? = null
+    private var cachedEffectiveGuideIds: Map<String, String> = emptyMap()
+
     // P50: Skip heavy CatalogIndex + sports + full EPG scan on foreground return when nothing changed.
     private data class EpgRebuildKey(
         val catalogRev: Long,
@@ -1392,20 +1409,103 @@ internal class EpgGuideCoordinator(
         safeChPrefs: Map<String, ChannelPrefEntity>,
         enabledSources: List<PlaylistSourceEntity>,
     ): Map<String, String> {
+        val channels = state.allEnabledChannels.ifEmpty { state.visibleChannels }
+        val unfiltered = store.catalogProjection.catalogIndex.channels.ifEmpty { state.allEnabledChannels }
+        val restricted = state.effectiveParentRules.restricted
+        val customTvgByChannel = HashMap<String, String>()
+        for ((id, pref) in safeChPrefs) {
+            val custom = pref.customEpgTvgId.trim().lowercase()
+            if (custom.isNotEmpty()) customTvgByChannel[id] = custom
+        }
+        val customGroupByChannel = if (!restricted) emptyMap() else {
+            val out = HashMap<String, String>()
+            for ((id, pref) in state.channelPrefs) {
+                val grp = pref.customGroup?.trim().orEmpty()
+                if (grp.isNotEmpty()) out[id] = grp
+            }
+            out
+        }
+        val cacheKey = EffectiveGuideIdsCacheKey(
+            epgRev = SyncRepository.epgRevision.value,
+            writeGen = searchSupplyWriteGen.get(),
+            catalogRev = state.catalogRevision,
+            profileId = state.activeProfile.id,
+            parentRules = state.effectiveParentRules,
+            enabledSourcesSig = enabledSources.map { it.id to it.sourceType },
+            channelCount = channels.size,
+            unfilteredCount = unfiltered.size,
+            customTvgByChannel = customTvgByChannel,
+            customGroupByChannel = customGroupByChannel,
+        )
+        val cached = synchronized(effectiveGuideIdsLock) {
+            if (cachedEffectiveGuideIdsKey == cacheKey) cachedEffectiveGuideIds else null
+        }
+        if (cached != null) {
+            if (cached != state.effectiveGuideIds) {
+                store.uiStateHolder.update { cur ->
+                    if (cur.activeProfile.id == state.activeProfile.id) {
+                        cur.copy(
+                            effectiveGuideIds = cached,
+                            guideMappingRevision = cur.guideMappingRevision + 1,
+                        )
+                    } else {
+                        cur
+                    }
+                }
+            }
+            return cached
+        }
+        val blockedGuideIds: Set<String> = if (!restricted) {
+            emptySet()
+        } else {
+            val allowedIds = HashSet<String>()
+            val blockedIds = HashSet<String>()
+            for (ch in unfiltered) {
+                val own = ch.tvgIdLower
+                if (own.isBlank() || own.startsWith("dialbird-name:")) continue
+                if (ParentalGate.allowsChannel(ch, state.effectiveParentRules, state.channelPrefs[ch.channelId]?.customGroup)) {
+                    allowedIds.add(own)
+                } else {
+                    blockedIds.add(own)
+                }
+            }
+            blockedIds - allowedIds
+        }
         val nowSec = store.storePlatform.currentTimeMs() / 1000L
         val availableIds = runSuspendCatching {
             store.db.epgProgramDao().getActiveDistinctTvgIds(nowSec - 24L * 3600L).toHashSet()
         }.getOrDefault(emptySet())
-        val resolved = EffectiveGuideIdResolver.resolveAll(
-            channels = state.allEnabledChannels.ifEmpty { state.visibleChannels },
+        val resolvedFull = EffectiveGuideIdResolver.resolveAll(
+            channels = channels,
             channelPrefs = safeChPrefs,
             availableTvgIds = availableIds,
             sourceTypeById = enabledSources.associate { it.id to it.sourceType },
             parentRules = state.effectiveParentRules,
+            blockedGuideIds = blockedGuideIds,
         )
+        // CAT-04: Store only sparse overrides where effectiveId != ch.tvgIdLower (every reader falls back to ch.tvgIdLower).
+        val sparse = HashMap<String, String>()
+        for (ch in channels) {
+            val eff = resolvedFull[ch.channelId].orEmpty()
+            if (eff.isNotEmpty() && eff != ch.tvgIdLower) {
+                sparse[ch.channelId] = eff
+            }
+        }
+        val resolved: Map<String, String> = if (sparse.isEmpty()) emptyMap() else sparse
+        synchronized(effectiveGuideIdsLock) {
+            cachedEffectiveGuideIdsKey = cacheKey
+            cachedEffectiveGuideIds = resolved
+        }
         if (resolved != state.effectiveGuideIds) {
             store.uiStateHolder.update { cur ->
-                if (cur.activeProfile.id == state.activeProfile.id) cur.copy(effectiveGuideIds = resolved) else cur
+                if (cur.activeProfile.id == state.activeProfile.id) {
+                    cur.copy(
+                        effectiveGuideIds = resolved,
+                        guideMappingRevision = cur.guideMappingRevision + 1,
+                    )
+                } else {
+                    cur
+                }
             }
         }
         return resolved
@@ -1491,7 +1591,7 @@ internal class EpgGuideCoordinator(
         val enabledSources = allSources.filterValues { it.enabled }
         val channelPrefs = state.channelPrefs
         val safePrefs = store.parentalSession.sanitizeChannelPrefsForParental(channelPrefs, state.effectiveParentRules)
-        val channelsByTvg = buildChannelByTvgIndex(state.visibleChannels, safePrefs)
+        val channelsByTvg = buildChannelByTvgIndex(state.visibleChannels, safePrefs, state.effectiveGuideIds)
         if (channelsByTvg.isEmpty()) return emptyList()
         val sourceOffset = enabledSources.values.maxOfOrNull { abs(it.epgOffsetMinutes) } ?: 0
         val channelOffset = (channelPrefs.values.maxOfOrNull { abs(it.epgOffsetMinutes) } ?: 0) +
@@ -1510,6 +1610,7 @@ internal class EpgGuideCoordinator(
             availableTvgSources = availablePairs,
             channelPrefs = safePrefs,
             sourcesById = allSources,
+            effectiveGuideIds = state.effectiveGuideIds,
         )
         val selectedChannels = linkedMapOf<String, MutableMap<String, MutableList<ChannelEntity>>>()
         for ((tvgId, channels) in channelsByTvg) {

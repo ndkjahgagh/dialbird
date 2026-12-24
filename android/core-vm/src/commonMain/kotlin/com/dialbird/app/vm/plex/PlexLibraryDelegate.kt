@@ -83,7 +83,7 @@ internal class PlexLibraryDelegate(
 
     /**
      * Runs one list or detail request on the reachable route and publishes it only while it is still the newest
-     * request of the same session. Lists report failures; the detail view just stops loading.
+     * request of the same session. Both list and detail failures surface a non-destructive error message.
      */
     private fun <T> launchLoad(
         detail: Boolean,
@@ -102,10 +102,12 @@ internal class PlexLibraryDelegate(
             if (seq.get() == mySeq) ctx.ui.update { cur -> cur.copy(plex = cur.plex.loading(false)) }
         }
         fun fail(message: String) {
-            if (!detail) ctx.ui.update { cur -> cur.copy(plex = cur.plex.loading(false).copy(errorMessage = message)) }
+            if (seq.get() == mySeq && ctx.plexSessionGen.get() == sessionGen) {
+                ctx.ui.update { cur -> cur.copy(plex = cur.plex.loading(false).copy(errorMessage = message)) }
+            }
         }
         ctx.ui.update { cur ->
-            cur.copy(plex = cur.plex.loading(true).copy(errorMessage = if (detail) cur.plex.errorMessage else null))
+            cur.copy(plex = cur.plex.loading(true).copy(errorMessage = null))
         }
         val job = ctx.scope.launch {
             try {

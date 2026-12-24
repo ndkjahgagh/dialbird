@@ -605,7 +605,10 @@ private object GuardedAppleHttpTransport {
             ?: throw IOException("Invalid guarded HTTP URL")
         val req = NSMutableURLRequest.requestWithURL(nsUrl).apply {
             setHTTPMethod(method)
-            setTimeoutInterval(maxOf(1.0, readTimeoutMs.toDouble() / 1000.0))
+            setTimeoutInterval(
+                if (readTimeoutMs <= 0L) UNBOUNDED_STREAM_TIMEOUT_SEC
+                else maxOf(1.0, readTimeoutMs.toDouble() / 1000.0),
+            )
             setHTTPShouldHandleCookies(false)
             var hasContentType = false
             for ((k, v) in headers) {
@@ -639,8 +642,16 @@ private object GuardedAppleHttpTransport {
             HTTPShouldSetCookies = false
             requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData
             waitsForConnectivity = false
-            timeoutIntervalForRequest = maxOf(1.0, readTimeoutMs.toDouble() / 1000.0)
-            timeoutIntervalForResource = maxOf(5.0, callTimeoutMs.toDouble() / 1000.0)
+            timeoutIntervalForRequest = if (readTimeoutMs <= 0L) {
+                UNBOUNDED_STREAM_TIMEOUT_SEC
+            } else {
+                maxOf(1.0, readTimeoutMs.toDouble() / 1000.0)
+            }
+            timeoutIntervalForResource = if (callTimeoutMs <= 0L) {
+                UNBOUNDED_STREAM_TIMEOUT_SEC
+            } else {
+                maxOf(5.0, callTimeoutMs.toDouble() / 1000.0)
+            }
         }
         if (!route.configure(cfg)) {
             route.close()
@@ -660,7 +671,12 @@ private object GuardedAppleHttpTransport {
             throw t
         }
         ctx.start()
-        val headerWaitTimeoutMs = minOf(callTimeoutMs, maxOf(readTimeoutMs, 240_000L))
+        val headerWaitTimeoutMs = when {
+            callTimeoutMs <= 0L && readTimeoutMs <= 0L -> 240_000L
+            callTimeoutMs <= 0L -> minOf(readTimeoutMs, 240_000L)
+            readTimeoutMs <= 0L -> minOf(callTimeoutMs, 240_000L)
+            else -> minOf(callTimeoutMs, maxOf(readTimeoutMs, 240_000L))
+        }
         val outcome = try {
             withTimeoutOrNull(headerWaitTimeoutMs) {
                 ctx.headersDeferred.await()
@@ -683,6 +699,8 @@ private object GuardedAppleHttpTransport {
         }
     }
 }
+
+private const val UNBOUNDED_STREAM_TIMEOUT_SEC = 7.0 * 86_400.0
 
 private fun findHeaderIgnoreCase(headers: Map<String, List<String>>, name: String): String? {
     for ((k, values) in headers) {
@@ -744,17 +762,22 @@ private class GuardedChannelOkioSource(
                 return -1L
             }
             if (stagingBuffer.size > 0L) break
-            val effectiveReadTimeout = maxOf(1_000L, opened.readTimeoutMs)
             val awaited = try {
                 runBlocking {
-                    withTimeoutOrNull(effectiveReadTimeout) {
+                    if (opened.readTimeoutMs <= 0L) {
                         opened.ctx.dataQueue.receiveCatching()
+                    } else {
+                        val effectiveReadTimeout = maxOf(1_000L, opened.readTimeoutMs)
+                        withTimeoutOrNull(effectiveReadTimeout) {
+                            opened.ctx.dataQueue.receiveCatching()
+                        }
                     }
                 }
             } catch (t: CancellationException) {
                 opened.close()
                 throw t
             } ?: run {
+                val effectiveReadTimeout = maxOf(1_000L, opened.readTimeoutMs)
                 opened.close()
                 throw IOException("HTTP stream read timed out (${effectiveReadTimeout}ms)")
             }

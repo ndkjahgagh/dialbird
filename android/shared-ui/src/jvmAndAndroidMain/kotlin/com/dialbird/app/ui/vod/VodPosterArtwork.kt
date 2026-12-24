@@ -586,7 +586,7 @@ internal fun VodPosterCardBase(
                             Text(
                                 text = stringResource(Res.string.vod_next_up_badge),
                                 color = CinemaGlassDarkPalette.overlayText,
-                                fontSize = 10.sp,
+                                fontSize = if (isTv) 12.sp else 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 modifier = Modifier
@@ -599,7 +599,7 @@ internal fun VodPosterCardBase(
                                 text = badgeText,
                                 color = CinemaGlassDarkPalette.overlayText,
                                 style = TabularTextStyle,
-                                fontSize = 10.sp,
+                                fontSize = if (isTv) 12.sp else 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 modifier = Modifier

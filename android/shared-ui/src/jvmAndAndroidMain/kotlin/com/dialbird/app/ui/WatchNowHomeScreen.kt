@@ -471,9 +471,32 @@ fun WatchNowHomeScreen(
             }
         }
     }
-    fun Modifier.assignEntryFocusIfFirst(key: String): Modifier =
-        then(if (key == firstFocusableKey) Modifier.focusRequester(entryFocus) else Modifier)
+    val attachedEntryTokens = remember { HashSet<Any>() }
+    val setEntryAttached: (Any, Boolean) -> Unit = remember(onEntryAttachedChanged) {
+        { token, attached ->
+            if (attached) {
+                if (attachedEntryTokens.add(token) && attachedEntryTokens.size == 1) {
+                    onEntryAttachedChanged(true)
+                }
+            } else {
+                if (attachedEntryTokens.remove(token) && attachedEntryTokens.isEmpty()) {
+                    onEntryAttachedChanged(false)
+                }
+            }
+        }
+    }
+    @Composable
+    fun Modifier.assignEntryFocusIfFirst(key: String): Modifier {
+        val isEntry = key == firstFocusableKey
+        if (isEntry) {
+            DisposableEffect(key, entryFocus, setEntryAttached) {
+                setEntryAttached(key, true)
+                onDispose { setEntryAttached(key, false) }
+            }
+        }
+        return then(if (isEntry) Modifier.focusRequester(entryFocus) else Modifier)
             .homeFocus(key)
+    }
 
     var liveHandoff by remember(
         viewModel, showIptv, state.activeProfile, state.effectiveParentRules, state.isProfileSelectionRequired,
@@ -486,6 +509,12 @@ fun WatchNowHomeScreen(
             } else null,
         )
     }
+    var liveHandoffAttached by remember { mutableStateOf(false) }
+    val resumeHandoffFocus = if (liveHandoff != null && liveHandoffAttached) {
+        requesters.rememberRequester("resume_live_handoff")
+    } else {
+        null
+    }
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
@@ -494,6 +523,10 @@ fun WatchNowHomeScreen(
     ) {
         liveHandoff?.let { bookmark ->
             item("resume_live_handoff") {
+                DisposableEffect(bookmark) {
+                    liveHandoffAttached = true
+                    onDispose { liveHandoffAttached = false }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     DialbirdActionPill(
                         label = stringResource(Res.string.common_resume) + " · " + bookmark.programTitle,
@@ -689,13 +722,14 @@ fun WatchNowHomeScreen(
                 entryFocus = entryFocus,
                 focusFor = { Modifier.homeFocus(it) },
                 canShowVod = canShowVod,
-                onEntryAttachedChanged = onEntryAttachedChanged,
+                onEntryAttachedChanged = { attached -> setEntryAttached("reimagined", attached) },
+                resumeHandoffFocus = resumeHandoffFocus,
             )
             if (!newHomeHasEntry && firstFocusableKey == null) {
                 item("home_empty") {
-                    DisposableEffect(Unit) {
-                        onEntryAttachedChanged(true)
-                        onDispose { onEntryAttachedChanged(false) }
+                    DisposableEffect(setEntryAttached) {
+                        setEntryAttached("home_empty", true)
+                        onDispose { setEntryAttached("home_empty", false) }
                     }
                     DialbirdActionPill(
                         label = stringResource(
@@ -712,8 +746,15 @@ fun WatchNowHomeScreen(
         // Plex Shelves (when Plex module enabled)
         if (showPlex) {
             if (!state.plex.isConfigured) {
-                val plexSetupRequester = if ("home_plex_setup" == firstFocusableKey) entryFocus else requesters.rememberRequester("home_plex_setup")
+                val isPlexSetupEntry = "home_plex_setup" == firstFocusableKey
+                val plexSetupRequester = if (isPlexSetupEntry) entryFocus else requesters.rememberRequester("home_plex_setup")
                 item(key = "home_plex_setup") {
+                    if (isPlexSetupEntry) {
+                        DisposableEffect(entryFocus, setEntryAttached) {
+                            setEntryAttached("home_plex_setup", true)
+                            onDispose { setEntryAttached("home_plex_setup", false) }
+                        }
+                    }
                     Box(
                         modifier = Modifier.onFocusChanged {
                             if (it.hasFocus) {

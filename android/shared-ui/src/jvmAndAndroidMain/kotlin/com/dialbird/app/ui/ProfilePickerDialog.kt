@@ -31,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEvent
@@ -70,6 +71,7 @@ import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.parseHexColor
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.vm.ProfileController
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.CancellationException
@@ -566,15 +568,35 @@ fun ProfilePinPromptDialog(
         }
     }
 
+    val pinKeyInterceptor: (KeyEvent) -> Boolean = { ev ->
+        (isTv || autoSubmitOnComplete) && handlePinKey(ev)
+    }
+
     AdaptiveDialogScaffold(
         title = title,
         onDismissRequest = { if (!busy) onDismiss() },
         maxWidth = 440.dp,
         dismissEnabled = !busy,
         initialFocusRequester = initialFocus,
+        headerAction = {
+            DialbirdActionPill(
+                label = stringResource(Res.string.common_close),
+                enabled = !busy,
+                modifier = Modifier
+                    .onPreviewKeyEvent(pinKeyInterceptor)
+                    .focusProperties {
+                        start = FocusRequester.Cancel
+                        end = FocusRequester.Cancel
+                        up = FocusRequester.Cancel
+                    },
+                onClick = { if (!busy) onDismiss() },
+            )
+        },
         footer = {
             FlowRow(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onPreviewKeyEvent(pinKeyInterceptor),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -604,9 +626,7 @@ fun ProfilePinPromptDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .onPreviewKeyEvent { ev ->
-                    (isTv || autoSubmitOnComplete) && handlePinKey(ev)
-                },
+                .onPreviewKeyEvent(pinKeyInterceptor),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(subtitle, color = DialbirdTextMuted, fontSize = 13.sp)
@@ -760,10 +780,11 @@ fun ProfileEditorDialog(
     val groupLabels = mutableMapOf<String, String>()
     groupCandidates.forEach { group -> groupLabels[group] = DialbirdStringMappers.localizedBucketLabel(group) }
     val labelCounts = groupLabels.values.groupingBy { it }.eachCount()
-    val countryPresets = remember(initialCountryFilter) {
+    val activeLocale = rememberActiveDialbirdLocale()
+    val countryPresets = remember(initialCountryFilter, activeLocale) {
         val presets = CountryChannelFilter.POPULAR_COUNTRIES
         val extra = initialCountryFilter.allowedCountries - presets.map { it.code }.toSet()
-        presets + extra.sorted().map { CountryPreset(it, java.util.Locale("", it).displayCountry) }
+        presets + extra.sorted().map { CountryPreset(it, java.util.Locale("", it).getDisplayCountry(activeLocale)) }
     }
 
     AdaptiveDialogScaffold(
@@ -773,12 +794,24 @@ fun ProfileEditorDialog(
         dismissEnabled = !busy,
         initialFocusRequester = firstFocus,
         footer = {
-            FlowRow(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                DialbirdActionPill(stringResource(Res.string.common_cancel), enabled = !busy, onClick = onDismiss)
+                error?.let { err ->
+                    Text(
+                        text = err,
+                        color = DialbirdRose,
+                        fontSize = 13.sp,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    DialbirdActionPill(stringResource(Res.string.common_cancel), enabled = !busy, onClick = onDismiss)
                 DialbirdActionPill(
                     label = stringResource(Res.string.common_save),
                     selected = true,
@@ -823,6 +856,7 @@ fun ProfileEditorDialog(
                         }
                     },
                 )
+                }
             }
         },
     ) {
@@ -978,15 +1012,6 @@ fun ProfileEditorDialog(
                         )
                     }
                 }
-            }
-
-            error?.let { err ->
-                Text(
-                    text = err,
-                    color = DialbirdRose,
-                    fontSize = 13.sp,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                )
             }
         }
     }

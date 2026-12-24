@@ -1660,7 +1660,8 @@ internal class CatalogProjectionCoordinator(
                         GroupPrefEntity(groupKey = groupKey, hidden = toggled, sortOrder = sortOrder),
                     )
                 }
-                store.userSync.recordGroupPrefsUpdated((matches.map { it.groupKey } + groupKey).distinct())
+                if (duplicateKeys.isNotEmpty()) store.userSync.recordGroupPrefsDeleted(duplicateKeys)
+                store.userSync.recordGroupPrefsUpdated(listOf(groupKey))
                 toggled
             }
             if (nextHidden && store.uiStateHolder.value.selectedBucket == groupKey) {
@@ -1694,7 +1695,7 @@ internal class CatalogProjectionCoordinator(
                             touchedKeys.add(m.groupKey)
                         }
                     }
-                    if (!hidden && (sortOrder == CatalogSortPolicy.DEFAULT_GROUP_SORT_ORDER || sortOrder == 0)) {
+                    if (!hidden && sortOrder == CatalogSortPolicy.DEFAULT_GROUP_SORT_ORDER) {
                         if (canonical != null) {
                             toDelete.add(rawKey)
                             touchedKeys.add(rawKey)
@@ -1709,7 +1710,11 @@ internal class CatalogProjectionCoordinator(
                     if (toDelete.isNotEmpty()) store.db.groupPrefDao().deleteByKeys(toDelete)
                     if (toUpsert.isNotEmpty()) store.db.groupPrefDao().upsertAll(toUpsert)
                 }
-                store.userSync.recordGroupPrefsUpdated(touchedKeys.toList())
+                val upsertedKeys = toUpsert.map { it.groupKey }
+                val upsertedSet = upsertedKeys.toHashSet()
+                val deletedKeys = toDelete.filterNot { it in upsertedSet }.distinct()
+                if (deletedKeys.isNotEmpty()) store.userSync.recordGroupPrefsDeleted(deletedKeys)
+                if (upsertedKeys.isNotEmpty()) store.userSync.recordGroupPrefsUpdated(upsertedKeys)
             }
             val sel = store.uiStateHolder.value.selectedBucket
             if (hidden && sel != null && CatalogSortPolicy.foldGroupKey(sel) in foldedTargets) {
@@ -1727,12 +1732,13 @@ internal class CatalogProjectionCoordinator(
                 val existingKeys = existingAll.mapTo(HashSet(existingAll.size)) { it.groupKey }
                 val toDelete = existingKeys.filterNot { it in snapshot }
                 val toUpsert = snapshot.values.toList()
-                val touched = (toDelete + snapshot.keys).distinct()
+                val upsertedKeys = snapshot.keys.toList()
                 store.db.runInWriteTransaction {
                     store.db.groupPrefDao().deleteAll()
                     if (toUpsert.isNotEmpty()) store.db.groupPrefDao().upsertAll(toUpsert)
                 }
-                if (touched.isNotEmpty()) store.userSync.recordGroupPrefsUpdated(touched)
+                if (toDelete.isNotEmpty()) store.userSync.recordGroupPrefsDeleted(toDelete)
+                if (upsertedKeys.isNotEmpty()) store.userSync.recordGroupPrefsUpdated(upsertedKeys)
             }
         }
     }

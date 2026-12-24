@@ -1,10 +1,24 @@
 package com.dialbird.app.data.db
 
+import android.app.ActivityManager
 import android.content.Context
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.dialbird.app.player.DeviceProfile
+
+@Volatile
+internal var cachedAppContext: Context? = null
+
+internal actual fun platformAvailableRamBytes(): Long = runCatching {
+    val ctx = cachedAppContext ?: return@runCatching -1L
+    val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return@runCatching -1L
+    val info = ActivityManager.MemoryInfo()
+    am.getMemoryInfo(info)
+    if (info.availMem > 0L) info.availMem else -1L
+}.getOrDefault(-1L)
+
+internal actual val platformPreferTempStoreFileForVacuum: Boolean = true
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 actual open class DialbirdDatabaseCompanionBase {
@@ -47,8 +61,9 @@ actual open class DialbirdDatabaseCompanionBase {
     private var instance: DialbirdDatabase? = null
 
     fun getInstance(context: Context): DialbirdDatabase {
+        val appCtx = context.applicationContext
+        cachedAppContext = appCtx
         return instance ?: synchronized(this) {
-            val appCtx = context.applicationContext
             instance ?: Room.databaseBuilder(
                 appCtx,
                 DialbirdDatabase::class.java,

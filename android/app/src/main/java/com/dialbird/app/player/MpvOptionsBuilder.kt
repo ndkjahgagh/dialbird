@@ -125,7 +125,10 @@ internal object MpvOptionsBuilder {
             ?.trim()
             ?.takeIf { it.isNotEmpty() && MpvStreamSecurity.isHttpOrHttpsUrl(it) }
         return if (subOriginUrl != null) {
-            resolved.copy(url = subOriginUrl, headers = emptyMap())
+            resolved.copy(
+                url = subOriginUrl,
+                headers = resolved.headers - IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER,
+            )
         } else {
             playbackRequestForLoad
         }

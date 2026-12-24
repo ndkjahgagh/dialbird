@@ -99,6 +99,7 @@ struct PlayerOverlayView: View {
     #if os(tvOS)
     @FocusState private var tvTimelineFocused: Bool
     @FocusState private var tvChromeFocus: String?
+    @State private var lastTvChromeFocusBeforePanel: String?
     @State private var tvScrubCommitTask: Task<Void, Never>?
     @State private var tvPromptFocusTask: Task<Void, Never>?
     #endif
@@ -204,7 +205,10 @@ struct PlayerOverlayView: View {
                     .environment(\.colorScheme, .dark)
                     #if os(tvOS)
                     // M261: Reset the 5s auto-hide timer whenever Siri Remote focus moves between OSD controls.
-                    .onChange(of: tvChromeFocus) { _, _ in
+                    .onChange(of: tvChromeFocus) { _, newValue in
+                        if let newValue, newValue != PlayerPromptFocus.surface && !hasOpenPanel {
+                            lastTvChromeFocusBeforePanel = newValue
+                        }
                         scheduleOsdAutoHide(for: model.uiState.singlePlayer)
                     }
                     #endif
@@ -236,7 +240,7 @@ struct PlayerOverlayView: View {
                         edgeSubtitleSyncBar(state: st)
                             .environment(\.dialbirdTheme, dark)
                             .environment(\.colorScheme, .dark)
-                            .padding(.trailing, 18)
+                            .padding(.horizontal, 18)
                             .padding(.bottom, showControls ? 136 : 24)
                     }
                 }
@@ -531,12 +535,21 @@ struct PlayerOverlayView: View {
         .onChange(of: promptFocusTarget(sp, state: st)) { _, target in
             movePromptFocus(to: target)
         }
+        .onChange(of: hasOpenPanel) { wasOpen, isOpen in
+            if wasOpen && !isOpen && showControls && st.singlePlayer.errorMessage == nil && !st.singlePlayer.stallDetected {
+                if let restore = lastTvChromeFocusBeforePanel {
+                    movePromptFocus(to: restore)
+                }
+            }
+        }
         .onPlayPauseCommand {
             model.store.togglePauseSinglePlayer()
             scheduleOsdAutoHide(for: model.uiState.singlePlayer)
         }
         .onExitCommand {
-            if showSideGuide {
+            if showSubSyncBar {
+                withAnimation(.easeInOut(duration: 0.18)) { showSubSyncBar = false }
+            } else if showSideGuide {
                 withAnimation { showSideGuide = false }
             } else if showControls {
                 withAnimation { showControls = false }
@@ -554,127 +567,22 @@ struct PlayerOverlayView: View {
         let dark = theme.darkOverlayTheme
         VStack(spacing: 0) {
             // Top Bar
-            HStack(spacing: 12) {
-                Button {
-                    if st.canReturnToMultiView {
-                        model.store.returnToMultiView()
-                    } else {
-                        model.store.closeSinglePlayer(resumeGuidePreview: true)
-                    }
-                } label: {
-                    Image(systemName: "chevron.left.circle.fill")
-                        .font(.system(size: 26))
-                        .foregroundStyle(dark.overlayText)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    topBarLeading(sp, state: st, dark: dark)
+                    Spacer()
+                    topBarTrailing(sp, state: st, dark: dark)
                 }
-                .accessibilityLabel(model.loc("common_back"))
-                .buttonStyle(.dialbirdFocus(cornerRadius: 16))
-                #if os(tvOS)
-                .focused($tvChromeFocus, equals: "back")
-                #endif
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(sp.title)
-                        .font(DialbirdTheme.font(18, weight: .bold))
-                        .foregroundStyle(dark.overlayText)
-                        .lineLimit(1)
-                    Text(sp.currentProgramTitle.isEmpty ? sp.subtitle : sp.currentProgramTitle)
-                        .font(DialbirdTheme.font(13))
-                        .foregroundStyle(dark.overlayTextMuted)
-                        .lineLimit(1)
-                }
-
-                Spacer()
-
-                if st.showStatsForNerds {
-                    let engineBadge = sp.activeEngineBackend.isEmpty
-                        ? (model.playbackEngine.slotState(slotId: 0)?.activeEngineBackend ?? "")
-                        : sp.activeEngineBackend
-                    if !engineBadge.isEmpty {
-                        Text(engineBadge)
-                            .font(DialbirdTheme.font(11, weight: .bold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(dark.overlayPillIdle))
-                            .foregroundStyle(dark.accentText)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        topBarLeading(sp, state: st, dark: dark)
+                        Spacer(minLength: 0)
                     }
-
-                    if sp.isPlexPlayback {
-                        if !sp.activePlexPlayMethod.isEmpty {
-                            Text(sp.activePlexPlayMethod)
-                                .font(DialbirdTheme.font(11, weight: .bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Capsule().fill(dark.overlayPillIdle))
-                                .foregroundStyle(dark.liveGreen)
-                        }
-                        if !sp.activePlexRouteTier.isEmpty {
-                            Text(sp.activePlexRouteTier)
-                                .font(DialbirdTheme.font(11, weight: .bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Capsule().fill(dark.overlayPillIdle))
-                                .foregroundStyle(dark.overlayText)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            topBarTrailing(sp, state: st, dark: dark)
                         }
                     }
-                }
-
-                if sp.audioGainPercent > 100 {
-                    Text("\(sp.audioGainPercent)%")
-                        .font(DialbirdTheme.font(11, weight: .bold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(dark.overlayPillIdle))
-                        .foregroundStyle(dark.overlayText)
-                }
-
-                if st.showFormatBadges && !formatTelemetry.badgePills.isEmpty {
-                    HStack(spacing: 6) {
-                        ForEach(formatTelemetry.badgePills, id: \.self) { pill in
-                            Text(pill)
-                                .font(DialbirdTheme.font(10, weight: .bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Capsule().fill(dark.accent.opacity(0.24)))
-                                .overlay(Capsule().strokeBorder(dark.accent.opacity(0.65), lineWidth: 1))
-                                .foregroundStyle(dark.overlayText)
-                        }
-                    }
-                } else if sp.decodedHeight > 0 {
-                    Text("\(sp.decodedWidth)x\(sp.decodedHeight)")
-                        .font(DialbirdTheme.font(11, weight: .bold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(dark.overlayPillIdle))
-                        .foregroundStyle(dark.overlayText)
-                }
-
-                #if !os(tvOS)
-                if st.supportsHandheldPip && model.playbackEngine.canStartPictureInPicture(slotId: 0) {
-                    Button {
-                        scheduleOsdAutoHide(for: sp)
-                        model.playbackEngine.togglePictureInPicture(slotId: 0)
-                    } label: {
-                        DialbirdPill(title: model.loc("player_pip_btn", fallback: "PiP"), icon: "pip.enter")
-                    }
-                    .buttonStyle(.dialbirdPillFocus)
-                }
-                if ParentalGate.shared.allowsExternalHandoff(rules: st.effectiveParentRules),
-                   model.playbackEngine.allowsAirPlayVideo(slotId: 0) {
-                    AirPlayRoutePickerRepresentable()
-                        .frame(width: 32, height: 32)
-                }
-                #endif
-
-                if st.enabledModules.iptvLive {
-                    Button {
-                        withAnimation { showSideGuide.toggle() }
-                    } label: {
-                        DialbirdPill(title: model.loc("nav_tv_guide"), isSelected: showSideGuide, icon: "sidebar.right")
-                    }
-                    .buttonStyle(.dialbirdPillFocus)
-                    #if os(tvOS)
-                    .focused($tvChromeFocus, equals: "side_guide")
-                    #endif
                 }
             }
             .padding(18)
@@ -1311,21 +1219,23 @@ struct PlayerOverlayView: View {
                     let plexTarget = model.store.activeTarget as? ActivePlaybackTargetPlexItemTarget
                     let currentPlexMode = plexTarget?.plan.playbackMode ?? st.plex.preferredPlaybackMode
                     Section(model.loc("settings_plex_av_title")) {
-                        Picker(model.loc("settings_plex_play_mode_title"), selection: Binding(
-                            get: { currentPlexMode },
-                            set: { newMode in
-                                model.setPlexPreferredPlaybackMode(newMode)
-                                if plexTarget != nil {
-                                    showTracksSheet = false
-                                    // P20-09: Keep playback position, tracks, and selected part across mode switches.
-                                    model.store.changeActivePlexPlaybackMode(mode: newMode)
+                        if plexTarget?.plan.isOffline != true {
+                            Picker(model.loc("settings_plex_play_mode_title"), selection: Binding(
+                                get: { currentPlexMode },
+                                set: { newMode in
+                                    model.setPlexPreferredPlaybackMode(newMode)
+                                    if plexTarget != nil {
+                                        showTracksSheet = false
+                                        // P20-09: Keep playback position, tracks, and selected part across mode switches.
+                                        model.store.changeActivePlexPlaybackMode(mode: newMode)
+                                    }
                                 }
+                            )) {
+                                Text(model.loc("plex_mode_auto")).tag(PlexPlaybackMode.auto)
+                                Text(model.loc("plex_mode_direct_play")).tag(PlexPlaybackMode.forceDirectPlay)
+                                Text(model.loc("plex_mode_direct_stream")).tag(PlexPlaybackMode.forceDirectStream)
+                                Text(model.loc("plex_mode_transcode")).tag(PlexPlaybackMode.controlledTranscode)
                             }
-                        )) {
-                            Text(model.loc("plex_mode_auto")).tag(PlexPlaybackMode.auto)
-                            Text(model.loc("plex_mode_direct_play")).tag(PlexPlaybackMode.forceDirectPlay)
-                            Text(model.loc("plex_mode_direct_stream")).tag(PlexPlaybackMode.forceDirectStream)
-                            Text(model.loc("plex_mode_transcode")).tag(PlexPlaybackMode.controlledTranscode)
                         }
 
                         Picker(model.loc("settings_av_dovi_title"), selection: Binding(
@@ -1361,7 +1271,7 @@ struct PlayerOverlayView: View {
                             model.store.selectAudioTrack(option: track)
                             if sp.isPlexPlayback,
                                let plexTarget = model.store.activeTarget as? ActivePlaybackTargetPlexItemTarget,
-                               let part = plexTarget.item.primaryPart {
+                               let part = activePlexPart(for: plexTarget) {
                                 let audioStreams = part.streams.filter { $0.isAudio }
                                 if let matched = matchingPlexStream(track: track, streams: audioStreams) {
                                     Task {
@@ -1387,7 +1297,7 @@ struct PlayerOverlayView: View {
                         model.store.selectSubtitleTrack(option: nil)
                         if sp.isPlexPlayback,
                            let plexTarget = model.store.activeTarget as? ActivePlaybackTargetPlexItemTarget,
-                           let part = plexTarget.item.primaryPart {
+                           let part = activePlexPart(for: plexTarget) {
                             Task {
                                 _ = await model.persistSelectedPartStreams(
                                     partId: part.id,
@@ -1402,7 +1312,7 @@ struct PlayerOverlayView: View {
                             model.store.selectSubtitleTrack(option: track)
                             if sp.isPlexPlayback,
                                let plexTarget = model.store.activeTarget as? ActivePlaybackTargetPlexItemTarget,
-                               let part = plexTarget.item.primaryPart {
+                               let part = activePlexPart(for: plexTarget) {
                                 let subStreams = part.streams.filter { $0.isSubtitle }
                                 if let matched = matchingPlexStream(track: track, streams: subStreams) {
                                     Task {
@@ -1689,6 +1599,142 @@ struct PlayerOverlayView: View {
         }
     }
 
+    private func activePlexPart(for plexTarget: ActivePlaybackTargetPlexItemTarget) -> PlexMediaPart? {
+        let preferredPartId = plexTarget.plan.activePartId?.int64Value
+            ?? model.selectedPlexPartId(ratingKey: plexTarget.item.ratingKey)
+        let allParts = plexTarget.item.media.flatMap { $0.parts }
+        if let preferredPartId, let matched = allParts.first(where: { $0.id == preferredPartId }) {
+            return matched
+        }
+        return plexTarget.item.primaryPart
+    }
+
+    @ViewBuilder
+    private func topBarLeading(_ sp: ActivePlaybackState, state st: MainUiState, dark: DialbirdTheme) -> some View {
+        Button {
+            if st.canReturnToMultiView {
+                model.store.returnToMultiView()
+            } else {
+                model.store.closeSinglePlayer(resumeGuidePreview: true)
+            }
+        } label: {
+            Image(systemName: "chevron.left.circle.fill")
+                .font(.system(size: 26))
+                .foregroundStyle(dark.overlayText)
+        }
+        .accessibilityLabel(model.loc("common_back"))
+        .buttonStyle(.dialbirdFocus(cornerRadius: 16))
+        #if os(tvOS)
+        .focused($tvChromeFocus, equals: "back")
+        #endif
+
+        VStack(alignment: .leading, spacing: 2) {
+            Text(sp.title)
+                .font(DialbirdTheme.font(18, weight: .bold))
+                .foregroundStyle(dark.overlayText)
+                .lineLimit(1)
+            Text(sp.currentProgramTitle.isEmpty ? sp.subtitle : sp.currentProgramTitle)
+                .font(DialbirdTheme.font(13))
+                .foregroundStyle(dark.overlayTextMuted)
+                .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private func topBarTrailing(_ sp: ActivePlaybackState, state st: MainUiState, dark: DialbirdTheme) -> some View {
+        if st.showStatsForNerds {
+            let engineBadge = sp.activeEngineBackend.isEmpty
+                ? (model.playbackEngine.slotState(slotId: 0)?.activeEngineBackend ?? "")
+                : sp.activeEngineBackend
+            if !engineBadge.isEmpty {
+                Text(engineBadge)
+                    .font(DialbirdTheme.font(11, weight: .bold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(dark.overlayPillIdle))
+                    .foregroundStyle(dark.accentText)
+            }
+
+            if sp.isPlexPlayback {
+                if !sp.activePlexPlayMethod.isEmpty {
+                    Text(sp.activePlexPlayMethod)
+                        .font(DialbirdTheme.font(11, weight: .bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(dark.overlayPillIdle))
+                        .foregroundStyle(dark.liveGreen)
+                }
+                if !sp.activePlexRouteTier.isEmpty {
+                    Text(sp.activePlexRouteTier)
+                        .font(DialbirdTheme.font(11, weight: .bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(dark.overlayPillIdle))
+                        .foregroundStyle(dark.overlayText)
+                }
+            }
+        }
+
+        if sp.audioGainPercent > 100 {
+            Text("\(sp.audioGainPercent)%")
+                .font(DialbirdTheme.font(11, weight: .bold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(dark.overlayPillIdle))
+                .foregroundStyle(dark.overlayText)
+        }
+
+        if st.showFormatBadges && !formatTelemetry.badgePills.isEmpty {
+            HStack(spacing: 6) {
+                ForEach(formatTelemetry.badgePills, id: \.self) { pill in
+                    Text(pill)
+                        .font(DialbirdTheme.font(10, weight: .bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(dark.accent.opacity(0.24)))
+                        .overlay(Capsule().strokeBorder(dark.accent.opacity(0.65), lineWidth: 1))
+                        .foregroundStyle(dark.overlayText)
+                }
+            }
+        } else if sp.decodedHeight > 0 {
+            Text("\(sp.decodedWidth)x\(sp.decodedHeight)")
+                .font(DialbirdTheme.font(11, weight: .bold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(dark.overlayPillIdle))
+                .foregroundStyle(dark.overlayText)
+        }
+
+        #if !os(tvOS)
+        if st.supportsHandheldPip && model.playbackEngine.canStartPictureInPicture(slotId: 0) {
+            Button {
+                scheduleOsdAutoHide(for: sp)
+                model.playbackEngine.togglePictureInPicture(slotId: 0)
+            } label: {
+                DialbirdPill(title: model.loc("player_pip_btn", fallback: "PiP"), icon: "pip.enter")
+            }
+            .buttonStyle(.dialbirdPillFocus)
+        }
+        if ParentalGate.shared.allowsExternalHandoff(rules: st.effectiveParentRules),
+           model.playbackEngine.allowsAirPlayVideo(slotId: 0) {
+            AirPlayRoutePickerRepresentable()
+                .frame(width: 32, height: 32)
+        }
+        #endif
+
+        if st.enabledModules.iptvLive {
+            Button {
+                withAnimation { showSideGuide.toggle() }
+            } label: {
+                DialbirdPill(title: model.loc("nav_tv_guide"), isSelected: showSideGuide, icon: "sidebar.right")
+            }
+            .buttonStyle(.dialbirdPillFocus)
+            #if os(tvOS)
+            .focused($tvChromeFocus, equals: "side_guide")
+            #endif
+        }
+    }
+
     private func matchingPlexStream(track: MediaTrackOption, streams: [PlexMediaStream]) -> PlexMediaStream? {
         guard !streams.isEmpty else { return nil }
         if let extId = track.externalStreamId?.int64Value,
@@ -1780,10 +1826,7 @@ struct PlayerOverlayView: View {
         if let bestStream, bestScore > 0 {
             return bestStream
         }
-        if trackPosIdx >= 0 && trackPosIdx < streams.count {
-            return streams[trackPosIdx]
-        }
-        return streams.first
+        return nil
     }
 
     @ViewBuilder
@@ -1868,51 +1911,102 @@ struct PlayerOverlayView: View {
     @ViewBuilder
     private func edgeSubtitleSyncBar(state st: MainUiState) -> some View {
         let curOffset = st.captionStyle.offsetMs
-        HStack(spacing: 8) {
-            Image(systemName: "captions.bubble")
-                .foregroundStyle(theme.darkOverlayTheme.accentText)
-            Text(model.loc("player_sub_sync_title"))
-                .font(DialbirdTheme.font(12, weight: .semibold))
-                .foregroundStyle(theme.overlayText)
-            Button("-250ms") {
-                model.store.setVodCaptionOffsetMs(offsetMs: curOffset - 250)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                subSyncHeader
+                subSyncStepButtons(curOffset: curOffset)
+                subSyncDoneButton
             }
-            .buttonStyle(.bordered)
-            Button("-50ms") {
-                model.store.setVodCaptionOffsetMs(offsetMs: curOffset - 50)
-            }
-            .buttonStyle(.bordered)
-            Text("\(curOffset >= 0 ? "+" : "")\(curOffset)ms")
-                .font(DialbirdTheme.font(12, weight: .bold).monospacedDigit())
-                .foregroundStyle(theme.darkOverlayTheme.accentText)
-                .frame(minWidth: 64)
-            Button("+50ms") {
-                model.store.setVodCaptionOffsetMs(offsetMs: curOffset + 50)
-            }
-            .buttonStyle(.bordered)
-            Button("+250ms") {
-                model.store.setVodCaptionOffsetMs(offsetMs: curOffset + 250)
-            }
-            .buttonStyle(.bordered)
-            Button(model.loc("common_reset")) {
-                model.store.setVodCaptionOffsetMs(offsetMs: 0)
-            }
-            .buttonStyle(.bordered)
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    showSubSyncBar = false
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    subSyncHeader
+                    Spacer(minLength: 8)
+                    Text("\(curOffset >= 0 ? "+" : "")\(curOffset)ms")
+                        .font(DialbirdTheme.font(12, weight: .bold).monospacedDigit())
+                        .foregroundStyle(theme.darkOverlayTheme.accentText)
+                    subSyncDoneButton
                 }
-            } label: {
-                Text(model.loc("common_done"))
-                    .foregroundStyle(theme.onAccent)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        Button("-250ms") {
+                            model.store.setVodCaptionOffsetMs(offsetMs: curOffset - 250)
+                        }
+                        .buttonStyle(.bordered)
+                        Button("-50ms") {
+                            model.store.setVodCaptionOffsetMs(offsetMs: curOffset - 50)
+                        }
+                        .buttonStyle(.bordered)
+                        Button("+50ms") {
+                            model.store.setVodCaptionOffsetMs(offsetMs: curOffset + 50)
+                        }
+                        .buttonStyle(.bordered)
+                        Button("+250ms") {
+                            model.store.setVodCaptionOffsetMs(offsetMs: curOffset + 250)
+                        }
+                        .buttonStyle(.bordered)
+                        Button(model.loc("common_reset")) {
+                            model.store.setVodCaptionOffsetMs(offsetMs: 0)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(theme.darkOverlayTheme.accent)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: 14).fill(theme.overlayCard.opacity(0.94)))
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(theme.overlayBorder, lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private var subSyncHeader: some View {
+        Image(systemName: "captions.bubble")
+            .foregroundStyle(theme.darkOverlayTheme.accentText)
+        Text(model.loc("player_sub_sync_title"))
+            .font(DialbirdTheme.font(12, weight: .semibold))
+            .foregroundStyle(theme.overlayText)
+    }
+
+    @ViewBuilder
+    private func subSyncStepButtons(curOffset: Int64) -> some View {
+        Button("-250ms") {
+            model.store.setVodCaptionOffsetMs(offsetMs: curOffset - 250)
+        }
+        .buttonStyle(.bordered)
+        Button("-50ms") {
+            model.store.setVodCaptionOffsetMs(offsetMs: curOffset - 50)
+        }
+        .buttonStyle(.bordered)
+        Text("\(curOffset >= 0 ? "+" : "")\(curOffset)ms")
+            .font(DialbirdTheme.font(12, weight: .bold).monospacedDigit())
+            .foregroundStyle(theme.darkOverlayTheme.accentText)
+            .frame(minWidth: 64)
+        Button("+50ms") {
+            model.store.setVodCaptionOffsetMs(offsetMs: curOffset + 50)
+        }
+        .buttonStyle(.bordered)
+        Button("+250ms") {
+            model.store.setVodCaptionOffsetMs(offsetMs: curOffset + 250)
+        }
+        .buttonStyle(.bordered)
+        Button(model.loc("common_reset")) {
+            model.store.setVodCaptionOffsetMs(offsetMs: 0)
+        }
+        .buttonStyle(.bordered)
+    }
+
+    @ViewBuilder
+    private var subSyncDoneButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                showSubSyncBar = false
+            }
+        } label: {
+            Text(model.loc("common_done"))
+                .foregroundStyle(theme.onAccent)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(theme.darkOverlayTheme.accent)
     }
 
     @ViewBuilder
@@ -2343,6 +2437,9 @@ struct PlayerSideGuide: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
     @Binding var isPresented: Bool
+    #if os(tvOS)
+    @FocusState private var tvFocus: String?
+    #endif
 
     /// Counts body evaluations in debug builds, so a test can show that position updates do not cause any.
     @MainActor static var bodyEvaluations = 0
@@ -2370,6 +2467,9 @@ struct PlayerSideGuide: View {
                     withAnimation { isPresented = false }
                 }
                 .buttonStyle(.bordered)
+                #if os(tvOS)
+                .focused($tvFocus, equals: "close")
+                #endif
             }
             TimelineView(.periodic(from: .now, by: 30)) { context in
                 channelList(st, nowSec: Int64(context.date.timeIntervalSince1970))
@@ -2378,6 +2478,10 @@ struct PlayerSideGuide: View {
         .padding(16)
         .frame(width: 320)
         .background(theme.overlayCard)
+        #if os(tvOS)
+        .focusSection()
+        .defaultFocus($tvFocus, st.singlePlayer.activeChannelId.isEmpty ? "close" : st.singlePlayer.activeChannelId)
+        #endif
     }
 
     private func channelList(_ st: MainUiState, nowSec: Int64) -> some View {
@@ -2426,6 +2530,9 @@ struct PlayerSideGuide: View {
             .background(RoundedRectangle(cornerRadius: 10).fill(isCur ? theme.overlayCardFocused : theme.overlayPillIdle))
         }
         .buttonStyle(.dialbirdFocus(cornerRadius: 10, focusedScale: 1.02))
+        #if os(tvOS)
+        .focused($tvFocus, equals: ch.channelId)
+        #endif
     }
 }
 

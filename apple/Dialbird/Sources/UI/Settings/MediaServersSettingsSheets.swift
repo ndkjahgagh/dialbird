@@ -428,12 +428,15 @@ struct PlexHomeSwitchSheet: View {
     @State private var pinChallengeUser: PlexHomeUser?
 
     var body: some View {
-        let plex = model.uiState.plex
+        let st = model.uiState
+        let plex = st.plex
+        let allowedUsers = PlexBadgeHelper.allowedHomeUsers(state: st, plex: plex)
         NavigationStack {
             List {
                 Section(model.loc("plex_home_users_label")) {
-                    ForEach(plex.homeUsers, id: \.uuid) { user in
+                    ForEach(allowedUsers, id: \.uuid) { user in
                         Button {
+                            guard model.uiState.allowsPlexHomeSwitchTo(targetUuid: user.uuid) else { return }
                             if user.protected {
                                 pinChallengeUser = user
                             } else {
@@ -451,7 +454,7 @@ struct PlexHomeSwitchSheet: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                if user.uuid == plex.activeHomeUserUuid {
+                                if PlexBadgeHelper.isActiveHomeUser(user, plex: plex) {
                                     Image(systemName: "checkmark.circle.fill")
                                         .foregroundStyle(Color.accentColor)
                                 }

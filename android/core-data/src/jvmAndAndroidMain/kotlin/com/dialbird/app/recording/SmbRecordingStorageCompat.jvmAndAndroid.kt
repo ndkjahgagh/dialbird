@@ -450,13 +450,6 @@ actual open class SmbRecordingStorageBase actual constructor() {
         return "SMB_ERROR"
     }
 
-    @Deprecated(
-        message = "allowFallback is unused; call classifyTestErrorCode(error)",
-        replaceWith = ReplaceWith("classifyTestErrorCode(error)"),
-    )
-    fun classifyTestErrorCode(error: Throwable, @Suppress("UNUSED_PARAMETER") allowFallback: Boolean): String =
-        classifyTestErrorCode(error)
-
     private fun safeUserErrorMessage(errorCode: String): String = when (errorCode) {
         "AUTH_FAILED" -> "Authentication failed. Check username and password."
         "ACCESS_DENIED" -> "Write permission denied on this share or folder."

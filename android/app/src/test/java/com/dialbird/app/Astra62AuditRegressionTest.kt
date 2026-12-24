@@ -120,8 +120,7 @@ class Astra62AuditRegressionTest {
         assertFalse(SMB2Dialect.SMB_2_1 in strictCfg.supportedDialects)
 
         val err = SmbEncryptionRequiredException("Server negotiated SMB2_1 without encryption")
-        assertEquals("ENCRYPTION_REQUIRED", SmbRecordingStorage.classifyTestErrorCode(err, allowFallback = false))
-        assertEquals("ENCRYPTION_REQUIRED", SmbRecordingStorage.classifyTestErrorCode(err, allowFallback = true))
+        assertEquals("ENCRYPTION_REQUIRED", SmbRecordingStorage.classifyTestErrorCode(err))
     }
 
     // #2: Keystore permanent corruption classifier never wipes on transient errors

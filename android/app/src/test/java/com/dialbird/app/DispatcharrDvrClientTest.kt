@@ -326,4 +326,46 @@ class DispatcharrDvrClientTest {
             ),
         )
     }
+
+    @Test
+    fun listRecordingsAndFetchRecordingForPlaybackEnrichBlankChannelNameFromCachedChannels() = runBlocking {
+        val channelCalls = AtomicInteger(0)
+        val interceptor = Interceptor { chain ->
+            val path = chain.request().url.encodedPath
+            when {
+                path.endsWith("/api/channels/channels/") -> {
+                    channelCalls.incrementAndGet()
+                    jsonResponse(chain, 200, """[{"id":42,"name":"News 42","channel_number":"42"}]""")
+                }
+                path.endsWith("/api/channels/recordings/") -> jsonResponse(
+                    chain,
+                    200,
+                    """[{"id":701,"channel":42,"title":"Evening Report","start_time":"2026-12-03T18:00:00Z","end_time":"2026-12-03T19:00:00Z","status":"completed"}]""",
+                )
+                path.endsWith("/api/channels/recordings/701/") -> jsonResponse(
+                    chain,
+                    200,
+                    """{"id":701,"channel":42,"title":"Evening Report","start_time":"2026-12-03T18:00:00Z","end_time":"2026-12-03T19:00:00Z","status":"completed"}""",
+                )
+                else -> jsonResponse(chain, 404, "{}")
+            }
+        }
+        val client = DispatcharrDvrClient(IptvHttpClient(OkHttpClient.Builder().addInterceptor(interceptor).build()))
+        val secrets = SourceSecrets(dispatcharrUrl = cfg.baseUrl, dispatcharrApiToken = "jwt-ok")
+
+        val listed = client.listRecordings(cfg, secrets, sourceId = "dsp-1", sourceName = "Main")
+        assertEquals(1, listed.size)
+        assertEquals("News 42", listed.single().channelName)
+        assertEquals(1, channelCalls.get())
+
+        val detail = client.fetchRecordingForPlayback(
+            cfg = cfg,
+            secrets = secrets,
+            recording = listed.single().copy(channelName = ""),
+            userAgent = "DialbirdTest/1.0",
+            onTokenRefreshed = {},
+        )
+        assertEquals("News 42", detail?.channelName)
+        assertEquals(1, channelCalls.get())
+    }
 }

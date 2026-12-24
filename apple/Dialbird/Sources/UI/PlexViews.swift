@@ -116,9 +116,20 @@ enum PlexBadgeHelper {
         for item: PlexMediaItem,
         plex: PlexUiState,
         maxWidth: Int32 = 400,
-        maxHeight: Int32 = 600
+        maxHeight: Int32 = 600,
+        landscape: Bool = false
     ) -> String {
-        let rawPath = !item.thumb.isEmpty ? item.thumb : (!item.parentThumb.isEmpty ? item.parentThumb : item.grandparentThumb)
+        let poster = !item.thumb.isEmpty ? item.thumb : (!item.parentThumb.isEmpty ? item.parentThumb : item.grandparentThumb)
+        let rawPath: String
+        if landscape {
+            if item.type.caseInsensitiveCompare("episode") == .orderedSame {
+                rawPath = !item.thumb.isEmpty ? item.thumb : (!item.art.isEmpty ? item.art : poster)
+            } else {
+                rawPath = !item.art.isEmpty ? item.art : poster
+            }
+        } else {
+            rawPath = poster
+        }
         guard !rawPath.isEmpty, !plex.activeBaseUrl.isEmpty else { return "" }
         return PlexClient.Companion.shared.buildImageUrl(
             baseUrl: plex.activeBaseUrl,
@@ -127,6 +138,110 @@ enum PlexBadgeHelper {
             maxWidth: maxWidth,
             maxHeight: maxHeight
         )
+    }
+
+    static func isPlayableEpisode(_ item: PlexMediaItem) -> Bool {
+        guard item.type.caseInsensitiveCompare("episode") == .orderedSame else { return false }
+        guard let part = item.primaryPart else { return true }
+        return part.accessible && part.exists
+    }
+
+    static func hasResumePosition(_ item: PlexMediaItem, thresholdPercent: Int32) -> Bool {
+        item.viewOffsetMs >= 5_000 &&
+            !UxPersonalizationAndDiagnosticsController.Companion.shared.hasReachedWatchedThreshold(
+                positionMs: item.viewOffsetMs,
+                durationMs: item.durationMs,
+                thresholdPercent: thresholdPercent
+            )
+    }
+
+    static func detailTarget(
+        item: PlexMediaItem,
+        children: [PlexMediaItem],
+        continuing: [PlexMediaItem],
+        thresholdPercent: Int32
+    ) -> PlexMediaItem? {
+        let isShow = item.type.caseInsensitiveCompare("show") == .orderedSame
+        let isSeason = item.type.caseInsensitiveCompare("season") == .orderedSame
+        if !isShow && !isSeason {
+            if item.type.caseInsensitiveCompare("movie") == .orderedSame || isPlayableEpisode(item) {
+                return item
+            }
+            return nil
+        }
+        let episodes = children.filter { isPlayableEpisode($0) }
+        func isUnfinished(_ ep: PlexMediaItem) -> Bool {
+            !ep.isWatched && !UxPersonalizationAndDiagnosticsController.Companion.shared.hasReachedWatchedThreshold(
+                positionMs: ep.viewOffsetMs,
+                durationMs: ep.durationMs,
+                thresholdPercent: thresholdPercent
+            )
+        }
+        let suggestions = continuing.filter {
+            isPlayableEpisode($0) && !item.ratingKey.isEmpty &&
+                (isShow ? $0.grandparentRatingKey : $0.parentRatingKey) == item.ratingKey
+        }
+        if episodes.isEmpty {
+            return suggestions.first { ep in
+                isShow && isUnfinished(ep) && children.contains {
+                    $0.type.caseInsensitiveCompare("season") == .orderedSame && $0.ratingKey == ep.parentRatingKey
+                }
+            }
+        }
+        if let resumable = episodes.filter({ hasResumePosition($0, thresholdPercent: thresholdPercent) })
+            .max(by: { $0.lastViewedAt < $1.lastViewedAt }) {
+            return resumable
+        }
+        for suggested in suggestions {
+            if let match = episodes.first(where: { $0.ratingKey == suggested.ratingKey && isUnfinished($0) }) {
+                return match
+            }
+        }
+        return episodes.first(where: { isUnfinished($0) }) ?? episodes.first
+    }
+
+    static func allowedHomeUsers(state st: MainUiState, plex: PlexUiState) -> [PlexHomeUser] {
+        var seen = Set<String>()
+        var out: [PlexHomeUser] = []
+        for user in plex.homeUsers {
+            guard st.allowsPlexHomeSwitchTo(targetUuid: user.uuid) else { continue }
+            let key = user.uuid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if seen.insert(key).inserted {
+                out.append(user)
+            }
+        }
+        return out
+    }
+
+    static func isActiveHomeUser(_ user: PlexHomeUser, plex: PlexUiState) -> Bool {
+        guard !plex.homeSessionLocked else { return false }
+        let active = plex.activeHomeUserUuid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !active.isEmpty else { return false }
+        return user.uuid.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(active) == .orderedSame
+    }
+
+    static func downloadErrorKey(for download: VodDownloadEntity) -> String? {
+        let detail = download.errorDetail.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch download.status {
+        case VodDownloadEntity.companion.STATUS_FAILED:
+            guard !detail.isEmpty else { return nil }
+            switch detail {
+            case VodDownloadManager.companion.ERR_WIFI_REQUIRED: return "vod_download_wifi"
+            case VodDownloadManager.companion.ERR_QUOTA_EXCEEDED: return "vod_download_quota"
+            case VodDownloadManager.companion.ERR_INSUFFICIENT_STORAGE: return "vod_download_storage"
+            case VodDownloadManager.companion.ERR_PLEX_VERSION_MISSING: return "plex_download_version_missing"
+            default: return "vod_download_failed"
+            }
+        case VodDownloadEntity.companion.STATUS_PAUSED:
+            switch detail {
+            case VodDownloadManager.companion.ERR_WIFI_REQUIRED: return "vod_download_wifi"
+            case VodDownloadManager.companion.ERR_QUOTA_EXCEEDED: return "vod_download_quota"
+            case VodDownloadManager.companion.ERR_INSUFFICIENT_STORAGE: return "vod_download_storage"
+            default: return nil
+            }
+        default:
+            return nil
+        }
     }
 
     static func streamLabel(_ stream: PlexMediaStream) -> String {
@@ -430,7 +545,12 @@ struct PlexPosterCard: View {
             && item.viewOffsetMs <= 0
         let imageUrl: String = {
             if hideEpSpoiler {
-                let fallback = !item.grandparentArt.isEmpty ? item.grandparentArt : (!item.parentThumb.isEmpty ? item.parentThumb : item.grandparentThumb)
+                let fallback: String
+                if landscape {
+                    fallback = !item.grandparentArt.isEmpty ? item.grandparentArt : (!item.parentThumb.isEmpty ? item.parentThumb : item.grandparentThumb)
+                } else {
+                    fallback = !item.parentThumb.isEmpty ? item.parentThumb : (!item.grandparentThumb.isEmpty ? item.grandparentThumb : item.grandparentArt)
+                }
                 guard !fallback.isEmpty, !plex.activeBaseUrl.isEmpty else { return "" }
                 return PlexClient.Companion.shared.buildImageUrl(
                     baseUrl: plex.activeBaseUrl,
@@ -440,7 +560,7 @@ struct PlexPosterCard: View {
                     maxHeight: landscape ? 720 : 600
                 )
             }
-            return PlexBadgeHelper.artworkUrl(for: item, plex: plex, maxWidth: landscape ? 1280 : 400, maxHeight: landscape ? 720 : 600)
+            return PlexBadgeHelper.artworkUrl(for: item, plex: plex, maxWidth: landscape ? 1280 : 400, maxHeight: landscape ? 720 : 600, landscape: landscape)
         }()
         let ratingVal = item.audienceRating?.floatValue ?? item.rating?.floatValue ?? 0
         let isContainer = item.type.caseInsensitiveCompare("show") == .orderedSame
@@ -594,7 +714,7 @@ struct PlexLibraryContentView: View {
             } else {
                 VStack(spacing: 10) {
                     connectedHeaderBar(plex: plex, route: route)
-                    homeUsersBar(plex: plex)
+                    homeUsersBar(st: st, plex: plex)
                     if !plex.homeSessionLocked {
                         sectionPillsBar(plex: plex, route: route, sectionKey: sectionKey, inCollections: inCollections, downloadCount: plexDownloads.count)
                         if !showDownloadsOnly {
@@ -717,15 +837,16 @@ struct PlexLibraryContentView: View {
     }
 
     @ViewBuilder
-    private func homeUsersBar(plex: PlexUiState) -> some View {
-        if plex.homeUsers.count > 1 || (plex.homeSessionLocked && !plex.homeUsers.isEmpty) {
+    private func homeUsersBar(st: MainUiState, plex: PlexUiState) -> some View {
+        let allowedUsers = PlexBadgeHelper.allowedHomeUsers(state: st, plex: plex)
+        if allowedUsers.count > 1 || (plex.homeSessionLocked && !allowedUsers.isEmpty) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     Text(model.loc("plex_home_users_label"))
                         .font(DialbirdTheme.font(12, weight: .semibold))
                         .foregroundStyle(theme.textMuted)
-                    ForEach(plex.homeUsers, id: \.uuid) { user in
-                        let isActive = user.uuid == plex.activeHomeUserUuid || (plex.activeHomeUserUuid.isEmpty && user.admin)
+                    ForEach(allowedUsers, id: \.uuid) { user in
+                        let isActive = PlexBadgeHelper.isActiveHomeUser(user, plex: plex)
                         Button {
                             if user.protected {
                                 pendingPinUser = user
@@ -868,7 +989,8 @@ struct PlexLibraryContentView: View {
                     .foregroundStyle(theme.textMuted)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)
-                if plex.homeUsers.isEmpty {
+                let allowedUsers = PlexBadgeHelper.allowedHomeUsers(state: st, plex: plex)
+                if allowedUsers.isEmpty {
                     Button(model.loc("settings_plex_switch_user_btn")) {
                         model.loadPlexHomeUsers()
                     }
@@ -876,7 +998,7 @@ struct PlexLibraryContentView: View {
                     .tint(theme.accent)
                 } else {
                     Button(model.loc("settings_plex_switch_user_btn")) {
-                        if let target = plex.homeUsers.first(where: { $0.protected }) ?? plex.homeUsers.first {
+                        if let target = allowedUsers.first(where: { $0.protected }) ?? allowedUsers.first {
                             if target.protected {
                                 pendingPinUser = target
                             } else {
@@ -917,7 +1039,9 @@ struct PlexLibraryContentView: View {
                     }
                 }
             }
-        } else if (plex.isLoadingHome && plex.hubs.isEmpty && route == nil) || (plex.isLoadingItems && plex.sectionItems.isEmpty && !plex.searchQuery.isEmpty) {
+        } else if (plex.isLoadingHome && plex.hubs.isEmpty && route == nil && plex.searchQuery.isEmpty)
+            || (plex.isLoadingItems && plex.searchResults.isEmpty && !plex.searchQuery.isEmpty)
+            || (plex.isLoadingItems && plex.sectionItems.isEmpty && route != nil && plex.searchQuery.isEmpty) {
             Spacer()
             ProgressView()
             Spacer()
@@ -1069,11 +1193,11 @@ struct PlexOfflineDownloadRowCard: View {
                     Spacer()
                     Text(statusLabel)
                         .font(DialbirdTheme.font(10, weight: .bold))
-                        .foregroundStyle(isFailed ? theme.danger : theme.accentText)
+                        .foregroundStyle(isFailed ? theme.error : theme.accentText)
                 }
                 Text(modeLabel)
                     .font(DialbirdTheme.font(10))
-                    .foregroundStyle(theme.textSecondary)
+                    .foregroundStyle(theme.textMuted)
                 if download.totalBytes > 0 && !isCompleted {
                     ProgressView(value: Double(min(download.bytesDownloaded, download.totalBytes)), total: Double(download.totalBytes))
                         .tint(theme.accent)
@@ -1081,6 +1205,12 @@ struct PlexOfflineDownloadRowCard: View {
                 Text(totalStr.isEmpty ? bytesStr : "\(bytesStr) / \(totalStr)")
                     .font(DialbirdTheme.font(11))
                     .foregroundStyle(theme.textMuted)
+                if let errKey = PlexBadgeHelper.downloadErrorKey(for: download) {
+                    Text(model.loc(errKey))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(download.status == VodDownloadEntity.companion.STATUS_PAUSED ? theme.warning : theme.error)
+                        .lineLimit(2)
+                }
                 HStack(spacing: 8) {
                     if isCompleted {
                         Button(model.loc("vod_play_offline_btn")) {
@@ -1124,7 +1254,6 @@ struct PlexDetailSheet: View {
     @State private var automaticSubtitleTarget: String?
     @State private var selectedMode: PlexPlaybackMode = .auto
     @State private var initializedTargetKey = ""
-    @State private var activeSeasonTitle: String?
     @State private var planningDownloadKeys: Set<String> = []
     /// Chosen versions by title. An episode's choice changes nothing in `uiState`, so this redraws the sheet.
     @State private var chosenVersions: [String: Int64] = [:]
@@ -1146,11 +1275,15 @@ struct PlexDetailSheet: View {
         let isShowOrSeason = item.type.caseInsensitiveCompare("show") == .orderedSame
             || item.type.caseInsensitiveCompare("season") == .orderedSame
         let children = plex.detailChildren
-        let playableTarget = applyingChosenVersion(
-            isShowOrSeason
-                ? children.first(where: { $0.type.caseInsensitiveCompare("episode") == .orderedSame })
-                : item
+        let cwHubId = model.container.plexContinueWatchingHubId
+        let continuing = plex.hubs.first(where: { $0.hubIdentifier == cwHubId })?.items ?? []
+        let resolvedTarget = PlexBadgeHelper.detailTarget(
+            item: item,
+            children: children,
+            continuing: continuing,
+            thresholdPercent: st.watchedThresholdPercent
         )
+        let playableTarget = applyingChosenVersion(resolvedTarget)
         let streams = playableTarget?.primaryPart?.streams ?? []
         let audioStreams = streams.filter { $0.isAudio }
         let subtitleStreams = streams.filter { $0.isSubtitle }
@@ -1229,7 +1362,7 @@ struct PlexDetailSheet: View {
                     }
 
                     if let target = playableTarget {
-                        let hasResume = target.viewOffsetMs > 0
+                        let hasResume = PlexBadgeHelper.hasResumePosition(target, thresholdPercent: st.watchedThresholdPercent)
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 Button(hasResume ? model.loc("common_resume") : model.loc("common_play")) {
@@ -1376,9 +1509,10 @@ struct PlexDetailSheet: View {
                     if !st.isMutationRestricted && !plex.homeSessionLocked {
                         let currentItem = (plex.detailItem?.ratingKey == item.ratingKey ? plex.detailItem : nil) ?? item
                         let targetWatched = !currentItem.isWatched
+                        let needsRuleConfirm = targetWatched && existingRule?.enabled == true && existingRule?.autoDeleteWatchedAndSynced == true
                         HStack(spacing: 8) {
                             Button {
-                                if isShowOrSeason {
+                                if isShowOrSeason || needsRuleConfirm {
                                     confirmMarkWatched = (item: currentItem, watched: targetWatched)
                                 } else {
                                     markWatchedBusy = true
@@ -1409,74 +1543,96 @@ struct PlexDetailSheet: View {
                     }
 
                     // Offline Download & Smart Keep Next N
-                    VStack(alignment: .leading, spacing: 6) {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                if let target = playableTarget {
-                                    let modes = PlexDownloadSizing.shared.selectableModes(
-                                        item: target,
-                                        part: target.primaryPart,
-                                        canDirectPlayOriginal: true
-                                    )
-                                    ForEach(modes, id: \.self) { mode in
-                                        let baseTitle: String = {
-                                            switch mode {
-                                            case .transcoded1080p8m: return model.loc("plex_download_qsv_1080p")
-                                            case .transcoded720p4m: return model.loc("plex_download_qsv_720p")
-                                            case .transcoded480p2m: return model.loc("plex_download_480p")
-                                            default: return model.loc("plex_download_original")
-                                            }
-                                        }()
-                                        let estBytes = PlexDownloadSizing.shared.estimateDownloadBytes(
-                                            item: target,
-                                            part: target.primaryPart,
-                                            mode: mode,
-                                            conservativeFloorForRules: false
-                                        )
-                                        let pillText = estBytes > 0
-                                            ? model.loc("plex_download_estimated_size", baseTitle, ByteCountFormatter.string(fromByteCount: estBytes, countStyle: .file))
-                                            : baseTitle
-                                        downloadControl(target, mode: mode, state: st) {
-                                            Text(pillText)
-                                        }
-                                    }
-                                }
-                                if !seriesKey.isEmpty, !plex.serverMachineId.isEmpty {
-                                    let ruleActive = existingRule?.enabled == true
-                                    Button {
-                                        Task {
-                                            if ruleActive {
-                                                await model.deletePlexSmartRule(serverMachineId: plex.serverMachineId, seriesRatingKey: seriesKey)
-                                            } else {
-                                                let rule = PlexDownloadRuleEntity(
-                                                    profileId: st.activeProfile.id,
-                                                    serverMachineId: plex.serverMachineId,
-                                                    seriesRatingKey: seriesKey,
-                                                    seriesTitle: seriesTitle,
-                                                    keepNextUnwatchedCount: 3,
-                                                    autoDeleteWatchedAndSynced: true,
-                                                    wifiOnly: true,
-                                                    downloadMode: PlexDownloadMode.original.name,
-                                                    enabled: true,
-                                                    updatedAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000)
-                                                )
-                                                await model.upsertPlexSmartRule(rule)
+                    let canDownloadTarget = playableTarget.flatMap { target -> PlexMediaItem? in
+                        guard !st.isMutationRestricted,
+                              (target.primaryMedia?.parts.count ?? 1) <= 1,
+                              OfflineDownloadPolicy.shared.allowsEnqueue(
+                                  categoryName: target.librarySectionTitle,
+                                  contentRating: target.contentRating,
+                                  state: st
+                              ) else { return nil }
+                        return target
+                    }
+                    let canManageRule = !st.isMutationRestricted &&
+                        !seriesKey.isEmpty &&
+                        !plex.serverMachineId.isEmpty &&
+                        OfflineDownloadPolicy.shared.allowsEnqueue(
+                            categoryName: item.librarySectionTitle,
+                            contentRating: item.contentRating,
+                            state: st
+                        )
+                    if canDownloadTarget != nil || canManageRule {
+                        let modes = canDownloadTarget.map {
+                            PlexDownloadSizing.shared.selectableModes(
+                                item: $0,
+                                part: $0.primaryPart,
+                                canDirectPlayOriginal: true
+                            )
+                        } ?? []
+                        VStack(alignment: .leading, spacing: 6) {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    if let target = canDownloadTarget {
+                                        ForEach(modes, id: \.self) { mode in
+                                            let baseTitle: String = {
+                                                switch mode {
+                                                case .transcoded1080p8m: return model.loc("plex_download_qsv_1080p")
+                                                case .transcoded720p4m: return model.loc("plex_download_qsv_720p")
+                                                case .transcoded480p2m: return model.loc("plex_download_480p")
+                                                default: return model.loc("plex_download_original")
+                                                }
+                                            }()
+                                            let estBytes = PlexDownloadSizing.shared.estimateDownloadBytes(
+                                                item: target,
+                                                part: target.primaryPart,
+                                                mode: mode,
+                                                conservativeFloorForRules: false
+                                            )
+                                            let pillText = estBytes > 0
+                                                ? model.loc("plex_download_estimated_size", baseTitle, ByteCountFormatter.string(fromByteCount: estBytes, countStyle: .file))
+                                                : baseTitle
+                                            downloadControl(target, mode: mode, state: st) {
+                                                Text(pillText)
                                             }
                                         }
-                                    } label: {
-                                        let label = ruleActive
-                                            ? model.loc("plex_smart_rule_active", Int64(existingRule?.keepNextUnwatchedCount ?? 3))
-                                            : model.loc("plex_smart_rule_next_n")
-                                        DialbirdPill(title: label, isSelected: ruleActive, icon: "arrow.down.to.line")
                                     }
-                                    .buttonStyle(.dialbirdPillFocus)
+                                    if canManageRule {
+                                        let ruleActive = existingRule?.enabled == true
+                                        Button {
+                                            Task {
+                                                if ruleActive {
+                                                    await model.deletePlexSmartRule(serverMachineId: plex.serverMachineId, seriesRatingKey: seriesKey)
+                                                } else {
+                                                    let rule = PlexDownloadRuleEntity(
+                                                        profileId: st.activeProfile.id,
+                                                        serverMachineId: plex.serverMachineId,
+                                                        seriesRatingKey: seriesKey,
+                                                        seriesTitle: seriesTitle,
+                                                        keepNextUnwatchedCount: 3,
+                                                        autoDeleteWatchedAndSynced: true,
+                                                        wifiOnly: true,
+                                                        downloadMode: PlexDownloadMode.original.name,
+                                                        enabled: true,
+                                                        updatedAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000)
+                                                    )
+                                                    await model.upsertPlexSmartRule(rule)
+                                                }
+                                            }
+                                        } label: {
+                                            let label = ruleActive
+                                                ? model.loc("plex_smart_rule_active", Int64(existingRule?.keepNextUnwatchedCount ?? 3))
+                                                : model.loc("plex_smart_rule_next_n")
+                                            DialbirdPill(title: label, isSelected: ruleActive, icon: "arrow.down.to.line")
+                                        }
+                                        .buttonStyle(.dialbirdPillFocus)
+                                    }
                                 }
                             }
-                        }
-                        if playableTarget != nil {
-                            Text(model.loc("plex_download_conversion_warning"))
-                                .font(DialbirdTheme.font(11))
-                                .foregroundStyle(.secondary)
+                            if modes.contains(where: { $0 != .original }) {
+                                Text(model.loc("plex_download_conversion_warning"))
+                                    .font(DialbirdTheme.font(11))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
 
@@ -1487,7 +1643,6 @@ struct PlexDetailSheet: View {
                         HStack(spacing: 10) {
                             if isDrilledIntoSeasonFromShow {
                                 Button {
-                                    activeSeasonTitle = nil
                                     selectedAudioId = nil
                                     selectedSubId = nil
                                     initializedTargetKey = ""
@@ -1501,14 +1656,16 @@ struct PlexDetailSheet: View {
                                 }
                                 .buttonStyle(.dialbirdPillFocus)
                             }
-                            Text(activeSeasonTitle ?? model.loc(seasonsOnly ? "plex_seasons_heading" : "plex_episodes_heading"))
+                            let derivedSeasonTitle = isDrilledIntoSeasonFromShow
+                                ? children.first(where: { !$0.parentTitle.isEmpty })?.parentTitle
+                                : nil
+                            Text(derivedSeasonTitle ?? model.loc(seasonsOnly ? "plex_seasons_heading" : "plex_episodes_heading"))
                                 .font(DialbirdTheme.font(15, weight: .bold))
                         }
                         ForEach(Array(children.enumerated()), id: \.offset) { idx, child in
                             HStack(spacing: 8) {
                                 Button {
                                     if child.type.caseInsensitiveCompare("season") == .orderedSame {
-                                        activeSeasonTitle = child.title
                                         selectedAudioId = nil
                                         selectedSubId = nil
                                         initializedTargetKey = ""
@@ -1597,7 +1754,14 @@ struct PlexDetailSheet: View {
                                     .padding(.vertical, 6)
                                 }
                                 .buttonStyle(.dialbirdFocus(cornerRadius: 8))
-                                if child.type.caseInsensitiveCompare("episode") == .orderedSame {
+                                if child.type.caseInsensitiveCompare("episode") == .orderedSame,
+                                   !st.isMutationRestricted,
+                                   (child.primaryMedia?.parts.count ?? 1) <= 1,
+                                   OfflineDownloadPolicy.shared.allowsEnqueue(
+                                       categoryName: child.librarySectionTitle,
+                                       contentRating: child.contentRating,
+                                       state: st
+                                   ) {
                                     downloadControl(applyingChosenVersion(child) ?? child, mode: .original, state: st) {
                                         Image(systemName: "arrow.down.circle")
                                             .accessibilityLabel(model.loc("plex_download_original"))
@@ -1617,11 +1781,9 @@ struct PlexDetailSheet: View {
             }
             .onAppear {
                 selectedMode = plex.preferredPlaybackMode
-                activeSeasonTitle = nil
                 syncStreamSelection(target: playableTarget)
             }
             .onChange(of: item.ratingKey) { _, _ in
-                activeSeasonTitle = nil
                 selectedAudioId = nil
                 selectedSubId = nil
                 initializedTargetKey = ""
@@ -1631,7 +1793,17 @@ struct PlexDetailSheet: View {
                 syncStreamSelection(target: playableTarget)
             }
             .alert(
-                model.loc((confirmMarkWatched?.watched ?? true) ? "vod_mark_all_watched_title" : "vod_mark_all_unwatched_title"),
+                {
+                    let pending = confirmMarkWatched
+                    let pendingIsContainer = pending.map {
+                        $0.item.type.caseInsensitiveCompare("show") == .orderedSame
+                            || $0.item.type.caseInsensitiveCompare("season") == .orderedSame
+                    } ?? isShowOrSeason
+                    if pendingIsContainer {
+                        return model.loc((pending?.watched ?? true) ? "vod_mark_all_watched_title" : "vod_mark_all_unwatched_title")
+                    }
+                    return model.loc((pending?.watched ?? true) ? "vod_mark_watched" : "vod_mark_unwatched")
+                }(),
                 isPresented: Binding(
                     get: { confirmMarkWatched != nil },
                     set: { if !$0 { confirmMarkWatched = nil } }
@@ -1653,12 +1825,18 @@ struct PlexDetailSheet: View {
                 }
             } message: {
                 if let pending = confirmMarkWatched {
+                    let pendingIsContainer = pending.item.type.caseInsensitiveCompare("show") == .orderedSame
+                        || pending.item.type.caseInsensitiveCompare("season") == .orderedSame
                     let ruleWarn = pending.watched && existingRule?.enabled == true && existingRule?.autoDeleteWatchedAndSynced == true
-                    Text(
-                        ruleWarn
-                            ? "\(model.loc("vod_mark_all_confirm_body", pending.item.title))\n\n\(model.loc("vod_mark_watched_smart_rule_warning"))"
-                            : model.loc("vod_mark_all_confirm_body", pending.item.title)
-                    )
+                    if pendingIsContainer {
+                        Text(
+                            ruleWarn
+                                ? "\(model.loc("vod_mark_all_confirm_body", pending.item.title))\n\n\(model.loc("vod_mark_watched_smart_rule_warning"))"
+                                : model.loc("vod_mark_all_confirm_body", pending.item.title)
+                        )
+                    } else {
+                        Text(model.loc("vod_mark_watched_smart_rule_warning"))
+                    }
                 }
             }
         }

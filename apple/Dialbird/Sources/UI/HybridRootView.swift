@@ -122,6 +122,9 @@ struct HybridRootView: View {
     @State private var showMoreNavSheet = false
     // Invalidate the task on wake without using the old wake time to choose today's palette.
     @State private var themeScheduleRevision: UInt64 = 0
+    #if os(tvOS)
+    @FocusState private var tvFocusedSection: NavSection?
+    #endif
 
     private func resolvedTimeZone(for st: MainUiState) -> TimeZone {
         DialbirdTimeFormatter.resolvedTimeZone(
@@ -248,10 +251,16 @@ struct HybridRootView: View {
         let railShowsStatus = !railCollapsed && (st.enabledModules.iptvLive || st.enabledModules.plex)
         HStack(spacing: 0) {
             navigationRail(st)
+                #if os(tvOS)
+                .focusSection()
+                #endif
             Divider().overlay(theme.cardDivider)
             activeSectionContent(st)
                 .environment(\.dialbirdExpandedRailShowsStatus, railShowsStatus)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                #if os(tvOS)
+                .focusSection()
+                #endif
         }
     }
 
@@ -310,6 +319,9 @@ struct HybridRootView: View {
                             )
                         }
                         .buttonStyle(.dialbirdFocus(cornerRadius: 10))
+                        #if os(tvOS)
+                        .focused($tvFocusedSection, equals: item.section)
+                        #endif
                         .accessibilityLabel(model.loc(item.titleKey))
                         .accessibilityAddTraits(st.activeSection == item.section ? [.isSelected] : [])
                     }
@@ -317,6 +329,9 @@ struct HybridRootView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
             }
+            #if os(tvOS)
+            .defaultFocus($tvFocusedSection, st.activeSection)
+            #endif
 
             Spacer(minLength: 8)
 

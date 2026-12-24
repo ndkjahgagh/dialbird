@@ -1735,6 +1735,196 @@ class DvrControllerTest {
         }
     }
 
+    @Test
+    fun dispatcharrInvalidateDropsRecordingsAndPrivilegesWhenDisabledOrDeleted() = runBlocking {
+        val creds = SourceSecrets(
+            dispatcharrUrl = "https://a.example.com",
+            dispatcharrApiUsername = "demo",
+            dispatcharrApiPassword = "pw",
+            dispatcharrApiToken = "tok-1",
+        )
+        val secretsProvider = InMemorySecretStore().apply { setSecrets("disp-1", creds) }
+        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val path = req.url.encodedPath
+            val body = when {
+                path.endsWith("/api/accounts/users/me/") ->
+                    """{"id":1,"username":"demo","is_superuser":true,"user_level":10}"""
+                path.endsWith("/api/channels/recordings/") ->
+                    """[{"id":12,"channel":2,"channel_name":"News","title":"Evening News","start_time":1700000100,"end_time":1700003700,"status":"recording"}]"""
+                else -> "{}"
+            }
+            okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+                .body(body.toResponseBody(null)).build()
+        }.build()
+        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val src = PlaylistSourceEntity(
+            id = "disp-1",
+            name = "Dispatcharr",
+            sourceType = SourceType.DISPATCHARR.name,
+            classificationMode = "CURATED_PASSTHROUGH",
+            enabled = true,
+        )
+        val ui = FakeUi(MainUiState(sources = listOf(src)))
+        val toasts = ToastController(parent, mainImmediate = Dispatchers.Default)
+        val c = DvrController(
+            parent = parent, ui = ui, host = FakeHost(), platform = FakePlatform(), secretStore = FakeSecrets(),
+            dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = FakeStrings,
+            ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Default, nowMs = { NOW_MS },
+            sourceSecretProvider = secretsProvider, dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
+        )
+        try {
+            c.refreshDispatcharrDvr(silent = true)
+            withTimeout(10_000) { while (ui.value.dispatcharrRecordings.size != 1 || ui.value.isSyncingDispatcharrDvr) delay(10) }
+            assertEquals(com.dialbird.app.data.ingest.DispatcharrDvrPrivilege.MANAGE, ui.value.dispatcharrDvrPrivilegesBySource["disp-1"])
+
+            // Disabled source drops cached recordings, scopes, and privileges.
+            ui.update { it.copy(sources = listOf(src.copy(enabled = false))) }
+            c.invalidateDispatcharrCredentialCache("disp-1")
+            assertTrue(ui.value.dispatcharrRecordings.isEmpty())
+            assertFalse("disp-1" in ui.value.dispatcharrDvrPrivilegesBySource)
+            assertNull(c.dispatcharrProgressId(DispatcharrServerRecording(id = 12, sourceId = "disp-1", channelId = 2)))
+
+            // Re-enable, repopulate, then delete source + secrets completely (current == null path).
+            ui.update { it.copy(sources = listOf(src)) }
+            c.refreshDispatcharrDvr(silent = true)
+            withTimeout(10_000) { while (ui.value.dispatcharrRecordings.size != 1 || ui.value.isSyncingDispatcharrDvr) delay(10) }
+            ui.update { it.copy(sources = emptyList()) }
+            secretsProvider.deleteSecrets("disp-1")
+            c.invalidateDispatcharrCredentialCache("disp-1")
+            assertTrue(ui.value.dispatcharrRecordings.isEmpty())
+            assertFalse("disp-1" in ui.value.dispatcharrDvrPrivilegesBySource)
+        } finally {
+            withContext(NonCancellable) {
+                c.onCleared()
+                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+            }
+            parent.cancel()
+        }
+    }
+
+    @Test
+    fun scheduleDispatcharrRecordingAdvancesPersistedTokenAcrossMultipleJwtRefreshes() = runBlocking {
+        val creds = SourceSecrets(
+            dispatcharrUrl = "https://a.example.com",
+            dispatcharrApiUsername = "demo",
+            dispatcharrApiPassword = "pw",
+            dispatcharrApiToken = "tok-0",
+        )
+        val secretsProvider = InMemorySecretStore().apply { setSecrets("disp-1", creds) }
+        val issued = java.util.concurrent.atomic.AtomicInteger(0)
+        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val path = req.url.encodedPath
+            val auth = req.header("Authorization")
+            fun resp(code: Int, body: String) = okhttp3.Response.Builder()
+                .request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(code).message(if (code in 200..299) "OK" else "Err")
+                .body(body.toResponseBody(null)).build()
+            when {
+                path.endsWith("/api/accounts/token/") -> {
+                    val next = issued.incrementAndGet()
+                    resp(200, """{"access":"tok-$next"}""")
+                }
+                path.endsWith("/api/accounts/users/me/") ->
+                    if (auth == "Bearer tok-1" || auth == "Bearer tok-3") resp(200, """{"id":1,"user_level":10}""") else resp(401, "{}")
+                path.endsWith("/api/channels/channels/") ->
+                    if (auth == "Bearer tok-2") resp(200, """[{"id":42,"name":"News 42","channel_number":"42"}]""") else resp(401, "{}")
+                path.endsWith("/api/channels/recordings/") && req.method == "GET" ->
+                    if (auth == "Bearer tok-3") resp(200, "[]") else resp(401, "{}")
+                path.endsWith("/api/channels/recordings/") && req.method == "POST" ->
+                    if (auth == "Bearer tok-3") {
+                        resp(201, """{"id":99,"channel":42,"channel_name":"News 42","title":"Show","start_time":1700000100,"end_time":1700003700,"status":"scheduled"}""")
+                    } else {
+                        resp(401, "{}")
+                    }
+                else -> resp(404, "{}")
+            }
+        }.build()
+        val channel = ChannelEntity(
+            channelId = com.dialbird.app.data.mapping.SmartChannelMapper.makeDeterministicChannelId("disp-1", "dsp:xc:42"),
+            sourceId = "disp-1",
+            streamRef = "https://a.example.com/live/u/p/42",
+            title = "News 42",
+            bucket = "News",
+        )
+        val src = PlaylistSourceEntity(
+            id = "disp-1",
+            name = "Dispatcharr",
+            sourceType = SourceType.DISPATCHARR.name,
+            classificationMode = "CURATED_PASSTHROUGH",
+            enabled = true,
+        )
+        val host = FakeHost().apply { raw[channel.channelId] = channel }
+        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val ui = FakeUi(MainUiState(sources = listOf(src), allEnabledChannels = listOf(channel)))
+        val toasts = ToastController(parent, mainImmediate = Dispatchers.Default)
+        val c = DvrController(
+            parent = parent, ui = ui, host = host, platform = FakePlatform(), secretStore = FakeSecrets(),
+            dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = FakeStrings,
+            ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Default, nowMs = { NOW_MS },
+            sourceSecretProvider = secretsProvider, dispatcharrDvrClient = DispatcharrDvrClient(IptvHttpClient(http)),
+        )
+        try {
+            val err = c.scheduleDispatcharrRecording(channel, "Show", NOW_MS + 100_000L, NOW_MS + 3_700_000L, 0, 0)
+            assertNull("expected schedule success, got: $err", err)
+            assertEquals(3, issued.get())
+            assertEquals("tok-3", secretsProvider.getSecrets("disp-1").dispatcharrApiToken)
+        } finally {
+            withContext(NonCancellable) {
+                c.onCleared()
+                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+            }
+            parent.cancel()
+        }
+    }
+
+    @Test
+    fun canAccessDispatcharrRecordingFallsBackToChannelIdWhenChannelNameIsBlank() = runBlocking {
+        val allowedCh = ChannelEntity(
+            channelId = com.dialbird.app.data.mapping.SmartChannelMapper.makeDeterministicChannelId("disp-1", "dsp:xc:42"),
+            sourceId = "disp-1",
+            streamRef = "https://a.example.com/live/u/p/42",
+            title = "Kids Channel",
+            bucket = "Kids",
+        )
+        val blockedCh = ChannelEntity(
+            channelId = com.dialbird.app.data.mapping.SmartChannelMapper.makeDeterministicChannelId("disp-1", "dsp:xc:77"),
+            sourceId = "disp-1",
+            streamRef = "https://a.example.com/live/u/p/77",
+            title = "Late Night",
+            bucket = "Adult",
+        )
+        val host = FakeHost().apply {
+            raw[allowedCh.channelId] = allowedCh
+            raw[blockedCh.channelId] = blockedCh
+            blockedIds = setOf(blockedCh.channelId)
+        }
+        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val ui = FakeUi(
+            MainUiState(
+                activeProfile = UserProfileEntity(id = "kids", name = "Kids", isKidsProfile = true, allowedGroupsJson = """["Kids"]"""),
+                allEnabledChannels = listOf(allowedCh, blockedCh),
+            ),
+        )
+        val toasts = ToastController(parent, mainImmediate = Dispatchers.Default)
+        val c = DvrController(
+            parent = parent, ui = ui, host = host, platform = FakePlatform(), secretStore = FakeSecrets(),
+            dbProvider = { error("no Room needed") }, configMutex = Mutex(), toasts = toasts, strings = FakeStrings,
+            ioDispatcher = Dispatchers.IO, mainImmediate = Dispatchers.Default, nowMs = { NOW_MS },
+        )
+        try {
+            assertTrue(c.canAccessDispatcharrRecording(DispatcharrServerRecording(id = 1, sourceId = "disp-1", channelId = 42, channelName = "", title = "Cartoons")))
+            assertFalse(c.canAccessDispatcharrRecording(DispatcharrServerRecording(id = 2, sourceId = "disp-1", channelId = 77, channelName = "", title = "Movies")))
+            assertFalse(c.canAccessDispatcharrRecording(DispatcharrServerRecording(id = 3, sourceId = "disp-1", channelId = 999, channelName = "", title = "Unknown")))
+        } finally {
+            withContext(NonCancellable) {
+                c.onCleared()
+                parent.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+            }
+            parent.cancel()
+        }
+    }
+
     private companion object {
         const val NOW_MS = 1_700_000_000_000L
     }

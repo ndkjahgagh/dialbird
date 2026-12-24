@@ -188,18 +188,34 @@ class PlexSmartDownloadManager(
 
             for (ep in keepWindow) {
                 if (!shouldContinue() || !isRuleCurrent(rule)) break
-                val downloadId = VodDownloadManager.buildScopedPlexDownloadId(
+                val baseId = VodDownloadManager.buildScopedPlexDownloadId(
                     profileId = rule.profileId,
                     serverMachineId = serverMachineId,
                     plexUserUuid = ruleUserUuid,
                     itemKind = "plex_episode",
                     ratingKey = ep.ratingKey,
                 )
+                val downloadId = if (mode == PlexDownloadMode.ORIGINAL) {
+                    baseId
+                } else {
+                    VodDownloadManager.plexTranscodeDownloadId(rule.profileId, baseId, mode)
+                }
+                fun isBlockedRow(row: VodDownloadEntity): Boolean {
+                    val isUserPaused = row.status == VodDownloadEntity.STATUS_PAUSED &&
+                        row.errorDetail == VodDownloadManager.ERR_USER_PAUSED
+                    return row.status in ACTIVE_OR_DONE_STATUSES || isUserPaused
+                }
                 val existingPrecheck = db.vodDownloadDao().getById(downloadId)
-                val userPausedPrecheck = existingPrecheck != null &&
-                    existingPrecheck.status == VodDownloadEntity.STATUS_PAUSED &&
-                    existingPrecheck.errorDetail == VodDownloadManager.ERR_USER_PAUSED
-                if ((existingPrecheck != null && existingPrecheck.status in ACTIVE_OR_DONE_STATUSES) || userPausedPrecheck) {
+                if (existingPrecheck != null && isBlockedRow(existingPrecheck)) {
+                    continue
+                }
+                val hasSiblingPrecheck = db.vodDownloadDao().findAllByItem("plex_episode", ep.ratingKey, rule.profileId).any { row ->
+                    row.sourceId == "plex" &&
+                        row.plexServerMachineId == serverMachineId &&
+                        row.plexUserUuid == ruleUserUuid &&
+                        isBlockedRow(row)
+                }
+                if (hasSiblingPrecheck) {
                     continue
                 }
                 val fullEp = if (ep.primaryPart == null || ep.primaryPart?.streams.isNullOrEmpty()) {
@@ -238,10 +254,16 @@ class PlexSmartDownloadManager(
                 ConcurrentDownloadCoordinator.withClaim("${normalizedDir}|${downloadId}") {
                     val existing = db.vodDownloadDao().getById(downloadId)
                     // M73: Respect explicit user-initiated pause so smart sync does not immediately restart it.
-                    val isUserPaused = existing != null &&
-                        existing.status == VodDownloadEntity.STATUS_PAUSED &&
-                        existing.errorDetail == VodDownloadManager.ERR_USER_PAUSED
-                    if ((existing != null && existing.status in ACTIVE_OR_DONE_STATUSES) || isUserPaused) {
+                    if (existing != null && isBlockedRow(existing)) {
+                        return@withClaim
+                    }
+                    val hasSibling = db.vodDownloadDao().findAllByItem("plex_episode", ep.ratingKey, rule.profileId).any { row ->
+                        row.sourceId == "plex" &&
+                            row.plexServerMachineId == serverMachineId &&
+                            row.plexUserUuid == ruleUserUuid &&
+                            isBlockedRow(row)
+                    }
+                    if (hasSibling) {
                         return@withClaim
                     }
                     // P184: Re-check offline progress outbox under syncMutex so concurrent watched-prunes win.

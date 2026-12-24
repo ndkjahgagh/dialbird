@@ -75,11 +75,11 @@ object BackupSuggestionEngine {
         for (cand in candidates) {
             if (cand.channelId == target.channelId) continue
             if (sourceTypeById[cand.sourceId] == SourceType.DISPATCHARR.name) continue
+            if (!SmartChannelMapper.networksCompatibleForSameCallSign(target, cand)) continue
             val isExactKey = target.canonicalKey.isNotEmpty() && cand.canonicalKey == target.canonicalKey
             if (!isExactKey) {
                 val candCountry = CountryChannelFilter.detectCountry(cand)
                 if (targetCountry != null && candCountry != null && candCountry != targetCountry) continue
-                if (!SmartChannelMapper.networksCompatibleForSameCallSign(target, cand)) continue
                 val candZone = TIME_ZONE_SHIFT_RE.find(SmartChannelMapper.normalizeProviderText(cand.title).lowercase())?.groupValues?.get(1)
                 if (targetZone != candZone) continue
             }

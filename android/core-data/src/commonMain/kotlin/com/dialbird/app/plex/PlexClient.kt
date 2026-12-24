@@ -605,6 +605,7 @@ class PlexClient(
             device = device,
             deviceName = deviceName,
         )
+        invalidateDetailForPart(cleanBase, token, partId)
     }
 
     suspend fun scrobble(
@@ -614,7 +615,8 @@ class PlexClient(
         ratingKey: String,
     ) {
         val cleanBase = normalizeServerBaseUrl(baseUrl)
-        val encKey = urlEncodeFormUtf8(ratingKey.trim())
+        val cleanKey = ratingKey.trim()
+        val encKey = urlEncodeFormUtf8(cleanKey)
         executeServerJson(
             method = "GET",
             url = "$cleanBase/:/scrobble?identifier=com.plexapp.plugins.library&key=$encKey",
@@ -622,7 +624,7 @@ class PlexClient(
             token = token,
             clientIdentifier = clientIdentifier,
         )
-        invalidateDetailItem(cleanBase, token, ratingKey.trim())
+        invalidateDetailAndHubs(cleanBase, token, cleanKey)
     }
 
     suspend fun unscrobble(
@@ -632,7 +634,8 @@ class PlexClient(
         ratingKey: String,
     ) {
         val cleanBase = normalizeServerBaseUrl(baseUrl)
-        val encKey = urlEncodeFormUtf8(ratingKey.trim())
+        val cleanKey = ratingKey.trim()
+        val encKey = urlEncodeFormUtf8(cleanKey)
         executeServerJson(
             method = "GET",
             url = "$cleanBase/:/unscrobble?identifier=com.plexapp.plugins.library&key=$encKey",
@@ -640,13 +643,46 @@ class PlexClient(
             token = token,
             clientIdentifier = clientIdentifier,
         )
-        invalidateDetailItem(cleanBase, token, ratingKey.trim())
+        invalidateDetailAndHubs(cleanBase, token, cleanKey)
     }
 
     private fun invalidateDetailItem(cleanBase: String, token: String, ratingKey: String) {
         if (ratingKey.isEmpty()) return
         val cacheKey = "${cleanBase}|${tokenFingerprint(token)}|$ratingKey"
         synchronized(cacheLock) { detailCache.remove(cacheKey) }
+    }
+
+    private fun invalidateDetailForPart(cleanBase: String, token: String, partId: Long) {
+        if (partId <= 0L) return
+        val prefix = "${cleanBase}|${tokenFingerprint(token)}|"
+        synchronized(cacheLock) {
+            detailCache.entriesSnapshot()
+                .filter { (k, v) -> k.startsWith(prefix) && v.item.media.any { m -> m.parts.any { p -> p.id == partId } } }
+                .forEach { (k, _) -> detailCache.remove(k) }
+        }
+    }
+
+    private fun invalidateDetailAndHubs(cleanBase: String, token: String, ratingKey: String) {
+        val prefix = "${cleanBase}|${tokenFingerprint(token)}|"
+        synchronized(cacheLock) {
+            hubsCache.keysSnapshot().filter { it.startsWith(prefix) }.forEach { hubsCache.remove(it) }
+            if (ratingKey.isEmpty()) return
+            val targetEntry = detailCache.remove("${prefix}$ratingKey")
+            val relatedKeys = buildSet {
+                add(ratingKey)
+                targetEntry?.item?.parentRatingKey?.takeIf { it.isNotBlank() }?.let(::add)
+                targetEntry?.item?.grandparentRatingKey?.takeIf { it.isNotBlank() }?.let(::add)
+            }
+            detailCache.entriesSnapshot()
+                .filter { (k, v) ->
+                    k.startsWith(prefix) && (
+                        v.item.ratingKey in relatedKeys ||
+                            v.item.parentRatingKey == ratingKey ||
+                            v.item.grandparentRatingKey == ratingKey
+                        )
+                }
+                .forEach { (k, _) -> detailCache.remove(k) }
+        }
     }
 
     private suspend fun executePlexTv(

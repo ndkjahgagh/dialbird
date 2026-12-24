@@ -100,14 +100,6 @@ import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import java.util.Locale
 
-/** Cross-OS aliases for desktop platform adapters shared across Windows, Linux, and macOS (VP3-DSK-02). */
-typealias DesktopLocaleHost = WindowsLocaleHost
-typealias DesktopStorePlatformHost = WindowsStorePlatformHost
-typealias DesktopPlexSecretStore = WindowsPlexSecretStore
-typealias DesktopPlexPlatform = WindowsPlexPlatform
-typealias DesktopSourceSyncPlatform = WindowsSourceSyncPlatform
-typealias DesktopLanPlatform = WindowsLanPlatform
-
 class WindowsLocaleHost(
     private val prefs: PreferencesStore,
     private val onLanguageChanged: (String) -> Unit,

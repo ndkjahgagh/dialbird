@@ -113,7 +113,15 @@ internal class PlexEndpointRouter(
         val requested = ctx.routeRevision.get()
         return ctx.routeMutex.withLock {
             if (epoch != ctx.networkEpoch.get() || session != ctx.plexSessionGen.get()) return@withLock null
-            if (ctx.routeRevision.get() != requested && sampleServerFilePath == null) return@withLock ctx.activeEndpoint
+            val curEp = ctx.activeEndpoint
+            if (!forceRefresh &&
+                ctx.routeRevision.get() != requested &&
+                sampleServerFilePath == null &&
+                curEp != null &&
+                !isRelayDueForRecheck(curEp)
+            ) {
+                return@withLock curEp
+            }
             raceCurrentEndpoints(forceRefresh, sampleServerFilePath, epoch, session)
         }
     }

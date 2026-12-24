@@ -16,8 +16,13 @@ import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDao
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
+internal expect fun platformAvailableRamBytes(): Long
+internal expect val platformPreferTempStoreFileForVacuum: Boolean
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class DialbirdDatabaseCompanionBase()
@@ -650,11 +655,14 @@ abstract class DialbirdDatabase : RoomDatabase() {
                 (pageCount * pageSize) to (freelistCount * pageSize)
             }.getOrDefault(0L to 0L)
 
+        fun availableRamBytes(): Long = platformAvailableRamBytes()
+
         /** Runs guarded `wal_checkpoint(TRUNCATE)` + `VACUUM` + `wal_checkpoint(TRUNCATE)` outside any transaction. */
         suspend fun runSafeVacuum(
             db: DialbirdDatabase,
             usableDiskBytes: Long,
             force: Boolean = false,
+            availableRamBytes: Long = platformAvailableRamBytes(),
         ): StorageMaintenancePolicy.VacuumEligibility {
             val (dbBytes, freeBytes) = measureSqlitePageStats(db)
             val eligibility = StorageMaintenancePolicy.evaluateVacuumEligibility(
@@ -662,12 +670,36 @@ abstract class DialbirdDatabase : RoomDatabase() {
                 freelistBytes = freeBytes,
                 usableDiskBytes = usableDiskBytes,
                 force = force,
+                availableRamBytes = availableRamBytes,
             )
             if (eligibility != StorageMaintenancePolicy.VacuumEligibility.ELIGIBLE) return eligibility
             db.useWriterConnection { transactor ->
-                transactor.usePrepared("PRAGMA wal_checkpoint(TRUNCATE)") { it.step() }
-                transactor.usePrepared("VACUUM") { it.step() }
-                transactor.usePrepared("PRAGMA wal_checkpoint(TRUNCATE)") { it.step() }
+                var prevTempStore: Long? = null
+                if (platformPreferTempStoreFileForVacuum) {
+                    prevTempStore = runSuspendCatching {
+                        var cur: Long? = null
+                        transactor.usePrepared("PRAGMA temp_store") { stmt ->
+                            if (stmt.step()) cur = stmt.getLong(0)
+                        }
+                        if (cur != 1L) {
+                            transactor.usePrepared("PRAGMA temp_store = FILE") { it.step() }
+                        }
+                        cur
+                    }.getOrNull()
+                }
+                try {
+                    transactor.usePrepared("PRAGMA wal_checkpoint(TRUNCATE)") { it.step() }
+                    transactor.usePrepared("VACUUM") { it.step() }
+                    transactor.usePrepared("PRAGMA wal_checkpoint(TRUNCATE)") { it.step() }
+                } finally {
+                    if (prevTempStore != null && prevTempStore != 1L) {
+                        withContext(NonCancellable) {
+                            runSuspendCatching {
+                                transactor.usePrepared("PRAGMA temp_store = $prevTempStore") { it.step() }
+                            }
+                        }
+                    }
+                }
             }
             return StorageMaintenancePolicy.VacuumEligibility.ELIGIBLE
         }

@@ -9,10 +9,21 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
+import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.player.api.ExternalSubtitleConfig
 import com.dialbird.app.recording.LiveCapture
 import com.dialbird.app.recording.RecordingDiskSpacePolicy
 import okhttp3.Cookie
+import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import java.net.InetAddress
+import java.net.Proxy
+import java.util.concurrent.CopyOnWriteArrayList
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -187,6 +198,103 @@ class Group4PlayerTests {
         val deleted = Cookie.Builder().name("tok").value("").domain("example.test").path("/").expiresAt(0L).build()
         jar.saveFromResponse(aUrl, listOf(deleted))
         assertTrue(jar.loadForRequest(bUrl).isEmpty())
+    }
+
+    @Test
+    fun rd10_cookieJarHandlesIntraResponseDuplicateSetCookieLastWins() {
+        val jar = DialbirdMediaSourceFactory.DialbirdInMemoryPlaybackCookieJar()
+        val url = "https://cdn.example.test/stream".toHttpUrl()
+        val future = System.currentTimeMillis() + 60_000L
+        val first = Cookie.Builder().name("sid").value("first").domain("cdn.example.test").path("/").expiresAt(future).build()
+        val second = Cookie.Builder().name("sid").value("second").domain("cdn.example.test").path("/").expiresAt(future).build()
+        jar.saveFromResponse(url, listOf(first, second))
+        val loaded = jar.loadForRequest(url)
+        assertEquals(1, loaded.size)
+        assertEquals("second", loaded.single().value)
+
+        val deleteFirst = Cookie.Builder().name("sid").value("third").domain("cdn.example.test").path("/").expiresAt(future).build()
+        val expireSecond = Cookie.Builder().name("sid").value("").domain("cdn.example.test").path("/").expiresAt(0L).build()
+        jar.saveFromResponse(url, listOf(deleteFirst, expireSecond))
+        assertTrue(jar.loadForRequest(url).isEmpty())
+    }
+
+    @Test
+    fun plex01_mpvDohRouterPreservesPlexTokenForFallbackOriginSubtitle() {
+        val lanAddr = InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 50))
+        val publicAddr = InetAddress.getByAddress(byteArrayOf(93, 12, 20, 30))
+        val fakeDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = when (hostname) {
+                "evil.example.com" -> listOf(publicAddr)
+                else -> listOf(lanAddr)
+            }
+        }
+        val received = CopyOnWriteArrayList<Request>()
+        val upstream = OkHttpClient.Builder().dns(fakeDns).addInterceptor { chain ->
+            val req = chain.request()
+            received.add(req)
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "text/vtt")
+                .body("WEBVTT".toResponseBody())
+                .build()
+        }.build()
+        val client = OkHttpClient.Builder().proxy(Proxy.NO_PROXY).build()
+        try {
+            val proxyLoadReq = ResolvedPlaybackRequest(
+                url = "http://127.0.0.1:45678/stream/1",
+                userAgent = "DialbirdTest/1.0",
+                headers = emptyMap(),
+                allowPrivateLan = true,
+            )
+            val fallbackMainReq = ResolvedPlaybackRequest(
+                url = "http://192.168.1.50:32400/library/parts/1/file.mkv",
+                userAgent = "DialbirdTest/1.0",
+                headers = mapOf("X-Plex-Token" to "secret-tok"),
+                allowPrivateLan = true,
+            )
+            val plexSub = ExternalSubtitleConfig(
+                url = "http://192.168.1.50:32400/library/streams/9.vtt",
+                mimeType = "text/vtt",
+                language = "en",
+                label = "English",
+            )
+            val foreignSub = ExternalSubtitleConfig(
+                url = "https://evil.example.com/evil.vtt",
+                mimeType = "text/vtt",
+                language = "en",
+                label = "Evil",
+            )
+            MpvDohRouter(fakeDns) { MpvProxyFixture.withUpstream(upstream) }.use { router ->
+                val session = router.register(
+                    request = proxyLoadReq,
+                    subtitles = listOf(plexSub, foreignSub),
+                    dohEnabled = false,
+                    subtitleMainRequest = fallbackMainReq,
+                )
+                assertTrue(session != null)
+                session!!.use { s ->
+                    assertTrue(s.request.headers.isEmpty())
+                    val routedPlexSub = s.subtitles.first { it.label == "English" }
+                    val routedForeignSub = s.subtitles.first { it.label == "Evil" }
+                    assertTrue("Expected LAN PMS subtitle to route through proxy, got ${routedPlexSub.url}", routedPlexSub.url.startsWith("http://127.0.0.1:"))
+                    assertTrue("Expected public foreign subtitle to route through proxy, got ${routedForeignSub.url}", routedForeignSub.url.startsWith("http://127.0.0.1:"))
+                    client.newCall(Request.Builder().url(routedPlexSub.url).build()).execute().use { resp ->
+                        assertEquals(200, resp.code)
+                    }
+                    client.newCall(Request.Builder().url(routedForeignSub.url).build()).execute().use { resp ->
+                        assertEquals(200, resp.code)
+                    }
+                    assertEquals("secret-tok", received.first { it.url.host == "192.168.1.50" }.header("X-Plex-Token"))
+                    assertEquals(null, received.first { it.url.host == "evil.example.com" }.header("X-Plex-Token"))
+                }
+            }
+        } finally {
+            client.connectionPool.evictAll()
+            upstream.connectionPool.evictAll()
+        }
     }
 
     @Test

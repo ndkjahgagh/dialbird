@@ -38,6 +38,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -148,9 +149,20 @@ internal fun GlobalReminderBanner(
     modifier: Modifier = Modifier,
 ) {
     val dismissFocus = remember(banner.reminder.reminderId) { FocusRequester() }
+    val windowInfo = LocalWindowInfo.current
+    val density = LocalDensity.current
+    val imeInsets = WindowInsets.ime
+    val imeVisible by remember(density, imeInsets) {
+        derivedStateOf { imeInsets.getBottom(density) > 0 }
+    }
+    val currentWindowFocused by rememberUpdatedState(windowInfo.isWindowFocused)
+    val currentImeVisible by rememberUpdatedState(imeVisible)
+    var autoFocusEvaluated by remember(banner.reminder.reminderId) { mutableStateOf(false) }
     LaunchedEffect(banner.reminder.reminderId, isTvDevice, allowAutoFocusOnTv) {
-        if (isTvDevice && allowAutoFocusOnTv) {
-            delay(40L)
+        if (!isTvDevice || !allowAutoFocusOnTv || autoFocusEvaluated) return@LaunchedEffect
+        delay(40L)
+        autoFocusEvaluated = true
+        if (currentWindowFocused && !currentImeVisible) {
             dismissFocus.requestFocusSafely()
         }
     }

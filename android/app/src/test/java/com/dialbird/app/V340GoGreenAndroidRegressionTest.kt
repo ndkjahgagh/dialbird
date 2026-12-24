@@ -379,7 +379,7 @@ class V340GoGreenAndroidRegressionTest {
         assertNull(AndroidMpvPlaybackEngine.resolveForegroundRestoreVo(backgroundAudioOnly = true, nativeSurfaceAttached = true, activeVo = "gpu-next"))
         assertNull(AndroidMpvPlaybackEngine.resolveForegroundRestoreVo(backgroundAudioOnly = false, nativeSurfaceAttached = false, activeVo = "gpu-next"))
 
-        // Plex SMB fallback-origin subtitle validation uses PLEX_SMB_FALLBACK_URL_HEADER origin without leaking headers
+        // Plex SMB fallback-origin subtitle validation preserves X-Plex-Token only for the matching PMS origin
         val resolvedWithFallback = ResolvedPlaybackRequest(
             url = "plexsmb://Movies/Film.mkv",
             userAgent = "Dialbird/3.4",
@@ -397,10 +397,13 @@ class V340GoGreenAndroidRegressionTest {
         )
         val subMainRequest = AndroidMpvPlaybackEngine.resolveSubtitleValidationRequest(resolvedWithFallback, proxyLoadRequest)
         assertEquals("https://192.168.1.50:32400/library/parts/1/file.mkv", subMainRequest.url)
-        assertTrue(subMainRequest.headers.isEmpty())
+        assertEquals("secret-tok", subMainRequest.headers["X-Plex-Token"])
+        assertFalse(subMainRequest.headers.containsKey(IptvPlayerPool.PLEX_SMB_FALLBACK_URL_HEADER))
 
+        val sentTokens = LinkedHashMap<String, String?>()
         val mockSubClient = okhttp3.OkHttpClient.Builder()
             .addInterceptor { chain ->
+                sentTokens[chain.request().url.toString()] = chain.request().header("X-Plex-Token")
                 okhttp3.Response.Builder()
                     .request(chain.request())
                     .protocol(okhttp3.Protocol.HTTP_1_1)
@@ -419,6 +422,8 @@ class V340GoGreenAndroidRegressionTest {
             subtitleHttpClient = mockSubClient,
         )
         assertEquals(listOf("https://192.168.1.50:32400/library/streams/9.srt"), validated.map { it.url })
+        assertEquals("secret-tok", sentTokens["https://192.168.1.50:32400/library/streams/9.srt"])
+        assertNull(sentTokens["http://192.168.1.99/evil.srt"])
 
         // A Plex stream takes subtitles only from its own server, also on a public address without private headers.
         val plexSub = validSub.copy(url = "https://203-0-113-20.abc.plex.direct:32400/library/streams/9.srt")

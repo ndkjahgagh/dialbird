@@ -345,12 +345,14 @@ fun FavoritesScreen(
                         )
                     }
                     val isTv = LocalIsTvDevice.current
-                    DialbirdActionPill(
-                        label = stringResource(if (isTv) Res.string.common_browse_tv_guide else Res.string.browse_channels_btn),
-                        accentTint = DialbirdGold,
-                        focusRequester = searchBtnFocusRequester,
-                        onClick = { viewModel.selectSection(if (isTv) NavSection.TV_GUIDE else NavSection.ALL_CHANNELS) },
-                    )
+                    if (!(isTv && state.hasLoadedCatalog && favoriteChannels.isEmpty() && allFavorites.isEmpty())) {
+                        DialbirdActionPill(
+                            label = stringResource(if (isTv) Res.string.common_browse_tv_guide else Res.string.browse_channels_btn),
+                            accentTint = DialbirdGold,
+                            focusRequester = searchBtnFocusRequester,
+                            onClick = { viewModel.selectSection(if (isTv) NavSection.TV_GUIDE else NavSection.ALL_CHANNELS) },
+                        )
+                    }
                 }
             }
 
@@ -393,10 +395,12 @@ fun FavoritesScreen(
                     onAction = { viewModel.setShowUnhealthyFeeds(true) },
                 )
             } else if (favoriteChannels.isEmpty()) {
+                val isTv = LocalIsTvDevice.current
                 DialbirdInfoCard(
                     title = stringResource(Res.string.guide_no_favorites_title),
                     body = stringResource(Res.string.browse_no_favorites_body),
                     actionLabel = stringResource(Res.string.common_browse_tv_guide),
+                    actionFocusRequester = if (isTv) searchBtnFocusRequester else null,
                     onAction = { viewModel.selectSection(NavSection.TV_GUIDE) },
                 )
             } else {

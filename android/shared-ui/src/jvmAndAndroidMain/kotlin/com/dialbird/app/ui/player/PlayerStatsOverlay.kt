@@ -28,6 +28,7 @@ import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.PremiumFormatFormatter
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.ui.PlatformSystemInfo
+import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.Dispatchers
@@ -45,6 +46,7 @@ internal fun StatsForNerdsOverlay(
     playerPoolRevision: Int,
     modifier: Modifier = Modifier,
 ) {
+    val isTv = LocalIsTvDevice.current
     var memorySample by remember(sp.activeChannelId) { mutableStateOf<ProcessMemorySample?>(null) }
     LaunchedEffect(sp.activeChannelId, playerPoolRevision) {
         var hasSampledPss = false
@@ -89,7 +91,7 @@ internal fun StatsForNerdsOverlay(
                 text = stringResource(Res.string.player_stats_header),
                 color = PlayerAccent,
                 style = TabularTextStyle,
-                fontSize = 10.sp,
+                fontSize = if (isTv) 12.sp else 11.sp,
                 fontWeight = FontWeight.Bold,
             )
             if (snap == null) {
