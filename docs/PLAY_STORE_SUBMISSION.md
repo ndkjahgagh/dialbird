@@ -1,6 +1,6 @@
-# Dialbird: Google Play Console Submission Kit (`v3.8.0`)
+# Dialbird: Google Play Console Submission Kit (`v3.8.1`)
 
-This kit covers everything needed to submit **Dialbird** (`com.dialbird.app`, `versionCode = 380`, `versionName = "3.8.0"`) to Google Play:
+This kit covers everything needed to submit **Dialbird** (`com.dialbird.app`, `versionCode = 381`, `versionName = "3.8.1"`) to Google Play:
 - ready-to-paste store listing text;
 - Policy and Data Safety declarations;
 - IARC content rating responses;

@@ -1,6 +1,6 @@
 # Dialbird Apple CI & TestFlight Setup
 
-Dialbird's unified Apple Multiplatform app (**iPhone, iPad, and Apple TV + Top Shelf extension**, `v3.8.0 / 380`) uses:
+Dialbird's unified Apple Multiplatform app (**iPhone, iPad, and Apple TV + Top Shelf extension**, `v3.8.1 / 381`) uses:
 - **GitHub Actions Free macOS Runners (`.github/workflows/apple-ci.yml`):** Automated `macos-15` simulator verification on pushes to `main`, `v*` tags, and PRs touching `apple/**` or `android/core-*` (plus manual `workflow_dispatch`), which compiles `DialbirdCore.xcframework`, runs `Dialbird-iOS` + `Dialbird-tvOS` simulator tests, and uploads to TestFlight when explicitly dispatched with `release_testflight = true`.
 
 ## 1. Automated Verification Without Any Secrets

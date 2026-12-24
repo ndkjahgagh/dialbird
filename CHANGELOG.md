@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [3.8.1] - 2026-12-24 (`versionCode 381`)
+
+Room schema stays `v19`. This release rolls up Groups 0–4 and adversarial audit fixes across Android, Desktop, Apple, Plex, Dispatcharr, EPG sync, and performance. Apple builds (`apple-ci.yml`), Android API 35 instrumentation, real Plex server transcode/subtitle checks, and real Dispatcharr 0.34 hardware/server tests remain to be verified before publishing.
+
+### Added
+
+- Apple devices gain a Hidden Channels sheet in the Live Guide to unhide previously hidden channels.
+- Desktop and Android guide/channel views surface low-RAM warnings before compacting the database, using real available memory and file-backed temp storage during `VACUUM`.
+- Android `libmpv` playback adds runtime fallback from `plexsmb://` to HTTP when direct SMB playback fails, and keeps Plex auth headers on external HTTP subtitles.
+
+### Changed
+
+- Improved EPG matching, per-provider sync queuing, and guide caching: A8 key recompute is paged and skips FTS4 updates on key-only changes; `EffectiveGuideIdResolver` stores sparse overrides; Apple views use scalar counts and targeted program lookups instead of bridging full channel/EPG maps.
+- Improved TV/tvOS focus flow and compact iPhone portrait toolbars/headers across Guide, Home, Multi-View, Player, Recordings, On Demand, Onboarding, and Sources.
+- Removed verified unused code residue without changing Room schema `v19`.
+
+### Fixed
+
+- **Apple build & localization:** fixed nonexistent `theme.danger` / `theme.textSecondary` references in `PlexViews.swift`, and fixed `%1$s`/`%2$s` placeholders to `%1$@`/`%2$@` across 18 locales in `Localizable.xcstrings`.
+- **Guide, groups, and sync:** enforced parental `blockedGuideIds` in `EffectiveGuideIdResolver`, fixed `+1`/`+2` and call-sign regexes plus search/Follow/AutoDVR resolution, filtered distinct TVG IDs to enabled sources, preserved group `#1` `sortOrder` on All On, emitted WebDAV tombstones on group deletions, preserved Pass-2 EPG on interrupted Due syncs, and drained queued sources on sync failure/delete/cancel.
+- **Plex & Jellyfin:** fixed `setItemWatched` offline progress key (`offline_vod:`), added pre-scrobble session/profile/lock checks and route retry, cleaned child container outbox/progress/Continue Watching entries, updated outbox retirement (`markedWatched = 0`, excluding `abandoned`, legacy blank owner), fixed download sizing, switched raw Material `AlertDialog`s to `DialbirdConfirmDialog`, prevented playback-plan races on profile switches, switched Plex SSE streams to unbounded raw stream timeouts, and fixed Jellyfin `ChildCount` / watched cleanup parity.
+- **Dispatcharr:** invalidated cached DVR recordings/privileges/scopes when sources are disabled, deleted, or change secrets; fixed JWT refresh CAS tracking; cleared stored credentials/tokens when changing Dispatcharr server URL; enriched missing `channelName` on 0.34 list and playback fetches; fixed Desktop `guessStreamFormat` to inspect URL path only for extensionless live streams; and aligned Apple Dispatcharr playback/delete/stop/refresh behavior with Android/Desktop.
+- **Playback, input, and UI:** preserved pending open on background stop, fixed RFC 6265 intra-response cookie deduplication, switched `ClubhouseTextField` to a bounded FIFO echo queue, tightened A8 backup/prefix matching, fixed `BackupSuggestionEngine` exact-key network check, fixed `GuideSpotlightBanner` / `BrowseGroupsDialog` / `OnDemandScreen` / `FavoritesScreen` / `ProfilePickerDialog` / `GlobalReminderBanner` issues, and stopped `SmbSessionPool` idle reaper when no sessions remain.
+
 ## [3.8.0] - 2026-12-24 (`versionCode 380`)
 
 Plex Relay and live TV from Jellyfin tuners are **untested previews**: neither has been tried against a real relay connection or a real Jellyfin tuner yet.
