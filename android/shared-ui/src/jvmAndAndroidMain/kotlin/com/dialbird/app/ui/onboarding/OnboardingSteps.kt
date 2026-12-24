@@ -259,7 +259,7 @@ internal fun ModulesStep(
             onClick = { onUpdateModules(modules.copy(plex = !modules.plex)) },
         )
         SelectableChoiceTile(
-            title = stringResource(Res.string.onboarding_modules_jellyfin_title),
+            title = stringResource(Res.string.jellyfin_label),
             subtitle = stringResource(Res.string.onboarding_modules_jellyfin_subtitle),
             selected = modules.jellyfin,
             accentColor = DialbirdGold,

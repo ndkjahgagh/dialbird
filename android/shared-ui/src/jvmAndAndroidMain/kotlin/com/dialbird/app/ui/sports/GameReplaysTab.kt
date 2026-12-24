@@ -184,7 +184,7 @@ internal fun GameReplaysTab(
             if (continueWatchingReplays.isNotEmpty()) {
                 item(key = "cw_header", contentType = "replays_header") {
                     Text(
-                        stringResource(Res.string.sports_continue_watching),
+                        stringResource(Res.string.vod_continue_watching),
                         color = DialbirdAccentText,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,

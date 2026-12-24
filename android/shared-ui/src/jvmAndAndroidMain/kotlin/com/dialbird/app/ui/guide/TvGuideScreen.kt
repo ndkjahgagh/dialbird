@@ -1579,7 +1579,7 @@ private fun GuideHealthBanner(
             } else if (health.status != GuideHealthStatus.IMPORTING_GUIDE) {
                 if (health.hasPlaylistSyncError) {
                     DialbirdActionPill(
-                        label = stringResource(Res.string.common_sync_now),
+                        label = stringResource(Res.string.settings_user_sync_now_btn),
                         selected = true,
                         accentTint = DialbirdGold,
                         enabled = !isSyncing,

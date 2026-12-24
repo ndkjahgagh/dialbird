@@ -284,13 +284,13 @@ internal fun UserSyncSettingsCard(
                 },
             )
             DialbirdActionPill(
-                label = stringResource(if (syncStatus.isTesting) Res.string.settings_user_sync_testing else Res.string.settings_user_sync_test_btn),
+                label = stringResource(if (syncStatus.isTesting) Res.string.source_dispatcharr_testing else Res.string.settings_user_sync_test_btn),
                 enabled = syncStatus.isConfigured && !busy,
                 accentTint = DialbirdAccentText,
                 onClick = onTestConnection,
             )
             DialbirdActionPill(
-                label = stringResource(if (syncStatus.isSyncing) Res.string.settings_user_sync_syncing else Res.string.settings_user_sync_now_btn),
+                label = stringResource(if (syncStatus.isSyncing) Res.string.common_syncing else Res.string.settings_user_sync_now_btn),
                 enabled = syncStatus.isConfigured && !busy,
                 accentTint = DialbirdLiveGreen,
                 onClick = onSyncNow,

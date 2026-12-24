@@ -576,7 +576,7 @@ fun WatchNowHomeScreen(
                 item(key = "simple_continue_watching") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            stringResource(Res.string.vod_smart_continue_watching),
+                            stringResource(Res.string.vod_continue_watching),
                             Modifier.padding(horizontal = 4.dp).semantics { heading() },
                             style = MaterialTheme.typography.titleLarge,
                             color = palette.textPrimary,

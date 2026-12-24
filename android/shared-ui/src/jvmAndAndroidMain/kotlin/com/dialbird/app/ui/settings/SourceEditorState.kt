@@ -89,7 +89,7 @@ internal fun defaultSourceNameRes(type: SourceType): StringResource = when (type
     SourceType.XTREAM -> Res.string.source_default_name_xtream
     SourceType.M3U_PLAYLIST -> Res.string.source_default_name_m3u
     SourceType.HDHOMERUN -> Res.string.source_default_name_hdhomerun
-    SourceType.DISPATCHARR -> Res.string.source_default_name_dispatcharr
+    SourceType.DISPATCHARR -> Res.string.source_type_dispatcharr
     SourceType.JELLYFIN_LIVE -> Res.string.source_type_jellyfin_live
 }
 

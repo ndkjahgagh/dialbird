@@ -251,7 +251,7 @@ fun DialbirdTopUtilityRow(
                 label = when {
                     state.isSyncing -> stringResource(Res.string.common_syncing)
                     isPhoneCompact || compactLandscape -> stringResource(Res.string.common_sync)
-                    else -> stringResource(Res.string.common_sync_now)
+                    else -> stringResource(Res.string.settings_user_sync_now_btn)
                 },
                 maxLines = 1,
                 enabled = !state.isSyncing,

@@ -844,7 +844,7 @@ internal fun PlexLibraryBody(
                     modifier = Modifier.weight(1f).focusRequester(searchField),
                 )
                 DialbirdActionPill(
-                    label = stringResource(Res.string.plex_search_btn),
+                    label = stringResource(Res.string.common_search),
                     selected = searchDraft.isNotBlank(),
                     accentTint = DialbirdGold,
                     onClick = { viewModel.searchPlex(searchDraft) },
@@ -1098,7 +1098,7 @@ private fun PlexItemsGrid(
                             when {
                                 loading -> Res.string.common_loading
                                 failed -> Res.string.common_retry
-                                else -> Res.string.plex_load_more
+                                else -> Res.string.vod_load_more
                             },
                         ),
                         selected = true,

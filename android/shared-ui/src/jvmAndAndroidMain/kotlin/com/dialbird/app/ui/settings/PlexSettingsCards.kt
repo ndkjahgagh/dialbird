@@ -107,7 +107,7 @@ internal fun EnabledModulesSettingsCard(
         )
         SettingToggleRow(
             focusRequester = LocalSettingRequesters.current[SettingTarget.JellyfinModule],
-            title = stringResource(Res.string.onboarding_modules_jellyfin_title),
+            title = stringResource(Res.string.jellyfin_label),
             subtitle = stringResource(Res.string.onboarding_modules_jellyfin_subtitle),
             checked = mods.jellyfin,
             onCheckedChange = { checked -> viewModel.setEnabledAppModules(mods.copy(jellyfin = checked)) },
@@ -221,7 +221,7 @@ internal fun PlexAvSettingsCard(
     val errInvalidSubdir = stringResource(Res.string.settings_dvr_smb_err_invalid_subdir)
 
     SettingsCard(
-        title = stringResource(if (state.enabledModules.plex) Res.string.settings_plex_av_title else Res.string.settings_av_only_title),
+        title = stringResource(if (state.enabledModules.plex) Res.string.settings_plex_av_title else Res.string.settings_cat_av),
         subtitle = stringResource(if (state.enabledModules.plex) Res.string.settings_plex_av_subtitle else Res.string.settings_av_only_subtitle),
         modifier = cardModifier,
     ) {

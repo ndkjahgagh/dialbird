@@ -458,7 +458,7 @@ internal fun UnifiedContinueWatchingShelf(
     val cardWidth = if (isTvDevice) 118.dp else if (isPhoneCompact) 108.dp else 132.dp
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-            text = stringResource(Res.string.vod_smart_continue_watching),
+            text = stringResource(Res.string.vod_continue_watching),
             color = DialbirdWhite,
             fontSize = 15.sp,
             fontWeight = FontWeight.Bold,
@@ -568,7 +568,7 @@ internal fun VodWatchlistAndContinueBody(
         if (uniqueContinue.isNotEmpty()) {
             item(key = "wl_tab_continue") {
                 Text(
-                    text = stringResource(Res.string.vod_smart_continue_watching),
+                    text = stringResource(Res.string.vod_continue_watching),
                     color = DialbirdWhite,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,

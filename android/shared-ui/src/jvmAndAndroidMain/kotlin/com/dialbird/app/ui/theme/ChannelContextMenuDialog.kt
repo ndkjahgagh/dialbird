@@ -360,7 +360,7 @@ fun ChannelContextMenuDialog(
 
             if (showAdvancedOverrides) {
                 if (onSetBackupChannelId != null) {
-                    val providerLabel = stringResource(Res.string.guide_ctx_backup_provider)
+                    val providerLabel = stringResource(Res.string.provider_health_fallback)
                     val providers = remember(backupSources, providerLabel) {
                         backupProviderNames(backupSources, providerLabel)
                     }

@@ -280,10 +280,10 @@ fun DialbirdCastButton(
 
     val desc = when {
         connected && castState.deviceName.isNotBlank() ->
-            stringResource(R.string.cast_btn_connected_to, LocaleFormatters.bidiWrap(castState.deviceName, isRtl))
+            stringResource(R.string.cast_casting_to, LocaleFormatters.bidiWrap(castState.deviceName, isRtl))
         connected -> stringResource(R.string.cast_connected_generic)
         connecting -> stringResource(R.string.cast_btn_connecting)
-        else -> stringResource(R.string.cast_btn_connect)
+        else -> stringResource(R.string.cast_to_tv)
     }
 
     val effectivePalette = if (onVideo && !palette.isDark) CinemaGlassDarkPalette else palette

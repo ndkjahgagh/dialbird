@@ -125,7 +125,7 @@ internal fun DispatcharrRecordingCard(
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             DialbirdMetadataTag(text = statusLabel, tint = statusTint)
-            DialbirdMetadataTag(text = stringResource(Res.string.recordings_origin_dispatcharr), tint = DialbirdGold)
+            DialbirdMetadataTag(text = stringResource(Res.string.source_type_dispatcharr), tint = DialbirdGold)
             if (rec.sourceName.isNotBlank()) {
                 DialbirdMetadataTag(text = rec.sourceName, tint = DialbirdTextMuted)
             }
@@ -413,8 +413,8 @@ internal fun RecordingDetailsAndActionsDialog(
     val adMarkerCount = remember(item.adMarkersJson) { CommercialSkipMarkers.decode(item.adMarkersJson).size }
     val originRes = when (item.origin) {
         RecordingOrigin.SMB_NAS -> Res.string.recordings_origin_smb_nas
-        RecordingOrigin.DISPATCHARR_SERVER -> Res.string.recordings_origin_dispatcharr
-        RecordingOrigin.THIS_DEVICE -> Res.string.recordings_origin_this_device
+        RecordingOrigin.DISPATCHARR_SERVER -> Res.string.source_type_dispatcharr
+        RecordingOrigin.THIS_DEVICE -> Res.string.recordings_target_this_device
     }
     AdaptiveDialogScaffold(
         title = item.title,

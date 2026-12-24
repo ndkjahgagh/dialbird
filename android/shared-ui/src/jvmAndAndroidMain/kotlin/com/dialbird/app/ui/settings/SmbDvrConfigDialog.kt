@@ -189,7 +189,7 @@ internal fun SmbDvrConfigDialog(
                         confirmClearSmb = true
                     }
                     DialbirdActionPill(
-                        label = stringResource(Res.string.settings_dvr_smb_test_btn),
+                        label = stringResource(Res.string.settings_user_sync_test_btn),
                         enabled = !busy && host.isNotBlank() && share.isNotBlank(),
                         focusRequester = testFocus,
                     ) {

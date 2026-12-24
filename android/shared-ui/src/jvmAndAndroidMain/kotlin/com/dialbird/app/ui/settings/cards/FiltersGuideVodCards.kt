@@ -561,7 +561,7 @@ internal fun TmdbTokenSettingsSection(
                 modifier = Modifier.weight(1f),
             )
             DialbirdMetadataTag(
-                text = stringResource(if (tmdbConfigured) Res.string.settings_tmdb_status_saved else Res.string.settings_tmdb_status_empty),
+                text = stringResource(if (tmdbConfigured) Res.string.tmdb_key_saved else Res.string.settings_tmdb_status_empty),
                 tint = if (tmdbConfigured) DialbirdLiveGreen else DialbirdTextMuted,
             )
         }

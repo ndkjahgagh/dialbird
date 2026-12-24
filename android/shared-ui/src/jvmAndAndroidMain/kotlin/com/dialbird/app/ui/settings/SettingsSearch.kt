@@ -65,7 +65,7 @@ internal enum class SettingTarget(
     PlexModule(SettingsCardId.MODULES, Res.string.onboarding_modules_plex_title),
     LiveModule(SettingsCardId.MODULES, Res.string.onboarding_modules_iptv_live_title),
     DvrModule(SettingsCardId.MODULES, Res.string.onboarding_modules_dvr_title, "dvr recordings"),
-    JellyfinModule(SettingsCardId.MODULES, Res.string.onboarding_modules_jellyfin_title),
+    JellyfinModule(SettingsCardId.MODULES, Res.string.jellyfin_label),
     VodModule(SettingsCardId.MODULES, Res.string.onboarding_modules_iptv_vod_title),
     BgSync(SettingsCardId.BG_SYNC, Res.string.settings_bg_sync_enable_title, "background refresh sync"),
     Launch(SettingsCardId.BG_SYNC, Res.string.settings_sync_on_launch_title, "refresh"),

@@ -325,7 +325,7 @@ internal fun ReimaginedHeader(
                     }
                 }
             }
-            val sync = stringResource(Res.string.common_sync_now)
+            val sync = stringResource(Res.string.settings_user_sync_now_btn)
             val syncing = stringResource(Res.string.common_syncing)
             var clockFocused by remember { mutableStateOf(false) }
             val clock = if (hasSources) Modifier

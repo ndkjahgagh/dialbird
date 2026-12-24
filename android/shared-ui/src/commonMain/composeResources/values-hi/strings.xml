@@ -134,7 +134,6 @@
     <string name="common_active_title">सक्रिय</string>
     <string name="common_upcoming">आगामी</string>
     <string name="common_sync">सिंक करें</string>
-    <string name="common_sync_now">अभी सिंक करें</string>
     <string name="common_sync_now_lower">अभी सिंक करें</string>
     <string name="common_syncing">सिंक हो रहा है…</string>
     <string name="common_syncing_clock">सिंक हो रहा है · %1$s</string>
@@ -359,7 +358,6 @@
     <string name="browse_order">क्रम</string>
 
     <!-- Sports / Events Screen -->
-    <string name="sports_action_watch_live">लाइव देखें</string>
     <string name="sports_action_watch_replay">रीप्ले देखें</string>
     <string name="sports_action_watch_replay_title">रीप्ले देखें</string>
     <string name="sports_action_open_channel">चैनल खोलें</string>
@@ -410,7 +408,6 @@
     <string name="sports_no_matching_replays_body">कोई अन्य टीम, लीग या इवेंट आज़माएँ।</string>
     <string name="sports_manage_sources">स्रोत प्रबंधित करें</string>
     <string name="sports_clear_search">खोज साफ़ करें</string>
-    <string name="sports_continue_watching">देखना जारी रखें</string>
     <string name="sports_catchup_game_replays">कैच-अप मैच रीप्ले</string>
     <string name="sports_provider_replay_archive">प्रदाता खेल रीप्ले संग्रह (%1$d)</string>
     <string name="sports_feed_offline">फ़ीड ऑफ़लाइन है</string>
@@ -440,7 +437,6 @@
     <string name="sports_sport_basketball">बास्केटबॉल</string>
     <string name="sports_sport_baseball">बेसबॉल</string>
     <string name="sports_sport_hockey">हॉकी</string>
-    <string name="sports_sport_generic">खेल</string>
     <string name="sports_badge_verified_epg">सत्यापित EPG</string>
     <string name="sports_badge_home_market">होम मार्केट (अनुमानित)</string>
     <string name="sports_badge_network_suggestion">नेटवर्क सुझाव</string>
@@ -458,7 +454,6 @@
     <string name="player_buffer_normal">सामान्य</string>
     <string name="player_buffer_large">बड़ा</string>
     <string name="player_buffer_extra_large">अतिरिक्त बड़ा</string>
-    <string name="player_afr_off">बंद</string>
     <string name="player_afr_seamless_only">केवल सहज</string>
     <string name="player_afr_always_match">हमेशा मिलाएँ</string>
     <string name="player_audio_auto">ऑटो</string>
@@ -901,7 +896,6 @@
     <string name="source_expiry_preset_6m">+6 माह</string>
     <string name="source_expiry_preset_1y">+1 वर्ष</string>
     <string name="source_err_expiry_date">YYYY-MM-DD प्रारूप में मान्य समाप्ति तिथि दर्ज करें (2000–2100)।</string>
-    <string name="source_creds_unavailable_title">स्रोत क्रेडेंशियल उपलब्ध नहीं हैं</string>
     <string name="source_creds_unavailable_body">पुनः प्रयास करने के लिए डिवाइस अनलॉक करें और स्रोत संपादक फिर से खोलें।</string>
     <string name="source_editor_add_title">IPTV स्रोत जोड़ें</string>
     <string name="source_editor_edit_title">%1$s संपादित करें</string>
@@ -1047,7 +1041,6 @@
     <string name="remote_slot_yellow">पीला बटन</string>
     <string name="remote_slot_blue">नीला बटन</string>
     <string name="remote_slot_ok_long">OK लॉन्ग-प्रेस</string>
-    <string name="remote_action_default">डिफ़ॉल्ट</string>
     <string name="remote_action_disabled">अक्षम</string>
     <string name="remote_action_mini_guide">मिनी-गाइड</string>
     <string name="remote_action_feeds">वैकल्पिक स्ट्रीम</string>
@@ -1057,16 +1050,9 @@
     <string name="recordings_watch_capture">रिकॉर्डिंग से देखें</string>
     <string name="recordings_watch_capture_detail">लोकल रिकॉर्डिंग शुरू होते समय लाइव प्लेबैक कुछ देर के लिए रुकेगा। प्लेयर से बाहर निकलने पर भी रिकॉर्डिंग जारी रहेगी।</string>
     <string name="settings_target_unavailable">यह सेटिंग अब उपलब्ध नहीं है।</string>
-    <string name="remote_action_recents">हाल के चैनल</string>
     <string name="remote_action_audio_captions">ऑडियो और कैप्शन</string>
-    <string name="remote_action_start_over">शुरू से देखें</string>
-    <string name="remote_action_record">रिकॉर्ड करें</string>
-    <string name="remote_action_multi_view">मल्टी-व्यू</string>
-    <string name="remote_action_stats">तकनीकी आंकड़े</string>
-    <string name="remote_action_sleep_timer">स्लीप टाइमर</string>
     <string name="remote_action_aspect_ratio">आस्पेक्ट रेशियो</string>
     <string name="remote_action_last_channel">पिछला चैनल</string>
-    <string name="remote_action_tv_guide">टीवी गाइड</string>
     <string name="remote_step_select_button">1. रिमोट बटन चुनें</string>
     <string name="remote_step_select_button_sub">प्लेबैक के दौरान रीमैप करने के लिए टीवी रिमोट शॉर्टकट बटन चुनें</string>
     <string name="remote_slot_assigned">%1$s: %2$s</string>
@@ -1338,7 +1324,6 @@
     <string name="settings_dvr_smb_share_label">शेयर</string>
     <string name="settings_dvr_smb_subdir_label">सबफ़ोल्डर</string>
     <string name="settings_dvr_smb_password_saved_hint">पासवर्ड सहेजा गया है — मौजूदा पासवर्ड रखने के लिए खाली छोड़ें।</string>
-    <string name="settings_dvr_smb_test_btn">कनेक्शन जाँचें</string>
     <string name="settings_dvr_smb_testing">SMB कनेक्शन जाँचा जा रहा है…</string>
     <string name="settings_dvr_smb_err_host_share">कृपया LAN होस्ट / IP और शेयर नाम दर्ज करें।</string>
     <string name="settings_dvr_smb_err_non_lan">SMB/NAS के लिए केवल निजी LAN IP पते या स्थानीय होस्टनाम की अनुमति है।</string>
@@ -1353,7 +1338,6 @@
     <string name="guide_ctx_backup_cleared">बैकअप फ़ीड स्वचालित पर रीसेट हो गई।</string>
     <string name="guide_ctx_backup_saved">बैकअप फ़ीड %1$s पर सेट की गई।</string>
     <string name="guide_ctx_backup_search">चैनल या प्रदाता के नाम से खोजें</string>
-    <string name="guide_ctx_backup_provider">प्रदाता</string>
     <string name="onboarding_add_hdhomerun">HDHomeRun OTA जोड़ें</string>
     <string name="player_jump_to_live">लाइव पर जाएँ</string>
     <string name="recordings_ad_jump_min">+%1$d मि. विज्ञापन छोड़ें</string>
@@ -1494,9 +1478,7 @@
     <string name="settings_bg_sync_epg_done">EPG गाइड रिफ्रेश हो गया।</string>
     <string name="settings_bg_sync_enabled_toast">बैकग्राउंड ऑटो-रिफ्रेश चालू हो गया।</string>
     <string name="settings_bg_sync_disabled_toast">बैकग्राउंड ऑटो-रिफ्रेश रोक दिया गया।</string>
-    <string name="cast_btn_connect">टीवी पर कास्ट करें</string>
     <string name="cast_btn_connecting">Cast डिवाइस से कनेक्ट हो रहा है…</string>
-    <string name="cast_btn_connected_to">%1$s पर कास्ट हो रहा है</string>
     <string name="cast_ready_to_cast">कास्ट के लिए तैयार</string>
     <string name="cast_casting_to">%1$s पर कास्ट हो रहा है</string>
     <string name="cast_connected_generic">Cast डिवाइस से कनेक्टेड</string>
@@ -1623,7 +1605,6 @@
     <string name="settings_country_filter_reset_btn">सभी देश दिखाएँ</string>
     <string name="settings_country_filter_include_untagged_title">बिना टैग और स्थानीय चैनल रखें</string>
     <string name="settings_country_filter_include_untagged_subtitle">बिना देश उपसर्ग वाले चैनल (और स्थानीय HDHomeRun OTA चैनल) दृश्यमान रखें।</string>
-    <string name="settings_country_filter_dialog_title">देश के अनुसार चैनल फ़िल्टर</string>
     <string name="settings_country_filter_mode_include">केवल चयनित दिखाएँ</string>
     <string name="settings_country_filter_mode_exclude">चयनित छिपाएँ</string>
     <string name="settings_country_filter_dialog_subtitle">दिखाने के लिए एक या अधिक देश चुनें, या सब कुछ दिखाने के लिए सभी देश चुनें।</string>
@@ -1652,7 +1633,6 @@
     <string name="remote_action_subtitle_track">सबटाइटल और देरी</string>
     <string name="player_audio_sync_inline_title">ऑडियो सिंक: %1$s</string>
     <string name="player_subtitle_delay_inline_title">सबटाइटल देरी: %1$s</string>
-    <string name="settings_cat_on_demand">ऑन-डिमांड</string>
     <string name="settings_mv_smart_scaling_title">स्मार्ट मल्टी-व्यू स्केलिंग</string>
     <string name="settings_mv_smart_scaling_subtitle">कम रैम वाले टीवी स्टिक को ठंडा व सुचारु रखने के लिए सेकेंडरी टाइल्स का रेज़ोल्यूशन कम करता है।</string>
     <string name="settings_on_demand_title">ऑन-डिमांड और मीडिया सर्वर</string>
@@ -1737,7 +1717,6 @@
     <!-- Dispatcharr -->
     <string name="source_type_dispatcharr">Dispatcharr</string>
     <string name="source_type_jellyfin_live">Jellyfin लाइव टीवी</string>
-    <string name="source_default_name_dispatcharr">Dispatcharr</string>
     <string name="onboarding_add_dispatcharr">Dispatcharr जोड़ें</string>
     <string name="source_dispatcharr_description">अपने Dispatcharr सर्वर से कनेक्ट करें। चैनल, नंबर, नाम, समूह, लोगो, गाइड और स्ट्रीम फ़ेलओवर Dispatcharr में प्रबंधित होते हैं, और Dialbird उसे अपने आप फ़ॉलो करता है।</string>
     <string name="source_dispatcharr_url_label">Dispatcharr सर्वर URL</string>
@@ -1777,7 +1756,6 @@
     <string name="err_sync_jellyfin_guide_unavailable">Jellyfin से गाइड नहीं पढ़ी जा सकी।</string>
     <string name="err_backup_unsafe_dispatcharr_url">बैकअप में अमान्य Dispatcharr सर्वर पता है।</string>
     <!-- v3.2.0 Community & Pro Player Features -->
-    <string name="player_loudness_off">बंद</string>
     <string name="player_loudness_standard">मानक</string>
     <string name="player_loudness_speech">संवाद स्पष्टता</string>
     <string name="player_loudness_night">नाइट लेवल</string>
@@ -1846,9 +1824,7 @@
     <string name="recordings_target_label">यहाँ रिकॉर्ड करें</string>
     <string name="recordings_target_this_device">यह डिवाइस</string>
     <string name="recordings_target_dispatcharr">Dispatcharr पर रिकॉर्ड करें</string>
-    <string name="recordings_origin_this_device">यह डिवाइस</string>
     <string name="recordings_origin_smb_nas">SMB NAS</string>
-    <string name="recordings_origin_dispatcharr">Dispatcharr</string>
     <string name="recordings_dispatcharr_section_title">Dispatcharr सर्वर रिकॉर्डिंग</string>
     <string name="recordings_refresh_server">सर्वर DVR रीफ़्रेश करें</string>
     <string name="recordings_status_stopped">रोका गया</string>
@@ -1866,7 +1842,6 @@
     <string name="player_try_software_decoding">सॉफ़्टवेयर डिकोडिंग आज़माएं</string>
     <string name="player_copy_playback_details">प्लेबैक विवरण कॉपी करें</string>
     <string name="player_details_copied">प्लेबैक विवरण कॉपी किया गया (URL और क्रेडेंशियल छोड़े गए)</string>
-    <string name="nav_home">होम</string>
     <string name="nav_movies_shows">फ़िल्में और शो</string>
     <string name="nav_sports">खेल</string>
     <string name="home_on_now">अभी लाइव</string>
@@ -1913,7 +1888,6 @@
     <string name="profiles_auth_admin_pin_scope_body">इस किड्स प्रोफ़ाइल को अधिक चैनल समूह या देश दिखाने के लिए अभिभावक या एडमिन PIN दर्ज करें।</string>
     <!-- v3.3.0 Player Catch-Up, Diagnostics, Volume Boost, Dual Engine & Intro Skip -->
     <string name="player_go_back_to">पीछे जाएँ…</string>
-    <string name="player_go_back_to_title">पीछे जाएँ…</string>
     <string name="player_go_back_to_subtitle">EPG सूची न होने पर भी सीधे इस चैनल के कैच-अप आर्काइव पर जाएँ।</string>
     <string name="player_lookback_15m">-15मि</string>
     <string name="player_lookback_30m">-30मि</string>
@@ -1937,7 +1911,6 @@
     <string name="player_volume_boost_badge">बूस्ट %1$d%</string>
     <string name="player_engine_title">प्लेबैक इंजन</string>
     <string name="player_engine_active_badge">इंजन: %1$s</string>
-    <string name="player_engine_auto">ऑटो</string>
     <string name="player_engine_primary">Media3 / प्राथमिक</string>
     <string name="player_engine_compatibility">libmpv / संगतता</string>
     <string name="player_skip_intro">इंट्रो छोड़ें</string>
@@ -1967,7 +1940,6 @@
     <string name="settings_tmdb_title">TMDB मेटाडेटा संवर्धन (वैकल्पिक)</string>
     <string name="settings_tmdb_subtitle">वैकल्पिक: रेटिंग, सारांश और कलाकार/निर्देशक चिप्स पाने के लिए अपना TMDB API रीड एक्सेस टोकन दें। टोकन के बिना कोई नेटवर्क कॉल नहीं होती।</string>
     <string name="settings_tmdb_token_label">TMDB API रीड एक्सेस टोकन</string>
-    <string name="settings_tmdb_status_saved">TMDB टोकन सहेजा गया</string>
     <string name="settings_tmdb_status_empty">कॉन्फ़िगर नहीं (निष्क्रिय)</string>
     <string name="settings_tmdb_save_btn">टोकन सहेजें</string>
     <string name="settings_tmdb_clear_btn">टोकन हटाएँ</string>
@@ -1990,9 +1962,7 @@
     <string name="settings_user_sync_passphrase_saved_hint">पासफ़्रेज़ सहेजा गया — बनाए रखने के लिए खाली छोड़ें</string>
     <string name="settings_user_sync_save_btn">सिंक लक्ष्य सहेजें</string>
     <string name="settings_user_sync_test_btn">कनेक्शन जाँचें</string>
-    <string name="settings_user_sync_testing">जाँच हो रही है…</string>
     <string name="settings_user_sync_now_btn">अभी सिंक करें</string>
-    <string name="settings_user_sync_syncing">सिंक हो रहा है…</string>
     <string name="settings_user_sync_clear_btn">सिंक साफ़ करें</string>
     <string name="settings_user_sync_last_sync">अंतिम सिंक: %1$s</string>
     <string name="settings_user_sync_never">कभी सिंक नहीं हुआ</string>
@@ -2014,7 +1984,6 @@
     <string name="onboarding_modules_prompt">केवल वे सुविधाएं चालू करें जिनका आप उपयोग करते हैं। बंद सुविधाएं पूरी तरह छिपी और निष्क्रिय रहती हैं।</string>
     <string name="onboarding_modules_plex_title">Plex मीडिया सर्वर</string>
     <string name="onboarding_modules_plex_subtitle">4K HDR, Dolby Vision, TrueHD/DTS-HD, LAN SMB और ऑफलाइन सिंक</string>
-    <string name="onboarding_modules_jellyfin_title">Jellyfin</string>
     <string name="onboarding_modules_jellyfin_subtitle">अपने Jellyfin सर्वर से फिल्में, शो और त्वरित कनेक्ट स्ट्रीम करें</string>
     <string name="onboarding_modules_iptv_live_title">लाइव टीवी / IPTV</string>
     <string name="onboarding_modules_iptv_live_subtitle">EPG टीवी गाइड, पसंदीदा, चैनल सूची और मल्टी-व्यू</string>
@@ -2066,11 +2035,9 @@
     <string name="plex_tab_home">होम</string>
     <string name="plex_tab_downloads">डाउनलोड</string>
     <string name="plex_search_placeholder">Plex फिल्में, शो और एपिसोड खोजें</string>
-    <string name="plex_search_btn">खोजें</string>
     <string name="plex_empty_hubs">अभी तक कोई Plex लाइब्रेरी आइटम लोड नहीं हुआ है।</string>
     <string name="plex_episodes_heading">एपिसोड</string>
     <string name="plex_seasons_heading">सीज़न</string>
-    <string name="plex_load_more">और लोड करें</string>
     <string name="plex_versions_title">संस्करण</string>
     <string name="plex_version_number">संस्करण %1$d</string>
     <string name="plex_audio_tracks_title">ऑडियो ट्रैक</string>
@@ -2156,7 +2123,6 @@
     <string name="vod_watchlist_title">वॉचलिस्ट</string>
     <string name="vod_watchlist_add">वॉचलिस्ट में जोड़ें</string>
     <string name="vod_watchlist_remove">वॉचलिस्ट से हटाएँ</string>
-    <string name="vod_smart_continue_watching">देखना जारी रखें</string>
     <string name="settings_simple_tv_title">सरल TV मोड</string>
     <string name="settings_simple_tv_subtitle">लाइव TV, गाइड, वॉचलिस्ट और रिकॉर्डिंग पर केंद्रित बड़े कार्ड वाला सरल होम लेआउट</string>
     <string name="settings_rewind_on_resume_title">फिर से शुरू करने पर रिवाइंड</string>
@@ -2245,10 +2211,6 @@
         <item quantity="one">%1$d टाइल</item>
         <item quantity="other">%1$d टाइलें</item>
     </plurals>
-    <plurals name="settings_startup_cache_channels_plural">
-        <item quantity="one">%1$d चैनल</item>
-        <item quantity="other">%1$d चैनल</item>
-    </plurals>
     <plurals name="settings_startup_cache_epg_plural">
         <item quantity="one">%1$d EPG गाइड</item>
         <item quantity="other">%1$d EPG गाइड</item>
@@ -2264,10 +2226,6 @@
     <plurals name="source_dispatcharr_tuners_plural">
         <item quantity="one">%1$d ट्यूनर की जानकारी मिली</item>
         <item quantity="other">%1$d ट्यूनर की जानकारी मिली</item>
-    </plurals>
-    <plurals name="source_dispatcharr_channels_plural">
-        <item quantity="one">%1$d चैनल</item>
-        <item quantity="other">%1$d चैनल</item>
     </plurals>
     <plurals name="recordings_detail_failover_recovered_plural">
         <item quantity="one">बैकअप फ़ीड के माध्यम से पुनर्प्राप्त (%1$d फ़ेलओवर)</item>
@@ -2317,7 +2275,6 @@
     <string name="settings_picker_decrease_a11y">%1$s घटाएँ</string>
     <string name="settings_picker_increase_a11y">%1$s बढ़ाएँ</string>
     <string name="settings_cat_av">उच्च-गुणवत्ता A/V</string>
-    <string name="settings_av_only_title">उच्च-गुणवत्ता A/V</string>
     <string name="settings_av_only_subtitle">Dolby Vision, eARC पासथ्रू और क्लाइंट-साइड उपशीर्षक</string>
     <string name="guide_health_badge_frozen">EPG रुका हुआ</string>
     <string name="guide_health_frozen_body">%1$s के लिए गाइड समय-सीमा आगे नहीं बढ़ रही है। प्रदाता फ़ीड रुका हो सकता है।</string>

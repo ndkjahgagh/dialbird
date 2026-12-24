@@ -364,7 +364,7 @@ internal fun BackgroundSyncSettingsCard(
             cacheStats.exists -> {
                 val sizeKb = ((cacheStats.sizeBytes + 1023L) / 1024L).coerceAtLeast(1L)
                 val chPlural = pluralStringResource(
-                    Res.plurals.settings_startup_cache_channels_plural,
+                    Res.plurals.channels,
                     cacheStats.channelCount,
                     cacheStats.channelCount,
                 )
@@ -732,7 +732,7 @@ private fun SourceEntryCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            DialbirdActionPill(stringResource(Res.string.common_sync_now), enabled = !isSyncing, onClick = onSync)
+            DialbirdActionPill(stringResource(Res.string.settings_user_sync_now_btn), enabled = !isSyncing, onClick = onSync)
             if (source.enabled) {
                 DialbirdActionPill(stringResource(Res.string.guide_health_retry_btn), enabled = !isSyncing, onClick = onRetryGuide)
             }

@@ -113,7 +113,6 @@ import com.dialbird.shared.ui.generated.resources.player_format_badges_subtitle
 import com.dialbird.shared.ui.generated.resources.player_format_badges_title
 import com.dialbird.shared.ui.generated.resources.player_go_back_to
 import com.dialbird.shared.ui.generated.resources.player_go_back_to_subtitle
-import com.dialbird.shared.ui.generated.resources.player_go_back_to_title
 import com.dialbird.shared.ui.generated.resources.player_last_ch
 import com.dialbird.shared.ui.generated.resources.player_lookback_15m
 import com.dialbird.shared.ui.generated.resources.player_lookback_1h
@@ -918,7 +917,7 @@ internal fun GoBackToCatchupDialog(
         360 to Res.string.player_lookback_6h,
     )
     AdaptiveDialogScaffold(
-        title = "${stringResource(Res.string.player_go_back_to_title)} · $channelTitle",
+        title = "${stringResource(Res.string.player_go_back_to)} · $channelTitle",
         onDismissRequest = onDismiss,
         maxWidth = 460.dp,
         initialFocusRequester = firstFocus,

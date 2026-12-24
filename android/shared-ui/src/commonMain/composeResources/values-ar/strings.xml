@@ -226,7 +226,6 @@
     <string name="common_active_title">نشط</string>
     <string name="common_upcoming">قادم</string>
     <string name="common_sync">مزامنة</string>
-    <string name="common_sync_now">مزامنة الآن</string>
     <string name="common_sync_now_lower">مزامنة الآن</string>
     <string name="common_syncing">جارٍ المزامنة…</string>
     <string name="common_syncing_clock">جارٍ المزامنة · %1$s</string>
@@ -451,7 +450,6 @@
     <string name="browse_order">الترتيب</string>
 
     <!-- Sports / Events Screen -->
-    <string name="sports_action_watch_live">مشاهدة مباشرة</string>
     <string name="sports_action_watch_replay">مشاهدة الإعادة</string>
     <string name="sports_action_watch_replay_title">مشاهدة الإعادة</string>
     <string name="sports_action_open_channel">فتح القناة</string>
@@ -502,7 +500,6 @@
     <string name="sports_no_matching_replays_body">جرّب فريقًا أو دوريًا أو حدثًا آخر.</string>
     <string name="sports_manage_sources">إدارة المصادر</string>
     <string name="sports_clear_search">مسح البحث</string>
-    <string name="sports_continue_watching">متابعة المشاهدة</string>
     <string name="sports_catchup_game_replays">إعادة المباريات عبر البث الفائت</string>
     <string name="sports_provider_replay_archive">أرشيف الإعادات الرياضية للمزوّد (%1$d)</string>
     <string name="sports_feed_offline">البث غير متصل</string>
@@ -532,7 +529,6 @@
     <string name="sports_sport_basketball">كرة السلة</string>
     <string name="sports_sport_baseball">البيسبول</string>
     <string name="sports_sport_hockey">الهوكي</string>
-    <string name="sports_sport_generic">رياضة</string>
     <string name="sports_badge_verified_epg">دليل EPG موثّق</string>
     <string name="sports_badge_home_market">السوق المحلي (مستنتج)</string>
     <string name="sports_badge_network_suggestion">اقتراح الشبكة</string>
@@ -550,7 +546,6 @@
     <string name="player_buffer_normal">عادي</string>
     <string name="player_buffer_large">كبير</string>
     <string name="player_buffer_extra_large">كبير جدًا</string>
-    <string name="player_afr_off">إيقاف</string>
     <string name="player_afr_seamless_only">سلس فقط</string>
     <string name="player_afr_always_match">مطابقة دائمًا</string>
     <string name="player_audio_auto">تلقائي</string>
@@ -993,7 +988,6 @@
     <string name="source_expiry_preset_6m">⁦+6⁩ أشهر</string>
     <string name="source_expiry_preset_1y">⁦+1⁩ سنة</string>
     <string name="source_err_expiry_date">أدخل تاريخ انتهاء صالحًا بصيغة YYYY-MM-DD ‏(2000–2100).</string>
-    <string name="source_creds_unavailable_title">بيانات اعتماد المصدر غير متاحة</string>
     <string name="source_creds_unavailable_body">افتح قفل الجهاز وأعد فتح محرر المصدر للمحاولة مجددًا.</string>
     <string name="source_editor_add_title">إضافة مصدر IPTV</string>
     <string name="source_editor_edit_title">تعديل %1$s</string>
@@ -1139,7 +1133,6 @@
     <string name="remote_slot_yellow">الزر الأصفر</string>
     <string name="remote_slot_blue">الزر الأزرق</string>
     <string name="remote_slot_ok_long">الضغط المطوّل على OK</string>
-    <string name="remote_action_default">افتراضي</string>
     <string name="remote_action_disabled">معطّل</string>
     <string name="remote_action_mini_guide">الدليل المصغر</string>
     <string name="remote_action_feeds">مصادر بث بديلة</string>
@@ -1149,16 +1142,9 @@
     <string name="recordings_watch_capture">المشاهدة من التسجيل</string>
     <string name="recordings_watch_capture_detail">سيتوقف البث المباشر مؤقتًا لحظات عند بدء التسجيل المحلي. سيستمر التسجيل عند الخروج من المشغّل.</string>
     <string name="settings_target_unavailable">لم يعد هذا الإعداد متاحًا.</string>
-    <string name="remote_action_recents">القنوات الأخيرة</string>
     <string name="remote_action_audio_captions">الصوت والترجمة</string>
-    <string name="remote_action_start_over">البدء من البداية</string>
-    <string name="remote_action_record">تسجيل</string>
-    <string name="remote_action_multi_view">العرض المتعدد</string>
-    <string name="remote_action_stats">الإحصائيات التقنية</string>
-    <string name="remote_action_sleep_timer">مؤقت النوم</string>
     <string name="remote_action_aspect_ratio">نسبة العرض إلى الارتفاع</string>
     <string name="remote_action_last_channel">آخر قناة</string>
-    <string name="remote_action_tv_guide">دليل التلفزيون</string>
     <string name="remote_step_select_button">1. اختر زر جهاز التحكم</string>
     <string name="remote_step_select_button_sub">اختر زر اختصار في جهاز التحكم لإعادة تعيينه أثناء التشغيل</string>
     <string name="remote_slot_assigned">%1$s: %2$s</string>
@@ -1430,7 +1416,6 @@
     <string name="settings_dvr_smb_share_label">المشاركة</string>
     <string name="settings_dvr_smb_subdir_label">المجلد الفرعي</string>
     <string name="settings_dvr_smb_password_saved_hint">تم حفظ كلمة المرور — اتركه فارغًا للإبقاء على كلمة المرور الحالية.</string>
-    <string name="settings_dvr_smb_test_btn">اختبار الاتصال</string>
     <string name="settings_dvr_smb_testing">جارٍ اختبار اتصال SMB…</string>
     <string name="settings_dvr_smb_err_host_share">أدخل المضيف المحلي / IP واسم المشاركة.</string>
     <string name="settings_dvr_smb_err_non_lan">يُسمح فقط بعناوين IP الخاصة للشبكة المحلية أو أسماء المضيفين المحلية لـ SMB/NAS.</string>
@@ -1445,7 +1430,6 @@
     <string name="guide_ctx_backup_cleared">تمت إعادة تعيين البث الاحتياطي إلى الوضع التلقائي.</string>
     <string name="guide_ctx_backup_saved">تم تعيين البث الاحتياطي إلى %1$s.</string>
     <string name="guide_ctx_backup_search">ابحث باسم القناة أو المزوّد</string>
-    <string name="guide_ctx_backup_provider">المزوّد</string>
     <string name="onboarding_add_hdhomerun">إضافة HDHomeRun OTA</string>
     <string name="player_jump_to_live">الانتقال إلى المباشر</string>
     <string name="recordings_ad_jump_min">⁦+%1$d⁩ د تخطي إعلان</string>
@@ -1602,9 +1586,7 @@
     <string name="settings_bg_sync_epg_done">تم تحديث دليل EPG.</string>
     <string name="settings_bg_sync_enabled_toast">تم تفعيل التحديث التلقائي في الخلفية.</string>
     <string name="settings_bg_sync_disabled_toast">تم إيقاف التحديث التلقائي في الخلفية مؤقتًا.</string>
-    <string name="cast_btn_connect">البث إلى التلفزيون</string>
     <string name="cast_btn_connecting">جارٍ الاتصال بجهاز Cast…</string>
-    <string name="cast_btn_connected_to">البث إلى %1$s</string>
     <string name="cast_ready_to_cast">جاهز للبث</string>
     <string name="cast_casting_to">البث إلى %1$s</string>
     <string name="cast_connected_generic">متصل بجهاز Cast</string>
@@ -1731,7 +1713,6 @@
     <string name="settings_country_filter_reset_btn">عرض جميع الدول</string>
     <string name="settings_country_filter_include_untagged_title">إبقاء القنوات غير المصنّفة والمحلية</string>
     <string name="settings_country_filter_include_untagged_subtitle">يبقي القنوات التي لا تحتوي على بادئة دولة (وقنوات HDHomeRun المحلية) مرئية.</string>
-    <string name="settings_country_filter_dialog_title">تصفية القنوات حسب الدولة</string>
     <string name="settings_country_filter_mode_include">عرض المحدد فقط</string>
     <string name="settings_country_filter_mode_exclude">إخفاء المحدد</string>
     <string name="settings_country_filter_dialog_subtitle">اختر دولة أو أكثر لعرضها، أو اختر جميع الدول لإظهار كل القنوات.</string>
@@ -1760,7 +1741,6 @@
     <string name="remote_action_subtitle_track">الترجمة والتأخير</string>
     <string name="player_audio_sync_inline_title">مزامنة الصوت: %1$s</string>
     <string name="player_subtitle_delay_inline_title">تأخير الترجمة: %1$s</string>
-    <string name="settings_cat_on_demand">حسب الطلب</string>
     <string name="settings_mv_smart_scaling_title">التحجيم الذكي للعرض المتعدد</string>
     <string name="settings_mv_smart_scaling_subtitle">يخفض الدقة ومعدل الإطارات في النوافذ المصغّرة لتقليل الحرارة والحفاظ على السلاسة.</string>
     <string name="settings_on_demand_title">المحتوى حسب الطلب وخوادم الوسائط</string>
@@ -1849,7 +1829,6 @@
     <!-- Dispatcharr -->
     <string name="source_type_dispatcharr">Dispatcharr</string>
     <string name="source_type_jellyfin_live">تلفزيون Jellyfin المباشر</string>
-    <string name="source_default_name_dispatcharr">Dispatcharr</string>
     <string name="onboarding_add_dispatcharr">إضافة Dispatcharr</string>
     <string name="source_dispatcharr_description">اتصل بخادم Dispatcharr الخاص بك. تتم إدارة القنوات والأرقام والأسماء والمجموعات والشعارات والدليل والتبديل الاحتياطي للبث في Dispatcharr، ويتبعه Dialbird تلقائيًا.</string>
     <string name="source_dispatcharr_url_label">عنوان URL لخادم Dispatcharr</string>
@@ -1889,7 +1868,6 @@
     <string name="err_sync_jellyfin_guide_unavailable">تعذرت قراءة الدليل من Jellyfin.</string>
     <string name="err_backup_unsafe_dispatcharr_url">تحتوي النسخة الاحتياطية على عنوان خادم Dispatcharr غير صالح.</string>
     <!-- v3.2.0 Community & Pro Player Features -->
-    <string name="player_loudness_off">إيقاف</string>
     <string name="player_loudness_standard">قياسي</string>
     <string name="player_loudness_speech">وضوح الحوار</string>
     <string name="player_loudness_night">وضع ليلي</string>
@@ -1958,9 +1936,7 @@
     <string name="recordings_target_label">التسجيل إلى</string>
     <string name="recordings_target_this_device">هذا الجهاز</string>
     <string name="recordings_target_dispatcharr">التسجيل على Dispatcharr</string>
-    <string name="recordings_origin_this_device">هذا الجهاز</string>
     <string name="recordings_origin_smb_nas">SMB NAS</string>
-    <string name="recordings_origin_dispatcharr">Dispatcharr</string>
     <string name="recordings_dispatcharr_section_title">تسجيلات خادم Dispatcharr</string>
     <string name="recordings_refresh_server">تحديث DVR الخادم</string>
     <string name="recordings_status_stopped">متوقف</string>
@@ -1978,7 +1954,6 @@
     <string name="player_try_software_decoding">جرب فك التشفير البرمجي</string>
     <string name="player_copy_playback_details">نسخ تفاصيل التشغيل</string>
     <string name="player_details_copied">تم نسخ تفاصيل التشغيل (مع إخفاء الروابط وبيانات الدخول)</string>
-    <string name="nav_home">الرئيسية</string>
     <string name="nav_movies_shows">الأفلام والمسلسلات</string>
     <string name="nav_sports">الرياضة</string>
     <string name="home_on_now">يُعرض الآن</string>
@@ -2025,7 +2000,6 @@
     <string name="profiles_auth_admin_pin_scope_body">أدخل رمز PIN الأبوي أو للمسؤول للسماح لملف الأطفال هذا بعرض المزيد من مجموعات القنوات أو البلدان.</string>
     <!-- v3.3.0 Player Catch-Up, Diagnostics, Volume Boost, Dual Engine & Intro Skip -->
     <string name="player_go_back_to">العودة إلى…</string>
-    <string name="player_go_back_to_title">العودة إلى…</string>
     <string name="player_go_back_to_subtitle">انتقل مباشرة إلى أرشيف الإعادة لهذه القناة حتى دون دليل برامج EPG.</string>
     <string name="player_lookback_15m">⁦-15⁩ د</string>
     <string name="player_lookback_30m">⁦-30⁩ د</string>
@@ -2049,7 +2023,6 @@
     <string name="player_volume_boost_badge">تضخيم %1$d%</string>
     <string name="player_engine_title">محرك التشغيل</string>
     <string name="player_engine_active_badge">المحرك: %1$s</string>
-    <string name="player_engine_auto">تلقائي</string>
     <string name="player_engine_primary">Media3 / أساسي</string>
     <string name="player_engine_compatibility">libmpv / التوافق</string>
     <string name="player_skip_intro">تخطي المقدمة</string>
@@ -2079,7 +2052,6 @@
     <string name="settings_tmdb_title">بيانات TMDB الوصفية (اختياري)</string>
     <string name="settings_tmdb_subtitle">اختياري: أدخل رمز قراءة TMDB الخاص بك لجلب التقييمات والملخصات وطاقم العمل. لا يتم إجراء أي طلبات دون الرمز.</string>
     <string name="settings_tmdb_token_label">رمز قراءة API لـ TMDB</string>
-    <string name="settings_tmdb_status_saved">تم حفظ رمز TMDB</string>
     <string name="settings_tmdb_status_empty">غير مهيأ (معطّل)</string>
     <string name="settings_tmdb_save_btn">حفظ الرمز</string>
     <string name="settings_tmdb_clear_btn">مسح الرمز</string>
@@ -2102,9 +2074,7 @@
     <string name="settings_user_sync_passphrase_saved_hint">عبارة المرور محفوظة — اتركها فارغة للإبقاء عليها</string>
     <string name="settings_user_sync_save_btn">حفظ الوجهة</string>
     <string name="settings_user_sync_test_btn">اختبار الاتصال</string>
-    <string name="settings_user_sync_testing">جارٍ الاختبار…</string>
     <string name="settings_user_sync_now_btn">مزامنة الآن</string>
-    <string name="settings_user_sync_syncing">جارٍ المزامنة…</string>
     <string name="settings_user_sync_clear_btn">مسح المزامنة</string>
     <string name="settings_user_sync_last_sync">آخر مزامنة: %1$s</string>
     <string name="settings_user_sync_never">لم تتم المزامنة بعد</string>
@@ -2126,7 +2096,6 @@
     <string name="onboarding_modules_prompt">فعّل الميزات التي تستخدمها فقط. الميزات المعطّلة تبقى مخفية تمامًا وخاملة.</string>
     <string name="onboarding_modules_plex_title">خادم وسائط Plex</string>
     <string name="onboarding_modules_plex_subtitle">4K HDR وDolby Vision وTrueHD/DTS-HD وLAN SMB والمزامنة دون اتصال</string>
-    <string name="onboarding_modules_jellyfin_title">Jellyfin</string>
     <string name="onboarding_modules_jellyfin_subtitle">بث الأفلام والمسلسلات والاتصال السريع من خادم Jellyfin</string>
     <string name="onboarding_modules_iptv_live_title">البث المباشر / IPTV</string>
     <string name="onboarding_modules_iptv_live_subtitle">دليل EPG والمفضلة ودليل القنوات والعرض المتعدد</string>
@@ -2178,11 +2147,9 @@
     <string name="plex_tab_home">الرئيسية</string>
     <string name="plex_tab_downloads">التنزيلات</string>
     <string name="plex_search_placeholder">ابحث في أفلام ومسلسلات وحلقات Plex</string>
-    <string name="plex_search_btn">بحث</string>
     <string name="plex_empty_hubs">لم يتم تحميل عناصر مكتبة Plex بعد.</string>
     <string name="plex_episodes_heading">الحلقات</string>
     <string name="plex_seasons_heading">المواسم</string>
-    <string name="plex_load_more">تحميل المزيد</string>
     <string name="plex_versions_title">الإصدار</string>
     <string name="plex_version_number">الإصدار %1$d</string>
     <string name="plex_audio_tracks_title">المسار الصوتي</string>
@@ -2268,7 +2235,6 @@
     <string name="vod_watchlist_title">قائمة المشاهدة</string>
     <string name="vod_watchlist_add">إضافة إلى قائمة المشاهدة</string>
     <string name="vod_watchlist_remove">إزالة من قائمة المشاهدة</string>
-    <string name="vod_smart_continue_watching">متابعة المشاهدة</string>
     <string name="settings_simple_tv_title">وضع التلفاز المبسط</string>
     <string name="settings_simple_tv_subtitle">تخطيط رئيسي مبسط ببطاقات كبيرة يركز على البث المباشر والدليل وقائمة المشاهدة والتسجيلات</string>
     <string name="settings_rewind_on_resume_title">إرجاع عند الاستئناف</string>
@@ -2361,14 +2327,6 @@
         <item quantity="many">%1$d مربعًا</item>
         <item quantity="other">%1$d مربع</item>
     </plurals>
-    <plurals name="settings_startup_cache_channels_plural">
-        <item quantity="zero">%1$d قناة</item>
-        <item quantity="one">قناة واحدة (%1$d)</item>
-        <item quantity="two">قناتان (%1$d)</item>
-        <item quantity="few">%1$d قنوات</item>
-        <item quantity="many">%1$d قناة</item>
-        <item quantity="other">%1$d قناة</item>
-    </plurals>
     <plurals name="settings_startup_cache_epg_plural">
         <item quantity="zero">%1$d دليل EPG</item>
         <item quantity="one">دليل EPG واحد (%1$d)</item>
@@ -2400,14 +2358,6 @@
         <item quantity="few">تم الإبلاغ عن %1$d موالفات</item>
         <item quantity="many">تم الإبلاغ عن %1$d موالفًا</item>
         <item quantity="other">تم الإبلاغ عن %1$d موالف</item>
-    </plurals>
-    <plurals name="source_dispatcharr_channels_plural">
-        <item quantity="zero">%1$d قناة</item>
-        <item quantity="one">قناة واحدة (%1$d)</item>
-        <item quantity="two">قناتان (%1$d)</item>
-        <item quantity="few">%1$d قنوات</item>
-        <item quantity="many">%1$d قناة</item>
-        <item quantity="other">%1$d قناة</item>
     </plurals>
     <plurals name="recordings_detail_failover_recovered_plural">
         <item quantity="zero">تمت الاستعادة عبر بث احتياطي (%1$d تبديل)</item>
@@ -2469,7 +2419,6 @@
     <string name="settings_picker_decrease_a11y">تقليل %1$s</string>
     <string name="settings_picker_increase_a11y">زيادة %1$s</string>
     <string name="settings_cat_av">صوت وفيديو عالي الجودة</string>
-    <string name="settings_av_only_title">صوت وفيديو عالي الجودة</string>
     <string name="settings_av_only_subtitle">Dolby Vision وتمرير eARC والترجمة من جهة العميل</string>
     <string name="guide_health_badge_frozen">الدليل متوقف</string>
     <string name="guide_health_frozen_body">توقف نطاق الدليل عن التقدم لـ %1$s. قد يكون موجز المزود متوقفاً.</string>

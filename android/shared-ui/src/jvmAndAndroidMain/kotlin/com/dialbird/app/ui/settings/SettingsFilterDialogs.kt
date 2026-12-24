@@ -100,7 +100,7 @@ internal fun CountryFilterDialog(
     val chipAccentTint = if (mode == CountryFilterMode.EXCLUDE_SELECTED) DialbirdRose else DialbirdGold
 
     AdaptiveDialogScaffold(
-        title = stringResource(Res.string.settings_country_filter_dialog_title),
+        title = stringResource(Res.string.settings_country_filter_title),
         onDismissRequest = onDismiss,
         maxWidth = 640.dp,
         initialFocusRequester = firstFocus,

@@ -167,7 +167,7 @@ object DialbirdStringMappers {
     )
 
     fun primaryActionLabelRes(kind: PrimaryActionKind): StringResource = when (kind) {
-        PrimaryActionKind.WATCH_LIVE -> Res.string.sports_action_watch_live
+        PrimaryActionKind.WATCH_LIVE -> Res.string.guide_watch_live
         PrimaryActionKind.WATCH_REPLAY -> Res.string.sports_action_watch_replay
         PrimaryActionKind.TUNE_PREGAME -> Res.string.sports_action_open_channel
         PrimaryActionKind.VIEW_BROADCASTS -> Res.string.sports_action_broadcasts
@@ -188,7 +188,7 @@ object DialbirdStringMappers {
             "basketball" -> Res.string.sports_sport_basketball
             "baseball" -> Res.string.sports_sport_baseball
             "hockey" -> Res.string.sports_sport_hockey
-            "sports" -> Res.string.sports_sport_generic
+            "sports" -> Res.string.bucket_sports
             else -> null
         } ?: return raw
         val translatedSport = stringResource(resId)
@@ -269,21 +269,21 @@ object DialbirdStringMappers {
     }
 
     fun remoteKeyActionLabelRes(action: RemoteKeyAction): StringResource = when (action) {
-        RemoteKeyAction.DEFAULT -> Res.string.remote_action_default
+        RemoteKeyAction.DEFAULT -> Res.string.common_default
         RemoteKeyAction.NONE -> Res.string.remote_action_disabled
         RemoteKeyAction.MINI_GUIDE -> Res.string.remote_action_mini_guide
-        RemoteKeyAction.RECENTS -> Res.string.remote_action_recents
+        RemoteKeyAction.RECENTS -> Res.string.player_recent_channels
         RemoteKeyAction.AUDIO_CAPTIONS -> Res.string.remote_action_audio_captions
         RemoteKeyAction.AUDIO_TRACK -> Res.string.remote_action_audio_track
         RemoteKeyAction.SUBTITLE_TRACK -> Res.string.remote_action_subtitle_track
-        RemoteKeyAction.START_OVER -> Res.string.remote_action_start_over
-        RemoteKeyAction.RECORD -> Res.string.remote_action_record
-        RemoteKeyAction.MULTI_VIEW -> Res.string.remote_action_multi_view
-        RemoteKeyAction.STATS_FOR_NERDS -> Res.string.remote_action_stats
-        RemoteKeyAction.SLEEP_TIMER -> Res.string.remote_action_sleep_timer
+        RemoteKeyAction.START_OVER -> Res.string.player_start_over
+        RemoteKeyAction.RECORD -> Res.string.player_record
+        RemoteKeyAction.MULTI_VIEW -> Res.string.nav_multi_view
+        RemoteKeyAction.STATS_FOR_NERDS -> Res.string.player_stats_for_nerds
+        RemoteKeyAction.SLEEP_TIMER -> Res.string.player_sleep_timer
         RemoteKeyAction.ASPECT_RATIO -> Res.string.remote_action_aspect_ratio
         RemoteKeyAction.LAST_CHANNEL -> Res.string.remote_action_last_channel
-        RemoteKeyAction.TV_GUIDE -> Res.string.remote_action_tv_guide
+        RemoteKeyAction.TV_GUIDE -> Res.string.nav_tv_guide
         RemoteKeyAction.ALTERNATE_FEEDS -> Res.string.remote_action_feeds
     }
 
@@ -348,7 +348,7 @@ object DialbirdStringMappers {
 }
 
 fun NavSection.titleRes(): StringResource = when (this) {
-    NavSection.HOME -> Res.string.nav_home
+    NavSection.HOME -> Res.string.plex_tab_home
     NavSection.TV_GUIDE -> Res.string.nav_tv_guide
     NavSection.SPORTS -> Res.string.nav_events
     NavSection.FAVORITES -> Res.string.nav_favorites
@@ -399,7 +399,7 @@ fun LiveBufferProfile.labelRes(): StringResource = when (this) {
 }
 
 fun AfrMode.labelRes(): StringResource = when (this) {
-    AfrMode.OFF -> Res.string.player_afr_off
+    AfrMode.OFF -> Res.string.common_off
     AfrMode.SEAMLESS_ONLY -> Res.string.player_afr_seamless_only
     AfrMode.ALWAYS_MATCH -> Res.string.player_afr_always_match
 }
@@ -427,14 +427,14 @@ fun AbrPolicy.labelRes(): StringResource = when (this) {
 }
 
 fun BroadcastLoudnessMode.labelRes(): StringResource = when (this) {
-    BroadcastLoudnessMode.OFF -> Res.string.player_loudness_off
+    BroadcastLoudnessMode.OFF -> Res.string.common_off
     BroadcastLoudnessMode.STANDARD -> Res.string.player_loudness_standard
     BroadcastLoudnessMode.SPEECH -> Res.string.player_loudness_speech
     BroadcastLoudnessMode.NIGHT -> Res.string.player_loudness_night
 }
 
 fun PlaybackEnginePreference.labelRes(): StringResource = when (this) {
-    PlaybackEnginePreference.AUTO -> Res.string.player_engine_auto
+    PlaybackEnginePreference.AUTO -> Res.string.common_auto
     PlaybackEnginePreference.PRIMARY -> Res.string.player_engine_primary
     PlaybackEnginePreference.COMPATIBILITY -> Res.string.player_engine_compatibility
 }

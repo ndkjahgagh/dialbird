@@ -175,7 +175,7 @@ fun SourceEditorDialog(
     val existingSecrets = existingSecretsState.second
     if (existingSecrets == null) {
         AdaptiveDialogScaffold(
-            title = stringResource(Res.string.source_creds_unavailable_title),
+            title = stringResource(Res.string.err_source_creds_unavailable),
             onDismissRequest = onDismiss,
             maxWidth = 460.dp,
             autoFocusCloseOnTv = true,
@@ -951,7 +951,7 @@ fun SourceEditorDialog(
                                             val version = result.version.ifBlank { "?" }
                                             val tuners = result.tunerCount
                                             val channelsText = getPluralString(
-                                                Res.plurals.source_dispatcharr_channels_plural,
+                                                Res.plurals.channels,
                                                 result.channelCount,
                                                 result.channelCount,
                                             )

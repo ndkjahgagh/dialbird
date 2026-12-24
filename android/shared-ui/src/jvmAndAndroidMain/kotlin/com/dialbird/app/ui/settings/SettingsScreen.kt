@@ -364,7 +364,7 @@ fun SettingsScreen(
             Res.string.settings_cat_playback_audio to SettingsCardId.PLAYBACK,
             Res.string.settings_channel_filter_card_title to SettingsCardId.CHANNEL_FILTERS,
             Res.string.settings_cat_guide_mv to SettingsCardId.GUIDE_MV,
-            Res.string.settings_cat_on_demand to SettingsCardId.ON_DEMAND,
+            Res.string.nav_on_demand to SettingsCardId.ON_DEMAND,
             (if (state.enabledModules.plex) Res.string.settings_cat_plex_av else Res.string.settings_cat_av) to SettingsCardId.PLEX_AV,
             Res.string.settings_speed_test_title to SettingsCardId.NETWORK_DIAGNOSTICS,
         )

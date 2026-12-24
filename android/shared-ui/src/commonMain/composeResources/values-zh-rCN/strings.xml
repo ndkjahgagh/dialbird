@@ -111,7 +111,6 @@
     <string name="common_active_title">正常</string>
     <string name="common_upcoming">即将播出</string>
     <string name="common_sync">同步</string>
-    <string name="common_sync_now">立即同步</string>
     <string name="common_sync_now_lower">立即同步</string>
     <string name="common_syncing">正在同步…</string>
     <string name="common_syncing_clock">正在同步 · %1$s</string>
@@ -336,7 +335,6 @@
     <string name="browse_order">顺序</string>
 
     <!-- Sports / Events Screen -->
-    <string name="sports_action_watch_live">观看直播</string>
     <string name="sports_action_watch_replay">观看回放</string>
     <string name="sports_action_watch_replay_title">观看回放</string>
     <string name="sports_action_open_channel">打开频道</string>
@@ -387,7 +385,6 @@
     <string name="sports_no_matching_replays_body">请尝试搜索其他球队、联赛或赛事。</string>
     <string name="sports_manage_sources">管理播放源</string>
     <string name="sports_clear_search">清除搜索</string>
-    <string name="sports_continue_watching">继续观看</string>
     <string name="sports_catchup_game_replays">回看比赛录像</string>
     <string name="sports_provider_replay_archive">服务商体育回放库 (%1$d)</string>
     <string name="sports_feed_offline">信号离线</string>
@@ -417,7 +414,6 @@
     <string name="sports_sport_basketball">篮球</string>
     <string name="sports_sport_baseball">棒球</string>
     <string name="sports_sport_hockey">冰球</string>
-    <string name="sports_sport_generic">体育</string>
     <string name="sports_badge_verified_epg">已验证 EPG</string>
     <string name="sports_badge_home_market">本地市场（推断）</string>
     <string name="sports_badge_network_suggestion">电视台推荐</string>
@@ -435,7 +431,6 @@
     <string name="player_buffer_normal">标准</string>
     <string name="player_buffer_large">较大</string>
     <string name="player_buffer_extra_large">超大</string>
-    <string name="player_afr_off">关闭</string>
     <string name="player_afr_seamless_only">仅无缝切换</string>
     <string name="player_afr_always_match">始终匹配</string>
     <string name="player_audio_auto">自动</string>
@@ -878,7 +873,6 @@
     <string name="source_expiry_preset_6m">+6个月</string>
     <string name="source_expiry_preset_1y">+1年</string>
     <string name="source_err_expiry_date">请输入有效的 YYYY-MM-DD 到期日期（2000–2100）。</string>
-    <string name="source_creds_unavailable_title">播放源凭据不可用</string>
     <string name="source_creds_unavailable_body">请解锁设备并重新打开播放源编辑器以重试。</string>
     <string name="source_editor_add_title">添加 IPTV 播放源</string>
     <string name="source_editor_edit_title">编辑 %1$s</string>
@@ -1024,7 +1018,6 @@
     <string name="remote_slot_yellow">黄色按键</string>
     <string name="remote_slot_blue">蓝色按键</string>
     <string name="remote_slot_ok_long">长按 OK 键</string>
-    <string name="remote_action_default">默认</string>
     <string name="remote_action_disabled">已禁用</string>
     <string name="remote_action_mini_guide">迷你指南</string>
     <string name="remote_action_feeds">备用直播源</string>
@@ -1034,16 +1027,9 @@
     <string name="recordings_watch_capture">从录制内容观看</string>
     <string name="recordings_watch_capture_detail">开始本地录制时，直播会短暂暂停。退出播放器后，录制仍会继续。</string>
     <string name="settings_target_unavailable">该设置已不可用。</string>
-    <string name="remote_action_recents">最近频道</string>
     <string name="remote_action_audio_captions">音轨与字幕</string>
-    <string name="remote_action_start_over">从头播放</string>
-    <string name="remote_action_record">录制</string>
-    <string name="remote_action_multi_view">多画面</string>
-    <string name="remote_action_stats">详细统计信息</string>
-    <string name="remote_action_sleep_timer">睡眠定时</string>
     <string name="remote_action_aspect_ratio">画面比例</string>
     <string name="remote_action_last_channel">上一频道</string>
-    <string name="remote_action_tv_guide">电视指南</string>
     <string name="remote_step_select_button">1. 选择遥控器按键</string>
     <string name="remote_step_select_button_sub">选择要在播放期间重新映射的电视遥控器快捷键</string>
     <string name="remote_slot_assigned">%1$s：%2$s</string>
@@ -1315,7 +1301,6 @@
     <string name="settings_dvr_smb_share_label">共享名</string>
     <string name="settings_dvr_smb_subdir_label">子文件夹</string>
     <string name="settings_dvr_smb_password_saved_hint">已保存密码 — 留空以保留现有密码。</string>
-    <string name="settings_dvr_smb_test_btn">测试连接</string>
     <string name="settings_dvr_smb_testing">正在测试 SMB 连接…</string>
     <string name="settings_dvr_smb_err_host_share">请输入局域网主机 / IP 和共享名。</string>
     <string name="settings_dvr_smb_err_non_lan">SMB/NAS 仅允许使用私有局域网 IP 地址或本地主机名。</string>
@@ -1330,7 +1315,6 @@
     <string name="guide_ctx_backup_cleared">备用信号已重置为自动。</string>
     <string name="guide_ctx_backup_saved">备用信号已设为 %1$s。</string>
     <string name="guide_ctx_backup_search">按频道或服务商搜索</string>
-    <string name="guide_ctx_backup_provider">服务商</string>
     <string name="onboarding_add_hdhomerun">添加 HDHomeRun OTA</string>
     <string name="player_jump_to_live">回到直播</string>
     <string name="recordings_ad_jump_min">+%1$d分 跳过广告</string>
@@ -1467,9 +1451,7 @@
     <string name="settings_bg_sync_epg_done">EPG 指南已刷新。</string>
     <string name="settings_bg_sync_enabled_toast">已启用后台自动刷新。</string>
     <string name="settings_bg_sync_disabled_toast">已暂停后台自动刷新。</string>
-    <string name="cast_btn_connect">投屏到电视</string>
     <string name="cast_btn_connecting">正在连接 Cast 设备…</string>
-    <string name="cast_btn_connected_to">正在投屏到 %1$s</string>
     <string name="cast_ready_to_cast">准备投屏</string>
     <string name="cast_casting_to">正在投屏到 %1$s</string>
     <string name="cast_connected_generic">已连接到 Cast 设备</string>
@@ -1596,7 +1578,6 @@
     <string name="settings_country_filter_reset_btn">显示所有国家/地区</string>
     <string name="settings_country_filter_include_untagged_title">保留未标记与本地频道</string>
     <string name="settings_country_filter_include_untagged_subtitle">保持无国家前缀的频道（以及本地 HDHomeRun OTA 频道）可见。</string>
-    <string name="settings_country_filter_dialog_title">按国家/地区筛选频道</string>
     <string name="settings_country_filter_mode_include">仅显示所选</string>
     <string name="settings_country_filter_mode_exclude">隐藏所选</string>
     <string name="settings_country_filter_dialog_subtitle">选择一个或多个要显示的国家/地区，或选择“所有国家/地区”以显示全部。</string>
@@ -1625,7 +1606,6 @@
     <string name="remote_action_subtitle_track">字幕与延迟</string>
     <string name="player_audio_sync_inline_title">音频同步：%1$s</string>
     <string name="player_subtitle_delay_inline_title">字幕延迟：%1$s</string>
-    <string name="settings_cat_on_demand">点播</string>
     <string name="settings_mv_smart_scaling_title">多画面智能缩略缩放</string>
     <string name="settings_mv_smart_scaling_subtitle">降低非焦点小窗的分辨率和帧率，让低内存电视棒更流畅凉爽，且不影响单码率直播流。</string>
     <string name="settings_on_demand_title">点播与媒体服务器</string>
@@ -1709,7 +1689,6 @@
     <!-- Dispatcharr -->
     <string name="source_type_dispatcharr">Dispatcharr</string>
     <string name="source_type_jellyfin_live">Jellyfin 电视直播</string>
-    <string name="source_default_name_dispatcharr">Dispatcharr</string>
     <string name="onboarding_add_dispatcharr">添加 Dispatcharr</string>
     <string name="source_dispatcharr_description">连接到你的 Dispatcharr 服务器。频道、编号、名称、分组、台标、节目指南和直播流故障切换都在 Dispatcharr 中管理，Dialbird 会自动跟随。</string>
     <string name="source_dispatcharr_url_label">Dispatcharr 服务器 URL</string>
@@ -1749,7 +1728,6 @@
     <string name="err_sync_jellyfin_guide_unavailable">无法从 Jellyfin 读取节目单。</string>
     <string name="err_backup_unsafe_dispatcharr_url">备份包含无效的 Dispatcharr 服务器地址。</string>
     <!-- v3.2.0 Community & Pro Player Features -->
-    <string name="player_loudness_off">关闭</string>
     <string name="player_loudness_standard">标准</string>
     <string name="player_loudness_speech">人声增强</string>
     <string name="player_loudness_night">夜间模式</string>
@@ -1818,9 +1796,7 @@
     <string name="recordings_target_label">录制位置</string>
     <string name="recordings_target_this_device">本设备</string>
     <string name="recordings_target_dispatcharr">在 Dispatcharr 上录制</string>
-    <string name="recordings_origin_this_device">本设备</string>
     <string name="recordings_origin_smb_nas">SMB NAS</string>
-    <string name="recordings_origin_dispatcharr">Dispatcharr</string>
     <string name="recordings_dispatcharr_section_title">Dispatcharr 服务器录制</string>
     <string name="recordings_refresh_server">刷新服务器 DVR</string>
     <string name="recordings_status_stopped">已停止</string>
@@ -1838,7 +1814,6 @@
     <string name="player_try_software_decoding">尝试软件解码</string>
     <string name="player_copy_playback_details">复制播放详情</string>
     <string name="player_details_copied">已复制播放详情（已省略网址和凭据）</string>
-    <string name="nav_home">首页</string>
     <string name="nav_movies_shows">电影和剧集</string>
     <string name="nav_sports">体育</string>
     <string name="home_on_now">正在播出</string>
@@ -1885,7 +1860,6 @@
     <string name="profiles_auth_admin_pin_scope_body">输入家长或管理员 PIN 码，以允许此儿童个人资料查看更多频道分组或国家/地区。</string>
     <!-- v3.3.0 Player Catch-Up, Diagnostics, Volume Boost, Dual Engine & Intro Skip -->
     <string name="player_go_back_to">回看指定时间…</string>
-    <string name="player_go_back_to_title">回看指定时间…</string>
     <string name="player_go_back_to_subtitle">即使没有 EPG 节目单，也可直接跳转到此频道的回看存档。</string>
     <string name="player_lookback_15m">-15分钟</string>
     <string name="player_lookback_30m">-30分钟</string>
@@ -1909,7 +1883,6 @@
     <string name="player_volume_boost_badge">增益 %1$d%</string>
     <string name="player_engine_title">播放引擎</string>
     <string name="player_engine_active_badge">引擎：%1$s</string>
-    <string name="player_engine_auto">自动</string>
     <string name="player_engine_primary">Media3 / 主引擎</string>
     <string name="player_engine_compatibility">libmpv / 兼容引擎</string>
     <string name="player_skip_intro">跳过片头</string>
@@ -1939,7 +1912,6 @@
     <string name="settings_tmdb_title">TMDB 元数据增强（可选）</string>
     <string name="settings_tmdb_subtitle">可选：填写您自己的 TMDB API 只读访问令牌以获取评分、简介与演职员标签。未提供令牌时不发起任何请求。</string>
     <string name="settings_tmdb_token_label">TMDB API 只读访问令牌</string>
-    <string name="settings_tmdb_status_saved">已保存 TMDB 令牌</string>
     <string name="settings_tmdb_status_empty">未配置（已禁用）</string>
     <string name="settings_tmdb_save_btn">保存令牌</string>
     <string name="settings_tmdb_clear_btn">清除令牌</string>
@@ -1962,9 +1934,7 @@
     <string name="settings_user_sync_passphrase_saved_hint">已保存口令 — 留空则保持不变</string>
     <string name="settings_user_sync_save_btn">保存同步设置</string>
     <string name="settings_user_sync_test_btn">测试连接</string>
-    <string name="settings_user_sync_testing">正在测试…</string>
     <string name="settings_user_sync_now_btn">立即同步</string>
-    <string name="settings_user_sync_syncing">正在同步…</string>
     <string name="settings_user_sync_clear_btn">清除同步</string>
     <string name="settings_user_sync_last_sync">上次同步：%1$s</string>
     <string name="settings_user_sync_never">从未同步</string>
@@ -1986,7 +1956,6 @@
     <string name="onboarding_modules_prompt">仅开启您需要的功能。已禁用的功能将完全隐藏并保持休眠。</string>
     <string name="onboarding_modules_plex_title">Plex 媒体服务器</string>
     <string name="onboarding_modules_plex_subtitle">4K HDR、Dolby Vision、TrueHD/DTS-HD、局域网 SMB 与离线同步</string>
-    <string name="onboarding_modules_jellyfin_title">Jellyfin</string>
     <string name="onboarding_modules_jellyfin_subtitle">从您的 Jellyfin 服务器串流电影、剧集并使用快速连接</string>
     <string name="onboarding_modules_iptv_live_title">直播电视 / IPTV</string>
     <string name="onboarding_modules_iptv_live_subtitle">EPG 节目单、收藏夹、频道目录与多画面观看</string>
@@ -2038,11 +2007,9 @@
     <string name="plex_tab_home">首页</string>
     <string name="plex_tab_downloads">下载</string>
     <string name="plex_search_placeholder">搜索 Plex 电影、剧集和单集</string>
-    <string name="plex_search_btn">搜索</string>
     <string name="plex_empty_hubs">尚未加载任何 Plex 媒体库项目。</string>
     <string name="plex_episodes_heading">剧集</string>
     <string name="plex_seasons_heading">季</string>
-    <string name="plex_load_more">加载更多</string>
     <string name="plex_versions_title">版本</string>
     <string name="plex_version_number">版本 %1$d</string>
     <string name="plex_audio_tracks_title">音轨</string>
@@ -2128,7 +2095,6 @@
     <string name="vod_watchlist_title">片单</string>
     <string name="vod_watchlist_add">加入片单</string>
     <string name="vod_watchlist_remove">移出片单</string>
-    <string name="vod_smart_continue_watching">继续观看</string>
     <string name="settings_simple_tv_title">简洁电视模式</string>
     <string name="settings_simple_tv_subtitle">精简大卡片首页布局，聚焦直播电视、节目表、片单和录制</string>
     <string name="settings_rewind_on_resume_title">恢复播放时回退</string>
@@ -2216,9 +2182,6 @@
     <plurals name="settings_mv_cap_tiles_plural">
         <item quantity="other">%1$d 个画面</item>
     </plurals>
-    <plurals name="settings_startup_cache_channels_plural">
-        <item quantity="other">%1$d 个频道</item>
-    </plurals>
     <plurals name="settings_startup_cache_epg_plural">
         <item quantity="other">%1$d 个 EPG 指南</item>
     </plurals>
@@ -2230,9 +2193,6 @@
     </plurals>
     <plurals name="source_dispatcharr_tuners_plural">
         <item quantity="other">报告了 %1$d 个调谐器</item>
-    </plurals>
-    <plurals name="source_dispatcharr_channels_plural">
-        <item quantity="other">%1$d 个频道</item>
     </plurals>
     <plurals name="recordings_detail_failover_recovered_plural">
         <item quantity="other">已通过备用信号恢复（切换 %1$d 次）</item>
@@ -2279,7 +2239,6 @@
     <string name="settings_picker_decrease_a11y">减少%1$s</string>
     <string name="settings_picker_increase_a11y">增加%1$s</string>
     <string name="settings_cat_av">高质量音视频</string>
-    <string name="settings_av_only_title">高质量音视频</string>
     <string name="settings_av_only_subtitle">Dolby Vision、eARC 直通与客户端字幕</string>
     <string name="guide_health_badge_frozen">节目单已停滞</string>
     <string name="guide_health_frozen_body">%1$s 的节目单时间范围已停止更新，提供商数据源可能已停滞。</string>
