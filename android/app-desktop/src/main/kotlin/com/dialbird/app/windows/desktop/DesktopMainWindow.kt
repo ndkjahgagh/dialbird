@@ -91,7 +91,10 @@ import java.awt.AWTEvent
 import java.awt.Desktop
 import java.awt.Dimension
 import java.awt.Frame
+import java.awt.GraphicsConfiguration
 import java.awt.GraphicsEnvironment
+import java.awt.Point
+import java.awt.Rectangle
 import java.awt.Toolkit
 import java.awt.Window
 import java.awt.desktop.AppReopenedListener
@@ -114,6 +117,50 @@ import kotlin.math.roundToInt
  * Pure desktop shell policies extracted for deterministic behavioral unit testing (replacing source-grep tests).
  */
 internal object DesktopMainWindowPolicies {
+    /**
+     * P22-02: Compute usable work area for a specific screen while preserving
+     * `maximumWindowBounds` for the primary monitor (keeps Linux panel/dock behavior).
+     */
+    fun usableBoundsForScreen(
+        screenBounds: Rectangle,
+        insets: java.awt.Insets,
+        isDefaultScreen: Boolean,
+        primaryMaximumWindowBounds: Rectangle?,
+    ): Rectangle {
+        if (isDefaultScreen && primaryMaximumWindowBounds != null &&
+            primaryMaximumWindowBounds.width > 0 && primaryMaximumWindowBounds.height > 0
+        ) {
+            return Rectangle(primaryMaximumWindowBounds)
+        }
+        val x = screenBounds.x + insets.left
+        val y = screenBounds.y + insets.top
+        val w = (screenBounds.width - insets.left - insets.right).coerceAtLeast(1)
+        val h = (screenBounds.height - insets.top - insets.bottom).coerceAtLeast(1)
+        return Rectangle(x, y, w, h)
+    }
+
+    fun usableBoundsForConfig(config: GraphicsConfiguration?): Rectangle? {
+        val ge = runCatching { GraphicsEnvironment.getLocalGraphicsEnvironment() }.getOrNull() ?: return null
+        val primaryMax = runCatching { ge.maximumWindowBounds }.getOrNull()
+        val defaultConfig = runCatching { ge.defaultScreenDevice?.defaultConfiguration }.getOrNull()
+        val target = config ?: defaultConfig ?: return primaryMax
+        val isDefault = defaultConfig != null && target.device == defaultConfig.device
+        val insets = runCatching { Toolkit.getDefaultToolkit().getScreenInsets(target) }.getOrNull()
+            ?: java.awt.Insets(0, 0, 0, 0)
+        return usableBoundsForScreen(target.bounds, insets, isDefault, primaryMax)
+    }
+
+    fun usableBoundsForPoint(point: Point?): Rectangle? {
+        val ge = runCatching { GraphicsEnvironment.getLocalGraphicsEnvironment() }.getOrNull() ?: return null
+        val match = if (point != null) {
+            runCatching {
+                ge.screenDevices.mapNotNull { dev -> dev.defaultConfiguration }
+                    .firstOrNull { cfg -> cfg.bounds.contains(point) }
+            }.getOrNull()
+        } else null
+        return usableBoundsForConfig(match)
+    }
+
     /** VP0-02: LAN DVR pairing secret is visible/copyable ONLY when DVR is enabled AND parental/Kids is NOT restricted. */
     fun shouldAllowTrayPairingSecret(state: MainUiState): Boolean =
         state.enabledModules.effectiveDvr && !state.isMutationRestricted
@@ -209,9 +256,10 @@ internal fun ApplicationScope.DesktopApplicationHost(
 
     var isVisible by remember { mutableStateOf(!services.startMinimized) }
     val clampedInitialSize = remember(savedBounds) {
-        val maxBounds = runCatching {
-            GraphicsEnvironment.getLocalGraphicsEnvironment().maximumWindowBounds
-        }.getOrNull()
+        val savedPoint = (savedBounds.position as? WindowPosition.Absolute)?.let {
+            Point(it.x.value.roundToInt(), it.y.value.roundToInt())
+        }
+        val maxBounds = DesktopMainWindowPolicies.usableBoundsForPoint(savedPoint)
         val maxW = maxBounds?.width?.takeIf { it > 0 }?.let {
             val inset = if (Platform.isLinux() || it <= 1024) 32 else 24
             (it - inset).coerceAtLeast(360)
@@ -900,10 +948,8 @@ internal fun ApplicationScope.DesktopApplicationHost(
         LaunchedEffect(window) {
             primaryWindow = window
             trayManager.windowRef = window
-            // LNX-04: Clamp minimum window size to the usable desktop work area at current UI scale.
-            val usableBounds = runCatching {
-                GraphicsEnvironment.getLocalGraphicsEnvironment().maximumWindowBounds
-            }.getOrNull()
+            // LNX-04 / P22-02: Clamp minimum window size and bounds to the window's own monitor work area.
+            val usableBounds = DesktopMainWindowPolicies.usableBoundsForConfig(window.graphicsConfiguration)
             val minW = usableBounds?.width?.takeIf { it > 0 }
                 ?.let { minOf(840, (it * 0.92).toInt()).coerceAtLeast(360) } ?: 840
             val minH = usableBounds?.height?.takeIf { it > 0 }

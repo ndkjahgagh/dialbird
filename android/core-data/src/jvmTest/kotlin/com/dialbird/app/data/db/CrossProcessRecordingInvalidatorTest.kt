@@ -2,25 +2,19 @@ package com.dialbird.app.data.db
 
 import com.dialbird.app.recording.Recording
 import java.nio.file.Files
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
-import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -82,7 +76,7 @@ class CrossProcessRecordingInvalidatorTest {
             assertNull(agent.recordingDao().find(CrossProcessRecordingInvalidator.SENTINEL_ID))
         } finally {
             invalidator.close()
-            scope.cancel()
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancelAndJoin()
             gui.close()
             agent.close()
             dir.deleteRecursively()
@@ -172,84 +166,6 @@ class CrossProcessRecordingInvalidatorTest {
     }
 
     @Test
-    fun closeAndAwaitStopsThePollerBeforeTheDatabaseCloses() = runBlocking {
-        val dir = Files.createTempDirectory("dialbird-xproc-inval-").toFile()
-        val dbFile = dir.resolve("dialbird.db")
-        val gui = DialbirdDatabase.buildJvmDatabase(dbFile)
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val invalidator = CrossProcessRecordingInvalidator(gui, dbFile, pollIntervalMs = 10L)
-        try {
-            gui.recordingDao().insert(recording("rec-close"))
-            val job = invalidator.start(scope)
-            assertTrue(invalidator.closeAndAwait(5_000L), "the poller must stop within the timeout")
-            assertTrue(job.isCompleted, "no poll or nudge may still be running when the database is closed")
-            assertFalse(invalidator.pollOnce(), "a closed invalidator never polls again")
-        } finally {
-            scope.cancel()
-            gui.close()
-            dir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun closeAndAwaitWaitsForANudgeInFlightBeforeReturning() = runBlocking {
-        val dir = Files.createTempDirectory("dialbird-xproc-inval-").toFile()
-        val dbFile = dir.resolve("dialbird.db")
-        val gui = DialbirdDatabase.buildJvmDatabase(dbFile)
-        val agent = DialbirdDatabase.buildJvmDatabase(dbFile)
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val nudgeEntered = CompletableDeferred<Unit>()
-        val releaseNudge = CompletableDeferred<Unit>()
-        val nudgeFinished = AtomicBoolean(false)
-        val invalidator = CrossProcessRecordingInvalidator(
-            db = gui,
-            dbFile = dbFile,
-            pollIntervalMs = 10L,
-            driver = androidx.sqlite.driver.bundled.BundledSQLiteDriver(),
-            nudgeOverride = {
-                nudgeEntered.complete(Unit)
-                // Like a Room write transaction that is already committing: cancellation does not cut it short.
-                withContext(NonCancellable) { releaseNudge.await() }
-                nudgeFinished.set(true)
-            },
-        )
-        try {
-            gui.recordingDao().insert(recording("rec-inflight"))
-            val job = invalidator.start(scope)
-            // Keep changing the table from the "agent" until the poller has a baseline and replays a change.
-            var n = 0
-            while (withTimeoutOrNull(100L) { nudgeEntered.await() } == null) {
-                assertTrue(n < 100, "the poller never replayed an agent-side change")
-                agent.recordingDao().insert(recording("rec-agent-${n++}").copy(channelId = "ch-agent-$n"))
-            }
-
-            val returned = AtomicBoolean(false)
-            val closeResult = AtomicReference<Boolean?>(null)
-            val closer = thread(name = "close-and-await") {
-                closeResult.set(invalidator.closeAndAwait(10_000L))
-                returned.set(true)
-            }
-            closer.join(500L)
-            assertFalse(returned.get(), "closeAndAwait must not return while a nudge is still writing to the database")
-            assertFalse(job.isCompleted)
-
-            releaseNudge.complete(Unit)
-            closer.join(10_000L)
-            assertTrue(returned.get())
-            assertEquals(true, closeResult.get(), "the poller stopped within the timeout")
-            assertTrue(nudgeFinished.get(), "the nudge in flight completed before closeAndAwait returned")
-            assertTrue(job.isCompleted, "nothing runs against the database once it is closed next")
-        } finally {
-            releaseNudge.complete(Unit)
-            invalidator.close()
-            scope.cancel()
-            gui.close()
-            agent.close()
-            dir.deleteRecursively()
-        }
-    }
-
-    @Test
     fun finalCommitDuringNudgeStillChangesTheNextPoll() = runBlocking {
         val dir = Files.createTempDirectory("dialbird-xproc-race-").toFile()
         val file = dir.resolve("dialbird.db")
@@ -313,7 +229,7 @@ class CrossProcessRecordingInvalidatorTest {
             assertTrue(job.isCompleted, "start() after close() must not launch a live polling loop")
             assertFalse(invalidator.pollOnce(), "pollOnce() after close() must return false")
         } finally {
-            scope.cancel()
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancelAndJoin()
             gui.close()
             dir.deleteRecursively()
         }

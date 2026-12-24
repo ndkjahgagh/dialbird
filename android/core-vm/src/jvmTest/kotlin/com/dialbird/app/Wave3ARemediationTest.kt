@@ -99,8 +99,7 @@ class Wave3ARemediationTest {
             assertEquals(afterConsume.guideSearchRequestSeq, afterConsume.guideSearchConsumedSeq)
         } finally {
             store.onCleared()
-            scope.cancel()
-            runCatching { db.close() }
+            closeDatabaseAfterWork(scope, db)
             tmpDir.deleteRecursively()
         }
     }

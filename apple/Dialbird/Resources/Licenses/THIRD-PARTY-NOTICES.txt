@@ -55,7 +55,7 @@ SOFTWARE.
 Apache License 2.0
 ------------------
 Kotlin standard library, kotlinx.coroutines, kotlinx.serialization,
-kotlinx.datetime, kotlinx.atomicfu, and Ktor — JetBrains and contributors.
+kotlinx.datetime, kotlinx.atomicfu, Okio, and Ktor — JetBrains, Square, and contributors.
 Touchlab SKIE — Touchlab.
 AndroidX SQLite Bundled and Room Multiplatform — The Android Open Source Project.
 MoltenVK 1.4.2 — The Brenwill Workshop Ltd. and contributors.

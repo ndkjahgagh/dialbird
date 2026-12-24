@@ -369,10 +369,6 @@ object DialbirdIpUtils {
         return false
     }
 
-    /** Returns `true` for RFC 2365 IPv4 Administratively Scoped Multicast (`239.0.0.0/8`). */
-    fun isAdministrativelyScopedMulticast(address: ByteArray): Boolean =
-        address.size == 4 && (address[0].toInt() and 0xFF) == 239
-
     /**
      * Reach of a multicast group, deciding which `allowPrivateLan` policy a `udp`/`rtp` join follows. Shared by the
      * Android and Desktop libmpv network-target checks so a playlist entry gets the same verdict on both.

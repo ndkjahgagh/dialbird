@@ -117,7 +117,7 @@ class V340SharedUiModulesTest {
         val tvSections = DialbirdNavPolicy.tvSectionsFor(tvState)
         assertEquals(listOf(NavSection.HOME, NavSection.VOD_LIBRARY, NavSection.SETTINGS), tvSections)
         assertEquals(NavSection.VOD_LIBRARY, DialbirdNavPolicy.rootSectionFor(tvState, tvSections))
-        assertEquals(Res.string.plex_label, DialbirdNavPolicy.tvRailLabelRes(NavSection.VOD_LIBRARY, plexOnly))
+        assertEquals(Res.string.plex_label, DialbirdNavPolicy.navLabelRes(NavSection.VOD_LIBRARY, plexOnly))
 
         val handheldState = tvState.copy(isTvDevice = false)
         val handheldSections = DialbirdNavPolicy.handheldSectionsFor(handheldState)

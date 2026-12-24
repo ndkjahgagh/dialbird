@@ -126,8 +126,7 @@ class WaveP31B2CoreVmTest {
             val failedStalker = db.vodDownloadDao().getById("dl_stalker_cold")!!
             assertTrue(failedStalker.errorDetail.contains("Open the title in On Demand"))
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
             tempDir.deleteRecursively()
         }
     }

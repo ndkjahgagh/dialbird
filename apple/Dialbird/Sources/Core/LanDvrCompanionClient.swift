@@ -655,11 +655,6 @@ final class LanDvrCompanionClient: NSObject, @unchecked Sendable {
         _ = try await authorizedRequest(server: server, path: "/api/dvr/recordings/\(encId)/cancel", method: "POST")
     }
 
-    func deleteRecording(id: String) async throws {
-        guard let server = currentServer, let encId = Self.encodedPathId(id) else { return }
-        _ = try await authorizedRequest(server: server, path: "/api/dvr/recordings/\(encId)", method: "DELETE")
-    }
-
     /// Probes whether a specific Companion recording part index exists (`200`/`206` -> `true`, `404` -> `false`,
     /// unreachable/network failure -> `nil`) using a short bounded `HEAD` request.
     func probeRecordingPartExists(id: String, partIndex: Int) async -> Bool? {

@@ -67,7 +67,7 @@ PLAYBACK
 • Optional live timeshift (up to 2 minutes), Continue Watching, and 0.75x–2.0x speed for replays and recordings.
 • Multi-View (2-Split, 2x2, 1+3) with per-tile audio when your sources and device allow it.
 • Phones & tablets: Picture-in-Picture, optional background audio with system media controls, foldable tabletop mode, and Google Cast. Android TV: voice search, custom remote buttons, and Home screen "Watch Next" cards.
-• Five themes, including true-black OLED.
+• Four themes (Light, Dark OLED, System, Scheduled).
 
 7 LANGUAGES
 • English, Español, Français, Português (Brasil), 简体中文, हिन्दी and العربية (full right-to-left layout), switchable in-app or in Android's per-app language settings.
@@ -113,7 +113,7 @@ Accurately aligned with `PrivacyPolicyDialog` (`SettingsScreen.kt`), `FeedbackDi
 - **Parental Controls:** Salted PIN verifier and restricted channel/group/replay rules remain strictly on-device (`dialbird_parental`) and are excluded from backups.
 - **Library, Preferences & DVR Recordings:** Channels, EPG data, favorites, reminders, Continue Watching progress, Auto-DVR rules, Multi-View presets, and recorded media files stay exclusively on the user's device, user-selected SAF folder, or user-configured local LAN NAS.
 - **Ephemeral LAN QR Setup & TV Quick Clone:** Local HTTPS pairing/cloning server (`LanOnboardingServer`) runs only while the user opens pairing or clone setup and stops immediately on close; protected by a screen-verified TLS certificate fingerprint (`>= 32` hex chars, never broadcast over UDP) and an ephemeral 6-digit PIN.
-- **Config Backups & External Players:** Optional JSON exports default to sanitized (credentials omitted and credentialed EPG URLs redacted); full credential backups require a user passphrase (`PBKDF2-HMAC-SHA256` 600,000 iterations + `AES-256-GCM` v6 envelope) and cannot be exported or copied in plaintext. Launching an external video player displays a credential-disclosure warning first.
+- **Config Backups & External Players:** Optional JSON exports default to sanitized (credentials omitted and credentialed EPG URLs redacted); full credential backups require a user passphrase (`PBKDF2-HMAC-SHA256` 600,000 iterations + `AES-256-GCM` v10 envelope) and cannot be exported or copied in plaintext. Launching an external video player displays a credential-disclosure warning first.
 
 ---
 
@@ -153,7 +153,7 @@ Complete **App Content → Content ratings (IARC)** in Play Console under **Util
   - Play Console video/description for the `mediaPlayback` declaration: show enabling background live audio on a phone, starting a live channel, pressing Home, the media notification/lockscreen controls continuing audio, and Stop dismissing the notification and ending playback.
 
 ### Binary, Native Alignment, Debug Symbols & Localization Gates
-- [x] **API Level:** `minSdk = 29` (Android 10), `compileSdk = 36`, `targetSdk = 36` (Android 16).
+- [x] **API Level:** `minSdk = 29` (Android 10), `compileSdk = 37.2`, `targetSdk = 36` (Android 16).
 - [x] **16 KiB Native Page Alignment & Release ABIs**. The release uses uncompressed `STORED` native libraries, `useLegacyPackaging = false`, and `zipalign -c -P 16 4`. Both `arm64-v8a` and `armeabi-v7a` require ELF `PT_LOAD` alignment of at least `0x4000` and congruent offsets and addresses. The AAB includes matching symbol tables for all five project-built ARMv7 libraries. The LGPL/permissive dependency checks cover libmpv, FFmpeg, Dolby Vision, subtitles and AndroidX graphics. Release AAB/APK targets ARM Android TV, Google TV, phones, and ARM tablets. Debug builds retain `x86_64` for local emulators. SMBJ uses Java.
 - [x] **Native Debug Symbols & ProGuard Mapping:** `ndk { debugSymbolLevel = "SYMBOL_TABLE" }` is configured in release builds and R8's `proguard.map` is bundled inside `BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map`.
 - [x] **7-Locale Packaging:** `androidResources.localeFilters` (`en`, `es`, `fr`, `pt-BR`, `zh-CN`, `hi`, `ar`) + `bundle.language.enableSplit = false` + `res/xml/locales_config.xml` ship our 7 verified locales with zero leaked library locales and instant offline language switching.

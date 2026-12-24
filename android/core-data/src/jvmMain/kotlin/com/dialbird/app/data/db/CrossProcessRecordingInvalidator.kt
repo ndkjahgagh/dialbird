@@ -14,11 +14,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * D-05: Room's InvalidationTracker on JVM only sees writes made through the same [DialbirdDatabase] instance
@@ -196,27 +194,8 @@ class CrossProcessRecordingInvalidator internal constructor(
         // inside its finally block and close the connection deterministically.
     }
 
-    /**
-     * [close]s and waits (up to [timeoutMs]) for a poll or nudge in flight to finish and the dedicated connection to
-     * close. Call it before closing [db], so no nudge transaction runs against a closed database at shutdown.
-     * Returns true when the poller fully stopped in time.
-     */
-    fun closeAndAwait(timeoutMs: Long = DEFAULT_CLOSE_TIMEOUT_MS): Boolean {
-        val running = job
-        close()
-        return runBlocking {
-            withTimeoutOrNull(timeoutMs) {
-                running?.join()
-                // Wait out a pollOnce() called outside the loop, then make sure the connection is closed.
-                mutex.withLock { closeConnectionLocked() }
-                true
-            } ?: false
-        }
-    }
-
     companion object {
         const val DEFAULT_POLL_INTERVAL_MS = 1_500L
-        const val DEFAULT_CLOSE_TIMEOUT_MS = 3_000L
         private val NULL_MARKER = byteArrayOf(0)
         private val FIELD_SEPARATOR = byteArrayOf(0x1F)
         private val ROW_SEPARATOR = byteArrayOf(0x1E)

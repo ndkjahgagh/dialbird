@@ -1954,7 +1954,6 @@
     <string name="player_try_software_decoding">جرب فك التشفير البرمجي</string>
     <string name="player_copy_playback_details">نسخ تفاصيل التشغيل</string>
     <string name="player_details_copied">تم نسخ تفاصيل التشغيل (مع إخفاء الروابط وبيانات الدخول)</string>
-    <string name="nav_movies_shows">الأفلام والمسلسلات</string>
     <string name="nav_sports">الرياضة</string>
     <string name="home_on_now">يُعرض الآن</string>
     <string name="home_on_now_favorites">يُعرض الآن · المفضلة</string>

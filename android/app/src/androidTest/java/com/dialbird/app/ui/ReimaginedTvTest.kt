@@ -33,6 +33,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
+import kotlinx.coroutines.cancelAndJoin
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
@@ -89,7 +90,9 @@ class ReimaginedTvTest {
             try {
                 instrument.runOnMainSync { if (::store.isInitialized) store.onCleared() }
             } finally {
-                scope.cancel()
+                kotlinx.coroutines.runBlocking<Unit> {
+                    scope.coroutineContext[kotlinx.coroutines.Job]?.cancelAndJoin()
+                }
                 if (::db.isInitialized) db.close()
             }
         }

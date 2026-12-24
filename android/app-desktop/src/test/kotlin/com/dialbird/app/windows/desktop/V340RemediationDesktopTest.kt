@@ -214,7 +214,7 @@ class V340RemediationDesktopTest {
     }
 
     @Test
-    fun mpvHeaderFramingEncodesUtf8LengthWithCommasAndClearsRuntimeHeadersOnLoadfile() = runBlocking {
+    fun mpvHeaderFramingEscapesCommasSanitizesNonAsciiAndFormatsEmptyHeaderList() = runBlocking {
         val embyAuthValue =
             """MediaBrowser Client="Dialbird", Device="Desktop, Living Room", DeviceId="dev-1", Version="3.4.0", Token="tok,v2""""
         val cookieValue = "session=abc, theme=dark"

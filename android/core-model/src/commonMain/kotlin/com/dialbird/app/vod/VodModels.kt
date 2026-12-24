@@ -9,6 +9,7 @@ data class VodCategory(
     val id: String,
     val name: String,
     val kind: VodKind,
+    val isAdult: Boolean = false,
 )
 
 data class VodCatalogItem(

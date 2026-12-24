@@ -167,8 +167,7 @@ class WaveP21BStoreTest {
             assertEquals(1, combined.liveNowHits.size)
             assertEquals("c1", combined.liveNowHits.first().channel.channelId)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
             tmpDir.deleteRecursively()
         }
     }
@@ -207,8 +206,7 @@ class WaveP21BStoreTest {
             store.setHostWindowHidden(hidden = false, playbackVisibleElsewhere = false)
             assertTrue(store.uiState.value.isHostWindowVisible)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
             tmpDir.deleteRecursively()
         }
     }

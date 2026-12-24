@@ -16,6 +16,7 @@ import com.dialbird.app.windows.desktop.player.DesktopAudioEndpointMonitor
 import com.dialbird.app.windows.desktop.player.DesktopPictureSettings
 import com.dialbird.app.windows.desktop.player.DesktopVideoEnhancementConfig
 import com.dialbird.app.windows.desktop.player.DisplayHdrCapability
+import com.dialbird.app.windows.desktop.player.GlFboPboPipeline
 import com.dialbird.app.windows.desktop.player.HdrSignalType
 import com.dialbird.app.windows.desktop.player.HdrToggleDecision
 import com.dialbird.app.windows.desktop.player.LibMpvNative
@@ -315,15 +316,27 @@ class Wave6ADesktopEngineAndWasapiTest {
     }
 
     @Test
-    fun win32PboSelectReadPboEliminatesPausedSeekStaleFrameLagAndNativeWidPolicy() {
-        val pboA = 101
-        val pboB = 202
-        // Frame 0 (unprimed) reads currentPbo directly
-        assertEquals(pboA, Win32GlContext.selectReadPbo(currentPbo = pboA, prevPbo = pboB, hasPrimedReadback = false, immediate = false))
-        // Normal primed playback reads prevPbo (async double buffer)
-        assertEquals(pboB, Win32GlContext.selectReadPbo(currentPbo = pboA, prevPbo = pboB, hasPrimedReadback = true, immediate = false))
+    fun win32PboDecideReadbackActionEliminatesPausedSeekStaleFrameLagAndNativeWidPolicy() {
+        // Frame 0 (no initial frame emitted) reads currentPbo immediately
+        assertEquals(
+            GlFboPboPipeline.Companion.ReadbackAction.READ_CURRENT_IMMEDIATE,
+            GlFboPboPipeline.decideReadbackAction(hasEmittedInitialFrame = false, hasPrimedReadback = false, immediate = false),
+        )
+        // First post-initial unprimed frame primes async readback without reading stale PBO
+        assertEquals(
+            GlFboPboPipeline.Companion.ReadbackAction.PRIME_ONLY_SKIP_READ,
+            GlFboPboPipeline.decideReadbackAction(hasEmittedInitialFrame = true, hasPrimedReadback = false, immediate = false),
+        )
+        // Normal primed playback reads prevPbo asynchronously
+        assertEquals(
+            GlFboPboPipeline.Companion.ReadbackAction.READ_PREV_ASYNC,
+            GlFboPboPipeline.decideReadbackAction(hasEmittedInitialFrame = true, hasPrimedReadback = true, immediate = false),
+        )
         // Paused seek / step / immediate flush MUST read currentPbo immediately with zero 1-frame stale lag
-        assertEquals(pboA, Win32GlContext.selectReadPbo(currentPbo = pboA, prevPbo = pboB, hasPrimedReadback = true, immediate = true))
+        assertEquals(
+            GlFboPboPipeline.Companion.ReadbackAction.READ_CURRENT_IMMEDIATE,
+            GlFboPboPipeline.decideReadbackAction(hasEmittedInitialFrame = true, hasPrimedReadback = true, immediate = true),
+        )
 
         // Native wid is strictly Windows single-player opt-in; Multi-View and non-Windows always use FBO
         assertTrue(shouldUseNativeWidSurface(isWindows = true, isMultiView = false, preferNativeWid = true, enginePreferWid = false))

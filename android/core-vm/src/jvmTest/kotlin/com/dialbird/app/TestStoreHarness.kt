@@ -351,13 +351,28 @@ internal fun runIsolatedStoreTest(
             block(createdStore, openedDb, engine, prefs, secrets, platform)
         }
     } finally {
-        runCatching {
-            withContext(NonCancellable) {
-                withContext(mainDisp) { store?.onCleared() }
-                scope?.coroutineContext?.get(Job)?.cancelAndJoin()
+        val currentDb = db
+        val currentScope = scope
+        if (currentDb != null && currentScope != null) {
+            runCatching {
+                closeDatabaseAfterWork(
+                    scope = currentScope,
+                    db = currentDb,
+                    store = store,
+                    onBeforeJoin = {
+                        withContext(mainDisp) { store?.onCleared() }
+                    },
+                )
             }
+        } else {
+            runCatching {
+                withContext(NonCancellable) {
+                    withContext(mainDisp) { store?.onCleared() }
+                    scope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                }
+            }
+            runCatching { db?.close() }
         }
-        runCatching { db?.close() }
         runCatching { tempDir?.deleteRecursively() }
         Dispatchers.resetMain()
         mainExecutor.shutdownNow()

@@ -1,8 +1,7 @@
 # Dialbird Apple CI & TestFlight Setup
 
-Dialbird's unified Apple Multiplatform app (**iPhone, iPad, and Apple TV + Top Shelf extension**, `v3.8.0 / 380`) supports both:
-- **GitLab Static and Native CI (`.gitlab-ci.yml`):** GitLab runs the static catalog and licensing checks on Linux. Provision a macOS runner tagged `macos-self-hosted` with Xcode, both simulator runtimes, Python 3, and XcodeGen. The native job runs for Apple/KMP changes in merge requests and on the default branch, and for every `v*` tag. The GitLab release job requires the native iOS and tvOS tests to pass. `ENABLE_SELF_HOSTED_MACOS=true` enables optional manual checks on other branches.
-- **GitHub Mirror Free macOS Runners (`.github/workflows/apple-ci.yml`):** Automated `macos-15` simulator verification on pushes to `main`, `v*` tags, and PRs touching `apple/**` or `android/core-*` (plus manual `workflow_dispatch`), which compiles `DialbirdCore.xcframework`, runs `Dialbird-iOS` + `Dialbird-tvOS` simulator tests, and uploads to TestFlight when explicitly dispatched with `release_testflight = true`.
+Dialbird's unified Apple Multiplatform app (**iPhone, iPad, and Apple TV + Top Shelf extension**, `v3.8.0 / 380`) uses:
+- **GitHub Actions Free macOS Runners (`.github/workflows/apple-ci.yml`):** Automated `macos-15` simulator verification on pushes to `main`, `v*` tags, and PRs touching `apple/**` or `android/core-*` (plus manual `workflow_dispatch`), which compiles `DialbirdCore.xcframework`, runs `Dialbird-iOS` + `Dialbird-tvOS` simulator tests, and uploads to TestFlight when explicitly dispatched with `release_testflight = true`.
 
 ## 1. Automated Verification Without Any Secrets
 [`.github/workflows/apple-ci.yml`](../.github/workflows/apple-ci.yml) runs `apple-core-and-xcode-test` automatically on `main`, `v*` tags, Apple/KMP PRs, and manual `workflow_dispatch` (with `release_testflight = false`) on `macos-15`:

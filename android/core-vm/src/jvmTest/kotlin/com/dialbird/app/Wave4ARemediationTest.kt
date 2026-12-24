@@ -158,8 +158,7 @@ class Wave4ARemediationTest {
             assertEquals("Closing PiP while backgrounded must stop slot 0", 1, engine.slot0.stopCalls.get())
         } finally {
             store.onCleared()
-            scope.cancel()
-            runCatching { db.close() }
+            closeDatabaseAfterWork(scope, db)
             tmpDir.deleteRecursively()
         }
     }
@@ -243,8 +242,7 @@ class Wave4ARemediationTest {
             PlexRoutes(store, db, lanCalls, wanCalls).block()
         } finally {
             store.onCleared()
-            scope.cancel()
-            runCatching { db.close() }
+            closeDatabaseAfterWork(scope, db)
             tmpDir.deleteRecursively()
         }
     }

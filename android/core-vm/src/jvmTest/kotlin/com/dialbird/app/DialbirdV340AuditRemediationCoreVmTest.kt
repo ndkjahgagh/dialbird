@@ -2294,15 +2294,21 @@ class DialbirdV340AuditRemediationCoreVmTest {
                     plex = cur.plex.copy(detailItem = plexShow),
                 )
             }
-            val blockedLockedJfDlId = store.enqueueJellyfinDownload(
-                item = rawBlankJfEp,
+            val blockedLockedJfDlId = store.vodDownloadController.enqueueJellyfinDownload(
+                item = rawBlankJfEp.copy(
+                    libraryViewName = store.resolveJellyfinViewName(rawBlankJfEp, store.uiStateHolder.value),
+                    officialRating = store.singlePlayback.mediaPipelines.jellyfinParentalRating(rawBlankJfEp, store.uiStateHolder.value),
+                ),
                 streamUrl = "$jfBase/Videos/jf-ep-raw/stream.mp4",
                 allowPrivateLan = true,
             )
             assertEquals("", blockedLockedJfDlId, "Locked Kids profile must block offline download enqueueing (P0-05)")
             store.mutableUiState.update { it.copy(kidsSettingsUnlocked = true) }
-            val jfDlId = store.enqueueJellyfinDownload(
-                item = rawBlankJfEp,
+            val jfDlId = store.vodDownloadController.enqueueJellyfinDownload(
+                item = rawBlankJfEp.copy(
+                    libraryViewName = store.resolveJellyfinViewName(rawBlankJfEp, store.uiStateHolder.value),
+                    officialRating = store.singlePlayback.mediaPipelines.jellyfinParentalRating(rawBlankJfEp, store.uiStateHolder.value),
+                ),
                 streamUrl = "$jfBase/Videos/jf-ep-raw/stream.mp4",
                 allowPrivateLan = true,
             )

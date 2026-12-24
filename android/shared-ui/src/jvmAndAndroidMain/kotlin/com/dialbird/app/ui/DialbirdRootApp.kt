@@ -79,7 +79,7 @@ fun DialbirdRootApp(
         state.multiViewBudget.isMultiViewSupported,
         state.showOnDemandTab,
     ) {
-        DialbirdNavPolicy.handheldSectionsFor(state, reimagined = true)
+        DialbirdNavPolicy.handheldSectionsFor(state)
     }
 
     val tvSections = remember(
@@ -339,14 +339,13 @@ fun DialbirdRootApp(
                     }
                 }
 
-                val showTvRail = state.isTvDevice && !immersive && !wideHeader
                 Box(
                     Modifier
                         .fillMaxSize()
                         .let { if (state.isTvDevice) it else it.imePadding() }
                         .padding(horizontal = safeX, vertical = safeY),
                 ) {
-                    Row(Modifier.fillMaxSize().padding(start = if (showTvRail) TvRailGutter else 0.dp)) {
+                    Row(Modifier.fillMaxSize()) {
                         if (showRail) {
                             DialbirdNavigationRail(
                                 sections = handheldSections,
@@ -409,7 +408,7 @@ fun DialbirdRootApp(
                                         )
                                         .onFocusChanged { homeContentHasFocus = effectiveSection == NavSection.HOME && it.hasFocus },
                                 ) {
-                                    val navigation = if (showTvRail || wideHeader) activeTabRequester else null
+                                    val navigation = if (wideHeader) activeTabRequester else null
                                     CompositionLocalProvider(
                                         LocalTopNavigation provides if (wideHeader) navigation else null,
                                         LocalLibrarySearch provides if (wideHeader) librarySearch else null,
@@ -424,7 +423,6 @@ fun DialbirdRootApp(
                                                 homeEntryRequester = homeEntryRequester,
                                                 onHomeEntryAttachedChanged = { homeEntryAttached.value = it },
                                                 onDemandEntryRequester = onDemandEntryRequester,
-                                                onDemandNavigationRequester = if (showTvRail) activeTabRequester else null,
                                             )
                                         }
                                     }
@@ -450,26 +448,6 @@ fun DialbirdRootApp(
                                 )
                             }
                         }
-                    }
-                    if (showTvRail) {
-                        TvNavigationRail(
-                            sections = tvSections,
-                            selected = tvSelected,
-                            requesters = sectionRequesters,
-                            contentEntry = activeContentEntry,
-                            contentEntryAttached = { effectiveSection != NavSection.HOME || homeEntryAttached.value },
-                            requestInitialFocus = !state.pendingContentFocusRestore && !state.pendingDirectoryFocusRestore,
-                            activeTimeZone = activeTimeZone,
-                            enabledModules = state.enabledModules,
-                            profileCount = state.profiles.size,
-                            activeProfile = state.activeProfile,
-                            use24HourTime = state.use24HourTime,
-                            isSyncing = state.isSyncing,
-                            hasSyncError = hasSyncError,
-                            hasEnabledSources = hasEnabledSources,
-                            onSelect = viewModel::selectSection,
-                            onOpenProfilePicker = viewModel::openProfilePicker,
-                        )
                     }
                 }
             }
@@ -596,7 +574,6 @@ private fun SectionContentHost(
     homeEntryRequester: FocusRequester,
     onHomeEntryAttachedChanged: (Boolean) -> Unit = {},
     onDemandEntryRequester: FocusRequester? = null,
-    onDemandNavigationRequester: FocusRequester? = null,
 ) {
     when (activeSection) {
         NavSection.HOME -> {
@@ -641,7 +618,6 @@ private fun SectionContentHost(
             viewModel = viewModel,
             isPhoneCompact = isPhoneCompact,
             contentEntryFocusRequester = onDemandEntryRequester,
-            navigationFocusRequester = onDemandNavigationRequester,
         )
         NavSection.SETTINGS -> SettingsScreen(
             state = state,

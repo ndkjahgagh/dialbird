@@ -444,12 +444,6 @@ internal object DialbirdMediaSourceFactory {
         }
     }
 
-    fun alternateLiveFormat(current: StreamFormat): StreamFormat = when (current) {
-        StreamFormat.PROGRESSIVE_TS, StreamFormat.AUTO -> StreamFormat.HLS
-        StreamFormat.HLS -> StreamFormat.PROGRESSIVE_TS
-        else -> StreamFormat.HLS
-    }
-
     internal fun retryDelayForHttpStatus(
         statusCode: Int?,
         errorCount: Int,

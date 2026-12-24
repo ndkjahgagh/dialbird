@@ -1870,7 +1870,6 @@
     <string name="player_try_software_decoding">Essayer le décodage logiciel</string>
     <string name="player_copy_playback_details">Copier les détails de lecture</string>
     <string name="player_details_copied">Détails de lecture copiés (URL et identifiants omis)</string>
-    <string name="nav_movies_shows">Films et séries</string>
     <string name="nav_sports">Sports</string>
     <string name="home_on_now">En ce moment</string>
     <string name="home_on_now_favorites">En ce moment · Favoris</string>

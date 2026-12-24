@@ -113,8 +113,7 @@ class GuideAndCatalogReuseTest {
             )
             Fixture(store, db, platform, driver.runs, saved).block()
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 

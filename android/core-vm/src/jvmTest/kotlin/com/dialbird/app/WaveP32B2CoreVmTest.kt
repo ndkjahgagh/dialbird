@@ -166,8 +166,7 @@ class WaveP32B2CoreVmTest {
             assertFalse(store.deepLinks.maybeExecutePendingDeepLink())
             assertNull(store.deepLinks.pendingDeepLink)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -193,8 +192,7 @@ class WaveP32B2CoreVmTest {
             store.mutableUiState.update { it.copy(activeSection = NavSection.ALL_CHANNELS) }
             assertEquals(listOf(channels.first(), channels.last()), store.getActiveChannelNavigationList())
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -228,8 +226,7 @@ class WaveP32B2CoreVmTest {
             store.setMultiViewLayout(MultiViewLayoutPreset.PIP.wireId)
             assertEquals(manual, store.uiState.value.multiView.primaryTileIndex)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -276,8 +273,7 @@ class WaveP32B2CoreVmTest {
             )
             assertEquals("ch-3", mv.tileChannels[mv.primaryTileIndex].channelId)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -351,8 +347,7 @@ class WaveP32B2CoreVmTest {
             assertNotNull(directReq)
             assertFalse("Direct-play cast URL must keep api_key stripped", directReq!!.url.contains("api_key="))
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -364,6 +359,7 @@ class WaveP32B2CoreVmTest {
     fun m58_persistActiveNonLiveProgress_skipsLocalSlot0PersistWhenCastingWithoutSlot0() = runBlocking {
         val db = newInMemoryDb()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        var activeStore: DialbirdStore? = null
         try {
             val engine = StubEngine()
             val jfTarget = ActivePlaybackTarget.JellyfinItemTarget(
@@ -395,7 +391,7 @@ class WaveP32B2CoreVmTest {
                         override val activeCastTarget: ActivePlaybackTarget? get() = if (casting) jfTarget else null
                     }
                 },
-            )
+            ).also { activeStore = it }
             store.jellyfin.getOrCreateJellyfinClient()
             store.activeTarget = jfTarget
             assertFalse(engine.hasSlot(0))
@@ -413,10 +409,8 @@ class WaveP32B2CoreVmTest {
             casting = false
             persistAndDrain()
             assertEquals(1, requests.count { it.endsWith("/Sessions/Playing/Progress") })
-            store.onCleared()
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db, store = activeStore, onBeforeJoin = { activeStore?.onCleared() })
         }
     }
 
@@ -458,8 +452,7 @@ class WaveP32B2CoreVmTest {
             )
             assertEquals(ch.channelId, store.uiState.value.singlePlayer.activeChannelId)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 }

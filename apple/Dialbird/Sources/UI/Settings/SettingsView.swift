@@ -1204,12 +1204,11 @@ struct SettingsView: View {
 
                     // M236: Apple AVFoundation decodes on-device to LPCM (no raw HDMI bitstream passthrough),
                     // so Broadcast Loudness remains active and is never disabled by a legacy synced passthrough pref.
-                    let passthrough = false
                     VStack(alignment: .leading, spacing: 6) {
                         Text(model.loc("player_loudness_title"))
                             .font(DialbirdTheme.font(13, weight: .semibold))
                             .foregroundStyle(theme.textPrimary)
-                        Text(model.loc(passthrough ? "player_loudness_passthrough_hint" : "settings_loudness_subtitle"))
+                        Text(model.loc("settings_loudness_subtitle"))
                             .font(DialbirdTheme.font(11))
                             .foregroundStyle(theme.textMuted)
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -1229,7 +1228,6 @@ struct SettingsView: View {
                                         DialbirdPill(title: model.loc(entry.1), isSelected: st.broadcastLoudnessMode == entry.0)
                                     }
                                     .buttonStyle(.dialbirdPillFocus)
-                                    .disabled(passthrough)
                                 }
                             }
                         }

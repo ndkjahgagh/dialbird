@@ -334,8 +334,7 @@ class WaveP32B1CoreVmTest {
             withTimeout(3_000L) { while (engine.opens.size < 3) delay(10L) }
             assertEquals(3_000_000L, engine.opens.last().startPositionMs)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -411,8 +410,7 @@ class WaveP32B1CoreVmTest {
             assertEquals(1_200_000L, engine.opens.last().startPositionMs)
             assertTrue("Should reopen via starter instead of seeking unloaded libmpv handle to 0", engine.seeks.isEmpty())
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -456,8 +454,7 @@ class WaveP32B1CoreVmTest {
             assertNotNull(saved)
             assertEquals("vod-35", saved!!.itemId)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -502,8 +499,7 @@ class WaveP32B1CoreVmTest {
             store.seekToSinglePlayer(1_500_000L)
             assertEquals(0, store.uiState.value.singlePlayer.upNextCountdownSec)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -552,8 +548,7 @@ class WaveP32B1CoreVmTest {
             store.singlePlayback.handleSlotStreamEnded(0)
             assertFalse("Background live audio should stop once reload budget is exhausted", store.hostLifecycle.backgroundLiveAudioActive)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -608,8 +603,7 @@ class WaveP32B1CoreVmTest {
             assertFalse(store.singlePlayback.waitingForConnectivitySlot0)
             assertEquals("ch-net", engine.opens.last().channelId)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -654,8 +648,7 @@ class WaveP32B1CoreVmTest {
             assertFalse(store.singlePlayback.waitingForConnectivitySlot0)
             assertEquals("ch-proxied", engine.opens.last().channelId)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -746,8 +739,7 @@ class WaveP32B1CoreVmTest {
             assertEquals(2, publishCalls.get())
             assertFalse(store.catalogProjection.pendingWatchNextDeferred)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -844,8 +836,7 @@ class WaveP32B1CoreVmTest {
             assertEquals(35, store.uiState.value.progressByKey.size)
             assertTrue(store.singlePlayback.resolveResumablePositionMs(oldestKey) > 0L)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -911,8 +902,7 @@ class WaveP32B1CoreVmTest {
             withTimeout(3_000L) { while (engine.opens.isEmpty()) delay(10L) }
             assertEquals(1, engine.opens.size)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 }

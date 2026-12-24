@@ -417,6 +417,12 @@ class JellyfinController(
      * The Jellyfin part of MainViewModel.onCleared, flushing any final stopped report on a
      * non-cancelled shutdown scope so cancelling `viewModelScope` never drops remote stops.
      */
+    private val lastShutdownJob = kotlinx.atomicfu.atomic<kotlinx.coroutines.Job?>(null)
+
+    internal suspend fun awaitShutdownStop() {
+        lastShutdownJob.value?.join()
+    }
+
     fun onCleared(isCasting: Boolean, activeTarget: ActivePlaybackTarget?, slot0PositionMs: Long?) {
         val snapshot = playbackDelegate.prepareShutdownStopSnapshot(
             isCasting = isCasting,
@@ -430,7 +436,7 @@ class JellyfinController(
         super.onCleared()
         if (snapshot == null) return
         val shutdownScope = CoroutineScope(SupervisorJob() + ioDispatcher)
-        shutdownScope.launch {
+        lastShutdownJob.value = shutdownScope.launch {
             try {
                 playbackDelegate.executeShutdownStopSnapshot(snapshot)
             } finally {

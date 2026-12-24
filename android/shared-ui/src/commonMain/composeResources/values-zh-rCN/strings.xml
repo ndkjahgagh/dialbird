@@ -1814,7 +1814,6 @@
     <string name="player_try_software_decoding">尝试软件解码</string>
     <string name="player_copy_playback_details">复制播放详情</string>
     <string name="player_details_copied">已复制播放详情（已省略网址和凭据）</string>
-    <string name="nav_movies_shows">电影和剧集</string>
     <string name="nav_sports">体育</string>
     <string name="home_on_now">正在播出</string>
     <string name="home_on_now_favorites">正在播出 · 收藏</string>

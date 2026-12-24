@@ -459,8 +459,7 @@ class WaveP32A2CoreVmTest {
             assertEquals(1, freshMatches.size)
             assertEquals(channel.channelId, freshMatches[0].channel.channelId)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -518,8 +517,7 @@ class WaveP32A2CoreVmTest {
                 store.sports.catalogIndex === firstCatalogIndex,
             )
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -568,8 +566,7 @@ class WaveP32A2CoreVmTest {
                 store.deepLinks.pendingDeepLink,
             )
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -1016,8 +1013,7 @@ class WaveP32A2CoreVmTest {
             )
         } finally {
             StreamCapacity.device.release(viewerOwner)
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
             tempDir.deleteRecursively()
         }
     }

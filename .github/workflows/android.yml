@@ -109,6 +109,35 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      - name: Check and upload JVM crash logs
+        if: failure()
+        working-directory: .
+        run: |
+          python3 -B - <<'PY'
+          import pathlib, re, shutil
+          out = pathlib.Path("android/build/crash-logs")
+          secret_re = re.compile(r"(X-Plex-Token|X-Emby-Token|api_key|Authorization|password|pass=)[=: ]+[^\s,\"']{4,}", re.I)
+          copied = 0
+          for p in pathlib.Path(".").rglob("hs_err_pid*.log"):
+              text = p.read_text(encoding="utf-8", errors="replace")
+              if secret_re.search(text):
+                  print(f"::warning::Skipping crash log {p} (potential credential pattern matched)")
+                  continue
+              out.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(p, out / f"{p.parent.name}-{p.name}")
+              copied += 1
+          print(f"Crash logs cleared for upload: {copied}")
+          PY
+
+      - name: Upload cleared crash logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ubuntu-crash-logs
+          path: android/build/crash-logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
   windows-desktop-test:
     name: Windows Desktop & DVR agent tests
     runs-on: windows-latest
@@ -194,6 +223,35 @@ jobs:
           path: |
             android/*/build/reports/
             android/*/build/test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Check and upload Windows JVM crash logs
+        if: failure()
+        working-directory: .
+        run: |
+          @'
+          import pathlib, re, shutil
+          out = pathlib.Path("android/build/crash-logs")
+          secret_re = re.compile(r"(X-Plex-Token|X-Emby-Token|api_key|Authorization|password|pass=)[=: ]+[^\s,\"']{4,}", re.I)
+          copied = 0
+          for p in pathlib.Path(".").rglob("hs_err_pid*.log"):
+              text = p.read_text(encoding="utf-8", errors="replace")
+              if secret_re.search(text):
+                  print(f"::warning::Skipping crash log {p} (potential credential pattern matched)")
+                  continue
+              out.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(p, out / f"{p.parent.name}-{p.name}")
+              copied += 1
+          print(f"Crash logs cleared for upload: {copied}")
+          '@ | python -B -
+
+      - name: Upload cleared Windows crash logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-crash-logs
+          path: android/build/crash-logs/
           if-no-files-found: ignore
           retention-days: 14
 

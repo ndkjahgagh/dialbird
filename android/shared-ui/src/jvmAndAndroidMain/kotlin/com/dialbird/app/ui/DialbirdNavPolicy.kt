@@ -50,39 +50,15 @@ object DialbirdNavPolicy {
         }
     }
 
-    fun handheldSectionsFor(state: MainUiState, reimagined: Boolean = false): List<NavSection> {
+    fun handheldSectionsFor(state: MainUiState): List<NavSection> {
         val mods = state.enabledModules
-        if (reimagined) {
-            return buildList {
-                addAll(tvSectionsFor(state).filterNot {
-                    it == NavSection.SETTINGS || (it == NavSection.HOME && mods.isPlexOnly)
-                })
-                if (mods.iptvLive) {
-                    add(NavSection.FAVORITES)
-                    add(NavSection.ALL_CHANNELS)
-                }
-                add(NavSection.SETTINGS)
-            }
-        }
         return buildList {
-            if (mods.iptvLive) {
-                add(NavSection.TV_GUIDE)
-            }
-            if (mods.effectiveSports) {
-                add(NavSection.SPORTS)
-            }
+            addAll(tvSectionsFor(state).filterNot {
+                it == NavSection.SETTINGS || (it == NavSection.HOME && mods.isPlexOnly)
+            })
             if (mods.iptvLive) {
                 add(NavSection.FAVORITES)
                 add(NavSection.ALL_CHANNELS)
-            }
-            if (mods.iptvLive && state.multiViewBudget.isMultiViewSupported) {
-                add(NavSection.MULTI_VIEW)
-            }
-            if (mods.effectiveDvr) {
-                add(NavSection.RECORDINGS)
-            }
-            if (canShowVodLibrary(state)) {
-                add(NavSection.VOD_LIBRARY)
             }
             add(NavSection.SETTINGS)
         }
@@ -131,13 +107,6 @@ object DialbirdNavPolicy {
 
     fun headerTabSectionsFor(sections: List<NavSection>): List<NavSection> =
         sections.filter { it != NavSection.SETTINGS }
-
-    fun tvRailLabelRes(section: NavSection, modules: EnabledAppModules): StringResource = when (section) {
-        NavSection.TV_GUIDE -> Res.string.nav_guide_short
-        NavSection.VOD_LIBRARY -> if (usePlexLabelForVod(modules)) Res.string.plex_label else Res.string.nav_movies_shows
-        NavSection.SPORTS -> Res.string.nav_sports
-        else -> section.titleRes()
-    }
 
     fun navLabelRes(
         section: NavSection,

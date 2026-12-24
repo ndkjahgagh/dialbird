@@ -390,7 +390,6 @@ class WindowsDvrExecutor(
                             IptvHttpClient.sharedBaseClient
                         }
 
-                    val fanOut = MpegTsRingFanOut(streamKey = recordingId)
                     val capture = LiveCapture(
                         dir = recDir,
                         request = request,
@@ -414,7 +413,6 @@ class WindowsDvrExecutor(
                             }
                             adMarkers.set(merged)
                         },
-                        onTsChunk = { data, offset, length -> fanOut.write(data, offset, length) },
                         stopThresholdBytes = RecordingDiskSpacePolicy.DEFAULT_STOP_THRESHOLD_BYTES,
                         onDiskSpaceWarning = {
                             val toastStrings = DvrToastStrings.forLanguageTag(
@@ -430,7 +428,6 @@ class WindowsDvrExecutor(
                     ensureShutdownHookRegistered()
                     activeLiveCaptures[recordingId] = capture
                     globalLiveCaptures[recordingId] = capture
-                    globalFanOuts[recordingId] = fanOut
                     try {
                         coroutineScope {
                             val cancelHandle = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
@@ -465,9 +462,6 @@ class WindowsDvrExecutor(
                                 cancelHandle.cancel()
                                 activeLiveCaptures.remove(recordingId, capture)
                                 globalLiveCaptures.remove(recordingId, capture)
-                                if (globalFanOuts.remove(recordingId, fanOut)) {
-                                    fanOut.close()
-                                }
                                 watcher.cancel()
                             }
                         }
@@ -1068,29 +1062,6 @@ class WindowsDvrExecutor(
         }
 
         private val globalLiveCaptures = ConcurrentHashMap<String, LiveCapture>()
-        private val globalFanOuts = ConcurrentHashMap<String, MpegTsRingFanOut>()
-
-        internal data class LiveFanOutSubscription(
-            val fanOut: MpegTsRingFanOut,
-            val lease: MpegTsRingFanOut.LeaseKey,
-            val subscriber: MpegTsRingFanOut.Subscriber,
-        ) : java.io.Closeable {
-            override fun close() {
-                runCatching { subscriber.close() }
-                runCatching { fanOut.releaseLease(lease) }
-            }
-        }
-
-        internal fun subscribeActiveCapture(
-            recordingId: String,
-            owner: String,
-            slotId: String,
-        ): LiveFanOutSubscription? {
-            val fanOut = globalFanOuts[recordingId] ?: return null
-            val lease = fanOut.acquireLease(owner, slotId)
-            val subscriber = fanOut.subscribe(includePrime = true)
-            return LiveFanOutSubscription(fanOut, lease, subscriber)
-        }
         private val globalStopReasons = ConcurrentHashMap<String, CaptureStopReason>()
         private val shutdownHookRegistered = AtomicBoolean(false)
         @Volatile
@@ -1131,9 +1102,6 @@ class WindowsDvrExecutor(
             globalLiveCaptures.remove(recordingId)?.also { capture ->
                 runCatching { capture.stop() }
             }
-            globalFanOuts.remove(recordingId)?.also { fanOut ->
-                runCatching { fanOut.close() }
-            }
         }
 
         fun shutdownAllActiveCaptures() {
@@ -1141,9 +1109,6 @@ class WindowsDvrExecutor(
                 globalStopReasons[id] = CaptureStopReason.DAEMON_SHUTDOWN
                 if (globalLiveCaptures.remove(id, capture)) {
                     runCatching { capture.stop() }
-                }
-                globalFanOuts.remove(id)?.also { fanOut ->
-                    runCatching { fanOut.close() }
                 }
             }
         }

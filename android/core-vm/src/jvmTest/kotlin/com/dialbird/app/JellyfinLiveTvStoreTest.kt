@@ -198,10 +198,18 @@ class JellyfinLiveTvStoreTest {
         }
     }
 
-    /** Opens the last request as an engine does and reports its failure the way [report] does. */
-    private suspend fun StoreTestPlaybackEngine.failToOpen(slot: Int, channel: ChannelEntity, report: (PlaybackEngineListener) -> Unit) {
-        assertTrue(awaitCondition { openCalls.lastOrNull { it.slotId == slot }?.config?.channelId == channel.channelId }, "opened")
-        assertTrue(runCatching { openCalls.last { it.slotId == slot }.request.materializeAsync() }.isFailure)
+    /** Opens the last request added after [afterCalls] as an engine does and reports its failure via [report]. */
+    private suspend fun StoreTestPlaybackEngine.failToOpen(
+        slot: Int,
+        channel: ChannelEntity,
+        afterCalls: Int,
+        report: (PlaybackEngineListener) -> Unit,
+    ) {
+        assertTrue(
+            awaitCondition { openCalls.drop(afterCalls).lastOrNull { it.slotId == slot }?.config?.channelId == channel.channelId },
+            "opened",
+        )
+        assertTrue(runCatching { openCalls.drop(afterCalls).last { it.slotId == slot }.request.materializeAsync() }.isFailure)
         seedSlotState(slots.value.getValue(slot).copy(status = SlotPlaybackStatus.ERROR, errorCode = PlaybackErrorCode.UNAVAILABLE))
         listeners.forEach(report)
     }
@@ -217,8 +225,9 @@ class JellyfinLiveTvStoreTest {
         val expected = store.str(VmStringKey.ERR_JELLYFIN_OPEN_CHANNEL)
         for ((index, report) in failureReports(0, "portal text").withIndex()) {
             tunersBusy = true
+            val beforeOpen = engine.openCalls.size
             store.openChannelInSinglePlayer(one)
-            engine.failToOpen(0, one, report)
+            engine.failToOpen(0, one, beforeOpen, report)
             assertTrue(awaitCondition { store.uiState.value.singlePlayer.errorMessage != null }, "failed $index")
             assertEquals(expected, store.uiState.value.singlePlayer.errorMessage, "report $index")
 
@@ -241,10 +250,11 @@ class JellyfinLiveTvStoreTest {
         assertTrue(awaitCondition(10_000L) { store.uiState.value.multiViewBudget.isMultiViewSupported && !store.uiState.value.isSyncing })
         store.mutableUiState.update { it.copy(activeSection = NavSection.MULTI_VIEW) }
         tunersBusy = true
+        val beforeOpen = engine.openCalls.size
         store.assignMultiViewChannels(listOf(one))
-        assertTrue(awaitCondition { engine.openCalls.any { it.config.channelId == one.channelId } })
-        val slot = engine.openCalls.last().slotId
-        engine.failToOpen(slot, one, failureReports(slot, "portal text").first())
+        assertTrue(awaitCondition { engine.openCalls.drop(beforeOpen).any { it.config.channelId == one.channelId } })
+        val slot = engine.openCalls.drop(beforeOpen).last().slotId
+        engine.failToOpen(slot, one, beforeOpen, failureReports(slot, "portal text").first())
         assertTrue(awaitCondition { store.uiState.value.multiView.tileErrors.isNotEmpty() }, "failed")
         assertEquals(listOf(store.str(VmStringKey.ERR_JELLYFIN_OPEN_CHANNEL)), store.uiState.value.multiView.tileErrors.values.toList())
     }

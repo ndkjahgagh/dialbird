@@ -1017,33 +1017,6 @@ internal class SinglePlaybackMediaPipelines(
         }
     }
 
-    fun enqueueJellyfinDownload(
-        item: JellyfinItem,
-        streamUrl: String,
-        authHeaders: Map<String, String> = emptyMap(),
-        allowPrivateLan: Boolean = false,
-        posterUrl: String = "",
-        containerExt: String = "mp4",
-    ): String {
-        val st = store.uiStateHolder.value
-        if (!st.enabledModules.jellyfin) return ""
-        val resolvedViewName = store.resolveJellyfinViewName(item, st)
-        val resolvedRating = jellyfinParentalRating(item, st)
-        val normalizedItem = if (item.libraryViewName == resolvedViewName && item.officialRating == resolvedRating) {
-            item
-        } else {
-            item.copy(libraryViewName = resolvedViewName, officialRating = resolvedRating)
-        }
-        return store.vodDownloadController.enqueueJellyfinDownload(
-            item = normalizedItem,
-            streamUrl = streamUrl,
-            authHeaders = authHeaders,
-            allowPrivateLan = allowPrivateLan,
-            posterUrl = posterUrl,
-            containerExt = containerExt,
-        )
-    }
-
     // ==================== PLEX PIPELINE ====================
 
     fun cancelPendingPlexDownloadResolveJobs() {

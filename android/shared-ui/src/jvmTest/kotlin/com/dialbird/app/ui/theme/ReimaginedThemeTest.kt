@@ -57,15 +57,15 @@ class ReimaginedThemeTest {
     @Test
     fun phoneOverflowPreservesAllEnabledSectionsAndPlexOnlyLanding() {
         val state = MainUiState(enabledModules = EnabledAppModules(plex = true), modulesConfigured = true)
-        val modern = DialbirdNavPolicy.handheldSectionsFor(state, reimagined = true)
+        val modern = DialbirdNavPolicy.handheldSectionsFor(state)
         assertEquals(NavSection.HOME, modern.first())
-        assertEquals(DialbirdNavPolicy.handheldSectionsFor(state).toSet() + NavSection.HOME, modern.toSet())
+        assertTrue(NavSection.SETTINGS in modern)
         val phone = DialbirdNavPolicy.phoneBottomLayoutFor(modern, true, true, true)
         assertEquals(modern, phone.bottomTabs + phone.moreSections)
         val plex = state.copy(enabledModules = EnabledAppModules(iptvLive = false, plex = true))
         assertEquals(
             listOf(NavSection.VOD_LIBRARY, NavSection.SETTINGS),
-            DialbirdNavPolicy.handheldSectionsFor(plex, reimagined = true),
+            DialbirdNavPolicy.handheldSectionsFor(plex),
         )
     }
 

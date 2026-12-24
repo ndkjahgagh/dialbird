@@ -1842,7 +1842,6 @@
     <string name="player_try_software_decoding">सॉफ़्टवेयर डिकोडिंग आज़माएं</string>
     <string name="player_copy_playback_details">प्लेबैक विवरण कॉपी करें</string>
     <string name="player_details_copied">प्लेबैक विवरण कॉपी किया गया (URL और क्रेडेंशियल छोड़े गए)</string>
-    <string name="nav_movies_shows">फ़िल्में और शो</string>
     <string name="nav_sports">खेल</string>
     <string name="home_on_now">अभी लाइव</string>
     <string name="home_on_now_favorites">अभी लाइव · पसंदीदा</string>

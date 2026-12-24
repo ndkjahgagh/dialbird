@@ -1870,7 +1870,6 @@
     <string name="player_try_software_decoding">Probar decodificación por software</string>
     <string name="player_copy_playback_details">Copiar detalles de reproducción</string>
     <string name="player_details_copied">Detalles copiados (sin URLs ni credenciales)</string>
-    <string name="nav_movies_shows">Películas y series</string>
     <string name="nav_sports">Deportes</string>
     <string name="home_on_now">En emisión</string>
     <string name="home_on_now_favorites">En emisión · Favoritos</string>

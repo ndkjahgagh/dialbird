@@ -1856,7 +1856,6 @@
     <string name="player_try_software_decoding">Try software decoding</string>
     <string name="player_copy_playback_details">Copy playback details</string>
     <string name="player_details_copied">Playback details copied (URLs &amp; credentials omitted)</string>
-    <string name="nav_movies_shows">Movies &amp; Shows</string>
     <string name="nav_sports">Sports</string>
     <string name="home_on_now">On Now</string>
     <string name="home_on_now_favorites">On Now · Favorites</string>

@@ -326,16 +326,4 @@ internal object Win32GlContext {
             surface
         }.getOrNull()
     }
-
-    internal fun selectReadPbo(
-        currentPbo: Int,
-        prevPbo: Int,
-        hasPrimedReadback: Boolean,
-        immediate: Boolean,
-    ): Int = GlFboPboPipeline.selectReadPbo(
-        currentPbo = currentPbo,
-        prevPbo = prevPbo,
-        hasPrimedReadback = hasPrimedReadback,
-        immediate = immediate,
-    )
 }

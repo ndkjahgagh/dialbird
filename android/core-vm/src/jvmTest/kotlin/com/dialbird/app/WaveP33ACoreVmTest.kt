@@ -132,8 +132,7 @@ class WaveP33ACoreVmTest {
                 assertFalse(body.contains(secret))
             }
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -172,8 +171,7 @@ class WaveP33ACoreVmTest {
             assertEquals(Int.MAX_VALUE / 2, snapshot.groups[1].sortOrder)
             assertEquals(Int.MAX_VALUE / 2, snapshot.groups[2].sortOrder)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -217,8 +215,7 @@ class WaveP33ACoreVmTest {
             assertTrue("Reminder must remain pending (not acknowledged)", store.uiState.value.reminders.any { it.reminderId == rem.reminderId })
             assertFalse("Reminder must not be marked fired in DB", db.reminderDao().getById(rem.reminderId)?.fired == true)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -265,8 +262,7 @@ class WaveP33ACoreVmTest {
             )
             assertEquals(resultMsg, store.toastState.value?.message)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 }

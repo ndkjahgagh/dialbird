@@ -83,7 +83,7 @@ It writes these files to `dist/`:
 
 ### Inspecting the signed media payloads
 
-Both [`android/build-local.ps1`](../android/build-local.ps1) and [`windows/scripts/build-msix.ps1`](../windows/scripts/build-msix.ps1) verify staged archives, nested JARs, Compose `.cvr`, licenses, and seed exclusion before publishing. The Android build requires Python 3 and runs both verifiers. The MSIX build runs the PowerShell verifier and also runs the Python verifier when available. You can run the Python verifier independently from the repository root after either package build:
+Both [`android/build-local.ps1`](../android/build-local.ps1) and [`windows/scripts/build-msix.ps1`](../windows/scripts/build-msix.ps1) verify staged archives, nested JARs, Compose `.cvr`, licenses, and seed exclusion before publishing. Both scripts require Python 3 and run the static and media verifiers. You can run the Python verifier independently from the repository root after either package build:
 
 ```text
 python android/scripts/verify-release-media.py dist/dialbird-release.apk dist/dialbird-release-arm64-v8a.apk dist/dialbird-release-armeabi-v7a.apk dist/dialbird-release.aab windows/dist/DialbirdDesktop.msix
@@ -95,7 +95,7 @@ A new codec string, or a known string in an unexpected library, fails the check.
 
 Every public Windows release publishes a companion LGPL corresponding-source archive (`DialbirdDesktop-<version>-windows-x86_64-lgpl-sources.zip`) alongside `DialbirdDesktop-<version>-windows-x86_64-portable.zip` / `DialbirdDesktop.msix` on `https://github.com/ndkjahgagh/dialbird/releases`.
 
-- [`WINDOWS-NATIVE-INVENTORY.json`](../android/app-desktop/src/main/resources/licenses/WINDOWS-NATIVE-INVENTORY.json) pins the exact `libmpv-2.dll` size and SHA-256 digest, the `zhongfly/mpv-winbuild` LGPL build tag (`-Dgpl=false`), the embedded LGPL component versions/revisions (`libmpv`, `ffmpeg`, `libplacebo`, `libbluray`, `libudfread`, `fribidi`, `lame`, `libssh`, `libsoxr`, `libiconv`), and all 15 required companion `MANIFEST.json` source archives.
+- [`WINDOWS-NATIVE-INVENTORY.json`](../android/app-desktop/src/main/resources/licenses/WINDOWS-NATIVE-INVENTORY.json) pins the exact `libmpv-2.dll` size and SHA-256 digest, the `zhongfly/mpv-winbuild` LGPL build tag (`-Dgpl=false`), and the 11 embedded LGPL component versions/revisions (`libmpv`, `ffmpeg`, `libplacebo`, `libbluray`, `libudfread`, `fribidi`, `lame`, `libssh`, `libsoxr`, `openal-soft`, `libiconv`), and all 16 required companion `MANIFEST.json` source archives.
 - When building a public Windows MSIX or Portable ZIP release, pass `-RequireReleaseSourceMaterials` together with `-ReleaseSourceMaterialsZip`, `-ReleaseSourceMaterialsSha256`, and `-ReleaseSourceUrl` to [`windows/scripts/build-msix.ps1`](../windows/scripts/build-msix.ps1). Before `makeappx.exe` packs the layout, `build-msix.ps1` runs [`windows/scripts/verify_windows_lgpl_release.py`](../windows/scripts/verify_windows_lgpl_release.py) (`--verify-local` and `--verify-materials`) to verify `libmpv-2.dll`, `THIRD-PARTY-NOTICES.txt`, and every source tarball in `MANIFEST.json`, writes `licenses/WINDOWS-NATIVE-SOURCE-OFFER.txt` into the layout, and re-verifies the signed MSIX (`--msix` + `--require-msix-offer`) before atomic promotion:
 
 ```powershell

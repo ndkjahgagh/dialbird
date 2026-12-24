@@ -211,8 +211,7 @@ class WaveP32A1CoreVmTest {
             assertTrue(store.uiState.value.enabledModules.plex)
         } finally {
             store.onCleared()
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -324,8 +323,7 @@ class WaveP32A1CoreVmTest {
             assertEquals(Int.MAX_VALUE / 2, shownPref.sortOrder)
         } finally {
             store.onCleared()
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -437,8 +435,7 @@ class WaveP32A1CoreVmTest {
             assertNull(store.uiState.value.pendingOpenRecordingId)
         } finally {
             store.onCleared()
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -458,8 +455,7 @@ class WaveP32A1CoreVmTest {
             assertFalse(store.savedRecordingPlaying.value)
         } finally {
             store.onCleared()
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -541,8 +537,7 @@ class WaveP32A1CoreVmTest {
             assertTrue(store.hostLifecycle.autoResumedOnce)
         } finally {
             store.onCleared()
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 
@@ -580,8 +575,7 @@ class WaveP32A1CoreVmTest {
             assertTrue(store.catalogProjection.catalogProjectionGen.get() > genAfterFirst)
         } finally {
             store.onCleared()
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
         }
     }
 

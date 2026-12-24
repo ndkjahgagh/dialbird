@@ -15,9 +15,6 @@ import java.io.RandomAccessFile
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
-private const val MAX_LIVE_FANOUT_SUBSCRIBERS = 4
-private const val LIVE_FANOUT_POLL_TIMEOUT_MS = 15_000L
-
 /**
  * Local disk, HLS playlist rewriting, and SMB NAS streaming routes for [LanDvrCompanionServer]
  * (`VP3-OPS-02`, dead remote-proxy helpers removed per `VP3-OPS-04`).
@@ -33,7 +30,6 @@ internal class CompanionStreamHandler(
 ) {
     /** recording id + NAS path -> (probe time, leading NAS part); avoids an SMB size probe per range/segment request. */
     private val nasLeadCache = ConcurrentHashMap<String, Pair<Long, String?>>()
-    private val activeLiveFanOutSubscribers = java.util.concurrent.atomic.AtomicInteger(0)
 
     /** D-24: the NAS part that plays before [localFiles] (see [WindowsRecordingStorage.leadingNasPartRelativePath]). */
     private fun leadingNasPart(rec: Recording, localFiles: List<File>): String? {
@@ -57,11 +53,6 @@ internal class CompanionStreamHandler(
         headers: Map<String, String>,
         output: OutputStream,
     ) {
-        if (path.endsWith("/live")) {
-            val id = path.removePrefix("/api/dvr/recordings/").removeSuffix("/live").trim('/')
-            handleLiveFanOut(id, headOnly = method == "HEAD", output = output)
-            return
-        }
         if (path.endsWith("/stream")) {
             val id = path.removePrefix("/api/dvr/recordings/").removeSuffix("/stream").trim('/')
             val partIdx = CompanionHttpCodec.parsePartIndexParam(query["part"]) ?: run {
@@ -92,62 +83,6 @@ internal class CompanionStreamHandler(
             headOnly = method == "HEAD",
             output = output,
         )
-    }
-
-    private fun handleLiveFanOut(
-        id: String,
-        headOnly: Boolean,
-        output: OutputStream,
-    ) {
-        if (!WindowsTaskScheduler.isValidRecordingId(id)) {
-            CompanionHttpCodec.writeErrorJson(json, output, 404, "Active recording not found")
-            return
-        }
-        val db = getDatabase()
-        val rec = runBlocking { db.recordingDao().find(id) } ?: run {
-            CompanionHttpCodec.writeErrorJson(json, output, 404, "Active recording not found")
-            return
-        }
-        if (!canAccessRecording(db, rec, false, output)) return
-        if (activeLiveFanOutSubscribers.incrementAndGet() > MAX_LIVE_FANOUT_SUBSCRIBERS) {
-            activeLiveFanOutSubscribers.decrementAndGet()
-            CompanionHttpCodec.writeErrorJson(json, output, 503, "Too many live fan-out viewers")
-            return
-        }
-        try {
-            val owner = "companion-${System.identityHashCode(output)}"
-            val sub = WindowsDvrExecutor.subscribeActiveCapture(id, owner, Thread.currentThread().id.toString())
-            if (sub == null) {
-                CompanionHttpCodec.writeErrorJson(json, output, 404, "Recording is not currently capturing live TS")
-                return
-            }
-            sub.use { active ->
-                val headers = buildString {
-                    append("HTTP/1.1 200 OK\r\n")
-                    append("Content-Type: video/mp2t\r\n")
-                    append("Cache-Control: no-store\r\n")
-                    append("Connection: close\r\n\r\n")
-                }
-                output.write(headers.toByteArray(Charsets.US_ASCII))
-                output.flush()
-                if (headOnly) return
-                var idlePolls = 0
-                while (true) {
-                    val chunk = active.subscriber.pollNext(LIVE_FANOUT_POLL_TIMEOUT_MS)
-                    if (chunk == null) {
-                        if (active.subscriber.isClosedAndDrained() || ++idlePolls >= 8) break
-                        continue
-                    }
-                    idlePolls = 0
-                    output.write(chunk)
-                    output.flush()
-                }
-            }
-        } catch (_: java.io.IOException) {
-            // Client disconnected; clean up subscription and lease via `use`.
-        } finally {
-            activeLiveFanOutSubscribers.decrementAndGet()
-        }
     }
 
     private fun handleStream(

@@ -138,8 +138,7 @@ class LiveTvTexansSearchTest {
             block(created, db, engine)
         } finally {
             runCatching { store?.onCleared() }
-            scope.cancel()
-            runCatching { db.close() }
+            closeDatabaseAfterWork(scope, db, store = store)
             dir.deleteRecursively()
         }
     }

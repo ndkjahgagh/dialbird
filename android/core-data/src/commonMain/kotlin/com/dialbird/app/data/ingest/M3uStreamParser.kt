@@ -1211,10 +1211,6 @@ object M3uStreamParser {
             var firstLine = true
             while (lineCount < MAX_LINES) {
                 var line = lineReader.readLine() ?: break
-                if (lineReader.discarded) {
-                    pending.resetAll()
-                    continue
-                }
                 lineCount++
                 if (lineReader.discarded) {
                     pending.resetAll()

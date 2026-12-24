@@ -117,7 +117,6 @@ class IngestParsersAndNetRemediationTest {
         // P2-26: RFC 2365 Organization-Local 239.192.0.0/14 + strictRfc2365 mode for full 239.0.0.0/8.
         assertEquals(MulticastScope.LOCAL_NETWORK, DialbirdIpUtils.classifyMulticastScope(byteArrayOf(239.toByte(), 192.toByte(), 0, 1)))
         assertEquals(MulticastScope.LOCAL_NETWORK, DialbirdIpUtils.classifyMulticastScope(byteArrayOf(239.toByte(), 1, 1, 1), strictRfc2365 = true))
-        assertTrue(DialbirdIpUtils.isAdministrativelyScopedMulticast(byteArrayOf(239.toByte(), 1, 1, 1)))
 
         // P1-46: ParsedHttpUrl.resolve rejects non-HTTP(S) schemes and enforces RFC 3986 dot-segment normalization.
         val base = assertNotNull(ParsedHttpUrl.parseOrNull("https://example.com/a/b/c"))

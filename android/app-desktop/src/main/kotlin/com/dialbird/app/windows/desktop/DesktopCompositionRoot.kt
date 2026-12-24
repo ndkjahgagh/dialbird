@@ -261,7 +261,6 @@ internal class DesktopAppServices(
     val savedPlayerFactory: SavedRecordingPlayerFactory,
     val savedBounds: SavedWindowBounds,
     val startMinimized: Boolean,
-    private val closeDatabase: () -> Unit,
 ) {
     val companionPairingSecret: String? get() = companionPairingState.companionPairingSecret
     val dvrAgentAvailable: Boolean get() = companionPairingState.dvrAgentAvailable
@@ -310,9 +309,9 @@ internal class DesktopAppServices(
             runCatching { artworkHost.shutdown() }
             runCatching { guiSyncLease.close() }
             runCatching { guiSyncLeaseScope.cancel() }
-            // Closing the database under a running statement would crash the process. Without the close, SQLite recovers its log at the next start.
-            val idle = runBlocking { withTimeoutOrNull(3_000L) { appScope.coroutineContext[Job]?.join() } }
-            if (idle != null) runCatching { closeDatabase() }
+            // Do not close the database at exit: closing Room while a screen or Compact is still running
+            // crashes natively. Quitting cuts off a running Compact and SQLite rolls it back at the next start.
+            runBlocking { withTimeoutOrNull(3_000L) { appScope.coroutineContext[Job]?.join() } }
             runCatching { singleInstanceLock?.close() }
             SwingUtilities.invokeLater { onCompleteOnEdt() }
         }, "dialbird-desktop-shutdown").apply {
@@ -489,22 +488,12 @@ internal class DesktopAppServices(
             }
 
             var dbInstance: DialbirdDatabase? = null
-            var dbInvalidator: CrossProcessRecordingInvalidator? = null
             val dbLock = Any()
             val dbWatchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             fun getDb(): DialbirdDatabase = synchronized(dbLock) {
                 dbInstance ?: DialbirdDatabase.buildJvmDatabase(paths.databaseFile).also { db ->
                     dbInstance = db
-                    dbInvalidator = CrossProcessRecordingInvalidator(db, paths.databaseFile).also { it.start(dbWatchScope) }
-                }
-            }
-            fun closeDatabase() {
-                synchronized(dbLock) {
-                    runCatching { dbInvalidator?.closeAndAwait() }
-                    dbInvalidator = null
-                    runCatching { dbWatchScope.cancel() }
-                    runCatching { dbInstance?.close() }
-                    dbInstance = null
+                    CrossProcessRecordingInvalidator(db, paths.databaseFile).start(dbWatchScope)
                 }
             }
 
@@ -784,7 +773,6 @@ internal class DesktopAppServices(
                 savedPlayerFactory = savedPlayerFactory,
                 savedBounds = savedBounds,
                 startMinimized = startMinimized,
-                closeDatabase = ::closeDatabase,
             )
         }
     }

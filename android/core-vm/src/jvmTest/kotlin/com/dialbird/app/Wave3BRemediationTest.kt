@@ -144,8 +144,7 @@ class Wave3BRemediationTest {
             block(store, db)
         } finally {
             store.onCleared()
-            scope.cancel()
-            runCatching { db.close() }
+            closeDatabaseAfterWork(scope, db)
             tmpDir.deleteRecursively()
         }
     }
@@ -287,9 +286,7 @@ class Wave3BRemediationTest {
             assertEquals(1_200_000_000L, payload["PositionTicks"]?.jsonPrimitive?.content?.toLong())
         } finally {
             store.onCleared()
-            scope.cancel()
-            okClient.dispatcher.executorService.shutdownNow()
-            runCatching { db.close() }
+            closeDatabaseAfterWork(scope, db, onBeforeJoin = { okClient.dispatcher.executorService.shutdownNow() })
             tmpDir.deleteRecursively()
         }
     }

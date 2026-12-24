@@ -647,12 +647,5 @@ internal class GlFboPboPipeline internal constructor(
             !hasPrimedReadback -> ReadbackAction.PRIME_ONLY_SKIP_READ
             else -> ReadbackAction.READ_PREV_ASYNC
         }
-
-        internal fun selectReadPbo(
-            currentPbo: Int,
-            prevPbo: Int,
-            hasPrimedReadback: Boolean,
-            immediate: Boolean,
-        ): Int = if (immediate || !hasPrimedReadback) currentPbo else prevPbo
     }
 }

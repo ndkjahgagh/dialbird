@@ -2878,9 +2878,6 @@ class IptvPlayerPool(
         fun inferFormatFromUrl(url: String, isLive: Boolean): StreamFormat =
             DialbirdMediaSourceFactory.inferFormatFromUrl(url, isLive)
 
-        fun alternateLiveFormat(current: StreamFormat): StreamFormat =
-            DialbirdMediaSourceFactory.alternateLiveFormat(current)
-
         internal fun resolveChunkContentLengthBytes(chunk: Chunk): Long =
             DialbirdMediaSourceFactory.resolveChunkContentLengthBytes(chunk)
 

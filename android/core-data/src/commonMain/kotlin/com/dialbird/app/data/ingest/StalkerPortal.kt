@@ -46,6 +46,7 @@ class StalkerPortal(
     private val endpointRef = atomic<ParsedHttpUrl?>(null)
     private val resolvedEndpointRef = atomic<ParsedHttpUrl?>(null)
     private val tokenRef = atomic("")
+    private val censoredVodCategoriesRef = atomic<Set<String>>(emptySet())
     private val connectedRef = atomic(false)
     private val connectingRef = atomic(false)
 
@@ -427,13 +428,17 @@ class StalkerPortal(
     suspend fun vodCategoriesAsync(): List<VodCategory> {
         val out = ArrayList<VodCategory>()
         val seenIds = HashSet<String>()
+        val censoredIds = HashSet<String>()
         for (group in callAsync("vod", "get_categories").rows()) {
             val id = group.string("id").trim()
             val title = SmartChannelMapper.sanitizeMetadataField(group.string("title")).trim()
+            val adult = isCensored(group.string("censored"))
             if (id.isNotEmpty() && id != "*" && title.isNotEmpty() && seenIds.add(id)) {
-                out.add(VodCategory(id = id, name = title, kind = VodKind.MOVIE))
+                if (adult) censoredIds.add(id)
+                out.add(VodCategory(id = id, name = title, kind = VodKind.MOVIE, isAdult = adult))
             }
         }
+        censoredVodCategoriesRef.value = censoredIds
         return out
     }
 
@@ -487,7 +492,7 @@ class StalkerPortal(
                     streamRef = "",
                     stalkerCmd = cmd,
                     providerItemId = id,
-                    isAdult = isCensored(row.string("censored")),
+                    isAdult = isCensored(row.string("censored")) || categoryId in censoredVodCategoriesRef.value,
                 ),
             )
         }

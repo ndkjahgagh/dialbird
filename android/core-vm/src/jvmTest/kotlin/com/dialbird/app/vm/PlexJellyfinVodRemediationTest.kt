@@ -1,5 +1,7 @@
 package com.dialbird.app.vm
 
+import com.dialbird.app.closeDatabaseAfterVirtualWork
+
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.IptvVodUiState
 import com.dialbird.app.JellyfinSkipSegmentMode
@@ -907,9 +909,12 @@ class PlexJellyfinVodRemediationTest {
         } finally {
             observerJob?.cancel()
             controller.shutdownForModuleDisabled()
-            parent.cancel()
-            okClient.dispatcher.executorService.shutdownNow()
-            db.close()
+            closeDatabaseAfterVirtualWork(
+                scope = parent,
+                scheduler = testScheduler,
+                db = db,
+                onBeforeCancel = { okClient.dispatcher.executorService.shutdownNow() },
+            )
             dir.deleteRecursively()
         }
     }
@@ -1615,9 +1620,12 @@ class PlexJellyfinVodRemediationTest {
             assertEquals(1, searchQueriesSent.size)
         } finally {
             controller.shutdownForModuleDisabled()
-            parent.cancel()
-            okClient.dispatcher.executorService.shutdownNow()
-            db.close()
+            closeDatabaseAfterVirtualWork(
+                scope = parent,
+                scheduler = testScheduler,
+                db = db,
+                onBeforeCancel = { okClient.dispatcher.executorService.shutdownNow() },
+            )
             dir.deleteRecursively()
         }
     }

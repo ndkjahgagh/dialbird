@@ -385,7 +385,11 @@ internal class AppleSecretStore(
     }
 
     override fun rawSecretSnapshot(sourceIds: Collection<String>): Map<String, String?> = synchronized(lock) {
-        sourceIds.associateWith { id -> keychain.getString("$SOURCE_PREFIX$id") }
+        sourceIds.associateWith { id ->
+            val res = keychain.readCredential("$SOURCE_PREFIX$id")
+            check(!res.failed) { "Keychain read failed for source credentials" }
+            res.value
+        }
     }
 
     override fun restoreRawSecretSnapshot(snapshot: Map<String, String?>) = synchronized(lock) {
@@ -528,7 +532,11 @@ internal class AppleSecretStore(
         writeCredential(TMDB_KEY, null)
     }
 
-    override fun readBackupExtensions(): String? = synchronized(lock) { keychain.getString("backup_extensions_v9") }
+    override fun readBackupExtensions(): String? = synchronized(lock) {
+        val res = keychain.readCredential("backup_extensions_v9")
+        check(!res.failed) { "Keychain read failed for backup extensions" }
+        res.value
+    }
 
     override fun writeBackupExtensions(value: String?) = synchronized(lock) {
         writeCredential("backup_extensions_v9", value)

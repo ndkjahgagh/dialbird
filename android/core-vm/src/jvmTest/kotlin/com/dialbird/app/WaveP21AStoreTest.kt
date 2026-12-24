@@ -113,8 +113,7 @@ class WaveP21AStoreTest {
             assertEquals(syncBefore, prefs.syncCommitCount.get())
             assertTrue(prefs.asyncApplyCount.get() >= asyncBefore + 2)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
             tmpDir.deleteRecursively()
         }
     }
@@ -185,8 +184,7 @@ class WaveP21AStoreTest {
             store.autoFillMultiView()
             assertEquals(2, store.uiState.value.multiView.tileChannels.size)
         } finally {
-            scope.cancel()
-            db.close()
+            closeDatabaseAfterWork(scope, db)
             tmpDir.deleteRecursively()
         }
     }

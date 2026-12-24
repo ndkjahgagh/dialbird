@@ -67772,119 +67772,6 @@
         }
       }
     },
-    "player_loudness_passthrough_hint": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Disabled while HDMI Bitstream Passthrough is active"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Desactivado con HDMI Passthrough activo"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "启用 HDMI 直通时不可用"
-          }
-        },
-        "hi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "HDMI पासथ्रू सक्रिय होने पर अक्षम"
-          }
-        },
-        "ar": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "معطّل أثناء تفعيل تمرير HDMI المباشر"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Desativado enquanto o HDMI Passthrough está ativo"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Désactivé lorsque le Passthrough HDMI est actif"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Deaktiviert, solange HDMI-Bitstream-Passthrough aktiv ist"
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Disattivato mentre HDMI Bitstream Passthrough è attivo"
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Uitgeschakeld terwijl HDMI Bitstream Passthrough actief is"
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Wyłączone, gdy aktywne jest przekazywanie HDMI Bitstream Passthrough"
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "HDMI Bitstream Doğrudan Geçiş etkinken devre dışı"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "HDMIビットストリーム・パススルーが有効な間は無効です"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "HDMI 비트스트림 패스스루가 활성화된 동안에는 비활성화됩니다"
-          }
-        },
-        "uk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Вимкнено, доки активне наскрізне передавання HDMI Bitstream"
-          }
-        },
-        "sv": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Inaktiverat medan HDMI Bitstream Passthrough är aktivt"
-          }
-        },
-        "el": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Απενεργοποιημένο όσο είναι ενεργό το HDMI Bitstream Passthrough"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Отключено, пока активен сквозной вывод HDMI Bitstream"
-          }
-        }
-      }
-    },
     "player_loudness_speech": {
       "extractionState": "manual",
       "localizations": {
@@ -108759,7 +108646,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Plex server, Home user, LAN SMB direct-path, Dolby Vision, TCL eARC passthrough & client-side subtitles"
+            "value": "Plex server, Home user, LAN SMB direct-path, Dolby Vision, eARC passthrough & client-side subtitles"
           }
         },
         "es": {
@@ -112149,43 +112036,43 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Your device requests playlists, guide data, channel artwork, live streams and replays directly from the providers and media hosts you configure. Those services receive your IP address, the requested resources, and authentication where needed. Stalker portals also receive the provider-assigned device MAC you enter. The sports hub requests league scores and selected team schedules from ESPN. On mobile phones and tablets with Google Play Services, optional Chromecast support uses the Google Cast SDK, which automatically sends encrypted Cast discovery, session, and diagnostic telemetry to Google (never initialized on Android TV). Dialbird does not operate a central viewing-history service."
+            "value": "Your device requests playlists, guide data, channel artwork, live streams, and replays directly from the providers and media hosts you configure (including IPTV, Plex, Jellyfin, HDHomeRun, Dispatcharr, and LAN SMB or WebDAV sync servers). Those services receive your IP address, the requested resources, and authentication where needed. Stalker portals also receive the device identity you enter. Optional integrations contact ESPN for sports scores, plex.tv for Plex PIN sign-in, TMDB when you supply a token, IntroDB for intro markers, and your configured DNS-over-HTTPS resolver. Dialbird does not operate a central viewing-history service."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tu dispositivo solicita listas, datos de guía, logotipos, transmisiones en vivo y repeticiones directamente a los proveedores que configuras. Esos servicios reciben tu dirección IP, los recursos solicitados y autenticación cuando es necesaria. Los portales Stalker también reciben la MAC asignada que introduces. Deportes solicita resultados y calendarios a ESPN. En teléfonos y tabletas con Google Play Services, la función opcional Chromecast usa el SDK de Google Cast, que envía telemetría cifrada de descubrimiento, sesión y diagnóstico a Google (nunca se inicializa en Android TV). Dialbird no opera ningún servidor central de historial de visualización."
+            "value": "Tu dispositivo solicita listas, guías, carátulas, transmisiones en vivo y repeticiones directamente a los proveedores y servidores que configures (incluidos IPTV, Plex, Jellyfin, HDHomeRun, Dispatcharr y servidores SMB LAN o WebDAV). Esos servicios reciben tu dirección IP, los recursos solicitados y la autenticación necesaria. Los portales Stalker también reciben la identidad del dispositivo que introduzcas. Las integraciones opcionales consultan ESPN para marcadores, plex.tv para iniciar sesión en Plex, TMDB si proporcionas un token, IntroDB para marcas de introducción y tu resolvedor DNS-over-HTTPS. Dialbird no opera un servicio central de historial."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "您的设备直接向您配置的提供商和媒体主机请求播放列表、指南数据、频道图标、直播流和回放。这些服务会收到您的 IP 地址、请求的资源以及所需的身份验证。Stalker 门户还会收到您输入的设备 MAC。体育中心向 ESPN 请求联赛比分和所选球队赛程。在装有 Google Play 服务的手机和平板电脑上，可选的 Chromecast 功能使用 Google Cast SDK，会自动向 Google 发送加密的 Cast 发现、会话和诊断遥测数据（在 Android TV 上绝不初始化）。Dialbird 不运营中央观看历史服务器。"
+            "value": "您的设备会直接向您配置的提供商和媒体主机（包括 IPTV、Plex、Jellyfin、HDHomeRun、Dispatcharr 以及局域网 SMB 或 WebDAV 同步服务器）请求播放列表、节目单、封面、直播流和回看内容。这些服务会收到您的 IP 地址、请求的资源以及所需的凭据。Stalker 门户还会收到您填写的设备标识。可选集成会访问 ESPN 获取比分、plex.tv 进行 Plex 登录、您提供令牌时的 TMDB、用于片头标记的 IntroDB 以及您配置的 DNS-over-HTTPS 解析器。Dialbird 不运营中央观看历史服务。"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "आपका डिवाइस आपके द्वारा कॉन्फ़िगर किए गए प्रदाताओं से सीधे प्लेलिस्ट, गाइड डेटा, चैनल लोगो, लाइव स्ट्रीम और रीप्ले मांगता है। वे सेवाएं आपका IP पता, अनुरोधित संसाधन और आवश्यक प्रमाणीकरण प्राप्त करती हैं। Stalker पोर्टल आपका दर्ज किया गया डिवाइस MAC भी प्राप्त करते हैं। स्पोर्ट्स हब ESPN से स्कोर और शेड्यूल मांगता है। Google Play Services वाले फ़ोन और टैबलेट पर वैकल्पिक Chromecast सुविधा Google Cast SDK का उपयोग करती है, जो Google को एन्क्रिप्टेड Cast डिस्कवरी, सत्र और डायग्नोस्टिक टेलीमेट्री भेजता है (Android TV पर कभी चालू नहीं होता)। Dialbird कोई केंद्रीय देखने का इतिहास सर्वर नहीं चलाता।"
+            "value": "आपका डिवाइस सीधे आपके कॉन्फ़िगर किए गए प्रदाताओं और मीडिया होस्ट (IPTV, Plex, Jellyfin, HDHomeRun, Dispatcharr और LAN SMB या WebDAV सिंक सर्वर सहित) से प्लेलिस्ट, गाइड, आर्टवर्क, लाइव स्ट्रीम और रीप्ले मांगता है। इन सेवाओं को आपका IP पता, मांगे गए संसाधन और आवश्यक प्रमाणीकरण प्राप्त होता है। Stalker पोर्टल को आपके द्वारा दर्ज की गई डिवाइस पहचान भी मिलती है। वैकल्पिक एकीकरण स्कोर के लिए ESPN, Plex साइन-इन के लिए plex.tv, टोकन देने पर TMDB, इंट्रो मार्कर के लिए IntroDB और आपके DNS-over-HTTPS रिज़ॉल्वर से संपर्क करते हैं। Dialbird कोई केंद्रीय देखने के इतिहास की सेवा संचालित नहीं करता।"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "يطلب جهازك قوائم التشغيل وبيانات الدليل والشعارات والبث المباشر والإعادات مباشرة من المزودين الذين تضيفهم. تتلقى تلك الخدمات عنوان IP والموارد المطلوبة والمصادقة عند الحاجة، كما تتلقى بوابات Stalker عنوان MAC الذي تدخله. يطلب مركز الرياضة النتائج والجداول من ESPN. على الهواتف والأجهزة اللوحية المزودة بخدمات Google Play، تستخدم ميزة Chromecast الاختيارية حزمة Google Cast SDK التي ترسل بيانات تشخيص واكتشاف وجلسات مشفّرة إلى Google تلقائيًا (ولا يتم تهيئتها أبدًا على Android TV). لا يشغّل Dialbird خادمًا مركزيًا لسجل المشاهدة."
+            "value": "يطلب جهازك قوائم التشغيل والدليل والصور والبث المباشر والإعادات مباشرةً من المزودين والخوادم التي تقوم بإعدادها (بما في ذلك IPTV وPlex وJellyfin وHDHomeRun وDispatcharr وخوادم SMB أو WebDAV للمزامنة). تتلقى هذه الخدمات عنوان IP الخاص بك والموارد المطلوبة وبيانات المصادقة عند الحاجة. كما تتلقى بوابات Stalker معرّف الجهاز الذي تدخله. تتصل التكاملات الاختيارية بـ ESPN للنتائج، وplex.tv لتسجيل دخول Plex، وTMDB عند توفير رمز، وIntroDB لعلامات المقدمة، وخادم DNS-over-HTTPS المُعدّ لديك. لا يشغّل Dialbird خدمة مركزية لسجل المشاهدة."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Seu dispositivo solicita listas, dados do guia, logotipos, transmissões ao vivo e reprises diretamente aos provedores que você configura. Esses serviços recebem seu endereço IP, os recursos solicitados e autenticação quando necessária. Portais Stalker também recebem o MAC informado. O hub de esportes solicita placares e calendários à ESPN. Em celulares e tablets com Google Play Services, o suporte opcional ao Chromecast usa o Google Cast SDK, que envia telemetria criptografada de descoberta, sessão e diagnóstico ao Google (nunca inicializado na Android TV). O Dialbird não opera um servidor central de histórico de visualização."
+            "value": "Seu dispositivo solicita listas, guias, capas, transmissões ao vivo e reprises diretamente dos provedores e servidores configurados (IPTV, Plex, Jellyfin, HDHomeRun, Dispatcharr e servidores SMB LAN ou WebDAV). Esses serviços recebem seu endereço IP, os recursos solicitados e a autenticação necessária. Portais Stalker também recebem a identidade do dispositivo informada. Integrações opcionais acessam ESPN para placares, plex.tv para login do Plex, TMDB quando você fornece um token, IntroDB para marcadores de abertura e seu resolvedor DNS-over-HTTPS. O Dialbird não mantém um serviço central de histórico."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Votre appareil demande les listes, les données du guide, les logos, les flux en direct et les replays directement aux fournisseurs que vous configurez. Ces services reçoivent votre adresse IP, les ressources demandées et l'authentification requise. Les portails Stalker reçoivent également l'adresse MAC saisie. L'espace Sports récupère les scores et calendriers auprès d'ESPN. Sur les téléphones et tablettes disposant des services Google Play, la prise en charge facultative de Chromecast utilise le SDK Google Cast, qui envoie automatiquement à Google une télémétrie chiffrée de découverte, de session et de diagnostic (jamais initialisée sur Android TV). Dialbird n'exploite aucun serveur central d'historique."
+            "value": "Votre appareil demande directement les listes, guides, jaquettes, flux en direct et replays aux fournisseurs et serveurs que vous configurez (IPTV, Plex, Jellyfin, HDHomeRun, Dispatcharr et serveurs SMB LAN ou WebDAV). Ces services reçoivent votre adresse IP, les ressources demandées et l’authentification nécessaire. Les portails Stalker reçoivent aussi l’identifiant d’appareil saisi. Les intégrations optionnelles contactent ESPN pour les scores, plex.tv pour la connexion Plex, TMDB si vous fournissez un jeton, IntroDB pour les génériques et votre résolveur DNS-over-HTTPS. Dialbird n’exploite aucun service central d’historique."
           }
         },
         "de": {
@@ -112262,43 +112149,43 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Starting phone setup or TV quick clone opens a temporary encrypted HTTPS service on your local network. Verify the displayed certificate fingerprint before entering provider details. Closing setup stops the service. A credentialed backup is encrypted with your passphrase; the sanitized option omits source credentials. When you cast directly to a Chromecast, choose an external player, or share a backup, your selected device or recipient receives the data needed for that action."
+            "value": "Starting phone setup or quick clone opens a temporary encrypted HTTPS service on your local network. Verify the displayed certificate fingerprint before entering provider details. Closing setup stops the service. A credentialed backup is encrypted with your passphrase; the sanitized option omits source credentials. When you share a backup or open a stream in an external player, your chosen recipient or app receives the data needed for that action."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Iniciar la configuración desde teléfono o la clonación rápida entre TVs abre un servicio HTTPS cifrado temporal en tu red local. Verifica la huella del certificado mostrada antes de introducir credenciales. Al cerrar, el servicio se detiene. Las copias de seguridad con credenciales se cifran con tu frase de contraseña; la opción saneada omite credenciales. Al enviar directamente a Chromecast, abrir un reproductor externo o compartir una copia, el dispositivo o destinatario elegido recibe los datos necesarios para esa acción."
+            "value": "Al iniciar la configuración desde el teléfono o la clonación rápida se abre un servicio HTTPS cifrado temporal en tu red local. Verifica la huella del certificado antes de introducir datos. Al cerrar la configuración se detiene el servicio. Una copia con credenciales se cifra con tu frase de contraseña; la opción saneada omite las credenciales. Al compartir una copia o abrir una transmisión en un reproductor externo, el destinatario o la app elegidos reciben los datos necesarios."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "启动手机配对或电视快速克隆会在本地网络上开启临时加密 HTTPS 服务。在输入提供商信息前，请核对显示的证书指纹。关闭设置即停止服务。含凭据的备份会使用您的口令加密；清理版选项不包含凭据。当您直接投屏到 Chromecast、选择外部播放器或分享备份时，所选设备或接收方将收到执行该操作所需的数据。"
+            "value": "启动手机配置或快速克隆会在您的局域网打开一个临时的加密 HTTPS 服务。在输入凭据前请核对显示的证书指纹。关闭配置后服务即停止。包含凭据的备份会使用您的密码短语加密；脱敏选项会省略来源凭据。当您分享备份或在外部播放器中打开流时，所选接收方或应用会收到该操作所需的数据。"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "फ़ोन सेटअप या टीवी क्लोन शुरू करने से आपके स्थानीय नेटवर्क पर एक अस्थायी एन्क्रिप्टेड HTTPS सेवा खुलती है। विवरण दर्ज करने से पहले प्रमाणपत्र फ़िंगरप्रिंट सत्यापित करें। बंद करते ही सेवा रुक जाती है। क्रेडेंशियल वाला बैकअप आपके पासफ़्रेज़ से एन्क्रिप्ट होता है; साफ़ विकल्प क्रेडेंशियल हटा देता है। Chromecast पर सीधे कास्ट करने, बाहरी प्लेयर चुनने या बैकअप साझा करने पर चयनित डिवाइस या प्राप्तकर्ता को उस क्रिया के लिए आवश्यक डेटा मिलता है।"
+            "value": "फ़ोन सेटअप या त्वरित क्लोन शुरू करने से आपके स्थानीय नेटवर्क पर एक अस्थायी एन्क्रिप्टेड HTTPS सेवा खुलती है। विवरण दर्ज करने से पहले प्रमाणपत्र फ़िंगरप्रिंट सत्यापित करें। सेटअप बंद करने से सेवा रुक जाती है। क्रेडेंशियल वाला बैकअप आपके पासफ़्रेज़ से एन्क्रिप्ट किया जाता है; साफ़ विकल्प स्रोत क्रेडेंशियल हटा देता है। जब आप बैकअप साझा करते हैं या बाहरी प्लेयर में स्ट्रीम खोलते हैं, तो चुना गया प्राप्तकर्ता या ऐप आवश्यक डेटा प्राप्त करता है।"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "يؤدي بدء إعداد الهاتف أو الاستنساخ السريع بين التلفزيونات إلى فتح خدمة HTTPS مشفّرة مؤقتة على شبكتك المحلية. تحقق من بصمة الشهادة المعروضة قبل إدخال بيانات المزوّد، وتتوقف الخدمة فور الإغلاق. يتم تشفير النسخ الاحتياطية التي تتضمن بيانات الدخول بعبارة المرور الخاصة بك، بينما يحذف الخيار المنقّى بيانات الدخول. عند البث المباشر إلى Chromecast أو اختيار مشغّل خارجي أو مشاركة نسخة احتياطية، يتلقى الجهاز أو المستلم المختار البيانات اللازمة لذلك الإجراء."
+            "value": "يؤدي بدء الإعداد عبر الهاتف أو الاستنساخ السريع إلى فتح خدمة HTTPS مشفّرة مؤقتة على شبكتك المحلية. تحقّق من بصمة الشهادة المعروضة قبل إدخال البيانات. يؤدي إغلاق الإعداد إلى إيقاف الخدمة. يتم تشفير النسخة الاحتياطية التي تتضمن بيانات الاعتماد بعبارة المرور الخاصة بك؛ بينما يستبعد الخيار المنقّى بيانات الاعتماد. عند مشاركة نسخة احتياطية أو فتح بث في مشغّل خارجي، يتلقى المستلم أو التطبيق المختار البيانات اللازمة."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Iniciar a configuração pelo celular ou a clonagem rápida entre TVs abre um serviço HTTPS criptografado temporário na sua rede local. Verifique a impressão digital do certificado exibida antes de informar credenciais. Fechar encerra o serviço. Backups com credenciais são criptografados com sua frase secreta; a opção limpa omite credenciais. Ao transmitir diretamente para o Chromecast, escolher um player externo ou compartilhar um backup, o dispositivo ou destinatário selecionado recebe os dados necessários para essa ação."
+            "value": "Iniciar a configuração pelo telefone ou a clonagem rápida abre um serviço HTTPS criptografado temporário na rede local. Verifique a impressão digital do certificado antes de inserir dados. Fechar a configuração interrompe o serviço. Um backup com credenciais é criptografado com sua senha; a opção limpa omite credenciais. Ao compartilhar um backup ou abrir um fluxo em um player externo, o destinatário ou app escolhido recebe os dados necessários."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Le démarrage de la configuration sur téléphone ou du clonage rapide entre TV ouvre un service HTTPS chiffré temporaire sur votre réseau local. Vérifiez l'empreinte du certificat affichée avant de saisir vos identifiants. La fermeture arrête le service. Les sauvegardes avec identifiants sont chiffrées par votre phrase secrète ; l'option nettoyée omet les identifiants. Lorsque vous castez directement sur un Chromecast, choisissez un lecteur externe ou partagez une sauvegarde, l'appareil ou le destinataire sélectionné reçoit les données nécessaires à cette action."
+            "value": "Le démarrage de la configuration par téléphone ou du clonage rapide ouvre un service HTTPS chiffré temporaire sur votre réseau local. Vérifiez l’empreinte du certificat avant de saisir vos identifiants. La fermeture arrête le service. Une sauvegarde avec identifiants est chiffrée par votre phrase secrète ; l’option nettoyée les omet. Lorsque vous partagez une sauvegarde ou ouvrez un flux dans un lecteur externe, le destinataire ou l’app choisie reçoit les données nécessaires."
           }
         },
         "de": {
@@ -112375,43 +112262,43 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Remove a source in Settings to remove its source information. Clearing Dialbird storage in Android Settings or uninstalling the app clears its local records. Copies you saved or shared must be removed separately. Providers and ESPN control the records they receive under their respective policies."
+            "value": "Remove a source in Settings to remove its source information. Removing Dialbird or resetting app data in system settings clears its local records. Copies you saved or shared must be removed separately. Providers and external services control the records they receive under their respective policies."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Elimina una fuente en Configuración para borrar su información. Borrar el almacenamiento de Dialbird en Configuración de Android o desinstalar la app elimina sus registros locales. Las copias guardadas o compartidas deben eliminarse por separado. Los proveedores y ESPN controlan los registros que reciben según sus propias políticas."
+            "value": "Elimina una fuente en Ajustes para borrar su información. Al eliminar Dialbird o restablecer los datos en Ajustes del sistema se borran los registros locales. Las copias guardadas o compartidas deben borrarse por separado. Los proveedores y servicios externos controlan sus registros según sus políticas."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在设置中移除播放源即可删除该播放源的信息。在 Android 设置中清除 Dialbird 存储空间或卸载本应用即可清除所有本地记录。您自行保存或分享的副本须单独删除。服务商和 ESPN 将依据各自的隐私政策管理其收到的数据。"
+            "value": "在设置中移除来源即可删除该来源信息。在系统设置中删除 Dialbird 或重置应用数据会清除本地记录。您保存或分享的副本需单独删除。提供商和外部服务依据其各自政策管理收到的数据。"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "किसी स्रोत की जानकारी हटाने के लिए सेटिंग्स में उस स्रोत को हटाएँ। Android सेटिंग्स में Dialbird स्टोरेज साफ़ करने या ऐप अनइंस्टॉल करने से इसके स्थानीय रिकॉर्ड हट जाते हैं। आपके द्वारा सहेजी या शेयर की गई प्रतियाँ अलग से हटानी होंगी। प्रदाता और ESPN अपने-अपने नियमों के अंतर्गत उन्हें प्राप्त रिकॉर्ड को नियंत्रित करते हैं।"
+            "value": "किसी स्रोत की जानकारी हटाने के लिए सेटिंग्स में उसे हटाएँ। सिस्टम सेटिंग्स में Dialbird हटाने या ऐप डेटा रीसेट करने से स्थानीय रिकॉर्ड साफ़ हो जाते हैं। सहेजी या साझा की गई प्रतियों को अलग से हटाना होगा। प्रदाता और बाहरी सेवाएँ अपनी नीतियों के अनुसार प्राप्त डेटा नियंत्रित करती हैं।"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "أزل أي مصدر من الإعدادات لحذف بياناته. كما يؤدي مسح بيانات تخزين Dialbird من إعدادات Android أو إلغاء تثبيت التطبيق إلى مسح سجلاته المحلية. ويجب إزالة النسخ التي حفظتها أو شاركتها بشكل منفصل. وتخضع السجلات التي يتلقاها المزوّدون وESPN لسياساتهم الخاصة."
+            "value": "أزل المصدر من الإعدادات لحذف معلوماته. تؤدي إزالة Dialbird أو إعادة ضبط بيانات التطبيق في إعدادات النظام إلى مسح سجلاته المحلية. يجب حذف النسخ المحفوظة أو المشتركة بشكل منفصل. يتحكم المزودون والخدمات الخارجية في السجلات التي يتلقونها وفق سياساتهم."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Remova uma fonte em Configurações para apagar os dados dela. Limpar o armazenamento do Dialbird nas Configurações do Android ou desinstalar o aplicativo apaga os registros locais. Cópias salvas ou compartilhadas por você devem ser removidas separadamente. Os provedores e a ESPN controlam os registros que recebem conforme suas próprias políticas."
+            "value": "Remova uma fonte em Ajustes para apagar suas informações. Remover o Dialbird ou redefinir os dados nos Ajustes do sistema apaga os registros locais. Cópias salvas ou compartilhadas devem ser removidas separadamente. Provedores e serviços externos controlam seus registros conforme suas políticas."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Supprimez une source dans Paramètres pour effacer ses informations. Effacer le stockage de Dialbird dans les paramètres Android ou désinstaller l'application supprime ses données locales. Les copies que vous avez enregistrées ou partagées doivent être supprimées séparément. Les fournisseurs et ESPN gèrent les données qu'ils reçoivent selon leurs propres politiques."
+            "value": "Supprimez une source dans Réglages pour effacer ses informations. Supprimer Dialbird ou réinitialiser ses données dans les réglages système efface les données locales. Les copies enregistrées ou partagées doivent être supprimées séparément. Les fournisseurs et services externes gèrent les données reçues selon leurs politiques."
           }
         },
         "de": {
@@ -112488,43 +112375,43 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Feedback you submit is stored in a private support inbox. Optional diagnostics include only the app version, Android version, and recent app event codes. Keep the case reference for a deletion request."
+            "value": "Feedback you submit is stored in a private support inbox. Optional diagnostics include only the app version, OS version, and recent app event codes. Keep the case reference for a deletion request."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Los comentarios que envías se guardan en una bandeja de soporte privada. El diagnóstico opcional incluye solo la versión de la app, la versión de Android y códigos recientes de eventos de la app. Conserva la referencia del caso para solicitar su eliminación."
+            "value": "Los comentarios que envías se guardan en un buzón de soporte privado. Los diagnósticos opcionales solo incluyen la versión de la app, la versión del sistema y códigos de eventos recientes. Conserva la referencia del caso para solicitar su eliminación."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "您提交的反馈会存储在私密支持收件箱中。可选诊断信息仅包含应用版本、Android 版本及近期应用事件代码。如需申请删除，请保留工单编号。"
+            "value": "您提交的反馈会存储在私密支持收件箱中。可选诊断信息仅包含应用版本、系统版本和近期应用事件代码。请保留工单编号以便申请删除。"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "आप जो फ़ीडबैक सबमिट करते हैं वह एक निजी सहायता इनबॉक्स में सहेजा जाता है। वैकल्पिक डायग्नोस्टिक्स में केवल ऐप संस्करण, Android संस्करण और हाल के ऐप इवेंट कोड शामिल होते हैं। विलोपन अनुरोध के लिए केस संदर्भ संभाल कर रखें।"
+            "value": "आपके द्वारा भेजा गया फ़ीडबैक एक निजी सहायता इनबॉक्स में संग्रहीत होता है। वैकल्पिक डायग्नोस्टिक्स में केवल ऐप संस्करण, सिस्टम संस्करण और हाल के इवेंट कोड होते हैं। हटाने के अनुरोध के लिए केस संदर्भ सहेज कर रखें।"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "تُحفظ الملاحظات التي ترسلها في صندوق دعم خاص. وتشمل التشخيصات الاختيارية إصدار التطبيق وإصدار Android ورموز أحداث التطبيق الأخيرة فقط. احتفظ بالرقم المرجعي للحالة لطلبات الحذف."
+            "value": "تُحفظ الملاحظات التي ترسلها في صندوق دعم خاص. تتضمن التشخيصات الاختيارية فقط إصدار التطبيق وإصدار النظام ورموز الأحداث الأخيرة. احتفظ برقم الحالة لطلب الحذف."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "O feedback enviado por você é armazenado em uma caixa de suporte privada. O diagnóstico opcional inclui apenas a versão do aplicativo, a versão do Android e códigos de eventos recentes do app. Guarde o código de referência do chamado para solicitar exclusão."
+            "value": "O feedback enviado é armazenado em uma caixa de suporte privada. O diagnóstico opcional inclui apenas a versão do app, a versão do sistema e códigos de eventos recentes. Guarde a referência do caso para solicitar exclusão."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Les commentaires envoyés sont conservés dans une boîte de support privée. Les diagnostics facultatifs incluent uniquement la version de l'application, la version d'Android et les codes d'événements récents de l'application. Conservez la référence du dossier pour toute demande de suppression."
+            "value": "Les commentaires envoyés sont stockés dans une boîte de support privée. Les diagnostics optionnels incluent uniquement la version de l’app, la version du système et des codes d’événements récents. Conservez la référence du dossier pour toute demande de suppression."
           }
         },
         "de": {
@@ -145655,109 +145542,109 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "In Watchlist"
+            "value": "Remove from Watchlist"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "En Mi lista"
+            "value": "Quitar de Mi lista"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已在清单中"
+            "value": "移出片单"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "वॉचलिस्ट में है"
+            "value": "वॉचलिस्ट से हटाएँ"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "في قائمة المشاهدة"
+            "value": "إزالة من قائمة المشاهدة"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Na lista"
+            "value": "Remover da lista"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dans la liste"
+            "value": "Retirer de Ma liste"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auf Merkliste"
+            "value": "Von Merkliste entfernen"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nella lista"
+            "value": "Rimuovi dalla lista"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "In kijklijst"
+            "value": "Verwijderen uit kijklijst"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Na liście"
+            "value": "Usuń z listy"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Listede"
+            "value": "Listeden kaldır"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "追加済み"
+            "value": "リストから削除"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "목록에 있음"
+            "value": "목록에서 제거"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "У списку"
+            "value": "Видалити зі списку"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "I listan"
+            "value": "Ta bort från listan"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Στη λίστα"
+            "value": "Αφαίρεση από τη λίστα"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "В списке"
+            "value": "Удалить из списка"
           }
         }
       }

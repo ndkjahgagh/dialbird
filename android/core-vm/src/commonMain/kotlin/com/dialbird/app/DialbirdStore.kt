@@ -1914,6 +1914,11 @@ class DialbirdStore(
     suspend fun flushShutdownStopReports(timeoutMs: Long = 1_500L) = hostLifecycle.flushShutdownStopReports(timeoutMs)
     fun onCleared() = hostLifecycle.onCleared()
 
+    internal suspend fun awaitDetachedShutdownWork() {
+        jellyfin.awaitShutdownStop()
+        plexController.awaitShutdownStop()
+    }
+
     // ==================== ON-DEMAND: IPTV VOD, JELLYFIN & PLEX ====================
 
     fun jellyfinServerOrigin(): ParsedHttpUrl? = jellyfin.jellyfinServerOrigin()
@@ -2300,16 +2305,6 @@ class DialbirdStore(
         return enqueueIptvVodDownload(target.item, target.episode).isNotBlank()
     }
     fun enqueueJellyfinDownload(item: JellyfinItem) = singlePlayback.mediaPipelines.enqueueJellyfinDownload(item)
-    fun enqueueJellyfinDownload(
-        item: JellyfinItem,
-        streamUrl: String,
-        authHeaders: Map<String, String> = emptyMap(),
-        allowPrivateLan: Boolean = false,
-        posterUrl: String = "",
-        containerExt: String = "mp4",
-    ): String = singlePlayback.mediaPipelines.enqueueJellyfinDownload(
-        item, streamUrl, authHeaders, allowPrivateLan, posterUrl, containerExt,
-    )
     fun pauseVodDownload(downloadId: String) = vodDownloadController.pauseVodDownload(downloadId, userInitiated = true)
     fun resumeVodDownload(downloadId: String) = vodDownloadController.resumeVodDownload(downloadId)
     fun deleteVodDownload(downloadId: String) = vodDownloadController.deleteVodDownload(downloadId)

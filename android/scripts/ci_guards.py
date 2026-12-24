@@ -476,8 +476,36 @@ def cmd_static(root: pathlib.Path | None = None) -> int:
         print(version_error)
         return 1
 
+    db_close_hits = find_unawaited_test_db_closes(root / "android")
+    if db_close_hits:
+        print(f"Unawaited scope.cancel() before Room close() outside TestDbShutdown.kt: {db_close_hits[:20]}")
+        return 1
+
     print("Static LGPL compliance & 7-locale parity guard passed.")
     return 0
+
+
+def find_unawaited_test_db_closes(android_root: pathlib.Path) -> list[str]:
+    """Plan E / T1-05: forbid cancelling a scope and closing a Room DB without awaiting work first."""
+    hits: list[str] = []
+    close_re = re.compile(r"\b\w*(?:db|gui|agent)\.close\(\)", re.IGNORECASE)
+    for kt in sorted(android_root.rglob("*.kt")):
+        rel = kt.relative_to(android_root)
+        if not any("test" in part.lower() for part in rel.parts) or kt.name == "TestDbShutdown.kt":
+            continue
+        lines = kt.read_text(encoding="utf-8", errors="replace").splitlines()
+        for idx, line in enumerate(lines, start=1):
+            if not close_re.search(line):
+                continue
+            window = "\n".join(lines[max(0, idx - 5) : idx])
+            if (
+                ".cancel()" in window
+                and "cancelAndJoin" not in window
+                and "closeDatabaseAfter" not in window
+                and ".join()" not in window
+            ):
+                hits.append(f"{rel.as_posix()}:{idx}")
+    return hits
 
 
 def cmd_post_build(apk_dir_str: str, required_abis: tuple[str, ...], forbid_x86_64: bool) -> int:

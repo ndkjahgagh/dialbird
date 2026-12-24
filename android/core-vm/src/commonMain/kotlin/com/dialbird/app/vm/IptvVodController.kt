@@ -230,7 +230,7 @@ class IptvVodController(
             result.onSuccess { rawCats ->
                 val curSt = ui.value
                 val cats = rawCats.distinctBy { it.id }
-                    .filter { allowsVodCategory(it.name, curSt) }
+                    .filter { allowsVodCategory(it.name, curSt, isAdult = it.isAdult) }
                 // Source and kind changes clear the selection, so only a refresh keeps it.
                 val category = cats.firstOrNull { it.id == curSt.iptvVod.selectedCategoryId } ?: cats.firstOrNull()
                 ui.update { cur ->

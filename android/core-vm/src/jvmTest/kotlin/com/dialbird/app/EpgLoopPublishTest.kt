@@ -134,9 +134,7 @@ class EpgLoopPublishTest {
         } finally {
             main.beforeDispatch = {}
             store?.onCleared()
-            scope.cancel()
-            scheduler.runCurrent()
-            db.close()
+            closeDatabaseAfterVirtualWork(scope, scheduler, db)
             Dispatchers.resetMain()
         }
     }
