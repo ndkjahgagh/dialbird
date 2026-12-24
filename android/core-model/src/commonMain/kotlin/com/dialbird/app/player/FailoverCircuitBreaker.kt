@@ -311,7 +311,7 @@ class FailoverCircuitBreaker(
         private val VOLATILE_QUERY_KEYS = setOf(
             "token", "tok", "auth", "sig", "signature", "hmac", "hash",
             "expires", "exp", "e", "t", "ts", "time", "timestamp", "nonce",
-            "session", "sid", "session_id", "jwt", "access_token", "api_key",
+            "session", "sid", "session_id", "playsessionid", "livestreamid", "jwt", "access_token", "api_key",
             "apikey", "key", "k", "wmsauthsign", "md5", "st", "hdnts", "hdnea",
             "policy", "key-pair-id", "x-amz-signature", "x-amz-credential",
             "x-amz-date", "x-amz-expires", "x-amz-security-token",

@@ -300,4 +300,19 @@ class CoreModelCommonTest {
         // Upgrading the same owner from watch to record must not double-count against quota 1
         assertTrue(cap.record("slot-0", quota))
     }
+
+    @Test
+    fun repeatedEndsOfAConvertedTunerCountAcrossItsSessions() {
+        val breaker = FailoverCircuitBreaker()
+        fun end(item: String, session: Int, nowMs: Long) = breaker.classifyPlaybackEndingOrError(
+            streamUrl = "https://media.example.com/videos/$item/live.m3u8?MediaSourceId=m&PlaySessionId=p$session&LiveStreamId=l$session",
+            isLiveStream = true,
+            isStreamEnded = true,
+            isMultiViewTile = true,
+            nowMs = nowMs,
+        ).first
+        assertEquals(PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY, end("a", 1, 1_000L))
+        assertEquals(PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY, end("b", 2, 3_000L))
+        assertEquals(PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE, end("a", 3, 5_000L))
+    }
 }
