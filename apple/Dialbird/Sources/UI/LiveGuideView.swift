@@ -367,6 +367,7 @@ struct LiveGuideView: View {
     @State private var readyReplayWindow: AppleGuideWindowLoad?
     @State private var showSavedSearchesSheet = false
     @State private var showProviderHealthSheet = false
+    @State private var showGroupsSheet = false
     @State private var programSearchSnapshot: AppleGuideProgramSearchSnapshot?
     @State private var inspectedSearchKey: AppleGuideProgramSearchKey?
     @State private var showChannelOptions = false
@@ -707,6 +708,9 @@ struct LiveGuideView: View {
         .sheet(isPresented: $showProviderHealthSheet) {
             providerHealthSheet(st)
         }
+        .sheet(isPresented: $showGroupsSheet) {
+            AppleGroupsSheet()
+        }
         .task(id: filterKey) {
             let snapshotBox = UncheckedSendable(value: st)
             let q = filterKey.query
@@ -778,6 +782,18 @@ struct LiveGuideView: View {
                             isSelected: st.tvGuideGridMode,
                             icon: st.tvGuideGridMode ? "rectangle.grid.1x2" : "list.bullet"
                         )
+                    }
+                    .buttonStyle(.dialbirdPillFocus)
+                }
+
+                if !st.isMutationRestricted && !st.allEnabledChannels.isEmpty {
+                    Button {
+                        showGroupsSheet = true
+                    } label: {
+                        let grpTitle = st.hiddenGroups.isEmpty
+                            ? model.loc("browse_groups")
+                            : model.loc("browse_groups_hidden_count", Int64(st.hiddenGroups.count))
+                        DialbirdPill(title: grpTitle, isSelected: showGroupsSheet, icon: "line.3.horizontal.decrease.circle")
                     }
                     .buttonStyle(.dialbirdPillFocus)
                 }
@@ -1001,7 +1017,7 @@ struct LiveGuideView: View {
               replay.target.channelId == channel.channelId,
               load.listRevision == channelListRevision,
               lastFilterKey == Self.makeListKey(st, query: pendingQuery ?? st.directorySearchQuery),
-              load.key == "\(windowStart)|\(windowStart + geometry.windowDurationSeconds)|\(st.epgRevision)"
+              load.key == "\(windowStart)|\(windowStart + geometry.windowDurationSeconds)|\(st.epgRevision)|\(st.guideMappingRevision)|\(st.effectiveParentRules.hash())"
         else { return }
         defer { cancelReplayReturn() }
         guard !showChannelOptions, !showCompactInspector, !showKeypadSheet, !showSavedSearchesSheet,
@@ -1041,7 +1057,7 @@ struct LiveGuideView: View {
         let windowStart = geometry.windowStart(nowSec: nowSec, offsetSteps: offset)
         let windowEnd = windowStart + geometry.windowDurationSeconds
         let load = AppleGuideWindowLoad(
-            key: "\(windowStart)|\(windowEnd)|\(st.epgRevision)",
+            key: "\(windowStart)|\(windowEnd)|\(st.epgRevision)|\(st.guideMappingRevision)|\(st.effectiveParentRules.hash())",
             listRevision: channelListRevision, anchorChunk: (restoreIndex ?? gridAnchorIndex) / AppleGuideWindowLoad.pageSize,
             replay: replay
         )
@@ -1847,7 +1863,7 @@ struct LiveGuideView: View {
 
                     if !st.isMutationRestricted {
                         Button(model.loc("common_options")) {
-                            customTitleInput = ch.title
+                            customTitleInput = model.store.resolveDisplayChannelTitle(channel: ch, state: st)
                             customGroupInput = st.channelPrefs[ch.channelId]?.customGroup ?? ""
                             groupingExpanded = false
                             groupingSearchQuery = ""
@@ -2035,7 +2051,7 @@ struct LiveGuideView: View {
                                 .foregroundStyle(theme.accentText)
                         }
 
-                        if grouping.canBePrimary(id: ch.channelId) && st.allEnabledChannels.count > 1 {
+                        if grouping.canBePrimary(id: ch.channelId) {
                             Button(model.loc(groupingExpanded ? "common_hide" : "feed_group_manage")) {
                                 groupingExpanded.toggle()
                                 pendingGroupingChoice = nil
@@ -2139,7 +2155,7 @@ struct LiveGuideView: View {
                     }
                 }
             }
-            .navigationTitle(ch.title)
+            .navigationTitle(model.store.resolveDisplayChannelTitle(channel: ch, state: st))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_close")) { showChannelOptions = false }
@@ -2210,7 +2226,7 @@ struct LiveGuideView: View {
             let nowSec = Int64(Date().timeIntervalSince1970)
             let start = geometry.windowStart(nowSec: nowSec, offsetSteps: gridOffset(nowSec: nowSec, geometry: geometry))
             if isInspectorSplit && curSt.tvGuideGridMode && curSt.activeSection == .tvGuide,
-               loadedGridWindowKey == "\(start)|\(start + geometry.windowDurationSeconds)|\(curSt.epgRevision)",
+               loadedGridWindowKey == "\(start)|\(start + geometry.windowDurationSeconds)|\(curSt.epgRevision)|\(curSt.guideMappingRevision)|\(curSt.effectiveParentRules.hash())",
                let key = lastFocusRestoreKey, key.channelId == cid,
                let program = Self.visibleProgram(
                    startSec: key.programStartEpochSec,
@@ -2615,7 +2631,7 @@ struct LiveGuideView: View {
                     .font(DialbirdTheme.font(12, weight: .bold))
                     .foregroundStyle(theme.accentText)
                     .lineLimit(1)
-                Text(cur?.title ?? (ch.bucket.isEmpty ? model.loc("guide_live_broadcast_title") : ch.bucket))
+                Text(cur?.title ?? (ch.bucket.isEmpty ? model.loc("guide_no_schedule_info") : ch.bucket))
                     .font(DialbirdTheme.font(14, weight: .bold))
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
@@ -3012,9 +3028,7 @@ struct LiveGuideView: View {
 
     @ViewBuilder
     private func providerHealthSheet(_ st: MainUiState) -> some View {
-        ProviderHealthSheetView(state: st) {
-            showProviderHealthSheet = false
-        }
+        ProviderHealthSheet()
     }
 
     private func sectionHeading(_ section: NavSection) -> String {
@@ -3186,164 +3200,96 @@ private struct SavedGuideSearchSheetView: View {
     }
 }
 
-private struct ProviderHealthSheetView: View {
+private struct AppleGroupsSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
+    @Environment(\.dismiss) private var dismiss
 
-    let state: MainUiState
-    let onDismiss: () -> Void
-
-    @State private var selectedSourceId: String = ""
+    @State private var searchQuery = ""
+    @State private var undoSnapshot: [String: GroupPrefEntity]?
 
     var body: some View {
-        let enabledSources = state.sources.filter { $0.enabled }
-        let activeSource = enabledSources.first(where: { $0.id == selectedSourceId }) ?? enabledSources.first
-        let snapshots = model.providerHealthBySource
+        let st = model.uiState
+        let prefs = st.channelPrefs
+        let counts: [String: Int] = {
+            var map: [String: Int] = [:]
+            for ch in st.allEnabledChannels {
+                let raw = prefs[ch.channelId]?.customGroup?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let grp = (raw?.isEmpty == false ? raw! : ch.bucket)
+                if !grp.isEmpty { map[grp, default: 0] += 1 }
+            }
+            return map
+        }()
+        let allNames = counts.keys.sorted()
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = q.isEmpty ? allNames : allNames.filter { $0.localizedCaseInsensitiveContains(q) }
+        let foldedHidden = Set(st.hiddenGroups.map { CatalogSortPolicy.shared.foldGroupKey(raw: $0) })
+        let maxPrefs = Int(ConfigBackupCodec.shared.MAX_GROUP_PREFS)
+        let overLimit = st.groupPrefs.count > maxPrefs || (allNames.count > maxPrefs && st.hiddenGroups.count > maxPrefs)
 
         NavigationStack {
-            Form {
-                if enabledSources.isEmpty {
-                    Text(model.loc("common_no_sources_configured"))
-                        .foregroundStyle(.secondary)
-                } else if let source = activeSource {
-                    let health = snapshots[source.id]
-                    let guide = state.guideHealthBySource[source.id]
-                    let srcType = SourceType.companion.fromString(raw: source.sourceType)
+            List {
+                Section {
+                    TextField(model.loc("browse_groups_search_placeholder"), text: $searchQuery)
+                        .dialbirdTextFieldStyle()
+                    HStack(spacing: 8) {
+                        Button(model.loc("browse_groups_all_on")) {
+                            undoSnapshot = st.groupPrefs
+                            model.store.setGroupsHidden(groupKeys: Set(filtered), hidden: false)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(filtered.isEmpty || st.isMutationRestricted)
 
-                    Section {
-                        Text(model.loc("provider_health_hint"))
-                            .font(DialbirdTheme.font(12))
-                            .foregroundStyle(.secondary)
+                        Button(model.loc("browse_groups_all_off")) {
+                            undoSnapshot = st.groupPrefs
+                            model.store.setGroupsHidden(groupKeys: Set(filtered), hidden: true)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(filtered.isEmpty || st.isMutationRestricted)
 
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(enabledSources, id: \.id) { src in
-                                    Button {
-                                        selectedSourceId = src.id
-                                    } label: {
-                                        DialbirdPill(
-                                            title: src.name.isEmpty ? model.loc("provider_health_fallback") : src.name,
-                                            isSelected: src.id == source.id
-                                        )
-                                    }
-                                    .buttonStyle(.dialbirdPillFocus)
-                                }
+                        Button(model.loc("common_undo")) {
+                            if let snap = undoSnapshot {
+                                undoSnapshot = nil
+                                model.store.restoreGroupPrefsSnapshot(snapshot: snap)
                             }
-                            .padding(.vertical, 2)
                         }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accent)
+                        .disabled(undoSnapshot == nil || st.isMutationRestricted)
                     }
-
-                    Section(source.name.isEmpty ? model.loc("provider_health_fallback") : source.name) {
-                        if let check = health?.check {
-                            let statusText = checkStatusLabel(check.status)
-                            let elapsedText = check.elapsedMs.map { " · \($0.int64Value) ms" } ?? ""
-                            Text("\(statusText)\(elapsedText)")
-                                .font(DialbirdTheme.font(13, weight: .semibold))
-                                .foregroundStyle(check.status == .active || check.status == .playlist ? theme.liveGreen : theme.accentText)
-                        }
-
-                        HStack {
-                            Text(model.loc("provider_health_channels"))
-                            Spacer()
-                            Text("\(source.lastSyncChannelCount)")
-                                .foregroundStyle(.secondary)
-                        }
-
-                        if let guide, guide.epgConfigured {
+                    if overLimit {
+                        Text(model.loc("browse_groups_limit_warning", Int64(maxPrefs)))
+                            .font(.caption)
+                            .foregroundStyle(theme.error)
+                    }
+                }
+                Section {
+                    ForEach(filtered, id: \.self) { grp in
+                        let isHidden = foldedHidden.contains(CatalogSortPolicy.shared.foldGroupKey(raw: grp))
+                        Toggle(isOn: Binding(
+                            get: { !isHidden },
+                            set: { _ in
+                                undoSnapshot = st.groupPrefs
+                                model.store.toggleGroupHidden(groupKey: grp)
+                            }
+                        )) {
                             HStack {
-                                Text(model.loc("provider_health_programs"))
+                                Text(grp)
                                 Spacer()
-                                Text("\(guide.programsKept)")
+                                Text("\(counts[grp] ?? 0)")
                                     .foregroundStyle(.secondary)
                             }
                         }
-
-                        if !source.lastSyncError.isEmpty || !(guide?.lastGuideError ?? "").isEmpty {
-                            Text(model.loc("provider_health_sync_error"))
-                                .font(DialbirdTheme.font(12, weight: .semibold))
-                                .foregroundStyle(theme.error)
-                        }
-
-                        if let guide,
-                           guide.epgConfigured,
-                           guide.programsKept > 0,
-                           guide.maxProgramEndEpochSec > 0 {
-                            let nowSec = Int64(Date().timeIntervalSince1970)
-                            let frozen = guide.maxProgramEndEpochSec <= nowSec
-                                || (guide.lastHorizonAdvanceEpochSec > 0 && nowSec - guide.lastHorizonAdvanceEpochSec >= 172_800)
-                            if frozen {
-                                Text(model.loc("provider_health_epg_frozen"))
-                                    .font(DialbirdTheme.font(12, weight: .semibold))
-                                    .foregroundStyle(theme.warning)
-                            }
-                        }
-
-                        if let health, !health.samples.isEmpty {
-                            if let score = health.reliability?.intValue {
-                                HStack {
-                                    Text(model.loc("provider_health_reliability"))
-                                    Spacer()
-                                    Text("\(score)% (\(health.successes)/\(health.samples.count))")
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            if let median = health.medianStartMs?.int64Value {
-                                HStack {
-                                    Text(model.loc("provider_health_picture"))
-                                    Spacer()
-                                    Text("\(median) ms")
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            let stalls = health.samples.filter { $0.outcome == .stalled }.count
-                            let refusals = health.samples.filter { $0.outcome == .refused || $0.outcome == .busy }.count
-                            let other = max(0, health.samples.count - Int(health.successes) - stalls - refusals)
-                            Text("\(model.loc("provider_health_stalls")): \(stalls) · \(model.loc("provider_health_refusals")): \(refusals) · \(model.loc("provider_health_other")): \(other)")
-                                .font(DialbirdTheme.font(12))
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text(model.loc("provider_health_none"))
-                                .font(DialbirdTheme.font(12))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    Section {
-                        if srcType == .m3uPlaylist || srcType == .xtream {
-                            Button(model.loc("provider_health_run")) {
-                                model.checkProvider(sourceId: source.id)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(theme.accent)
-                            .disabled(health?.check?.status == .checking)
-                        }
-                        if !snapshots.isEmpty {
-                            Button(model.loc("common_clear"), role: .destructive) {
-                                model.clearProviderHealth()
-                            }
-                        }
+                        .disabled(st.isMutationRestricted)
                     }
                 }
             }
-            .navigationTitle(model.loc("provider_health_title"))
+            .navigationTitle(model.loc("browse_channel_groups"))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(model.loc("common_close")) { onDismiss() }
+                    Button(model.loc("common_done")) { dismiss() }
                 }
             }
-        }
-    }
-
-    private func checkStatusLabel(_ status: ProviderCheckStatus) -> String {
-        switch status {
-        case .checking: return model.loc("provider_health_checking")
-        case .active: return model.loc("provider_health_active")
-        case .inactive: return model.loc("provider_health_inactive")
-        case .playlist: return model.loc("provider_health_playlist")
-        case .unsupported: return model.loc("provider_health_unsupported")
-        case .failed: return model.loc("provider_health_failed")
-        case .timeout: return model.loc("provider_health_timeout")
-        default: return model.loc("provider_health_failed")
         }
     }
 }

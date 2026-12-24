@@ -33,6 +33,15 @@ object CatalogSortPolicy {
         a.channel.title.compareTo(b.channel.title)
     }
 
+    const val DEFAULT_GROUP_SORT_ORDER: Int = Int.MAX_VALUE / 2
+
+    /** A1: Single folded group key used everywhere for matching hidden/ordered group preferences. */
+    fun foldGroupKey(raw: String): String = SmartChannelMapper.normalizeProviderText(raw).uppercase()
+
+    /** P16-02: True only when hidden groups actually mask enabled channels (stale hiddenGroups never hide failing-source sync errors). */
+    fun hiddenCausesEmpty(hiddenGroups: Set<String>, allEnabledChannels: List<ChannelEntity>): Boolean =
+        hiddenGroups.isNotEmpty() && allEnabledChannels.isNotEmpty()
+
     fun filterAndSortVisible(
         allEnabled: List<ChannelEntity>,
         hiddenGroups: Set<String>,
@@ -42,17 +51,18 @@ object CatalogSortPolicy {
         countryFilter: CountryFilterConfig = CountryFilterConfig(),
         titleOptimizer: TitleOptimizerConfig = TitleOptimizerConfig(),
         sourceTypeBySourceId: Map<String, String> = emptyMap(),
-        sourcePriorityById: Map<String, Int> = emptyMap(),
+        sourcePriorityById: Map<String, Int>,
+        favoriteChannelIds: Set<String> = emptySet(),
     ): Pair<List<ChannelEntity>, List<String>> {
         if (allEnabled.isEmpty()) return emptyList<ChannelEntity>() to emptyList()
         val sortable = ArrayList<SortableChannel>(allEnabled.size)
-        val defaultOrder = Int.MAX_VALUE / 2
+        val defaultOrder = DEFAULT_GROUP_SORT_ORDER
         val countryActive = countryFilter.isActive
         val compiledTitleOptimizer = if (titleOptimizer.enabled) TitleOptimizer.compile(titleOptimizer) else null
         val foldedBucketCache = HashMap<String, String>(64)
         val groupCountryCache = if (countryActive) HashMap<String, String?>(64) else null
         fun foldBucket(raw: String): String = foldedBucketCache.getOrPut(raw) {
-            SmartChannelMapper.normalizeProviderText(raw).uppercase()
+            foldGroupKey(raw)
         }
         val foldedGroupPrefs = HashMap<String, GroupPrefEntity>(groupPrefs.size)
         for ((k, v) in groupPrefs) {
@@ -76,7 +86,7 @@ object CatalogSortPolicy {
             val effectiveBucket = customGrp ?: ch.bucket
             val hidden = effectiveBucket in hiddenGroups ||
                 (foldedHiddenGroups.isNotEmpty() && foldBucket(effectiveBucket) in foldedHiddenGroups)
-            if (hidden) {
+            if (hidden && ch.channelId !in favoriteChannelIds) {
                 if (ch.visibility == "visible" && ch.canonicalKey.isNotEmpty()) fallbackCanonKeys.add(ch.canonicalKey)
                 return null
             }
@@ -162,7 +172,9 @@ object CatalogSortPolicy {
         for (item in sortable) {
             val ch = item.channel
             visible.add(ch)
-            if (ch.bucket.isNotEmpty()) orderedBuckets.add(ch.bucket)
+            val bucketHidden = ch.bucket in hiddenGroups ||
+                (foldedHiddenGroups.isNotEmpty() && foldBucket(ch.bucket) in foldedHiddenGroups)
+            if (ch.bucket.isNotEmpty() && !bucketHidden) orderedBuckets.add(ch.bucket)
         }
         return visible to orderedBuckets.toList()
     }

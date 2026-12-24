@@ -270,9 +270,6 @@
     <string name="guide_search_hint">नाम या नंबर से लाइव चैनल खोजें, साथ ही लाइव, आगामी और कैच-अप प्रोग्राम खोजें।</string>
     <string name="guide_searching_schedule">शेड्यूल खोजा जा रहा है…</string>
     <string name="guide_search_no_results">कोई मेल खाने वाला चैनल या प्रोग्राम नहीं मिला।</string>
-    <string name="guide_live_broadcast">लाइव प्रसारण</string>
-    <string name="guide_live_broadcast_title">लाइव प्रसारण</string>
-    <string name="guide_live_broadcast_channel">लाइव प्रसारण · %1$s</string>
     <string name="guide_schedule_unavailable">शेड्यूल उपलब्ध नहीं है</string>
     <string name="guide_watch_live">लाइव देखें</string>
     <string name="guide_watch_live_title">लाइव देखें</string>
@@ -2367,4 +2364,17 @@
     <string name="settings_hide_episode_spoilers_subtitle">होम, लॉन्चर पंक्तियों और विवरण में शुरू न किए गए एपिसोड की तस्वीरें और सारांश छिपाएँ।</string>
     <string name="vod_episode_spoiler_hidden">जब तक आप देखना शुरू नहीं करते, सारांश छिपा रहेगा।</string>
     <string name="vod_next_up_badge">अगला</string>
+    <string name="browse_groups_all_on">सभी चालू करें</string>
+    <string name="browse_groups_all_off">सभी बंद करें</string>
+    <string name="browse_groups_search_placeholder">समूह खोजें…</string>
+    <string name="browse_groups_limit_warning">%1$d से अधिक सहेजे गए समूह नियम — बैकअप से पहले कम समूह बंद करें या क्रम रीसेट करें।</string>
+    <string name="source_groups_true_state_hint">जब कुछ सहेजा नहीं गया होता, तो सभी समूह आयात होते हैं। आयात फ़िल्टर बदले बिना समूह छिपाने के लिए गाइड में समूह बटन का उपयोग करें।</string>
+    <string name="source_guide_coverage">%2$d में से %1$d चैनलों के लिए गाइड</string>
+    <string name="source_guide_coverage_unknown">गाइड कवरेज: अज्ञात</string>
+    <string name="source_merged_channels_count">%1$d विलय किए गए</string>
+    <string name="source_syncing_active">सिंक हो रहा है</string>
+    <string name="source_syncing_queued">कतार में</string>
+    <string name="source_epg_offset_suggestion">कार्यक्रम समय %1$d मिनट अलग दिखते हैं। क्या यह गाइड ऑफ़सेट लागू करें?</string>
+    <string name="source_epg_offset_apply">लागू करें</string>
+    <string name="source_epg_offset_dismiss">ख़ारिज करें</string>
 </resources>

@@ -1355,6 +1355,15 @@ interface GroupPrefDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(prefs: List<GroupPrefEntity>)
 
+    @Query("DELETE FROM group_prefs WHERE groupKey IN (:keys)")
+    suspend fun deleteByKeysBatch(keys: List<String>)
+
+    @Transaction
+    suspend fun deleteByKeys(keys: List<String>) {
+        if (keys.isEmpty()) return
+        keys.distinct().chunked(450).forEach { deleteByKeysBatch(it) }
+    }
+
     @Query("DELETE FROM group_prefs")
     suspend fun deleteAll()
 }

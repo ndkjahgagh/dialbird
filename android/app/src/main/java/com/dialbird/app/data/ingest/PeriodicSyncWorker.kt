@@ -517,6 +517,8 @@ class PeriodicSyncWorker(
                         words = titleOptWords,
                     ),
                     sourceTypeBySourceId = sourceTypeMap,
+                    sourcePriorityById = sources.associate { it.id to it.priority },
+                    favoriteChannelIds = favoriteIds.toSet(),
                 )
                 val nowSec = System.currentTimeMillis() / 1000L
                 val priorityIds = LinkedHashSet<String>(favoriteIds.size + recentIds.size).apply {

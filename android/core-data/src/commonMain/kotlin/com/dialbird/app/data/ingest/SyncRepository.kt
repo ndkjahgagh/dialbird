@@ -239,6 +239,9 @@ class SyncRepository(
 
     fun guideHealthSnapshot(): Map<String, SourceGuideHealthEntry> = effectiveGuideHealthStore.snapshot()
 
+    /** A9: Clear any stored offset suggestion for [sourceId] after accepting or dismissing it. */
+    fun clearSuggestedOffset(sourceId: String) = effectiveGuideHealthStore.recordSuggestedOffset(sourceId, 0)
+
     fun recordExtraEpgOutcome(extraEpgId: String, sourceName: String, attemptEpochSec: Long, errorMessage: String?) {
         effectiveGuideHealthStore.recordExtraEpgOutcome(extraEpgId, sourceName, attemptEpochSec, errorMessage)
     }

@@ -18,6 +18,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
@@ -61,6 +63,7 @@ fun SourceGroupFilterDialog(
     var importAll by remember(source.id, saved) { mutableStateOf(false) }
     var attempt by remember(source.id) { mutableIntStateOf(0) }
     val cancelFocus = remember { FocusRequester() }
+    val listEntryFocus = remember { FocusRequester() }
 
     LaunchedEffect(source.id, attempt) {
         loading = true
@@ -68,6 +71,11 @@ fun SourceGroupFilterDialog(
         val res = runSuspendCatching { onLoadGroups() }
         res.onSuccess { list ->
             groups = list
+            // A2: For an already-imported source with no saved filter, everything is imported so show
+            // all rows visually ON without altering a brand-new draft picker's explicit choice flow.
+            if (saved.isEmpty() && !corruptFilter && source.lastSyncEpochSec > 0L && list.isNotEmpty()) {
+                importAll = true
+            }
             loading = false
         }.onFailure {
             loadError = getString(Res.string.source_groups_load_failed)
@@ -138,6 +146,11 @@ fun SourceGroupFilterDialog(
             color = DialbirdTextMuted,
             fontSize = 13.sp,
         )
+        Text(
+            text = stringResource(Res.string.source_groups_true_state_hint),
+            color = DialbirdTextMuted,
+            fontSize = 12.sp,
+        )
         if (exceedsGroupLimit) {
             Text(
                 text = stringResource(Res.string.source_groups_limit, SourceGroupFilter.MAX_ALLOWED_GROUPS, selectedKeys.size),
@@ -151,7 +164,11 @@ fun SourceGroupFilterDialog(
             onValueChange = { search = it },
             label = { Text(stringResource(Res.string.source_groups_search_label)) },
             singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusProperties {
+                    if (loaded && filtered.isNotEmpty()) down = listEntryFocus
+                },
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             DialbirdActionPill(
@@ -197,7 +214,8 @@ fun SourceGroupFilterDialog(
                 ) {
                     items(filtered, key = { it }, contentType = { "source_group" }) { key ->
                         val g = rows.getValue(key)
-                        val isSelected = key in selectedKeys
+                        val isSelected = importAll || key in selectedKeys
+                        val isFirstRow = key == filtered.firstOrNull()
                         DialbirdActionPill(
                             label = when {
                                 key !in available -> stringResource(Res.string.source_groups_unavailable, g.groupName)
@@ -208,7 +226,9 @@ fun SourceGroupFilterDialog(
                             selectable = true,
                             role = Role.Checkbox,
                             accentTint = DialbirdGold,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .let { if (isFirstRow) it.focusRequester(listEntryFocus) else it },
                         ) {
                             select(if (isSelected) selectedKeys - key else selectedKeys + key)
                         }

@@ -387,6 +387,51 @@ class SourceSyncController(
 
     fun readGuideHealthSnapshot() = syncRepository.readGuideHealthSnapshot()
 
+    /** A9: Apply a suggested EPG offset (minutes) using a metadata-only save (zero download). */
+    fun acceptSuggestedEpgOffset(sourceId: String, offsetMinutes: Int) {
+        if (ui.value.isMutationRestricted) {
+            showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+            return
+        }
+        val cleanId = sourceId.trim()
+        if (cleanId.isEmpty()) return
+        val clamped = offsetMinutes.coerceIn(-720, 720)
+        scope.launch(ioDispatcher) {
+            val existing = db.playlistSourceDao().getById(cleanId) ?: return@launch
+            db.playlistSourceDao().updateSourceMetadata(
+                id = existing.id,
+                name = existing.name,
+                priority = existing.priority,
+                epgOffsetMinutes = clamped,
+                manualExpiryEpochSec = existing.manualExpiryEpochSec,
+                maxConnections = existing.maxConnections,
+            )
+            syncRepository.clearSuggestedOffset(cleanId)
+            host.onGuideHealthUpdated()
+            withContext(mainImmediate) {
+                ui.update { cur ->
+                    cur.copy(
+                        guideMappingRevision = cur.guideMappingRevision + 1,
+                        guideHealthBySource = syncRepository.readGuideHealthSnapshot(),
+                    )
+                }
+            }
+        }
+    }
+
+    /** A9: Dismiss a suggested EPG offset without modifying the provider configuration. */
+    fun dismissSuggestedEpgOffset(sourceId: String) {
+        val cleanId = sourceId.trim()
+        if (cleanId.isEmpty()) return
+        scope.launch(ioDispatcher) {
+            syncRepository.clearSuggestedOffset(cleanId)
+            host.onGuideHealthUpdated()
+            withContext(mainImmediate) {
+                ui.update { cur -> cur.copy(guideHealthBySource = syncRepository.readGuideHealthSnapshot()) }
+            }
+        }
+    }
+
     /** The VM's own idle-status writes (catalogue projection, startup cache hydrate, language change). */
     fun publishSyncStatusText(text: String) {
         _syncStatusText.value = text

@@ -290,6 +290,7 @@ class Phase0aFeaturesTest {
                 includeUntagged = false,
                 mode = CountryFilterMode.EXCLUDE_SELECTED,
             ),
+            sourcePriorityById = emptyMap(),
         )
         assertEquals(listOf("ch_us_b"), visible.map { it.channelId })
     }

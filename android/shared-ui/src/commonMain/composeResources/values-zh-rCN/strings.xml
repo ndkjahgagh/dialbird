@@ -247,9 +247,6 @@
     <string name="guide_search_hint">按名称或频道号搜索直播频道，以及正在播出、即将播出和回看节目。</string>
     <string name="guide_searching_schedule">正在搜索节目单…</string>
     <string name="guide_search_no_results">未找到匹配的频道或节目。</string>
-    <string name="guide_live_broadcast">直播节目</string>
-    <string name="guide_live_broadcast_title">直播节目</string>
-    <string name="guide_live_broadcast_channel">直播节目 · %1$s</string>
     <string name="guide_schedule_unavailable">暂无节目单</string>
     <string name="guide_watch_live">观看直播</string>
     <string name="guide_watch_live_title">观看直播</string>
@@ -2331,4 +2328,17 @@
     <string name="settings_hide_episode_spoilers_subtitle">在首页、桌面推荐行和详情页隐藏尚未开始观看剧集的剧照和简介。</string>
     <string name="vod_episode_spoiler_hidden">开始观看前隐藏简介。</string>
     <string name="vod_next_up_badge">接下来</string>
+    <string name="browse_groups_all_on">全部开启</string>
+    <string name="browse_groups_all_off">全部关闭</string>
+    <string name="browse_groups_search_placeholder">搜索分组…</string>
+    <string name="browse_groups_limit_warning">已保存的分组规则超过 %1$d 条 — 备份前请减少关闭的分组或重置排序。</string>
+    <string name="source_groups_true_state_hint">未保存任何选择时，将导入所有分组。如需隐藏分组而不更改导入筛选器，请使用指南中的“分组”按钮。</string>
+    <string name="source_guide_coverage">%2$d 个频道中有 %1$d 个有节目表</string>
+    <string name="source_guide_coverage_unknown">节目表覆盖：未知</string>
+    <string name="source_merged_channels_count">%1$d 个已合并</string>
+    <string name="source_syncing_active">同步中</string>
+    <string name="source_syncing_queued">排队中</string>
+    <string name="source_epg_offset_suggestion">节目时间似乎偏移了 %1$d 分钟。是否应用此偏移？</string>
+    <string name="source_epg_offset_apply">应用</string>
+    <string name="source_epg_offset_dismiss">忽略</string>
 </resources>

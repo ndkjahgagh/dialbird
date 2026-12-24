@@ -74,6 +74,8 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.ingest.GuideHealthStatus
 import com.dialbird.app.data.ingest.GuideHealthSummary
+import com.dialbird.app.data.mapping.CatalogSortPolicy
+import com.dialbird.app.ui.browse.BrowseGroupsAndOrderDialog
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.store.channelPositions
@@ -537,6 +539,8 @@ fun TvGuideScreen(
     var modalRestoreTarget by remember { mutableStateOf<GuideFocusRestoreTarget?>(null) }
     var modalRestoreSeq by remember { mutableIntStateOf(0) }
     var showGuideSearch by remember(state.activeProfile.id) { mutableStateOf(false) }
+    var showGroupsDialog by remember(state.activeProfile.id) { mutableStateOf(false) }
+    var groupsReorderName by remember(state.activeProfile.id) { mutableStateOf<String?>(null) }
     var showDateJump by remember { mutableStateOf(false) }
     val dateJumpFocus = remember { FocusRequester() }
     val windowStep = rememberSaveable { mutableIntStateOf(0) }
@@ -554,7 +558,7 @@ fun TvGuideScreen(
         else -> null
     }
     val hasFullscreenLiveVideo = state.singlePlayer.isSinglePlayerOpen && state.singlePlayer.isLiveStream
-    val hasAnyGuideModal = contextChannel != null || detailTarget != null || recordingTarget != null || showGuideSearch || showDateJump
+    val hasAnyGuideModal = contextChannel != null || detailTarget != null || recordingTarget != null || showGuideSearch || showGroupsDialog || showDateJump
     var prevModalOpen by remember { mutableStateOf(false) }
     LaunchedEffect(hasAnyGuideModal) {
         if (prevModalOpen && !hasAnyGuideModal && modalRestoreTarget != null) {
@@ -644,33 +648,8 @@ fun TvGuideScreen(
         }
     }
 
-    val listItemIndex = remember(
-        targetChannelId,
-        compactGuide,
-        canChooseDensity,
-        displayedChannels,
-        state.tvGuideGridMode,
-        isPhoneCompact,
-        state.previewInGuide,
-        state.autoPreviewInGuide,
-        state.cast.isConnectingOrConnected,
-        state.guidePreviewChannelId,
-    ) {
-        val rowIdx = targetChannelId?.let(rowIndexById::get) ?: -1
-        if (rowIdx < 0) {
-            -1
-        } else {
-            val hasScrollableSpotlight = state.tvGuideGridMode && !canChooseDensity &&
-                !isPhoneCompact &&
-                !shouldShowPinnedGuideSpotlight(
-                    isPhoneCompact = isPhoneCompact,
-                    previewInGuide = state.previewInGuide,
-                    autoPreviewInGuide = state.autoPreviewInGuide,
-                    isCastActive = state.cast.isConnectingOrConnected,
-                    guidePreviewChannelId = state.guidePreviewChannelId,
-                )
-            rowIdx + if (hasScrollableSpotlight) 1 else 0
-        }
+    val listItemIndex = remember(targetChannelId, rowIndexById) {
+        targetChannelId?.let(rowIndexById::get) ?: -1
     }
     RestoreChannelFocusEffect(
         pendingRestore = state.pendingDirectoryFocusRestore && !(state.tvGuideGridMode && state.lastReturnedProgramStartSec != null),
@@ -816,6 +795,23 @@ fun TvGuideScreen(
                     item(key = "div_guide_actions") {
                         Spacer(Modifier.width(1.dp).height(22.dp).background(DialbirdCardDivider))
                     }
+                    if (!state.isMutationRestricted && state.allEnabledChannels.isNotEmpty()) {
+                        item(key = "act_groups") {
+                            DialbirdActionPill(
+                                label = if (state.hiddenGroups.isEmpty()) {
+                                    stringResource(Res.string.browse_groups)
+                                } else {
+                                    stringResource(Res.string.browse_groups_hidden_count, state.hiddenGroups.size)
+                                },
+                                selected = showGroupsDialog,
+                                maxLines = 1,
+                                onClick = {
+                                    groupsReorderName = null
+                                    showGroupsDialog = true
+                                },
+                            )
+                        }
+                    }
                     item(key = "flt_all") {
                         DialbirdActionPill(
                             label = stringResource(Res.string.guide_all_count, allChannels.size),
@@ -934,8 +930,9 @@ fun TvGuideScreen(
                     }
                     return@Column
                 }
+                val hiddenCausesEmpty = CatalogSortPolicy.hiddenCausesEmpty(state.hiddenGroups, state.allEnabledChannels)
                 val failingSources = state.sources.filter { it.enabled && it.lastSyncError.isNotBlank() }
-                val hasZeroChannelErrors = !resetFilter && !state.isSyncing && failingSources.isNotEmpty()
+                val hasZeroChannelErrors = !resetFilter && !state.isSyncing && !hiddenCausesEmpty && failingSources.isNotEmpty()
                 if (hasZeroChannelErrors) {
                     val primaryCause = failingSources.first().lastSyncError.lineSequence().firstOrNull()?.trim().orEmpty()
                     val summaryText = if (failingSources.size > 1) {
@@ -1009,6 +1006,7 @@ fun TvGuideScreen(
                         showReplaysOnly -> Res.string.guide_no_replays_body
                         showFavoritesOnly -> Res.string.guide_no_favorites_body
                         resetFilter -> Res.string.guide_no_group_channels_body
+                        hiddenCausesEmpty -> Res.string.browse_choose_groups_body
                         else -> Res.string.guide_no_channels_body
                     },
                 )
@@ -1019,6 +1017,7 @@ fun TvGuideScreen(
                             showReplaysOnly -> Res.string.guide_no_replays_title
                             showFavoritesOnly -> Res.string.guide_no_favorites_title
                             resetFilter -> Res.string.guide_no_group_channels_title
+                            hiddenCausesEmpty -> Res.string.browse_no_visible_groups
                             else -> Res.string.guide_no_channels_title
                         },
                     ),
@@ -1026,15 +1025,21 @@ fun TvGuideScreen(
                     actionLabel = when {
                         resetFilter -> stringResource(Res.string.guide_show_all_channels)
                         state.isSyncing -> null
+                        hiddenCausesEmpty && !state.isMutationRestricted -> stringResource(Res.string.browse_choose_groups)
                         else -> stringResource(Res.string.common_sync_now_lower)
                     },
                     onAction = {
-                        if (resetFilter) {
-                            viewModel.setTvGuideFavoritesOnly(false)
-                            viewModel.setTvGuideReplaysOnly(false)
-                            viewModel.selectBucket(null)
-                        } else {
-                            viewModel.syncAllSources()
+                        when {
+                            resetFilter -> {
+                                viewModel.setTvGuideFavoritesOnly(false)
+                                viewModel.setTvGuideReplaysOnly(false)
+                                viewModel.selectBucket(null)
+                            }
+                            hiddenCausesEmpty && !state.isMutationRestricted -> {
+                                groupsReorderName = null
+                                showGroupsDialog = true
+                            }
+                            else -> viewModel.syncAllSources()
                         }
                     },
                 )
@@ -1325,6 +1330,19 @@ fun TvGuideScreen(
             showAsInspector = state.isTvDevice,
             isSyntheticCatchupEligible = syntheticCatchupEligible,
             canSaveCatchup = canSaveArchive,
+        )
+    }
+
+    if (showGroupsDialog) {
+        BrowseGroupsAndOrderDialog(
+            state = state,
+            viewModel = viewModel,
+            reorderGroupName = groupsReorderName,
+            onChangeReorderGroup = { groupsReorderName = it },
+            onDismiss = {
+                groupsReorderName = null
+                showGroupsDialog = false
+            },
         )
     }
 

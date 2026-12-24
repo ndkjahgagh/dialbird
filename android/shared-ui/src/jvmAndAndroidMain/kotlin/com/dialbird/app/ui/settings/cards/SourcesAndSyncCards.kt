@@ -43,6 +43,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dialbird.app.ui.collectAsStateMultiplatform
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.BackgroundSyncPolicy
@@ -184,6 +186,8 @@ internal fun SourcesSettingsCard(
             )
         }
         if (state.sources.isNotEmpty()) {
+            val activeSyncSourceId by viewModel.sync.activeSyncSourceId.collectAsStateMultiplatform()
+            val queuedSyncSourceIds by viewModel.sync.queuedSyncSourceIds.collectAsStateMultiplatform()
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (src in state.sources) {
                     key(src.id) {
@@ -197,6 +201,10 @@ internal fun SourcesSettingsCard(
                             activeTimeZone = activeTimeZone,
                             use24HourTime = state.use24HourTime,
                             isSyncing = state.isSyncing,
+                            isActiveSyncSource = activeSyncSourceId == src.id,
+                            isQueuedSyncSource = src.id in queuedSyncSourceIds,
+                            onApplySuggestedOffset = { mins -> viewModel.acceptSuggestedEpgOffset(src.id, mins) },
+                            onDismissSuggestedOffset = { viewModel.dismissSuggestedEpgOffset(src.id) },
                             editFocusRequester = focusRestore.rememberRequester(srcEditKey),
                             filterFocusRequester = focusRestore.rememberRequester(srcFilterKey),
                             deleteFocusRequester = focusRestore.rememberRequester(srcDelKey),
@@ -533,6 +541,10 @@ private fun SourceEntryCard(
     activeTimeZone: TimeZone = TimeZone.getDefault(),
     use24HourTime: Boolean = false,
     isSyncing: Boolean,
+    isActiveSyncSource: Boolean = false,
+    isQueuedSyncSource: Boolean = false,
+    onApplySuggestedOffset: (Int) -> Unit = {},
+    onDismissSuggestedOffset: () -> Unit = {},
     editFocusRequester: FocusRequester? = null,
     filterFocusRequester: FocusRequester? = null,
     deleteFocusRequester: FocusRequester? = null,
@@ -608,6 +620,11 @@ private fun SourceEntryCard(
                         modifier = Modifier.align(Alignment.CenterVertically),
                     )
                     DialbirdMetadataTag(typeLabel, if (source.enabled) DialbirdAccentText else DialbirdTextMuted)
+                    if (isActiveSyncSource) {
+                        DialbirdMetadataTag(stringResource(Res.string.source_syncing_active), DialbirdLiveGreen)
+                    } else if (isQueuedSyncSource) {
+                        DialbirdMetadataTag(stringResource(Res.string.source_syncing_queued), DialbirdGold)
+                    }
                     if (filteredGroupCount > 0) {
                         DialbirdMetadataTag(
                             text = pluralStringResource(Res.plurals.source_groups_badge_active, filteredGroupCount, filteredGroupCount),
@@ -649,6 +666,46 @@ private fun SourceEntryCard(
                     style = TabularTextStyle,
                     fontSize = 12.sp,
                 )
+                // A6: Show guide coverage (matched / total visible) and merged standby count.
+                val coverageText = if (guideHealthEntry != null && guideHealthEntry.matchedChannels >= 0 && guideHealthEntry.guideChannels >= 0) {
+                    stringResource(Res.string.source_guide_coverage, guideHealthEntry.matchedChannels, guideHealthEntry.guideChannels)
+                } else {
+                    stringResource(Res.string.source_guide_coverage_unknown)
+                }
+                val mergedSuffix = if (guideHealthEntry != null && guideHealthEntry.mergedChannels > 0) {
+                    " · " + stringResource(Res.string.source_merged_channels_count, guideHealthEntry.mergedChannels)
+                } else ""
+                Text(
+                    text = coverageText + mergedSuffix,
+                    color = DialbirdTextSubtle,
+                    style = TabularTextStyle,
+                    fontSize = 12.sp,
+                )
+                // A9: Suggested guide offset (never auto-applied; saves via metadata without download).
+                val suggestedOffset = guideHealthEntry?.suggestedEpgOffsetMinutes ?: 0
+                if (source.enabled && suggestedOffset != 0) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = stringResource(Res.string.source_epg_offset_suggestion, suggestedOffset),
+                            color = DialbirdGold,
+                            fontSize = 12.sp,
+                            modifier = Modifier.align(Alignment.CenterVertically),
+                        )
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.source_epg_offset_apply),
+                            selected = true,
+                            accentTint = DialbirdGold,
+                            onClick = { onApplySuggestedOffset(suggestedOffset) },
+                        )
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.source_epg_offset_dismiss),
+                            onClick = onDismissSuggestedOffset,
+                        )
+                    }
+                }
                 val neverLabel = stringResource(Res.string.guide_health_never)
                 val playlistSyncSec = guideHealthEntry?.lastPlaylistSyncEpochSec?.takeIf { it > 0L }
                     ?: source.lastSyncEpochSec.takeIf { it > 0L } ?: 0L

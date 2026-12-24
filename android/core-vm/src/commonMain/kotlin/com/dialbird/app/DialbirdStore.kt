@@ -41,6 +41,7 @@ import com.dialbird.app.data.config.UserSyncSecretStore
 import com.dialbird.app.data.config.UxPreferencesStore
 import com.dialbird.app.data.config.VodWatchlistItem
 import com.dialbird.app.data.config.WebDavSyncTransport
+import com.dialbird.app.data.db.GroupPrefEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.DialbirdDatabase
@@ -1088,6 +1089,10 @@ class DialbirdStore(
         catalogProjection.toggleFavorite(channelId, channelTitle)
     fun moveFavoriteOrder(channelId: String, delta: Int) = catalogProjection.moveFavoriteOrder(channelId, delta)
     fun toggleGroupHidden(groupKey: String) = catalogProjection.toggleGroupHidden(groupKey)
+    fun setGroupsHidden(groupKeys: Set<String>, hidden: Boolean) = catalogProjection.setGroupsHidden(groupKeys, hidden)
+    fun restoreGroupPrefsSnapshot(snapshot: Map<String, GroupPrefEntity>) = catalogProjection.restoreGroupPrefsSnapshot(snapshot)
+    fun acceptSuggestedEpgOffset(sourceId: String, offsetMinutes: Int) = sync.acceptSuggestedEpgOffset(sourceId, offsetMinutes)
+    fun dismissSuggestedEpgOffset(sourceId: String) = sync.dismissSuggestedEpgOffset(sourceId)
     fun moveGroupOrder(groupKey: String, delta: Int) = catalogProjection.moveGroupOrder(groupKey, delta)
     fun setChannelHidden(channelId: String, hidden: Boolean, title: String = "") =
         catalogProjection.setChannelHidden(channelId, hidden, title)

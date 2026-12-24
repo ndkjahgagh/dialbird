@@ -293,9 +293,6 @@
     <string name="guide_search_hint">Recherchez des chaînes par nom ou numéro, ainsi que les émissions en direct, à venir et en rattrapage.</string>
     <string name="guide_searching_schedule">Recherche dans le programme…</string>
     <string name="guide_search_no_results">Aucune chaîne ni aucun programme correspondant trouvé.</string>
-    <string name="guide_live_broadcast">Diffusion en direct</string>
-    <string name="guide_live_broadcast_title">Diffusion en direct</string>
-    <string name="guide_live_broadcast_channel">Direct · %1$s</string>
     <string name="guide_schedule_unavailable">Programme indisponible</string>
     <string name="guide_watch_live">Regarder en direct</string>
     <string name="guide_watch_live_title">Regarder en direct</string>
@@ -2403,4 +2400,17 @@
     <string name="settings_hide_episode_spoilers_subtitle">Masque les images et résumés des épisodes non commencés dans Accueil, le lanceur et les détails.</string>
     <string name="vod_episode_spoiler_hidden">Résumé masqué jusqu'au début de la lecture.</string>
     <string name="vod_next_up_badge">À suivre</string>
+    <string name="browse_groups_all_on">Tout activer</string>
+    <string name="browse_groups_all_off">Tout désactiver</string>
+    <string name="browse_groups_search_placeholder">Rechercher des groupes…</string>
+    <string name="browse_groups_limit_warning">Plus de %1$d règles de groupe enregistrées : désactivez moins de groupes ou réinitialisez l'ordre avant de sauvegarder.</string>
+    <string name="source_groups_true_state_hint">Si rien n'est enregistré, tous les groupes sont importés. Utilisez le bouton Groupes du guide pour masquer des groupes sans modifier le filtre d'importation.</string>
+    <string name="source_guide_coverage">Guide pour %1$d sur %2$d chaînes</string>
+    <string name="source_guide_coverage_unknown">Couverture du guide : inconnue</string>
+    <string name="source_merged_channels_count">%1$d fusionnés</string>
+    <string name="source_syncing_active">Synchronisation</string>
+    <string name="source_syncing_queued">En file d'attente</string>
+    <string name="source_epg_offset_suggestion">Les horaires semblent décalés de %1$d min. Appliquer ce décalage ?</string>
+    <string name="source_epg_offset_apply">Appliquer</string>
+    <string name="source_epg_offset_dismiss">Ignorer</string>
 </resources>

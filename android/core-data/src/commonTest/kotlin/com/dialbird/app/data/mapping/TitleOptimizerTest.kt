@@ -123,6 +123,7 @@ class TitleOptimizerTest {
             listOf(raw, renamed, managed), emptySet(), emptyMap(),
             mapOf("user" to ChannelPrefEntity("user", customTitle = "My ESPN 4K")),
             sourceTypeBySourceId = mapOf("a" to SourceType.XTREAM.name, "dispatcharr" to SourceType.DISPATCHARR.name),
+            sourcePriorityById = emptyMap(),
         ).first.associateBy { it.channelId }
         assertEquals(raw.copy(title = "ESPN"), rows["id"])
         assertEquals("My ESPN 4K", rows["user"]?.title)

@@ -766,7 +766,6 @@ internal fun VirtualizedTimelineEpgView(
                 isCastActive = state.cast.isConnectingOrConnected,
                 guidePreviewChannelId = state.guidePreviewChannelId,
             )
-        val showScrollableSpotlight = !compactGuide && !isPhoneCompact && !showPinnedSpotlight
 
         val navigateFromSpotlightUp: () -> Boolean = {
             if (filterBarFocusRequester != null) {
@@ -1042,7 +1041,7 @@ internal fun VirtualizedTimelineEpgView(
         }
 
         // Virtualized Channel + Program Grid with isolated Now Line overlay
-        val headerItemOffset = if (showScrollableSpotlight) 1 else 0
+        val headerItemOffset = 0
         var activeModalRestore by remember { mutableStateOf<GuideFocusRestoreTarget?>(null) }
         // The target is set when opening a dialog. Only the dismissal sequence triggers a return.
         LaunchedEffect(modalRestoreSeq) {
@@ -1285,7 +1284,7 @@ internal fun VirtualizedTimelineEpgView(
             } else null
             val navigateAboveTopRow: () -> Boolean = {
                 pendingEdgeRestore = null
-                val spotShown = showPinnedSpotlight || showScrollableSpotlight
+                val spotShown = showPinnedSpotlight
                 if (spotShown && spotlightActionFocusRequester != null &&
                     runCatching { spotlightActionFocusRequester.requestFocus() }.getOrDefault(false)
                 ) {
@@ -1349,51 +1348,6 @@ internal fun VirtualizedTimelineEpgView(
                 verticalArrangement = Arrangement.spacedBy(gridRowSpacingDp),
                 contentPadding = PaddingValues(bottom = if (state.isTvDevice && fittedTvRowHeightDp != null) 0.dp else 24.dp),
             ) {
-                if (showScrollableSpotlight) {
-                    item(key = "guide_spotlight_header", contentType = "guide_spotlight_header") {
-                        GuideSpotlightBanner(
-                            onRecordProgram = onRecordProgram,
-                            spotlightState = spotlightState,
-                            channels = channels,
-                            activePreview = activePreview,
-                            previewAllowed = previewAllowed,
-                            guidePreviewChannelId = state.guidePreviewChannelId,
-                            failedPreviewChannelId = failedPreviewChannelId,
-                            autoPreviewEnabled = state.autoPreviewInGuide,
-                            reservePreviewFrame = false,
-                            lazySliceSlot = lazySliceSlot,
-                            epgByChannelId = state.epgByChannelId,
-                            favoriteChannelIds = state.favoriteChannelIds,
-                            nowSecState = nowSecState,
-                            activeTimeZone = activeTimeZone,
-                            use24HourTime = state.use24HourTime,
-                            isPhoneCompact = isPhoneCompact,
-                            viewModel = viewModel,
-                            onToggleFavorite = onToggleFavorite,
-                            allowCatchup = allowCatchup,
-                            catchupCapableSourceIds = state.catchupCapableSourceIds,
-                            reminders = state.reminders,
-                            recordings = state.recordings,
-                            dispatcharrRecordings = state.dispatcharrRecordings,
-                            canManageReminders = canMutate,
-                            onToggleReminder = onToggleReminder,
-                            onOpenProgramDetail = { ch, prog -> onOpenProgramDetail(ch, prog, null) },
-                            onStopPreview = {
-                                userStoppedPreviewChannelId = state.guidePreviewChannelId
-                                failedPreviewChannelId = null
-                                viewModel.stopGuidePreview(restoreDirectoryFocus = state.isTvDevice)
-                            },
-                            onRetryPreview = { ch ->
-                                failedPreviewChannelId = null
-                                userStoppedPreviewChannelId = null
-                                viewModel.previewChannelInGuide(ch)
-                            },
-                            actionFocusRequester = spotlightActionFocusRequester,
-                            onNavigateUp = navigateFromSpotlightUp,
-                            onNavigateDown = navigateFromSpotlightDown,
-                        )
-                    }
-                }
                 items(channels.size, key = { channels[it].channelId }, contentType = { "guide_channel_row" }) { rowIdx ->
                     val ch = channels[rowIdx]
                     val rowLazySlice = lazySliceSlot(ch.channelId).value
@@ -2033,7 +1987,7 @@ private fun TimelineChannelRowVirtualized(
             maxOf(measuredLineDp, (minBase * fontScale).dp)
         }
     }
-    val liveBroadcastFallback = stringResource(Res.string.guide_live_broadcast_channel, channel.title)
+    val liveBroadcastFallback = stringResource(Res.string.guide_no_schedule_info)
     val resolvedNoScheduleLabel = noScheduleLabel.ifEmpty { stringResource(Res.string.guide_no_schedule_info) }
     val resolvedSchedulePendingLabel = schedulePendingLabel.ifEmpty { stringResource(Res.string.guide_schedule_pending) }
     val resolvedLoadingLabel = loadingScheduleLabel.ifEmpty { stringResource(Res.string.common_loading) }

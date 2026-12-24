@@ -193,6 +193,7 @@ class DispatcharrIngestTest {
             countryFilter = CountryFilterConfig(allowedCountries = setOf("FR"), includeUntagged = false),
             titleOptimizer = TitleOptimizerConfig(enabled = true),
             sourceTypeBySourceId = mapOf(source.id to "DISPATCHARR"),
+            sourcePriorityById = mapOf(source.id to source.priority),
         )
         assertEquals(rows.size, visible.size)
         assertEquals("US: Example CBS 3 HD", visible.first { it.channelNumber == 103 }.title)

@@ -305,7 +305,7 @@ struct ChannelGroupingSheet: View {
 
                 if let primary = activePrimary {
                     let isManaged = grouping.isManaged(id: primary.channelId)
-                    let canManage = grouping.canBePrimary(id: primary.channelId) && st.allEnabledChannels.count > 1
+                    let canManage = grouping.canBePrimary(id: primary.channelId)
 
                     Section(primary.title) {
                         if isManaged {

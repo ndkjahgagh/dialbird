@@ -184,6 +184,9 @@ struct SourceGroupPicker: View {
             } else {
                 Text(model.loc("source_groups_choose_hint"))
             }
+            Text(model.loc("source_groups_true_state_hint"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
             TextField(model.loc("source_groups_search_label"), text: $query)
                 .autocorrectionDisabled()
             importAllButton

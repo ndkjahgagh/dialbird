@@ -74,7 +74,7 @@ class FailoverProviderPenaltyTest {
         ))
         val projected = separate.project(raw.reversed(), sources)
         val rows = projected.associateBy { it.channelId }
-        val visible = CatalogSortPolicy.filterAndSortVisible(projected, emptySet(), emptyMap(), emptyMap()).first
+        val visible = CatalogSortPolicy.filterAndSortVisible(projected, emptySet(), emptyMap(), emptyMap(), sourcePriorityById = emptyMap()).first
         assertEquals(setOf(current.channelId, third.channelId), visible.map { it.channelId }.toSet())
 
         val index = SportsChannelMatcher.CatalogIndex(projected, bySource, emptyMap(), emptyMap())

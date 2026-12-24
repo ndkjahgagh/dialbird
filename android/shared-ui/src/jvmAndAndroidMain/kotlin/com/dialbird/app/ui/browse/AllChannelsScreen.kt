@@ -538,13 +538,17 @@ fun AllChannelsScreen(
                 val failingSources = remember(state.sources) {
                     state.sources.filter { it.enabled && it.lastSyncError.isNotBlank() }
                 }
-                val hasZeroChannelErrors = !hasFilter && !state.isSyncing && state.hiddenGroups.isEmpty() && failingSources.isNotEmpty()
+                val hiddenCausesEmpty = com.dialbird.app.data.mapping.CatalogSortPolicy.hiddenCausesEmpty(
+                    state.hiddenGroups,
+                    state.allEnabledChannels,
+                )
+                val hasZeroChannelErrors = !hasFilter && !state.isSyncing && !hiddenCausesEmpty && failingSources.isNotEmpty()
                 val baseBody = stringResource(
                     when {
                         hasFilter -> Res.string.browse_try_different_search
                         state.sources.isEmpty() -> Res.string.browse_connect_source_body
                         state.isSyncing -> Res.string.browse_channel_list_syncing
-                        state.hiddenGroups.isNotEmpty() -> Res.string.browse_choose_groups_body
+                        hiddenCausesEmpty -> Res.string.browse_choose_groups_body
                         else -> Res.string.browse_check_source_sync
                     },
                 )
@@ -559,7 +563,7 @@ fun AllChannelsScreen(
                             hasFilter -> Res.string.browse_no_matching_channels
                             state.sources.isEmpty() -> Res.string.browse_add_first_source
                             state.isSyncing -> Res.string.guide_loading_channels_title
-                            state.hiddenGroups.isNotEmpty() -> Res.string.browse_no_visible_groups
+                            hiddenCausesEmpty -> Res.string.browse_no_visible_groups
                             else -> Res.string.guide_no_channels_title
                         },
                     ),
@@ -567,7 +571,7 @@ fun AllChannelsScreen(
                     actionLabel = when {
                         hasFilter -> stringResource(Res.string.browse_clear_filters)
                         state.isSyncing -> null
-                        state.hiddenGroups.isNotEmpty() && !state.isMutationRestricted -> stringResource(Res.string.browse_choose_groups)
+                        hiddenCausesEmpty && !state.isMutationRestricted -> stringResource(Res.string.browse_choose_groups)
                         else -> stringResource(Res.string.common_open_settings)
                     },
                     onAction = {
@@ -576,7 +580,7 @@ fun AllChannelsScreen(
                                 viewModel.setDirectorySearchQuery("")
                                 viewModel.setDirectoryFavoritesOnly(false)
                             }
-                            state.hiddenGroups.isNotEmpty() && !state.isMutationRestricted -> showGroupsDialog = true
+                            hiddenCausesEmpty && !state.isMutationRestricted -> showGroupsDialog = true
                             else -> viewModel.selectSection(NavSection.SETTINGS)
                         }
                     },

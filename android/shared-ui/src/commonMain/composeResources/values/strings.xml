@@ -284,9 +284,6 @@
     <string name="guide_search_hint">Search live channels by name or number, plus live, upcoming, and catch-up programs.</string>
     <string name="guide_searching_schedule">Searching schedule…</string>
     <string name="guide_search_no_results">No matching channels or programs found.</string>
-    <string name="guide_live_broadcast">Live broadcast</string>
-    <string name="guide_live_broadcast_title">Live Broadcast</string>
-    <string name="guide_live_broadcast_channel">Live Broadcast · %1$s</string>
     <string name="guide_schedule_unavailable">Schedule unavailable</string>
     <string name="guide_watch_live">Watch live</string>
     <string name="guide_watch_live_title">Watch Live</string>
@@ -2381,4 +2378,17 @@
     <string name="settings_hide_episode_spoilers_subtitle">Hide stills and summaries for episodes you have not started across Home, launcher rows, and details.</string>
     <string name="vod_episode_spoiler_hidden">Summary hidden until you start watching.</string>
     <string name="vod_next_up_badge">Next Up</string>
+    <string name="browse_groups_all_on">All on</string>
+    <string name="browse_groups_all_off">All off</string>
+    <string name="browse_groups_search_placeholder">Search groups…</string>
+    <string name="browse_groups_limit_warning">Over %1$d saved group rules — turn off fewer groups or reset ordering before backing up.</string>
+    <string name="source_groups_true_state_hint">When nothing is saved, all groups are imported. Use the Groups button in the guide to hide groups without changing your import filter.</string>
+    <string name="source_guide_coverage">Guide for %1$d of %2$d channels</string>
+    <string name="source_guide_coverage_unknown">Guide coverage: unknown</string>
+    <string name="source_merged_channels_count">%1$d merged</string>
+    <string name="source_syncing_active">Syncing</string>
+    <string name="source_syncing_queued">Queued</string>
+    <string name="source_epg_offset_suggestion">Listings look %1$d min off. Apply this guide offset?</string>
+    <string name="source_epg_offset_apply">Apply</string>
+    <string name="source_epg_offset_dismiss">Dismiss</string>
 </resources>

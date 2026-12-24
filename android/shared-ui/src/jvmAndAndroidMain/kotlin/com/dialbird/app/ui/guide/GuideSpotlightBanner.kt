@@ -982,7 +982,7 @@ internal fun GuideSpotlightBanner(
                     GuideGapState.UNAVAILABLE -> stringResource(Res.string.guide_schedule_unavailable)
                     else -> stringResource(Res.string.guide_no_schedule_info)
                 }
-                fProg != null -> fProg?.title?.ifBlank { stringResource(Res.string.guide_live_broadcast) }.orEmpty()
+                fProg != null -> fProg?.title?.ifBlank { stringResource(Res.string.guide_no_schedule_info) }.orEmpty()
                 else -> stringResource(Res.string.guide_schedule_unavailable)
             }
             Text(

@@ -763,6 +763,7 @@ class Astra62AuditRegressionTest {
             groupPrefs = groupPrefs,
             channelPrefs = chPrefs,
             parent = ParentRules(),
+            sourcePriorityById = emptyMap(),
         )
         assertEquals(listOf("c2", "c3", "c1"), sorted.map { it.channelId })
         assertEquals(listOf("News", "Sports"), buckets)
@@ -842,6 +843,7 @@ class Astra62AuditRegressionTest {
             channelPrefs = prefs,
             countryFilter = CountryFilterConfig(allowedCountries = setOf("US"), includeUntagged = false),
             titleOptimizer = cfg,
+            sourcePriorityById = emptyMap(),
         )
         // "ESPN" sorts before "My Custom NBC" alphabetically
         assertEquals(listOf("c1", "c2"), visible.map { it.channelId })
@@ -1146,6 +1148,7 @@ class Astra62AuditRegressionTest {
             groupPrefs = emptyMap(),
             channelPrefs = emptyMap(),
             parent = parent,
+            sourcePriorityById = emptyMap(),
         )
         assertEquals(listOf("ok_1"), vis.map { it.channelId })
 

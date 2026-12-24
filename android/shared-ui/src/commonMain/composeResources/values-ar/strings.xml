@@ -362,9 +362,6 @@
     <string name="guide_search_hint">ابحث عن القنوات المباشرة بالاسم أو الرقم، بالإضافة إلى البرامج المباشرة والقادمة والبث الفائت.</string>
     <string name="guide_searching_schedule">جارٍ البحث في الجدول…</string>
     <string name="guide_search_no_results">لم يتم العثور على قنوات أو برامج مطابقة.</string>
-    <string name="guide_live_broadcast">بث مباشر</string>
-    <string name="guide_live_broadcast_title">بث مباشر</string>
-    <string name="guide_live_broadcast_channel">بث مباشر · %1$s</string>
     <string name="guide_schedule_unavailable">الجدول غير متاح</string>
     <string name="guide_watch_live">مشاهدة مباشرة</string>
     <string name="guide_watch_live_title">مشاهدة مباشرة</string>
@@ -2511,4 +2508,17 @@
     <string name="settings_hide_episode_spoilers_subtitle">إخفاء الصور والملخصات للحلقات التي لم تبدأها في الرئيسية وصفوف المشغّل والتفاصيل.</string>
     <string name="vod_episode_spoiler_hidden">تم إخفاء الملخص حتى تبدأ المشاهدة.</string>
     <string name="vod_next_up_badge">التالي</string>
+    <string name="browse_groups_all_on">تشغيل الكل</string>
+    <string name="browse_groups_all_off">إيقاف الكل</string>
+    <string name="browse_groups_search_placeholder">ابحث في المجموعات…</string>
+    <string name="browse_groups_limit_warning">أكثر من %1$d قاعدة مجموعة محفوظة — أوقف مجموعات أقل أو أعد ضبط الترتيب قبل النسخ الاحتياطي.</string>
+    <string name="source_groups_true_state_hint">عند عدم حفظ أي تحديد، يتم استيراد جميع المجموعات. استخدم زر المجموعات في الدليل لإخفاء المجموعات دون تغيير مرشح الاستيراد.</string>
+    <string name="source_guide_coverage">دليل لـ %1$d من %2$d قناة</string>
+    <string name="source_guide_coverage_unknown">تغطية الدليل: غير معروفة</string>
+    <string name="source_merged_channels_count">%1$d مدمج</string>
+    <string name="source_syncing_active">جارٍ المزامنة</string>
+    <string name="source_syncing_queued">في الانتظار</string>
+    <string name="source_epg_offset_suggestion">تبدو الجداول منحرفة بمقدار %1$d دقيقة. هل تريد تطبيق هذا الإزاحة؟</string>
+    <string name="source_epg_offset_apply">تطبيق</string>
+    <string name="source_epg_offset_dismiss">تجاهل</string>
 </resources>

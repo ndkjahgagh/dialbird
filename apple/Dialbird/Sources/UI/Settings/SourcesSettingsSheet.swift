@@ -123,6 +123,35 @@ struct SourcesManagerSheet: View {
                                 Spacer()
                                 Text(src.sourceType).font(.caption).foregroundStyle(.secondary)
                             }
+                            let health = model.uiState.guideHealthBySource[src.id]
+                            let coverageText: String = {
+                                if let health, health.matchedChannels >= 0, health.guideChannels >= 0 {
+                                    return model.loc("source_guide_coverage", Int64(health.matchedChannels), Int64(health.guideChannels))
+                                }
+                                return model.loc("source_guide_coverage_unknown")
+                            }()
+                            let mergedText = (health.map { $0.mergedChannels > 0 } == true)
+                                ? " · " + model.loc("source_merged_channels_count", Int64(health!.mergedChannels))
+                                : ""
+                            Text(coverageText + mergedText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if src.enabled, let health, health.suggestedEpgOffsetMinutes != 0 {
+                                HStack(spacing: 8) {
+                                    Text(model.loc("source_epg_offset_suggestion", Int64(health.suggestedEpgOffsetMinutes)))
+                                        .font(.caption)
+                                        .foregroundStyle(theme.warning)
+                                    Button(model.loc("source_epg_offset_apply")) {
+                                        model.store.acceptSuggestedEpgOffset(sourceId: src.id, offsetMinutes: health.suggestedEpgOffsetMinutes)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(restricted)
+                                    Button(model.loc("source_epg_offset_dismiss")) {
+                                        model.store.dismissSuggestedEpgOffset(sourceId: src.id)
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                            }
                             if !src.lastSyncError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 Text(src.lastSyncError)
                                     .font(.caption)

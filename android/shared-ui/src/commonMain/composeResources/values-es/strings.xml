@@ -293,9 +293,6 @@
     <string name="guide_search_hint">Busca canales en vivo por nombre o número, además de programas en vivo, próximos y en diferido.</string>
     <string name="guide_searching_schedule">Buscando programación…</string>
     <string name="guide_search_no_results">No se encontraron canales ni programas coincidentes.</string>
-    <string name="guide_live_broadcast">Transmisión en vivo</string>
-    <string name="guide_live_broadcast_title">Transmisión en vivo</string>
-    <string name="guide_live_broadcast_channel">Transmisión en vivo · %1$s</string>
     <string name="guide_schedule_unavailable">Programación no disponible</string>
     <string name="guide_watch_live">Ver en vivo</string>
     <string name="guide_watch_live_title">Ver en vivo</string>
@@ -2403,4 +2400,17 @@
     <string name="settings_hide_episode_spoilers_subtitle">Oculta capturas y sinopsis de episodios no iniciados en Inicio, filas del lanzador y detalles.</string>
     <string name="vod_episode_spoiler_hidden">Resumen oculto hasta que empieces a verlo.</string>
     <string name="vod_next_up_badge">Siguiente</string>
+    <string name="browse_groups_all_on">Activar todos</string>
+    <string name="browse_groups_all_off">Desactivar todos</string>
+    <string name="browse_groups_search_placeholder">Buscar grupos…</string>
+    <string name="browse_groups_limit_warning">Más de %1$d reglas de grupo guardadas: desactiva menos grupos o restablece el orden antes de hacer una copia.</string>
+    <string name="source_groups_true_state_hint">Cuando no hay nada guardado, se importan todos los grupos. Usa el botón Grupos en la guía para ocultar grupos sin cambiar el filtro de importación.</string>
+    <string name="source_guide_coverage">Guía para %1$d de %2$d canales</string>
+    <string name="source_guide_coverage_unknown">Cobertura de guía: desconocida</string>
+    <string name="source_merged_channels_count">%1$d combinados</string>
+    <string name="source_syncing_active">Sincronizando</string>
+    <string name="source_syncing_queued">En cola</string>
+    <string name="source_epg_offset_suggestion">La guía parece desfasada %1$d min. ¿Aplicar este ajuste?</string>
+    <string name="source_epg_offset_apply">Aplicar</string>
+    <string name="source_epg_offset_dismiss">Descartar</string>
 </resources>

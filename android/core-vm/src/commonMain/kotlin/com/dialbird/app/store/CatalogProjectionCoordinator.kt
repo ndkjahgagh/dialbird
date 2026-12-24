@@ -339,10 +339,15 @@ internal class CatalogProjectionCoordinator(
         sources: List<PlaylistSourceEntity> = store.uiStateHolder.value.sources,
         activeProfile: UserProfileEntity = store.uiStateHolder.value.activeProfile,
         parentAlreadyFiltered: Boolean = false,
+        favoriteChannelIds: Set<String> = store.uiStateHolder.value.favoriteChannelIds,
     ): Pair<List<ChannelEntity>, List<String>> {
         val st = store.uiStateHolder.value
         val sourceTypes = HashMap<String, String>(sources.size)
-        for (src in sources) sourceTypes[src.id] = src.sourceType
+        val sourcePriorities = HashMap<String, Int>(sources.size)
+        for (src in sources) {
+            sourceTypes[src.id] = src.sourceType
+            sourcePriorities[src.id] = src.priority
+        }
         val effectiveCountryFilter = ProfileController.effectiveCountryFilter(
             CountryFilterConfig(
                 allowedCountries = st.allowedCountries,
@@ -364,6 +369,8 @@ internal class CatalogProjectionCoordinator(
                 words = st.titleOptimizerWords,
             ),
             sourceTypeBySourceId = sourceTypes,
+            sourcePriorityById = sourcePriorities,
+            favoriteChannelIds = favoriteChannelIds,
         )
     }
 
@@ -580,6 +587,7 @@ internal class CatalogProjectionCoordinator(
                 sources = effSources,
                 activeProfile = effProfile,
                 parentAlreadyFiltered = true,
+                favoriteChannelIds = snap.favoriteChannelIds,
             )
             val raw = if (loadedIndex.channels === rawAllEnabled) loadedIndex else CatalogIndex(rawAllEnabled)
             val allowedById = if (allowed === rawAllEnabled) raw.byId else allowed.associateBy { it.channelId }
@@ -1080,11 +1088,31 @@ internal class CatalogProjectionCoordinator(
                     if (!enabled) emptyFlow() else store.db.favoriteDao().observeAll(pid)
                 }.collectLatest { favs ->
                     hasLoadedFavoritesFromRoom = true
+                    val favIds = favs.map { f -> f.channelId }.toSet()
+                    val prevFavIds = store.uiStateHolder.value.favoriteChannelIds
                     store.uiStateHolder.update {
                         it.copy(
-                            favoriteChannelIds = favs.map { f -> f.channelId }.toSet(),
+                            favoriteChannelIds = favIds,
                             favoriteOrderIds = favs.map { f -> f.channelId },
                         )
+                    }
+                    // A1 (Noah's decision): Favourites remain visible even when their group is switched off;
+                    // re-project when favourite membership changes while any group is hidden.
+                    if (favIds != prevFavIds && latestDbHiddenGroups?.isNotEmpty() == true && catalogProjectionGen.get() > 0L) {
+                        val rawAll = catalogIndex.channels
+                        val srcs = latestDbSources ?: store.uiStateHolder.value.sources
+                        if (rawAll.isNotEmpty()) {
+                            projectCatalogOffMain(
+                                sources = srcs,
+                                rawAllEnabled = rawAll,
+                                groupPrefsOverride = latestDbGroupPrefs,
+                                hiddenGroupsOverride = latestDbHiddenGroups,
+                                channelPrefsOverride = latestDbChannelPrefs,
+                                recomputeConnectionBudget = false,
+                                rebuildEpgAndSports = false,
+                                triggerPostLoadActions = false,
+                            )
+                        }
                     }
                     scheduleTvHomeChannelSync()
                     if (catalogProjectionGen.get() > 0L) store.sync.scheduleStartupCatalogCacheSave()
@@ -1618,23 +1646,93 @@ internal class CatalogProjectionCoordinator(
     fun toggleGroupHidden(groupKey: String) {
         if (store.uiStateHolder.value.isMutationRestricted) return
         store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
+            val foldedTarget = CatalogSortPolicy.foldGroupKey(groupKey)
             val nextHidden = store.groupPrefMutex.withLock {
-                val existing = store.db.groupPrefDao().getAll().firstOrNull { it.groupKey == groupKey }
+                val all = store.db.groupPrefDao().getAll()
+                val matches = all.filter { it.groupKey == groupKey || CatalogSortPolicy.foldGroupKey(it.groupKey) == foldedTarget }
+                val existing = matches.firstOrNull { it.groupKey == groupKey } ?: matches.firstOrNull()
                 val toggled = !(existing?.hidden ?: false)
-                store.db.groupPrefDao().upsert(
-                    GroupPrefEntity(
-                        groupKey = groupKey,
-                        hidden = toggled,
-                        // M102: Default sortOrder matches CatalogSortPolicy's Int.MAX_VALUE / 2 so toggling
-                        // a never-reordered group does not promote it to position 0 at the top of the guide.
-                        sortOrder = existing?.sortOrder ?: (Int.MAX_VALUE / 2),
-                    ),
-                )
-                store.userSync.recordGroupPrefUpdated(groupKey)
+                val sortOrder = existing?.sortOrder ?: CatalogSortPolicy.DEFAULT_GROUP_SORT_ORDER
+                val duplicateKeys = matches.map { it.groupKey }.filter { it != groupKey }
+                store.db.runInWriteTransaction {
+                    if (duplicateKeys.isNotEmpty()) store.db.groupPrefDao().deleteByKeys(duplicateKeys)
+                    store.db.groupPrefDao().upsert(
+                        GroupPrefEntity(groupKey = groupKey, hidden = toggled, sortOrder = sortOrder),
+                    )
+                }
+                store.userSync.recordGroupPrefsUpdated((matches.map { it.groupKey } + groupKey).distinct())
                 toggled
             }
             if (nextHidden && store.uiStateHolder.value.selectedBucket == groupKey) {
                 store.uiStateHolder.update { it.copy(selectedBucket = null) }
+            }
+        }
+    }
+
+    /** A1: Bulk hide/show groups in one transaction, folded key, removing empty default rows. */
+    fun setGroupsHidden(groupKeys: Set<String>, hidden: Boolean) {
+        if (store.uiStateHolder.value.isMutationRestricted || groupKeys.isEmpty()) return
+        store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
+            val foldedTargets = groupKeys.mapTo(HashSet(groupKeys.size)) { CatalogSortPolicy.foldGroupKey(it) }
+            store.groupPrefMutex.withLock {
+                val existingAll = store.db.groupPrefDao().getAll()
+                val existingByFolded = HashMap<String, MutableList<GroupPrefEntity>>(existingAll.size)
+                for (row in existingAll) {
+                    existingByFolded.getOrPut(CatalogSortPolicy.foldGroupKey(row.groupKey)) { ArrayList(1) }.add(row)
+                }
+                val toDelete = ArrayList<String>()
+                val toUpsert = ArrayList<GroupPrefEntity>()
+                val touchedKeys = LinkedHashSet<String>()
+                for (rawKey in groupKeys) {
+                    val folded = CatalogSortPolicy.foldGroupKey(rawKey)
+                    val matches = existingByFolded[folded].orEmpty()
+                    val canonical = matches.firstOrNull { it.groupKey == rawKey } ?: matches.firstOrNull()
+                    val sortOrder = canonical?.sortOrder ?: CatalogSortPolicy.DEFAULT_GROUP_SORT_ORDER
+                    for (m in matches) {
+                        if (m.groupKey != rawKey) {
+                            toDelete.add(m.groupKey)
+                            touchedKeys.add(m.groupKey)
+                        }
+                    }
+                    if (!hidden && (sortOrder == CatalogSortPolicy.DEFAULT_GROUP_SORT_ORDER || sortOrder == 0)) {
+                        if (canonical != null) {
+                            toDelete.add(rawKey)
+                            touchedKeys.add(rawKey)
+                        }
+                    } else if (canonical == null || canonical.hidden != hidden || canonical.groupKey != rawKey) {
+                        toUpsert.add(GroupPrefEntity(groupKey = rawKey, hidden = hidden, sortOrder = sortOrder))
+                        touchedKeys.add(rawKey)
+                    }
+                }
+                if (toDelete.isEmpty() && toUpsert.isEmpty()) return@withLock
+                store.db.runInWriteTransaction {
+                    if (toDelete.isNotEmpty()) store.db.groupPrefDao().deleteByKeys(toDelete)
+                    if (toUpsert.isNotEmpty()) store.db.groupPrefDao().upsertAll(toUpsert)
+                }
+                store.userSync.recordGroupPrefsUpdated(touchedKeys.toList())
+            }
+            val sel = store.uiStateHolder.value.selectedBucket
+            if (hidden && sel != null && CatalogSortPolicy.foldGroupKey(sel) in foldedTargets) {
+                store.uiStateHolder.update { it.copy(selectedBucket = null) }
+            }
+        }
+    }
+
+    /** A1: Restore an exact earlier group_prefs snapshot for Undo in BrowseGroupsDialog / Apple sheet. */
+    fun restoreGroupPrefsSnapshot(snapshot: Map<String, GroupPrefEntity>) {
+        if (store.uiStateHolder.value.isMutationRestricted) return
+        store.jobs.launchTracked(store.parentScope, store.ioDispatcher) {
+            store.groupPrefMutex.withLock {
+                val existingAll = store.db.groupPrefDao().getAll()
+                val existingKeys = existingAll.mapTo(HashSet(existingAll.size)) { it.groupKey }
+                val toDelete = existingKeys.filterNot { it in snapshot }
+                val toUpsert = snapshot.values.toList()
+                val touched = (toDelete + snapshot.keys).distinct()
+                store.db.runInWriteTransaction {
+                    store.db.groupPrefDao().deleteAll()
+                    if (toUpsert.isNotEmpty()) store.db.groupPrefDao().upsertAll(toUpsert)
+                }
+                if (touched.isNotEmpty()) store.userSync.recordGroupPrefsUpdated(touched)
             }
         }
     }

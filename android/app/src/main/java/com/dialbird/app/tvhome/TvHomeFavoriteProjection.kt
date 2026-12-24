@@ -44,6 +44,8 @@ internal class TvHomeFavoriteProjection(
             channelPrefs = channelPrefs,
             countryFilter = countryFilter,
             sourceTypeBySourceId = sources.associate { it.id to it.sourceType },
+            sourcePriorityById = sources.associate { it.id to it.priority },
+            favoriteChannelIds = favoriteIds.toSet(),
         )
         // A non-favorite can change the winner but must never become a launcher tile.
         val byId = visible.associateBy { it.channelId }

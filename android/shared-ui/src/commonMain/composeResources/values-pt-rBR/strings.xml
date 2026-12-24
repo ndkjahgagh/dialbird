@@ -293,9 +293,6 @@
     <string name="guide_search_hint">Busque canais ao vivo por nome ou número, além de programas ao vivo, futuros e catch-up.</string>
     <string name="guide_searching_schedule">Buscando na programação…</string>
     <string name="guide_search_no_results">Nenhum canal ou programa encontrado.</string>
-    <string name="guide_live_broadcast">Transmissão ao vivo</string>
-    <string name="guide_live_broadcast_title">Transmissão ao vivo</string>
-    <string name="guide_live_broadcast_channel">Transmissão ao vivo · %1$s</string>
     <string name="guide_schedule_unavailable">Programação indisponível</string>
     <string name="guide_watch_live">Assistir ao vivo</string>
     <string name="guide_watch_live_title">Assistir ao vivo</string>
@@ -2403,4 +2400,17 @@
     <string name="settings_hide_episode_spoilers_subtitle">Oculta imagens e resumos de episódios não iniciados no Início, no launcher e nos detalhes.</string>
     <string name="vod_episode_spoiler_hidden">Resumo oculto até você começar a assistir.</string>
     <string name="vod_next_up_badge">A seguir</string>
+    <string name="browse_groups_all_on">Ativar todos</string>
+    <string name="browse_groups_all_off">Desativar todos</string>
+    <string name="browse_groups_search_placeholder">Pesquisar grupos…</string>
+    <string name="browse_groups_limit_warning">Mais de %1$d regras de grupo salvas — desative menos grupos ou redefina a ordem antes do backup.</string>
+    <string name="source_groups_true_state_hint">Quando nada está salvo, todos os grupos são importados. Use o botão Grupos no guia para ocultar grupos sem alterar o filtro de importação.</string>
+    <string name="source_guide_coverage">Guia para %1$d de %2$d canais</string>
+    <string name="source_guide_coverage_unknown">Cobertura do guia: desconhecida</string>
+    <string name="source_merged_channels_count">%1$d mesclados</string>
+    <string name="source_syncing_active">Sincronizando</string>
+    <string name="source_syncing_queued">Na fila</string>
+    <string name="source_epg_offset_suggestion">Os horários parecem deslocados em %1$d min. Aplicar este ajuste?</string>
+    <string name="source_epg_offset_apply">Aplicar</string>
+    <string name="source_epg_offset_dismiss">Dispensar</string>
 </resources>

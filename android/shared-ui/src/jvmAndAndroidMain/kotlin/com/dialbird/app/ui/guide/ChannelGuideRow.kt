@@ -158,7 +158,7 @@ fun ChannelGuideRow(
                     drawRect(palette.liveGreen, Offset(rx, 0f), Size(rw, size.height))
                 }
             }
-        val nowTitle = nowProg?.title?.takeIf { it.isNotBlank() } ?: stringResource(Res.string.guide_live_broadcast_title)
+        val nowTitle = nowProg?.title?.takeIf { it.isNotBlank() } ?: stringResource(Res.string.guide_no_schedule_info)
         val nowTitleColor = if (nowProg != null) DialbirdWhite else DialbirdTextMuted
         val timedProg = nowProg?.takeIf { it.endEpochSec > it.startEpochSec }
         val nextLabel = nextProg?.let {

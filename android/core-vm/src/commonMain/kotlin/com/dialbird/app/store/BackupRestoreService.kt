@@ -320,7 +320,9 @@ internal class BackupRestoreService(
             sources = store.db.playlistSourceDao().getAll(),
             secretProvider = store.secretStore,
             favoriteIds = store.db.favoriteDao().getAllIds(),
-            groupPrefs = store.db.groupPrefDao().getAll(),
+            groupPrefs = store.db.groupPrefDao().getAll().filterNot {
+                !it.hidden && it.sortOrder == com.dialbird.app.data.mapping.CatalogSortPolicy.DEFAULT_GROUP_SORT_ORDER
+            },
             channelPrefs = store.db.channelPrefDao().getAll(),
             myTeams = store.db.myTeamDao().getAll(),
             settings = settingsPayload,

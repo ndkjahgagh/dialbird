@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -34,21 +36,28 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
+import com.dialbird.app.data.config.ConfigBackupCodec
+import com.dialbird.app.data.db.GroupPrefEntity
+import com.dialbird.app.data.mapping.CatalogSortPolicy
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.requestFocusSafely
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.ClubhouseFocus
+import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdObsidian
+import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.dialbirdSwitchColors
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun BrowseGroupsAndOrderDialog(
     state: MainUiState,
@@ -57,13 +66,17 @@ internal fun BrowseGroupsAndOrderDialog(
     onChangeReorderGroup: (String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val allGroupNames = remember(state.allEnabledChannels, state.buckets, state.groupPrefs, state.channelPrefs) {
-        val allRawBucketSet = LinkedHashSet<String>()
+    // A1: Count across ALL enabled rows (including standby copies) so groups never read 0 when merged.
+    val allGroupCounts = remember(state.allEnabledChannels, state.channelPrefs) {
+        val counts = LinkedHashMap<String, Int>()
         for (ch in state.allEnabledChannels) {
-            if (ch.visibility != "visible") continue
             val grp = effectiveChannelGroup(ch, state.channelPrefs)
-            if (grp.isNotBlank()) allRawBucketSet.add(grp)
+            if (grp.isNotBlank()) counts[grp] = (counts[grp] ?: 0) + 1
         }
+        counts
+    }
+    val allGroupNames = remember(allGroupCounts, state.buckets, state.groupPrefs) {
+        val allRawBucketSet = allGroupCounts.keys
         val visibleInOrder = ArrayList<String>(state.buckets.size)
         val visibleSet = HashSet<String>(state.buckets.size * 2)
         for (bucket in state.buckets) {
@@ -74,8 +87,22 @@ internal fun BrowseGroupsAndOrderDialog(
         }
         val hiddenInOrder = allRawBucketSet
             .filterNot { it in visibleSet }
-            .sortedWith(compareBy({ state.groupPrefs[it]?.sortOrder ?: Int.MAX_VALUE / 2 }, { it }))
+            .sortedWith(compareBy({ state.groupPrefs[it]?.sortOrder ?: CatalogSortPolicy.DEFAULT_GROUP_SORT_ORDER }, { it }))
         visibleInOrder + hiddenInOrder
+    }
+    val foldedHiddenGroups = remember(state.hiddenGroups) {
+        state.hiddenGroups.mapTo(HashSet(state.hiddenGroups.size)) { CatalogSortPolicy.foldGroupKey(it) }
+    }
+    var searchQuery by remember { mutableStateOf("") }
+    var undoSnapshot by remember { mutableStateOf<Map<String, GroupPrefEntity>?>(null) }
+    val localizedLabels = allGroupNames.associateWith { DialbirdStringMappers.localizedBucketLabel(it) }
+    val filteredGroupNames = remember(allGroupNames, searchQuery, localizedLabels) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) allGroupNames
+        else allGroupNames.filter {
+            it.contains(q, ignoreCase = true) ||
+                localizedLabels[it]?.contains(q, ignoreCase = true) == true
+        }
     }
     val activeReorderGroup = reorderGroupName
     val dialogTitle = if (activeReorderGroup != null) {
@@ -213,7 +240,7 @@ internal fun BrowseGroupsAndOrderDialog(
                 focusRequester = dialogReorderFocus,
                 onConsumed = { dialogReorderTarget = null },
             )
-            val groupCounts = remember(state.visibleChannels, state.channelPrefs) {
+            val visibleGroupCounts = remember(state.visibleChannels, state.channelPrefs) {
                 state.visibleChannels.groupingBy { effectiveChannelGroup(it, state.channelPrefs) }.eachCount()
             }
             val bucketIndexByName = remember(state.buckets) {
@@ -221,13 +248,64 @@ internal fun BrowseGroupsAndOrderDialog(
                     state.buckets.forEachIndexed { idx, name -> putIfAbsent(name, idx) }
                 }
             }
+            val overBackupLimit = state.groupPrefs.size > ConfigBackupCodec.MAX_GROUP_PREFS ||
+                allGroupNames.size > ConfigBackupCodec.MAX_GROUP_PREFS && state.hiddenGroups.size > ConfigBackupCodec.MAX_GROUP_PREFS
+            ClubhouseTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text(stringResource(Res.string.browse_groups_search_placeholder), color = DialbirdTextMuted, fontSize = 13.sp) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.browse_groups_all_on),
+                    enabled = filteredGroupNames.isNotEmpty() && !state.isMutationRestricted,
+                    onClick = {
+                        undoSnapshot = state.groupPrefs.toMap()
+                        viewModel.setGroupsHidden(filteredGroupNames.toSet(), hidden = false)
+                    },
+                )
+                DialbirdActionPill(
+                    label = stringResource(Res.string.browse_groups_all_off),
+                    enabled = filteredGroupNames.isNotEmpty() && !state.isMutationRestricted,
+                    onClick = {
+                        undoSnapshot = state.groupPrefs.toMap()
+                        viewModel.setGroupsHidden(filteredGroupNames.toSet(), hidden = true)
+                    },
+                )
+                DialbirdActionPill(
+                    label = stringResource(Res.string.common_undo),
+                    enabled = undoSnapshot != null && !state.isMutationRestricted,
+                    accentTint = DialbirdGold,
+                    onClick = {
+                        undoSnapshot?.let { snap ->
+                            undoSnapshot = null
+                            viewModel.restoreGroupPrefsSnapshot(snap)
+                        }
+                    },
+                )
+            }
+            if (overBackupLimit) {
+                Text(
+                    text = stringResource(Res.string.browse_groups_limit_warning, ConfigBackupCodec.MAX_GROUP_PREFS),
+                    color = DialbirdRose,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(bottom = 6.dp),
+                )
+            }
             LazyColumn(
                 modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                items(allGroupNames, key = { it }, contentType = { "group_manage_row" }) { grp ->
-                    val isHidden = grp in state.hiddenGroups
-                    val groupCount = groupCounts[grp] ?: 0
+                items(filteredGroupNames, key = { it }, contentType = { "group_manage_row" }) { grp ->
+                    val isHidden = CatalogSortPolicy.foldGroupKey(grp) in foldedHiddenGroups
+                    val totalGroupCount = allGroupCounts[grp] ?: 0
+                    val visibleGroupCount = visibleGroupCounts[grp] ?: 0
                     val grpLabel = DialbirdStringMappers.localizedBucketLabel(grp)
                     val reorderDesc = stringResource(Res.string.a11y_reorder_channels_in, grpLabel)
                     val moveUpDesc = stringResource(Res.string.a11y_move_up, grpLabel)
@@ -244,7 +322,7 @@ internal fun BrowseGroupsAndOrderDialog(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = grpLabel,
+                            text = "$grpLabel ($totalGroupCount)",
                             color = DialbirdWhite,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -253,7 +331,7 @@ internal fun BrowseGroupsAndOrderDialog(
                             overflow = TextOverflow.Ellipsis,
                         )
                         if (!isHidden) {
-                            if (groupCount > 1) {
+                            if (visibleGroupCount > 1) {
                                 DialbirdActionPill(
                                     label = stringResource(Res.string.browse_order),
                                     focusRequester = groupFocusRestore.rememberRequester("grp_$grp"),
@@ -289,7 +367,10 @@ internal fun BrowseGroupsAndOrderDialog(
                                     .onFocusChanged { swFocused = it.isFocused }
                                     .semantics { contentDescription = showGroupDesc },
                                 checked = !isHidden,
-                                onCheckedChange = { viewModel.toggleGroupHidden(grp) },
+                                onCheckedChange = {
+                                    undoSnapshot = state.groupPrefs.toMap()
+                                    viewModel.toggleGroupHidden(grp)
+                                },
                                 colors = dialbirdSwitchColors(),
                             )
                         }

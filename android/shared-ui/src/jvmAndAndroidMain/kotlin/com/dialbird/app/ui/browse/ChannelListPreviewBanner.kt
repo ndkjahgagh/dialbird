@@ -85,7 +85,7 @@ import com.dialbird.shared.ui.generated.resources.a11y_stop_preview
 import com.dialbird.shared.ui.generated.resources.common_live
 import com.dialbird.shared.ui.generated.resources.common_loading
 import com.dialbird.shared.ui.generated.resources.common_retry
-import com.dialbird.shared.ui.generated.resources.guide_live_broadcast_title
+import com.dialbird.shared.ui.generated.resources.guide_no_schedule_info
 import com.dialbird.shared.ui.generated.resources.guide_watch_live
 import com.dialbird.shared.ui.generated.resources.provider_health_unavailable
 import org.jetbrains.compose.resources.stringResource
@@ -662,7 +662,7 @@ private fun ChannelListPreviewBanner(
             }
             val headline = nowProg?.title?.takeIf { it.isNotBlank() }
                 ?: if (channel.bucket.isNotBlank()) DialbirdStringMappers.localizedBucketLabel(channel.bucket)
-                else stringResource(Res.string.guide_live_broadcast_title)
+                else stringResource(Res.string.guide_no_schedule_info)
             Text(
                 fontFamily = titleFontFamily,
                 text = headline,

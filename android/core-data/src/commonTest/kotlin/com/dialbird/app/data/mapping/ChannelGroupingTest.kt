@@ -29,7 +29,7 @@ class ChannelGroupingTest {
         requireNotNull(edited(edit, rows.associateBy { it.channelId }, eligible))
 
     private fun visible(rows: List<ChannelEntity>) =
-        CatalogSortPolicy.filterAndSortVisible(rows, emptySet(), emptyMap(), emptyMap()).first.map { it.channelId }.toSet()
+        CatalogSortPolicy.filterAndSortVisible(rows, emptySet(), emptyMap(), emptyMap(), sourcePriorityById = emptyMap()).first.map { it.channelId }.toSet()
 
     @Test
     fun mergedFeedIsAnActualStandbyAndResetRestoresTheOriginalRows() {
