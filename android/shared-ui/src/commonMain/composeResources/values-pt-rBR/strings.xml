@@ -2072,6 +2072,7 @@
     <string name="plex_route_lan">LAN</string>
     <string name="plex_route_tailscale">Tailscale</string>
     <string name="plex_route_wan">WAN</string>
+    <string name="plex_route_relay">Plex Relay (qualidade limitada)</string>
     <string name="plex_route_offline">Offline</string>
     <string name="plex_route_latency_badge">%1$s · %2$d ms</string>
     <string name="plex_race_route_btn">Atualizar rota</string>

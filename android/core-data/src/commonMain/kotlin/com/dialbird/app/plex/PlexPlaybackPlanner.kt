@@ -21,7 +21,8 @@ import okio.IOException
  * 3. `FORCE_DIRECT_STREAM` (`/video/:/transcode/universal/decision` + `start.m3u8` with `subtitles=none`,
  *    strictly asserting `videoDecision == "copy"`, failing closed with [PlexForceDirectStreamRejectedException])
  * 4. `AUTO` (`LAN_SMB` -> `LAN_HTTP` Direct Play -> `TAILSCALE` Direct Play -> `WAN` Direct Play if within
- *    `remoteMaxBitrateKbps` -> `FORCE_DIRECT_STREAM` -> `CONTROLLED_TRANSCODE`)
+ *    `remoteMaxBitrateKbps` -> `FORCE_DIRECT_STREAM` -> `CONTROLLED_TRANSCODE`). `RELAY` always plans this way
+ *    and converts anything above [RELAY_MAX_KBPS]
  * 5. `CONTROLLED_TRANSCODE` (client-side subtitles unless an explicitly selected forced track
  *    is allowed by policy and the server confirms a burn decision)
  */
@@ -103,7 +104,7 @@ class PlexPlaybackPlanner(
         check(token.isNotBlank()) { "Plex playback credential unavailable" }
         val clientId = config.clientIdentifier.ifBlank { "dialbird" }
         val baseUrl = activeRoute.baseUrl.trimEnd('/')
-        val allowPrivateLan = activeRoute.tier != PlexRouteTier.WAN ||
+        val allowPrivateLan = !activeRoute.tier.isRemote ||
             (baseUrl.toParsedHttpUrlOrNull()?.host?.let(StreamUrlResolver::isPrivateLanHostString) == true)
         val headers = PlexClient.buildPlexHeaders(
             token = token,
@@ -120,12 +121,18 @@ class PlexPlaybackPlanner(
             ?: mediaPart.streams.firstOrNull { it.isAudio && it.selected }?.id
         val chosenSubtitleStreamId = selectedSubtitleStreamId
             ?: mediaPart.streams.firstOrNull { it.isSubtitle && it.selected && it.id > 0L }?.id
+        val requestedMode = modeOverride ?: config.preferredPlaybackMode
         val ctx = PlanContext(
             // The HTTP direct play plan; each branch copies it and changes only what differs.
             plan = PlexPlaybackPlan(
                 ratingKey = item.ratingKey,
                 sessionIdentifier = sessionIdentifier,
-                playbackMode = modeOverride ?: config.preferredPlaybackMode,
+                // Relay cannot carry an original file, so a forced direct mode would only stall there.
+                playbackMode = if (activeRoute.tier == PlexRouteTier.RELAY && requestedMode != PlexPlaybackMode.CONTROLLED_TRANSCODE) {
+                    PlexPlaybackMode.AUTO
+                } else {
+                    requestedMode
+                },
                 routeTier = if (activeRoute.tier == PlexRouteTier.LAN_SMB) PlexRouteTier.LAN_HTTP else activeRoute.tier,
                 primaryUrl = PlexClient.buildDirectFileUrl(baseUrl, mediaPart.key, queryToken),
                 apiBaseUrl = baseUrl,
@@ -190,11 +197,12 @@ class PlexPlaybackPlanner(
     )
 
     private suspend fun planAuto(ctx: PlanContext, config: PlexConfig, canDirectPlay: Boolean): PlexPlaybackPlan {
-        val withinWanCap = ctx.plan.routeTier != PlexRouteTier.WAN ||
-            config.remoteMaxBitrateKbps <= 0 ||
-            ctx.plan.bitrateKbps <= config.remoteMaxBitrateKbps
+        val capKbps = remoteCapKbps(ctx.plan.routeTier, config)
+        // An unknown bitrate is too much for relay.
+        val withinCap = capKbps == 0 || ctx.plan.bitrateKbps <= capKbps &&
+            (ctx.plan.bitrateKbps > 0 || ctx.plan.routeTier != PlexRouteTier.RELAY)
 
-        if (canDirectPlay && withinWanCap) {
+        if (canDirectPlay && withinCap) {
             val decision = if (ctx.smbUri != null) null else try {
                 fetchDecision(ctx, ctx.request.copy(directPlay = true, directStream = false))
             } catch (err: Throwable) {
@@ -204,12 +212,22 @@ class PlexPlaybackPlanner(
             if (!shouldFallbackFromDirectPlay(decision)) return directPlayPlan(ctx, decision)
         }
 
-        if (withinWanCap) {
+        if (withinCap) {
             runSuspendCatching { directStreamPlan(ctx) }
                 .onSuccess { return it }
                 .onFailure { if (isAuthError(it)) throw it }
         }
         return controlledTranscodePlan(ctx, config)
+    }
+
+    /** The most a remote route may carry, or 0 for no limit. */
+    private fun remoteCapKbps(tier: PlexRouteTier, config: PlexConfig): Int {
+        val userCap = config.remoteMaxBitrateKbps.coerceAtLeast(0)
+        return when (tier) {
+            PlexRouteTier.WAN -> userCap
+            PlexRouteTier.RELAY -> if (userCap > 0) minOf(userCap, RELAY_MAX_KBPS) else RELAY_MAX_KBPS
+            else -> 0
+        }
     }
 
     private fun directPlayPlan(ctx: PlanContext, decision: PlexTranscodeDecision? = null): PlexPlaybackPlan {
@@ -262,12 +280,13 @@ class PlexPlaybackPlanner(
 
     private suspend fun controlledTranscodePlan(ctx: PlanContext, config: PlexConfig): PlexPlaybackPlan {
         val targetBitrateKbps = listOf(
-            if (ctx.plan.routeTier == PlexRouteTier.WAN) config.remoteMaxBitrateKbps else 0,
+            remoteCapKbps(ctx.plan.routeTier, config),
             config.transcodeMaxBitrateKbps,
         ).filter { it > 0 }.minOrNull()?.coerceAtLeast(MIN_TRANSCODE_BITRATE_KBPS) ?: DEFAULT_TRANSCODE_BITRATE_KBPS
 
         var request = ctx.request.copy(
             maxVideoBitrateKbps = targetBitrateKbps,
+            videoResolution = if (ctx.plan.routeTier == PlexRouteTier.RELAY) RELAY_RESOLUTION else "",
             controlledTranscode = true,
             forcedBurnStreamId = ctx.forcedBurnStreamId,
         )
@@ -387,5 +406,9 @@ class PlexPlaybackPlanner(
     companion object {
         const val DEFAULT_TRANSCODE_BITRATE_KBPS = 12_000
         const val MIN_TRANSCODE_BITRATE_KBPS = 500
+
+        /** Plex limits a relay stream to 2 Mbps. This is video only and leaves room for a copied audio track. */
+        const val RELAY_MAX_KBPS = 1_200
+        const val RELAY_RESOLUTION = "1280x720"
     }
 }

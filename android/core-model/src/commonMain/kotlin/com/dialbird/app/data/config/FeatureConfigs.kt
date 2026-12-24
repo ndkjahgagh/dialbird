@@ -249,7 +249,12 @@ enum class PlexRouteTier {
     LAN_HTTP,
     TAILSCALE,
     WAN,
+    /** Plex's own relay: the last resort, slow, and never stored. */
+    RELAY,
     ;
+
+    /** Crosses the internet, so it never gets private-network access. */
+    val isRemote: Boolean get() = this == WAN || this == RELAY
 
     companion object {
         fun fromString(raw: String?): PlexRouteTier =

@@ -2016,6 +2016,7 @@
     <string name="plex_route_lan">局域网</string>
     <string name="plex_route_tailscale">Tailscale</string>
     <string name="plex_route_wan">广域网</string>
+    <string name="plex_route_relay">Plex Relay（画质受限）</string>
     <string name="plex_route_offline">离线</string>
     <string name="plex_route_latency_badge">%1$s · %2$d 毫秒</string>
     <string name="plex_race_route_btn">刷新路线</string>

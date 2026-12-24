@@ -156,6 +156,18 @@ class PlexClient(
         return discovery.servers + recovered
     }
 
+    /** The addresses Plex lists right now for a server this device already uses, relay ones included. */
+    suspend fun fetchServerRoutes(accountToken: String, clientIdentifier: String, machineId: String): PlexResourceServer? {
+        val raw = executePlexTv(
+            method = "GET",
+            url = "$PLEX_TV_BASE/api/v2/resources?includeHttps=1&includeRelay=1&includeIPv6=0",
+            token = accountToken,
+            clientIdentifier = clientIdentifier,
+        )
+        val directory = parseResourceDirectory(raw, includeRelay = true)
+        return (directory.servers + directory.candidates).firstOrNull { it.clientIdentifier.equals(machineId, ignoreCase = true) }
+    }
+
     suspend fun fetchHomeUsers(
         accountToken: String,
         clientIdentifier: String,
@@ -1226,12 +1238,18 @@ class PlexClient(
             )
         }
 
+        private fun isPlexRelayUrl(uri: String): Boolean {
+            val parsed = uri.toParsedHttpUrlOrNull() ?: return false
+            return parsed.isHttps && parsed.host.endsWith(".plex.direct", ignoreCase = true) &&
+                StreamUrlResolver.isPublicNonLanHttpUrl(uri)
+        }
+
         private class ResourceDirectory(
             val servers: List<PlexResourceServer> = emptyList(),
             val candidates: List<PlexResourceServer> = emptyList(),
         )
 
-        private fun parseResourceDirectory(rawJson: String): ResourceDirectory {
+        private fun parseResourceDirectory(rawJson: String, includeRelay: Boolean = false): ResourceDirectory {
             val elem = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() ?: return ResourceDirectory()
             val arr = when (elem) {
                 is JsonArray -> elem
@@ -1258,10 +1276,10 @@ class PlexClient(
                     if (uri.isBlank() || !StreamUrlResolver.isSafeHttpUrl(uri)) return@mapNotNull null
                     val relay = c.bool("relay") == true
                     val iPv6 = c.bool("IPv6") == true || c.bool("ipv6") == true
-                    if (relay) return@mapNotNull null
+                    if (relay && !(includeRelay && isPlexRelayUrl(uri))) return@mapNotNull null
                     val addr = c.str("address")
                     val local = c.bool("local") == true
-                    val tier = classifyConnectionTier(uri = uri, address = addr, local = local)
+                    val tier = if (relay) PlexRouteTier.RELAY else classifyConnectionTier(uri = uri, address = addr, local = local)
                     PlexConnectionEndpoint(
                         uri = uri,
                         protocol = c.str("protocol").ifBlank { if (uri.startsWith("https://", true)) "https" else "http" },

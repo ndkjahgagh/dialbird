@@ -21,6 +21,7 @@ fun plexRouteTierLabelRes(tier: PlexRouteTier): StringResource = when (tier) {
     PlexRouteTier.LAN_HTTP -> Res.string.plex_route_lan
     PlexRouteTier.TAILSCALE -> Res.string.plex_route_tailscale
     PlexRouteTier.WAN -> Res.string.plex_route_wan
+    PlexRouteTier.RELAY -> Res.string.plex_route_relay
 }
 
 fun plexPlaybackModeLabelRes(mode: PlexPlaybackMode): StringResource = when (mode) {

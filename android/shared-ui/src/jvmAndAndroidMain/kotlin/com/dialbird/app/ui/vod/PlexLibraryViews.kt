@@ -115,7 +115,10 @@ fun PlexQuickSignInCard(
     modifier: Modifier = Modifier,
 ) {
     var showManual by rememberSaveable { mutableStateOf(false) }
-    var manualUrl by rememberSaveable { mutableStateOf(plex.activeBaseUrl) }
+    // Saving this form stores the address, and a relay address must never be stored.
+    var manualUrl by rememberSaveable {
+        mutableStateOf(if (plex.activeRouteTier == PlexRouteTier.RELAY) "" else plex.activeBaseUrl)
+    }
     var manualToken by remember { mutableStateOf("") }
     var manualName by rememberSaveable { mutableStateOf(plex.serverName) }
     var manualMachineId by rememberSaveable { mutableStateOf(plex.serverMachineId) }

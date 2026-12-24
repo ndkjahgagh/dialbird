@@ -232,6 +232,7 @@ internal fun formatPlexRouteTierLabel(rawTier: String): String = when (rawTier.t
     "TAILSCALE" -> stringResource(Res.string.plex_route_tailscale)
     "OFFLINE" -> stringResource(Res.string.plex_route_offline)
     "WAN" -> stringResource(Res.string.plex_route_wan)
+    "RELAY" -> stringResource(Res.string.plex_route_relay)
     else -> rawTier.ifBlank { stringResource(Res.string.plex_route_lan) }
 }
 

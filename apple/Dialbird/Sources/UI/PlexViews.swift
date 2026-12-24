@@ -16,6 +16,7 @@ enum PlexBadgeHelper {
         case .lanHttp: return "plex_route_lan"
         case .tailscale: return "plex_route_tailscale"
         case .wan: return "plex_route_wan"
+        case .relay: return "plex_route_relay"
         default: return "plex_route_wan"
         }
     }
@@ -276,7 +277,8 @@ struct PlexQuickSignInCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onAppear {
-            if manualUrl.isEmpty {
+            // Saving this form stores the address, and a relay address must never be stored.
+            if manualUrl.isEmpty && plex.activeRouteTier != .relay {
                 manualUrl = plex.activeBaseUrl
             }
             if manualName.isEmpty {

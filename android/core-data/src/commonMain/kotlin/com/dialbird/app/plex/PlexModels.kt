@@ -60,6 +60,9 @@ data class PlexResourceServer(
 
     val wanBaseUrls: List<String>
         get() = connections.filter { it.tier == PlexRouteTier.WAN }.map { it.uri }
+
+    val relayBaseUrls: List<String>
+        get() = connections.filter { it.tier == PlexRouteTier.RELAY }.map { it.uri }
 }
 
 @Serializable
@@ -72,6 +75,8 @@ data class PlexEndpointProbeResult(
     val smbPath: String? = null,
     val smbShare: String? = null,
     val smbRelativePath: String? = null,
+    /** Found through Plex's server directory. Such an address is used from memory and never stored. */
+    val fromDirectory: Boolean = false,
 )
 
 @Serializable
