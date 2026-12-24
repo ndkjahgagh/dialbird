@@ -92,13 +92,13 @@ class MultipartTimeline(initialPartCount: Int) {
         return prefix + partPositionMs.coerceAtLeast(0L)
     }
 
-    fun totalDurationMs(fallbackDurationMs: Long): Long = synchronized(lock) {
+    fun totalDurationMs(): Long = synchronized(lock) {
         var knownSum = 0L
         var allKnown = true
         for (d in durationsMs) {
             if (d > 0L) knownSum += d else allKnown = false
         }
-        if (allKnown && knownSum > 0L) knownSum else maxOf(knownSum, fallbackDurationMs.coerceAtLeast(0L))
+        if (allKnown && knownSum > 0L) knownSum else 0L
     }
 
     fun resolvePartAndOffset(cumulativeTargetMs: Long): Pair<Int, Long>? = synchronized(lock) {
@@ -135,7 +135,8 @@ class MultipartTimeline(initialPartCount: Int) {
                 (d - 1L).coerceAtLeast(0L)
             }
             val clamped = if (d > 0L) target.coerceIn(0L, maxPos) else target.coerceAtLeast(0L)
-            idx to clamped
+            val safeClamped = if (idx == currentPartIndex && d > 0L && safePos > d) safePos else clamped
+            idx to safeClamped
         } else {
             while (idx > 0 && target < 0L) {
                 val prevDur = durationsMs[idx - 1]

@@ -220,8 +220,9 @@ object GuideHealthPolicy {
             }
             val hasPlaylistErr = failingOrStale.any { src ->
                 val pErr = entriesBySourceId[src.id]?.lastPlaylistError?.trim().orEmpty()
-                // A6: Use lastSyncReadCount (not visible count) so a fully-merged source is never marked failed.
-                pErr.isNotEmpty() || (src.lastSyncReadCount == 0 && src.lastSyncError.isNotBlank())
+                // A6: Use lastSyncReadCount when populated so a fully-merged source is never marked failed.
+                val noChannelsRead = src.lastSyncReadCount == 0 || (src.lastSyncReadCount < 0 && src.lastSyncChannelCount == 0)
+                pErr.isNotEmpty() || (noChannelsRead && src.lastSyncError.isNotBlank())
             }
             return GuideHealthSummary(
                 status = GuideHealthStatus.GUIDE_STALE,

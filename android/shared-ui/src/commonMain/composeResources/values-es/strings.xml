@@ -2416,4 +2416,6 @@
     <string name="settings_vacuum_memory">No hay suficiente memoria libre para compactar la base de datos de forma segura. Cierra otras apps e inténtalo de nuevo.</string>
     <string name="guide_all_sources_disabled_title">Todos los proveedores están desactivados</string>
     <string name="guide_all_sources_disabled_body">Activa un proveedor en Ajustes para mostrar canales y la guía.</string>
+    <string name="settings_hidden_channels_label">Canales ocultos</string>
+    <string name="player_live_rewind_unavailable">El rebobinado en directo no está disponible en este canal.</string>
 </resources>

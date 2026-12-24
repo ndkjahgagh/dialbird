@@ -86,4 +86,36 @@ class StalkerVodPagesTest {
             repo.clearSource(source.id)
         }
     }
+
+    @Test
+    fun p05_02_vodCategoriesPreserveCensoredFlagAsAdult() = runBlocking {
+        val source = PlaylistSourceEntity(
+            id = "stalker-censored-fixture", name = "Test portal", sourceType = SourceType.STALKER.name,
+            classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name, enabled = true,
+        )
+        val secrets = SourceSecrets(portalUrl = "https://portal.example.com/portal.php", portalMac = "00:1A:79:11:22:34")
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val body = when (req.url.queryParameter("action")) {
+                "handshake" -> """{"js":{"token":"fixture"}}"""
+                "get_profile" -> """{"js":{"id":"1","blocked":"0"}}"""
+                "get_categories" -> """{"js":[
+                    {"id":"10","title":"Drama","censored":"0"},
+                    {"id":"20","title":"Late Night","censored":"1"}
+                ]}"""
+                else -> error("Unexpected portal action: ${req.url.queryParameter("action")}")
+            }
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(body.toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        val repo = IptvVodRepository(IptvHttpClient(client))
+        try {
+            val cats = repo.getCategoriesAsync(source, secrets, VodKind.MOVIE, globalDefaultUserAgent = "DialbirdTest/1.0")
+            assertEquals(2, cats.size)
+            assertFalse(cats.first { it.id == "10" }.isAdult)
+            assertTrue(cats.first { it.id == "20" }.isAdult)
+        } finally {
+            repo.clearSource(source.id)
+        }
+    }
 }

@@ -344,11 +344,12 @@ fun FavoritesScreen(
                             onClick = { reorderMode = !reorderMode },
                         )
                     }
+                    val isTv = LocalIsTvDevice.current
                     DialbirdActionPill(
-                        label = stringResource(Res.string.browse_channels_btn),
+                        label = stringResource(if (isTv) Res.string.common_browse_tv_guide else Res.string.browse_channels_btn),
                         accentTint = DialbirdGold,
                         focusRequester = searchBtnFocusRequester,
-                        onClick = { viewModel.selectSection(NavSection.ALL_CHANNELS) },
+                        onClick = { viewModel.selectSection(if (isTv) NavSection.TV_GUIDE else NavSection.ALL_CHANNELS) },
                     )
                 }
             }

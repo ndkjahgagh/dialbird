@@ -398,23 +398,17 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                     renegotiateSlotInPlaceForAudioChange(slotIndex, managed.lastEngineConfig)
                 } else {
                     val curParams = managed.trackSelector.parameters
-                    val video = player.videoFormat
-                    if (managed.isLiveStream && DynamicAdaptiveLoadControl.isUhdVideo(
-                            C.TRACK_TYPE_VIDEO, video?.width ?: managed.videoWidth, video?.height ?: managed.videoHeight,
-                        )
-                    ) {
-                        // A selector limit cannot reduce a fixed TS decoder's input rate. Only
-                        // switch when the selected group actually offers a supported alternative.
-                        val lowerRate = curParams.overrides.keys.none { it.type == C.TRACK_TYPE_VIDEO } &&
-                            player.currentTracks.groups.any { group ->
-                                group.type == C.TRACK_TYPE_VIDEO && group.isSelected &&
-                                    (0 until group.length).any { i ->
-                                        group.isTrackSupported(i) && group.getTrackFormat(i).frameRate.let { it > 0f && it <= 30f }
-                                    }
-                            }
-                        if (!managed.uhdFrameRateRecovery.shouldLimit(nowMs, curParams.maxVideoFrameRate, lowerRate)) return
-                        managed.fpsCollapseDetector.reset()
-                    }
+                    // A selector limit cannot reduce a fixed TS decoder's input rate. Only
+                    // switch when the selected group actually offers a supported alternative.
+                    val lowerRate = curParams.overrides.keys.none { it.type == C.TRACK_TYPE_VIDEO } &&
+                        player.currentTracks.groups.any { group ->
+                            group.type == C.TRACK_TYPE_VIDEO && group.isSelected &&
+                                (0 until group.length).any { i ->
+                                    group.isTrackSupported(i) && group.getTrackFormat(i).frameRate.let { it > 0f && it <= 30f }
+                                }
+                        }
+                    if (!managed.uhdFrameRateRecovery.shouldLimit(nowMs, curParams.maxVideoFrameRate, lowerRate)) return
+                    managed.fpsCollapseDetector.reset()
                     if (curParams.maxVideoFrameRate > 30) {
                         managed.trackSelector.parameters = curParams.buildUpon()
                             .setMaxVideoFrameRate(30)
@@ -831,12 +825,11 @@ internal fun IptvPlayerPool.ext_attachSlotListeners(
                 }
             }
 
-            val curHdr = detectHdrFormat(player.videoFormat ?: exoVideoRendererFormat)
             if (isDecoderFailure(error) &&
                 !isAudioDecoderError(error) &&
                 !managed.isMultiViewMode &&
                 slotHdrFallbackAttempted[slotIndex] != true &&
-                (curHdr == "Dolby Vision" || curHdr == "HDR10+")
+                HdrBitstreamRewriters.hdr10RetryCanChange(player.videoFormat ?: exoVideoRendererFormat)
             ) {
                 if (managed.lastPlaybackRequest != null) {
                     slotHdrFallbackAttempted[slotIndex] = true

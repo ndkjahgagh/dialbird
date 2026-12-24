@@ -567,7 +567,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase, @unchecked Sendabl
     var currentAllowPrivateLan: Bool = false
     private var currentDecoderOverride: VideoDecoderMode?
     var currentLoudnessMode: BroadcastLoudnessMode = .off
-    private var activeSmbFallbackUrl: String?
+    var activeSmbFallbackUrl: String?
     private var activeSmbLoopbackUrl: String?
     private var smbFallbackAttempted: Bool = false
     private enum BufferPhase { case starting, playing, interrupted }

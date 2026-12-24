@@ -12,10 +12,18 @@ import com.dialbird.app.recording.Recording
 internal object RecordingHandoff {
     // Android libmpv releases the watch lease before its native stop has drained.
     // Decline ambiguous formats rather than closing a working viewer to discover the input.
-    fun supportedInput(desktop: Boolean, backend: String, url: String): Boolean {
+    fun supportedInput(
+        desktop: Boolean,
+        backend: String,
+        url: String,
+        format: com.dialbird.app.player.StreamFormat = com.dialbird.app.player.StreamFormat.AUTO,
+    ): Boolean {
         val path = url.substringBefore('?').substringBefore('#')
-        return (if (desktop) backend == "libmpv" else backend == "Media3") &&
-            (path.startsWith("http://", true) || path.startsWith("https://", true)) && path.endsWith(".ts", true)
+        val http = path.startsWith("http://", true) || path.startsWith("https://", true)
+        val hasExtension = path.substringAfterLast('/', missingDelimiterValue = "").contains('.')
+        val supportedFormat = path.endsWith(".ts", true) ||
+            (!hasExtension && format == com.dialbird.app.player.StreamFormat.PROGRESSIVE_TS)
+        return (if (desktop) backend == "libmpv" else backend == "Media3") && http && supportedFormat
     }
 
     fun eligible(state: MainUiState, channel: ChannelEntity): Boolean {

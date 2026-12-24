@@ -198,6 +198,18 @@ object HdrBitstreamRewriters {
         return hasHdr10PlusIndicators(videoFormat, videoFormat.codecs.orEmpty().trim().lowercase(Locale.US))
     }
 
+    /**
+     * Returns true when `FORCE_HDR10` / HDR10+ SEI stripping can actually alter [videoFormat]:
+     * HDR10+, Dolby Vision profile 7 or unknown profile (0), or Dolby Vision with HDR10+ metadata.
+     * Profiles 5 and 8 without HDR10+ metadata are left untouched by the bitstream rewriter.
+     */
+    fun hdr10RetryCanChange(videoFormat: Format?): Boolean = when (detectHdrFormat(videoFormat)) {
+        "HDR10+" -> true
+        "Dolby Vision" -> extractDolbyVisionProfile(videoFormat).let { it == 7 || it == 0 } ||
+            hasHdr10PlusMetadata(videoFormat)
+        else -> false
+    }
+
     /** Extracts an object/spatial audio format tag (e.g. `"Dolby Atmos"`, `"DTS:X"`, `"IAMF"`, `"MPEG-H 3D"`) for diagnostics & badges. */
     fun extractAudioObjectFormat(
         audioFormat: Format?,

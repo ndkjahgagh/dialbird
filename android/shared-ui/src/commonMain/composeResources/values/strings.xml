@@ -2394,4 +2394,6 @@
     <string name="settings_vacuum_memory">Not enough free memory to compact the database safely. Close other apps and try again.</string>
     <string name="guide_all_sources_disabled_title">All providers are turned off</string>
     <string name="guide_all_sources_disabled_body">Turn on a provider in Settings to show channels and guide listings.</string>
+    <string name="settings_hidden_channels_label">Hidden Channels</string>
+    <string name="player_live_rewind_unavailable">Live rewind is not available on this channel.</string>
 </resources>

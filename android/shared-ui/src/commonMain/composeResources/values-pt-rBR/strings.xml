@@ -2416,4 +2416,6 @@
     <string name="settings_vacuum_memory">Memória livre insuficiente para compactar o banco de dados com segurança. Feche outros apps e tente novamente.</string>
     <string name="guide_all_sources_disabled_title">Todos os provedores estão desativados</string>
     <string name="guide_all_sources_disabled_body">Ative um provedor nas Configurações para mostrar canais e a programação.</string>
+    <string name="settings_hidden_channels_label">Canais ocultos</string>
+    <string name="player_live_rewind_unavailable">O retrocesso ao vivo não está disponível neste canal.</string>
 </resources>

@@ -395,6 +395,10 @@ object XmltvStreamParser {
                     skipped++
                     return false
                 }
+                if (held != null && row.startEpochSec >= held.endEpochSec) {
+                    emitRow(held)
+                    tracker.heldRow = null
+                }
                 if (trackedSlots < maxTrackedSlots) {
                     tracker.record(row.startEpochSec, row.endEpochSec)
                     trackedSlots++

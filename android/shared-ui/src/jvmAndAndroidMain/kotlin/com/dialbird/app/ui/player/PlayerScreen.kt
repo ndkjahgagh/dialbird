@@ -164,6 +164,7 @@ import com.dialbird.shared.ui.generated.resources.player_buffering_stream
 import com.dialbird.shared.ui.generated.resources.player_channel_entry_banner
 import com.dialbird.shared.ui.generated.resources.player_gesture_brightness
 import com.dialbird.shared.ui.generated.resources.player_gesture_volume
+import com.dialbird.shared.ui.generated.resources.player_live_rewind_unavailable
 import com.dialbird.shared.ui.generated.resources.player_recovery_reason_auth
 import com.dialbird.shared.ui.generated.resources.player_recovery_reason_decoder
 import com.dialbird.shared.ui.generated.resources.player_recovery_reason_http_403
@@ -313,6 +314,7 @@ fun PlayerScreen(
         LocalVideoOverlaySurface provides true,
     ) {
         val sp = state.singlePlayer
+        val liveRewindUnavailable = stringResource(Res.string.player_live_rewind_unavailable)
         val platformUi = LocalDialbirdPlatformUi.current
         val castUi = LocalCastUiSlot.current
         val flags = remember { PlayerInteractionFlags() }
@@ -1063,9 +1065,11 @@ fun PlayerScreen(
                             ev.isMediaRewindKey() -> {
                                 if (!sp.isLiveStream || (state.liveTimeshiftSec > 0 && sp.isSeekable)) {
                                     stepCoalescedSeek(-15_000L, isRepeat = repeatCount > 0)
-                                    showOsd = true
-                                    return@onPreviewKeyEvent true
+                                } else {
+                                    viewModel.showToast(liveRewindUnavailable)
                                 }
+                                showOsd = true
+                                return@onPreviewKeyEvent true
                             }
                             sp.isLiveStream && ev.isChannelUpKey() -> {
                                 viewModel.zapChannel(1)
@@ -2040,7 +2044,7 @@ fun PlayerScreen(
                     broadcastLoudnessMode = state.broadcastLoudnessMode,
                     passthroughActive = effectiveAudioMode == AudioOutputMode.HDMI_PASSTHROUGH,
                     isLive = sp.isLiveStream,
-                    isPlexPlayback = sp.isPlexPlayback,
+                    isPlexPlayback = sp.isPlexPlayback && !sp.isOfflinePlayback,
                     plexPlaybackMode = state.plex.preferredPlaybackMode,
                     pgsHdrBrightnessPercent = state.pgsHdrBrightnessPercent,
                     hasCatchupChannel = activeChannel?.hasCatchup == true && !replaysLocked,

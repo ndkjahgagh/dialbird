@@ -1465,6 +1465,7 @@ fun TvGuideScreen(
             onSetAudioOffsetMs = if (restricted) null else ({ offsetMs -> viewModel.setChannelAudioOffsetMs(ch.channelId, offsetMs) }),
             onSetCustomEpgTvgId = if (restricted) null else ({ tvgId -> viewModel.setChannelCustomEpgTvgId(ch.channelId, tvgId) }),
             currentCustomTitle = chPref?.customTitle,
+            originalTitle = viewModel.resolveAuthoritativeChannel(ch).title,
             onRenameChannel = if (restricted) null else ({ customTitle -> viewModel.renameChannel(ch.channelId, customTitle) }),
             currentCustomGroup = chPref?.customGroup,
             availableCustomGroups = state.availableCustomGroups,

@@ -27,6 +27,15 @@ class RecordingHandoffTest {
         assertFalse(RecordingHandoff.supportedInput(false, "Media3", "https://example.test/radio.aac"))
     }
 
+    @Test fun extensionlessHttpAcceptedOnlyWhenFormatIsProgressiveTs() {
+        val extless = "https://example.test/proxy/ts/stream/abc-123"
+        assertTrue(RecordingHandoff.supportedInput(false, "Media3", extless, com.dialbird.app.player.StreamFormat.PROGRESSIVE_TS))
+        assertFalse(RecordingHandoff.supportedInput(false, "Media3", extless, com.dialbird.app.player.StreamFormat.HLS))
+        assertFalse(RecordingHandoff.supportedInput(false, "Media3", extless, com.dialbird.app.player.StreamFormat.PROGRESSIVE_GENERIC))
+        assertFalse(RecordingHandoff.supportedInput(false, "Media3", extless, com.dialbird.app.player.StreamFormat.AUTO))
+        assertFalse(RecordingHandoff.supportedInput(false, "Media3", "https://example.test/live.m3u8", com.dialbird.app.player.StreamFormat.PROGRESSIVE_TS))
+    }
+
     @Test fun onlyLocalClearPlaybackOfTheSameFeedQualifies() {
         assertTrue(RecordingHandoff.eligible(state, channel))
         assertFalse(RecordingHandoff.eligible(state, channel.copy(channelId = "backup")))

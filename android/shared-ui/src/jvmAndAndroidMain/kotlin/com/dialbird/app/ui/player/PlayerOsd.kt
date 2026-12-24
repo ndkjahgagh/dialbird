@@ -972,7 +972,7 @@ internal fun PlayerBottomOsdBar(
                     }
                 }
 
-                if (sp.isPlexPlayback) {
+                if (sp.isPlexPlayback && !sp.isOfflinePlayback) {
                     val curPlexMode = state.plex.preferredPlaybackMode
                     val nextPlexMode = PlexPlaybackMode.entries[
                         (curPlexMode.ordinal + 1) % PlexPlaybackMode.entries.size

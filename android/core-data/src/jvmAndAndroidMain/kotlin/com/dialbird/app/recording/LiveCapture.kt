@@ -87,7 +87,7 @@ class LiveCapture(
     private val reconnectOutageBudgetMs: Long = DEFAULT_RECONNECT_OUTAGE_BUDGET_MS,
     private val onTsChunk: ((ByteArray, Int, Int) -> Unit)? = null,
     private val warnThresholdBytes: Long = RecordingDiskSpacePolicy.DEFAULT_WARN_THRESHOLD_BYTES,
-    private val stopThresholdBytes: Long = DEFAULT_STOP_THRESHOLD_BYTES,
+    private val stopThresholdBytes: Long = RecordingDiskSpacePolicy.DEFAULT_STOP_THRESHOLD_BYTES,
     private val diskSpaceCheckIntervalMs: Long = RecordingDiskSpacePolicy.POLL_INTERVAL_MS,
     private val onDiskSpaceWarning: (() -> Unit)? = null,
 ) {
@@ -1802,7 +1802,6 @@ class LiveCapture(
         private const val CHASE_FLUSH_INTERVAL_MS = 1_000L
         private const val MAX_SAF_HLS_SEGMENT_BYTES = 16 * 1024 * 1024
         private const val MAX_RECONNECT_BACKOFF_MS = 5_000L
-        const val DEFAULT_STOP_THRESHOLD_BYTES = 64L * 1024L * 1024L
         /**
          * Default outage (no new media) tolerated on the last available feed before a recording gives up.
          * Unbounded: reconnect attempts (capped backoff) continue until the scheduled end, because [running]

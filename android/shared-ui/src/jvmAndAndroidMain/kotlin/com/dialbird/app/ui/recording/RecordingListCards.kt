@@ -220,8 +220,7 @@ internal fun LocalRecordingCard(
     onOpenMore: (moreFocusKey: String) -> Unit,
 ) {
     val (displayStatus, displayDetail) = mapRecordingStatusAndDetail(item)
-    val totalDurMs = progress?.durationMs?.takeIf { it > 0L }
-        ?: (item.endMs - item.startMs).coerceAtLeast(0L)
+    val totalDurMs = progress?.durationMs?.takeIf { it > 0L } ?: 0L
     val progressFraction = if (progress != null && totalDurMs > 0L && progress.positionMs >= 5_000L) {
         (progress.positionMs.toFloat() / totalDurMs.toFloat()).coerceIn(0f, 1f)
     } else {

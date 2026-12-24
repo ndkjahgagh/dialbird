@@ -1155,7 +1155,7 @@ extension ApplePlayerSlotHandle {
             return
         }
         let subs = currentConfig?.activeSubtitles ?? []
-        let mainUrl = URL(string: currentUrl)
+        let mainUrl = URL(string: activeSmbFallbackUrl ?? currentUrl)
         let headersSnapshot = currentHeaders
         let allowLanSnapshot = currentAllowPrivateLan
         stateLock.unlock()

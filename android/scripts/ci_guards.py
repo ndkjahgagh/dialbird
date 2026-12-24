@@ -632,7 +632,13 @@ def cmd_android_test_results(results_dir_str: str) -> int:
     if total_tests == 0 or executed_tests <= 0 or total_failures > 0 or total_errors > 0:
         print("::error::Android instrumentation run failed or executed zero non-skipped tests")
         return 1
-    for required_suite in ("DialbirdMigrationTest", "OnDemandTvFocusTest"):
+    for required_suite in (
+        "DialbirdMigrationTest",
+        "OnDemandTvFocusTest",
+        "WholeFramePlaybackDeviceTest",
+        "ZapDecoderReuseDeviceTest",
+        "RecorderDeviceTest",
+    ):
         if required_suite not in executed_cases:
             print(f"::error::Required instrumentation suite did not execute: {required_suite}")
             return 1

@@ -3774,6 +3774,8 @@ internal class SinglePlaybackCoordinator(
                 ),
             )
         }
+        cancelSlot0Recovery()
+        recovery.startTuneDeadline()
         dispatchSlot0Open(
             request = overrideReq,
             channelId = currentChannel.channelId,
@@ -3792,7 +3794,12 @@ internal class SinglePlaybackCoordinator(
         if (!RecordingHandoff.eligible(state, raw) || !store.parentalSession.allowsChannelWithPrefs(channel) ||
             state.recordings.any { it.channelId == channel.channelId && it.status == Recording.ACTIVE }
         ) return false
-        return RecordingHandoff.supportedInput(desktop, slot.activeEngineBackend, liveRequest(raw)?.url ?: return false)
+        return RecordingHandoff.supportedInput(
+            desktop,
+            slot.activeEngineBackend,
+            liveRequest(raw)?.url ?: return false,
+            slot.format,
+        )
     }
 
     /** Release the viewer first. Only the recorder reopens the upstream, even with a one-slot provider. */
@@ -3808,6 +3815,8 @@ internal class SinglePlaybackCoordinator(
         if (!canRecordAndWatch(channel, desktop)) return store.showToast(store.str(VmStringKey.ERR_RECORDING_UNAVAILABLE))
         val profile = store.uiStateHolder.value.activeProfile.id
         val generation = store.parentalSession.parentSession
+        val wasOpen = store.uiStateHolder.value.singlePlayer.isSinglePlayerOpen &&
+            store.uiStateHolder.value.singlePlayer.activeChannelId == channel.channelId
         closeSinglePlayer()
         store.selectSection(NavSection.RECORDINGS)
         // P1-20: Track both outer scheduling launch and replaceable watchRecordingJob in store.jobs.
@@ -3816,6 +3825,15 @@ internal class SinglePlaybackCoordinator(
             val failure = store.dvr.addRecording(channel, title, startMs, endMs, 0, postPadding) { scheduled = it }
             if (failure != null) {
                 store.showToast(failure)
+                val cur = store.uiStateHolder.value
+                if (wasOpen && cur.activeProfile.id == profile &&
+                    store.parentalSession.parentSession == generation &&
+                    store.hostLifecycle.isHostForeground &&
+                    !cur.singlePlayer.isSinglePlayerOpen &&
+                    store.parentalSession.allowsChannelWithPrefs(channel)
+                ) {
+                    openChannelInSinglePlayer(channel)
+                }
                 return@launchTracked
             }
             val capture = scheduled ?: return@launchTracked

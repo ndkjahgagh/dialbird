@@ -386,6 +386,7 @@ fun SettingsScreen(
             },
             onDismiss = { searchOpen = false; searchQuery = ""; unavailable = false },
             isAndroidPlatform = isAndroidPlatform,
+            hasHiddenChannels = hiddenChannels.isNotEmpty(),
         )
     }
 
@@ -397,10 +398,10 @@ fun SettingsScreen(
     }
 
     // P1-11: Support both Touch-mode scroll+BringIntoView arrival (with highlight) and TV/Keyboard focus arrival.
-    LaunchedEffect(pendingJump, state.enabledModules, targets, passthrough, isAndroidPlatform, isTouchMode) {
+    LaunchedEffect(pendingJump, state.enabledModules, targets, passthrough, isAndroidPlatform, isTouchMode, hiddenChannels.size) {
         val target = pendingJump ?: return@LaunchedEffect
         val cardIndex = target.cardId.gridIndex
-        val arrived = target.available(state.enabledModules, passthrough, isAndroidPlatform) && withTimeoutOrNull(4_000L) {
+        val arrived = target.available(state.enabledModules, passthrough, isAndroidPlatform, hiddenChannels.isNotEmpty()) && withTimeoutOrNull(4_000L) {
             gridState.scrollToItem(cardIndex)
             snapshotFlow { gridState.layoutInfo.visibleItemsInfo.any { it.index == cardIndex } }.first { it }
             withFrameNanos { }
@@ -781,12 +782,13 @@ fun SettingsScreen(
                             HiddenChannelsSettingsCard(
                                 hiddenChannels = hiddenChannels,
                                 focusRestore = focusRestore,
-                                cardModifier = cardMod(SettingsCardId.HIDDEN_CHANNELS),
+                                cardModifier = cardMod(SettingsCardId.HIDDEN_CHANNELS).settingTargetAnchor(SettingTarget.HiddenChannels),
                                 onMarkFocus = ::markFocus,
                                 onRestoreChannel = { ch ->
                                     viewModel.setChannelHidden(ch.channelId, hidden = false, title = ch.title)
                                 },
                                 onOpenManageAll = { showAllHiddenDialog = true },
+                                firstRestoreFocusRequester = LocalSettingRequesters.current[SettingTarget.HiddenChannels],
                             )
                         }
                     }

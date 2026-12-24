@@ -885,7 +885,6 @@ class RecordingService : Service() {
                     latestAdMarkersJson.set(encoded)
                     metadataUpdates.trySend(Unit)
                 },
-                stopThresholdBytes = RecordingDiskSpacePolicy.DEFAULT_STOP_THRESHOLD_BYTES,
                 onDiskSpaceWarning = {
                     runCatching {
                         val mgr = getSystemService(NotificationManager::class.java)

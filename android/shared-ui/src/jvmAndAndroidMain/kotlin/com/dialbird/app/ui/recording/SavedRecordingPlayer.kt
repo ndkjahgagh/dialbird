@@ -478,10 +478,20 @@ internal fun SavedPlayer(
         if (item.status == Recording.ACTIVE) {
             while (isGrowingState.value) {
                 delay(4_000L)
-                appendNewlyResolvedParts()
+                val appendedAt = appendNewlyResolvedParts()
+                if (appendedAt < 0) {
+                    val snapshot = partAppendMutex.withLock { committedUris.toList() }
+                    withContext(Dispatchers.IO) {
+                        com.dialbird.app.ui.prefillLocalRecordingParts(multipartTimeline, snapshot, lastPartOnly = true)
+                    }
+                }
             }
         } else if (wasEverGrowing) {
             val appendedAtIndex = appendNewlyResolvedParts()
+            if (appendedAtIndex < 0) {
+                val snapshot = partAppendMutex.withLock { committedUris.toList() }
+                withContext(Dispatchers.IO) { platformUi.prefillMultipartTimeline(multipartTimeline, snapshot) }
+            }
             if (appendedAtIndex >= 0 && player.state.value.isEnded) {
                 player.seekTo(appendedAtIndex, 0L)
                 player.play()
@@ -547,8 +557,9 @@ internal fun SavedPlayer(
         val partDur = snap.durationMs.takeIf { it > 0L } ?: 0L
         if (partDur > 0L) multipartTimeline.updatePartDuration(partIdx, partDur)
         val cumPos = multipartTimeline.cumulativePositionMsOrNull(partIdx, partPos) ?: partPos
-        val totalDur = multipartTimeline.totalDurationMs((latestItem.value.endMs - latestItem.value.startMs).coerceAtLeast(0L))
-        val isLastPart = partIdx >= partCount - 1 && latestItem.value.status != Recording.ACTIVE
+        val isActive = latestItem.value.status == Recording.ACTIVE
+        val totalDur = if (isActive) 0L else multipartTimeline.totalDurationMs()
+        val isLastPart = partIdx >= partCount - 1 && !isActive
         if (partPos >= 5_000L || cumPos >= 5_000L || partIdx > 0) {
             viewModel.saveRecordingWatchProgress(
                 recording = latestItem.value,
@@ -881,7 +892,6 @@ internal fun SavedPlayer(
                     sessionKey = sessionKey,
                     multipartTimeline = multipartTimeline,
                     trackedPartCount = trackedUris.size,
-                    fallbackDurationMs = (item.endMs - item.startMs).coerceAtLeast(0L),
                     isTvDevice = prefs.isTvDevice,
                     isRtl = isRtl,
                     playbackPalette = playbackPalette,
@@ -1343,7 +1353,6 @@ private fun SavedPlayerTransportBar(
     sessionKey: Any,
     multipartTimeline: MultipartTimeline,
     trackedPartCount: Int,
-    fallbackDurationMs: Long,
     isTvDevice: Boolean,
     isRtl: Boolean,
     playbackPalette: DialbirdPalette,
@@ -1397,7 +1406,7 @@ private fun SavedPlayerTransportBar(
         currentPartIdx,
         transport.currentPositionMs.coerceAtLeast(0L),
     ) ?: transport.currentPositionMs.coerceAtLeast(0L)
-    val totalDurMs = multipartTimeline.totalDurationMs(fallbackDurationMs)
+    val totalDurMs = multipartTimeline.totalDurationMs()
     val displayCumMs = (scrubCumMs ?: cumPosMs).coerceAtLeast(0L)
     val sliderFraction = if (totalDurMs > 0L) {
         (displayCumMs.toFloat() / totalDurMs.toFloat()).coerceIn(0f, 1f)
@@ -1448,12 +1457,14 @@ private fun SavedPlayerTransportBar(
                             fontSize = 11.sp,
                         )
                     }
-                    Text(
-                        text = LocaleFormatters.formatDuration(totalDurMs, isRtl = isRtl),
-                        color = overlayMuted,
-                        style = TabularTextStyle,
-                        fontSize = 12.sp,
-                    )
+                    if (totalDurMs > 0L) {
+                        Text(
+                            text = LocaleFormatters.formatDuration(totalDurMs, isRtl = isRtl),
+                            color = overlayMuted,
+                            style = TabularTextStyle,
+                            fontSize = 12.sp,
+                        )
+                    }
                 }
                 if (!isTvDevice) {
                     Slider(

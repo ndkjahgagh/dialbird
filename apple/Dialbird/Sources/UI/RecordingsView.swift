@@ -15,6 +15,7 @@ struct RecordingsView: View {
     @State private var activeSavedPlayback: SavedRecordingTarget?
     @State private var newRuleKeyword = ""
     @State private var editingRule: AutoDvrRuleEditTarget?
+    @State private var cachedRuleChannels: [ChannelEntity] = []
     @State private var openRecordingTask: Task<Void, Never>?
 
     var body: some View {
@@ -87,6 +88,7 @@ struct RecordingsView: View {
                 }
                 Button {
                     guard !st.isMutationRestricted else { return }
+                    cachedRuleChannels = ApplePlaybackState.shared.permittedChannels(store: model.store, state: st)
                     editingRule = AutoDvrRuleEditTarget(rule: nil)
                 } label: {
                     Label(model.loc("recurring_add"), systemImage: "calendar.badge.plus")
@@ -115,6 +117,7 @@ struct RecordingsView: View {
                             .disabled(st.isMutationRestricted)
                             Button {
                                 guard !st.isMutationRestricted else { return }
+                                cachedRuleChannels = ApplePlaybackState.shared.permittedChannels(store: model.store, state: st)
                                 editingRule = AutoDvrRuleEditTarget(rule: rule)
                             } label: {
                                 Image(systemName: "pencil").foregroundStyle(theme.accentText)
@@ -212,7 +215,7 @@ struct RecordingsView: View {
                 existingRules: st.autoDvrRules,
                 defaultPrePad: Int(st.dvrPrePaddingMin),
                 defaultPostPad: Int(st.dvrPostPaddingMin),
-                channels: ApplePlaybackState.shared.permittedChannels(store: model.store, state: st),
+                channels: cachedRuleChannels,
                 isRestricted: st.isMutationRestricted,
                 onSaveRecurring: { label, channelId, recurrenceRules, start, duration, prePad, postPad in
                     model.store.saveRecurringRule(
@@ -694,7 +697,7 @@ enum RecordingTimeline {
             return (cumulative, prefix + duration)
         }
         // A per-part duration must never be used as the completion threshold for the whole recording.
-        let total = durations.count == partCount ? durations.values.reduce(0, +) : scheduled
+        let total = durations.count == partCount ? durations.values.reduce(0, +) : 0
         return (cumulative, total > cumulative ? total : 0)
     }
 
@@ -1191,15 +1194,16 @@ private struct SavedRecordingPlayerSheet: View {
             durations: knownDurations, offset: knownOffsets[currentPartIndex], scheduled: scheduled
         )
         if let rec = target.recording {
+            let isActive = rec.status == Recording.Companion.shared.ACTIVE
             let isLast = RecordingTimeline.isLastPart(
                 index: currentPartIndex,
                 partCount: target.urls.count,
-                isActiveRecording: rec.status == Recording.Companion.shared.ACTIVE
+                isActiveRecording: isActive
             )
             model.store.saveRecordingWatchProgress(
                 recording: rec,
                 positionMs: totals.position,
-                durationMs: totals.duration,
+                durationMs: isActive ? 0 : totals.duration,
                 partIndex: Int32(currentPartIndex),
                 partPositionMs: pos,
                 isLastPart: isLast,
@@ -1217,7 +1221,7 @@ private struct SavedRecordingPlayerSheet: View {
                 title: target.title,
                 channelId: channelId,
                 positionMs: totals.position,
-                durationMs: totals.duration,
+                durationMs: isRemoteActive ? 0 : totals.duration,
                 partIndex: Int32(currentPartIndex),
                 partPositionMs: pos,
                 isLastPart: RecordingTimeline.isLastPart(
@@ -1443,6 +1447,29 @@ private struct EditAutoDvrRuleSheet: View {
     }
 }
 
+/// Shared cancellable, capped channel search helper so large lineups never block the main thread.
+enum AppleChannelSearch {
+    static let defaultLimit = 120
+
+    static func filter(channels: [ChannelEntity], query: String, limit: Int = defaultLimit) -> [ChannelEntity] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard limit > 0 else { return [] }
+        if trimmed.isEmpty {
+            return Array(channels.prefix(limit))
+        }
+        var results: [ChannelEntity] = []
+        results.reserveCapacity(min(limit, 32))
+        for channel in channels {
+            if Task.isCancelled { return [] }
+            if channel.title.localizedCaseInsensitiveContains(trimmed) {
+                results.append(channel)
+                if results.count >= limit { break }
+            }
+        }
+        return results
+    }
+}
+
 /// Build rows on demand so a large lineup never becomes a menu with thousands of actions.
 struct ChannelSearchButton: View {
     @Environment(AppModel.self) private var model
@@ -1451,18 +1478,18 @@ struct ChannelSearchButton: View {
     @Binding var selectedId: String
     @State private var query = ""
     @State private var presenting = false
+    @State private var matches: [ChannelEntity] = []
 
     var body: some View {
         Button {
             query = ""
+            matches = Array(channels.prefix(AppleChannelSearch.defaultLimit))
             presenting = true
         } label: {
             Text(channels.first { $0.channelId == selectedId }?.title ?? model.loc("common_none"))
         }
         .sheet(isPresented: $presenting) {
             NavigationStack {
-                let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-                let matches = text.isEmpty ? channels : channels.filter { $0.title.localizedCaseInsensitiveContains(text) }
                 List {
                     if allowEmpty {
                         Button(model.loc("common_none")) {
@@ -1484,6 +1511,16 @@ struct ChannelSearchButton: View {
                 }
                 .navigationTitle(model.loc("recordings_choose_channel"))
                 .searchable(text: $query, prompt: model.loc("recordings_search_channels"))
+                .task(id: query) {
+                    let snapshot = channels
+                    let q = query
+                    let filtered = await Task.detached(priority: .userInitiated) {
+                        AppleChannelSearch.filter(channels: snapshot, query: q)
+                    }.value
+                    if !Task.isCancelled {
+                        matches = filtered
+                    }
+                }
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button(model.loc("common_cancel")) { presenting = false }

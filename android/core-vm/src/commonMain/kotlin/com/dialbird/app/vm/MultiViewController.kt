@@ -711,9 +711,11 @@ class MultiViewController(
         }
         val audibleId = curMv.tileChannels.getOrNull(curMv.audioPlayingTileIndex)?.channelId
         val retained = MultiViewBudgetPolicy.fitSelectionToLayout(surviving, surviving.indexOfFirst { it.channelId == audibleId }, layoutCap)
+        val allows = host.compileChannelPredicate(st.effectiveParentRules, st.channelPrefs)
         val validAssigned = MultiViewBudgetPolicy.assignChannelsRespectingSourceLimits(
             requestedChannels = retained + (surviving - retained.toSet()),
             allEnabledChannels = st.allEnabledChannels,
+            peerAllowed = peerAllowedPredicate(st, allows),
             sourcesById = enabledSourcesById,
             maxTiles = layoutCap,
             accountBySource = budget.accountBySource,
@@ -973,11 +975,12 @@ class MultiViewController(
         } else {
             null
         }
+        val basePeerAllowed = peerAllowedPredicate(state, allows)
         val assigned = MultiViewBudgetPolicy.assignChannelsRespectingSourceLimits(
             requestedChannels = requested.filter(allows),
             allEnabledChannels = state.allEnabledChannels,
             peerAllowed = {
-                allows(it) && (!sportsOnly || (if (sportsIds != null) it.channelId in sportsIds else MultiViewBudgetPolicy.isEligibleSports(it)))
+                basePeerAllowed(it) && (!sportsOnly || (if (sportsIds != null) it.channelId in sportsIds else MultiViewBudgetPolicy.isEligibleSports(it)))
             },
             sourcesById = sourcesById,
             maxTiles = maxTiles,
@@ -1472,7 +1475,7 @@ class MultiViewController(
             val assigned = MultiViewBudgetPolicy.assignChannelsRespectingSourceLimits(
                 requestedChannels = requested,
                 allEnabledChannels = state.allEnabledChannels,
-                peerAllowed = allows,
+                peerAllowed = peerAllowedPredicate(state, allows),
                 sourcesById = sourcesById,
                 maxTiles = maxTiles,
                 accountBySource = budget.accountBySource,
@@ -1592,12 +1595,13 @@ class MultiViewController(
         // Automatic recovery must never expand an exact match into a secondary network match.
         val eligiblePeers = if (allowSubstitution) state.allEnabledChannels else emptyList()
         val allows = host.compileChannelPredicate(state.effectiveParentRules, state.channelPrefs)
+        val basePeerAllowed = peerAllowedPredicate(state, allows)
         // Check alternatives lazily against one reservation snapshot. Only the first usable URL is played.
         return requested.asSequence().mapNotNull { candidate ->
             MultiViewBudgetPolicy.assignChannelsRespectingSourceLimits(
                 requestedChannels = listOf(candidate),
                 allEnabledChannels = eligiblePeers,
-                peerAllowed = { cand -> allows(cand) && others.none { other -> isSameMultiViewFeed(other, cand) } },
+                peerAllowed = { cand -> basePeerAllowed(cand) && others.none { other -> isSameMultiViewFeed(other, cand) } },
                 sourcesById = sourcesById,
                 maxTiles = 1,
                 accountBySource = accountBySource,
@@ -2024,6 +2028,15 @@ class MultiViewController(
                 toasts.showToast(strings.str(VmStringKey.ERR_MULTIVIEW_PRESET_REMOVED))
             }
         }
+    }
+
+    private fun peerAllowedPredicate(
+        state: MainUiState,
+        allows: (ChannelEntity) -> Boolean,
+    ): (ChannelEntity) -> Boolean = { ch ->
+        allows(ch) &&
+            state.channelPrefs[ch.channelId]?.hidden != true &&
+            ch.channelId !in state.unhealthyChannelIds
     }
 
     fun setMultiViewDecoderCap(cap: Int) {

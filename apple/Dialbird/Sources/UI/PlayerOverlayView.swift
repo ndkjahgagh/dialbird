@@ -895,7 +895,7 @@ struct PlayerOverlayView: View {
                                 .focused($tvChromeFocus, equals: "start_over")
                                 #endif
                             }
-                        } else {
+                        } else if sp.isSeekable {
                             Button {
                                 scheduleOsdAutoHide(for: sp)
                                 model.store.seekRelativeSinglePlayer(deltaMs: -15_000)

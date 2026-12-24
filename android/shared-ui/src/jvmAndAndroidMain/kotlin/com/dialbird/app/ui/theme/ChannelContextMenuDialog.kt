@@ -77,6 +77,7 @@ fun ChannelContextMenuDialog(
     onSetAudioOffsetMs: ((Int) -> Unit)? = null,
     onSetCustomEpgTvgId: ((String) -> Unit)? = null,
     currentCustomTitle: String? = pref?.customTitle,
+    originalTitle: String = channel.title,
     onRenameChannel: ((String?) -> Unit)? = null,
     currentCustomGroup: String? = pref?.customGroup,
     availableCustomGroups: List<String> = emptyList(),
@@ -153,8 +154,8 @@ fun ChannelContextMenuDialog(
         initialFocusRequester = firstFocus,
     ) {
         val displayEffectiveGroup = DialbirdStringMappers.localizedBucketLabel(effectiveGroup)
-        val subtitle = if (effectiveTitle != channel.title) {
-            listOf(displayEffectiveGroup, channel.title).filter { it.isNotBlank() }.joinToString(" · ")
+        val subtitle = if (effectiveTitle != originalTitle) {
+            listOf(displayEffectiveGroup, originalTitle).filter { it.isNotBlank() }.joinToString(" · ")
         } else {
             displayEffectiveGroup
         }
@@ -235,7 +236,7 @@ fun ChannelContextMenuDialog(
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         if (!currentCustomTitle.isNullOrBlank()) {
-                            stringResource(Res.string.guide_ctx_rename_with_orig, channel.title)
+                            stringResource(Res.string.guide_ctx_rename_with_orig, originalTitle)
                         } else {
                             stringResource(Res.string.guide_ctx_rename_channel)
                         },

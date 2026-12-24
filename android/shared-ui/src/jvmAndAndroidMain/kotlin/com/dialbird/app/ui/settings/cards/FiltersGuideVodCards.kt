@@ -632,6 +632,7 @@ internal fun HiddenChannelsSettingsCard(
     onMarkFocus: (key: String, card: SettingsCardId) -> Unit,
     onRestoreChannel: (ChannelEntity) -> Unit,
     onOpenManageAll: () -> Unit,
+    firstRestoreFocusRequester: FocusRequester? = null,
 ) {
     val previewHidden = remember(hiddenChannels) { hiddenChannels.take(8) }
     SettingsCard(
@@ -643,8 +644,12 @@ internal fun HiddenChannelsSettingsCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            previewHidden.forEach { ch ->
-                DialbirdActionPill(stringResource(Res.string.settings_restore_channel, ch.title), accentTint = DialbirdLiveGreen) {
+            previewHidden.forEachIndexed { idx, ch ->
+                DialbirdActionPill(
+                    label = stringResource(Res.string.settings_restore_channel, ch.title),
+                    accentTint = DialbirdLiveGreen,
+                    focusRequester = if (idx == 0) firstRestoreFocusRequester else null,
+                ) {
                     onRestoreChannel(ch)
                 }
             }

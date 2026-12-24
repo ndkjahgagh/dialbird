@@ -2524,6 +2524,7 @@ class AndroidMpvPlaybackEngine @JvmOverloads constructor(
         val errEvent = SlotErrorEvent(
             errorCode = errorCode,
             localizedMessage = message,
+            isTransientTransportError = retryable,
         )
         listeners.forEach {
             it.onPlaybackStatusChanged(holder.slotId, SlotPlaybackStatus.ERROR)

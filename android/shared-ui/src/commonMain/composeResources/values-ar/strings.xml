@@ -2524,4 +2524,6 @@
     <string name="settings_vacuum_memory">لا توجد ذاكرة حرة كافية لضغط قاعدة البيانات بأمان. أغلق التطبيقات الأخرى وأعد المحاولة.</string>
     <string name="guide_all_sources_disabled_title">تم إيقاف تشغيل جميع المزوّدين</string>
     <string name="guide_all_sources_disabled_body">فعّل أحد المزوّدين في الإعدادات لعرض القنوات وجدول البرامج.</string>
+    <string name="settings_hidden_channels_label">القنوات المخفية</string>
+    <string name="player_live_rewind_unavailable">الترجيع المباشر غير متوفر على هذه القناة.</string>
 </resources>

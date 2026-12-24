@@ -525,14 +525,20 @@ internal class HostLifecycleCoordinator(
         wasRecovering: Boolean,
         wasAfrPaused: Boolean,
     ) {
+        val hadPendingOpen = store.jobs.isActive(JOB_OPEN_SLOT0)
+        store.singlePlayback.cancelPendingSlot0Open()
         backgroundLiveAudioActive = false
         store.playbackServiceHook.stop()
         val state0 = store.slotState0Internal()
-        if (store.playbackEngine.hasSlot(0) && state0 != null) {
+        val hasSlot0 = store.playbackEngine.hasSlot(0)
+        if (hasSlot0 && state0 != null) {
             pausedByBackgroundStop = (state0.playWhenReady || wasAfrPaused) &&
                 (state.singlePlayer.errorMessage == null || wasRecovering) &&
                 (state0.status != SlotPlaybackStatus.ENDED || wasRecovering)
             store.slot0HandleInternal().stop(clearItems = false)
+        } else if (hadPendingOpen) {
+            pausedByBackgroundStop = state.singlePlayer.errorMessage == null || wasRecovering
+            if (hasSlot0) store.slot0HandleInternal().stop(clearItems = false)
         } else {
             pausedByBackgroundStop = false
         }

@@ -2380,4 +2380,6 @@
     <string name="settings_vacuum_memory">डेटाबेस को सुरक्षित रूप से कॉम्पैक्ट करने के लिए पर्याप्त खाली मेमोरी नहीं है। अन्य ऐप बंद करके फिर से प्रयास करें।</string>
     <string name="guide_all_sources_disabled_title">सभी प्रदाता बंद हैं</string>
     <string name="guide_all_sources_disabled_body">चैनल और गाइड सूची दिखाने के लिए सेटिंग्स में कोई प्रदाता चालू करें।</string>
+    <string name="settings_hidden_channels_label">छिपाए गए चैनल</string>
+    <string name="player_live_rewind_unavailable">इस चैनल पर लाइव रिवाइंड उपलब्ध नहीं है।</string>
 </resources>

@@ -323,6 +323,24 @@ internal fun IptvPlayerPool.ext_buildAudioSettingKey(config: PlayerEngineConfig)
     append(config.plexAudioPassthroughCodecs.sortedBy { it.ordinal }.joinToString(",") { it.name })
 }
 
+internal fun IptvPlayerPool.ext_hasPassthroughCaps(
+    config: PlayerEngineConfig,
+    isMultiView: Boolean,
+    bitstreamForceFailed: Boolean,
+): Boolean {
+    val forceLocalPcmForDsp = !isMultiView &&
+        (config.broadcastLoudnessMode != BroadcastLoudnessMode.OFF ||
+            config.clampedAudioGainPercent > PlaybackConstants.MIN_AUDIO_GAIN_PERCENT)
+    val effectiveAudioCaps = DialbirdAudioCapabilities.buildEffectiveAudioCapabilities(
+        context = context,
+        config = config,
+        bitstreamForceFailed = bitstreamForceFailed,
+        audioAttributes = mediaAudioAttributes,
+        forceLocalPcmForDsp = forceLocalPcmForDsp || isMultiView,
+    )
+    return DialbirdAudioCapabilities.supportsAnyEncodedBitstream(effectiveAudioCaps)
+}
+
 internal fun IptvPlayerPool.ext_computeAudioPipelineSignature(
     isMultiView: Boolean,
     preferExtensionAudio: Boolean,
@@ -334,6 +352,11 @@ internal fun IptvPlayerPool.ext_computeAudioPipelineSignature(
     val skipDownmixForSpatializer = !isMultiView &&
         config.stereoDownmix &&
         DeviceMediaCapabilities.shouldSkipClientStereoDownmixForSpatializer(context, tvDevice)
+    val hasPassthroughCaps = ext_hasPassthroughCaps(
+        config = config,
+        isMultiView = isMultiView,
+        bitstreamForceFailed = bitstreamForceFailed,
+    )
     val plan = DialbirdAudioSinkWrapper.resolveAudioRoutingPlan(
         config = config,
         isMultiView = isMultiView,
@@ -342,6 +365,7 @@ internal fun IptvPlayerPool.ext_computeAudioPipelineSignature(
         bitstreamForceFailed = bitstreamForceFailed,
         bluetoothAudioActive = btActive,
         skipDownmixForSpatializer = skipDownmixForSpatializer,
+        hasPassthroughCapabilities = hasPassthroughCaps,
     )
     return buildString {
         append(buildAudioSettingKey(config)).append('|')

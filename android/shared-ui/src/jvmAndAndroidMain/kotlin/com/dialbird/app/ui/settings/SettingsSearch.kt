@@ -133,7 +133,8 @@ internal enum class SettingTarget(
     Ass(SettingsCardId.PLEX_AV, Res.string.settings_av_libass_title, "captions"),
     Captions(SettingsCardId.PLEX_AV, Res.string.settings_av_subtitle_policy_title, "captions subtitles"),
     DnsOverHttps(SettingsCardId.NETWORK_DIAGNOSTICS, Res.string.settings_doh_title, "dns doh cloudflare quad9"),
-    SpeedTest(SettingsCardId.NETWORK_DIAGNOSTICS, Res.string.settings_speed_test_title, "speed test network diagnostics");
+    SpeedTest(SettingsCardId.NETWORK_DIAGNOSTICS, Res.string.settings_speed_test_title, "speed test network diagnostics"),
+    HiddenChannels(SettingsCardId.HIDDEN_CHANNELS, Res.string.settings_hidden_channels_label, "hidden channels restore unhide");
 
     /** Backwards-compatible grid index derived strictly from [cardId]. */
     val card: Int get() = cardId.gridIndex
@@ -142,7 +143,9 @@ internal enum class SettingTarget(
         modules: EnabledAppModules,
         passthrough: Boolean = false,
         isAndroidPlatform: Boolean = true,
+        hasHiddenChannels: Boolean = false,
     ): Boolean = when {
+        this == HiddenChannels -> hasHiddenChannels
         this == Loudness -> !passthrough
         this == DvrModule -> modules.iptvLive
         this == EngineDefault || this == DolbyVision || this == TrueHd -> isAndroidPlatform
@@ -180,6 +183,7 @@ internal fun SettingsSearchDialog(
     onSelect: (SettingTarget) -> Unit,
     onDismiss: () -> Unit,
     isAndroidPlatform: Boolean = true,
+    hasHiddenChannels: Boolean = false,
 ) {
     val field = remember { FocusRequester() }
     val title = stringResource(Res.string.settings_search_controls)
@@ -197,7 +201,7 @@ internal fun SettingsSearchDialog(
         )
         val results = mutableListOf<Pair<SettingTarget, String>>()
         for (target in SettingTarget.entries) {
-            if (!target.available(modules, passthrough, isAndroidPlatform)) continue
+            if (!target.available(modules, passthrough, isAndroidPlatform, hasHiddenChannels)) continue
             val label = stringResource(target.label)
             if (target.matches(label, query)) results.add(target to label)
         }

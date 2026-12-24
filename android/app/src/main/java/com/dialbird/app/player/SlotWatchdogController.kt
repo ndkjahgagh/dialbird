@@ -473,7 +473,6 @@ internal object SlotWatchdogController {
             val tracks = slot.player.currentTracks
             val hasVideo = tracks.containsType(C.TRACK_TYPE_VIDEO)
             val videoSelected = tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
-            val hdrFmt = HdrBitstreamRewriters.detectHdrFormat(slot.player.videoFormat)
             val action = planBlackScreenWatchdogAction(
                 hasVideoTrack = hasVideo,
                 videoSelected = videoSelected,
@@ -484,7 +483,7 @@ internal object SlotWatchdogController {
                 tunnelingActive = slot.tunnelingActive,
                 tunnelingAlreadyFailed = isTunnelingAlreadyFailed(slot.slotIndex),
                 hdrFallbackAttempted = isHdrFallbackAttempted(slot.slotIndex),
-                isDolbyVisionOrHdr10Plus = hdrFmt == "Dolby Vision" || hdrFmt == "HDR10+",
+                isDolbyVisionOrHdr10Plus = HdrBitstreamRewriters.hdr10RetryCanChange(slot.player.videoFormat),
             )
             when (action) {
                 IptvPlayerPool.Companion.BlackScreenWatchdogAction.NONE -> Unit

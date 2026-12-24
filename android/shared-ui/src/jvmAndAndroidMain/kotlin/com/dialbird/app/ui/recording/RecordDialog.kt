@@ -204,6 +204,7 @@ fun RecordDialog(
     val desktop = PlatformSystemInfo.sdkInt == 0
     val canFollow = !targetingServer && !timed && remember(
         channel.channelId, uiState.singlePlayer.activeEngineBackend, uiState.singlePlayer.activeChannelId,
+        uiState.singlePlayer.decodedWidth, uiState.singlePlayer.decodedHeight, uiState.singlePlayer.isBuffering,
         uiState.activeProfile.id, uiState.recordings, uiState.smbDvr.enabled, uiState.dvrSafTreeUri,
     ) { viewModel.canRecordAndWatch(channel, desktop) }
     val followUnavailable = stringResource(Res.string.recordings_unavailable_title) + " · " +
@@ -295,7 +296,7 @@ fun RecordDialog(
                             when {
                                 !targetingServer && timed && !exact && PlatformSystemInfo.sdkInt >= 31 -> Res.string.recordings_allow_scheduled
                                 timed -> Res.string.recordings_schedule_action
-                                followCapture -> Res.string.recordings_record_now
+                                followCapture -> Res.string.recordings_watch_capture
                                 confirmPreemption -> Res.string.recordings_stop_and_record
                                 else -> Res.string.recordings_record_now
                             }

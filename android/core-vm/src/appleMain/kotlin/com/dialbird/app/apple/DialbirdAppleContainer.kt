@@ -792,17 +792,20 @@ class AppleDvrPlatform(
                         val cfg = smbSecretStore?.getSmbDvrConfig()
                         if (cfg != null && cfg.isConfigured) {
                             val currentTarget = SmbRecordingStorage.computeTargetId(cfg)
-                            val manifestOk = runCatching {
-                                SmbSharedDvrIndex.removeRecording(cfg, item.id)
-                            }.getOrDefault(false)
-                            if (!manifestOk && !currentTarget.isNullOrBlank()) {
-                                recordPendingNasManifestRemoval(
-                                    PendingNasManifestRemoval(
-                                        targetId = currentTarget,
-                                        subdir = cfg.subdir,
-                                        recordingId = item.id,
-                                    ),
-                                )
+                            val smbTargetOk = item.smbTargetId.isNullOrBlank() || item.smbTargetId == currentTarget
+                            if (smbTargetOk) {
+                                val manifestOk = runCatching {
+                                    SmbSharedDvrIndex.removeRecording(cfg, item.id)
+                                }.getOrDefault(false)
+                                if (!manifestOk && !currentTarget.isNullOrBlank()) {
+                                    recordPendingNasManifestRemoval(
+                                        PendingNasManifestRemoval(
+                                            targetId = currentTarget,
+                                            subdir = cfg.subdir,
+                                            recordingId = item.id,
+                                        ),
+                                    )
+                                }
                             }
                         }
                     }

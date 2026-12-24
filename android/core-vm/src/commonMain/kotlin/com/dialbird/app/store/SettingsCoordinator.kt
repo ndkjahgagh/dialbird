@@ -152,6 +152,7 @@ internal class SettingsCoordinator(
         store.prefs.edit { putString("broadcast_loudness_mode", mode.name) }
         store.playbackEngine.updateBroadcastLoudnessMode(mode)
         store.uiStateHolder.update { it.copy(broadcastLoudnessMode = mode) }
+        applyLiveAvEngineSettingsIfOpen()
     }
 
     fun setAfrScope(scope: AfrScope) {

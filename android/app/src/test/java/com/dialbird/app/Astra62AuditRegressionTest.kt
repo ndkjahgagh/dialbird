@@ -694,7 +694,7 @@ class Astra62AuditRegressionTest {
         timeline.updatePartDuration(1, 180_000L)
 
         assertEquals(150_000L, timeline.cumulativePositionMsOrNull(1, 30_000L))
-        assertEquals(300_000L, timeline.totalDurationMs(0L))
+        assertEquals(300_000L, timeline.totalDurationMs())
         assertEquals(1 to 40_000L, timeline.resolvePartAndOffset(160_000L))
         // Relative +60s jump from 90s in Part 0 crosses smoothly into 30s of Part 1
         assertEquals(1 to 30_000L, timeline.resolveRelativeJump(0, 90_000L, 60_000L))

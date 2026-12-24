@@ -1656,7 +1656,7 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         let progress = RecordingTimeline.progress(index: 1, position: 55_000, partCount: 3,
             durations: [0: 60_000, 1: 60_000], offset: nil, scheduled: 180_000)
         XCTAssertEqual(progress.position, 115_000)
-        XCTAssertEqual(progress.duration, 180_000)
+        XCTAssertEqual(progress.duration, 0)
         let last = RecordingTimeline.progress(index: 2, position: 30_000, partCount: 3,
             durations: [2: 50_000], offset: 120_000, scheduled: 180_000)
         XCTAssertEqual(last.position, 150_000)

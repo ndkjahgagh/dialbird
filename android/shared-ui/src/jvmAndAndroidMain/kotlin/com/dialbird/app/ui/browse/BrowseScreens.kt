@@ -85,6 +85,7 @@ internal fun BrowseChannelContextMenuHost(
         onSetAudioOffsetMs = if (restricted) null else ({ offsetMs -> viewModel.setChannelAudioOffsetMs(channel.channelId, offsetMs) }),
         onSetCustomEpgTvgId = if (restricted) null else ({ tvgId -> viewModel.setChannelCustomEpgTvgId(channel.channelId, tvgId) }),
         currentCustomTitle = chPref?.customTitle,
+        originalTitle = viewModel.resolveAuthoritativeChannel(channel).title,
         onRenameChannel = if (restricted) null else ({ customTitle -> viewModel.renameChannel(channel.channelId, customTitle) }),
         currentCustomGroup = chPref?.customGroup,
         availableCustomGroups = state.availableCustomGroups,

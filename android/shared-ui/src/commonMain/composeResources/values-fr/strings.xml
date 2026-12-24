@@ -2416,4 +2416,6 @@
     <string name="settings_vacuum_memory">Mémoire libre insuffisante pour compacter la base de données en toute sécurité. Fermez d'autres applications et réessayez.</string>
     <string name="guide_all_sources_disabled_title">Tous les fournisseurs sont désactivés</string>
     <string name="guide_all_sources_disabled_body">Activez un fournisseur dans Paramètres pour afficher les chaînes et le guide.</string>
+    <string name="settings_hidden_channels_label">Chaînes masquées</string>
+    <string name="player_live_rewind_unavailable">Le retour en direct n'est pas disponible sur cette chaîne.</string>
 </resources>

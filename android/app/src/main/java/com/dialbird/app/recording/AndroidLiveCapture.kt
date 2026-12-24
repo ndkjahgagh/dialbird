@@ -23,7 +23,7 @@ fun LiveCapture(
     onAdMarkersUpdated: ((List<AdBreakMarker>) -> Unit)? = null,
     onTsChunk: ((ByteArray, Int, Int) -> Unit)? = null,
     warnThresholdBytes: Long = RecordingDiskSpacePolicy.DEFAULT_WARN_THRESHOLD_BYTES,
-    stopThresholdBytes: Long = 64L * 1024L * 1024L,
+    stopThresholdBytes: Long = RecordingDiskSpacePolicy.DEFAULT_STOP_THRESHOLD_BYTES,
     diskSpaceCheckIntervalMs: Long = RecordingDiskSpacePolicy.POLL_INTERVAL_MS,
     onDiskSpaceWarning: (() -> Unit)? = null,
 ): LiveCapture = LiveCapture(

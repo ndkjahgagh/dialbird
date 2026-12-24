@@ -1385,17 +1385,11 @@ class IptvPlayerPool(
         val skipDownmixForSpatializer = !isMultiView &&
             config.stereoDownmix &&
             DeviceMediaCapabilities.shouldSkipClientStereoDownmixForSpatializer(context, tvDevice)
-        val forceLocalPcmForDsp = !isMultiView &&
-            (config.broadcastLoudnessMode != BroadcastLoudnessMode.OFF ||
-                config.clampedAudioGainPercent > PlaybackConstants.MIN_AUDIO_GAIN_PERCENT)
-        val effectiveAudioCaps = DialbirdAudioCapabilities.buildEffectiveAudioCapabilities(
-            context = context,
+        val hasPassthroughCaps = ext_hasPassthroughCaps(
             config = config,
+            isMultiView = isMultiView,
             bitstreamForceFailed = bitstreamForceFailed,
-            audioAttributes = mediaAudioAttributes,
-            forceLocalPcmForDsp = forceLocalPcmForDsp || isMultiView,
         )
-        val hasPassthroughCaps = DialbirdAudioCapabilities.supportsAnyEncodedBitstream(effectiveAudioCaps)
         val routingPlan = DialbirdAudioSinkWrapper.resolveAudioRoutingPlan(
             config = config,
             isMultiView = isMultiView,

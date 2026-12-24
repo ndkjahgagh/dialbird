@@ -1107,10 +1107,11 @@ internal class SinglePlaybackRecoveryDelegate(
             PlaybackRecoveryHint.NETWORK,
             PlaybackRecoveryHint.NONE,
             -> store.str(
-                if (store.jellyfinLiveTuner.couldNotOpen(slotIndex)) {
-                    VmStringKey.ERR_JELLYFIN_OPEN_CHANNEL
-                } else {
-                    VmStringKey.ERR_CHANNEL_COULD_NOT_PLAY
+                when {
+                    store.jellyfinLiveTuner.couldNotOpen(slotIndex) -> VmStringKey.ERR_JELLYFIN_OPEN_CHANNEL
+                    slotIndex == 0 && store.activeTarget is ActivePlaybackTarget.PlexItemTarget -> VmStringKey.PLEX_ERR_PLAYBACK_FAILED
+                    slotIndex == 0 && store.activeTarget is ActivePlaybackTarget.JellyfinItemTarget -> VmStringKey.JELLYFIN_ERR_PLAYBACK_FAILED
+                    else -> VmStringKey.ERR_CHANNEL_COULD_NOT_PLAY
                 },
             )
         }
@@ -1335,6 +1336,24 @@ internal class SinglePlaybackRecoveryDelegate(
                 ?: playback.rememberedNonLivePositionMs() ?: playback.playerTitlePosition(0L)
             store.uiStateHolder.update { it.copy(singlePlayer = it.singlePlayer.copy(isBuffering = true)) }
             playback.mediaPipelines.reopenPlexAt(curTarget, titleMs, resume = false, mode = PlexPlaybackMode.CONTROLLED_TRANSCODE)
+            return
+        }
+        if (!state.firstFrameRendered && decoderFailure && !event.isCodecResourceExhausted && !isAudioErr &&
+            httpCode !in setOf(401, 403, 404, 410) &&
+            (curTarget is ActivePlaybackTarget.PlexItemTarget ||
+                (curTarget is ActivePlaybackTarget.JellyfinItemTarget &&
+                    (curTarget.usingTranscode || state.jellyfinTranscodeFallbackAttempted)))
+        ) {
+            playback.captureSlot0NonLivePositionBeforeStop()
+            slot0.stop(clearItems = false)
+            val filmMsg = store.str(
+                if (curTarget is ActivePlaybackTarget.PlexItemTarget) {
+                    VmStringKey.PLEX_ERR_PLAYBACK_FAILED
+                } else {
+                    VmStringKey.JELLYFIN_ERR_PLAYBACK_FAILED
+                },
+            )
+            failSinglePlayer(SlotFailure(filmMsg, PlaybackErrorCode.UNAVAILABLE, isDecoderFailure = true, httpCode = httpCode), paused = true)
             return
         }
         if (cannotPlayFile && curTarget is ActivePlaybackTarget.JellyfinItemTarget &&

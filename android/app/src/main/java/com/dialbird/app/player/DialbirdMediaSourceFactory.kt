@@ -254,9 +254,16 @@ internal object DialbirdMediaSourceFactory {
             val host = url.host.lowercase(Locale.US)
             val nowMs = System.currentTimeMillis()
             synchronized(lock) {
+                for (cookie in cookies) {
+                    val hosts = store.values.iterator()
+                    while (hosts.hasNext()) {
+                        val existing = hosts.next()
+                        existing.removeAll { it.name == cookie.name && it.domain == cookie.domain && it.path == cookie.path }
+                        if (existing.isEmpty()) hosts.remove()
+                    }
+                }
                 val list = store.getOrPut(host) { ArrayList() }
                 for (cookie in cookies) {
-                    list.removeAll { it.name == cookie.name && it.domain == cookie.domain && it.path == cookie.path }
                     if (cookie.expiresAt > nowMs) {
                         list.add(cookie)
                     }
@@ -751,7 +758,12 @@ internal object DialbirdMediaSourceFactory {
                         ): Array<Extractor> =
                             wrapMkv(baseExtractors.createExtractors(uri, responseHeaders))
                     }
-                    val progressiveFactory: MediaSource.Factory = ProgressiveMediaSource.Factory(dsFactory, cuelessExtractorsFactory)
+                    val progressiveDsFactory = if (!isLive) {
+                        DataSource.Factory { ReadAheadDataSource(dsFactory.createDataSource()) }
+                    } else {
+                        dsFactory
+                    }
+                    val progressiveFactory: MediaSource.Factory = ProgressiveMediaSource.Factory(progressiveDsFactory, cuelessExtractorsFactory)
                         .setLoadErrorHandlingPolicy(failFastLivePolicy)
                         .apply { if (urlDrmProvider != null) setDrmSessionManagerProvider(urlDrmProvider) }
                     wrapHdrCompatIfNeeded(progressiveFactory, allowOnLive = true).createMediaSource(mediaItem)

@@ -10,11 +10,16 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 /** Only local files are opened here. Content providers are resolved by the Android bridge. */
-internal suspend fun prefillLocalRecordingParts(timeline: MultipartTimeline, uris: List<String>) {
+internal suspend fun prefillLocalRecordingParts(
+    timeline: MultipartTimeline,
+    uris: List<String>,
+    lastPartOnly: Boolean = false,
+) {
     timeline.prefillFromUriStrings(uris)
-    if (uris.size < 2) return
-    for ((index, raw) in uris.withIndex()) {
+    val startIndex = if (lastPartOnly && uris.isNotEmpty()) uris.lastIndex else 0
+    for (index in startIndex until uris.size) {
         currentCoroutineContext().ensureActive()
+        val raw = uris[index]
         if (!raw.startsWith("file:", ignoreCase = true)) continue
         val file = runCatching { File(URI(raw)) }.getOrNull() ?: continue
         if (!file.extension.equals("ts", ignoreCase = true) || !file.isFile) continue

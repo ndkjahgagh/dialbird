@@ -413,7 +413,6 @@ class WindowsDvrExecutor(
                             }
                             adMarkers.set(merged)
                         },
-                        stopThresholdBytes = RecordingDiskSpacePolicy.DEFAULT_STOP_THRESHOLD_BYTES,
                         onDiskSpaceWarning = {
                             val toastStrings = DvrToastStrings.forLanguageTag(
                                 prefs.getString(DvrToastStrings.PREF_APP_LANGUAGE_TAG),

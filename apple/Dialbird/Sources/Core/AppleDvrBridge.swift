@@ -129,6 +129,11 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
         }
     }
 
+    private static func nonBlank(_ value: String?) -> String? {
+        guard let v = value, !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return v
+    }
+
     private static func makeRecordingFromCompanion(
         _ item: CompanionRecordingItem,
         originDevice: String,
@@ -139,8 +144,8 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
             channelId: localItem?.channelId ?? item.channelId,
             sourceId: localItem?.sourceId ?? item.sourceId,
             channelTitle: localItem?.channelTitle ?? item.channelTitle,
-            groupKey: localItem?.groupKey ?? item.groupKey ?? "",
-            feedKey: localItem?.feedKey ?? item.feedKey ?? "",
+            groupKey: nonBlank(localItem?.groupKey) ?? item.groupKey ?? "",
+            feedKey: nonBlank(localItem?.feedKey) ?? item.feedKey ?? "",
             title: item.title,
             startMs: item.startMs,
             endMs: item.endMs,
@@ -155,7 +160,7 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
             failoverCount: Int32(clamping: item.failoverCount ?? Int(localItem?.failoverCount ?? 0)),
             originDevice: localItem?.originDevice ?? originDevice,
             smbTargetId: localItem?.smbTargetId,
-            contentRating: localItem?.contentRating ?? item.contentRating ?? ""
+            contentRating: nonBlank(localItem?.contentRating) ?? item.contentRating ?? ""
         )
     }
 
@@ -252,6 +257,8 @@ final class AppleDvrBridge: NSObject, AppleDvrDelegate, @unchecked Sendable {
                         storage: "Companion",
                         reason: err.localizedDescription
                     )
+                } else if isCompanionManaged {
+                    return AppleResultFactories.shared.recordingRemoved()
                 }
             }
         }
