@@ -131,6 +131,16 @@ class Batch1BTransportAndEpgTest {
     }
 
     @Test
+    fun aDeviceIdBeforeTheTokenIsNotTakenAsThePlaylistToken() {
+        val playlist = "https://list.example.com/list.m3u8?sn=1&device_id=tv1&device_id2=tv2&token=SECRET"
+        assertEquals("SECRET", StreamUrlResolver.extractTokenFromUrl(playlist))
+        assertEquals(
+            "https://list.example.com/list.m3u8?sn=***&device_id=***&device_id2=***&token=***",
+            StreamUrlResolver.redactSecretsForLog(playlist, SourceSecrets()),
+        )
+    }
+
+    @Test
     fun guideHealthDetectsFrozenHorizonOnlyWhenUnchangedOrExpired() {
         val store = GuideHealthStore(storagePath = null)
         val t0 = 1_700_000_000L
