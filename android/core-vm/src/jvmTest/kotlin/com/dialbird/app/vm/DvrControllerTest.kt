@@ -63,9 +63,11 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import okhttp3.ResponseBody.Companion.toResponseBody
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -1686,6 +1688,50 @@ class DvrControllerTest {
             withTimeout(10_000) { while (booked.isEmpty()) delay(10) }
             assertEquals(emptyList<String>(), removed)
             assertFalse(start in booked.map { it.startMs })
+        }
+    }
+
+    @Test
+    fun aRuleForAJellyfinTunerChannelIsRefusedAndAnOlderOneCanOnlyBeTurnedOffOrDeleted() {
+        fun rule(id: String, type: String, enabled: Boolean) = AutoDvrRuleEntity(
+            id = id, label = id, ruleType = type, matchQuery = "Show", channelId = "tuner", enabled = enabled, createdAtEpochMs = 1L,
+            recurrenceRule = "DAILY", recurrenceStartMinutes = 600, recurrenceDurationMinutes = 60,
+        )
+        val on = rule("on", AutoDvrRuleTypes.KEYWORD, enabled = true)
+        val off = rule("off", AutoDvrRuleTypes.RECURRING, enabled = false)
+        lateinit var toasts: ToastController
+        withRecurringRules(listOf(on, off), onToasts = { toasts = it }) { c, db, booked, _ ->
+            db.channelDao().insertBatch(
+                listOf(ChannelEntity(channelId = "tuner", sourceId = SourceType.JELLYFIN_LIVE_SOURCE_ID, streamRef = "jellyfin:a", title = "Tuner")),
+            )
+            val types = listOf(AutoDvrRuleTypes.CHANNEL_SHOW, AutoDvrRuleTypes.KEYWORD, AutoDvrRuleTypes.TEAM)
+            val attempts = types.flatMap { type ->
+                listOf(
+                    "add $type" to { c.addAutoDvrRule("New", type, "Show", "tuner") },
+                    "update $type" to { c.updateAutoDvrRule("on", "New", type, "Show", "tuner") },
+                )
+            } + listOf(
+                "new repeating" to { c.saveRecurringRule(null, "New", "tuner", listOf("DAILY"), 600, 60, 0, 0) },
+                "edited repeating" to { c.saveRecurringRule("off", "New", "tuner", listOf("DAILY"), 630, 60, 0, 0) },
+                "enable" to { c.toggleAutoDvrRule("off", true) },
+            )
+            for ((name, attempt) in attempts) {
+                toasts.dismissToast()
+                attempt()
+                val told = withTimeoutOrNull(5_000) {
+                    while (toasts.state.value?.message != VmStringKey.ERR_RECORDING_JELLYFIN_LIVE.name) delay(10)
+                }
+                assertNotNull(name, told)
+                assertEquals(name, setOf(on, off), db.autoDvrRuleDao().getAll().toSet())
+            }
+            assertTrue(booked.isEmpty())
+
+            c.toggleAutoDvrRule("on", false)
+            withTimeout(10_000) { while (db.autoDvrRuleDao().getEnabled().isNotEmpty()) delay(10) }
+            c.updateAutoDvrRule("on", "Anywhere", AutoDvrRuleTypes.KEYWORD, "Show", null)
+            withTimeout(10_000) { while (db.autoDvrRuleDao().getAll().none { it.label == "Anywhere" && it.channelId == null }) delay(10) }
+            c.deleteAutoDvrRule("off")
+            withTimeout(10_000) { while (db.autoDvrRuleDao().getAll().map { it.id } != listOf("on")) delay(10) }
         }
     }
 

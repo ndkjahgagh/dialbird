@@ -69,7 +69,7 @@ internal class LocalDvrDelegate(
         ) {
             return ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL)
         }
-        if (rawChannel.sourceId == SourceType.JELLYFIN_LIVE_SOURCE_ID) {
+        if (SourceType.playsOnlyInApp(rawChannel.sourceId)) {
             return ctx.str(VmStringKey.ERR_RECORDING_JELLYFIN_LIVE)
         }
         val startSec = startMs / 1000L

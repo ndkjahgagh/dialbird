@@ -411,7 +411,7 @@ object AutoDvrRuleEvaluator {
         if (activeRules.isEmpty()) return AutoDvrSchedulePlan(emptyList())
 
         // A Jellyfin tuner cannot be recorded, so a rule must pick the same channel from another source.
-        val allowedChannels = channels.filter { it.sourceId != SourceType.JELLYFIN_LIVE_SOURCE_ID && parentAllows(it) }
+        val allowedChannels = channels.filter { !SourceType.playsOnlyInApp(it.sourceId) && parentAllows(it) }
         if (allowedChannels.isEmpty()) return AutoDvrSchedulePlan(emptyList())
 
         val channelById = allowedChannels.associateBy { it.channelId }

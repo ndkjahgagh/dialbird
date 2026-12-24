@@ -6,6 +6,7 @@ import com.dialbird.app.GuideCombinedSearchResult
 import com.dialbird.app.NavSection
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.mapping.ChannelGrouping
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -35,9 +36,11 @@ object ApplePlaybackState {
             GuideCombinedSearchResult(programHits = hits, liveNowHits = live)
         }
 
+    /** The channels that an auto-record rule can be made for. */
     fun permittedChannels(store: DialbirdStore, state: MainUiState): List<ChannelEntity> =
         state.allEnabledChannels.filter { channel ->
-            store.allowsChannelWithPrefs(channel, state.parent, state.channelPrefs, state.activeProfile)
+            !SourceType.playsOnlyInApp(channel.sourceId) &&
+                store.allowsChannelWithPrefs(channel, state.parent, state.channelPrefs, state.activeProfile)
         }
 
     suspend fun groupingPeers(

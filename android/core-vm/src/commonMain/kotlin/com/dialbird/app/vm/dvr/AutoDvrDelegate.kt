@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.db.AutoDvrRuleEntity
+import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.recording.AutoDvrRuleEvaluator
 import com.dialbird.app.recording.AutoDvrRuleTypes
@@ -26,6 +27,14 @@ internal class AutoDvrDelegate(
     fun cancelEvaluation() {
         autoDvrEvalJob?.cancel()
         autoDvrEvalJob = null
+    }
+
+    /** Says so and returns true when a rule for [channelId] could never record. */
+    private suspend fun refusesChannel(channelId: String?): Boolean {
+        val channel = channelId?.let { ctx.db.channelDao().getById(it) } ?: return false
+        return SourceType.playsOnlyInApp(channel.sourceId).also { refused ->
+            if (refused) ctx.showToast(ctx.str(VmStringKey.ERR_RECORDING_JELLYFIN_LIVE))
+        }
     }
 
     fun addAutoDvrRule(
@@ -64,6 +73,7 @@ internal class AutoDvrDelegate(
             createdAtEpochMs = ctx.nowMs(),
         )
         ctx.launchDvr(ctx.ioDispatcher) {
+            if (refusesChannel(cleanChannelId)) return@launchDvr
             val inserted = ctx.configMutex.withLock {
                 if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@launchDvr
                 ctx.db.runInWriteTransaction {
@@ -107,6 +117,7 @@ internal class AutoDvrDelegate(
         val clampedPre = DvrPaddingPolicy.clampPre(prePad)
         val clampedPost = DvrPaddingPolicy.clampPost(postPad)
         ctx.launchDvr(ctx.ioDispatcher) {
+            if (refusesChannel(cleanChannelId)) return@launchDvr
             var previous: AutoDvrRuleEntity? = null
             val updated = ctx.configMutex.withLock {
                 if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@launchDvr
@@ -155,6 +166,7 @@ internal class AutoDvrDelegate(
         if (startMinutes !in 0..1439 || !RecurringSchedule.isValidDuration(durationMinutes)) return
         val editedId = id?.trim()?.takeIf { it.isNotEmpty() }
         ctx.launchDvr(ctx.ioDispatcher) {
+            if (refusesChannel(cleanChannelId)) return@launchDvr
             var previous: AutoDvrRuleEntity? = null
             var current: AutoDvrRuleEntity? = null
             val saved = ctx.configMutex.withLock {
@@ -320,6 +332,7 @@ internal class AutoDvrDelegate(
         if (id.isBlank()) return
         ctx.launchDvr(ctx.ioDispatcher) {
             if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@launchDvr
+            if (enabled && refusesChannel(ctx.db.autoDvrRuleDao().getAll().firstOrNull { it.id == id }?.channelId)) return@launchDvr
             val overlapping = ctx.configMutex.withLock {
                 if (ControllerAccessPolicy.isMutationBlocked(ctx.ui.value)) return@launchDvr
                 ctx.db.runInWriteTransaction {

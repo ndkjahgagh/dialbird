@@ -45,6 +45,7 @@ import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.FollowedProgrammeRule
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdTimePickerDialog
@@ -422,7 +423,8 @@ internal fun AddAutoDvrRuleDialog(
     val typeFocus = remember { AUTO_DVR_TYPE_OPTIONS.map { FocusRequester() } }
     val channelButtonFocus = remember { FocusRequester() }
     val channelSearchFocus = remember { FocusRequester() }
-    val filteredChannels = rememberDebouncedFilteredChannels(channels = channels, query = channelSearch)
+    val recordableChannels = remember(channels) { channels.filterNot { SourceType.playsOnlyInApp(it.sourceId) } }
+    val filteredChannels = rememberDebouncedFilteredChannels(channels = recordableChannels, query = channelSearch)
 
     val openTimeField = pickingTime
     if (openTimeField != null) {
@@ -633,7 +635,7 @@ internal fun AddAutoDvrRuleDialog(
                             selected = selectedChannelTitle == null,
                             accentTint = DialbirdGold,
                             focusRequester = channelButtonFocus,
-                            enabled = channels.isNotEmpty(),
+                            enabled = recordableChannels.isNotEmpty(),
                         ) {
                             returnFocus = channelButtonFocus
                             pickingChannel = true

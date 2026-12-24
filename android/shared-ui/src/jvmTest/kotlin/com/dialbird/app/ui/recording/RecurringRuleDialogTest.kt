@@ -27,6 +27,7 @@ import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.runComposeUiTest
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformUiBridge
@@ -63,6 +64,7 @@ class RecurringRuleDialogTest {
 
     private val channels = listOf(
         ChannelEntity(channelId = "ch-a", sourceId = "s", streamRef = "https://example.invalid/a.ts", title = "Alpha One", visibility = "visible"),
+        ChannelEntity(channelId = "tuner", sourceId = SourceType.JELLYFIN_LIVE_SOURCE_ID, streamRef = "jellyfin:a", title = "Tuner One", visibility = "visible"),
     )
 
     private fun recurring(id: String, label: String, rule: String, start: Int, duration: Int) = AutoDvrRuleEntity(
@@ -121,6 +123,7 @@ class RecurringRuleDialogTest {
 
         onNodeWithText("Choose a channel").performScrollTo().performClick()
         waitForIdle()
+        onNodeWithText("Tuner One").assertDoesNotExist()
         onNodeWithText("Alpha One").performClick()
         waitForIdle()
         save()

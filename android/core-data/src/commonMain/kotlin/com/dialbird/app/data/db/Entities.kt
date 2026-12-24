@@ -25,6 +25,9 @@ enum class SourceType {
         /** The one source row that the Jellyfin live TV switch turns on and off. */
         const val JELLYFIN_LIVE_SOURCE_ID = "jellyfin-live"
 
+        /** Only the app's own player may open a tuner, so these channels cannot be recorded, cast or handed to another app. */
+        fun playsOnlyInApp(sourceId: String): Boolean = sourceId == JELLYFIN_LIVE_SOURCE_ID
+
         fun fromString(raw: String?): SourceType {
             return when (raw?.trim()?.uppercase()) {
                 "XTREAM" -> XTREAM

@@ -238,7 +238,7 @@ fun RecordDialog(
     val errFutureTime = stringResource(Res.string.recordings_err_future_time)
     val errProgrammeEnded = stringResource(Res.string.recordings_programme_ended)
     val errDurationRange = stringResource(Res.string.recordings_err_duration_range)
-    val notRecordable = if (channel.sourceId == SourceType.JELLYFIN_LIVE_SOURCE_ID) {
+    val notRecordable = if (SourceType.playsOnlyInApp(channel.sourceId)) {
         stringResource(Res.string.err_recording_jellyfin_live)
     } else {
         null
