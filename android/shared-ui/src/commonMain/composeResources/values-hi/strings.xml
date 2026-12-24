@@ -1178,7 +1178,6 @@
     <string name="err_source_remove_failed">स्रोत हटाया नहीं जा सका। डिवाइस अनलॉक करें और पुनः प्रयास करें।</string>
     <string name="err_source_removed">स्रोत हटाया गया</string>
     <string name="err_source_change_failed">यह स्रोत बदला नहीं जा सका। कृपया पुनः प्रयास करें।</string>
-    <string name="err_source_cannot_read">यह स्रोत पढ़ा नहीं जा सकता। डिवाइस अनलॉक कर पुनः प्रयास करें, या स्रोत रीफ़्रेश करें।</string>
     <string name="err_source_disabled">यह स्रोत अक्षम है</string>
     <string name="err_channel_unavailable_refresh">चैनल उपलब्ध नहीं है — स्रोत रीफ़्रेश करने का प्रयास करें</string>
     <string name="err_no_live_or_replay">इस मैच के लिए कोई लाइव प्रसारण या रीप्ले उपलब्ध नहीं है</string>

@@ -1155,7 +1155,6 @@
     <string name="err_source_remove_failed">无法移除播放源。请解锁设备后重试。</string>
     <string name="err_source_removed">已移除播放源</string>
     <string name="err_source_change_failed">无法更改此播放源，请重试。</string>
-    <string name="err_source_cannot_read">无法读取此播放源。请解锁设备后重试，或刷新播放源。</string>
     <string name="err_source_disabled">此播放源已禁用</string>
     <string name="err_channel_unavailable_refresh">频道不可用 — 请尝试刷新播放源</string>
     <string name="err_no_live_or_replay">本场比赛暂无可用的直播或回放</string>

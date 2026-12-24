@@ -1201,7 +1201,6 @@
     <string name="err_source_remove_failed">No se pudo eliminar la fuente. Desbloquea el dispositivo y reintenta.</string>
     <string name="err_source_removed">Fuente eliminada</string>
     <string name="err_source_change_failed">No se pudo modificar esta fuente. Intenta de nuevo.</string>
-    <string name="err_source_cannot_read">No se puede leer esta fuente. Desbloquea el dispositivo y reintenta, o actualiza la fuente.</string>
     <string name="err_source_disabled">Esta fuente está deshabilitada</string>
     <string name="err_channel_unavailable_refresh">Canal no disponible — prueba actualizar las fuentes</string>
     <string name="err_no_live_or_replay">No hay transmisión en vivo ni repetición disponible para este partido</string>

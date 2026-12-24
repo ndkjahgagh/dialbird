@@ -1201,7 +1201,6 @@
     <string name="err_source_remove_failed">Impossible de supprimer la source. Déverrouillez l'appareil et réessayez.</string>
     <string name="err_source_removed">Source supprimée</string>
     <string name="err_source_change_failed">Impossible de modifier cette source. Veuillez réessayer.</string>
-    <string name="err_source_cannot_read">Impossible de lire cette source. Déverrouillez l'appareil et réessayez, ou actualisez la source.</string>
     <string name="err_source_disabled">Cette source est désactivée</string>
     <string name="err_channel_unavailable_refresh">Chaîne indisponible — essayez d'actualiser les sources</string>
     <string name="err_no_live_or_replay">Aucun direct ni aucune rediffusion disponible pour ce match</string>

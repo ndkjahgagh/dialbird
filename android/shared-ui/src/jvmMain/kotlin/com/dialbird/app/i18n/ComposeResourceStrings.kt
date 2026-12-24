@@ -180,7 +180,6 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.ERR_SLEEP_TIMER_CLEARED -> Res.string.err_sleep_timer_cleared
     VmStringKey.ERR_SLEEP_TIMER_FINISHED -> Res.string.err_sleep_timer_finished
     VmStringKey.ERR_SLEEP_TIMER_SET -> Res.string.err_sleep_timer_set
-    VmStringKey.ERR_SOURCE_CANNOT_READ -> Res.string.err_source_cannot_read
     VmStringKey.ERR_SOURCE_CHANGE_FAILED -> Res.string.err_source_change_failed
     VmStringKey.ERR_SOURCE_CREDS_UNAVAILABLE -> Res.string.err_source_creds_unavailable
     VmStringKey.ERR_SOURCE_DISABLED -> Res.string.err_source_disabled

@@ -1192,7 +1192,6 @@
     <string name="err_source_remove_failed">Source could not be removed. Unlock the device and retry.</string>
     <string name="err_source_removed">Source removed</string>
     <string name="err_source_change_failed">Could not change this source. Please try again.</string>
-    <string name="err_source_cannot_read">Cannot read this source. Unlock the device and retry, or refresh the source.</string>
     <string name="err_source_disabled">This source is disabled</string>
     <string name="err_channel_unavailable_refresh">Channel unavailable — try refreshing sources</string>
     <string name="err_no_live_or_replay">No live broadcast or replay available for this game</string>

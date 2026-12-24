@@ -1270,7 +1270,6 @@
     <string name="err_source_remove_failed">تعذرت إزالة المصدر. افتح قفل الجهاز وأعد المحاولة.</string>
     <string name="err_source_removed">تمت إزالة المصدر</string>
     <string name="err_source_change_failed">تعذر تعديل هذا المصدر. يُرجى المحاولة مجددًا.</string>
-    <string name="err_source_cannot_read">تعذرت قراءة هذا المصدر. افتح قفل الجهاز وأعد المحاولة، أو حدّث المصدر.</string>
     <string name="err_source_disabled">هذا المصدر معطّل</string>
     <string name="err_channel_unavailable_refresh">القناة غير متاحة — جرّب تحديث المصادر</string>
     <string name="err_no_live_or_replay">لا يتوفر بث مباشر أو إعادة لهذه المباراة</string>

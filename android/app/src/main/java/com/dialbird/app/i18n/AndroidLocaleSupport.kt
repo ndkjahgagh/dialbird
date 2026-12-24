@@ -324,7 +324,6 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.ERR_SLEEP_TIMER_CLEARED -> R.string.err_sleep_timer_cleared
     VmStringKey.ERR_SLEEP_TIMER_FINISHED -> R.string.err_sleep_timer_finished
     VmStringKey.ERR_SLEEP_TIMER_SET -> R.string.err_sleep_timer_set
-    VmStringKey.ERR_SOURCE_CANNOT_READ -> R.string.err_source_cannot_read
     VmStringKey.ERR_SOURCE_CHANGE_FAILED -> R.string.err_source_change_failed
     VmStringKey.ERR_SOURCE_CREDS_UNAVAILABLE -> R.string.err_source_creds_unavailable
     VmStringKey.ERR_SOURCE_DISABLED -> R.string.err_source_disabled
