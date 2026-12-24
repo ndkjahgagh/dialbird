@@ -134,7 +134,7 @@ class Batch1BTransportAndEpgTest {
     fun guideHealthDetectsFrozenHorizonOnlyWhenUnchangedOrExpired() {
         val store = GuideHealthStore(storagePath = null)
         val t0 = 1_700_000_000L
-        val horizon = t0 + 7L * 86_400L
+        val horizon = t0 + 4L * 86_400L
 
         store.recordGuideResult(
             sourceId = "s1",

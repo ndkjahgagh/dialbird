@@ -400,7 +400,6 @@ class GuideHealthStore(
         errorMessage: String,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
         maxProgramEndEpochSec: Long? = null,
-        healthyEndEpochSec: Long = Long.MAX_VALUE,
     ) {
         if (sourceId.isBlank()) return
         synchronized(lock) {
@@ -411,7 +410,8 @@ class GuideHealthStore(
             val nextMaxEnd = observedMax ?: prev.maxProgramEndEpochSec
             val nextAdvanceSec = when {
                 observedMax == null -> prev.lastHorizonAdvanceEpochSec
-                observedMax != prev.maxProgramEndEpochSec || observedMax >= healthyEndEpochSec -> attemptEpochSec
+                observedMax != prev.maxProgramEndEpochSec ||
+                    observedMax >= attemptEpochSec + GuideHealthPolicy.HEALTHY_HORIZON_SEC -> attemptEpochSec
                 prev.lastHorizonAdvanceEpochSec <= 0L && nextMaxEnd > 0L -> attemptEpochSec
                 else -> prev.lastHorizonAdvanceEpochSec
             }

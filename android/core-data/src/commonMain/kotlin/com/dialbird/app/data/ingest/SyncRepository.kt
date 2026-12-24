@@ -431,7 +431,6 @@ class SyncRepository(
                     emptyFeedReturned = epgOutcome.emptyFeedReturned,
                     errorMessage = epgOutcome.errorMessage,
                     maxProgramEndEpochSec = maxEndEpochSec,
-                    healthyEndEpochSec = nowSec + GuideHealthPolicy.HEALTHY_HORIZON_SEC,
                 )
             }
 
@@ -883,7 +882,6 @@ class SyncRepository(
                     emptyFeedReturned = epgOutcome.emptyFeedReturned,
                     errorMessage = epgOutcome.errorMessage,
                     maxProgramEndEpochSec = maxEndEpochSec,
-                    healthyEndEpochSec = nowSec + GuideHealthPolicy.HEALTHY_HORIZON_SEC,
                 )
                 return epgOutcome
     }
@@ -1010,7 +1008,6 @@ class SyncRepository(
                 emptyFeedReturned = epgOutcome.emptyFeedReturned,
                 errorMessage = epgOutcome.errorMessage,
                 maxProgramEndEpochSec = maxEndEpochSec,
-                healthyEndEpochSec = nowSec + GuideHealthPolicy.HEALTHY_HORIZON_SEC,
             )
             return SingleSourceOutcome(playlistError = null, warning = warning.ifBlank { null })
         }
