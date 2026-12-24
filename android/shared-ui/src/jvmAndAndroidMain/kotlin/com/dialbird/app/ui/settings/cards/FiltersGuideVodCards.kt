@@ -463,6 +463,12 @@ internal fun OnDemandSettingsCard(
                     )
                 }
             }
+            SettingToggleRow(
+                title = stringResource(Res.string.settings_jellyfin_live_tv_title),
+                subtitle = stringResource(Res.string.settings_jellyfin_live_tv_sub),
+                checked = state.jellyfinLiveTvEnabled,
+                onCheckedChange = viewModel::setJellyfinLiveTvEnabled,
+            )
             if (state.enabledModules.jellyfin) {
                 OptionChipGroup(
                     title = stringResource(Res.string.settings_jellyfin_skip_mode_title),
