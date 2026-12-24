@@ -188,6 +188,7 @@ class PlexController(
 
     val client: PlexClient? get() = ctx.plexClientInstance
     val currentEndpoint: PlexEndpointProbeResult? get() = ctx.activeEndpoint
+    internal fun isDownloadRoute(cfg: PlexConfig, url: String): Boolean = ctx.isUsableRoute(cfg, url, forDownload = true)
 
     fun getOrCreateClient(): PlexClient = ctx.getOrCreateClient()
 

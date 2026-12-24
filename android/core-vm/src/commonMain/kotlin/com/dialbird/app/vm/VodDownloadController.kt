@@ -99,6 +99,7 @@ class VodDownloadController(
     private val plexClientFactory: () -> PlexClient = { PlexClient(httpClient) },
     private val plexConfigProvider: (() -> PlexConfig)? = null,
     private val plexRouteProvider: (() -> Pair<String, PlexRouteTier>?)? = null,
+    private val isPlexDownloadRoute: (PlexConfig, String) -> Boolean = { cfg, url -> cfg.hasConfiguredBaseUrl(url) },
     private val filterAccessibleDownloads: (List<VodDownloadEntity>, MainUiState) -> List<VodDownloadEntity> = { rows, _ -> rows },
     private val onRawDownloadsRefreshed: (List<VodDownloadEntity>) -> Unit = {},
     private val strings: Strings = KeyTokenStrings,
@@ -736,7 +737,7 @@ class VodDownloadController(
         val effectiveConfig = plexConfig ?: plexConfigProvider?.invoke()
         val fallbackRoute = plexRouteProvider?.invoke()
         val effectiveBaseUrl = plexBaseUrl.ifBlank { fallbackRoute?.first.orEmpty() }
-        if (effectiveConfig != null && effectiveBaseUrl.isNotBlank() && !effectiveConfig.hasConfiguredBaseUrl(effectiveBaseUrl)) {
+        if (effectiveConfig != null && effectiveBaseUrl.isNotBlank() && !isPlexDownloadRoute(effectiveConfig, effectiveBaseUrl)) {
             toasts.showToast(strings.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE))
             return ""
         }
@@ -911,7 +912,7 @@ class VodDownloadController(
         routeTier: PlexRouteTier = PlexRouteTier.WAN,
     ): PlexSmartDownloadManager.SmartSyncResult {
         reconcileInterruptedDownloadsOnce()
-        if (!config.hasConfiguredBaseUrl(baseUrl) || !canEvaluatePlexSmartRules(ui.value, config)) {
+        if (!isPlexDownloadRoute(config, baseUrl) || !canEvaluatePlexSmartRules(ui.value, config)) {
             return PlexSmartDownloadManager.SmartSyncResult()
         }
         val smart = createSmartDownloadManager() ?: return PlexSmartDownloadManager.SmartSyncResult()
@@ -1160,7 +1161,7 @@ class VodDownloadController(
                 val (cfg, route) = withContext(ioDispatcher) {
                     plexConfigProvider?.invoke() to plexRouteProvider?.invoke()
                 }
-                if (existing.sourceId == "plex" && cfg != null && route != null && !cfg.hasConfiguredBaseUrl(route.first)) {
+                if (existing.sourceId == "plex" && cfg != null && route != null && !isPlexDownloadRoute(cfg, route.first)) {
                     toasts.showToast(strings.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE))
                     return@startDownloadJob
                 }

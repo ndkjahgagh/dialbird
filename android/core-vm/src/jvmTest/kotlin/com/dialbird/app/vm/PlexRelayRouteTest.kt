@@ -1,5 +1,6 @@
 package com.dialbird.app.vm
 
+import com.dialbird.app.ControllableStorePlatformHost
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.awaitCondition
 import com.dialbird.app.data.config.InMemorySecretStore
@@ -8,6 +9,7 @@ import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.PlexSmbPathMapping
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlexDownloadRuleEntity
 import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.VodDownloadEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
@@ -34,6 +36,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
@@ -53,6 +56,7 @@ class PlexRelayRouteTest {
         @Volatile var onLookup: () -> Unit = {}
         val smbHosts = CopyOnWriteArrayList<String>()
         val artworkHosts = CopyOnWriteArrayList<String>()
+        val clock = ControllableStorePlatformHost()
         val platform = object : PlexPlatform {
             override suspend fun probeSmbShare(config: PlexConfig, host: String, shareName: String, relativePath: String): Boolean {
                 smbHosts += host
@@ -124,6 +128,7 @@ class PlexRelayRouteTest {
         try {
             runIsolatedStoreTest(
                 secrets = InMemorySecretStore().apply { setPlexConfig(config) },
+                platform = net.clock,
                 httpClient = net.client,
                 vodDownloadPlatform = downloads,
                 plexPlatform = net.platform,
@@ -188,6 +193,38 @@ class PlexRelayRouteTest {
 
         servers = mapOf(host(STORED_LAN) to "srv-1", host(RELAY) to "srv-1")
         assertEquals("The next race returns to a direct address", STORED_LAN, store.race()?.baseUrl)
+    }
+
+    @Test
+    fun relayGivesWayToADirectAddressThatAnswersAgain() = withServer { store, _, _ ->
+        suspend fun plannedBase() = store.plexController.planPlayback(movie).second.apiBaseUrl
+        fun probes() = calls.count { it.path == "/identity" }
+        servers = mapOf(host(RELAY) to "srv-1")
+        assertEquals(RELAY, store.race()?.baseUrl)
+
+        clock.nowMs += 61_000L
+        assertEquals("Relay stays while nothing else answers", RELAY, plannedBase())
+        directory = emptyList()
+        clock.nowMs += 61_000L
+        assertEquals("Relay stays when Plex lists nothing", RELAY, plannedBase())
+
+        servers = mapOf(host(STORED_LAN) to "srv-1", host(RELAY) to "srv-1")
+        val before = probes()
+        assertEquals("A recent check is not repeated", RELAY, plannedBase())
+        assertEquals(before, probes())
+
+        clock.nowMs += 61_000L
+        assertEquals(STORED_LAN, plannedBase())
+    }
+
+    @Test
+    fun theLibraryLeavesRelayForADirectAddressThatAnswersAgain() = withServer { store, _, _ ->
+        servers = mapOf(host(RELAY) to "srv-1")
+        assertEquals(RELAY, store.race()?.baseUrl)
+        servers = mapOf(host(STORED_LAN) to "srv-1", host(RELAY) to "srv-1")
+        clock.nowMs += 61_000L
+        store.plexController.loadHomeHubs(forceRefresh = true)
+        assertTrue(awaitCondition { store.uiState.value.plex.activeBaseUrl == STORED_LAN })
     }
 
     @Test
@@ -293,6 +330,36 @@ class PlexRelayRouteTest {
         calls.clear()
         store.vodDownloadController.evaluatePlexSmartRules(config, RELAY, PlexRouteTier.RELAY)
         assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun aFreshDirectAddressServesNewResumedAndAutomaticDownloads() = withServer { store, db, _ ->
+        servers = mapOf(host(FRESH_WAN) to "srv-1")
+        assertEquals(FRESH_WAN, store.race()?.baseUrl)
+        val profile = store.uiState.value.activeProfile.id
+        val file = "/library/parts/7/file.mkv"
+
+        store.enqueuePlexDownload(movie)
+        assertTrue("new download", awaitCondition { file in paths(FRESH_WAN) })
+        val row = db.vodDownloadDao().findAllByItem("plex_movie", "42", profile).single()
+        assertFalse("The token is not stored", "server-token" in row.streamRef)
+
+        // The address the row was made with is gone, so the file must be asked for at the one in use.
+        val paused = VodDownloadEntity(
+            downloadId = "moved-row", profileId = profile, sourceId = "plex", itemKind = "plex_movie",
+            itemId = "43", title = "Film", localPath = File(row.localPath).resolveSibling("moved.mkv").path, plexServerMachineId = "srv-1",
+            streamRef = "$STORED_WAN/library/parts/8/file.mkv", status = VodDownloadEntity.STATUS_PAUSED,
+        )
+        db.vodDownloadDao().upsert(paused)
+        store.vodDownloadController.resumeVodDownload(paused.downloadId)
+        assertTrue("resumed download", awaitCondition { "/library/parts/8/file.mkv" in paths(FRESH_WAN) })
+        assertTrue(calls.filter { it.path.startsWith("/library/parts/") }.all { it.host == host(FRESH_WAN) && it.token == "server-token" })
+
+        db.plexDownloadRuleDao().upsert(
+            PlexDownloadRuleEntity(profileId = profile, serverMachineId = "srv-1", seriesRatingKey = "90", seriesTitle = "Show"),
+        )
+        store.vodDownloadController.evaluatePlexSmartRules(config, FRESH_WAN, PlexRouteTier.WAN)
+        assertTrue("automatic download", paths(FRESH_WAN).any { it.startsWith("/library/metadata/90") })
     }
 
     private companion object {

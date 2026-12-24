@@ -88,6 +88,14 @@ internal class PlexEndpointRouter(
             .getOrNull() == endpoint.machineIdentifier
     }
 
+    /** The route in use, or a race when there is none or when a relay route is due for another look at the direct ones. */
+    suspend fun currentRoute(): PlexEndpointProbeResult? =
+        ctx.activeEndpoint?.takeUnless(::isRelayDueForRecheck) ?: raceEndpoints(forceRefresh = false)
+
+    /** One slow moment of a direct address may have led to relay, so relay is never kept for long unchecked. */
+    private fun isRelayDueForRecheck(route: PlexEndpointProbeResult): Boolean =
+        route.tier == PlexRouteTier.RELAY && ctx.clock() - lastSuccessfulProbeMs !in 0 until RELAY_RECHECK_MS
+
     fun raceEndpointsAsync(forceRefresh: Boolean = false) {
         if (!ctx.isPlexModuleEnabled()) return
         raceJob?.cancel()
@@ -125,9 +133,8 @@ internal class PlexEndpointRouter(
         ) {
             return null
         }
-        if (!forceRefresh) {
-            ctx.activeEndpoint?.takeIf { ctx.isUsableRoute(cfg, it.baseUrl) }?.let { return it }
-        }
+        val current = ctx.activeEndpoint?.takeIf { !forceRefresh && ctx.isUsableRoute(cfg, it.baseUrl) }
+        if (current != null && !isRelayDueForRecheck(current)) return current
 
         val effectiveSamplePath = sampleServerFilePath?.trim()?.takeIf { it.isNotEmpty() }
             ?: ctx.ui.value.plex.detailItem?.primaryPart?.file?.takeIf { it.isNotBlank() }
@@ -147,7 +154,7 @@ internal class PlexEndpointRouter(
                         config = cfg,
                         token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers || cfg.homeSessionLocked),
                         sampleServerFilePath = effectiveSamplePath,
-                    ) ?: raceDirectory(cfg, sessionGen, racer, plexClient)
+                    ) ?: raceDirectory(cfg, sessionGen, racer, plexClient) ?: current
                 }.getOrNull()
             }
             ctx.activeProbe = operation
@@ -247,7 +254,7 @@ internal class PlexEndpointRouter(
             }
             return null
         }
-        val ep = ctx.activeEndpoint ?: raceEndpoints(forceRefresh = false)
+        val ep = currentRoute()
         return if (ep != null && generation == ctx.plexSessionGen.get() && !ctx.isPlexSessionLocked(cfg) &&
             ctx.isUsableRoute(cfg, ep.baseUrl)
         ) {
@@ -334,6 +341,7 @@ internal class PlexEndpointRouter(
 
     companion object {
         private const val FOREGROUND_ROUTE_STALE_MS = 3L * 60_000L
+        private const val RELAY_RECHECK_MS = 60_000L
         private const val DIRECTORY_RETRY_MS = 15_000L
 
         /** Playback waits behind this lookup, and the request to Plex alone may take 30 seconds. */

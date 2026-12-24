@@ -525,6 +525,7 @@ internal fun DialbirdStore.createVodDownloadController(): VodDownloadController 
     mainImmediate = mainImmediate,
     plexConfigProvider = { plexSecretStore.getPlexConfig() },
     plexRouteProvider = { plexController.currentEndpoint?.let { it.baseUrl to it.tier } },
+    isPlexDownloadRoute = { cfg, url -> plexController.isDownloadRoute(cfg, url) },
     filterAccessibleDownloads = { rows, st -> rows.filter { canAccessOfflineDownload(it, st) } },
     onRawDownloadsRefreshed = { rows ->
         catalogProjection.rawVodDownloads = rows

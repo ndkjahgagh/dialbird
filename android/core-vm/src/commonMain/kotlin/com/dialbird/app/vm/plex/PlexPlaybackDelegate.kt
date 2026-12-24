@@ -398,7 +398,7 @@ internal class PlexPlaybackDelegate(
         if (!cfg.isConfigured) {
             throw IllegalStateException(ctx.str(VmStringKey.PLEX_NOT_CONNECTED))
         }
-        val initialRoute = (ctx.activeEndpoint ?: router.raceEndpoints(forceRefresh = false))
+        val initialRoute = router.currentRoute()
             ?.takeIf { ctx.isUsableRoute(cfg, it.baseUrl) }
             ?: throw IllegalStateException(ctx.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE))
         val token = cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)

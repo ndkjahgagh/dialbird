@@ -12,7 +12,6 @@ import com.dialbird.app.plex.PlexMediaPart
 import com.dialbird.app.plex.PlexOfflineOutboxSyncer
 import com.dialbird.app.plex.PlexPlaybackPlan
 import com.dialbird.app.plex.PlexSessionOwner
-import com.dialbird.app.vm.hasConfiguredBaseUrl
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -531,7 +530,7 @@ internal class PlexTimelineAndOutboxDelegate(
                 if (scrobbleResult.isSuccess) {
                     scrobbledSessions.addBounded(scrobbleKey, MAX_SCROBBLED_KEYS)
                     if (item.type.equals("episode", ignoreCase = true) || item.grandparentRatingKey.isNotBlank()) {
-                        if (stillCurrent && cfg.hasConfiguredBaseUrl(baseUrl)) ctx.onSmartDownloadSyncRequested?.invoke(cfg, baseUrl, plan.routeTier)
+                        if (stillCurrent && ctx.isUsableRoute(cfg, baseUrl, forDownload = true)) ctx.onSmartDownloadSyncRequested?.invoke(cfg, baseUrl, plan.routeTier)
                     }
                 } else {
                     queue(markedWatched = true)

@@ -205,10 +205,13 @@ internal class PlexControllerContext(
     fun serverMachineId(cfg: PlexConfig): String =
         cfg.serverMachineId.trim().ifBlank { activeEndpoint?.machineIdentifier?.trim().orEmpty() }
 
-    /** A stored address, or the one in use when Plex's directory supplied it and this very server answered there. */
-    fun isUsableRoute(cfg: PlexConfig, url: String): Boolean = cfg.hasConfiguredBaseUrl(url) ||
+    /**
+     * A stored address, or the one in use when Plex's directory supplied it and this very server answered there.
+     * Plex does not allow downloads over relay.
+     */
+    fun isUsableRoute(cfg: PlexConfig, url: String, forDownload: Boolean = false): Boolean = cfg.hasConfiguredBaseUrl(url) ||
         activeEndpoint?.let {
-            it.fromDirectory && it.baseUrl == url.trim().trimEnd('/') &&
+            it.fromDirectory && !(forDownload && it.tier == PlexRouteTier.RELAY) && it.baseUrl == url.trim().trimEnd('/') &&
                 it.machineIdentifier.equals(cfg.serverMachineId.trim(), ignoreCase = true)
         } == true
 
