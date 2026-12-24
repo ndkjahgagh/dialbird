@@ -648,6 +648,19 @@ internal class SinglePlaybackRecoveryDelegate(
         }
     }
 
+    /** Opens a stalled live channel again at the same address. The limits of the other recovery steps stay as they are. */
+    internal fun reconnectStalledLive(slot: PlayerSlotState) {
+        val target = store.activeTarget
+        startTargetPlaybackAtDnsIndex(
+            target = target,
+            preferExtAudio = slot.preferExtensionAudio,
+            forcedFormat = slot.format,
+            backupDnsIndex = playback.singlePlayerBackupDnsIndex,
+            preserveTrackOverrides = true,
+            overrideUrl = preservedFlippedLiveUrl(target, slot),
+        )
+    }
+
     // M186: Reopen slot 0 at the same DNS index when device connectivity returns after an offline pause.
     internal fun onConnectivityRestored() {
         if (!playback.waitingForConnectivitySlot0) return

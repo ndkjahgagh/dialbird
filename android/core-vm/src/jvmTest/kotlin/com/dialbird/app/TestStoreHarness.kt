@@ -81,6 +81,7 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
 
     val slotPositions = ConcurrentHashMap<Int, Long>()
     val slotDurations = ConcurrentHashMap<Int, Long>()
+    val slotLiveOffsets = ConcurrentHashMap<Int, Long>()
     @Volatile var supportsSoftwareDecoderFlag: Boolean = true
     @Volatile var autoEmitReadyOnOpen: Boolean = false
     @Volatile var openedBackend: String = ""
@@ -237,6 +238,7 @@ internal class StoreTestPlaybackEngine : PlaybackEngine {
         override fun ownsCapacityLease(): Boolean = ownsCapacityLeaseFlag
         override fun currentPositionMs(): Long? = slotPositions[slotId]
         override fun durationMs(): Long? = slotDurations[slotId]
+        override fun currentLiveOffsetMs(): Long? = slotLiveOffsets[slotId]
     }
 }
 

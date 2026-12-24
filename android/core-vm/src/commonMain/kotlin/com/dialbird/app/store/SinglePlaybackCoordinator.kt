@@ -148,6 +148,13 @@ internal class SinglePlaybackCoordinator(
     @Volatile internal var rememberedNonLivePosition: Pair<Long, Long>? = null
     private var sustainedPlay: SustainedPlay? = null
     internal var sustainedPlayResetMs = 8_000L
+    internal var stallLimitMs = 14_000L
+
+    /** The channel that has shown a picture or played as radio since it was tuned. */
+    private var playedChannelId: String? = null
+
+    /** A stalled live channel is reconnected once without asking. Sustained play allows it again. */
+    private var stallReconnectUsed = false
     // M157: Bounded background live audio reload counter (reset on sustained play / foreground / target change).
     @Volatile internal var backgroundLiveAudioReloadCount: Int = 0
     // M186: Connectivity gate state while slot 0 waits for device network to return without poisoning feed health.
@@ -283,6 +290,8 @@ internal class SinglePlaybackCoordinator(
         backgroundLiveAudioReloadCount = 0
         waitingForConnectivitySlot0 = false
         waitingForConnectivityDnsIndex = 0
+        playedChannelId = null
+        stallReconnectUsed = false
         slot0UsedFormatHintChannelId = null
         slot0FormatFlipUsedAltUrl = false
         slot0ActiveCatchupFormat = null
@@ -383,6 +392,7 @@ internal class SinglePlaybackCoordinator(
         store.jobs.cancel(SettingsCoordinator.JOB_TUNE_DEADLINE)
         cancelSustainedPlay()
         val chId = slot.channelId
+        playedChannelId = chId
         sustainedPlay = SustainedPlay(
             store.parentScope + store.mainImmediate,
             sustainedPlayResetMs,
@@ -394,6 +404,7 @@ internal class SinglePlaybackCoordinator(
             },
         ) {
             backgroundLiveAudioReloadCount = 0
+            stallReconnectUsed = false
             singleSessionTriedChannelIds.clear()
             accountRefusals.clear()
             store.circuitBreakerInternal.resetChannelFailures(slot.currentStreamUrl)
@@ -863,15 +874,35 @@ internal class SinglePlaybackCoordinator(
         store.jobs.cancel(SettingsCoordinator.JOB_STALL_WATCHDOG)
         if (expectedGen <= 0L) return
         store.jobs.launchKeyed(store.parentScope, SettingsCoordinator.JOB_STALL_WATCHDOG) {
-            delay(14_000L)
+            delay(stallLimitMs)
             val slot = store.slotState0Internal() ?: return@launchKeyed
             val st = store.uiStateHolder.value.singlePlayer
             if (slot.prepGen == expectedGen && st.isSinglePlayerOpen && st.isBuffering && !st.isPaused) {
+                if (mayReconnectStalledLive(slot)) {
+                    stallReconnectUsed = true
+                    recovery.reconnectStalledLive(slot)
+                    return@launchKeyed
+                }
                 store.uiStateHolder.update { cur ->
                     cur.copy(singlePlayer = cur.singlePlayer.copy(stallDetected = true))
                 }
             }
         }
+    }
+
+    /** Reconnecting returns to the live edge, so a viewer who is watching further back is asked first. */
+    private fun mayReconnectStalledLive(slot: PlayerSlotState): Boolean {
+        val state = store.uiStateHolder.value
+        val behindLive = state.liveTimeshiftSec > 0 && getLiveBehindOffsetMs() >= LIVE_BEHIND_MS
+        val recovering = waitingForConnectivitySlot0 || listOf(
+            SettingsCoordinator.JOB_TUNE_DEADLINE,
+            SettingsCoordinator.JOB_ERROR_RECOVERY,
+            HostLifecycleCoordinator.JOB_OPEN_SLOT0,
+        ).any(store.jobs::isActive)
+        return !stallReconnectUsed && playedChannelId == slot.channelId && slot.playWhenReady &&
+            store.activeTarget is ActivePlaybackTarget.LiveChannel && !isSlot0CallbackStale() &&
+            (store.hostLifecycle.isHostForeground || store.hostLifecycle.backgroundLiveAudioActive) &&
+            !state.cast.isConnectingOrConnected && !behindLive && !recovering
     }
 
     // ==================== REQUEST RESOLUTION & SYNTHETIC CATCH-UP ====================
@@ -3825,6 +3856,7 @@ internal class SinglePlaybackCoordinator(
 
     companion object {
         internal const val ZAP_IDLE_WINDOW_MS = 350L
+        private const val LIVE_BEHIND_MS = 4_000L
         internal const val ZAP_RAPID_DEBOUNCE_MS = 130L
         internal const val ZAP_QUIET_WINDOW_MS = 1_500L
     }

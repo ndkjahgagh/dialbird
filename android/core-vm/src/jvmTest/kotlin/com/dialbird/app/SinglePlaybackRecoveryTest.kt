@@ -1,5 +1,6 @@
 package com.dialbird.app
 
+import com.dialbird.app.cast.CastConnectionState
 import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.JellyfinConfig
@@ -414,6 +415,114 @@ class SinglePlaybackRecoveryTest {
         store.pauseSinglePlayerIfPlaying()
         delay(600L)
         assertFalse(store.tuneFailed())
+    }
+
+    private fun DialbirdStore.stallShown() = uiState.value.singlePlayer.stallDetected
+
+    /** Plays [channel] for a moment, then leaves it buffering past the stall limit. */
+    private suspend fun playThenStall(store: DialbirdStore, engine: StoreTestPlaybackEngine, channel: ChannelEntity) {
+        tune(store, engine, channel)
+        engine.emitFirstFrame()
+        delay(50L)
+        engine.emitStatus(0, SlotPlaybackStatus.BUFFERING)
+    }
+
+    @Test
+    fun stalledLiveChannelReconnectsOnceBeforeAsking() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val news = channel("one", 101)
+        seed(store, db, secrets, listOf(news))
+        val playback = store.singlePlayback
+        playback.stallLimitMs = 300L
+        playback.sustainedPlayResetMs = 500L
+        playThenStall(store, engine, news)
+        playback.singleSessionTriedChannelIds.add("tried")
+        playback.accountRefusals["account"] = true
+        playback.backgroundLiveAudioReloadCount = 2
+        assertTrue(awaitCondition { engine.openCalls.size == 2 })
+        assertFalse(store.stallShown())
+        assertEquals(engine.openCalls[0].request.url, engine.openCalls[1].request.url)
+        assertTrue("tried" in playback.singleSessionTriedChannelIds)
+        assertEquals(true, playback.accountRefusals["account"])
+        assertEquals(2, playback.backgroundLiveAudioReloadCount)
+
+        engine.emitFirstFrame()
+        delay(50L)
+        engine.emitStatus(0, SlotPlaybackStatus.BUFFERING)
+        assertTrue(awaitCondition { store.stallShown() })
+        assertEquals(2, engine.openCalls.size)
+
+        engine.emitStatus(0, SlotPlaybackStatus.READY)
+        assertTrue(awaitCondition { "tried" !in playback.singleSessionTriedChannelIds })
+        engine.emitStatus(0, SlotPlaybackStatus.BUFFERING)
+        assertTrue(awaitCondition { engine.openCalls.size == 3 })
+        assertFalse(store.stallShown())
+        assertTrue(awaitCondition { store.stallShown() })
+        assertEquals(3, engine.openCalls.size)
+    }
+
+    @Test
+    fun stalledFirstTuneAsksWithoutReconnecting() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val news = channel("one", 101)
+        val sport = channel("two", 102)
+        seed(store, db, secrets, listOf(news, sport))
+        store.singlePlayback.stallLimitMs = 200L
+        tune(store, engine, news)
+        assertTrue(awaitCondition { store.stallShown() })
+        engine.emitFirstFrame()
+        delay(50L)
+        tune(store, engine, sport)
+        assertTrue(awaitCondition { store.stallShown() })
+        assertEquals(2, engine.openCalls.size)
+    }
+
+    @Test
+    fun stallBehindTheLiveEdgeAsksInsteadOfLosingThePosition() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val news = channel("one", 101)
+        val sport = channel("two", 102)
+        seed(store, db, secrets, listOf(news, sport))
+        store.singlePlayback.stallLimitMs = 200L
+        store.setLiveTimeshiftSeconds(300)
+        engine.slotLiveOffsets[0] = 60_000L
+        playThenStall(store, engine, news)
+        assertTrue(awaitCondition { store.stallShown() })
+        assertEquals(1, engine.openCalls.size)
+
+        engine.slotLiveOffsets[0] = 0L
+        playThenStall(store, engine, sport)
+        assertTrue(awaitCondition { engine.openCalls.size == 3 })
+        assertFalse(store.stallShown())
+    }
+
+    @Test
+    fun stallIsNotReconnectedWhilePausedCastingOrRecovering() = runIsolatedStoreTest { store, db, engine, _, secrets, _ ->
+        val channels = listOf(channel("one", 101), channel("two", 102), channel("three", 103))
+        seed(store, db, secrets, channels)
+        store.singlePlayback.stallLimitMs = 200L
+        playThenStall(store, engine, channels[0])
+        store.pauseSinglePlayerIfPlaying()
+        delay(400L)
+        assertEquals(1, engine.openCalls.size)
+        assertFalse(store.stallShown())
+
+        playThenStall(store, engine, channels[1])
+        store.singlePlayback.recovery.startTuneDeadline()
+        assertTrue(awaitCondition { store.stallShown() })
+        assertEquals(2, engine.openCalls.size)
+
+        playThenStall(store, engine, channels[2])
+        store.uiStateHolder.update { it.copy(cast = it.cast.copy(connectionState = CastConnectionState.CONNECTING)) }
+        assertTrue(awaitCondition { store.stallShown() })
+        assertEquals(3, engine.openCalls.size)
+    }
+
+    @Test
+    fun stalledFilmAsksWithoutReconnecting() = runIsolatedStoreTest { store, _, engine, _, _, _ ->
+        store.singlePlayback.stallLimitMs = 200L
+        openJellyfin(store, engine, 6_000_000L)
+        delay(50L)
+        engine.emitStatus(0, SlotPlaybackStatus.BUFFERING)
+        assertTrue(awaitCondition { store.stallShown() })
+        assertEquals(1, engine.openCalls.size)
     }
 
     @Test
