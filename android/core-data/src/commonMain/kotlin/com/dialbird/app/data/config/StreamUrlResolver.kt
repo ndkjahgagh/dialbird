@@ -802,6 +802,9 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         if (plexConfig != null) {
             LanArtworkOriginPolicy.updateFromPlexConfig(plexConfig)
         }
+        if (jellyfinConfig != null) {
+            LanArtworkOriginPolicy.updateFromJellyfinConfig(jellyfinConfig)
+        }
         dispatcharrOriginsRef.value =
             LinkedHashSet<LanArtworkOriginPolicy.Pin>().apply {
                 for (s in allSecrets) {

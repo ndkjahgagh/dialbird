@@ -149,6 +149,18 @@ class JellyfinLiveTvTest {
     }
 
     @Test
+    fun logosOfAServerAtHomeAreAllowedUntilTheAccountSignsOut() = withDb { db ->
+        assertNull(repo(db, config.copy(serverUrl = "http://192.168.1.20:8096")).syncSingleSource(source.id))
+        val logo = db.channelDao().getBySource(source.id).single().logoUrl
+        assertTrue(logo.startsWith("http://192.168.1.20:8096/Items/a1/Images/Primary"), logo)
+        assertTrue(LanArtworkOriginPolicy.isConfiguredLanArtworkUrl(logo))
+        assertFalse(LanArtworkOriginPolicy.isConfiguredLanArtworkUrl(logo.replace(":8096", ":8097")))
+
+        StreamUrlResolver.refreshConfiguredSecrets(InMemorySecretStore())
+        assertFalse(LanArtworkOriginPolicy.isConfiguredLanArtworkUrl(logo))
+    }
+
+    @Test
     fun theGuideIsAskedForInSmallGroupsOfChannels() = runBlocking {
         client.fetchLiveProgramsAsync(config, (1..60).map { "c$it" }, 1_000L, 2_000L, "staging") {}
         val asked = calls.map { call ->
