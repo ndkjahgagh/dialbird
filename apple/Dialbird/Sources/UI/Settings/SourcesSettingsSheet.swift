@@ -160,38 +160,43 @@ struct SourcesManagerSheet: View {
                 }
 
                 Section(editingId == nil ? model.loc("source_editor_add_title") : model.loc("common_edit")) {
-                    Picker(model.loc("source_editor_add_title"), selection: Binding(
-                        get: { type },
-                        set: { next in
-                            guard type != next else { return }
-                            dispatcharrLogin = DispatcharrLogin()
-                            autoConnections = true
-                            userField = ""
-                            passField = ""
-                            if next == .dispatcharr { maxConnections = min(5, maxConnections) }
-                            type = next
+                    // Its channels come from the signed-in Jellyfin server, so it has no type or address to edit.
+                    if type != .jellyfinLive {
+                        Picker(model.loc("source_editor_add_title"), selection: Binding(
+                            get: { type },
+                            set: { next in
+                                guard type != next else { return }
+                                dispatcharrLogin = DispatcharrLogin()
+                                autoConnections = true
+                                userField = ""
+                                passField = ""
+                                if next == .dispatcharr { maxConnections = min(5, maxConnections) }
+                                type = next
+                            }
+                        )) {
+                            Text("Xtream").tag(SourceType.xtream)
+                            Text("M3U").tag(SourceType.m3uPlaylist)
+                            Text("Stalker").tag(SourceType.stalker)
+                            Text("HDHomeRun").tag(SourceType.hdhomerun)
+                            Text("Dispatcharr").tag(SourceType.dispatcharr)
                         }
-                    )) {
-                        Text("Xtream").tag(SourceType.xtream)
-                        Text("M3U").tag(SourceType.m3uPlaylist)
-                        Text("Stalker").tag(SourceType.stalker)
-                        Text("HDHomeRun").tag(SourceType.hdhomerun)
-                        Text("Dispatcharr").tag(SourceType.dispatcharr)
                     }
                     TextField(model.loc("source_field_display_name"), text: $name)
-                    TextField(urlPlaceholder, text: Binding(
-                        get: { urlField },
-                        set: { updated in
-                            // Avoid reusing a stored login on a replacement server.
-                            if type == .dispatcharr, let previous = editingSecrets,
-                               let oldBase = AppleModelBuilders.shared.dispatcharrBase(url: previous.dispatcharrUrl),
-                               AppleModelBuilders.shared.dispatcharrBase(url: urlField) == oldBase,
-                               AppleModelBuilders.shared.dispatcharrBase(url: updated) != oldBase {
-                                dispatcharrLogin = DispatcharrLogin()
+                    if type != .jellyfinLive {
+                        TextField(urlPlaceholder, text: Binding(
+                            get: { urlField },
+                            set: { updated in
+                                // Avoid reusing a stored login on a replacement server.
+                                if type == .dispatcharr, let previous = editingSecrets,
+                                   let oldBase = AppleModelBuilders.shared.dispatcharrBase(url: previous.dispatcharrUrl),
+                                   AppleModelBuilders.shared.dispatcharrBase(url: urlField) == oldBase,
+                                   AppleModelBuilders.shared.dispatcharrBase(url: updated) != oldBase {
+                                    dispatcharrLogin = DispatcharrLogin()
+                                }
+                                urlField = updated
                             }
-                            urlField = updated
-                        }
-                    )).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        )).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
                     if type == .xtream {
                         TextField(model.loc("source_field_backup_url"), text: $backupUrlField).textInputAutocapitalization(.never).autocorrectionDisabled()
                         TextField(
@@ -235,7 +240,7 @@ struct SourcesManagerSheet: View {
                         TextField(model.loc("source_header_name_label"), text: $exportHeaderNameField).autocorrectionDisabled()
                         SecureField(model.loc("source_header_value_label"), text: $exportHeaderValueField)
                     }
-                    if type != .dispatcharr {
+                    if type != .dispatcharr && type != .jellyfinLive {
                         TextField(model.loc("source_field_epg_url"), text: $epgUrlField).textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
                     TextField(model.loc("source_epg_offset_label"), text: $epgOffsetField)
@@ -563,6 +568,7 @@ struct SourcesManagerSheet: View {
         editingId = nil
         editingSource = nil
         editingSecrets = nil
+        if type == .jellyfinLive { type = .xtream }
         saveError = nil
         isSaving = false
         name = ""

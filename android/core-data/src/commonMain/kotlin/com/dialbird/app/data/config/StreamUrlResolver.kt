@@ -86,6 +86,9 @@ object StreamUrlResolver : StreamUrlResolverBase() {
     const val PLACEHOLDER_BASIC_AUTH = "{BASIC_AUTH}"
     const val DEFAULT_USER_AGENT = UserAgentPresets.DIALBIRD
     private const val MAX_PORTAL_IDENTITY_CHARS = 256
+
+    /** Address of a Jellyfin tuner channel. It names the item and opens nothing by itself. */
+    const val JELLYFIN_LIVE_SCHEME = "jellyfin:"
     const val PREF_STRICT_HTTPS_CREDENTIALS = "strict_https_credentials"
 
     val PUBLIC_HTTP_HEADERS: Set<String> get() = UrlSecurityPolicy.PUBLIC_HTTP_HEADERS
@@ -531,6 +534,12 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 dispatcharrApiUsername = secrets.dispatcharrApiUsername,
                 dispatcharrApiPassword = secrets.dispatcharrApiPassword,
                 dispatcharrApiToken = secrets.dispatcharrApiToken,
+            )
+            SourceType.JELLYFIN_LIVE -> SourceSecrets(
+                streamStorageKey = secrets.streamStorageKey,
+                sharedConnectionAccount = secrets.sharedConnectionAccount,
+                configuredMaxConnections = secrets.configuredMaxConnections,
+                epgCacheScope = secrets.epgCacheScope,
             )
         }
 
@@ -1017,7 +1026,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                     "$base/xmltv.php?username=$u&password=$p"
                 }
             }
-            SourceType.STALKER, SourceType.HDHOMERUN, SourceType.DISPATCHARR -> ""
+            SourceType.STALKER, SourceType.HDHOMERUN, SourceType.DISPATCHARR, SourceType.JELLYFIN_LIVE -> ""
             SourceType.M3U_PLAYLIST -> {
                 val allowLan = isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, secrets)
                 secrets.discoveredEpgUrls.firstOrNull {
@@ -1092,6 +1101,10 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 source?.userAgent?.ifBlank { globalDefaultUserAgent } ?: globalDefaultUserAgent
             },
         ).ifBlank { DEFAULT_USER_AGENT }
+        // Only the player's slots can open this address, so nothing else can start a tuner that is never closed.
+        if (source?.sourceType == SourceType.JELLYFIN_LIVE.name) {
+            return ResolvedPlaybackRequest(channel.streamRef.takeIf { it.startsWith(JELLYFIN_LIVE_SCHEME) }.orEmpty(), ua)
+        }
         val allowPrivateLan = source?.sourceType == SourceType.HDHOMERUN.name ||
             (source?.let { isSourceConfiguredOnPrivateLan(SourceType.fromString(it.sourceType), secrets) }
                 ?: isSourceConfiguredOnPrivateLan(secrets))

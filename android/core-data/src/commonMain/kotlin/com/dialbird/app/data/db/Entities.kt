@@ -16,15 +16,22 @@ enum class SourceType {
     STALKER,
     HDHOMERUN,
     DISPATCHARR,
+
+    /** Tuner channels of the signed-in Jellyfin server. The row holds no credentials of its own. */
+    JELLYFIN_LIVE,
     ;
 
     companion object {
+        /** The one source row that the Jellyfin live TV switch turns on and off. */
+        const val JELLYFIN_LIVE_SOURCE_ID = "jellyfin-live"
+
         fun fromString(raw: String?): SourceType {
             return when (raw?.trim()?.uppercase()) {
                 "XTREAM" -> XTREAM
                 "STALKER" -> STALKER
                 "HDHOMERUN" -> HDHOMERUN
                 "DISPATCHARR" -> DISPATCHARR
+                "JELLYFIN_LIVE" -> JELLYFIN_LIVE
                 else -> M3U_PLAYLIST
             }
         }

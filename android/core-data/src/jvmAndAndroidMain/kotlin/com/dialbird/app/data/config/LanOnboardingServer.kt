@@ -672,6 +672,7 @@ class LanOnboardingServer(
                 SourceType.STALKER -> sub.portalUrl.trim()
                 SourceType.HDHOMERUN -> if (hdhrCleanBase.isNotEmpty()) "http://$hdhrCleanBase" else ""
                 SourceType.DISPATCHARR -> dispatcharrInput?.baseUrl.orEmpty()
+                SourceType.JELLYFIN_LIVE -> return reject(strings.errUnsupportedType)
             }
             if (isDispatcharr && primaryUrl.isEmpty()) return reject(strings.errDispatcharrUrl)
             if (sType == SourceType.HDHOMERUN &&
@@ -741,6 +742,7 @@ class LanOnboardingServer(
                         SourceType.M3U_PLAYLIST -> strings.optM3u
                         SourceType.HDHOMERUN -> strings.optHdhr
                         SourceType.DISPATCHARR -> strings.optDispatcharr
+                        SourceType.JELLYFIN_LIVE -> ""
                     }
                 },
                 sourceType = sType.name,

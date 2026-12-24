@@ -11,6 +11,7 @@ import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.sports.GameEventItem
 import kotlinx.datetime.DateTimeUnit
 import kotlin.time.Instant
@@ -409,7 +410,8 @@ object AutoDvrRuleEvaluator {
         }
         if (activeRules.isEmpty()) return AutoDvrSchedulePlan(emptyList())
 
-        val allowedChannels = channels.filter(parentAllows)
+        // A Jellyfin tuner cannot be recorded, so a rule must pick the same channel from another source.
+        val allowedChannels = channels.filter { it.sourceId != SourceType.JELLYFIN_LIVE_SOURCE_ID && parentAllows(it) }
         if (allowedChannels.isEmpty()) return AutoDvrSchedulePlan(emptyList())
 
         val channelById = allowedChannels.associateBy { it.channelId }

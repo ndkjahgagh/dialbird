@@ -1138,6 +1138,7 @@
     <string name="err_recording_scheduled">रिकॉर्डिंग शेड्यूल की गई</string>
     <string name="err_recording_started">रिकॉर्डिंग शुरू हुई</string>
     <string name="err_recording_schedule_failed">यह रिकॉर्डिंग शेड्यूल नहीं की जा सकी।</string>
+    <string name="err_recording_jellyfin_live">Dialbird, Jellyfin के चैनल रिकॉर्ड नहीं कर सकता। उन्हें अपने Jellyfin सर्वर पर रिकॉर्ड करें।</string>
     <string name="err_dvr_storage_reset">DVR स्टोरेज आंतरिक पर रीसेट किया गया</string>
     <string name="err_dvr_folder_invalid">अमान्य DVR स्टोरेज फ़ोल्डर</string>
     <string name="err_dvr_folder_not_writable">चयनित फ़ोल्डर में लिखा नहीं जा सकता</string>
@@ -1735,6 +1736,7 @@
     <string name="settings_smb_saved_toast">SMB NAS कॉन्फ़िगरेशन सहेजा गया</string>
     <!-- Dispatcharr -->
     <string name="source_type_dispatcharr">Dispatcharr</string>
+    <string name="source_type_jellyfin_live">Jellyfin लाइव टीवी</string>
     <string name="source_default_name_dispatcharr">Dispatcharr</string>
     <string name="onboarding_add_dispatcharr">Dispatcharr जोड़ें</string>
     <string name="source_dispatcharr_description">अपने Dispatcharr सर्वर से कनेक्ट करें। चैनल, नंबर, नाम, समूह, लोगो, गाइड और स्ट्रीम फ़ेलओवर Dispatcharr में प्रबंधित होते हैं, और Dialbird उसे अपने आप फ़ॉलो करता है।</string>
@@ -1771,6 +1773,8 @@
     <string name="err_sync_dispatcharr_url_invalid">Dispatcharr सर्वर का पता मौजूद नहीं है या अमान्य है। स्रोत संपादित करें।</string>
     <string name="err_sync_dispatcharr_auth">Dispatcharr ने एक्सेस अस्वीकार कर दिया। XC उपयोगकर्ता नाम और पासवर्ड या उसकी नेटवर्क एक्सेस सेटिंग्स जाँचें।</string>
     <string name="err_sync_dispatcharr_profile">Dispatcharr चैनल प्रोफ़ाइल नहीं मिली। उसका नाम जाँचें।</string>
+    <string name="err_sync_jellyfin_sign_in">Jellyfin में ऐसे उपयोगकर्ता से साइन इन करें जिसे लाइव टीवी देखने की अनुमति हो।</string>
+    <string name="err_sync_jellyfin_guide_unavailable">Jellyfin से गाइड नहीं पढ़ी जा सकी।</string>
     <string name="err_backup_unsafe_dispatcharr_url">बैकअप में अमान्य Dispatcharr सर्वर पता है।</string>
     <!-- v3.2.0 Community & Pro Player Features -->
     <string name="player_loudness_off">बंद</string>
@@ -2200,6 +2204,8 @@
     <string name="settings_introdb_title">IntroDB स्किप मार्कर (वैकल्पिक)</string>
     <string name="settings_introdb_subtitle">IPTV VOD सीरीज़ के लिए api.introdb.app से क्राउड-सोर्स्ड इंट्रो टाइमस्टैम्प खोजने के लिए ऑप्ट-इन करें।</string>
     <string name="settings_jellyfin_skip_mode_title">इंट्रो और सेगमेंट स्किप</string>
+    <string name="settings_jellyfin_live_tv_title">Jellyfin से लाइव टीवी</string>
+    <string name="settings_jellyfin_live_tv_sub">आपके सर्वर के टीवी चैनल जोड़ता है। आप जो भी चैनल देखते हैं, वह सर्वर का एक ट्यूनर इस्तेमाल करता है।</string>
     <string name="settings_jellyfin_skip_off">बंद</string>
     <string name="settings_jellyfin_skip_prompt">पूछें</string>
     <string name="settings_jellyfin_skip_auto">ऑटो-स्किप</string>

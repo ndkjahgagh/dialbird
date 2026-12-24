@@ -94,6 +94,8 @@ private class AndroidSyncMessageResolver(context: Context) : SyncMessageResolver
             SyncStringKey.ERR_EPG_URL_SAFE -> R.string.err_sync_epg_url_safe
             SyncStringKey.ERR_DISPATCHARR_AUTH -> R.string.err_sync_dispatcharr_auth
             SyncStringKey.ERR_DISPATCHARR_PROFILE -> R.string.err_sync_dispatcharr_profile
+            SyncStringKey.ERR_JELLYFIN_SIGN_IN -> R.string.err_sync_jellyfin_sign_in
+            SyncStringKey.ERR_JELLYFIN_GUIDE_UNAVAILABLE -> R.string.err_sync_jellyfin_guide_unavailable
             SyncStringKey.ERR_NOT_DISPATCHARR -> R.string.source_dispatcharr_err_not_dispatcharr
             SyncStringKey.ERR_PROVIDER_TIMEOUT -> R.string.err_sync_provider_timeout
             SyncStringKey.ERR_PROVIDER_CONNECT -> R.string.err_sync_provider_connect

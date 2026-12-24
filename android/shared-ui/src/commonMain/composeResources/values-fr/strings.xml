@@ -1161,6 +1161,7 @@
     <string name="err_recording_scheduled">Enregistrement programmé</string>
     <string name="err_recording_started">Enregistrement démarré</string>
     <string name="err_recording_schedule_failed">Impossible de programmer cet enregistrement.</string>
+    <string name="err_recording_jellyfin_live">Dialbird ne peut pas enregistrer les chaînes de Jellyfin. Enregistrez-les sur votre serveur Jellyfin.</string>
     <string name="err_dvr_storage_reset">Stockage DVR réinitialisé en interne</string>
     <string name="err_dvr_folder_invalid">Dossier de stockage DVR invalide</string>
     <string name="err_dvr_folder_not_writable">Le dossier sélectionné n'est pas accessible en écriture</string>
@@ -1763,6 +1764,7 @@
     <string name="settings_smb_saved_toast">Configuration SMB NAS enregistrée</string>
     <!-- Dispatcharr -->
     <string name="source_type_dispatcharr">Dispatcharr</string>
+    <string name="source_type_jellyfin_live">TV en direct Jellyfin</string>
     <string name="source_default_name_dispatcharr">Dispatcharr</string>
     <string name="onboarding_add_dispatcharr">Ajouter Dispatcharr</string>
     <string name="source_dispatcharr_description">Connectez-vous à votre serveur Dispatcharr. Chaînes, numéros, noms, groupes, logos, guide et basculement des flux sont gérés dans Dispatcharr, et Dialbird le suit automatiquement.</string>
@@ -1799,6 +1801,8 @@
     <string name="err_sync_dispatcharr_url_invalid">L'adresse du serveur Dispatcharr est manquante ou invalide. Modifiez la source.</string>
     <string name="err_sync_dispatcharr_auth">Dispatcharr a refusé l'accès. Vérifiez le nom d'utilisateur et le mot de passe XC ou ses paramètres d'accès réseau.</string>
     <string name="err_sync_dispatcharr_profile">Le profil de chaînes Dispatcharr est introuvable. Vérifiez son nom.</string>
+    <string name="err_sync_jellyfin_sign_in">Connectez-vous à Jellyfin avec un utilisateur autorisé à regarder la TV en direct.</string>
+    <string name="err_sync_jellyfin_guide_unavailable">Impossible de lire le guide de Jellyfin.</string>
     <string name="err_backup_unsafe_dispatcharr_url">La sauvegarde contient une adresse de serveur Dispatcharr invalide.</string>
     <!-- v3.2.0 Community & Pro Player Features -->
     <string name="player_loudness_off">Désactivé</string>
@@ -2228,6 +2232,8 @@
     <string name="settings_introdb_title">Marqueurs IntroDB (optionnel)</string>
     <string name="settings_introdb_subtitle">Activez cette option pour récupérer les marqueurs d'intro communautaires sur api.introdb.app pour les séries VOD IPTV.</string>
     <string name="settings_jellyfin_skip_mode_title">Saut d'intro et segments</string>
+    <string name="settings_jellyfin_live_tv_title">TV en direct de Jellyfin</string>
+    <string name="settings_jellyfin_live_tv_sub">Ajoute les chaînes TV de votre serveur. Chaque chaîne regardée utilise l'un de ses tuners.</string>
     <string name="settings_jellyfin_skip_off">Désactivé</string>
     <string name="settings_jellyfin_skip_prompt">Proposer</string>
     <string name="settings_jellyfin_skip_auto">Saut auto</string>

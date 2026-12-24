@@ -5,6 +5,7 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelGuideAliasRow
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.UnchangedRows
@@ -184,21 +185,21 @@ internal object EpgSyncCoordinator {
     }
 
     /**
-     * Shared Stalker portal inline-guide ingestion used by both EPG-only refresh and full
-     * playlist sync (`P3-2`).
+     * Shared ingestion of a guide that comes from the server's own API, used by both EPG-only refresh and full
+     * playlist sync (`P3-2`). [read] hands over rows of the staging source and returns how many there were.
      */
-    internal suspend fun syncStalkerInlineGuideLocked(
+    internal suspend fun syncInlineGuideLocked(
         db: DialbirdDatabase,
         source: PlaylistSourceEntity,
-        portal: StalkerPortal,
-        epgIds: Map<String, String>,
+        read: suspend (stagingId: String, onBatch: suspend (List<EpgProgramEntity>) -> Unit) -> Int,
+        onFailure: () -> Unit = {},
         unavailableMessage: () -> String,
     ): EpgSyncOutcome {
         val stagingId = "${source.id}__staging"
         val unchanged = UnchangedRows()
         return try {
             db.epgProgramDao().deleteStagingBySource(stagingId)
-            val totalInserted = portal.guideStreamingAsync(stagingId, epgIds, batchSize = 500) { chunk ->
+            val totalInserted = read(stagingId) { chunk ->
                 db.stageAgainstLive(source.id, stagingId, chunk, unchanged)
             }
             if (totalInserted > 0) {
@@ -230,7 +231,7 @@ internal object EpgSyncCoordinator {
                 runCatching { db.epgProgramDao().deleteBySource(stagingId) }
             }
             if (e is CancellationException) throw e
-            StalkerPortal.invalidateSharedSession(source.id)
+            onFailure()
             EpgSyncOutcome(
                 keptCount = db.epgProgramDao().countForSource(source.id),
                 etag = source.epgEtag,

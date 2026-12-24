@@ -81,6 +81,7 @@ internal object CompanionStreamFallbackPolicy {
             SourceType.DISPATCHARR -> {
                 addUrlOrigin(secrets.dispatcharrUrl)
             }
+            SourceType.JELLYFIN_LIVE -> Unit
             SourceType.HDHOMERUN -> {
                 val rawHost = secrets.hdhomerunHost.trim()
                 if (rawHost.isNotEmpty()) {

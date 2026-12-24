@@ -932,6 +932,10 @@ class Astra62AuditRegressionTest {
         assertNull(
             ExternalPlayerLauncher.validateDestination(blockedReq) { arrayOf(InetAddress.getByName("93.184.216.34")) },
         )
+        assertEquals(
+            ExternalPlayerLauncher.Result.INVALID_STREAM,
+            ExternalPlayerLauncher.validateDestination(blockedReq.copy(url = "jellyfin:a1", allowPrivateLan = true)) { error("Looked up $it") },
+        )
 
         // D13: Reserved source IDs rejected
         assertTrue(ConfigBackupCodec.isReservedSourceId("nas_shared"))

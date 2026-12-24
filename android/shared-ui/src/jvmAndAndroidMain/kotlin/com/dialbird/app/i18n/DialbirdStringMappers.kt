@@ -265,6 +265,7 @@ object DialbirdStringMappers {
         SourceType.M3U_PLAYLIST -> Res.string.source_type_m3u
         SourceType.HDHOMERUN -> Res.string.source_type_hdhomerun
         SourceType.DISPATCHARR -> Res.string.source_type_dispatcharr
+        SourceType.JELLYFIN_LIVE -> Res.string.source_type_jellyfin_live
     }
 
     fun remoteKeyActionLabelRes(action: RemoteKeyAction): StringResource = when (action) {

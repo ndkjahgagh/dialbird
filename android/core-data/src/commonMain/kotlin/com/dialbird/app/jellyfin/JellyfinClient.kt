@@ -6,13 +6,18 @@ import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.ingest.HttpRequestSpec
+import com.dialbird.app.data.ingest.IngestRegexes
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.mapping.MappedChannelCandidate
+import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.net.urlEncodeFormUtf8
 import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.plex.MediaCodecProfilePolicy
+import kotlin.time.Instant
 import kotlin.time.TimeSource
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
@@ -489,6 +494,11 @@ class JellyfinClient(
         localMaxBitrateMbps: Int? = null,
         remoteMaxBitrateMbps: Int? = null,
         isLocalNetwork: Boolean? = null,
+        /**
+         * Set for a tuner channel. The server then opens the tuner with this call, and the id that closes it is
+         * reported here before the reply is judged, because a reply that cannot be played has opened one too.
+         */
+        onLiveStreamOpened: ((String) -> Unit)? = null,
     ): JellyfinPlaybackPlan {
         val base = normalizeServerUrl(config.serverUrl)
         val parsedBase = base.toParsedHttpUrlOrNull() ?: throw IOException("Invalid Jellyfin server URL")
@@ -500,7 +510,10 @@ class JellyfinClient(
             remoteMaxBitrateMbps = remoteMaxBitrateMbps,
             legacyFallbackBps = config.maxStreamingBitrateBps,
         )
-        val effectiveCapBps = resolveEffectivePlaybackBitrateCapBps(effectiveBitrate, forceTranscode)
+        // A live source often has no bitrate and then counts as over the cap. Asking for a conversion at once
+        // avoids the second request below, which would open a second tuner.
+        val transcodeOnly = forceTranscode || (onLiveStreamOpened != null && effectiveBitrate > 0)
+        val effectiveCapBps = resolveEffectivePlaybackBitrateCapBps(effectiveBitrate, transcodeOnly)
         val uid = urlEncodeFormUtf8(config.userId)
         val iid = urlEncodeFormUtf8(itemId)
         val authHeader = buildAuthorizationHeader(
@@ -517,6 +530,7 @@ class JellyfinClient(
                 ffmpegAudioAvailable = ffmpegAudioAvailable,
                 audioStreamIndex = audioStreamIndex,
                 subtitleStreamIndex = subtitleStreamIndex,
+                openLiveStream = onLiveStreamOpened != null,
             )
             val raw = executeJsonAsync(
                 method = "POST",
@@ -527,6 +541,7 @@ class JellyfinClient(
                 deviceName = deviceName,
                 bodyJson = payload,
             )
+            if (onLiveStreamOpened != null) openedLiveStreamId(raw)?.let(onLiveStreamOpened)
             return parsePlaybackInfoResponse(
                 serverUrl = base,
                 itemId = itemId,
@@ -540,9 +555,9 @@ class JellyfinClient(
             )
         }
         return try {
-            requestPlan(effectiveCapBps, forceTranscode)
+            requestPlan(effectiveCapBps, transcodeOnly)
         } catch (err: MissingTranscodeUrlForCapException) {
-            if (forceTranscode || effectiveBitrate <= 0) throw err
+            if (transcodeOnly || effectiveBitrate <= 0) throw err
             if (err.playSessionId.isNotBlank()) {
                 stopActiveTranscodeAsync(config, err.playSessionId, deviceName)
             }
@@ -696,6 +711,86 @@ class JellyfinClient(
         }
     }
 
+    /** Releases a tuner. False when the server could not be reached or failed, so the tuner may still be held. */
+    suspend fun closeLiveStreamAsync(
+        config: JellyfinConfig,
+        liveStreamId: String,
+        deviceName: String = "Dialbird",
+    ): Boolean = runSuspendCatching {
+        val base = normalizeServerUrl(config.serverUrl)
+        val url = "$base/LiveStreams/Close?liveStreamId=${urlEncodeFormUtf8(liveStreamId)}"
+        executeJsonAsync("POST", url, base, config.accessToken, config.deviceId, deviceName)
+    }.fold(onSuccess = { true }, onFailure = { it is JellyfinHttpException && it.statusCode < 500 })
+
+    suspend fun fetchLiveChannelsAsync(
+        config: JellyfinConfig,
+        deviceName: String = "Dialbird",
+    ): List<MappedChannelCandidate> {
+        val base = normalizeServerUrl(config.serverUrl)
+        val uid = urlEncodeFormUtf8(config.userId)
+        val out = ArrayList<MappedChannelCandidate>()
+        var startIndex = 0
+        do {
+            val raw = executeJsonAsync(
+                "GET",
+                "$base/LiveTv/Channels?userId=$uid&startIndex=$startIndex&limit=$LIVE_CHANNEL_PAGE&addCurrentProgram=false",
+                base, config.accessToken, config.deviceId, deviceName,
+            )
+            val (rows, total) = parseLiveTvRows(raw)
+            for ((index, row) in rows.withIndex()) {
+                val id = row.str("Id")
+                val name = row.str("Name")
+                if (id.isEmpty() || name.isEmpty()) continue
+                val logoTag = (row["ImageTags"] as? JsonObject)?.str("Primary").orEmpty()
+                out.add(
+                    MappedChannelCandidate(
+                        streamRef = StreamUrlResolver.JELLYFIN_LIVE_SCHEME + id,
+                        tvgId = LIVE_GUIDE_PREFIX + id,
+                        tvgName = name,
+                        title = name,
+                        rawGroup = if (row.str("ChannelType").equals("Radio", ignoreCase = true)) "Radio" else "Live TV",
+                        channelNumber = row.str("ChannelNumber").ifEmpty { row.str("Number") }.substringBefore('.').toIntOrNull(),
+                        logoUrl = if (logoTag.isEmpty()) "" else buildPrimaryImageUrl(base, id, logoTag),
+                        sortOrder = startIndex + index,
+                        identityKey = id,
+                    ),
+                )
+            }
+            startIndex += rows.size
+        } while (rows.isNotEmpty() && startIndex < total)
+        return out
+    }
+
+    /** Reads the guide of [channelIds], which are item ids, and returns the number of programmes handed to [onBatch]. */
+    suspend fun fetchLiveProgramsAsync(
+        config: JellyfinConfig,
+        channelIds: List<String>,
+        fromEpochSec: Long,
+        untilEpochSec: Long,
+        sourceId: String,
+        deviceName: String = "Dialbird",
+        onBatch: suspend (List<EpgProgramEntity>) -> Unit,
+    ): Int {
+        val base = normalizeServerUrl(config.serverUrl)
+        var count = 0
+        for (ids in channelIds.chunked(LIVE_GUIDE_CHANNELS)) {
+            val body = buildJsonObject {
+                put("UserId", config.userId)
+                put("ChannelIds", buildJsonArray { ids.forEach { add(JsonPrimitive(it)) } })
+                put("MinEndDate", Instant.fromEpochSeconds(fromEpochSec).toString())
+                put("MaxStartDate", Instant.fromEpochSeconds(untilEpochSec).toString())
+                put("Fields", buildJsonArray { add(JsonPrimitive("Overview")) })
+                put("EnableImages", false)
+                put("EnableTotalRecordCount", false)
+            }.toString()
+            val raw = executeJsonAsync("POST", "$base/LiveTv/Programs", base, config.accessToken, config.deviceId, deviceName, body)
+            val programs = parseLiveTvRows(raw).first.mapNotNull { parseLiveProgram(it, sourceId) }
+            programs.chunked(500).forEach { onBatch(it) }
+            count += programs.size
+        }
+        return count
+    }
+
     private fun itemCacheKey(config: JellyfinConfig, itemId: String): String =
         "${config.serverUrl.trim().trimEnd('/')}|${config.userId.trim()}|$itemId"
 
@@ -818,6 +913,13 @@ class JellyfinClient(
 
         private val DEFAULT_DIRECT_PLAY_CONTAINERS = "mkv,mp4,ts,mov,webm,m4v,mpegts"
         private val STRIPPED_AUTH_QUERY_PARAMS = setOf("api_key", "apikey", "x-emby-token", "token")
+
+        /** Guide id of a tuner channel, followed by its item id. */
+        internal const val LIVE_GUIDE_PREFIX = "jellyfin."
+        private const val LIVE_CHANNEL_PAGE = 500
+
+        /** Channels per guide request, which keeps a week of programmes well under [MAX_JSON_BYTES]. */
+        private const val LIVE_GUIDE_CHANNELS = 25
 
         internal class JellyfinHttpException(
             val statusCode: Int,
@@ -1201,6 +1303,7 @@ class JellyfinClient(
             ffmpegAudioAvailable: Boolean = true,
             audioStreamIndex: Int? = null,
             subtitleStreamIndex: Int? = null,
+            openLiveStream: Boolean = false,
         ): String {
             val videoCodecCsv = MediaCodecProfilePolicy
                 .jellyfinDirectPlayVideoCodecs(deviceCapabilities)
@@ -1254,6 +1357,7 @@ class JellyfinClient(
                 put("EnableTranscoding", true)
                 put("AllowVideoStreamCopy", true)
                 put("AllowAudioStreamCopy", true)
+                if (openLiveStream) put("AutoOpenLiveStream", true)
                 if (audioStreamIndex != null && audioStreamIndex >= 0) {
                     put("AudioStreamIndex", audioStreamIndex)
                 }
@@ -1333,6 +1437,12 @@ class JellyfinClient(
             return root.toString()
         }
 
+        private fun openedLiveStreamId(rawJson: String): String? {
+            val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
+            return (root?.get("MediaSources") as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+                .firstNotNullOfOrNull { source -> source.str("LiveStreamId").takeIf { it.isNotEmpty() } }
+        }
+
         fun parsePlaybackInfoResponse(
             serverUrl: String,
             itemId: String,
@@ -1371,14 +1481,16 @@ class JellyfinClient(
             val supportsDirect = !forceTranscode && supportsDirectPlayFlag && withinBitrateCap
             val encItem = urlEncodeFormUtf8(itemId)
             val encMs = urlEncodeFormUtf8(mediaSourceId)
-            val directUrl = "$cleanBase/Videos/$encItem/stream?static=true&mediaSourceId=$encMs"
+            val liveQs = source.str("LiveStreamId").takeIf { it.isNotEmpty() }
+                ?.let { "&liveStreamId=${urlEncodeFormUtf8(it)}" }.orEmpty()
+            val directUrl = "$cleanBase/Videos/$encItem/stream?static=true&mediaSourceId=$encMs$liveQs"
             val rawDirectStream = source.str("DirectStreamUrl")
             val safeDirectStreamUrl = if (rawDirectStream.isNotBlank()) {
                 resolveSafeSameOriginPath(cleanBase, rawDirectStream, stripApiKey = true)
             } else if (supportsDirectStreamFlag) {
                 val audioQs = requestedAudioStreamIndex?.takeIf { it >= 0 }?.let { "&audioStreamIndex=$it" }.orEmpty()
                 val subQs = requestedSubtitleStreamIndex?.takeIf { it >= -1 }?.let { "&subtitleStreamIndex=$it" }.orEmpty()
-                "$cleanBase/Videos/$encItem/stream?static=false&mediaSourceId=$encMs$audioQs$subQs"
+                "$cleanBase/Videos/$encItem/stream?static=false&mediaSourceId=$encMs$liveQs$audioQs$subQs"
             } else {
                 null
             }
@@ -1507,6 +1619,38 @@ class JellyfinClient(
                 items = items,
                 rawRowCount = rawRowCount,
                 totalRecordCount = maxOf(total, rawRowCount),
+            )
+        }
+
+        /** The rows of a live TV reply and the server's total. An unexpected reply fails, so it cannot empty the line-up. */
+        private fun parseLiveTvRows(rawJson: String): Pair<List<JsonObject>, Int> {
+            val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
+            val rows = root?.get("Items") as? JsonArray ?: throw IOException("Unexpected Jellyfin live TV reply")
+            return rows.filterIsInstance<JsonObject>() to root.int("TotalRecordCount")
+        }
+
+        private fun parseLiveProgram(row: JsonObject, sourceId: String): EpgProgramEntity? {
+            fun text(key: String) = SmartChannelMapper.sanitizeMetadataField(row.str(key))
+            fun epochSec(key: String) = runCatching { Instant.parse(row.str(key)).epochSeconds }.getOrNull()
+            val channelId = row.str("ChannelId")
+            val title = text("Name")
+            val start = epochSec("StartDate") ?: return null
+            val end = epochSec("EndDate") ?: return null
+            if (channelId.isEmpty() || title.isBlank() || end <= start) return null
+            return EpgProgramEntity(
+                sourceId = sourceId,
+                tvgIdLower = (LIVE_GUIDE_PREFIX + channelId).lowercase(),
+                startEpochSec = start,
+                endEpochSec = end,
+                title = title,
+                subtitle = text("EpisodeTitle"),
+                description = text("Overview").take(1200),
+                category = if (row.bool("IsSports") == true) "Sports" else "",
+                isLive = row.bool("IsLive") == true,
+                isSpecificMatchup = IngestRegexes.MATCHUP_HINT_RE.containsMatchIn(title),
+                contentRating = text("OfficialRating"),
+                isPreviouslyShown = row.bool("IsRepeat") == true,
+                isPremiere = row.bool("IsPremiere") == true,
             )
         }
 
@@ -1732,11 +1876,11 @@ class JellyfinClient(
                 genres = genres,
                 lastPlayedEpochMs = userData?.str("LastPlayedDate")
                     ?.takeIf(String::isNotBlank)
-                    ?.let { runCatching { kotlin.time.Instant.parse(it).toEpochMilliseconds() }.getOrDefault(0L) }
+                    ?.let { runCatching { Instant.parse(it).toEpochMilliseconds() }.getOrDefault(0L) }
                     ?: 0L,
                 dateCreatedEpochMs = obj.str("DateCreated")
                     .takeIf(String::isNotBlank)
-                    ?.let { runCatching { kotlin.time.Instant.parse(it).toEpochMilliseconds() }.getOrDefault(0L) }
+                    ?.let { runCatching { Instant.parse(it).toEpochMilliseconds() }.getOrDefault(0L) }
                     ?: 0L,
             )
         }

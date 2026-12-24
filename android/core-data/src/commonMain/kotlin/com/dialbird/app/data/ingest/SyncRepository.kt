@@ -2,6 +2,7 @@
 
 import com.dialbird.app.data.SynchronizedHashMap
 import com.dialbird.app.data.config.CredentialRedactor
+import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.LocalPlaylistReference
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.SourceSecretProvider
@@ -19,8 +20,10 @@ import com.dialbird.app.data.db.runWithDeferredFtsRebuild
 import com.dialbird.app.data.db.commitStagedGuide
 import com.dialbird.app.data.db.stageAgainstLive
 import com.dialbird.app.data.db.UnchangedRows
+import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.platformIoDispatcher
+import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.sports.UserMarketPrefs
 import kotlinx.coroutines.CancellationException
@@ -77,6 +80,8 @@ enum class SyncStringKey {
     ERR_DISPATCHARR_AUTH,
     ERR_DISPATCHARR_PROFILE,
     ERR_NOT_DISPATCHARR,
+    ERR_JELLYFIN_SIGN_IN,
+    ERR_JELLYFIN_GUIDE_UNAVAILABLE,
     ERR_PROVIDER_TIMEOUT,
     ERR_PROVIDER_CONNECT,
     ERR_PROVIDER_HOST,
@@ -149,6 +154,7 @@ class SyncRepository(
     private val xtreamClient = XtreamClient(httpClient)
     private val hdHomeRunClient = HdHomeRunClient(httpClient)
     private val dispatcharrClient = DispatcharrClient(httpClient)
+    private val jellyfinClient = JellyfinClient(httpClient)
     private val playlistIngest = SourcePlaylistIngest(
         db = db,
         secretProvider = secretProvider,
@@ -798,11 +804,11 @@ class SyncRepository(
                                 epgIds[rawId] = guideId
                             }
                         }
-                        EpgSyncCoordinator.syncStalkerInlineGuideLocked(
+                        EpgSyncCoordinator.syncInlineGuideLocked(
                             db = db,
                             source = src,
-                            portal = portal,
-                            epgIds = epgIds,
+                            read = { stagingId, onBatch -> portal.guideStreamingAsync(stagingId, epgIds, batchSize = 500, onBatch = onBatch) },
+                            onFailure = { StalkerPortal.invalidateSharedSession(src.id) },
                             unavailableMessage = {
                                 msg(
                                     SyncStringKey.ERR_PORTAL_GUIDE_UNAVAILABLE,
@@ -1137,6 +1143,7 @@ class SyncRepository(
                         allowPrivateLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.DISPATCHARR, secrets),
                     ) { cand -> tally(cand.rawGroup) }
                 }
+                SourceType.JELLYFIN_LIVE -> fetchJellyfinChannels().forEach { tally(it.rawGroup) }
                 SourceType.M3U_PLAYLIST -> {
                     val url = secrets.playlistUrl.trim()
                     val tokenCtx = StreamUrlResolver.buildRedactionContext(source.id, secrets)
@@ -1291,7 +1298,7 @@ class SyncRepository(
             pruneCandidates?.removeAll(protectedIds)
             val ingestCtx = PlaylistIngestContext(
                 preferenceIds = preferenceIds,
-                savedIds = if (sType == SourceType.XTREAM || sType == SourceType.STALKER) {
+                savedIds = if (sType == SourceType.XTREAM || sType == SourceType.STALKER || sType == SourceType.JELLYFIN_LIVE) {
                     ChannelIdRemapper.collectUserReferencedIds(db) + preferenceIds
                 } else {
                     emptySet()
@@ -1323,6 +1330,7 @@ class SyncRepository(
                 SourceType.M3U_PLAYLIST -> playlistIngest.syncM3u(ingestCtx)
                 SourceType.DISPATCHARR -> playlistIngest.syncDispatcharr(ingestCtx)
                 SourceType.HDHOMERUN -> playlistIngest.syncHdHomeRun(ingestCtx)
+                SourceType.JELLYFIN_LIVE -> playlistIngest.syncJellyfinLive(ingestCtx, fetchJellyfinChannels())
             }
             // Preferences and alarm services are external to Room. Never publish an uncommitted remap.
             val effects = ingestCtx.remapped
@@ -1440,7 +1448,9 @@ class SyncRepository(
         maxCatchupDays: Int,
         futureHours: Int,
         preferredXtreamDnsIndex: Int = 0,
-    ): EpgSyncOutcome = EpgSyncCoordinator.syncEpgForSourceLocked(
+    ): EpgSyncOutcome = if (source.sourceType == SourceType.JELLYFIN_LIVE.name && epgUrls.isEmpty()) {
+        syncJellyfinGuideLocked(source, futureHours)
+    } else EpgSyncCoordinator.syncEpgForSourceLocked(
         db = db,
         secretProvider = secretProvider,
         httpClient = httpClient,
@@ -1463,6 +1473,35 @@ class SyncRepository(
         readFeedValidators = { readExtraEpgScope(source.id) },
         saveFeedValidators = { saveExtraEpgScope(source.id, it) },
     )
+
+    private fun requireJellyfinConfig(): JellyfinConfig =
+        secretProvider.getJellyfinConfig()?.takeIf { it.isConfigured } ?: throw IOException(jellyfinSignInMessage())
+
+    private fun jellyfinSignInMessage(): String =
+        msg(SyncStringKey.ERR_JELLYFIN_SIGN_IN, "Sign in to Jellyfin with a user who can watch live TV.")
+
+    private suspend fun fetchJellyfinChannels(): List<MappedChannelCandidate> =
+        jellyfinClient.fetchLiveChannelsAsync(requireJellyfinConfig())
+
+    private suspend fun syncJellyfinGuideLocked(source: PlaylistSourceEntity, futureHours: Int): EpgSyncOutcome {
+        val nowSec = Clock.System.now().epochSeconds
+        return EpgSyncCoordinator.syncInlineGuideLocked(
+            db = db,
+            source = source,
+            read = { stagingId, onBatch ->
+                jellyfinClient.fetchLiveProgramsAsync(
+                    config = requireJellyfinConfig(),
+                    channelIds = db.channelDao().getBySource(source.id)
+                        .map { it.streamRef.removePrefix(StreamUrlResolver.JELLYFIN_LIVE_SCHEME) },
+                    fromEpochSec = nowSec,
+                    untilEpochSec = nowSec + futureHours * 3_600L,
+                    sourceId = stagingId,
+                    onBatch = onBatch,
+                )
+            },
+            unavailableMessage = { msg(SyncStringKey.ERR_JELLYFIN_GUIDE_UNAVAILABLE, "Could not read the guide from Jellyfin.") },
+        )
+    }
 
     suspend fun syncExtraEpgSources(
         sources: List<ExtraEpgInput>,
@@ -1711,6 +1750,10 @@ class SyncRepository(
             error.code == 404 && secrets.dispatcharrUrl.isNotBlank() ->
                 msg(SyncStringKey.ERR_NOT_DISPATCHARR, "This address does not look like a Dispatcharr server.")
             else -> StreamUrlResolver.redactSecretsForLog(error.message ?: "HTTP ${error.code}", secrets).take(180)
+        }
+        is JellyfinClient.Companion.JellyfinHttpException -> when (error.statusCode) {
+            401, 403 -> jellyfinSignInMessage()
+            else -> error.message ?: "HTTP ${error.statusCode}"
         }
         else -> when (platformClassifySyncNetworkError(error)) {
             SyncStringKey.ERR_PROVIDER_TIMEOUT ->

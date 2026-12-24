@@ -132590,6 +132590,571 @@
         }
       }
     },
+    "settings_jellyfin_live_tv_title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live TV from Jellyfin"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TV en directo de Jellyfin"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来自 Jellyfin 的电视直播"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin से लाइव टीवी"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "البث التلفزيوني المباشر من Jellyfin"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TV ao vivo do Jellyfin"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TV en direct de Jellyfin"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live-TV von Jellyfin"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TV in diretta da Jellyfin"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live-tv van Jellyfin"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Telewizja na żywo z Jellyfin"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin'den canlı TV"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin のライブテレビ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin 실시간 TV"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пряме ТБ з Jellyfin"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Direktsänd tv från Jellyfin"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ζωντανή τηλεόραση από το Jellyfin"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Прямой эфир из Jellyfin"
+          }
+        }
+      }
+    },
+    "settings_jellyfin_live_tv_sub": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adds the TV channels of your server. Each channel you watch uses one of its tuners."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Añade los canales de TV de tu servidor. Cada canal que ves usa uno de sus sintonizadores."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加您服务器上的电视频道。每观看一个频道会占用服务器的一个调谐器。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "आपके सर्वर के टीवी चैनल जोड़ता है। आप जो भी चैनल देखते हैं, वह सर्वर का एक ट्यूनर इस्तेमाल करता है।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "يضيف قنوات التلفزيون الموجودة على خادمك. كل قناة تشاهدها تستخدم أحد موالفات الخادم."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adiciona os canais de TV do seu servidor. Cada canal que você assiste usa um dos sintonizadores dele."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ajoute les chaînes TV de votre serveur. Chaque chaîne regardée utilise l'un de ses tuners."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fügt die TV-Sender deines Servers hinzu. Jeder Sender, den du ansiehst, belegt einen seiner Tuner."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aggiunge i canali TV del tuo server. Ogni canale che guardi usa uno dei suoi sintonizzatori."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voegt de tv-zenders van je server toe. Elke zender die je bekijkt, gebruikt een van de tuners."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dodaje kanały telewizyjne z Twojego serwera. Każdy oglądany kanał zajmuje jeden z jego tunerów."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sunucunuzdaki TV kanallarını ekler. İzlediğiniz her kanal sunucunun bir alıcısını kullanır."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サーバーのテレビチャンネルを追加します。視聴するチャンネルごとにサーバーのチューナーを 1 つ使います。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "서버의 TV 채널을 추가합니다. 시청하는 채널마다 서버의 튜너를 하나씩 사용합니다."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Додає телеканали вашого сервера. Кожен канал, який ви дивитеся, займає один із його тюнерів."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lägger till tv-kanalerna från din server. Varje kanal du tittar på använder en av dess mottagare."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Προσθέτει τα τηλεοπτικά κανάλια του διακομιστή σας. Κάθε κανάλι που παρακολουθείτε χρησιμοποιεί έναν από τους δέκτες του."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Добавляет телеканалы вашего сервера. Каждый просматриваемый канал занимает один из его тюнеров."
+          }
+        }
+      }
+    },
+    "err_sync_jellyfin_sign_in": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in to Jellyfin with a user who can watch live TV."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inicia sesión en Jellyfin con un usuario que pueda ver la TV en directo."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请使用有权观看电视直播的用户登录 Jellyfin。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin में ऐसे उपयोगकर्ता से साइन इन करें जिसे लाइव टीवी देखने की अनुमति हो।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "سجّل الدخول إلى Jellyfin بمستخدم يمكنه مشاهدة البث التلفزيوني المباشر."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Entre no Jellyfin com um usuário que possa assistir à TV ao vivo."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connectez-vous à Jellyfin avec un utilisateur autorisé à regarder la TV en direct."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Melde dich bei Jellyfin mit einem Benutzer an, der Live-TV ansehen darf."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accedi a Jellyfin con un utente che può guardare la TV in diretta."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Log bij Jellyfin in met een gebruiker die live-tv mag kijken."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zaloguj się do Jellyfin jako użytkownik, który może oglądać telewizję na żywo."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin'de canlı TV izleyebilen bir kullanıcıyla oturum açın."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ライブテレビを視聴できるユーザーで Jellyfin にサインインしてください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "실시간 TV를 볼 수 있는 사용자로 Jellyfin에 로그인하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Увійдіть у Jellyfin як користувач, якому дозволено дивитися пряме ТБ."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Logga in på Jellyfin med en användare som får titta på direktsänd tv."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Συνδεθείτε στο Jellyfin με χρήστη που μπορεί να βλέπει ζωντανή τηλεόραση."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Войдите в Jellyfin как пользователь, которому разрешён просмотр прямого эфира."
+          }
+        }
+      }
+    },
+    "err_sync_jellyfin_guide_unavailable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not read the guide from Jellyfin."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se pudo leer la guía de Jellyfin."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法从 Jellyfin 读取节目单。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin से गाइड नहीं पढ़ी जा सकी।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تعذرت قراءة الدليل من Jellyfin."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não foi possível ler o guia do Jellyfin."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible de lire le guide de Jellyfin."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Programmführer konnte nicht von Jellyfin gelesen werden."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossibile leggere la guida da Jellyfin."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De gids van Jellyfin kon niet worden gelezen."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nie udało się odczytać przewodnika z Jellyfin."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin'deki rehber okunamadı."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin から番組表を読み込めませんでした。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jellyfin에서 편성표를 읽을 수 없습니다."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не вдалося прочитати програму передач із Jellyfin."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Det gick inte att läsa guiden från Jellyfin."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Δεν ήταν δυνατή η ανάγνωση του οδηγού από το Jellyfin."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Не удалось прочитать программу передач из Jellyfin."
+          }
+        }
+      }
+    },
+    "err_recording_jellyfin_live": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird cannot record channels from Jellyfin. Record them on your Jellyfin server."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird no puede grabar canales de Jellyfin. Grábalos en tu servidor Jellyfin."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird 无法录制来自 Jellyfin 的频道。请在您的 Jellyfin 服务器上录制。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird, Jellyfin के चैनल रिकॉर्ड नहीं कर सकता। उन्हें अपने Jellyfin सर्वर पर रिकॉर्ड करें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "لا يمكن لـ Dialbird تسجيل قنوات Jellyfin. سجّلها على خادم Jellyfin الخاص بك."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O Dialbird não pode gravar canais do Jellyfin. Grave-os no seu servidor Jellyfin."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird ne peut pas enregistrer les chaînes de Jellyfin. Enregistrez-les sur votre serveur Jellyfin."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird kann Sender von Jellyfin nicht aufnehmen. Nimm sie auf deinem Jellyfin-Server auf."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird non può registrare i canali di Jellyfin. Registrali sul tuo server Jellyfin."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird kan geen zenders van Jellyfin opnemen. Neem ze op je Jellyfin-server op."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird nie może nagrywać kanałów z Jellyfin. Nagraj je na swoim serwerze Jellyfin."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird, Jellyfin kanallarını kaydedemez. Bunları Jellyfin sunucunuzda kaydedin."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird では Jellyfin のチャンネルを録画できません。Jellyfin サーバーで録画してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird는 Jellyfin 채널을 녹화할 수 없습니다. Jellyfin 서버에서 녹화하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird не може записувати канали з Jellyfin. Записуйте їх на своєму сервері Jellyfin."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird kan inte spela in kanaler från Jellyfin. Spela in dem på din Jellyfin-server."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Το Dialbird δεν μπορεί να εγγράψει κανάλια από το Jellyfin. Εγγράψτε τα στον διακομιστή Jellyfin σας."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dialbird не может записывать каналы из Jellyfin. Записывайте их на своём сервере Jellyfin."
+          }
+        }
+      }
+    },
     "source_field_portal_serial": {
       "extractionState": "manual",
       "localizations": {

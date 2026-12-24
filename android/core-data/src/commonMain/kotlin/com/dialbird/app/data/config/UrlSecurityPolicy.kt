@@ -394,6 +394,7 @@ object UrlSecurityPolicy {
                 val parsed = secrets.dispatcharrUrl.trim().toParsedHttpUrlOrNull()
                 parsed != null && isSafeHostString(parsed.host) && isPrivateLanHostString(parsed.host)
             }
+            SourceType.JELLYFIN_LIVE -> false
         }
 
     fun hasPrivateHeaders(headers: Map<String, String>): Boolean =

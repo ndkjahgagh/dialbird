@@ -97,6 +97,7 @@ import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
+import com.dialbird.app.vm.SourceSyncController
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -473,7 +474,8 @@ fun SourceEditorDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    SOURCE_EDITOR_TYPES.forEach { st ->
+                    val types = if (sourceType == SourceType.JELLYFIN_LIVE) listOf(sourceType) else SOURCE_EDITOR_TYPES
+                    types.forEach { st ->
                         val lbl = stringResource(DialbirdStringMappers.sourceTypeLabelRes(st))
                         DialbirdActionPill(
                             lbl,
@@ -1036,6 +1038,12 @@ fun SourceEditorDialog(
                         }
                     }
 
+                    SourceType.JELLYFIN_LIVE -> Text(
+                        text = stringResource(Res.string.settings_jellyfin_live_tv_sub),
+                        color = DialbirdTextMuted,
+                        fontSize = 12.sp,
+                    )
+
                     SourceType.HDHOMERUN -> {
                         Text(
                             text = stringResource(Res.string.source_hdhr_description),
@@ -1337,7 +1345,12 @@ fun SourceEditorDialog(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                SOURCE_PRIORITY_OPTIONS.forEach { p ->
+                                val options = if (sourceType == SourceType.JELLYFIN_LIVE) {
+                                    SOURCE_PRIORITY_OPTIONS + SourceSyncController.LOWEST_SOURCE_PRIORITY
+                                } else {
+                                    SOURCE_PRIORITY_OPTIONS
+                                }
+                                options.forEach { p ->
                                     DialbirdActionPill(
                                         "$p",
                                         selected = priority == p,
@@ -1514,6 +1527,7 @@ fun SourceEditorDialog(
                         xmltvUrl.trim().startsWith("http://", ignoreCase = true)
                     SourceType.STALKER, SourceType.HDHOMERUN -> xmltvUrl.trim().startsWith("http://", ignoreCase = true)
                     SourceType.DISPATCHARR -> DispatcharrEditorValidation.shouldWarnCleartext(dispatcharrUrl, dispatcharrUser, dispatcharrPass)
+                    SourceType.JELLYFIN_LIVE -> false
                 }
                 if (hasCleartextHttp || validationError != null) {
                     Column(
@@ -1612,7 +1626,7 @@ fun SourceEditorDialog(
                             validationError = getString(dspError)
                             return
                         }
-                    } else {
+                    } else if (sourceType != SourceType.JELLYFIN_LIVE) {
                         val playlistRef = playlistUrl.trim()
                         val localDocument = selectedDocument == playlistRef ||
                             withContext(Dispatchers.IO) { platformUi.hasPersistedReadPermission(playlistRef) }

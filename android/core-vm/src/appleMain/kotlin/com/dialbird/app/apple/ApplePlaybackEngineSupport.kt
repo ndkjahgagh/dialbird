@@ -91,6 +91,8 @@ object AppleStringsBridgeFactory {
         SyncStringKey.ERR_EPG_URL_SAFE -> "err_sync_epg_url_safe"
         SyncStringKey.ERR_DISPATCHARR_AUTH -> "err_sync_dispatcharr_auth"
         SyncStringKey.ERR_DISPATCHARR_PROFILE -> "err_sync_dispatcharr_profile"
+        SyncStringKey.ERR_JELLYFIN_SIGN_IN -> "err_sync_jellyfin_sign_in"
+        SyncStringKey.ERR_JELLYFIN_GUIDE_UNAVAILABLE -> "err_sync_jellyfin_guide_unavailable"
         SyncStringKey.ERR_NOT_DISPATCHARR -> "source_dispatcharr_err_not_dispatcharr"
         SyncStringKey.ERR_PROVIDER_TIMEOUT -> "err_sync_provider_timeout"
         SyncStringKey.ERR_PROVIDER_CONNECT -> "err_sync_provider_connect"

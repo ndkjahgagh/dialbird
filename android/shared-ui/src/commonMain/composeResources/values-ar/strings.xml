@@ -1230,6 +1230,7 @@
     <string name="err_recording_scheduled">تمت جدولة التسجيل</string>
     <string name="err_recording_started">بدأ التسجيل</string>
     <string name="err_recording_schedule_failed">تعذرت جدولة هذا التسجيل.</string>
+    <string name="err_recording_jellyfin_live">لا يمكن لـ Dialbird تسجيل قنوات Jellyfin. سجّلها على خادم Jellyfin الخاص بك.</string>
     <string name="err_dvr_storage_reset">تمت إعادة تخزين DVR إلى الداخلي</string>
     <string name="err_dvr_folder_invalid">مجلد تخزين DVR غير صالح</string>
     <string name="err_dvr_folder_not_writable">المجلد المحدد غير قابل للكتابة</string>
@@ -1847,6 +1848,7 @@
     <string name="settings_smb_saved_toast">تم حفظ إعدادات SMB NAS</string>
     <!-- Dispatcharr -->
     <string name="source_type_dispatcharr">Dispatcharr</string>
+    <string name="source_type_jellyfin_live">تلفزيون Jellyfin المباشر</string>
     <string name="source_default_name_dispatcharr">Dispatcharr</string>
     <string name="onboarding_add_dispatcharr">إضافة Dispatcharr</string>
     <string name="source_dispatcharr_description">اتصل بخادم Dispatcharr الخاص بك. تتم إدارة القنوات والأرقام والأسماء والمجموعات والشعارات والدليل والتبديل الاحتياطي للبث في Dispatcharr، ويتبعه Dialbird تلقائيًا.</string>
@@ -1883,6 +1885,8 @@
     <string name="err_sync_dispatcharr_url_invalid">عنوان خادم Dispatcharr مفقود أو غير صالح. عدّل المصدر.</string>
     <string name="err_sync_dispatcharr_auth">رفض Dispatcharr الوصول. تحقّق من اسم مستخدم وكلمة مرور XC أو من إعدادات الوصول إلى الشبكة فيه.</string>
     <string name="err_sync_dispatcharr_profile">لم يتم العثور على ملف قنوات Dispatcharr. تحقّق من اسمه.</string>
+    <string name="err_sync_jellyfin_sign_in">سجّل الدخول إلى Jellyfin بمستخدم يمكنه مشاهدة البث التلفزيوني المباشر.</string>
+    <string name="err_sync_jellyfin_guide_unavailable">تعذرت قراءة الدليل من Jellyfin.</string>
     <string name="err_backup_unsafe_dispatcharr_url">تحتوي النسخة الاحتياطية على عنوان خادم Dispatcharr غير صالح.</string>
     <!-- v3.2.0 Community & Pro Player Features -->
     <string name="player_loudness_off">إيقاف</string>
@@ -2312,6 +2316,8 @@
     <string name="settings_introdb_title">علامات تخطي IntroDB (اختياري)</string>
     <string name="settings_introdb_subtitle">فعّل هذا الخيار لجلب توقيتات تخطي المقدمة المجتمعية من api.introdb.app لمسلسلات VOD.</string>
     <string name="settings_jellyfin_skip_mode_title">تخطي المقدمة والمقاطع</string>
+    <string name="settings_jellyfin_live_tv_title">البث التلفزيوني المباشر من Jellyfin</string>
+    <string name="settings_jellyfin_live_tv_sub">يضيف قنوات التلفزيون الموجودة على خادمك. كل قناة تشاهدها تستخدم أحد موالفات الخادم.</string>
     <string name="settings_jellyfin_skip_off">إيقاف</string>
     <string name="settings_jellyfin_skip_prompt">تنبيه</string>
     <string name="settings_jellyfin_skip_auto">تخطي تلقائي</string>

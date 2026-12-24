@@ -171,6 +171,37 @@ class SourceGroupFilterDialogTest {
         assertEquals(values.map { "new-$it" }, saved.single().portalIdentity().values.toList())
     }
 
+    @Test
+    fun theJellyfinTunerSourceIsEditedWithoutAnAddressOrAnotherType() = runComposeUiTest {
+        val source = PlaylistSourceEntity(
+            id = SourceType.JELLYFIN_LIVE_SOURCE_ID, name = "Home TV", sourceType = SourceType.JELLYFIN_LIVE.name,
+            classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name, priority = 100,
+        )
+        val saved = mutableListOf<PlaylistSourceEntity>()
+        setContent {
+            CompositionLocalProvider(LocalIsTvDevice provides false, LocalDialbirdPlatformUi provides object : PlatformUiBridge {}) {
+                DialbirdAppTheme(palette = CinemaGlassDarkPalette, locale = Locale.getDefault()) {
+                    ProvidePlatformBackHost {
+                        SourceEditorDialog(
+                            target = SourceEditorTarget(source, SourceType.JELLYFIN_LIVE),
+                            secretStore = InMemorySecretStore(),
+                            onDismiss = {},
+                            onSave = { edited, _, _, done -> saved.add(edited); done(true) },
+                            onCatchupOffsetSaved = { _, _ -> },
+                            onLoadDraftGroups = { _, _ -> emptyList() },
+                        )
+                    }
+                }
+            }
+        }
+        onNodeWithText(label(Res.string.source_type_jellyfin_live)).assertExists()
+        onNodeWithText(label(Res.string.source_type_m3u)).assertDoesNotExist()
+        onNode(hasSetTextAction() and hasText("Home TV")).performTextReplacement("Attic")
+        onNodeWithText(label(Res.string.source_save_and_sync)).performClick()
+        waitUntil(timeoutMillis = 5_000) { saved.isNotEmpty() }
+        assertEquals(source.copy(name = "Attic"), saved.single())
+    }
+
     private fun ComposeUiTest.showSavedFilter(
         load: suspend () -> List<SourceGroupSummary>,
         dismiss: () -> Unit = {},

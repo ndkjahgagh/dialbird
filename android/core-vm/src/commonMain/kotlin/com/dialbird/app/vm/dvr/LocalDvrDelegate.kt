@@ -10,6 +10,7 @@ import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.recording.Recording
@@ -67,6 +68,9 @@ internal class LocalDvrDelegate(
             (effRules.restricted && !ParentalGate.allowsVodCategory(title, effRules))
         ) {
             return ctx.str(VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL)
+        }
+        if (rawChannel.sourceId == SourceType.JELLYFIN_LIVE_SOURCE_ID) {
+            return ctx.str(VmStringKey.ERR_RECORDING_JELLYFIN_LIVE)
         }
         val startSec = startMs / 1000L
         // An unreadable guide must not leave the recording open to restricted profiles.

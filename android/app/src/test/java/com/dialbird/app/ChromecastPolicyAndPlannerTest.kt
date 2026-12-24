@@ -191,6 +191,15 @@ class ChromecastPolicyAndPlannerTest {
             )
             assertEquals(CastPlanResult.Rejected(CastRejectReason.HDHOMERUN_OTA), hdhr)
 
+            val jellyfinTuner = CastStreamPlanner.plan(
+                rawUrl = "jellyfin:a1",
+                sourceType = SourceType.JELLYFIN_LIVE,
+                isLive = true,
+                title = "Tuner channel",
+                allowPrivateLan = true,
+            )
+            assertEquals(CastPlanResult.Rejected(CastRejectReason.UNSUPPORTED_PROTOCOL), jellyfinTuner)
+
             val smb = CastStreamPlanner.plan(
                 rawUrl = "smb://192.168.1.20/dvr/game.ts",
                 sourceType = null,
