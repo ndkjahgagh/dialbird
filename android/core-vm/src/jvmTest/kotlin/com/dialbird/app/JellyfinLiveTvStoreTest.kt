@@ -113,6 +113,32 @@ class JellyfinLiveTvStoreTest {
     }
 
     @Test
+    fun theSwitchRepairsARowThatAnOlderVersionTookForAPlaylist() = test { store, _, _, _ ->
+        val right = store.uiState.value.sources.single()
+        store.db.playlistSourceDao().upsert(
+            right.copy(
+                name = "Attic", sourceType = SourceType.M3U_PLAYLIST.name, classificationMode = "RAW_PROVIDER_SMART_FILTER",
+                priority = 10, includeUnmatchedGroups = true, includeSportsReplayVod = true, userAgent = "agent", epgOffsetMinutes = 60,
+            ),
+        )
+        store.catalogProjection.reloadCatalogFromDb()
+        assertTrue(awaitCondition { store.uiState.value.sources.single().name == "Attic" }, "old row")
+        assertFalse(store.uiState.value.jellyfinLiveTvEnabled)
+        calls.clear()
+
+        store.setJellyfinLiveTvEnabled(true)
+        assertTrue(awaitCondition(10_000L) { store.uiState.value.jellyfinLiveTvEnabled && !store.uiState.value.isSyncing }, "on")
+        assertTrue(awaitCondition { "/LiveTv/Channels token-a" in calls && store.uiState.value.visibleChannels.size == 2 }, "channels")
+        val repaired = store.uiState.value.sources.single()
+        assertEquals("", repaired.lastSyncError)
+        val synced = repaired.copy(
+            lastSyncEpochSec = right.lastSyncEpochSec, lastSyncReadCount = right.lastSyncReadCount, lineupDigest = right.lineupDigest,
+            lastSyncChannelCount = right.lastSyncChannelCount, lastSyncEpgCount = right.lastSyncEpgCount,
+        )
+        assertEquals(right.copy(name = "Attic"), synced)
+    }
+
+    @Test
     fun aRestrictedProfileCannotUseTheSwitch() = test { store, _, _, _ ->
         store.mutableUiState.update { it.copy(parent = ParentRules(enabled = true, unlocked = false, blockAdult = true)) }
         store.setJellyfinLiveTvEnabled(false)

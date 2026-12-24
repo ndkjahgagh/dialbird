@@ -1650,7 +1650,7 @@ class SourceSyncController(
             return
         }
         // Tuners are few and shared with others in the home, so any other source of a channel comes first.
-        val source = existing?.copy(enabled = true) ?: PlaylistSourceEntity(
+        val fresh = PlaylistSourceEntity(
             id = SourceType.JELLYFIN_LIVE_SOURCE_ID,
             name = "${serverName.ifBlank { "Jellyfin" }} TV",
             sourceType = SourceType.JELLYFIN_LIVE.name,
@@ -1659,6 +1659,11 @@ class SourceSyncController(
             maxConnections = 1,
             includeSportsReplayVod = false,
         )
+        val source = when (existing?.sourceType) {
+            null -> fresh
+            fresh.sourceType -> existing.copy(enabled = true)
+            else -> fresh.copy(name = existing.name)
+        }
         scope.launch {
             val secrets = withContext(ioDispatcher) {
                 runCatching { secretStore.getSecrets(source.id) }.getOrDefault(SourceSecrets())
