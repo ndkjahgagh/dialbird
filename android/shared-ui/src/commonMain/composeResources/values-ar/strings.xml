@@ -2340,6 +2340,7 @@
     <string name="vod_download_completed">تم تنزيل %1$s</string>
     <string name="vod_download_failed">فشل التنزيل</string>
     <string name="plex_download_unlock">افتح قفل Plex Home للتنزيل</string>
+    <string name="plex_download_relay">لا يمكن التنزيل عبر Plex Relay. أعد المحاولة عندما يتمكن Dialbird من الاتصال بخادم Plex مباشرة.</string>
     <string name="plex_download_token_missing">رمز مستخدم Plex Home غير متاح</string>
     <string name="plex_download_version_missing">لم يعد هذا الإصدار موجودًا على خادم Plex.</string>
     <string name="user_sync_passphrase_short">استخدم 8 أحرف على الأقل لعبارة مرور المزامنة</string>

@@ -72744,6 +72744,119 @@
         }
       }
     },
+    "plex_download_relay": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Downloads are not possible over Plex Relay. Try again when Dialbird can reach your Plex server directly."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se puede descargar a través de Plex Relay. Inténtalo de nuevo cuando Dialbird pueda conectarse directamente a tu servidor Plex."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法通过 Plex Relay 下载。请在 Dialbird 能直接连接到您的 Plex 服务器时重试。"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plex Relay से डाउनलोड नहीं किया जा सकता। जब Dialbird आपके Plex सर्वर से सीधे जुड़ सके, तब फिर कोशिश करें।"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "لا يمكن التنزيل عبر Plex Relay. أعد المحاولة عندما يتمكن Dialbird من الاتصال بخادم Plex مباشرة."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não é possível baixar pelo Plex Relay. Tente novamente quando o Dialbird conseguir se conectar diretamente ao seu servidor Plex."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible de télécharger via Plex Relay. Réessayez lorsque Dialbird pourra joindre directement votre serveur Plex."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Über Plex Relay sind keine Downloads möglich. Versuche es erneut, wenn Dialbird deinen Plex-Server direkt erreicht."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Non è possibile scaricare tramite Plex Relay. Riprova quando Dialbird potrà raggiungere direttamente il tuo server Plex."
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Downloaden via Plex Relay is niet mogelijk. Probeer het opnieuw wanneer Dialbird je Plex-server rechtstreeks kan bereiken."
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pobieranie przez Plex Relay nie jest możliwe. Spróbuj ponownie, gdy Dialbird będzie mógł połączyć się bezpośrednio z Twoim serwerem Plex."
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plex Relay üzerinden indirme yapılamaz. Dialbird, Plex sunucunuza doğrudan bağlanabildiğinde tekrar deneyin."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plex Relay 経由ではダウンロードできません。Dialbird が Plex サーバーに直接接続できるときに、もう一度お試しください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plex Relay를 통해서는 다운로드할 수 없습니다. Dialbird가 Plex 서버에 직접 연결할 수 있을 때 다시 시도하세요."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Завантаження через Plex Relay неможливе. Спробуйте ще раз, коли Dialbird зможе підключитися до вашого сервера Plex напряму."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Det går inte att ladda ned via Plex Relay. Försök igen när Dialbird kan nå din Plex-server direkt."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Δεν είναι δυνατή η λήψη μέσω Plex Relay. Δοκιμάστε ξανά όταν το Dialbird μπορεί να συνδεθεί απευθείας στον διακομιστή Plex σας."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Загрузка через Plex Relay невозможна. Повторите попытку, когда Dialbird сможет подключиться к вашему серверу Plex напрямую."
+          }
+        }
+      }
+    },
     "plex_download_unlock": {
       "extractionState": "manual",
       "localizations": {

@@ -2200,6 +2200,7 @@
     <string name="vod_download_completed">已下载 %1$s</string>
     <string name="vod_download_failed">下载失败</string>
     <string name="plex_download_unlock">请解锁 Plex Home 后再下载</string>
+    <string name="plex_download_relay">无法通过 Plex Relay 下载。请在 Dialbird 能直接连接到您的 Plex 服务器时重试。</string>
     <string name="plex_download_token_missing">Plex Home 用户令牌不可用</string>
     <string name="plex_download_version_missing">此版本已不在 Plex 服务器上。</string>
     <string name="user_sync_passphrase_short">同步口令至少需要 8 个字符</string>

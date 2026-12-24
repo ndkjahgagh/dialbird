@@ -454,6 +454,7 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.TV_CLONE_ERR_TOO_LARGE -> R.string.tv_clone_err_too_large
     VmStringKey.VOD_DOWNLOAD_COMPLETED -> R.string.vod_download_completed
     VmStringKey.PLEX_DOWNLOAD_UNLOCK -> R.string.plex_download_unlock
+    VmStringKey.PLEX_DOWNLOAD_RELAY -> R.string.plex_download_relay
     VmStringKey.PLEX_DOWNLOAD_TOKEN_MISSING -> R.string.plex_download_token_missing
     VmStringKey.PLEX_DOWNLOAD_VERSION_MISSING -> R.string.plex_download_version_missing
     VmStringKey.USER_SYNC_PASSPHRASE_SHORT -> R.string.user_sync_passphrase_short

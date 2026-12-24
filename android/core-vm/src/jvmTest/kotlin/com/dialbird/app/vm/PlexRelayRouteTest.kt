@@ -5,6 +5,7 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.awaitCondition
 import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.data.config.PlexDownloadMode
 import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.config.PlexSmbPathMapping
@@ -307,7 +308,7 @@ class PlexRelayRouteTest {
     fun relayRefusesNewResumedAndAutomaticDownloads() = withServer { store, db, _ ->
         servers = mapOf(host(RELAY) to "srv-1")
         assertEquals(PlexRouteTier.RELAY, store.race()?.tier)
-        val refused = store.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE)
+        val refused = store.str(VmStringKey.PLEX_DOWNLOAD_RELAY)
         suspend fun assertRefused(what: String) {
             assertTrue(what, awaitCondition { store.toastState.value?.message == refused })
             store.toasts.dismissToast()
@@ -315,6 +316,8 @@ class PlexRelayRouteTest {
 
         store.enqueuePlexDownload(movie)
         assertRefused("new download")
+        store.enqueuePlexDownload(movie, PlexDownloadMode.TRANSCODED_1080P_8M)
+        assertRefused("new converted download")
         assertTrue(db.vodDownloadDao().findAllByItem("plex_movie", "42", store.uiState.value.activeProfile.id).isEmpty())
 
         val paused = VodDownloadEntity(
@@ -326,6 +329,10 @@ class PlexRelayRouteTest {
         store.vodDownloadController.resumeVodDownload(paused.downloadId)
         assertRefused("resumed download")
         assertEquals(VodDownloadEntity.STATUS_PAUSED, db.vodDownloadDao().getById(paused.downloadId)?.status)
+
+        // An address that is neither stored nor in use is still no reachable server.
+        store.vodDownloadController.enqueuePlexDownload(movie, PlexDownloadMode.ORIGINAL, plexConfig = config, plexBaseUrl = FRESH_WAN)
+        assertTrue("other address", awaitCondition { store.toastState.value?.message == store.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE) })
 
         calls.clear()
         store.vodDownloadController.evaluatePlexSmartRules(config, RELAY, PlexRouteTier.RELAY)

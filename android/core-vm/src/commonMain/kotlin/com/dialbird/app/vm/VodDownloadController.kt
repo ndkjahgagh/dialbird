@@ -667,6 +667,9 @@ class VodDownloadController(
         )
     }
 
+    private fun refusedRouteMessage(tier: PlexRouteTier): VmStringKey =
+        if (tier == PlexRouteTier.RELAY) VmStringKey.PLEX_DOWNLOAD_RELAY else VmStringKey.PLEX_ENDPOINT_UNREACHABLE
+
     fun enqueuePlexDownload(
         item: PlexMediaItem,
         mode: PlexDownloadMode,
@@ -737,11 +740,11 @@ class VodDownloadController(
         val effectiveConfig = plexConfig ?: plexConfigProvider?.invoke()
         val fallbackRoute = plexRouteProvider?.invoke()
         val effectiveBaseUrl = plexBaseUrl.ifBlank { fallbackRoute?.first.orEmpty() }
+        val effectiveTier = if (plexBaseUrl.isNotBlank()) routeTier else (fallbackRoute?.second ?: routeTier)
         if (effectiveConfig != null && effectiveBaseUrl.isNotBlank() && !isPlexDownloadRoute(effectiveConfig, effectiveBaseUrl)) {
-            toasts.showToast(strings.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE))
+            toasts.showToast(strings.str(refusedRouteMessage(effectiveTier)))
             return ""
         }
-        val effectiveTier = if (plexBaseUrl.isNotBlank()) routeTier else (fallbackRoute?.second ?: routeTier)
         val useHlsTranscoder = mode != PlexDownloadMode.ORIGINAL &&
             effectiveConfig != null &&
             effectiveBaseUrl.isNotBlank() &&
@@ -1162,7 +1165,7 @@ class VodDownloadController(
                     plexConfigProvider?.invoke() to plexRouteProvider?.invoke()
                 }
                 if (existing.sourceId == "plex" && cfg != null && route != null && !isPlexDownloadRoute(cfg, route.first)) {
-                    toasts.showToast(strings.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE))
+                    toasts.showToast(strings.str(refusedRouteMessage(route.second)))
                     return@startDownloadJob
                 }
                 val isPlexTranscode = existing.sourceId == "plex" &&

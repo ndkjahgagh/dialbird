@@ -2256,6 +2256,7 @@
     <string name="vod_download_completed">Baixado: %1$s</string>
     <string name="vod_download_failed">Falha no download</string>
     <string name="plex_download_unlock">Desbloqueie o Plex Home para baixar</string>
+    <string name="plex_download_relay">Não é possível baixar pelo Plex Relay. Tente novamente quando o Dialbird conseguir se conectar diretamente ao seu servidor Plex.</string>
     <string name="plex_download_token_missing">O token do usuário do Plex Home está indisponível</string>
     <string name="plex_download_version_missing">Esta versão não está mais no servidor Plex.</string>
     <string name="user_sync_passphrase_short">Use pelo menos 8 caracteres na senha de sincronização</string>

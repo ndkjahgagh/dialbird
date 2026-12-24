@@ -2256,6 +2256,7 @@
     <string name="vod_download_completed">Téléchargé : %1$s</string>
     <string name="vod_download_failed">Échec du téléchargement</string>
     <string name="plex_download_unlock">Déverrouillez Plex Home pour télécharger</string>
+    <string name="plex_download_relay">Impossible de télécharger via Plex Relay. Réessayez lorsque Dialbird pourra joindre directement votre serveur Plex.</string>
     <string name="plex_download_token_missing">Le jeton utilisateur Plex Home est indisponible</string>
     <string name="plex_download_version_missing">Cette version n’est plus sur le serveur Plex.</string>
     <string name="user_sync_passphrase_short">La phrase secrète de synchronisation doit comporter au moins 8 caractères</string>
