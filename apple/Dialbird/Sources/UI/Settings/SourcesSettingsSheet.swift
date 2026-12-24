@@ -45,6 +45,32 @@ struct DispatcharrLogin {
     }
 }
 
+/// The optional box identity of a Stalker source.
+struct PortalIdentity {
+    var serial = ""
+    var deviceId = ""
+    var deviceId2 = ""
+    var signature = ""
+
+    init(_ secrets: SourceSecrets? = nil) {
+        guard let secrets else { return }
+        serial = secrets.portalSerial
+        deviceId = secrets.portalDeviceId
+        deviceId2 = secrets.portalDeviceId2
+        signature = secrets.portalSignature
+    }
+
+    func added(to secrets: SourceSecrets) -> SourceSecrets {
+        AppleModelBuilders.shared.withPortalIdentity(
+            secrets: secrets,
+            serial: serial.trimmingCharacters(in: .whitespacesAndNewlines),
+            deviceId: deviceId.trimmingCharacters(in: .whitespacesAndNewlines),
+            deviceId2: deviceId2.trimmingCharacters(in: .whitespacesAndNewlines),
+            signature: signature.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+}
+
 struct SourcesManagerSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -61,6 +87,7 @@ struct SourcesManagerSheet: View {
     @State private var userField = ""
     @State private var passField = ""
     @State private var macField = ""
+    @State private var portalIdentity = PortalIdentity()
     @State private var userAgentField = ""
     @State private var dispatcharrProfileField = ""
     @State private var dispatcharrLogin = DispatcharrLogin()
@@ -185,6 +212,14 @@ struct SourcesManagerSheet: View {
                     }
                     if type == .stalker {
                         TextField(model.loc("source_mac_placeholder"), text: $macField).autocorrectionDisabled()
+                        TextField(model.loc("source_field_portal_serial"), text: $portalIdentity.serial)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField(model.loc("source_field_portal_device_id"), text: $portalIdentity.deviceId)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField(model.loc("source_field_portal_device_id2"), text: $portalIdentity.deviceId2)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField(model.loc("source_field_portal_signature"), text: $portalIdentity.signature)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
                     if type == .dispatcharr {
                         TextField(model.loc("source_dispatcharr_profile_label"), text: $dispatcharrProfileField).autocorrectionDisabled()
@@ -485,6 +520,7 @@ struct SourcesManagerSheet: View {
         fallbackUrlsModified = false
         dispatcharrProfileField = sec.dispatcharrProfile
         dispatcharrLogin = DispatcharrLogin(type == .dispatcharr ? sec : nil)
+        portalIdentity = PortalIdentity(type == .stalker ? sec : nil)
         exportHeaderNameField = sec.exportHeaderName
         exportHeaderValueField = sec.exportHeaderValue
         sharedConnectionAccountField = sec.sharedConnectionAccount
@@ -540,6 +576,7 @@ struct SourcesManagerSheet: View {
         userField = ""
         passField = ""
         macField = ""
+        portalIdentity = PortalIdentity()
         userAgentField = ""
         dispatcharrProfileField = ""
         dispatcharrLogin = DispatcharrLogin()
@@ -712,7 +749,7 @@ struct SourcesManagerSheet: View {
                 : previousXtream?.xtreamFallbackBaseUrls ?? []
         ) : nil
         let allowExportHeaders = type == .m3uPlaylist
-        let secrets = AppleModelBuilders.shared.makeSourceSecrets(
+        let baseSecrets = AppleModelBuilders.shared.makeSourceSecrets(
             playlistUrl: type == .m3uPlaylist ? cleanUrl : "",
             epgUrl: cleanEpgUrl,
             xtreamBaseUrl: xtreamEndpoints?.primaryBaseUrl ?? "",
@@ -735,6 +772,7 @@ struct SourcesManagerSheet: View {
             sharedConnectionAccount: sharedConnectionAccountField.trimmingCharacters(in: .whitespacesAndNewlines),
             xtreamFallbackBaseUrls: xtreamEndpoints?.fallbackBaseUrls ?? []
         )
+        let secrets = type == .stalker ? portalIdentity.added(to: baseSecrets) : baseSecrets
         saveError = nil
         if chooseGroups && prev == nil && !isDispatcharr {
             groupRequest = SourceGroupRequest(source: src, draftSecrets: secrets, filterExpression: cleanFilter)

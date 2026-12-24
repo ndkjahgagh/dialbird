@@ -218,6 +218,10 @@ fun SourceEditorDialog(
     var portalMac by remember(existingId, presetType) { mutableStateOf(existingSecrets.portalMac) }
     var portalUser by remember(existingId, presetType) { mutableStateOf(existingSecrets.portalUser) }
     var portalPassword by remember(existingId, presetType) { mutableStateOf(existingSecrets.portalPassword) }
+    var portalSerial by remember(existingId, presetType) { mutableStateOf(existingSecrets.portalSerial) }
+    var portalDeviceId by remember(existingId, presetType) { mutableStateOf(existingSecrets.portalDeviceId) }
+    var portalDeviceId2 by remember(existingId, presetType) { mutableStateOf(existingSecrets.portalDeviceId2) }
+    var portalSignature by remember(existingId, presetType) { mutableStateOf(existingSecrets.portalSignature) }
     var xtreamBase by remember(existingId, presetType) { mutableStateOf(existingSecrets.xtreamBaseUrl) }
     var xtreamBackup by remember(existingId, presetType) { mutableStateOf(existingSecrets.xtreamBackupBaseUrl) }
 
@@ -326,6 +330,10 @@ fun SourceEditorDialog(
             portalMac.isNotBlank() ||
             portalUser.isNotBlank() ||
             portalPassword.isNotBlank() ||
+            portalSerial.isNotBlank() ||
+            portalDeviceId.isNotBlank() ||
+            portalDeviceId2.isNotBlank() ||
+            portalSignature.isNotBlank() ||
             xtreamBase.isNotBlank() ||
             xtreamBackup.isNotBlank() ||
             xtreamMirrors.isNotBlank() ||
@@ -365,6 +373,10 @@ fun SourceEditorDialog(
             portalMac != existingSecrets.portalMac ||
             portalUser != existingSecrets.portalUser ||
             portalPassword != existingSecrets.portalPassword ||
+            portalSerial != existingSecrets.portalSerial ||
+            portalDeviceId != existingSecrets.portalDeviceId ||
+            portalDeviceId2 != existingSecrets.portalDeviceId2 ||
+            portalSignature != existingSecrets.portalSignature ||
             xtreamBase != existingSecrets.xtreamBaseUrl ||
             parseXtreamMirrorInputs(xtreamMirrors) != initialMirrorsList ||
             xtreamUser != existingXtreamUser ||
@@ -677,6 +689,46 @@ fun SourceEditorDialog(
                             selected = showPortalPass,
                             enabled = fieldsEnabled,
                         ) { showPortalPass = !showPortalPass }
+                        SourceTextField(
+                            portalSerial,
+                            { portalSerial = it },
+                            enabled = fieldsEnabled,
+                            modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
+                            singleLine = true,
+                            forceLtr = true,
+                            label = { Text(stringResource(Res.string.source_field_portal_serial)) },
+                            colors = editorFieldColors(),
+                        )
+                        SourceTextField(
+                            portalDeviceId,
+                            { portalDeviceId = it },
+                            enabled = fieldsEnabled,
+                            modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
+                            singleLine = true,
+                            forceLtr = true,
+                            label = { Text(stringResource(Res.string.source_field_portal_device_id)) },
+                            colors = editorFieldColors(),
+                        )
+                        SourceTextField(
+                            portalDeviceId2,
+                            { portalDeviceId2 = it },
+                            enabled = fieldsEnabled,
+                            modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
+                            singleLine = true,
+                            forceLtr = true,
+                            label = { Text(stringResource(Res.string.source_field_portal_device_id2)) },
+                            colors = editorFieldColors(),
+                        )
+                        SourceTextField(
+                            portalSignature,
+                            { portalSignature = it },
+                            enabled = fieldsEnabled,
+                            modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
+                            singleLine = true,
+                            forceLtr = true,
+                            label = { Text(stringResource(Res.string.source_field_portal_signature)) },
+                            colors = editorFieldColors(),
+                        )
                         SourceTextField(
                             xmltvUrl,
                             { xmltvUrl = it },
@@ -1697,6 +1749,10 @@ fun SourceEditorDialog(
                         portalMac = portalMac.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
                         portalUser = portalUser.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
                         portalPassword = portalPassword.takeIf { sourceType == SourceType.STALKER }.orEmpty(),
+                        portalSerial = portalSerial.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
+                        portalDeviceId = portalDeviceId.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
+                        portalDeviceId2 = portalDeviceId2.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
+                        portalSignature = portalSignature.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
                         sharedConnectionAccount = sharedConnectionAccount.trim(),
                         configuredMaxConnections = maxConnections,
                         playlistUrl = playlistUrl.trim().takeIf { sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),

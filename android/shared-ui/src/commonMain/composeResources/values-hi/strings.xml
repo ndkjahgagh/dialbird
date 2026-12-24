@@ -917,6 +917,10 @@
     <string name="source_field_portal_mac">पंजीकृत डिवाइस MAC</string>
     <string name="source_field_portal_user">पोर्टल उपयोगकर्ता नाम (यदि आवश्यक हो)</string>
     <string name="source_field_portal_password">पोर्टल पासवर्ड</string>
+    <string name="source_field_portal_serial">क्रमांक (वैकल्पिक)</string>
+    <string name="source_field_portal_device_id">डिवाइस आईडी (वैकल्पिक)</string>
+    <string name="source_field_portal_device_id2">दूसरा डिवाइस आईडी (वैकल्पिक)</string>
+    <string name="source_field_portal_signature">डिवाइस सिग्नेचर (वैकल्पिक)</string>
     <string name="source_hide_portal_password">पोर्टल पासवर्ड छिपाएँ</string>
     <string name="source_show_portal_password">पोर्टल पासवर्ड दिखाएँ</string>
     <string name="source_field_xmltv_override">XMLTV ओवरराइड (वैकल्पिक)</string>

@@ -940,6 +940,10 @@
     <string name="source_field_portal_mac">MAC registrado do dispositivo</string>
     <string name="source_field_portal_user">Usuário do portal (se necessário)</string>
     <string name="source_field_portal_password">Senha do portal</string>
+    <string name="source_field_portal_serial">Número de série (opcional)</string>
+    <string name="source_field_portal_device_id">ID do dispositivo (opcional)</string>
+    <string name="source_field_portal_device_id2">Segundo ID do dispositivo (opcional)</string>
+    <string name="source_field_portal_signature">Assinatura do dispositivo (opcional)</string>
     <string name="source_hide_portal_password">Ocultar senha do portal</string>
     <string name="source_show_portal_password">Mostrar senha do portal</string>
     <string name="source_field_xmltv_override">Substituição XMLTV (opcional)</string>

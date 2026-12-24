@@ -894,6 +894,10 @@
     <string name="source_field_portal_mac">已注册设备 MAC</string>
     <string name="source_field_portal_user">门户用户名（如需要）</string>
     <string name="source_field_portal_password">门户密码</string>
+    <string name="source_field_portal_serial">序列号（可选）</string>
+    <string name="source_field_portal_device_id">设备 ID（可选）</string>
+    <string name="source_field_portal_device_id2">第二个设备 ID（可选）</string>
+    <string name="source_field_portal_signature">设备签名（可选）</string>
     <string name="source_hide_portal_password">隐藏门户密码</string>
     <string name="source_show_portal_password">显示门户密码</string>
     <string name="source_field_xmltv_override">XMLTV 覆盖地址（可选）</string>

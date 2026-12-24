@@ -1358,7 +1358,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
     fun isAcceptedSchemaVersion(v: Int): Boolean = v in 1..CURRENT_SCHEMA_VERSION
 
     private val sensitiveFieldRegex = Regex(
-        """"(xtreamPassword|xtreamUsername|xtreamBaseUrl|xtreamBackupBaseUrl|xtreamFallbackBaseUrls|portalPassword|portalUser|portalMac|portalUrl|playlistUrl|epgUrl|discoveredEpgUrls|exportHeaderValue|streamStorageKey|smbPassword|smbUsername|jellyfinAccessToken|dispatcharrUrl|dispatcharrApiUsername|dispatcharrApiPassword|dispatcharrApiToken|accountToken|serverAccessToken|homeUserTokens|apiReadAccessToken|webDavUsername|webDavPassword|syncPassphrase|pinHash|proxyUrl)"\s*:\s*("[^"]+"|\[[^\]"]*"[^"]+"|\{[^}]*"[^"]+"\s*:\s*"[^"]+")""",
+        """"(xtreamPassword|xtreamUsername|xtreamBaseUrl|xtreamBackupBaseUrl|xtreamFallbackBaseUrls|portalPassword|portalUser|portalMac|portalSerial|portalDeviceId2?|portalSignature|portalUrl|playlistUrl|epgUrl|discoveredEpgUrls|exportHeaderValue|streamStorageKey|smbPassword|smbUsername|jellyfinAccessToken|dispatcharrUrl|dispatcharrApiUsername|dispatcharrApiPassword|dispatcharrApiToken|accountToken|serverAccessToken|homeUserTokens|apiReadAccessToken|webDavUsername|webDavPassword|syncPassphrase|pinHash|proxyUrl)"\s*:\s*("[^"]+"|\[[^\]"]*"[^"]+"|\{[^}]*"[^"]+"\s*:\s*"[^"]+")""",
     )
     private val includesCredsRegex = Regex(""""includesCredentials"\s*:\s*true""")
 

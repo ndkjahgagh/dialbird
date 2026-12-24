@@ -1651,6 +1651,30 @@ final class ApplePlaybackAndFormatTests: XCTestCase {
         XCTAssertFalse(DispatcharrLogin().hasCredentials)
     }
 
+    func testPortalIdentityIsKeptByTheSourceEditor() {
+        let plain = AppleModelBuilders.shared.makeSourceSecrets(
+            playlistUrl: "", epgUrl: "", xtreamBaseUrl: "", xtreamBackupBaseUrl: "",
+            xtreamUsername: "", xtreamPassword: "", portalUrl: "https://portal.invalid/c/", portalMac: "00:1A:79:11:22:33",
+            portalUser: "", portalPassword: "", hdhomerunHost: "", dispatcharrUrl: "",
+            dispatcharrProfile: "", dispatcharrApiUsername: "", dispatcharrApiPassword: "",
+            dispatcharrApiToken: "", exportHeaderName: "", exportHeaderValue: "",
+            configuredMaxConnections: nil, sharedConnectionAccount: "", xtreamFallbackBaseUrls: []
+        )
+        XCTAssertEqual(PortalIdentity(plain).added(to: plain), plain)
+        var identity = PortalIdentity()
+        identity.serial = " serial-fixture "
+        identity.deviceId = "first-fixture"
+        identity.deviceId2 = "second-fixture"
+        identity.signature = "signature-fixture"
+        let saved = identity.added(to: plain)
+        XCTAssertEqual(saved.portalUrl, plain.portalUrl)
+        let loaded = PortalIdentity(saved)
+        XCTAssertEqual(loaded.serial, "serial-fixture")
+        XCTAssertEqual(loaded.deviceId, "first-fixture")
+        XCTAssertEqual(loaded.deviceId2, "second-fixture")
+        XCTAssertEqual(loaded.signature, "signature-fixture")
+    }
+
     func testAvPlayerBufferingPolicyAndNonSensitiveHeaderBypass() throws {
         let livePolicy = ApplePlayerSlotHandle.avPlayerBufferingPolicy(isLive: true)
         XCTAssertTrue(livePolicy.automaticallyWaitsToMinimizeStalling)

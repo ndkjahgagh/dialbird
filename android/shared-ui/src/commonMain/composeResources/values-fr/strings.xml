@@ -940,6 +940,10 @@
     <string name="source_field_portal_mac">Adresse MAC d'appareil enregistrée</string>
     <string name="source_field_portal_user">Identifiant du portail (si requis)</string>
     <string name="source_field_portal_password">Mot de passe du portail</string>
+    <string name="source_field_portal_serial">Numéro de série (facultatif)</string>
+    <string name="source_field_portal_device_id">ID de l'appareil (facultatif)</string>
+    <string name="source_field_portal_device_id2">Second ID de l'appareil (facultatif)</string>
+    <string name="source_field_portal_signature">Signature de l'appareil (facultatif)</string>
     <string name="source_hide_portal_password">Masquer le mot de passe du portail</string>
     <string name="source_show_portal_password">Afficher le mot de passe du portail</string>
     <string name="source_field_xmltv_override">Remplacement XMLTV (facultatif)</string>

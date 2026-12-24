@@ -632,6 +632,19 @@ object AppleModelBuilders {
         dispatcharrApiToken = dispatcharrApiToken,
     )
 
+    fun withPortalIdentity(
+        secrets: SourceSecrets,
+        serial: String,
+        deviceId: String,
+        deviceId2: String,
+        signature: String,
+    ): SourceSecrets = secrets.copy(
+        portalSerial = serial,
+        portalDeviceId = deviceId,
+        portalDeviceId2 = deviceId2,
+        portalSignature = signature,
+    )
+
     fun makeSmbDvrConfig(
         enabled: Boolean,
         host: String,

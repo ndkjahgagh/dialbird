@@ -1009,6 +1009,10 @@
     <string name="source_field_portal_mac">عنوان MAC المسجّل للجهاز</string>
     <string name="source_field_portal_user">اسم مستخدم البوابة (إن لزم)</string>
     <string name="source_field_portal_password">كلمة مرور البوابة</string>
+    <string name="source_field_portal_serial">الرقم التسلسلي (اختياري)</string>
+    <string name="source_field_portal_device_id">معرّف الجهاز (اختياري)</string>
+    <string name="source_field_portal_device_id2">معرّف الجهاز الثاني (اختياري)</string>
+    <string name="source_field_portal_signature">توقيع الجهاز (اختياري)</string>
     <string name="source_hide_portal_password">إخفاء كلمة مرور البوابة</string>
     <string name="source_show_portal_password">إظهار كلمة مرور البوابة</string>
     <string name="source_field_xmltv_override">تجاوز XMLTV (اختياري)</string>

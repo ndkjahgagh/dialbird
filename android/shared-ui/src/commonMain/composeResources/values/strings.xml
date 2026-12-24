@@ -933,6 +933,10 @@
     <string name="source_field_portal_mac">Registered device MAC</string>
     <string name="source_field_portal_user">Portal username (if required)</string>
     <string name="source_field_portal_password">Portal password</string>
+    <string name="source_field_portal_serial">Serial number (optional)</string>
+    <string name="source_field_portal_device_id">Device ID (optional)</string>
+    <string name="source_field_portal_device_id2">Second device ID (optional)</string>
+    <string name="source_field_portal_signature">Device signature (optional)</string>
     <string name="source_hide_portal_password">Hide portal password</string>
     <string name="source_show_portal_password">Show portal password</string>
     <string name="source_field_xmltv_override">XMLTV override (optional)</string>

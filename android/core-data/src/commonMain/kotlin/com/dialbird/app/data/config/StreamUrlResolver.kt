@@ -85,6 +85,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
     const val PLACEHOLDER_XTREAM_PASS = "{XP}"
     const val PLACEHOLDER_BASIC_AUTH = "{BASIC_AUTH}"
     const val DEFAULT_USER_AGENT = UserAgentPresets.DIALBIRD
+    private const val MAX_PORTAL_IDENTITY_CHARS = 256
     const val PREF_STRICT_HTTPS_CREDENTIALS = "strict_https_credentials"
 
     val PUBLIC_HTTP_HEADERS: Set<String> get() = UrlSecurityPolicy.PUBLIC_HTTP_HEADERS
@@ -398,6 +399,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
             secrets.portalPassword.takeIf { it.length >= 2 }?.let(::add)
             secrets.portalUser.takeIf { it.length >= 2 }?.let(::add)
             secrets.portalMac.takeIf { it.length >= 6 }?.let(::add)
+            secrets.portalIdentity().values.filterTo(this) { it.length >= 2 }
             secrets.exportHeaderValue.takeIf { it.length >= 3 }?.let(::add)
             ctx.playlistToken.takeIf { it.length >= 3 }?.let(::add)
         }
@@ -427,6 +429,8 @@ object StreamUrlResolver : StreamUrlResolverBase() {
     fun isSourceConfiguredOnPrivateLan(sourceType: SourceType, secrets: SourceSecrets): Boolean =
         UrlSecurityPolicy.isSourceConfiguredOnPrivateLan(sourceType, secrets)
 
+    private fun cleanPortalIdentity(raw: String): String = sanitizeHeaderValue(raw).take(MAX_PORTAL_IDENTITY_CHARS)
+
     fun sanitizeSecretsForSourceType(sourceType: SourceType, secrets: SourceSecrets): SourceSecrets =
         when (sourceType) {
             SourceType.M3U_PLAYLIST -> secrets.copy(
@@ -439,6 +443,10 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 portalMac = "",
                 portalUser = "",
                 portalPassword = "",
+                portalSerial = "",
+                portalDeviceId = "",
+                portalDeviceId2 = "",
+                portalSignature = "",
                 hdhomerunHost = "",
                 dispatcharrUrl = "",
                 dispatcharrProfile = "",
@@ -460,6 +468,10 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                     portalMac = "",
                     portalUser = "",
                     portalPassword = "",
+                    portalSerial = "",
+                    portalDeviceId = "",
+                    portalDeviceId2 = "",
+                    portalSignature = "",
                     hdhomerunHost = "",
                     dispatcharrUrl = "",
                     dispatcharrProfile = "",
@@ -469,6 +481,10 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 )
             }
             SourceType.STALKER -> secrets.copy(
+                portalSerial = cleanPortalIdentity(secrets.portalSerial),
+                portalDeviceId = cleanPortalIdentity(secrets.portalDeviceId),
+                portalDeviceId2 = cleanPortalIdentity(secrets.portalDeviceId2),
+                portalSignature = cleanPortalIdentity(secrets.portalSignature),
                 playlistUrl = "",
                 xtreamBaseUrl = "",
                 xtreamBackupBaseUrl = "",
@@ -493,6 +509,10 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 portalMac = "",
                 portalUser = "",
                 portalPassword = "",
+                portalSerial = "",
+                portalDeviceId = "",
+                portalDeviceId2 = "",
+                portalSignature = "",
                 dispatcharrUrl = "",
                 dispatcharrProfile = "",
                 dispatcharrApiUsername = "",
@@ -554,6 +574,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
         addIfSignificant(secrets.portalUser)
         addIfSignificant(secrets.portalPassword)
         addIfSignificant(secrets.portalMac)
+        secrets.portalIdentity().values.forEach(::addIfSignificant)
         addIfSignificant(secrets.exportHeaderValue)
         addIfSignificant(secrets.dispatcharrApiUsername)
         addIfSignificant(secrets.dispatcharrApiPassword)
@@ -693,7 +714,7 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                     primaryHttpsSecrets.addAll(dCreds)
                 }
             }
-            val stalkerCreds = listOf(s.portalUser, s.portalPassword, s.portalMac)
+            val stalkerCreds = (listOf(s.portalUser, s.portalPassword, s.portalMac) + s.portalIdentity().values)
                 .map { it.trim() }.filter { it.length >= 3 }
             primaryHttpsSecrets.addAll(stalkerCreds)
         }
