@@ -132709,109 +132709,109 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Live TV from Jellyfin"
+            "value": "Live TV from Jellyfin (preview)"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "TV en directo de Jellyfin"
+            "value": "TV en directo de Jellyfin (vista previa)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "来自 Jellyfin 的电视直播"
+            "value": "来自 Jellyfin 的电视直播（预览）"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Jellyfin से लाइव टीवी"
+            "value": "Jellyfin से लाइव टीवी (प्रीव्यू)"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "البث التلفزيوني المباشر من Jellyfin"
+            "value": "البث التلفزيوني المباشر من Jellyfin (تجريبي)"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "TV ao vivo do Jellyfin"
+            "value": "TV ao vivo do Jellyfin (prévia)"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "TV en direct de Jellyfin"
+            "value": "TV en direct de Jellyfin (aperçu)"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Live-TV von Jellyfin"
+            "value": "Live-TV von Jellyfin (Vorschau)"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "TV in diretta da Jellyfin"
+            "value": "TV in diretta da Jellyfin (anteprima)"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Live-tv van Jellyfin"
+            "value": "Live-tv van Jellyfin (preview)"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Telewizja na żywo z Jellyfin"
+            "value": "Telewizja na żywo z Jellyfin (wersja zapoznawcza)"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Jellyfin'den canlı TV"
+            "value": "Jellyfin'den canlı TV (önizleme)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Jellyfin のライブテレビ"
+            "value": "Jellyfin のライブテレビ（プレビュー）"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Jellyfin 실시간 TV"
+            "value": "Jellyfin 실시간 TV(미리보기)"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Пряме ТБ з Jellyfin"
+            "value": "Пряме ТБ з Jellyfin (попередня версія)"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Direktsänd tv från Jellyfin"
+            "value": "Direktsänd tv från Jellyfin (förhandsversion)"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ζωντανή τηλεόραση από το Jellyfin"
+            "value": "Ζωντανή τηλεόραση από το Jellyfin (προεπισκόπηση)"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Прямой эфир из Jellyfin"
+            "value": "Прямой эфир из Jellyfin (предварительная версия)"
           }
         }
       }

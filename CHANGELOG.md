@@ -6,14 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased]
+## [3.8.0] - 2026-12-24 (`versionCode 380`)
+
+Plex Relay and live TV from Jellyfin tuners are **untested previews**: neither has been tried against a real relay connection or a real Jellyfin tuner yet.
 
 ### Added
 
-- When no saved address of your Plex server answers, Dialbird asks Plex for its current addresses and uses a direct one if it can. Plex Relay is the last resort. It is labelled, limited to about 1.2 Mbps video at 720p, never saved, and cannot be used for downloads. While it is in use, Dialbird looks for a direct address again the next time you browse Plex or start something.
+- **Untested preview:** when no saved address of your Plex server answers, Dialbird asks Plex for its current addresses and uses a direct one if it can. Plex Relay is the last resort. It is labelled, limited to about 1.2 Mbps video at 720p, never saved, and cannot be used for downloads. While it is in use, Dialbird looks for a direct address again the next time you browse Plex or start something.
 - The TV guide keeps up to 7 days when at most 750 guide channels are in use and the device has enough memory. On Android and desktop, day buttons appear as far as the guide reaches. Apple devices keep their +1 day button. Automatic recordings are still booked about two and a half days ahead.
-- Stalker sources have optional fields for a serial number, two device IDs and a signature. They are sent only when filled in and are hidden in logs.
-- Channels from the TV tuners of your Jellyfin server can be shown with your other channels. The switch is in the Jellyfin settings and is off at first. A tuner is given back when you stop watching. These channels cannot be recorded, cast or opened in an external player. On Android they never use the compatibility player.
+- Stalker sources have optional fields for a serial number, two device IDs and a signature. They are sent only when filled in and are hidden in logs. They have not been tried on a real portal yet.
+- **Untested preview:** channels from the TV tuners of your Jellyfin server can be shown with your other channels. The switch is in the Jellyfin settings and is off at first. A tuner is given back when you stop watching. These channels cannot be recorded, cast or opened in an external player. On Android they never use the compatibility player.
 
 ### Changed
 

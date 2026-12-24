@@ -2171,7 +2171,7 @@
     <string name="settings_introdb_title">IntroDB स्किप मार्कर (वैकल्पिक)</string>
     <string name="settings_introdb_subtitle">IPTV VOD सीरीज़ के लिए api.introdb.app से क्राउड-सोर्स्ड इंट्रो टाइमस्टैम्प खोजने के लिए ऑप्ट-इन करें।</string>
     <string name="settings_jellyfin_skip_mode_title">इंट्रो और सेगमेंट स्किप</string>
-    <string name="settings_jellyfin_live_tv_title">Jellyfin से लाइव टीवी</string>
+    <string name="settings_jellyfin_live_tv_title">Jellyfin से लाइव टीवी (प्रीव्यू)</string>
     <string name="settings_jellyfin_live_tv_sub">आपके सर्वर के टीवी चैनल जोड़ता है। आप जो भी चैनल देखते हैं, वह सर्वर का एक ट्यूनर इस्तेमाल करता है।</string>
     <string name="settings_jellyfin_skip_off">बंद</string>
     <string name="settings_jellyfin_skip_prompt">पूछें</string>

@@ -2283,7 +2283,7 @@
     <string name="settings_introdb_title">علامات تخطي IntroDB (اختياري)</string>
     <string name="settings_introdb_subtitle">فعّل هذا الخيار لجلب توقيتات تخطي المقدمة المجتمعية من api.introdb.app لمسلسلات VOD.</string>
     <string name="settings_jellyfin_skip_mode_title">تخطي المقدمة والمقاطع</string>
-    <string name="settings_jellyfin_live_tv_title">البث التلفزيوني المباشر من Jellyfin</string>
+    <string name="settings_jellyfin_live_tv_title">البث التلفزيوني المباشر من Jellyfin (تجريبي)</string>
     <string name="settings_jellyfin_live_tv_sub">يضيف قنوات التلفزيون الموجودة على خادمك. كل قناة تشاهدها تستخدم أحد موالفات الخادم.</string>
     <string name="settings_jellyfin_skip_off">إيقاف</string>
     <string name="settings_jellyfin_skip_prompt">تنبيه</string>

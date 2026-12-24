@@ -2143,7 +2143,7 @@
     <string name="settings_introdb_title">IntroDB 片头跳过标记（可选）</string>
     <string name="settings_introdb_subtitle">启用后将从 api.introdb.app 查询 IPTV 点播剧集的众包片头跳过时间点。</string>
     <string name="settings_jellyfin_skip_mode_title">片头与片段跳过</string>
-    <string name="settings_jellyfin_live_tv_title">来自 Jellyfin 的电视直播</string>
+    <string name="settings_jellyfin_live_tv_title">来自 Jellyfin 的电视直播（预览）</string>
     <string name="settings_jellyfin_live_tv_sub">添加您服务器上的电视频道。每观看一个频道会占用服务器的一个调谐器。</string>
     <string name="settings_jellyfin_skip_off">关闭</string>
     <string name="settings_jellyfin_skip_prompt">提示</string>

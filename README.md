@@ -100,9 +100,9 @@ Explore these screens in **Demo Mode** without connecting an account. The title 
 
 ---
 
-### What changed in v3.7.0
+### What changed in v3.8.0
 
-Guide refreshes write only what changed, failed streams recover more sensibly, and a dropped connection no longer marks a film as watched. Jellyfin progress made offline is sent later, and packages are smaller. The first launch upgrades the local database, and 3.6.6 cannot open it afterwards, so export a backup before updating. [Read the release notes](https://github.com/ndkjahgagh/dialbird/releases/tag/v3.7.0).
+A stalled live channel reconnects once by itself, and the TV guide reaches up to 7 days ahead on smaller line-ups. Two **untested previews** are included: Plex Relay as a last resort, and live TV from the tuners of a Jellyfin server, which is off until you turn it on. If you update from 3.6.6 or earlier, export a backup first, because those versions cannot open the upgraded database. [Read the release notes](https://github.com/ndkjahgagh/dialbird/releases/tag/v3.8.0).
 
 ### Playlist groups and channel titles
 
@@ -114,18 +114,18 @@ Choose groups before importing and clear a saved selection even when the provide
 
 | Platform | Package | Notes / Quick Install |
 | :--- | :--- | :--- |
-| **Android TV / Google TV / Android (64-bit)** | [`dialbird-release-arm64-v8a.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.7.0/dialbird-release-arm64-v8a.apk) | **Recommended** for modern phones, tablets, Nvidia Shield, Chromecast w/ Google TV & Android 10+ devices |
-| **Android TV / Fire TV (32-bit)** | [`dialbird-release-armeabi-v7a.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.7.0/dialbird-release-armeabi-v7a.apk) | Requires Android 10 (API 29) or later. For Fire OS 7, use the preview below. |
-| **Android Universal** | [`dialbird-release.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.7.0/dialbird-release.apk) | Combined `arm64-v8a` + `armeabi-v7a` APK if unsure of device ABI |
-| **Fire TV Cube (3rd gen) · Fire OS 7** | [Download the 32-bit Android 9 preview](https://github.com/ndkjahgagh/dialbird/releases/download/v3.7.0/Dialbird-3.7.0-Fire-TV-Cube-armeabi-v7a.apk) | This separate preview supports Fire OS 7 (API 28). Physical Cube testing is still pending. |
-| **Windows x64 (Portable)** | [`DialbirdDesktop-3.7.0-windows-x86_64-portable.zip`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.7.0/DialbirdDesktop-3.7.0-windows-x86_64-portable.zip) | Unsigned portable build for Windows 10/11 — extract anywhere and launch `DialbirdDesktop.exe` (includes bundled JDK 17 runtime, DVR agent & LGPL `libmpv-2.dll`) |
-| **Linux x64 (Debian / Ubuntu)** | [`dialbird-desktop_3.7.0-1_amd64.deb`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.7.0/dialbird-desktop_3.7.0-1_amd64.deb) | Ubuntu 22.04+ / Debian 12+ (`GLIBC <= 2.35`): `sudo apt install ./dialbird-desktop_3.7.0-1_amd64.deb` |
-| **Linux x64 (Fedora / RHEL / openSUSE)** | [`dialbird-desktop-3.7.0-1.x86_64.rpm`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.7.0/dialbird-desktop-3.7.0-1.x86_64.rpm) | `sudo dnf install ./dialbird-desktop-3.7.0-1.x86_64.rpm` |
-| **Linux x64 (Portable)** | [`DialbirdDesktop-3.7.0-linux-x86_64-portable.tar.gz`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.7.0/DialbirdDesktop-3.7.0-linux-x86_64-portable.tar.gz) | Extract & run `./DialbirdDesktop/bin/DialbirdDesktop` |
+| **Android TV / Google TV / Android (64-bit)** | [`dialbird-release-arm64-v8a.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.8.0/dialbird-release-arm64-v8a.apk) | **Recommended** for modern phones, tablets, Nvidia Shield, Chromecast w/ Google TV & Android 10+ devices |
+| **Android TV / Fire TV (32-bit)** | [`dialbird-release-armeabi-v7a.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.8.0/dialbird-release-armeabi-v7a.apk) | Requires Android 10 (API 29) or later. For Fire OS 7, use the preview below. |
+| **Android Universal** | [`dialbird-release.apk`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.8.0/dialbird-release.apk) | Combined `arm64-v8a` + `armeabi-v7a` APK if unsure of device ABI |
+| **Fire TV Cube (3rd gen) · Fire OS 7** | [Download the 32-bit Android 9 preview](https://github.com/ndkjahgagh/dialbird/releases/download/v3.8.0/Dialbird-3.8.0-Fire-TV-Cube-armeabi-v7a.apk) | This separate preview supports Fire OS 7 (API 28). Physical Cube testing is still pending. |
+| **Windows x64 (Portable)** | [`DialbirdDesktop-3.8.0-windows-x86_64-portable.zip`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.8.0/DialbirdDesktop-3.8.0-windows-x86_64-portable.zip) | Unsigned portable build for Windows 10/11 — extract anywhere and launch `DialbirdDesktop.exe` (includes bundled JDK 17 runtime, DVR agent & LGPL `libmpv-2.dll`) |
+| **Linux x64 (Debian / Ubuntu)** | [`dialbird-desktop_3.8.0-1_amd64.deb`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.8.0/dialbird-desktop_3.8.0-1_amd64.deb) | Ubuntu 22.04+ / Debian 12+ (`GLIBC <= 2.35`): `sudo apt install ./dialbird-desktop_3.8.0-1_amd64.deb` |
+| **Linux x64 (Fedora / RHEL / openSUSE)** | [`dialbird-desktop-3.8.0-1.x86_64.rpm`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.8.0/dialbird-desktop-3.8.0-1.x86_64.rpm) | `sudo dnf install ./dialbird-desktop-3.8.0-1.x86_64.rpm` |
+| **Linux x64 (Portable)** | [`DialbirdDesktop-3.8.0-linux-x86_64-portable.tar.gz`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.8.0/DialbirdDesktop-3.8.0-linux-x86_64-portable.tar.gz) | Extract & run `./DialbirdDesktop/bin/DialbirdDesktop` |
 | **macOS Desktop** | Source-only build (`:app-desktop`) | No pre-built macOS binary is currently distributed. Build on macOS with JDK 17 + an **LGPL-only** `libmpv`/`FFmpeg` prefix (`-Dgpl=false`, staged in `macos/.tools/mpv-lgpl` or passed via `-Pdialbird.mpv.dir=<dir>` / `DIALBIRD_MPV_DIR`), then run `./gradlew :app-desktop:packageDmg`. *(Stock Homebrew `mpv` links GPL FFmpeg/x264/x265 and is refused by Dialbird's LGPL preflight.)* |
 | **Apple (`iOS`, `iPadOS`, `tvOS`)** | Native SwiftUI (`apple/`) | Build via `xcodegen generate` in `apple/` or GitHub Actions TestFlight workflow (see [docs/APPLE_CLOUD_CI_SETUP.md](docs/APPLE_CLOUD_CI_SETUP.md)) |
 
-> **LGPL Corresponding Sources:** Companion LGPL source & relink archives ([`DialbirdDesktop-3.7.0-windows-x86_64-lgpl-sources.zip`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.7.0/DialbirdDesktop-3.7.0-windows-x86_64-lgpl-sources.zip) and [`DialbirdDesktop-3.7.0-linux-x86_64-lgpl-sources.zip`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.7.0/DialbirdDesktop-3.7.0-linux-x86_64-lgpl-sources.zip)) are published alongside every Windows and Linux binary release, with SHA-256 checksums listed in the [v3.7.0 release notes](https://github.com/ndkjahgagh/dialbird/releases/tag/v3.7.0). Android packages embed `ANDROID-NATIVE-INVENTORY.json` and `ANDROID-NATIVE-SOURCE-OFFER.txt` pinning `kunai974/libmpv-android-lgpl` (`aar-0.41.0-3`).
+> **LGPL Corresponding Sources:** Companion LGPL source & relink archives ([`DialbirdDesktop-3.8.0-windows-x86_64-lgpl-sources.zip`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.8.0/DialbirdDesktop-3.8.0-windows-x86_64-lgpl-sources.zip) and [`DialbirdDesktop-3.8.0-linux-x86_64-lgpl-sources.zip`](https://github.com/ndkjahgagh/dialbird/releases/download/v3.8.0/DialbirdDesktop-3.8.0-linux-x86_64-lgpl-sources.zip)) are published alongside every Windows and Linux binary release, with SHA-256 checksums listed in the [v3.8.0 release notes](https://github.com/ndkjahgagh/dialbird/releases/tag/v3.8.0). Android packages embed `ANDROID-NATIVE-INVENTORY.json` and `ANDROID-NATIVE-SOURCE-OFFER.txt` pinning `kunai974/libmpv-android-lgpl` (`aar-0.41.0-3`).
 
 ---
 
@@ -171,13 +171,13 @@ Configure the same provider and account on each device. Dialbird matches separat
 ## License & Code Signing
 
 - **License:** Dialbird is licensed under the [Apache License, Version 2.0](LICENSE). Dynamically loaded `libmpv` and companion media libraries remain under their respective LGPL-2.1+ / LGPL-3.0+ licenses with corresponding source archives published alongside every Windows and Linux release.
-- **Windows signing.** The v3.7.0 portable ZIP is unsigned. The [Windows workflow](.github/workflows/windows-signpath-release.yml) supports optional signing through [SignPath](https://signpath.io/). See the [signing policy](CODE_SIGNING_POLICY.md) for signed builds.
+- **Windows signing.** The v3.8.0 portable ZIP is unsigned. The [Windows workflow](.github/workflows/windows-signpath-release.yml) supports optional signing through [SignPath](https://signpath.io/). See the [signing policy](CODE_SIGNING_POLICY.md) for signed builds.
 
 ### Documentation
 
 - [LICENSE](LICENSE) — Apache License 2.0
 - [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) — Windows code signing & provenance policy (SignPath Foundation)
-- [CHANGELOG.md](CHANGELOG.md) — full version history & `v3.7.0` release notes
+- [CHANGELOG.md](CHANGELOG.md) — full version history & `v3.8.0` release notes
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module map and system architecture
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — building from source, signing and release checks
 - [docs/DISPATCHARR.md](docs/DISPATCHARR.md) — Dispatcharr setup and troubleshooting

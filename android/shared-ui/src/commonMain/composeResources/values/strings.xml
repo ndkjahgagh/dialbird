@@ -2185,7 +2185,7 @@
     <string name="settings_introdb_title">IntroDB Skip Markers (Opt-In)</string>
     <string name="settings_introdb_subtitle">Opt in to look up crowd-sourced intro timestamps from api.introdb.app for IPTV VOD series.</string>
     <string name="settings_jellyfin_skip_mode_title">Intro &amp; Segment Skip</string>
-    <string name="settings_jellyfin_live_tv_title">Live TV from Jellyfin</string>
+    <string name="settings_jellyfin_live_tv_title">Live TV from Jellyfin (preview)</string>
     <string name="settings_jellyfin_live_tv_sub">Adds the TV channels of your server. Each channel you watch uses one of its tuners.</string>
     <string name="settings_jellyfin_skip_off">Off</string>
     <string name="settings_jellyfin_skip_prompt">Prompt</string>

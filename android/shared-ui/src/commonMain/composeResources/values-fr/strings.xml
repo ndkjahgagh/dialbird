@@ -2199,7 +2199,7 @@
     <string name="settings_introdb_title">Marqueurs IntroDB (optionnel)</string>
     <string name="settings_introdb_subtitle">Activez cette option pour récupérer les marqueurs d'intro communautaires sur api.introdb.app pour les séries VOD IPTV.</string>
     <string name="settings_jellyfin_skip_mode_title">Saut d'intro et segments</string>
-    <string name="settings_jellyfin_live_tv_title">TV en direct de Jellyfin</string>
+    <string name="settings_jellyfin_live_tv_title">TV en direct de Jellyfin (aperçu)</string>
     <string name="settings_jellyfin_live_tv_sub">Ajoute les chaînes TV de votre serveur. Chaque chaîne regardée utilise l'un de ses tuners.</string>
     <string name="settings_jellyfin_skip_off">Désactivé</string>
     <string name="settings_jellyfin_skip_prompt">Proposer</string>

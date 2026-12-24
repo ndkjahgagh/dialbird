@@ -1,6 +1,6 @@
 # Code Signing Policy
 
-The [v3.7.0 release](https://github.com/ndkjahgagh/dialbird/releases/tag/v3.7.0) includes an **unsigned Windows x64 portable ZIP**. Its SHA-256 checksum is in the release notes. This release does not include an MSIX installer.
+The [v3.8.0 release](https://github.com/ndkjahgagh/dialbird/releases/tag/v3.8.0) includes an **unsigned Windows x64 portable ZIP**. Its SHA-256 checksum is in the release notes. This release does not include an MSIX installer.
 
 ## Signed Artifacts
 

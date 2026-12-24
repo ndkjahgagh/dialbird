@@ -2199,7 +2199,7 @@
     <string name="settings_introdb_title">Marcadores IntroDB (opcional)</string>
     <string name="settings_introdb_subtitle">Ative para consultar marcações colaborativas de abertura em api.introdb.app para séries VOD de IPTV.</string>
     <string name="settings_jellyfin_skip_mode_title">Pular abertura e segmentos</string>
-    <string name="settings_jellyfin_live_tv_title">TV ao vivo do Jellyfin</string>
+    <string name="settings_jellyfin_live_tv_title">TV ao vivo do Jellyfin (prévia)</string>
     <string name="settings_jellyfin_live_tv_sub">Adiciona os canais de TV do seu servidor. Cada canal que você assiste usa um dos sintonizadores dele.</string>
     <string name="settings_jellyfin_skip_off">Desativado</string>
     <string name="settings_jellyfin_skip_prompt">Perguntar</string>
