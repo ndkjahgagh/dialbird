@@ -87,6 +87,20 @@ interface PlaylistSourceDao {
     @Query("SELECT * FROM playlist_sources WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): PlaylistSourceEntity?
 
+    /** A5: Update user-editable metadata without clobbering sync timestamps, counts, or HTTP validators. */
+    @Query(
+        "UPDATE playlist_sources SET name = :name, priority = :priority, epgOffsetMinutes = :epgOffsetMinutes, " +
+            "manualExpiryEpochSec = :manualExpiryEpochSec, maxConnections = :maxConnections WHERE id = :id"
+    )
+    suspend fun updateSourceMetadata(
+        id: String,
+        name: String,
+        priority: Int,
+        epgOffsetMinutes: Int,
+        manualExpiryEpochSec: Long?,
+        maxConnections: Int,
+    ): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(source: PlaylistSourceEntity)
 

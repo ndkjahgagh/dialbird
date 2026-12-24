@@ -243,10 +243,21 @@ class SyncRepository(
         effectiveGuideHealthStore.recordExtraEpgOutcome(extraEpgId, sourceName, attemptEpochSec, errorMessage)
     }
 
+    /** A5: Re-run deduplication without downloading playlists (e.g. after a priority-only edit). */
+    suspend fun deduplicateAndPublish() = globalSyncMutex.withLock {
+        db.runInWriteTransaction {
+            deduplicateLocked(publish = false)
+        }
+        publishCatalogChangesLocked()
+    }
+
     suspend fun syncAllEnabledSources(
         globalDefaultUserAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         marketPrefs: UserMarketPrefs = UserMarketPrefs(),
         onlySourceIds: Set<String>? = null,
+        onPlaylistFinished: (String) -> Unit = {},
+        onGuideFinished: (String) -> Unit = {},
+        onSourceProgress: (sourceId: String, stage: String) -> Unit = { _, _ -> },
     ): SyncSummary = globalSyncMutex.withLock {
         SyncRequests.run {
             try {
@@ -310,6 +321,7 @@ class SyncRepository(
 
             try {
                 for (source in sources) {
+                    onSourceProgress(source.id, "playlist")
                     val prevIds = db.channelDao().getChannelIdsForSource(source.id)
                     val prevSourceCount = prevIds.size
                     val res = syncPlaylistLocked(
@@ -345,6 +357,7 @@ class SyncRepository(
                         }
                         pendingMetaUpdates[source.id] = res
                         epgTargets.add(Triple(res.updatedSource, secretProvider.getSecrets(source.id), res.discoveredEpgUrls))
+                        onPlaylistFinished(source.id)
                     }
                 }
             } catch (c: CancellationException) {
@@ -367,6 +380,7 @@ class SyncRepository(
 
             // Pass 2: Atomic EPG streaming sync with conditional 304 caching (iterate all safe discovered URLs)
             for ((src, secrets, discoveredEpgUrls) in epgTargets) {
+                onSourceProgress(src.id, "guide")
                 val metaInfo = pendingMetaUpdates[src.id] ?: continue
                 val updatedSrc = metaInfo.updatedSource
                 val visCount = db.channelDao().countVisibleForSource(src.id)
@@ -433,6 +447,7 @@ class SyncRepository(
                     errorMessage = epgOutcome.errorMessage,
                     maxProgramEndEpochSec = maxEndEpochSec,
                 )
+                if (epgSucceeded) onGuideFinished(updatedSrc.id)
             }
 
             val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
@@ -480,6 +495,8 @@ class SyncRepository(
     suspend fun syncEpgOnlyEnabledSources(
         globalDefaultUserAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         onlySourceIds: Set<String>? = null,
+        onGuideFinished: (String) -> Unit = {},
+        onSourceProgress: (sourceId: String, stage: String) -> Unit = { _, _ -> },
     ): SyncSummary = globalSyncMutex.withLock {
         SyncRequests.run {
             try {
@@ -508,6 +525,7 @@ class SyncRepository(
             val errors = mutableListOf<String>()
 
             for (enabledSrc in sources) {
+                onSourceProgress(enabledSrc.id, "guide")
                 var src = enabledSrc
                 var catalogCheckError: String? = null
                 if (SourceType.fromString(src.sourceType) == SourceType.DISPATCHARR) {
@@ -541,6 +559,7 @@ class SyncRepository(
                     db.playlistSourceDao().updateSyncError(src.id, combinedCheckErr)
                 }
                 if (epgOutcome.guideAdvanced && catalogCheckError == null) okCount++ else failCount++
+                if (epgOutcome.errorMessage.isBlank() && catalogCheckError == null) onGuideFinished(src.id)
                 if (epgOutcome.errorMessage.isNotBlank()) errors.add("${src.name}: ${epgOutcome.errorMessage}")
             }
 

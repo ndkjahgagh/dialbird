@@ -145,11 +145,74 @@ class SourceSyncController(
     private val _syncStatusText = MutableStateFlow("")
     val syncStatusText: StateFlow<String> = _syncStatusText.asStateFlow()
 
+    /** A5: Per-provider active & queued sync indicators for source cards. */
+    private val _activeSyncSourceId = MutableStateFlow<String?>(null)
+    val activeSyncSourceId: StateFlow<String?> = _activeSyncSourceId.asStateFlow()
+    private val _activeSyncStage = MutableStateFlow("")
+    val activeSyncStage: StateFlow<String> = _activeSyncStage.asStateFlow()
+    private val _queuedSyncSourceIds = MutableStateFlow<Set<String>>(emptySet())
+    val queuedSyncSourceIds: StateFlow<Set<String>> = _queuedSyncSourceIds.asStateFlow()
+
+    private val queuedSourceIds = LinkedHashSet<String>()
+    private val completedPlaylistIds = HashSet<String>()
+    private val completedGuideIds = HashSet<String>()
+    private val queueLock = kotlinx.atomicfu.locks.SynchronizedObject()
+
+    private fun enqueueSource(sourceId: String) {
+        if (sourceId.isBlank()) return
+        kotlinx.atomicfu.locks.synchronized(queueLock) {
+            queuedSourceIds.add(sourceId)
+            _queuedSyncSourceIds.value = queuedSourceIds.toSet()
+        }
+    }
+
+    private fun drainQueuedSourcesIfIdle(finishingJob: Job? = null) {
+        val nextIds = kotlinx.atomicfu.locks.synchronized(queueLock) {
+            val active = syncJob
+            if ((active != null && active !== finishingJob && active.isActive) || queuedSourceIds.isEmpty()) return
+            val copy = queuedSourceIds.toSet()
+            queuedSourceIds.clear()
+            _queuedSyncSourceIds.value = emptySet()
+            copy
+        }
+        if (ui.value.isMutationRestricted) return
+        if (finishingJob != null && syncJob === finishingJob) {
+            syncJob = null
+        }
+        syncSources(nextIds)
+    }
+
+    private fun resetActiveRunTracking() {
+        kotlinx.atomicfu.locks.synchronized(queueLock) {
+            completedPlaylistIds.clear()
+            completedGuideIds.clear()
+            _activeSyncSourceId.value = null
+            _activeSyncStage.value = ""
+        }
+    }
+
+    private fun markPlaylistDone(sourceId: String) {
+        kotlinx.atomicfu.locks.synchronized(queueLock) { completedPlaylistIds.add(sourceId) }
+    }
+
+    private fun markGuideDone(sourceId: String) {
+        kotlinx.atomicfu.locks.synchronized(queueLock) { completedGuideIds.add(sourceId) }
+    }
+
+    private fun recordSourceProgress(sourceId: String, stage: String) {
+        _activeSyncSourceId.value = sourceId
+        _activeSyncStage.value = stage
+    }
+
     @Volatile private var syncJob: Job? = null
         set(value) {
             field = value
             value?.invokeOnCompletion {
-                if (syncJob === value) activeSyncScope = null
+                if (syncJob === value) {
+                    activeSyncScope = null
+                    _activeSyncSourceId.value = null
+                    _activeSyncStage.value = ""
+                }
             }
         }
     @Volatile private var launchSyncGraceJob: Job? = null
@@ -165,15 +228,23 @@ class SourceSyncController(
 
     @Volatile private var activeSyncScope: ActiveSyncScope? = null
 
-    private data class InterruptedSync(val job: Job, val operation: ActiveSyncScope)
+    private data class InterruptedSync(
+        val job: Job,
+        val operation: ActiveSyncScope,
+        val donePlaylists: Set<String>,
+        val doneGuides: Set<String>,
+    )
 
     private fun cancelActiveSyncAndCaptureScope(): InterruptedSync? {
         val job = syncJob
         if (job?.isActive != true) return null
         val captured = activeSyncScope
+        val (doneP, doneG) = kotlinx.atomicfu.locks.synchronized(queueLock) {
+            completedPlaylistIds.toSet() to completedGuideIds.toSet()
+        }
         activeSyncScope = null
         job.cancel()
-        return captured?.let { InterruptedSync(job, it) }
+        return captured?.let { InterruptedSync(job, it, doneP, doneG) }
     }
 
     private fun resumeInterruptedSyncScope(
@@ -185,22 +256,52 @@ class SourceSyncController(
         // Only the mutation that cancelled this job may restart it. Another refresh,
         // module shutdown or a profile change invalidates its right to resume.
         if (ui.value.isMutationRestricted || (interrupted != null && syncJob !== interrupted.job)) return
+        val donePlaylists = interrupted?.donePlaylists.orEmpty()
+        val doneGuides = interrupted?.doneGuides.orEmpty()
         when (val operation = interrupted?.operation) {
             null -> syncSources(includeSourceIds)
-            ActiveSyncScope.All -> syncAllSources()
+            ActiveSyncScope.All -> {
+                val allEnabled = ui.value.sources.filter { it.enabled }.mapTo(mutableSetOf()) { it.id }
+                val remainingPlaylists = (allEnabled - donePlaylists) + includeSourceIds - listOfNotNull(excludeSourceId)
+                val remainingGuides = (allEnabled - doneGuides) - remainingPlaylists - listOfNotNull(excludeSourceId)
+                if (remainingPlaylists.size == allEnabled.size && remainingGuides.isEmpty()) {
+                    syncAllSources()
+                } else if (remainingPlaylists.isNotEmpty() || remainingGuides.isNotEmpty()) {
+                    syncDueSources(
+                        LaunchSyncPlan(
+                            action = if (remainingPlaylists.isEmpty()) LaunchSyncAction.EPG_ONLY else LaunchSyncAction.FULL_SYNC,
+                            duePlaylistIds = remainingPlaylists.ifEmpty { remainingGuides },
+                            dueExtraEpgIds = null,
+                            guideOnlyPlaylistIds = if (remainingPlaylists.isEmpty()) emptySet() else remainingGuides,
+                        ),
+                    )
+                }
+            }
             ActiveSyncScope.EpgOnly -> {
+                val remainingGuides = ui.value.sources
+                    .filter { it.enabled && it.id !in includeSourceIds && it.id !in doneGuides && it.id != excludeSourceId }
+                    .mapTo(mutableSetOf()) { it.id }
                 if (includeSourceIds.isNotEmpty()) {
                     syncDueSources(
                         LaunchSyncPlan(
                             action = LaunchSyncAction.FULL_SYNC,
                             duePlaylistIds = includeSourceIds,
                             dueExtraEpgIds = null,
-                            guideOnlyPlaylistIds = ui.value.sources.filter { it.enabled && it.id !in includeSourceIds }
-                                .mapTo(mutableSetOf()) { it.id },
+                            guideOnlyPlaylistIds = remainingGuides,
                         ),
                     )
-                } else {
-                    syncEpgOnlyNow()
+                } else if (remainingGuides.isNotEmpty() || doneGuides.isEmpty()) {
+                    if (doneGuides.isEmpty()) {
+                        syncEpgOnlyNow()
+                    } else {
+                        syncDueSources(
+                            LaunchSyncPlan(
+                                action = LaunchSyncAction.EPG_ONLY,
+                                duePlaylistIds = remainingGuides,
+                                dueExtraEpgIds = null,
+                            ),
+                        )
+                    }
                 }
             }
             ActiveSyncScope.ExtraEpg -> {
@@ -220,8 +321,8 @@ class SourceSyncController(
                 val plan = operation.plan
                 val full = plan.action == LaunchSyncAction.FULL_SYNC
                 val primary = plan.duePlaylistIds ?: ui.value.sources.filter { it.enabled }.mapTo(mutableSetOf()) { it.id }
-                val fullIds = (if (full) primary else emptySet()) + includeSourceIds - listOfNotNull(excludeSourceId)
-                val guideIds = (if (full) plan.guideOnlyPlaylistIds else primary) - fullIds - listOfNotNull(excludeSourceId)
+                val fullIds = ((if (full) primary else emptySet()) - donePlaylists) + includeSourceIds - listOfNotNull(excludeSourceId)
+                val guideIds = ((if (full) plan.guideOnlyPlaylistIds else primary) - doneGuides) - fullIds - listOfNotNull(excludeSourceId)
                 if (fullIds.isNotEmpty() || guideIds.isNotEmpty() || plan.dueExtraEpgIds?.isEmpty() != true) {
                     syncDueSources(
                         plan.copy(
@@ -235,6 +336,7 @@ class SourceSyncController(
             is ActiveSyncScope.Sources -> {
                 val merged = buildSet {
                     addAll(operation.ids)
+                    removeAll(donePlaylists)
                     addAll(includeSourceIds)
                     if (excludeSourceId != null) remove(excludeSourceId)
                 }
@@ -941,7 +1043,11 @@ class SourceSyncController(
     }
 
     private suspend fun refreshEpgOnly(): List<String> {
-        val summary = syncRepository.syncEpgOnlyEnabledSources(ui.value.defaultUserAgent)
+        val summary = syncRepository.syncEpgOnlyEnabledSources(
+            globalDefaultUserAgent = ui.value.defaultUserAgent,
+            onGuideFinished = ::markGuideDone,
+            onSourceProgress = ::recordSourceProgress,
+        )
         val extraError = withContext(ioDispatcher) {
             val enabled = db.extraEpgSourceDao().getEnabled()
             if (enabled.isEmpty()) null else syncExtraEpgSourcesLocked(enabled)
@@ -950,26 +1056,50 @@ class SourceSyncController(
         return summary.errorMessages + listOfNotNull(extraError)
     }
 
-    internal suspend fun syncEpgForEditor(): String = withContext(mainImmediate) {
-        check(!ui.value.isMutationRestricted && !ui.value.isSyncing && syncJob?.isActive != true)
-        cancelPendingLaunchSync()
-        beginSync(str(VmStringKey.SETTINGS_BG_SYNC_EPG_RUNNING))
-        var status = str(VmStringKey.ERR_SYNC_INTERRUPTED)
-        try {
-            val errors = refreshEpgOnly()
-            status = errors.firstOrNull() ?: str(VmStringKey.SETTINGS_BG_SYNC_EPG_DONE)
-            runPostSyncHooks(refreshSports = true, forceSports = false)
-            check(errors.isEmpty())
-            status
-        } finally {
-            endSync(status)
+    internal suspend fun syncEpgForEditor(): String {
+        val deferred = kotlinx.coroutines.CompletableDeferred<String>()
+        withContext(mainImmediate) {
+            check(!ui.value.isMutationRestricted && !ui.value.isSyncing && syncJob?.isActive != true)
+            cancelPendingLaunchSync()
+            // P11-03: Assign to shared syncJob so edits/restores/module shutdown see and cancel it,
+            // and closing the browser tab cannot abort an in-flight guide refresh.
+            activeSyncScope = ActiveSyncScope.EpgOnly
+            resetActiveRunTracking()
+            syncJob = scope.launch {
+                beginSync(str(VmStringKey.SETTINGS_BG_SYNC_EPG_RUNNING))
+                var status = str(VmStringKey.ERR_SYNC_INTERRUPTED)
+                var drained = false
+                try {
+                    val errors = refreshEpgOnly()
+                    status = errors.firstOrNull() ?: str(VmStringKey.SETTINGS_BG_SYNC_EPG_DONE)
+                    runPostSyncHooks(refreshSports = true, forceSports = false)
+                    if (activeSyncScope == ActiveSyncScope.EpgOnly) activeSyncScope = null
+                    endSync(status)
+                    if (errors.isEmpty()) {
+                        deferred.complete(status)
+                    } else {
+                        deferred.completeExceptionally(IllegalStateException(status))
+                    }
+                    drained = true
+                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                    endSync(status)
+                    deferred.cancel(cancel)
+                    throw cancel
+                } catch (err: Throwable) {
+                    endSync(status)
+                    deferred.completeExceptionally(err)
+                }
+                if (drained) drainQueuedSourcesIfIdle(currentCoroutineContext()[Job])
+            }
         }
+        return deferred.await()
     }
 
     fun syncEpgOnlyNow() {
         cancelPendingLaunchSync()
         if (syncJob?.isActive == true) return
         activeSyncScope = ActiveSyncScope.EpgOnly
+        resetActiveRunTracking()
         syncJob = scope.launch {
             beginSync(str(VmStringKey.SETTINGS_BG_SYNC_EPG_RUNNING))
             var syncEnded = false
@@ -1004,6 +1134,7 @@ class SourceSyncController(
             }
             if (synced) {
                 runPostSyncHooks(refreshSports = true, forceSports = false)
+                drainQueuedSourcesIfIdle(currentCoroutineContext()[Job])
             }
         }
     }
@@ -1125,6 +1256,7 @@ class SourceSyncController(
         cancelPendingLaunchSync()
         if (syncJob?.isActive == true) return
         activeSyncScope = ActiveSyncScope.All
+        resetActiveRunTracking()
         syncJob = scope.launch {
             beginSync(str(VmStringKey.ERR_SYNCING_PLAYLISTS_EPG))
             var syncEnded = false
@@ -1135,7 +1267,13 @@ class SourceSyncController(
                 }
             }
             val synced = try {
-                val summary = syncRepository.syncAllEnabledSources(ui.value.defaultUserAgent, host.buildUserMarketPrefs())
+                val summary = syncRepository.syncAllEnabledSources(
+                    globalDefaultUserAgent = ui.value.defaultUserAgent,
+                    marketPrefs = host.buildUserMarketPrefs(),
+                    onPlaylistFinished = ::markPlaylistDone,
+                    onGuideFinished = ::markGuideDone,
+                    onSourceProgress = ::recordSourceProgress,
+                )
                 val enabledExtra = withContext(ioDispatcher) { db.extraEpgSourceDao().getEnabled() }
                 val extraError = if (enabledExtra.isNotEmpty()) {
                     withContext(ioDispatcher) { syncExtraEpgSourcesLocked(enabledExtra) }
@@ -1168,6 +1306,7 @@ class SourceSyncController(
             }
             if (synced) {
                 runPostSyncHooks(refreshSports = true, forceSports = true)
+                drainQueuedSourcesIfIdle(currentCoroutineContext()[Job])
             }
         }
     }
@@ -1181,6 +1320,7 @@ class SourceSyncController(
         val extraFilter = plan.dueExtraEpgIds
         val scopeTag = ActiveSyncScope.Due(plan)
         activeSyncScope = scopeTag
+        resetActiveRunTracking()
         syncJob = scope.launch {
             val statusStr = if (plan.action == LaunchSyncAction.FULL_SYNC) {
                 str(VmStringKey.ERR_SYNCING_PLAYLISTS_EPG)
@@ -1202,10 +1342,15 @@ class SourceSyncController(
                             globalDefaultUserAgent = ui.value.defaultUserAgent,
                             marketPrefs = host.buildUserMarketPrefs(),
                             onlySourceIds = playlistFilter,
+                            onPlaylistFinished = ::markPlaylistDone,
+                            onGuideFinished = ::markGuideDone,
+                            onSourceProgress = ::recordSourceProgress,
                         )
                         LaunchSyncAction.EPG_ONLY -> syncRepository.syncEpgOnlyEnabledSources(
                             globalDefaultUserAgent = ui.value.defaultUserAgent,
                             onlySourceIds = playlistFilter,
+                            onGuideFinished = ::markGuideDone,
+                            onSourceProgress = ::recordSourceProgress,
                         )
                         LaunchSyncAction.NONE -> com.dialbird.app.data.ingest.SyncSummary(0, 0, 0, 0, emptyList())
                     }
@@ -1216,6 +1361,8 @@ class SourceSyncController(
                     syncRepository.syncEpgOnlyEnabledSources(
                         globalDefaultUserAgent = ui.value.defaultUserAgent,
                         onlySourceIds = plan.guideOnlyPlaylistIds,
+                        onGuideFinished = ::markGuideDone,
+                        onSourceProgress = ::recordSourceProgress,
                     ).errorMessages
                 } else emptyList()
                 val enabledExtra = withContext(ioDispatcher) {
@@ -1258,15 +1405,22 @@ class SourceSyncController(
             }
             if (synced) {
                 runPostSyncHooks(refreshSports = true, forceSports = plan.action == LaunchSyncAction.FULL_SYNC)
+                drainQueuedSourcesIfIdle(currentCoroutineContext()[Job])
             }
         }
     }
 
     fun syncSingleSource(sourceId: String) {
         cancelPendingLaunchSync()
-        if (syncJob?.isActive == true) return
+        // A5: Queue new or single-source requests while another refresh runs instead of silently dropping them.
+        if (syncJob?.isActive == true) {
+            enqueueSource(sourceId)
+            return
+        }
         val scopeTag = ActiveSyncScope.Sources(setOf(sourceId))
         activeSyncScope = scopeTag
+        resetActiveRunTracking()
+        recordSourceProgress(sourceId, "playlist")
         syncJob = scope.launch {
             beginSync(str(VmStringKey.ERR_SYNCING_SOURCE))
             var syncEnded = false
@@ -1315,12 +1469,52 @@ class SourceSyncController(
             }
             if (synced) {
                 runPostSyncHooks(refreshSports = true, forceSports = false)
+                drainQueuedSourcesIfIdle(currentCoroutineContext()[Job])
             }
         }
     }
 
+    private data class PersistOutcome(
+        val interrupted: InterruptedSync? = null,
+        val existingSource: Boolean = false,
+        val metadataOnly: Boolean = false,
+        val priorityChanged: Boolean = false,
+        val epgOffsetChanged: Boolean = false,
+        val needsDownload: Boolean = true,
+    )
+
+    private fun normalizedSecretsForMetadataCheck(
+        secrets: SourceSecrets,
+        keepDiscovered: Boolean,
+    ): SourceSecrets = secrets.copy(
+        configuredMaxConnections = null,
+        streamStorageKey = "",
+        epgCacheScope = "",
+        discoveredEpgUrls = if (keepDiscovered) emptyList() else secrets.discoveredEpgUrls,
+    )
+
+    private suspend fun applyMetadataOnlyEffects(outcome: PersistOutcome) {
+        if (outcome.priorityChanged) {
+            if (!isSyncRunning) {
+                withContext(ioDispatcher) { syncRepository.deduplicateAndPublish() }
+            } else {
+                scope.launch(ioDispatcher) {
+                    runSuspendCatching { syncRepository.deduplicateAndPublish() }
+                    host.reloadCatalogFromDb()
+                }
+            }
+        }
+        host.reloadCatalogFromDb()
+        if (outcome.epgOffsetChanged) {
+            host.rebuildEpgAndSportsIndex()
+        }
+    }
+
     suspend fun persistSource(rawSource: PlaylistSourceEntity, secrets: SourceSecrets) {
-        persistSourceInternal(rawSource, secrets, resumeInterruptedIfCallerHandlesSync = true)
+        val outcome = persistSourceInternal(rawSource, secrets, resumeInterruptedIfCallerHandlesSync = true)
+        if (outcome.metadataOnly) {
+            applyMetadataOnlyEffects(outcome)
+        }
     }
 
     private suspend fun persistSourceInternal(
@@ -1328,7 +1522,7 @@ class SourceSyncController(
         secrets: SourceSecrets,
         resumeInterruptedIfCallerHandlesSync: Boolean,
         filterExpression: String? = null,
-    ): InterruptedSync? {
+    ): PersistOutcome {
         // Dispatcharr is the single source of truth for its lineup: passthrough mapping, no smart filters,
         // no group filter, never merged with other sources (whatever the caller sent).
         val source = if (SourceType.fromString(rawSource.sourceType) == SourceType.DISPATCHARR) {
@@ -1346,75 +1540,36 @@ class SourceSyncController(
         val newFilter = if (SourceType.fromString(source.sourceType) == SourceType.DISPATCHARR) "" else filterExpression?.trim()
         require(newFilter == null || SourceFilterDsl.isValid(newFilter)) { str(VmStringKey.ERR_SOURCE_SAVE_FAILED) }
         check(!ui.value.isMutationRestricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
-        val interrupted = withContext(mainImmediate) { cancelActiveSyncAndCaptureScope() }
-        try {
-            withContext(ioDispatcher) {
-                configMutex.withLock {
-                    check(!ui.value.isMutationRestricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
-                    SyncRepository.globalSyncMutex.withLock {
-                    if (ConfigBackupCodec.isReservedSourceId(source.id)) {
-                        throw IllegalArgumentException(str(VmStringKey.ERR_BACKUP_INVALID_SOURCE_ID))
-                    }
-                    if (db.extraEpgSourceDao().getById(source.id) != null) {
-                        throw IllegalArgumentException(str(VmStringKey.ERR_BACKUP_ID_COLLISION))
-                    }
-                    val previous = secretStore.getSecrets(source.id)
-                    val existing = db.playlistSourceDao().getById(source.id)
-                    if (existing == null && db.playlistSourceDao().getAll().size >= ConfigBackupCodec.MAX_PLAYLIST_SOURCES) {
+
+        val srcTypeEnum = SourceType.fromString(source.sourceType)
+        val cleanIncomingSecrets = StreamUrlResolver.sanitizeSecretsForSourceType(srcTypeEnum, secrets)
+        val isDispatcharr = srcTypeEnum == SourceType.DISPATCHARR
+        val requested = (cleanIncomingSecrets.configuredMaxConnections ?: source.maxConnections).coerceIn(1, ProviderQuota.DEVICE_LIMIT)
+        val dispatcharrOverride = cleanIncomingSecrets.configuredMaxConnections?.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
+        val sanitizedManualExpiry = com.dialbird.app.data.config.SourceExpiryPolicy.sanitizeEpochSec(source.manualExpiryEpochSec)
+
+        // A5: Peek existing source BEFORE cancelling any active sync so adding a new provider
+        // or saving metadata-only changes (name, priority, offset, expiry, connections when idle)
+        // never aborts an unrelated refresh or triggers unnecessary downloads.
+        val fastOutcome: PersistOutcome? = withContext(ioDispatcher) {
+            configMutex.withLock {
+                check(!ui.value.isMutationRestricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
+                if (ConfigBackupCodec.isReservedSourceId(source.id)) {
+                    throw IllegalArgumentException(str(VmStringKey.ERR_BACKUP_INVALID_SOURCE_ID))
+                }
+                if (db.extraEpgSourceDao().getById(source.id) != null) {
+                    throw IllegalArgumentException(str(VmStringKey.ERR_BACKUP_ID_COLLISION))
+                }
+                val previous = secretStore.getSecrets(source.id)
+                val existing = db.playlistSourceDao().getById(source.id)
+                if (existing == null) {
+                    if (db.playlistSourceDao().getAll().size >= ConfigBackupCodec.MAX_PLAYLIST_SOURCES) {
                         throw IllegalStateException(str(VmStringKey.ERR_BACKUP_TOO_MANY_SOURCES, ConfigBackupCodec.MAX_PLAYLIST_SOURCES))
                     }
-                    val srcTypeEnum = SourceType.fromString(source.sourceType)
-                    val cleanIncomingSecrets = StreamUrlResolver.sanitizeSecretsForSourceType(srcTypeEnum, secrets)
-                    val sameType = existing?.sourceType == source.sourceType
-                    val sameXtream = existing?.sourceType == SourceType.XTREAM.name &&
-                        previous.xtreamBaseUrl == cleanIncomingSecrets.xtreamBaseUrl &&
-                        previous.xtreamUsername == cleanIncomingSecrets.xtreamUsername &&
-                        previous.xtreamPassword == cleanIncomingSecrets.xtreamPassword
-                    val samePlaylist = sameType && when (srcTypeEnum) {
-                        SourceType.XTREAM -> sameXtream
-                        SourceType.STALKER -> previous.portalUrl == cleanIncomingSecrets.portalUrl && previous.portalMac == cleanIncomingSecrets.portalMac
-                        SourceType.M3U_PLAYLIST -> previous.playlistUrl == cleanIncomingSecrets.playlistUrl
-                        SourceType.HDHOMERUN -> previous.hdhomerunHost == cleanIncomingSecrets.hdhomerunHost
-                        SourceType.JELLYFIN_LIVE -> true
-                        // Same server, profile and XC account: keep the fingerprint, guide validators and tuner count.
-                        SourceType.DISPATCHARR -> previous.dispatcharrUrl == cleanIncomingSecrets.dispatcharrUrl &&
-                            previous.dispatcharrProfile == cleanIncomingSecrets.dispatcharrProfile &&
-                            previous.xtreamUsername == cleanIncomingSecrets.xtreamUsername &&
-                            previous.xtreamPassword == cleanIncomingSecrets.xtreamPassword
-                    }
-                    val isDispatcharr = srcTypeEnum == SourceType.DISPATCHARR
-                    val sameAuthHeaders = previous.exportHeaderName == cleanIncomingSecrets.exportHeaderName &&
-                        previous.exportHeaderValue == cleanIncomingSecrets.exportHeaderValue
-                    val sameFilterSettings = existing != null &&
-                        (newFilter == null || newFilter == sourceFilterExpression(source.id)) &&
-                        ClassificationMode.fromString(existing.classificationMode) == ClassificationMode.fromString(source.classificationMode) &&
-                        existing.includeUnmatchedGroups == source.includeUnmatchedGroups &&
-                        existing.includeSportsReplayVod == source.includeSportsReplayVod &&
-                        SourceGroupFilter.parseAllowedKeys(existing.includedGroupsJson) == SourceGroupFilter.parseAllowedKeys(source.includedGroupsJson)
-                    // Stored stream addresses can hold placeholders for the credentials in the guide address too.
-                    val keepCaches = samePlaylist && sameFilterSettings && sameAuthHeaders && previous.epgUrl == cleanIncomingSecrets.epgUrl
-                    val knownLimit = existing?.providerConnectionLimit?.takeIf { sameXtream }
-                    val requested = (cleanIncomingSecrets.configuredMaxConnections ?: source.maxConnections).coerceIn(1, ProviderQuota.DEVICE_LIMIT)
-                    val dispatcharrOverride = cleanIncomingSecrets.configuredMaxConnections?.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
-                    val reboundEndpoints = if (srcTypeEnum == SourceType.XTREAM && existing?.sourceType == SourceType.XTREAM.name && !sameXtream) {
-                        StreamUrlResolver.resolveXtreamEditorEndpoints(
-                            previous = previous,
-                            primaryUrl = cleanIncomingSecrets.xtreamBaseUrl,
-                            username = cleanIncomingSecrets.xtreamUsername,
-                            password = cleanIncomingSecrets.xtreamPassword,
-                            backupUrl = cleanIncomingSecrets.xtreamBackupBaseUrl,
-                            fallbackUrls = cleanIncomingSecrets.xtreamFallbackBaseUrls,
-                        )
-                    } else {
-                        null
-                    }
                     val mergedSecrets = cleanIncomingSecrets.copy(
-                        xtreamBackupBaseUrl = reboundEndpoints?.backupBaseUrl ?: cleanIncomingSecrets.xtreamBackupBaseUrl,
-                        xtreamFallbackBaseUrls = reboundEndpoints?.fallbackBaseUrls ?: cleanIncomingSecrets.xtreamFallbackBaseUrls,
                         configuredMaxConnections = if (isDispatcharr) dispatcharrOverride else requested,
                         streamStorageKey = cleanIncomingSecrets.streamStorageKey.ifBlank { previous.streamStorageKey },
-                        epgCacheScope = if (keepCaches) cleanIncomingSecrets.epgCacheScope.ifBlank { previous.epgCacheScope } else "",
-                        discoveredEpgUrls = if (samePlaylist && cleanIncomingSecrets.discoveredEpgUrls.isEmpty()) previous.discoveredEpgUrls else cleanIncomingSecrets.discoveredEpgUrls,
+                        epgCacheScope = "",
                     )
                     withContext(kotlinx.coroutines.NonCancellable) {
                         check(!ui.value.isMutationRestricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
@@ -1423,23 +1578,23 @@ class SourceSyncController(
                             db.playlistSourceDao().upsert(source.copy(
                                 maxConnections = when {
                                     isDispatcharr -> DispatcharrConnectionBudget.effective(dispatcharrOverride)
-                                    source.sourceType == SourceType.XTREAM.name -> minOf(requested, knownLimit ?: 1)
+                                    source.sourceType == SourceType.XTREAM.name -> requested
                                     else -> requested
                                 },
-                                providerConnectionLimit = knownLimit.takeIf { srcTypeEnum == SourceType.XTREAM },
-                                lastSyncEpochSec = if (samePlaylist) existing?.lastSyncEpochSec ?: 0L else 0L,
-                                lastSyncReadCount = if (samePlaylist && sameFilterSettings) existing?.lastSyncReadCount ?: -1 else -1,
+                                providerConnectionLimit = null,
+                                lastSyncEpochSec = 0L,
+                                lastSyncReadCount = -1,
                                 lineupDigest = "",
-                                lastSyncChannelCount = if (samePlaylist) existing?.lastSyncChannelCount ?: 0 else 0,
-                                lastSyncEpgCount = if (samePlaylist) existing?.lastSyncEpgCount ?: 0 else 0,
-                                lastSyncError = if (samePlaylist) existing?.lastSyncError.orEmpty() else "",
-                                accountExpiryEpochSec = if (sameXtream) existing?.accountExpiryEpochSec else null,
-                                playlistEtag = if (keepCaches) existing?.playlistEtag.orEmpty() else "",
-                                playlistLastModified = if (keepCaches) existing?.playlistLastModified.orEmpty() else "",
-                                epgEtag = if (keepCaches) existing?.epgEtag.orEmpty() else "",
-                                epgLastModified = if (keepCaches) existing?.epgLastModified.orEmpty() else "",
-                                serverTimezone = if (sameXtream) existing?.serverTimezone.orEmpty() else "",
-                                manualExpiryEpochSec = com.dialbird.app.data.config.SourceExpiryPolicy.sanitizeEpochSec(source.manualExpiryEpochSec),
+                                lastSyncChannelCount = 0,
+                                lastSyncEpgCount = 0,
+                                lastSyncError = "",
+                                accountExpiryEpochSec = null,
+                                playlistEtag = "",
+                                playlistLastModified = "",
+                                epgEtag = "",
+                                epgLastModified = "",
+                                serverTimezone = "",
+                                manualExpiryEpochSec = sanitizedManualExpiry,
                             ))
                         } catch (failure: Exception) {
                             if (failure is kotlinx.coroutines.CancellationException) throw failure
@@ -1462,6 +1617,259 @@ class SourceSyncController(
                             }
                         }
                     }
+                    return@withLock PersistOutcome(
+                        interrupted = null,
+                        existingSource = false,
+                        metadataOnly = false,
+                        needsDownload = source.enabled,
+                    )
+                }
+
+                val sameType = existing.sourceType == source.sourceType
+                val sameFilterSettings =
+                    (newFilter == null || newFilter == sourceFilterExpression(source.id)) &&
+                        ClassificationMode.fromString(existing.classificationMode) == ClassificationMode.fromString(source.classificationMode) &&
+                        existing.includeUnmatchedGroups == source.includeUnmatchedGroups &&
+                        existing.includeSportsReplayVod == source.includeSportsReplayVod &&
+                        SourceGroupFilter.parseAllowedKeys(existing.includedGroupsJson) == SourceGroupFilter.parseAllowedKeys(source.includedGroupsJson)
+                val keepDiscovered = cleanIncomingSecrets.discoveredEpgUrls.isEmpty() ||
+                    cleanIncomingSecrets.discoveredEpgUrls == previous.discoveredEpgUrls
+                val sameFunctionalSecrets =
+                    normalizedSecretsForMetadataCheck(previous, keepDiscovered = true) ==
+                        normalizedSecretsForMetadataCheck(cleanIncomingSecrets, keepDiscovered = keepDiscovered)
+                val effectiveMaxConnections = when {
+                    isDispatcharr -> DispatcharrConnectionBudget.effective(dispatcharrOverride)
+                    source.sourceType == SourceType.XTREAM.name -> minOf(requested, existing.providerConnectionLimit ?: 1)
+                    else -> requested
+                }
+                val sameMaxConnections = existing.maxConnections == effectiveMaxConnections
+                val configuredConnectionsChanged = previous.configuredMaxConnections != (if (isDispatcharr) dispatcharrOverride else requested)
+                val isMetadataOnly = sameType &&
+                    existing.enabled == source.enabled &&
+                    existing.userAgent == source.userAgent &&
+                    sameFilterSettings &&
+                    sameFunctionalSecrets
+                // If maxConnections changed while a sync is running, updateSyncMeta could overwrite it;
+                // fall through to the cancelling path so the write runs under globalSyncMutex (still without downloading).
+                if (isMetadataOnly && (sameMaxConnections || !isSyncRunning)) {
+                    val priorityChanged = existing.priority != source.priority
+                    val epgOffsetChanged = existing.epgOffsetMinutes != source.epgOffsetMinutes
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        check(!ui.value.isMutationRestricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
+                        if (configuredConnectionsChanged) {
+                            secretStore.setSecrets(
+                                source.id,
+                                previous.copy(configuredMaxConnections = if (isDispatcharr) dispatcharrOverride else requested),
+                            )
+                        }
+                        try {
+                            db.playlistSourceDao().updateSourceMetadata(
+                                id = source.id,
+                                name = source.name,
+                                priority = source.priority,
+                                epgOffsetMinutes = source.epgOffsetMinutes,
+                                manualExpiryEpochSec = sanitizedManualExpiry,
+                                maxConnections = effectiveMaxConnections,
+                            )
+                        } catch (failure: Exception) {
+                            if (failure is kotlinx.coroutines.CancellationException) throw failure
+                            if (configuredConnectionsChanged) {
+                                runCatching { secretStore.setSecrets(source.id, previous) }
+                                    .onFailure { failure.addSuppressed(it) }
+                                refreshActiveConfiguredSecrets()
+                            }
+                            throw failure
+                        }
+                        if (configuredConnectionsChanged) refreshActiveConfiguredSecrets()
+                    }
+                    return@withLock PersistOutcome(
+                        interrupted = null,
+                        existingSource = true,
+                        metadataOnly = true,
+                        priorityChanged = priorityChanged,
+                        epgOffsetChanged = epgOffsetChanged,
+                        needsDownload = false,
+                    )
+                }
+                null
+            }
+        }
+        if (fastOutcome != null) {
+            return fastOutcome
+        }
+
+        val interrupted = withContext(mainImmediate) { cancelActiveSyncAndCaptureScope() }
+        var outcome = PersistOutcome(interrupted = interrupted, existingSource = true)
+        try {
+            withContext(ioDispatcher) {
+                configMutex.withLock {
+                    check(!ui.value.isMutationRestricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
+                    SyncRepository.globalSyncMutex.withLock {
+                    if (ConfigBackupCodec.isReservedSourceId(source.id)) {
+                        throw IllegalArgumentException(str(VmStringKey.ERR_BACKUP_INVALID_SOURCE_ID))
+                    }
+                    if (db.extraEpgSourceDao().getById(source.id) != null) {
+                        throw IllegalArgumentException(str(VmStringKey.ERR_BACKUP_ID_COLLISION))
+                    }
+                    val previous = secretStore.getSecrets(source.id)
+                    val existing = db.playlistSourceDao().getById(source.id)
+                    if (existing == null && db.playlistSourceDao().getAll().size >= ConfigBackupCodec.MAX_PLAYLIST_SOURCES) {
+                        throw IllegalStateException(str(VmStringKey.ERR_BACKUP_TOO_MANY_SOURCES, ConfigBackupCodec.MAX_PLAYLIST_SOURCES))
+                    }
+                    val sameType = existing?.sourceType == source.sourceType
+                    val sameXtream = existing?.sourceType == SourceType.XTREAM.name &&
+                        previous.xtreamBaseUrl == cleanIncomingSecrets.xtreamBaseUrl &&
+                        previous.xtreamUsername == cleanIncomingSecrets.xtreamUsername &&
+                        previous.xtreamPassword == cleanIncomingSecrets.xtreamPassword
+                    val samePlaylist = sameType && when (srcTypeEnum) {
+                        SourceType.XTREAM -> sameXtream
+                        SourceType.STALKER -> previous.portalUrl == cleanIncomingSecrets.portalUrl && previous.portalMac == cleanIncomingSecrets.portalMac
+                        SourceType.M3U_PLAYLIST -> previous.playlistUrl == cleanIncomingSecrets.playlistUrl
+                        SourceType.HDHOMERUN -> previous.hdhomerunHost == cleanIncomingSecrets.hdhomerunHost
+                        SourceType.JELLYFIN_LIVE -> true
+                        // Same server, profile and XC account: keep the fingerprint, guide validators and tuner count.
+                        SourceType.DISPATCHARR -> previous.dispatcharrUrl == cleanIncomingSecrets.dispatcharrUrl &&
+                            previous.dispatcharrProfile == cleanIncomingSecrets.dispatcharrProfile &&
+                            previous.xtreamUsername == cleanIncomingSecrets.xtreamUsername &&
+                            previous.xtreamPassword == cleanIncomingSecrets.xtreamPassword
+                    }
+                    val sameAuthHeaders = previous.exportHeaderName == cleanIncomingSecrets.exportHeaderName &&
+                        previous.exportHeaderValue == cleanIncomingSecrets.exportHeaderValue
+                    val sameFilterSettings = existing != null &&
+                        (newFilter == null || newFilter == sourceFilterExpression(source.id)) &&
+                        ClassificationMode.fromString(existing.classificationMode) == ClassificationMode.fromString(source.classificationMode) &&
+                        existing.includeUnmatchedGroups == source.includeUnmatchedGroups &&
+                        existing.includeSportsReplayVod == source.includeSportsReplayVod &&
+                        SourceGroupFilter.parseAllowedKeys(existing.includedGroupsJson) == SourceGroupFilter.parseAllowedKeys(source.includedGroupsJson)
+                    val keepDiscovered = cleanIncomingSecrets.discoveredEpgUrls.isEmpty() ||
+                        cleanIncomingSecrets.discoveredEpgUrls == previous.discoveredEpgUrls
+                    val sameFunctionalSecrets =
+                        normalizedSecretsForMetadataCheck(previous, keepDiscovered = true) ==
+                            normalizedSecretsForMetadataCheck(cleanIncomingSecrets, keepDiscovered = keepDiscovered)
+                    val isMetadataOnly = existing != null &&
+                        sameType &&
+                        existing.enabled == source.enabled &&
+                        existing.userAgent == source.userAgent &&
+                        sameFilterSettings &&
+                        sameFunctionalSecrets
+                    // Stored stream addresses can hold placeholders for the credentials in the guide address too.
+                    val keepCaches = samePlaylist && sameFilterSettings && sameAuthHeaders && previous.epgUrl == cleanIncomingSecrets.epgUrl
+                    val knownLimit = existing?.providerConnectionLimit?.takeIf { sameXtream }
+                    val effectiveMaxConnections = when {
+                        isDispatcharr -> DispatcharrConnectionBudget.effective(dispatcharrOverride)
+                        source.sourceType == SourceType.XTREAM.name -> minOf(requested, knownLimit ?: 1)
+                        else -> requested
+                    }
+                    val configuredConnectionsChanged = previous.configuredMaxConnections != (if (isDispatcharr) dispatcharrOverride else requested)
+                    if (isMetadataOnly) {
+                        val priorityChanged = existing.priority != source.priority
+                        val epgOffsetChanged = existing.epgOffsetMinutes != source.epgOffsetMinutes
+                        withContext(kotlinx.coroutines.NonCancellable) {
+                            check(!ui.value.isMutationRestricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
+                            if (configuredConnectionsChanged) {
+                                secretStore.setSecrets(
+                                    source.id,
+                                    previous.copy(configuredMaxConnections = if (isDispatcharr) dispatcharrOverride else requested),
+                                )
+                            }
+                            try {
+                                db.playlistSourceDao().updateSourceMetadata(
+                                    id = source.id,
+                                    name = source.name,
+                                    priority = source.priority,
+                                    epgOffsetMinutes = source.epgOffsetMinutes,
+                                    manualExpiryEpochSec = sanitizedManualExpiry,
+                                    maxConnections = effectiveMaxConnections,
+                                )
+                            } catch (failure: Exception) {
+                                if (failure is kotlinx.coroutines.CancellationException) throw failure
+                                if (configuredConnectionsChanged) {
+                                    runCatching { secretStore.setSecrets(source.id, previous) }
+                                        .onFailure { failure.addSuppressed(it) }
+                                    refreshActiveConfiguredSecrets()
+                                }
+                                throw failure
+                            }
+                            if (configuredConnectionsChanged) refreshActiveConfiguredSecrets()
+                        }
+                        outcome = PersistOutcome(
+                            interrupted = interrupted,
+                            existingSource = true,
+                            metadataOnly = true,
+                            priorityChanged = priorityChanged,
+                            epgOffsetChanged = epgOffsetChanged,
+                            needsDownload = false,
+                        )
+                    } else {
+                        val reboundEndpoints = if (srcTypeEnum == SourceType.XTREAM && existing?.sourceType == SourceType.XTREAM.name && !sameXtream) {
+                            StreamUrlResolver.resolveXtreamEditorEndpoints(
+                                previous = previous,
+                                primaryUrl = cleanIncomingSecrets.xtreamBaseUrl,
+                                username = cleanIncomingSecrets.xtreamUsername,
+                                password = cleanIncomingSecrets.xtreamPassword,
+                                backupUrl = cleanIncomingSecrets.xtreamBackupBaseUrl,
+                                fallbackUrls = cleanIncomingSecrets.xtreamFallbackBaseUrls,
+                            )
+                        } else {
+                            null
+                        }
+                        val mergedSecrets = cleanIncomingSecrets.copy(
+                            xtreamBackupBaseUrl = reboundEndpoints?.backupBaseUrl ?: cleanIncomingSecrets.xtreamBackupBaseUrl,
+                            xtreamFallbackBaseUrls = reboundEndpoints?.fallbackBaseUrls ?: cleanIncomingSecrets.xtreamFallbackBaseUrls,
+                            configuredMaxConnections = if (isDispatcharr) dispatcharrOverride else requested,
+                            streamStorageKey = cleanIncomingSecrets.streamStorageKey.ifBlank { previous.streamStorageKey },
+                            epgCacheScope = if (keepCaches) cleanIncomingSecrets.epgCacheScope.ifBlank { previous.epgCacheScope } else "",
+                            discoveredEpgUrls = if (samePlaylist && cleanIncomingSecrets.discoveredEpgUrls.isEmpty()) previous.discoveredEpgUrls else cleanIncomingSecrets.discoveredEpgUrls,
+                        )
+                        withContext(kotlinx.coroutines.NonCancellable) {
+                            check(!ui.value.isMutationRestricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
+                            secretStore.setSecrets(source.id, mergedSecrets)
+                            try {
+                                db.playlistSourceDao().upsert(source.copy(
+                                    maxConnections = effectiveMaxConnections,
+                                    providerConnectionLimit = knownLimit.takeIf { srcTypeEnum == SourceType.XTREAM },
+                                    lastSyncEpochSec = if (samePlaylist) existing?.lastSyncEpochSec ?: 0L else 0L,
+                                    lastSyncReadCount = if (samePlaylist && sameFilterSettings) existing?.lastSyncReadCount ?: -1 else -1,
+                                    lineupDigest = "",
+                                    lastSyncChannelCount = if (samePlaylist) existing?.lastSyncChannelCount ?: 0 else 0,
+                                    lastSyncEpgCount = if (samePlaylist) existing?.lastSyncEpgCount ?: 0 else 0,
+                                    lastSyncError = if (samePlaylist) existing?.lastSyncError.orEmpty() else "",
+                                    accountExpiryEpochSec = if (sameXtream) existing?.accountExpiryEpochSec else null,
+                                    playlistEtag = if (keepCaches) existing?.playlistEtag.orEmpty() else "",
+                                    playlistLastModified = if (keepCaches) existing?.playlistLastModified.orEmpty() else "",
+                                    epgEtag = if (keepCaches) existing?.epgEtag.orEmpty() else "",
+                                    epgLastModified = if (keepCaches) existing?.epgLastModified.orEmpty() else "",
+                                    serverTimezone = if (sameXtream) existing?.serverTimezone.orEmpty() else "",
+                                    manualExpiryEpochSec = sanitizedManualExpiry,
+                                ))
+                            } catch (failure: Exception) {
+                                if (failure is kotlinx.coroutines.CancellationException) throw failure
+                                runCatching { secretStore.setSecrets(source.id, previous) }
+                                    .onFailure { failure.addSuppressed(it) }
+                                refreshActiveConfiguredSecrets()
+                                throw failure
+                            }
+                            if (newFilter != null) writeSourceFilter(source.id, newFilter)
+                            refreshActiveConfiguredSecrets()
+                            // M25: Invalidate cached IPTV VOD catalog & UI state on source edit.
+                            host.clearVodSourceCache(source.id)
+                            withContext(mainImmediate) {
+                                ui.update { cur ->
+                                    if (cur.iptvVod.selectedSourceId == source.id) {
+                                        cur.copy(iptvVod = IptvVodUiState())
+                                    } else {
+                                        cur
+                                    }
+                                }
+                            }
+                        }
+                        outcome = PersistOutcome(
+                            interrupted = interrupted,
+                            existingSource = existing != null,
+                            metadataOnly = false,
+                            needsDownload = source.enabled,
+                        )
+                    }
                     }
                 }
             }
@@ -1479,7 +1887,7 @@ class SourceSyncController(
                 )
             }
         }
-        return interrupted
+        return outcome
     }
 
     fun saveSourceAndSync(source: PlaylistSourceEntity, secrets: SourceSecrets, onSaved: (Boolean) -> Unit = {}) =
@@ -1494,18 +1902,29 @@ class SourceSyncController(
     ) {
         scope.launch {
             try {
-                val interrupted = persistSourceInternal(
+                val outcome = persistSourceInternal(
                     source,
                     secrets,
                     resumeInterruptedIfCallerHandlesSync = false,
                     filterExpression = filterExpression,
                 )
-                onSaved(true)
-                resumeInterruptedSyncScope(
-                    interrupted = interrupted,
-                    includeSourceId = if (source.enabled) source.id else null,
-                    excludeSourceId = if (!source.enabled) source.id else null,
-                )
+                if (outcome.metadataOnly) {
+                    applyMetadataOnlyEffects(outcome)
+                    onSaved(true)
+                    if (outcome.interrupted != null) {
+                        resumeInterruptedSyncScope(interrupted = outcome.interrupted)
+                    }
+                } else if (!outcome.existingSource) {
+                    onSaved(true)
+                    if (source.enabled) syncSingleSource(source.id)
+                } else {
+                    onSaved(true)
+                    resumeInterruptedSyncScope(
+                        interrupted = outcome.interrupted,
+                        includeSourceId = if (source.enabled) source.id else null,
+                        excludeSourceId = if (!source.enabled) source.id else null,
+                    )
+                }
             } catch (cancel: kotlinx.coroutines.CancellationException) {
                 throw cancel
             } catch (_: Exception) {

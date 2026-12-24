@@ -43,6 +43,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -1307,6 +1308,306 @@ class SourceSyncControllerTest {
         } finally {
             db.close()
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun a5_metadataOnlyEditTriggersNoDownloadAndPriorityRerunsDedupe() = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-a5-meta-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
+        val exec = Executors.newFixedThreadPool(2)
+        val pool = exec.asCoroutineDispatcher()
+        val parent = CoroutineScope(SupervisorJob() + pool)
+        try {
+            val s1 = source("s1").copy(priority = 10, playlistEtag = "et-1", epgEtag = "eg-1", lineupDigest = "dig-1", epgOffsetMinutes = 0)
+            val s2 = source("s2").copy(priority = 20, playlistEtag = "et-2", epgEtag = "eg-2", lineupDigest = "dig-2")
+            db.playlistSourceDao().upsert(s1)
+            db.playlistSourceDao().upsert(s2)
+            db.channelDao().insertBatch(
+                listOf(
+                    channel("c1", "s1").copy(title = "Shared News", tvgIdLower = "shared.news", canonicalKey = "sharednews", visibility = "visible"),
+                    channel("c2", "s2").copy(title = "Shared News", tvgIdLower = "shared.news", canonicalKey = "sharednews", visibility = "standby"),
+                ),
+            )
+            val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val http = com.dialbird.app.data.ingest.IptvHttpClient(
+                okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                    requests += chain.request().url.encodedPath
+                    error("metadata-only edit must not hit network")
+                }.build(),
+            )
+            val secrets = InMemorySecretStore().apply {
+                setSecrets("s1", SourceSecrets(playlistUrl = "https://list.example.com/s1.m3u"))
+                setSecrets("s2", SourceSecrets(playlistUrl = "https://list.example.com/s2.m3u"))
+            }
+            val host = FakeHost()
+            val c = SourceSyncController(
+                parent = parent,
+                ui = FakeUi(MainUiState(sources = db.playlistSourceDao().getAll())),
+                host = host,
+                playback = FakePlayback(),
+                platform = FakePlatform(),
+                prefs = FakePrefs(),
+                secretStore = secrets,
+                dbProvider = { db },
+                syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets, httpClient = http) },
+                configMutex = Mutex(),
+                toasts = ToastController(parent, mainImmediate = pool),
+                strings = FakeStrings,
+                ioDispatcher = pool,
+                mainImmediate = pool,
+            )
+            val done = kotlinx.coroutines.CompletableDeferred<Boolean>()
+            c.saveSourceWithFilterAndSync(
+                s1.copy(name = "Primary Renamed", priority = 30, epgOffsetMinutes = 60),
+                SourceSecrets(playlistUrl = "https://list.example.com/s1.m3u"),
+                filterExpression = null,
+            ) { done.complete(it) }
+            assertTrue(withTimeout(10_000) { done.await() })
+            val updated = requireNotNull(db.playlistSourceDao().getById("s1"))
+            assertEquals("Primary Renamed", updated.name)
+            assertEquals(30, updated.priority)
+            assertEquals(60, updated.epgOffsetMinutes)
+            assertEquals("et-1", updated.playlistEtag)
+            assertEquals("eg-1", updated.epgEtag)
+            assertEquals("dig-1", updated.lineupDigest)
+            assertTrue("Expected zero network requests, got $requests", requests.isEmpty())
+            assertTrue("Expected catalog reload", host.reloads >= 1)
+            assertTrue("Expected EPG rebuild for offset change", host.rebuilds >= 1)
+            val c1 = requireNotNull(db.channelDao().getById("c1"))
+            val c2 = requireNotNull(db.channelDao().getById("c2"))
+            assertEquals("Lower-priority s1 should now be standby", "standby", c1.visibility)
+            assertEquals("Higher-priority s2 should now win", "visible", c2.visibility)
+        } finally {
+            withContext(NonCancellable) { parent.coroutineContext[Job]?.cancelAndJoin() }
+            exec.shutdownNow()
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun a5_addingNewSourceDuringActiveSyncQueuesWithoutCancelling() = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-a5-queue-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
+        val exec = Executors.newFixedThreadPool(3)
+        val pool = exec.asCoroutineDispatcher()
+        val parent = CoroutineScope(SupervisorJob() + pool)
+        val releaseS1 = java.util.concurrent.CountDownLatch(1)
+        val s1Started = java.util.concurrent.CountDownLatch(1)
+        val s1Cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        try {
+            db.playlistSourceDao().upsert(source("s1"))
+            val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val http = com.dialbird.app.data.ingest.IptvHttpClient(
+                okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                    val path = chain.request().url.encodedPath
+                    requests += path
+                    if (path == "/s1.m3u") {
+                        s1Started.countDown()
+                        while (!releaseS1.await(10, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                            if (chain.call().isCanceled()) {
+                                s1Cancelled.set(true)
+                                throw java.io.IOException("Canceled")
+                            }
+                        }
+                    }
+                    val body = "#EXTM3U\n#EXTINF:-1 tvg-id=\"ch\" group-title=\"News\",Channel\nhttps://list.example.com/ch.ts\n"
+                    okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200).message("OK").body(body.toResponseBody()).build()
+                }.build(),
+            )
+            val secrets = InMemorySecretStore().apply {
+                setSecrets("s1", SourceSecrets(playlistUrl = "https://list.example.com/s1.m3u"))
+            }
+            val c = SourceSyncController(
+                parent = parent,
+                ui = FakeUi(MainUiState(sources = db.playlistSourceDao().getAll())),
+                host = FakeHost(),
+                playback = FakePlayback(),
+                platform = FakePlatform(),
+                prefs = FakePrefs(),
+                secretStore = secrets,
+                dbProvider = { db },
+                syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets, httpClient = http) },
+                configMutex = Mutex(),
+                toasts = ToastController(parent, mainImmediate = pool),
+                strings = FakeStrings,
+                ioDispatcher = pool,
+                mainImmediate = pool,
+            )
+            c.syncAllSources()
+            assertTrue(s1Started.await(10, java.util.concurrent.TimeUnit.SECONDS))
+
+            val saved = kotlinx.coroutines.CompletableDeferred<Boolean>()
+            c.saveSourceWithFilterAndSync(
+                source("s2"),
+                SourceSecrets(playlistUrl = "https://list.example.com/s2.m3u"),
+                filterExpression = null,
+            ) { saved.complete(it) }
+            assertTrue("New source save must not block on active sync", withTimeout(5_000) { saved.await() })
+            withTimeout(5_000) { c.queuedSyncSourceIds.first { "s2" in it } }
+            assertFalse("Adding s2 must not cancel s1", s1Cancelled.get())
+
+            releaseS1.countDown()
+            withTimeout(15_000) {
+                while (requests.count { it == "/s2.m3u" } == 0 || c.isSyncRunning) {
+                    kotlinx.coroutines.delay(15)
+                }
+            }
+            assertFalse(s1Cancelled.get())
+            assertEquals(1, requests.count { it == "/s1.m3u" })
+            assertEquals(1, requests.count { it == "/s2.m3u" })
+            assertTrue(c.queuedSyncSourceIds.value.isEmpty())
+        } finally {
+            releaseS1.countDown()
+            withContext(NonCancellable) { parent.coroutineContext[Job]?.cancelAndJoin() }
+            exec.shutdownNow()
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun a5_resumeAfterEditSkipsAlreadyFinishedPlaylists() = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-a5-resume-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
+        val exec = Executors.newFixedThreadPool(3)
+        val pool = exec.asCoroutineDispatcher()
+        val parent = CoroutineScope(SupervisorJob() + pool)
+        val s2Blocked = java.util.concurrent.CountDownLatch(1)
+        try {
+            db.playlistSourceDao().upsert(source("s1").copy(priority = 1))
+            db.playlistSourceDao().upsert(source("s2").copy(priority = 2))
+            val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val http = com.dialbird.app.data.ingest.IptvHttpClient(
+                okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                    val path = chain.request().url.encodedPath
+                    requests += path
+                    if (path == "/s2.m3u" && requests.count { it == "/s2.m3u" } == 1) {
+                        s2Blocked.countDown()
+                        while (!chain.call().isCanceled()) Thread.sleep(5)
+                        throw java.io.IOException("Canceled")
+                    }
+                    val body = "#EXTM3U\n#EXTINF:-1 tvg-id=\"ch\" group-title=\"News\",Channel\nhttps://list.example.com/ch.ts\n"
+                    okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200).message("OK").body(body.toResponseBody()).build()
+                }.build(),
+            )
+            val secrets = InMemorySecretStore().apply {
+                setSecrets("s1", SourceSecrets(playlistUrl = "https://list.example.com/s1.m3u"))
+                setSecrets("s2", SourceSecrets(playlistUrl = "https://list.example.com/s2.m3u"))
+            }
+            val c = SourceSyncController(
+                parent = parent,
+                ui = FakeUi(MainUiState(sources = db.playlistSourceDao().getAll())),
+                host = FakeHost(),
+                playback = FakePlayback(),
+                platform = FakePlatform(),
+                prefs = FakePrefs(),
+                secretStore = secrets,
+                dbProvider = { db },
+                syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets, httpClient = http) },
+                configMutex = Mutex(),
+                toasts = ToastController(parent, mainImmediate = pool),
+                strings = FakeStrings,
+                ioDispatcher = pool,
+                mainImmediate = pool,
+            )
+            c.syncAllSources()
+            assertTrue(s2Blocked.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(1, requests.count { it == "/s1.m3u" })
+
+            val saved = kotlinx.coroutines.CompletableDeferred<Boolean>()
+            c.saveSourceWithFilterAndSync(
+                source("s2").copy(priority = 2),
+                SourceSecrets(playlistUrl = "https://list.example.com/s2-new.m3u"),
+                filterExpression = null,
+            ) { saved.complete(it) }
+            assertTrue(withTimeout(10_000) { saved.await() })
+            withTimeout(15_000) {
+                while (requests.count { it == "/s2-new.m3u" } == 0 || c.isSyncRunning) {
+                    kotlinx.coroutines.delay(15)
+                }
+            }
+            assertEquals("Finished s1 playlist must not be re-downloaded on resume", 1, requests.count { it == "/s1.m3u" })
+            assertEquals(1, requests.count { it == "/s2-new.m3u" })
+        } finally {
+            withContext(NonCancellable) { parent.coroutineContext[Job]?.cancelAndJoin() }
+            exec.shutdownNow()
+            db.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p11_03_syncEpgForEditorUsesSharedSyncJobAndSurvivesCallerCancel() = runBlocking {
+        val gate = java.util.concurrent.CountDownLatch(1)
+        val started = java.util.concurrent.CountDownLatch(1)
+        val finished = java.util.concurrent.CountDownLatch(1)
+        val customDir = Files.createTempDirectory("dialbird-p1103-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(customDir.resolve("dialbird.db"))
+        val exec = Executors.newFixedThreadPool(3)
+        val pool = exec.asCoroutineDispatcher()
+        val parent = CoroutineScope(SupervisorJob() + pool)
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        try {
+            db.playlistSourceDao().upsert(source("s1"))
+            db.channelDao().insertBatch(listOf(channel("tv1", "s1")))
+            db.extraEpgSourceDao().upsert(extra("x", 0L).copy(epgUrl = "https://guide.example.com/guide.xml"))
+            val stamp = java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss Z").withZone(java.time.ZoneOffset.UTC)
+            val now = java.time.Instant.now()
+            val http = com.dialbird.app.data.ingest.IptvHttpClient(
+                okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                    started.countDown()
+                    while (!gate.await(10, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        if (chain.call().isCanceled()) {
+                            cancelled.set(true)
+                            throw java.io.IOException("Canceled")
+                        }
+                    }
+                    val body = """<tv><programme start="${stamp.format(now.minusSeconds(300))}" stop="${stamp.format(now.plusSeconds(3600))}" channel="tv1"><title>News</title></programme></tv>"""
+                    finished.countDown()
+                    okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200).message("OK").body(body.toResponseBody()).build()
+                }.build(),
+            )
+            val secrets = InMemorySecretStore()
+            val c = SourceSyncController(
+                parent = parent,
+                ui = FakeUi(MainUiState(sources = db.playlistSourceDao().getAll())),
+                host = FakeHost(),
+                playback = FakePlayback(),
+                platform = FakePlatform(),
+                prefs = FakePrefs(),
+                secretStore = secrets,
+                dbProvider = { db },
+                syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets, httpClient = http) },
+                configMutex = Mutex(),
+                toasts = ToastController(parent, mainImmediate = pool),
+                strings = FakeStrings,
+                ioDispatcher = pool,
+                mainImmediate = pool,
+            )
+            val callerJob = kotlinx.coroutines.CoroutineScope(pool).launch {
+                c.syncEpgForEditor()
+            }
+            assertTrue(started.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue("syncEpgForEditor must hold shared syncJob", c.isSyncRunning)
+            val refused = runCatching { c.syncEpgForEditor() }.exceptionOrNull()
+            assertTrue("Second concurrent syncEpgForEditor must be refused", refused is IllegalStateException)
+
+            callerJob.cancelAndJoin()
+            gate.countDown()
+            assertTrue("Caller cancel must not abort shared syncJob download", finished.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            assertFalse(cancelled.get())
+            withTimeout(10_000) { while (c.isSyncRunning) kotlinx.coroutines.delay(10) }
+        } finally {
+            gate.countDown()
+            withContext(NonCancellable) { parent.coroutineContext[Job]?.cancelAndJoin() }
+            exec.shutdownNow()
+            db.close()
+            customDir.deleteRecursively()
         }
     }
 
