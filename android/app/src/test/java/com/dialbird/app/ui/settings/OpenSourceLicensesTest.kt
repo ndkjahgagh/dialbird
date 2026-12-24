@@ -22,6 +22,8 @@ class OpenSourceLicensesTest {
     fun licenceAssetsContainTheExpectedLicences() {
         fun text(lic: OssLicense) = File(appDir, "src/main/assets/${lic.assetPath}").readText()
         assertTrue(text(OssLicense.APACHE_2).contains("Apache License") && text(OssLicense.APACHE_2).contains("Version 2.0, January 2004"))
+        // The build leaves the libraries' own copies out of the APK, so this one has to be complete.
+        assertTrue(text(OssLicense.APACHE_2).trimEnd().endsWith("END OF TERMS AND CONDITIONS"))
         assertTrue(text(OssLicense.LGPL_2_1).contains("GNU LESSER GENERAL PUBLIC LICENSE") && text(OssLicense.LGPL_2_1).contains("Version 2.1"))
         assertTrue(text(OssLicense.LGPL_3).contains("GNU LESSER GENERAL PUBLIC LICENSE") && text(OssLicense.LGPL_3).contains("Version 3"))
         assertTrue(text(OssLicense.OFL_1_1).contains("SIL OPEN FONT LICENSE Version 1.1"))

@@ -283,11 +283,15 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/*.kotlin_module"
+            excludes += "**/*.kotlin_builtins"
+            excludes += "META-INF/*.version"
             excludes += "META-INF/DEPENDENCIES"
             excludes += "META-INF/INDEX.LIST"
             excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
             excludes += "DebugProbesKt.bin"
             excludes += "kotlin-tooling-metadata.json"
+            // The app ships this text once, as assets/licenses/Apache-2.0.txt.
+            excludes += "META-INF/androidx/**/LICENSE.txt"
             excludes += "org/bouncycastle/pqc/**"
             excludes += "org/bouncycastle/x509/CertPathReviewerMessages*"
         }
