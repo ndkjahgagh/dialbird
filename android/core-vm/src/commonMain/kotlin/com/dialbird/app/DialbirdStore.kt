@@ -570,6 +570,7 @@ class DialbirdStore(
         singlePlayback.mediaPipelines.cancelPendingPlexDownloadResolveJobs()
 
     // ==================== DOMAIN CONTROLLERS (wired via StoreControllerWiring.kt) ====================
+    internal val jellyfinLiveTuner: JellyfinLiveTuner = createJellyfinLiveTuner()
     val uxPersonalization: UxPersonalizationAndDiagnosticsController = createUxPersonalization()
     val channelDiagnostics30sFlow: StateFlow<ChannelDiagnostics30sState>
         get() = uxPersonalization.channelDiagnostics30sFlow
@@ -1253,6 +1254,10 @@ class DialbirdStore(
     ) = sync.saveSourceWithFilterAndSync(source, secrets, filterExpression, onSaved)
     fun deleteSource(sourceId: String) = sync.deleteSource(sourceId)
     fun toggleSourceEnabled(source: PlaylistSourceEntity, enabled: Boolean) = sync.toggleSourceEnabled(source, enabled)
+
+    /** Adds the tuner channels of the signed-in Jellyfin server as a source, or turns that source off. */
+    fun setJellyfinLiveTvEnabled(enabled: Boolean) =
+        sync.setJellyfinLiveTvEnabled(enabled, serverName = uiStateHolder.value.jellyfin.serverName)
 
     fun toggleRegionSelection(region: String) = sports.toggleRegionSelection(region)
     fun toggleMetroSelection(metroKey: String) = sports.toggleMetroSelection(metroKey)

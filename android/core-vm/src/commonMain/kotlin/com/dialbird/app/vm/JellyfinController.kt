@@ -50,6 +50,10 @@ interface JellyfinHost {
     fun refreshActiveConfiguredSecrets()
     fun cancelCastCredentialWarning()
     fun disconnectCast()
+    /** Gives back the tuners of the account that is about to be signed out, and turns its live TV off. */
+    suspend fun closeLiveTv() {}
+    /** Called after the same account signed in again. */
+    fun refreshLiveTv() {}
     /** MainViewModel.openJellyfinPlayback (the player core stays in the VM). */
     fun openJellyfinPlayback(
         item: JellyfinItem,

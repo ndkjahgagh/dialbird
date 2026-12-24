@@ -186,6 +186,7 @@ internal class HostLifecycleCoordinator(
             store.plexController.onForeground()
         }
         store.jellyfin.flushOfflineProgress()
+        store.jellyfinLiveTuner.closeLeftovers()
         val wasBgAudio = backgroundLiveAudioActive
         backgroundLiveAudioActive = false
         store.singlePlayback.backgroundLiveAudioReloadCount = 0
@@ -562,6 +563,7 @@ internal class HostLifecycleCoordinator(
                         )
                     }
                 }
+                store.jellyfinLiveTuner.closeAll().join()
                 jfJob.await()
                 pxJob.await()
             }
@@ -616,6 +618,7 @@ internal class HostLifecycleCoordinator(
         store.lan.onCleared()
         store.playbackEngine.removeListener(store.singlePlayback.engineListener)
         store.playbackEngine.releaseAll()
+        store.jellyfinLiveTuner.shutdown()
         // P2-05: flush any asynchronous preference/stats writers before exit.
         store.storePlatform.flushPlatformStores()
     }

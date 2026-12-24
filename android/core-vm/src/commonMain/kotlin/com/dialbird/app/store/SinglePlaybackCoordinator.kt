@@ -432,7 +432,7 @@ internal class SinglePlaybackCoordinator(
             if (openSlot0Gen.get() != gen) return@launchKeyed
             store.playbackEngine.setFocusedAudioSlot(0)
             val handle = store.slot0HandleInternal()
-            handle.open(request, config)
+            handle.open(store.jellyfinLiveTuner.prepare(0, config.channelId, request), config)
             ensureActive()
             if (openSlot0Gen.get() != gen) return@launchKeyed
             slot0AwaitingOpen = false
