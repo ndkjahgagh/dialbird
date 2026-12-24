@@ -83,6 +83,9 @@ object AutoDvrRuleEvaluator {
         id.startsWith("follow_") && AutoDvrRuleTypes.normalize(ruleType) == AutoDvrRuleTypes.KEYWORD
 
     private const val MIN_FUTURE_END_LEAD_SEC = 60L
+
+    /** Guide times can still move, so a guide listing is booked automatically only this long before it starts. */
+    const val MAX_BOOKING_LEAD_SEC = 62L * 3600L
     private const val DEDUP_START_TOLERANCE_MS = 15L * 60_000L
     private const val DEFAULT_GAME_DURATION_SEC = 3L * 3600L
     private const val LONG_GAME_DURATION_SEC = 3L * 3600L + 1800L
@@ -379,7 +382,10 @@ object AutoDvrRuleEvaluator {
         // User override plus the playlist's per-channel tvg-shift (both are guide display offsets).
         val offsetMin = (channelPrefs[channel.channelId]?.epgOffsetMinutes ?: 0) + channel.tvgShiftMinutes
         val eff = if (offsetMin != 0) prog.withAdditionalDisplayOffset(offsetMin) else prog
-        return if (eff.endEpochSec > nowSec + MIN_FUTURE_END_LEAD_SEC && eff.endEpochSec > eff.startEpochSec) eff else null
+        return eff.takeIf {
+            it.endEpochSec > nowSec + MIN_FUTURE_END_LEAD_SEC && it.endEpochSec > it.startEpochSec &&
+                it.startEpochSec < nowSec + MAX_BOOKING_LEAD_SEC
+        }
     }
 
     fun planNewProgramsToSchedule(
@@ -524,14 +530,12 @@ object AutoDvrRuleEvaluator {
                         val teamKeyHit = game.myTeamKeys.any { it.equals(query, ignoreCase = true) }
                         if (!teamKeyHit && cleanTerms.none { UnicodeTextUtils.containsWordMatch(gameHaystack, it) }) continue
 
-                        val matchedCh = game.feeds.firstNotNullOfOrNull { feed ->
-                            val candidate = channelById[feed.channelId] ?: return@firstNotNullOfOrNull null
-                            if (!rule.channelId.isNullOrBlank() && candidate.channelId != rule.channelId) {
-                                null
-                            } else {
-                                candidate
-                            }
+                        val feed = game.feeds.firstOrNull {
+                            it.channelId in channelById && (rule.channelId.isNullOrBlank() || it.channelId == rule.channelId)
                         } ?: continue
+                        // A channel confirmed by the guide waits as long as the listing itself.
+                        if (feed.carriageConfidence == "confirmed_xmltv" && game.startTs >= nowSec + MAX_BOOKING_LEAD_SEC) continue
+                        val matchedCh = channelById.getValue(feed.channelId)
 
                         val estEndSec = game.startTs + defaultGameDurationSec(game.league)
                         ruleCandidates.add(
